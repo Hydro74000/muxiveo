@@ -3038,3 +3038,30 @@ def test_measure_returning_follows_successive_replacements(films, monkeypatch):
     assert panel._sync_links["A"].reference_entry_id == vf.entry_id
     panel._on_audio_sync_done(master.entry_id, "vf_aac", -150, .95, None)
     assert master.time_shift_ms == 350 and panel._sync_links["A"].reference_entry_id == vf.entry_id
+
+
+# --- Relecture Codex (784ad2d). ---
+
+
+def test_measure_returning_follows_the_replacement_kept_by_the_link(films, monkeypatch):
+    """A suit une variante AAC indépendante (+300), E-AC3 et AC-3 indépendantes à la même position ; mesure
+    en cours, AAC retirée → E-AC3 ; E-AC3 et VF passées à +500, E-AC3 retirée → VF. Le résultat, qui cite
+    l'AAC, se rapporte à la VF que suit le lien de A (+350), jamais à l'AC-3 restée à +300."""
+    panel, master, vf, vo, _subtitle, _logs = films
+    vf_aac = _variant(panel, vf, "vf_aac")
+    for entry_id, codec in (("vf_eac3", "eac3"), ("vf_ac3", "ac3")):
+        panel.add_audio_track_variant(vf, entry_id=entry_id, codec=codec, bitrate_kbps=640)
+    variants = {track.entry_id: track for track in panel._track_table.current_tracks()}
+    for track in (vf_aac, variants["vf_eac3"], variants["vf_ac3"]):
+        _independent(panel, monkeypatch, track, vo, 300)
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", 80, .95, None)
+    panel.remove_audio_track_variant("vf_aac")
+    assert panel._sync_links["A"].reference_entry_id == "vf_eac3"
+    variants["vf_eac3"].time_shift_ms = 500
+    panel._track_table.time_shift_edited.emit(variants["vf_eac3"])
+    panel._apply_source_sync_offset("B", 500)
+    panel._propagate_sync({"B"})
+    panel.remove_audio_track_variant("vf_eac3")
+    assert panel._sync_links["A"].reference_entry_id == vf.entry_id
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", -150, .95, None)
+    assert master.time_shift_ms == 350 and panel._sync_links["A"].reference_entry_id == vf.entry_id

@@ -3111,6 +3111,7 @@ class RemuxPanel(QWidget):
         if not reference_entry_id or reference_entry_id in tracks:
             return reference_entry_id
         target = tracks.get(entry_id)
+        chain: list[str] = []
         queue = list(self._removed_reference_equivalents.get(reference_entry_id, []))
         seen = {reference_entry_id}
         while queue:
@@ -3118,14 +3119,21 @@ class RemuxPanel(QWidget):
             if candidate_id in seen:
                 continue
             seen.add(candidate_id)
-            candidate = tracks.get(candidate_id)
-            if candidate is None:
+            if candidate_id in tracks:
+                chain.append(candidate_id)
+            else:
                 # Remplaçante retirée à son tour : ses propres équivalentes.
                 queue.extend(self._removed_reference_equivalents.get(candidate_id, []))
-            elif (target is None or candidate.file_id == target.file_id
-                  or not self._track_depends_on(candidate, target.file_id, entry_id=target.entry_id)):
-                return candidate_id
-        return None
+        link = self._sync_links.get(target.file_id) if target is not None else None
+        if link is not None and link.reference_entry_id in chain:
+            # Remplaçante que suit désormais le lien de la source mesurée : retenue d'abord.
+            chain.remove(link.reference_entry_id)
+            chain.insert(0, link.reference_entry_id)
+        return next((
+            candidate_id for candidate_id in chain
+            if target is None or tracks[candidate_id].file_id == target.file_id
+            or not self._track_depends_on(tracks[candidate_id], target.file_id, entry_id=target.entry_id)
+        ), None)
 
     def _discard_orphan_measure(self, entry_id: str, reference_entry_id: str) -> str | None:
         """Référence de la mesure (`_measured_reference_id`) ; aucune : résultat écarté, journalisé."""
