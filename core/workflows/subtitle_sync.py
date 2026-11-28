@@ -27,10 +27,12 @@ def format_time(value: float, *, ass=False, vtt=False) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}{'.' if vtt else ','}{fraction:03d}"
 
 
-# Argument lu comme libass / VSFilter : espaces et signe « + » admis.
-_ASS_KARAOKE = re.compile(r"\\(?:(kt)\s*([+-]?\d+(?:\.\d+)?)|(kf|ko|k|K)\s*(\+?\d+(?:\.\d+)?))")
-_ASS_OVERRIDE_BLOCK = re.compile(r"\{[^}]*\}")
-_ASS_TIMED_TAG = re.compile(r"\\(move|fade|fad|t)\(")
+# Balises lues comme libass : espaces, signe « + », argument entre parenthèses, espace avant « ( » ;
+# « \{ » est une accolade affichée, jamais le début d'un bloc.
+_ASS_KARAOKE = re.compile(
+    r"\\(?P<tag>kt|kf|ko|k|K)\s*(?:\(\s*(?P<inner>[+-]?\d+(?:\.\d+)?)\s*\)|(?P<value>[+-]?\d+(?:\.\d+)?))")
+_ASS_OVERRIDE_BLOCK = re.compile(r"(?<!\\)\{[^}]*\}")
+_ASS_TIMED_TAG = re.compile(r"\\(move|fade|fad|t)\s*\(")
 
 
 def _number(value: float) -> str:
@@ -81,15 +83,18 @@ def _retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, du
     karaoke_out = [0]
 
     def karaoke(match: re.Match) -> str:
-        if match[1]:
+        value = float(match["inner"] or match["value"])
+        if match["tag"] == "kt":
             # \kt : début des syllabes suivantes depuis le début de l'événement (libass, VSFilter).
-            karaoke_source[0] = float(match[2]) * 10
+            karaoke_source[0] = value * 10
             karaoke_out[0] = round((karaoke_source[0] - elapsed_ms) * ratio / 10)
             return f"\\kt{karaoke_out[0]}"
+        if value < 0:
+            return match[0]  # durée négative : laissée telle quelle
         # Bornes cumulées étirées puis différences : aucune dérive d'arrondi syllabe après syllabe.
-        tag = "\\" + match[3]
+        tag = "\\" + match["tag"]
         start_source = karaoke_source[0]
-        karaoke_source[0] += float(match[4]) * 10
+        karaoke_source[0] += value * 10
         end = round(max(0.0, karaoke_source[0] - elapsed_ms) * ratio / 10)
         if tag in {"\\kf", "\\K"} and start_source < elapsed_ms < karaoke_source[0]:
             # Remplissage progressif coupé : la syllabe garde sa durée et commence avant le morceau
@@ -98,8 +103,8 @@ def _retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, du
             restart = f"\\kt{begin}" if begin != karaoke_out[0] else ""
             karaoke_out[0] = end
             return f"{restart}{tag}{end - begin}"
-        value, karaoke_out[0] = end - karaoke_out[0], end
-        return tag + str(value)
+        duration, karaoke_out[0] = end - karaoke_out[0], end
+        return tag + str(duration)
 
     def retime_block(block: str) -> str:
         """Balises d'un bloc `{…}` ; karaoké cumulé d'un bloc à l'autre."""

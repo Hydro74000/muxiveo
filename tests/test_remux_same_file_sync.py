@@ -2916,3 +2916,22 @@ def test_ass_tags_written_in_the_displayed_text_are_kept():
     """Hors des blocs `{…}`, un « \\kt50 » ou « \\move(…) » est du texte affiché : jamais réécrit."""
     second = _ass_pieces("{\\i1}Écrire \\kt50 et \\move(0,0,1,1,0,900){\\i0}")[1]
     assert second == "{\\i1}Écrire \\kt50 et \\move(0,0,1,1,0,900){\\i0}"
+
+
+# --- Relecture Codex (948fea5). ---
+
+
+def test_ass_escaped_braces_are_displayed_text():
+    """« \\{…\\} » : accolades affichées par libass, jamais un bloc de balises ; le texte reste intact."""
+    assert _ass_pieces("{\\i1}Écrire \\{\\kt50\\}{\\i0}")[1] == "{\\i1}Écrire \\{\\kt50\\}{\\i0}"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("{\\kt(50)\\kf100}MMMMMM", "{\\kt-30\\kf100}MMMMMM"),
+    ("{\\kt( 50 )\\kf(100)}MMMMMM", "{\\kt-30\\kf100}MMMMMM"),
+    ("{\\move (100,50,400,50,1000,0)}x", "{\\move(340,50,400,50,0,200)}x"),
+])
+def test_ass_tags_written_as_libass_reads_them_are_retimed(text, expected):
+    """Argument entre parenthèses (« \\kt(50) ») ou espace avant « ( » (« \\move (…) ») : libass les lit comme
+    la forme usuelle (vérifié au pixel), recalés de même."""
+    assert _ass_pieces(text)[1] == expected
