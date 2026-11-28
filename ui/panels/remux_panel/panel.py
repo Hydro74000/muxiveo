@@ -3974,8 +3974,11 @@ class RemuxPanel(QWidget):
         if reference is None or self._find_source(file_id) is None:
             return
         link = self._sync_links.get(file_id)
-        if link is not None and link.reference_entry_id != reference_entry_id:
+        if (link is not None and link.reference_entry_id != reference_entry_id
+                and (link.reference_entry_id in tracks or reference.file_id != link.reference_file_id)):
             # Synchro désormais faite face à une autre référence : cette analyse ne la concerne plus.
+            # Référence du lien retirée (il suit la position de sa source) : l'analyse faite sur une piste
+            # du même fichier (même flux, reprise de session) vaut pour lui.
             return
         if link is None:
             self._apply_detached_source_cadence(file_id, reference, before, resolved, analysed_entry_id,

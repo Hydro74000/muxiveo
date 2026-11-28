@@ -3065,3 +3065,24 @@ def test_measure_returning_follows_the_replacement_kept_by_the_link(films, monke
     assert panel._sync_links["A"].reference_entry_id == vf.entry_id
     panel._on_audio_sync_done(master.entry_id, "vf_aac", -150, .95, None)
     assert master.time_shift_ms == 350 and panel._sync_links["A"].reference_entry_id == vf.entry_id
+
+
+# --- Relecture Codex (7c366df). ---
+
+
+def test_pitch_analysis_applies_to_a_link_following_the_source_of_its_removed_reference(films, monkeypatch):
+    """VF recalée seule (+500), sa variante AAC suit B (0) ; A calée en Auto (conversion PAL) sur l'AAC,
+    AAC retirée pendant l'analyse : le lien de A suit la position de B, l'analyse passe à la VF (même
+    flux) ; sa décision (asetrate) est appliquée au lien, jamais écartée."""
+    panel, master, vf, vo, _subtitle, _logs = films
+    submitted, _targets = _capture_pitch_analyses(panel, monkeypatch)
+    _variant(panel, vf, "vf_aac")
+    _independent(panel, monkeypatch, vf, vo, 500)
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", 300, .95, _pal_auto(300))
+    assert [(r, s) for _e, r, s in panel._cadence_pending.values()] == [("vf_aac", "A")]
+    panel.remove_audio_track_variant("vf_aac")
+    assert panel._sync_links["A"].reference_entry_id == "vf_aac"
+    assert [(r, s) for _e, r, s in panel._cadence_pending.values()] == [(vf.entry_id, "A")]
+    _run_pending(submitted)
+    assert panel._sync_links["A"].relative.cadence_audio_method == "asetrate"
+    assert panel._source_calibration("A").cadence_audio_method == "asetrate"
