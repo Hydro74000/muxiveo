@@ -3086,3 +3086,52 @@ def test_pitch_analysis_applies_to_a_link_following_the_source_of_its_removed_re
     _run_pending(submitted)
     assert panel._sync_links["A"].relative.cadence_audio_method == "asetrate"
     assert panel._source_calibration("A").cadence_audio_method == "asetrate"
+
+
+# --- Relecture Codex (7d526ed). ---
+
+
+def test_measure_returning_follows_a_link_kept_on_a_removed_replacement(films, monkeypatch):
+    """B à +300, VF recalée seule ; A suit une variante AAC (mesure en cours). AAC retirée → E-AC3 (suit B),
+    AC-3 indépendante à +300 ; B passe à +500, E-AC3 retirée : le lien de A la garde (position de B). Le
+    résultat, qui cite l'AAC, se rapporte comme lui à la position de B (+350), jamais à l'AC-3."""
+    panel, master, vf, vo, _subtitle, _logs = films
+    panel._apply_source_sync_offset("B", 300)
+    panel._propagate_sync({"B"})
+    _variant(panel, vf, "vf_aac")
+    for entry_id, codec in (("vf_eac3", "eac3"), ("vf_ac3", "ac3")):
+        panel.add_audio_track_variant(vf, entry_id=entry_id, codec=codec, bitrate_kbps=640)
+    vf_ac3 = next(track for track in panel._track_table.current_tracks() if track.entry_id == "vf_ac3")
+    _independent(panel, monkeypatch, vf, vo, 100)
+    _independent(panel, monkeypatch, vf_ac3, vo, 300)
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", 80, .95, None)
+    panel.remove_audio_track_variant("vf_aac")
+    assert panel._sync_links["A"].reference_entry_id == "vf_eac3"
+    panel._apply_source_sync_offset("B", 500)
+    panel._propagate_sync({"B"})
+    panel.remove_audio_track_variant("vf_eac3")
+    assert panel._sync_links["A"].reference_entry_id == "vf_eac3"
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", -150, .95, None)
+    assert master.time_shift_ms == 350 and panel._sync_links["A"].reference_entry_id == "vf_eac3"
+
+
+def test_pitch_analysis_position_frozen_when_the_entered_offset_detaches(films, monkeypatch):
+    """VF recalée seule, sa variante AAC suit B ; A calée en Auto sur l'AAC, AAC retirée (le lien suit B) ;
+    B passe à +200, puis +600 saisi sur A : l'analyse en cours se rapporte à la position de B au
+    détachement (+200), jamais à celle de l'AAC au retrait (0) ; décision appliquée, décalage saisi gardé."""
+    panel, master, vf, vo, _subtitle, _logs = films
+    submitted, _targets = _capture_pitch_analyses(panel, monkeypatch)
+    _variant(panel, vf, "vf_aac")
+    _independent(panel, monkeypatch, vf, vo, 500)
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", 300, .95, _pal_auto(300))
+    panel.remove_audio_track_variant("vf_aac")
+    assert not panel._cadence_frozen_references
+    panel._apply_source_sync_offset("B", 200)
+    panel._propagate_sync({"B"})
+    master.time_shift_ms = 600
+    panel._track_table.time_shift_edited.emit(master)
+    assert "A" not in panel._sync_links
+    assert [round(position.segments[0].shift_ms) for position in panel._cadence_frozen_references.values()] == [200]
+    _run_pending(submitted)
+    assert panel._source_calibration("A").cadence_audio_method == "asetrate"
+    assert master.time_shift_ms == 600
