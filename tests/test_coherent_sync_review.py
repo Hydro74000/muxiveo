@@ -138,6 +138,7 @@ def _review_panel(choice, proposal=None):
         _on_audio_sync_done=lambda *args: calls["done"].append(args),
         _review_sync_proposal=lambda *args: calls["studio"].append(args),
         _log_sync_proposal_dropped=lambda _target: calls["log"].append(("INFO", "non appliquée")),
+        _discard_orphan_measure=lambda _entry_id, reference_id: reference_id,
     )
     calibration = SyncCalibration.linear(-5466)
     ranges = ((155998.0, 188000.0),)

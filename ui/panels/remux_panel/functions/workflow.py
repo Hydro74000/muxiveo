@@ -194,33 +194,43 @@ def _pending_cadence_payload(panel, tracks_by_id, source_index) -> list[dict]:
         if (entry is None or reference is None or relative is None
                 or entry.file_id not in source_index or reference.file_id not in source_index):
             continue
-        payload.append({
+        item = {
             "scope": "track" if scope.startswith("track:") else "source",
             "track": _track_key(entry, source_index[entry.file_id]),
             "reference_track": _track_key(reference, source_index[reference.file_id]),
             "calibration": relative.to_dict(),
-        })
+        }
+        frozen = panel._cadence_frozen_references.get(token)
+        if frozen is not None:
+            # Source détachée de sa référence retirée : position de la référence au retrait.
+            item["reference_calibration"] = frozen.to_dict()
+        payload.append(item)
     return payload
 
 
-def _restored_cadence_analyses(config, payload) -> list[tuple[str, str, SyncCalibration, str]]:
-    """Analyses de hauteur en cours à la sauvegarde : (piste, référence, synchro relative, portée)."""
+def _restored_cadence_analyses(
+    config, payload,
+) -> list[tuple[str, str, SyncCalibration, str, SyncCalibration | None]]:
+    """Analyses de hauteur en cours à la sauvegarde : (piste, référence, synchro relative, portée,
+    position figée d'une référence retirée ou None)."""
     if not isinstance(payload, list):
         return []
     tracks_by_key = _session_tracks_by_key(config)
-    restored: list[tuple[str, str, SyncCalibration, str]] = []
+    restored: list[tuple[str, str, SyncCalibration, str, SyncCalibration | None]] = []
     for item in payload:
         try:
             target = _session_track(tracks_by_key, item["track"])
             reference = _session_track(tracks_by_key, item["reference_track"])
             relative = SyncCalibration.from_dict(item["calibration"])
-        except (KeyError, TypeError, ValueError):
+            frozen_payload = item.get("reference_calibration")
+            frozen = SyncCalibration.from_dict(frozen_payload) if frozen_payload is not None else None
+        except (AttributeError, KeyError, TypeError, ValueError):
             continue
         if target is not None and reference is not None:
             # Sauvegarde sans portée : déduite à la reprise de l'état de la piste (« »).
             scope = str(item.get("scope") or "")
             restored.append((target.entry_id, reference.entry_id, relative,
-                             scope if scope in ("track", "source") else ""))
+                             scope if scope in ("track", "source") else "", frozen))
     return restored
 
 

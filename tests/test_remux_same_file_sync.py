@@ -2164,7 +2164,8 @@ def test_saved_source_analysis_keeps_its_scope_when_its_track_is_realigned(films
     assert len(source_pending) == 1 and source_pending[0]["track"]["id"] == vf.mkv_tid
     panel._cadence_pending.clear()
     submitted.clear()
-    panel._restored_cadence_analyses = [(vf.entry_id, master.entry_id, panel._sync_links["B"].relative, "source")]
+    panel._restored_cadence_analyses = [(vf.entry_id, master.entry_id, panel._sync_links["B"].relative,
+                                         "source", None)]
     panel._resume_cadence_analyses()
     assert any(scope == "B" for _e, _r, scope in panel._cadence_pending.values())
 
@@ -2182,7 +2183,7 @@ def test_resume_infers_the_scope_of_an_analysis_saved_without_it(films, monkeypa
     relative = panel._track_sync_links[vo.entry_id].relative
     panel._cadence_pending.clear()
     submitted.clear()
-    panel._restored_cadence_analyses = [(vo.entry_id, vf.entry_id, relative, "")]
+    panel._restored_cadence_analyses = [(vo.entry_id, vf.entry_id, relative, "", None)]
     panel._resume_cadence_analyses()
     scopes = [scope for _e, _r, scope in panel._cadence_pending.values()]
     assert scopes == [f"track:{vo.entry_id}"] and len(submitted) == 1
@@ -2223,7 +2224,7 @@ def test_resume_infers_a_source_scope_from_the_saved_reference(films, monkeypatc
     _studio(panel, monkeypatch, vf, vo, 50)
     panel._cadence_pending.clear()
     submitted.clear()
-    panel._restored_cadence_analyses = [(vf.entry_id, master.entry_id, relative, "")]
+    panel._restored_cadence_analyses = [(vf.entry_id, master.entry_id, relative, "", None)]
     panel._resume_cadence_analyses()
     pending = list(panel._cadence_pending.values())
     assert [(entry_id, scope) for entry_id, _r, scope in pending if scope == "B"] == [(vf.entry_id, "B")]
@@ -2257,7 +2258,7 @@ def test_resume_infers_a_track_scope_for_a_same_file_reference_after_detaching(f
     assert not panel._track_calibration(vo).cadence_method_undecided  # vitesses annulées
     panel._cadence_pending.clear()
     submitted.clear()
-    panel._restored_cadence_analyses = [(vo.entry_id, vf.entry_id, relative, "")]
+    panel._restored_cadence_analyses = [(vo.entry_id, vf.entry_id, relative, "", None)]
     panel._resume_cadence_analyses()
     scopes = [scope for _e, _r, scope in panel._cadence_pending.values()]
     assert scopes == [f"track:{vo.entry_id}"]
@@ -2416,7 +2417,7 @@ def test_resumed_source_analysis_keeps_the_saved_measured_track(qt_app, tmp_path
     relative = SyncCalibration((SyncSegment(0, 300.0),),
                                cadence_mismatch=detect_cadence_from_metadata("25/1", "24000/1001"),
                                cadence_audio_method="auto")
-    panel._restored_cadence_analyses = [(c_vo.entry_id, b_vo.entry_id, relative, "source")]
+    panel._restored_cadence_analyses = [(c_vo.entry_id, b_vo.entry_id, relative, "source", None)]
     panel._resume_cadence_analyses()
     assert [(entry_id, scope) for entry_id, _r, scope in panel._cadence_pending.values()] == [(c_vo.entry_id, "C")]
     panel.close()
@@ -2506,7 +2507,7 @@ def test_cancelled_measured_track_is_measured_again_on_resume(qt_app, tmp_path, 
         pending = workflow_functions._session_job(panel)["_muxiveo_session"]["pending_cadence_analyses"]
         captured["saved"] = [(item["scope"], item["track"]["id"]) for item in pending]
         captured["restored"] = [
-            (c_vo.entry_id, reference_id, panel._cadence_relatives[token], "source")
+            (c_vo.entry_id, reference_id, panel._cadence_relatives[token], "source", None)
             for token, (_e, reference_id, _s) in panel._cadence_pending.items()]
 
     panel, _c_vf, c_vo, _logs, _measured = _per_track_offsets_source(
@@ -2935,3 +2936,49 @@ def test_ass_tags_written_as_libass_reads_them_are_retimed(text, expected):
     """Argument entre parenthèses (« \\kt(50) ») ou espace avant « ( » (« \\move (…) ») : libass les lit comme
     la forme usuelle (vérifié au pixel), recalés de même."""
     assert _ass_pieces(text)[1] == expected
+
+
+# --- Relecture Codex (fd7c754). ---
+
+
+def test_detached_source_keeps_its_pitch_analysis_on_the_frozen_reference(films, monkeypatch):
+    """A calée en Auto (+300, conversion PAL) sur une variante AAC de la VF décalée seule (+500) ; AAC
+    retirée pendant l'analyse : A détachée garde sa synchro, l'analyse continue sur le flux de la VF et
+    sa décision (asetrate) est appliquée face à la position de l'AAC au retrait (jamais celle de la VF) ;
+    session : position figée sauvegardée avec l'analyse."""
+    panel, master, vf, vo, _subtitle, _logs = films
+    submitted, _targets = _capture_pitch_analyses(panel, monkeypatch)
+    vf_aac = _variant(panel, vf, "vf_aac")
+    _independent(panel, monkeypatch, vf_aac, vo, 500)
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", 300, .95, _pal_auto(300))
+    assert [(r, s) for _e, r, s in panel._cadence_pending.values()] == [("vf_aac", "A")]
+    before = panel._source_calibration("A")
+    panel.remove_audio_track_variant("vf_aac")
+    assert "A" not in panel._sync_links
+    assert [(r, s) for _e, r, s in panel._cadence_pending.values()] == [(vf.entry_id, "A")]
+    pending = workflow_functions._session_job(panel)["_muxiveo_session"]["pending_cadence_analyses"]
+    assert [round(item["reference_calibration"]["segments"][0]["shift_ms"]) for item in pending] == [500]
+    _run_pending(submitted)
+    after = panel._source_calibration("A")
+    assert after.cadence_audio_method == "asetrate"
+    assert after.segments == before.segments
+
+
+def test_measure_returning_after_its_reference_was_removed(films, monkeypatch):
+    """A calée (−120) sur une variante AAC de la VF (B à +300) ; mesure approfondie en cours, AAC retirée :
+    le résultat, qui cite l'AAC, est rapporté à la VF (même flux, même position, lien de A) ; une mesure
+    dont la référence n'a plus d'équivalente est écartée, synchro inchangée."""
+    panel, master, vf, _vo, _subtitle, logs = films
+    panel._apply_source_sync_offset("B", 300)
+    panel._propagate_sync({"B"})
+    _variant(panel, vf, "vf_aac")
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", -120, .95, None)
+    assert master.time_shift_ms == 180
+    panel.remove_audio_track_variant("vf_aac")
+    assert panel._sync_links["A"].reference_entry_id == vf.entry_id
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", -120, .95, None)
+    assert master.time_shift_ms == 180 and panel._sync_links["A"].reference_entry_id == vf.entry_id
+    panel._on_audio_sync_done(master.entry_id, "absent", -400, .95, None)
+    assert master.time_shift_ms == 180 and panel._sync_links["A"].reference_entry_id == vf.entry_id
+    assert any(level == "WARN" and ("retirée pendant l'analyse" in text or "removed during" in text)
+               for level, text in logs)

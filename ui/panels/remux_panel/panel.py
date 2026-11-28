@@ -257,7 +257,12 @@ class RemuxPanel(QWidget):
         # Synchro relative de chaque analyse de hauteur en cours (jeton → calibration), et analyses
         # sauvegardées à reprendre (restauration de session) : (piste, référence, calibration).
         self._cadence_relatives: dict[object, SyncCalibration] = {}
-        self._restored_cadence_analyses: list[tuple[str, str, SyncCalibration, str]] = []
+        # Analyse d'une source détachée de sa référence retirée : position de la référence au retrait.
+        self._cadence_frozen_references: dict[object, SyncCalibration] = {}
+        # Références retirées (variantes) : pistes équivalentes, pour les mesures encore en cours.
+        self._removed_reference_equivalents: dict[str, list[str]] = {}
+        self._restored_cadence_analyses: list[
+            tuple[str, str, SyncCalibration, str, SyncCalibration | None]] = []
         # Dernière synchro audio automatique : piste → (référence, validée par la vérification rapide).
         self._audio_sync_results: dict[str, tuple[str, bool]] = {}
         self._chapter_sync_cancelled_source_ids: set[str] = set()
@@ -1332,10 +1337,12 @@ class RemuxPanel(QWidget):
         self._track_sync_links.clear()
         self._last_reference_ids.clear()
         self._source_reference_ids.clear()
+        self._removed_reference_equivalents.clear()
         self._audio_sync_results.clear()
         self._chapter_sync_cancelled_source_ids.clear()
         self._cadence_declined_source_ids.clear()
         self._drop_cadence_analyses()
+        self._cadence_frozen_references.clear()
         self._workflow_options.get("sync_calibrations", {}).clear()
         self._track_table.clear_all()
         for source in self._source_files:
@@ -2335,6 +2342,9 @@ class RemuxPanel(QWidget):
                                if same_applied_sync(self._track_calibration(track), self._track_calibration(gone))])
         }
         replacements = {entry_id: candidates[0].entry_id for entry_id, candidates in equivalents.items()}
+        for entry_id, candidates in equivalents.items():
+            # Mesure encore en cours face à elle : reprise sur la remplaçante à son retour.
+            self._removed_reference_equivalents[entry_id] = [track.entry_id for track in candidates]
         tracks_by_id = {track.entry_id: track for track in current}
 
         def substitute(reference_id: str, file_id: str) -> str | None:
@@ -2361,10 +2371,9 @@ class RemuxPanel(QWidget):
             if replacement is not None:
                 self._sync_links[file_id] = replace(link, reference_entry_id=replacement)
             elif link.reference_entry_id in equivalents or link.reference_entry_id in removed_own:
-                # Aucune équivalente hors boucle : lien abandonné comme sans remplaçante.
+                # Aucune équivalente hors boucle : lien abandonné comme sans remplaçante (son analyse de
+                # hauteur continue, référence figée à sa position au retrait).
                 del self._sync_links[file_id]
-                if link.reference_entry_id in equivalents:
-                    self._forget_source_analyses(file_id)
                 self.log_message.emit("INFO", translate_text(
                     "Piste de référence de « {source} » retirée : sa synchro est conservée, "
                     "elle ne suit plus sa référence.",
@@ -2384,9 +2393,15 @@ class RemuxPanel(QWidget):
         dropped = False
         for token, (analysed_id, reference_id, scope) in list(self._cadence_pending.items()):
             if reference_id in equivalents:
-                # Analyse d'une source : la remplaçante de son lien (aucune : lien et analyse abandonnés).
+                # Analyse d'une source : la remplaçante de son lien.
                 reference_id = (replacements[reference_id] if scope.startswith("track:")
                                 else substitute(reference_id, scope) or reference_id)
+            if (reference_id in removed_ids and not scope.startswith("track:")
+                    and (stream := same_stream(removed[reference_id]))):
+                # Source détachée de sa référence retirée (lien abandonné) : sa méthode reste à trancher,
+                # appliquée face à la position de la référence au retrait ; le même flux porte l'analyse.
+                self._cadence_frozen_references[token] = self._track_calibration(removed[reference_id])
+                reference_id = stream[0].entry_id
             # Analyse d'une source lancée depuis une piste retirée : elle vaut encore pour la source.
             if reference_id in removed_ids or (scope.startswith("track:") and analysed_id in removed_ids):
                 del self._cadence_pending[token]
@@ -2891,6 +2906,7 @@ class RemuxPanel(QWidget):
         self._chapter_sync_cancelled_source_ids.clear()
         self._cadence_declined_source_ids.clear()
         self._drop_cadence_analyses()
+        self._cadence_frozen_references.clear()
         if "sync_calibrations" in self._workflow_options:
             self._workflow_options["sync_calibrations"].clear()
         self._sync_entry_calibrations()
@@ -3086,6 +3102,30 @@ class RemuxPanel(QWidget):
 
         self._executor.submit(_task)
 
+    def _measured_reference_id(self, entry_id: str, reference_entry_id: str) -> str | None:
+        """Référence d'une mesure terminée. Retirée pendant l'analyse (variante) : sa première équivalente
+        encore chargée dont la position ne découle pas de la source mesurée (celle que suit son lien) ;
+        None : aucune, la mesure (relative à elle) n'a plus de position à laquelle se rapporter."""
+        tracks = {track.entry_id: track for track in self._track_table.current_tracks()}
+        if not reference_entry_id or reference_entry_id in tracks:
+            return reference_entry_id
+        target = tracks.get(entry_id)
+        for candidate_id in self._removed_reference_equivalents.get(reference_entry_id, []):
+            candidate = tracks.get(candidate_id)
+            if candidate is not None and (target is None or candidate.file_id == target.file_id
+                                          or not self._track_depends_on(candidate, target.file_id)):
+                return candidate_id
+        return None
+
+    def _discard_orphan_measure(self, entry_id: str, reference_entry_id: str) -> str | None:
+        """Référence de la mesure (`_measured_reference_id`) ; aucune : résultat écarté, journalisé."""
+        reference_id = self._measured_reference_id(entry_id, reference_entry_id)
+        if reference_id is None:
+            self.log_message.emit("WARN", translate_text(
+                "Piste de référence retirée pendant l'analyse : résultat écarté, synchro inchangée.",
+            ))
+        return reference_id
+
     def _apply_measured_sync(self, entry_id: str, reference_entry_id: str, offset_ms: int, calibration: object):
         """Préambule commun des synchros mesurées (audio, sous-titres).
 
@@ -3117,6 +3157,11 @@ class RemuxPanel(QWidget):
         confidence: float,
         calibration: object = None,
     ) -> None:
+        resolved_reference = self._discard_orphan_measure(entry_id, reference_entry_id)
+        if resolved_reference is None:
+            self.audio_sync_finished.emit(False, {"entry_id": entry_id})
+            return
+        reference_entry_id = resolved_reference
         try:
             rejoined = entry_id in self._own_sync_entry_ids
             if rejoined:
@@ -3296,6 +3341,11 @@ class RemuxPanel(QWidget):
                               calibration: SyncCalibration, ranges_ms, proposal=None) -> None:
         """Synchro cohérente en partie non vérifiée, ou tirée des seules mesures ponctuelles :
         proposée à l'utilisateur, jamais abandonnée d'office."""
+        resolved_reference = self._discard_orphan_measure(entry_id, reference_entry_id)
+        if resolved_reference is None:
+            self.audio_sync_finished.emit(False, {"entry_id": entry_id})
+            return
+        reference_entry_id = resolved_reference
         ranges_ms = tuple(ranges_ms)
         zones = format_sync_ranges(ranges_ms)
         tracks_by_id = {track.entry_id: track for track in self._track_table.current_tracks()}
@@ -3522,6 +3572,11 @@ class RemuxPanel(QWidget):
         confidence: float,
         calibration: object = None,
     ) -> None:
+        resolved_reference = self._discard_orphan_measure(entry_id, reference_entry_id)
+        if resolved_reference is None:
+            self.subtitle_sync_finished.emit(False, {"entry_id": entry_id})
+            return
+        reference_entry_id = resolved_reference
         try:
             tracks_by_id = {track.entry_id: track for track in self._track_table.current_tracks()}
             target = tracks_by_id.get(entry_id)
@@ -3704,10 +3759,12 @@ class RemuxPanel(QWidget):
 
     def _schedule_cadence_method(self, entry: TrackEntry, reference_entry: TrackEntry | None,
                                  relative: SyncCalibration | None = None, *,
-                                 measured: TrackEntry | None = None) -> bool:
+                                 measured: TrackEntry | None = None,
+                                 frozen_reference: SyncCalibration | None = None) -> bool:
         """Méthode « auto » restée non tranchée (studio validé avant son analyse) : hauteur analysée
         en arrière-plan sur la synchro face à la référence ; résultat périmé → analyse relancée.
         `measured` : piste à analyser imposée (reprise de session : celle mesurée à la sauvegarde).
+        `frozen_reference` : position de la référence retirée d'une source détachée (reprise de session).
 
         Retourne vrai si une analyse est lancée.
         """
@@ -3746,6 +3803,8 @@ class RemuxPanel(QWidget):
         self._cadence_pending[token] = (entry_id, reference_entry_id, scope)
         # Synchro relative analysée : sauvegardée en session (une synchro détachée ne la redonne pas).
         self._cadence_relatives[token] = relative
+        if frozen_reference is not None:
+            self._cadence_frozen_references[token] = frozen_reference
         self.ready_changed.emit(self._has_ready_files())
 
         def _task() -> None:
@@ -3779,7 +3838,7 @@ class RemuxPanel(QWidget):
         # Analyses en cours à la sauvegarde : reprises sur leur synchro relative (conversions annulées
         # entre elles comprises).
         restored, self._restored_cadence_analyses = self._restored_cadence_analyses, []
-        for entry_id, reference_id, relative, scope in restored:
+        for entry_id, reference_id, relative, scope, frozen_reference in restored:
             entry, reference = by_id.get(entry_id), by_id.get(reference_id)
             if entry is not None and not scope:
                 # Portée absente (sauvegarde antérieure), déduite de la référence sauvegardée : une
@@ -3804,7 +3863,8 @@ class RemuxPanel(QWidget):
                 if not self._track_inherits_source_sync(entry):
                     entry = self._source_audio_track(entry.file_id)
             if entry is not None and reference is not None:
-                self._schedule_cadence_method(entry, reference, relative, measured=measured)
+                self._schedule_cadence_method(entry, reference, relative, measured=measured,
+                                              frozen_reference=frozen_reference)
         for entry_id, track_link in list(self._track_sync_links.items()):
             # Recalage dans le fichier à méthode « auto » non tranchée : analysé à nouveau (sauf analyse
             # sauvegardée déjà reprise ci-dessus).
@@ -3864,6 +3924,7 @@ class RemuxPanel(QWidget):
                                     before: SyncCalibration, resolved: SyncCalibration,
                                     token: object) -> None:
         # Jeton retiré (piste ou référence retirée, synchros annulées, analyse remplacée) : périmé.
+        frozen_reference = self._cadence_frozen_references.pop(token, None)
         pending = self._cadence_pending.pop(token, None)
         if pending is None:
             return
@@ -3875,7 +3936,8 @@ class RemuxPanel(QWidget):
             if scope.startswith("track:"):
                 self._apply_resolved_track_cadence(analysed_id, reference_id, before, resolved)
             else:
-                self._apply_resolved_cadence_method(scope, reference_id, before, resolved, analysed_id)
+                self._apply_resolved_cadence_method(scope, reference_id, before, resolved, analysed_id,
+                                                    frozen_reference=frozen_reference)
         finally:
             self.ready_changed.emit(self._has_ready_files())
             # Analyse retirée des analyses en cours : la session sauvegardée ne doit plus la reprendre,
@@ -3885,9 +3947,10 @@ class RemuxPanel(QWidget):
 
     def _apply_resolved_cadence_method(self, file_id: str, reference_entry_id: str,
                                        before: SyncCalibration, resolved: SyncCalibration,
-                                       analysed_entry_id: str = "") -> None:
+                                       analysed_entry_id: str = "", *,
+                                       frozen_reference: SyncCalibration | None = None) -> None:
         """Méthode « auto » de la synchro de la source `file_id` tranchée (analyse faite sur la piste
-        `analysed_entry_id`)."""
+        `analysed_entry_id` ; `frozen_reference` : position de sa référence retirée)."""
         tracks = {track.entry_id: track for track in self._track_table.current_tracks()}
         reference = tracks.get(reference_entry_id)
         if reference is None or self._find_source(file_id) is None:
@@ -3897,7 +3960,8 @@ class RemuxPanel(QWidget):
             # Synchro désormais faite face à une autre référence : cette analyse ne la concerne plus.
             return
         if link is None:
-            self._apply_detached_source_cadence(file_id, reference, before, resolved, analysed_entry_id)
+            self._apply_detached_source_cadence(file_id, reference, before, resolved, analysed_entry_id,
+                                                frozen_reference=frozen_reference)
             return
         current = link.relative
         if not current.cadence_method_undecided:
@@ -3989,10 +4053,12 @@ class RemuxPanel(QWidget):
 
     def _apply_detached_source_cadence(self, file_id: str, reference: TrackEntry,
                                        before: SyncCalibration, resolved: SyncCalibration,
-                                       analysed_entry_id: str = "") -> None:
-        """Méthode « auto » d'une source détachée de sa référence pendant l'analyse (décalage saisi) :
-        synchro relative tranchée recomposée avec la position de la référence, au décalage actuel de la
-        source. Ignorée si une méthode a été choisie entre-temps."""
+                                       analysed_entry_id: str = "", *,
+                                       frozen_reference: SyncCalibration | None = None) -> None:
+        """Méthode « auto » d'une source détachée de sa référence pendant l'analyse (décalage saisi,
+        référence retirée) : synchro relative tranchée recomposée avec la position de la référence (celle
+        au retrait, `frozen_reference`, pour une référence retirée), au décalage actuel de la source.
+        Ignorée si une méthode a été choisie entre-temps."""
         applied = self._source_calibration(file_id)
         if self._cadence_method_chosen(applied) or not before.cadence_method_undecided:
             return
@@ -4009,9 +4075,9 @@ class RemuxPanel(QWidget):
                     and self._track_inherits_source_sync(analysed) else self._source_audio_track(file_id))
             if kept is not None:
                 applied = SyncCalibration.linear(int(kept.time_shift_ms or 0))
+        position = frozen_reference if frozen_reference is not None else self._track_calibration(reference)
         calibration = self._keep_frozen_segments(
-            compose_calibrations(self._decided_relative(resolved), self._track_calibration(reference)), applied,
-            before, resolved,
+            compose_calibrations(self._decided_relative(resolved), position), applied, before, resolved,
         )
         if kept is not None and effective_calibration(calibration) is None:
             # Décision sans conversion : les décalages par piste restent tels quels.
