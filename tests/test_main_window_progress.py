@@ -577,3 +577,19 @@ def test_parallel_encode_libvmaf_noise_kept_in_the_verbose_log(tmp_path) -> None
         {"kind": "encode_ffmpeg", "label": "ffmpeg-video-1", "event": "line", "line": line}, ensure_ascii=False))
     content = next((tmp_path / "logs").glob("Muxiveo-verbose-*.log")).read_text(encoding="utf-8")
     assert f"[TOOL] [ffmpeg-video-1] {line}" in content
+
+
+# --- Relecture Codex (e11aa03..47cfc68). ---
+
+
+@pytest.mark.parametrize("pointer", ["0x55d0c8a3c2c0", "000001f2a3b4c5d0"])
+def test_ffmpeg_diagnostic_citing_libvmaf_is_not_hidden(tmp_path, pointer) -> None:
+    """libx265 : un avertissement de FFmpeg citant libvmaf (option `libvmaf=1` inconnue) reste au journal ;
+    seul le bruit de libvmaf, sans préfixe FFmpeg, est masqué."""
+    dummy = _debug_routing_dummy(tmp_path)
+    dummy._encode_panel = SimpleNamespace(parse_progress_line=lambda _cfg, _line: None)
+    dummy._op_encode_config = SimpleNamespace(video=SimpleNamespace(codec="libx265"))
+    warning = f"[libx265 @ {pointer}] Unknown option: libvmaf."
+    dummy._on_op_progress(warning)
+    dummy.log_requested.emit.assert_called_once_with("INFO", f"[MEDIA] {warning}")
+    assert all(_is_libvmaf_noise(line) for line in _LIBVMAF_SPAM)

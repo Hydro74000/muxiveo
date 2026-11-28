@@ -1,6 +1,7 @@
 """Panneau Conteneur : recalage d'une piste face à une autre piste du même fichier (Synchro Studio)."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2416,10 +2417,7 @@ def test_resumed_source_analysis_keeps_the_saved_measured_track(qt_app, tmp_path
                                cadence_mismatch=detect_cadence_from_metadata("25/1", "24000/1001"),
                                cadence_audio_method="auto")
     panel._restored_cadence_analyses = [(c_vo.entry_id, b_vo.entry_id, relative, "source")]
-    print("DBG", b_vo.language, [t.language for t in panel._track_table.current_tracks() if t.file_id == "B"],
-          panel._audio_sync_measure_entry(c_vo, b_vo).language, panel._cadence_pending)
     panel._resume_cadence_analyses()
-    print("DBG2", panel._cadence_pending, c_vo.entry_id)
     assert [(entry_id, scope) for entry_id, _r, scope in panel._cadence_pending.values()] == [(c_vo.entry_id, "C")]
     panel.close()
 
@@ -2765,3 +2763,70 @@ def test_ass_fade_cut_by_a_junction_resumes_at_its_opacity():
     assert len(events) == 2
     assert "0:00:00.00,0:00:00.50" in events[0] and "\\fade(255,0,255,0,1000,10000,10000)" in events[0]
     assert "0:00:00.50,0:00:09.70" in events[1] and "\\fade(255,0,255,-800,200,9200,9200)" in events[1]
+
+
+# --- Relecture Codex (e11aa03..47cfc68). ---
+
+
+def test_removed_frozen_variant_never_repoints_a_link_into_a_loop(films, monkeypatch):
+    """B suit A (+300) ; variante AAC de la VF rendue indépendante à la même position (+300) ; A calée
+    dessus (−300). Variante retirée : la VF (même flux, même position) suit B, elle-même liée à A ; le
+    lien de A est abandonné (boucle), A garde sa synchro ; une nouvelle mesure de B ne fait rien dériver."""
+    from core.workflows.sync_links import dependency_order
+
+    panel, master, vf, vo, _subtitle, logs = films
+    panel._on_audio_sync_done(vf.entry_id, master.entry_id, 300, .95, None)
+    vf_aac = _variant(panel, vf, "vf_aac")
+    _independent(panel, monkeypatch, vf_aac, vo, 300)
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", -300, .95, None)
+    assert {file_id: link.reference_entry_id for file_id, link in panel._sync_links.items()} == {
+        "A": "vf_aac", "B": master.entry_id}
+    assert _shifts(master, vf, vo, vf_aac) == [0, 300, 300, 300]
+    panel.remove_audio_track_variant("vf_aac")
+    assert {file_id: link.reference_entry_id for file_id, link in panel._sync_links.items()} == {
+        "B": master.entry_id}
+    dependency_order(panel._sync_links)
+    assert any("ne suit plus sa référence" in text or "no longer follows" in text for _level, text in logs)
+    panel._on_audio_sync_done(vf.entry_id, master.entry_id, 300, .95, None)
+    assert _shifts(master, vf, vo) == [0, 300, 300]
+
+
+def test_deep_analysis_keeps_the_reference_of_a_removed_variant(films, monkeypatch):
+    """Synchro rapide de A sur une variante AAC de la VF, variante retirée : l'analyse approfondie reprend
+    la VF (même flux, même position) sans rouvrir le choix, vérification rapide conservée."""
+    panel, master, vf, _vo, _subtitle, _logs = films
+    _variant(panel, vf, "vf_aac")
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", 120, .95,
+                              replace(SyncCalibration.linear(120.0), quick_check=True))
+    assert panel._audio_sync_results[master.entry_id] == ("vf_aac", True)
+    panel.remove_audio_track_variant("vf_aac")
+    assert panel._last_audio_sync_reference(master) is vf
+    assert panel._audio_sync_results[master.entry_id] == (vf.entry_id, True)
+
+
+def _ass_pieces(text: str) -> list[str]:
+    """Événement de 0 à 2 s, 300 ms retirées à 0,5 s : textes des deux morceaux."""
+    from core.workflows.subtitle_sync import shift_text
+
+    ass = ("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+           f"Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{text}\n")
+    cut = SyncCalibration((SyncSegment(0, 0.0), SyncSegment(500, -300.0)))
+    events = [line for line in shift_text(ass, cut, suffix=".ass").splitlines() if line.startswith("Dialogue:")]
+    assert len(events) == 2 and "0:00:00.50,0:00:01.70" in events[1]
+    return [event.split(",", 9)[9] for event in events]
+
+
+def test_ass_karaoke_fill_cut_mid_syllable_resumes_where_it_was():
+    """Syllabe \\kf de 0,5 à 1,5 s coupée (second morceau au temps source 0,8 s) : durée gardée, départ
+    avancé par \\kt négatif ; libass rend le remplissage de l'original au même instant (vérifié au pixel)."""
+    first, second = _ass_pieces("{\\kf50}la {\\kf100}la {\\kf30}la")
+    assert first == "{\\kf50}la {\\kf100}la {\\kf30}la"
+    assert second == "{\\kf0}la {\\kt-30\\kf100}la {\\kf30}la"
+    assert _ass_pieces("{\\k50}la {\\ko100}la")[1] == "{\\k0}la {\\ko70}la"
+
+
+def test_ass_move_with_reversed_times_resumes_on_its_path():
+    """\\move(…,1000,0) : bornes remises dans l'ordre (libass, VSFilter) ; le morceau coupé à 0,8 s reprend
+    au point du trajet (x = 340), jamais à la position finale."""
+    second = _ass_pieces("{\\move(100,50,400,50,1000,0)}x")[1]
+    assert second == "{\\move(340,50,400,50,0,200)}x"

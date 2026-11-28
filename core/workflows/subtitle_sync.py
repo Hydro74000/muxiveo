@@ -80,8 +80,15 @@ def _retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, du
 
     def karaoke(match: re.Match) -> str:
         # Bornes cumulées étirées puis différences : aucune dérive d'arrondi syllabe après syllabe.
+        start_source = karaoke_source[0]
         karaoke_source[0] += float(match[2]) * 10
         end = round(max(0.0, karaoke_source[0] - elapsed_ms) * ratio / 10)
+        if match[1] in {"\\kf", "\\K"} and start_source < elapsed_ms < karaoke_source[0]:
+            # Remplissage progressif coupé : la syllabe garde sa durée et commence avant le morceau
+            # (\kt négatif, libass et VSFilter), le remplissage reprend où il en était.
+            begin = round((start_source - elapsed_ms) * ratio / 10)
+            karaoke_out[0] = end
+            return f"\\kt{begin}{match[1]}{end - begin}"
         value, karaoke_out[0] = end - karaoke_out[0], end
         return match[1] + str(value)
 
@@ -103,6 +110,7 @@ def _retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, du
         if name == "move" and len(args) in {4, 6} and all(value is not None for value in values):
             x1, y1, x2, y2 = (float(value or 0.0) for value in values[:4])
             t1, t2 = (float(values[4] or 0.0), float(values[5] or 0.0)) if len(args) == 6 else (0.0, 0.0)
+            t1, t2 = min(t1, t2), max(t1, t2)  # bornes inversées remises dans l'ordre (libass, VSFilter)
             if not t1 and not t2:
                 t1, t2 = 0.0, duration_ms  # mouvement sur tout l'événement
             if not split:

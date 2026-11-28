@@ -2343,6 +2343,10 @@ class RemuxPanel(QWidget):
             for key, reference_id in list(references.items()):
                 if reference_id in replacements:
                     references[key] = replacements[reference_id]
+        for entry_id, (reference_id, quick_check) in list(self._audio_sync_results.items()):
+            if reference_id in replacements:
+                # Analyse approfondie : reprend la remplaçante, vérification rapide comprise.
+                self._audio_sync_results[entry_id] = (replacements[reference_id], quick_check)
         dropped = False
         for token, (analysed_id, reference_id, scope) in list(self._cadence_pending.items()):
             reference_id = replacements.get(reference_id, reference_id)
@@ -2359,11 +2363,17 @@ class RemuxPanel(QWidget):
             self._cadence_pending[token] = (analysed_id, reference_id, scope)
         if dropped:
             self.ready_changed.emit(self._has_ready_files())
+        tracks_by_id = {track.entry_id: track for track in current}
         for file_id, link in list(self._sync_links.items()):
-            if link.reference_entry_id in replacements:
-                self._sync_links[file_id] = replace(link, reference_entry_id=replacements[link.reference_entry_id])
-            elif link.reference_entry_id in removed_own:
+            replacement = replacements.get(link.reference_entry_id)
+            if replacement is not None and not self._track_depends_on(tracks_by_id[replacement], file_id):
+                self._sync_links[file_id] = replace(link, reference_entry_id=replacement)
+            elif replacement is not None or link.reference_entry_id in removed_own:
+                # Remplaçante dont la position découle de cette source (elle suit sa source, la variante
+                # était figée) : le lien fermerait une boucle, abandonné comme sans remplaçante.
                 del self._sync_links[file_id]
+                if replacement is not None:
+                    self._forget_source_analyses(file_id)
                 self.log_message.emit("INFO", translate_text(
                     "Piste de référence de « {source} » retirée : sa synchro est conservée, "
                     "elle ne suit plus sa référence.",
