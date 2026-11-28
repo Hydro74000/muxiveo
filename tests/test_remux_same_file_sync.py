@@ -2782,7 +2782,12 @@ def test_removed_frozen_variant_never_repoints_a_link_into_a_loop(films, monkeyp
     assert {file_id: link.reference_entry_id for file_id, link in panel._sync_links.items()} == {
         "A": "vf_aac", "B": master.entry_id}
     assert _shifts(master, vf, vo, vf_aac) == [0, 300, 300, 300]
+    # Synchro automatique de A mémorisée (à 0 ms ici, elle ne l'est pas d'elle-même).
+    panel._auto_sync_entry_ids.add(master.entry_id)
+    panel._audio_sync_results[master.entry_id] = ("vf_aac", True)
     panel.remove_audio_track_variant("vf_aac")
+    # Analyse approfondie : la VF fermerait la boucle, référence à choisir (indication rapide gardée).
+    assert panel._audio_sync_results[master.entry_id] == ("", True)
     assert {file_id: link.reference_entry_id for file_id, link in panel._sync_links.items()} == {
         "B": master.entry_id}
     dependency_order(panel._sync_links)
@@ -2867,3 +2872,47 @@ def test_ass_move_with_non_positive_times_spans_the_event():
     """\\move(…,0,−500) : bornes nulles ou négatives = tout l'événement (libass, VSFilter) ; le morceau
     coupé à 0,8 s reprend au point du trajet (x = 220), vérifié au pixel avec libass."""
     assert _ass_pieces("{\\move(100,50,400,50,0,-500)}x")[1] == "{\\move(220,50,400,50,0,1200)}x"
+
+
+# --- Relecture Codex (23fa93d). ---
+
+
+def test_link_references_and_analyses_share_the_replacement_outside_the_loop(films, monkeypatch):
+    """B suit A (+300) ; A calée sur une variante AAC indépendante de la VF ; E-AC3 indépendante et VF à la
+    même position. AAC retirée : lien, références présélectionnées, analyse approfondie et analyse de
+    hauteur en cours passent tous à l'E-AC3 (la VF fermerait une boucle), jamais à la VF."""
+    panel, master, vf, vo, _subtitle, _logs = films
+    panel._on_audio_sync_done(vf.entry_id, master.entry_id, 300, .95, None)
+    vf_aac = _variant(panel, vf, "vf_aac")
+    panel.add_audio_track_variant(vf, entry_id="vf_eac3", codec="eac3", bitrate_kbps=640)
+    vf_eac3 = next(track for track in panel._track_table.current_tracks() if track.entry_id == "vf_eac3")
+    _independent(panel, monkeypatch, vf_aac, vo, 300)
+    _independent(panel, monkeypatch, vf_eac3, vo, 300)
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", -300, .95, None)
+    assert panel._source_reference_ids["A"] == "vf_aac"
+    # Synchro automatique de A mémorisée et analyse de hauteur en cours face à l'AAC.
+    panel._auto_sync_entry_ids.add(master.entry_id)
+    panel._audio_sync_results[master.entry_id] = ("vf_aac", True)
+    panel._last_reference_ids[master.entry_id] = "vf_aac"
+    token = object()
+    panel._cadence_pending[token] = (master.entry_id, "vf_aac", "A")
+    panel.remove_audio_track_variant("vf_aac")
+    assert panel._sync_links["A"].reference_entry_id == "vf_eac3"
+    assert panel._source_reference_ids["A"] == panel._last_reference_ids[master.entry_id] == "vf_eac3"
+    assert panel._audio_sync_results[master.entry_id] == ("vf_eac3", True)
+    assert panel._last_audio_sync_reference(master) is vf_eac3
+    assert panel._cadence_pending[token] == (master.entry_id, "vf_eac3", "A")
+
+
+@pytest.mark.parametrize("kt", ["\\kt 50", "\\kt+50"])
+def test_ass_karaoke_start_with_space_or_plus_is_retimed(kt):
+    """« \\kt 50 » et « \\kt+50 » valent \\kt50 pour libass et VSFilter (vérifié au pixel) : réécrits en
+    \\kt-30, jamais doublés d'un second \\kt."""
+    assert _ass_pieces(f"{{{kt}\\kf100}}MMMMMM")[1] == "{\\kt-30\\kf100}MMMMMM"
+    assert _ass_pieces("{\\k 50}la {\\kf +100}la")[1] == "{\\k0}la {\\kt-30\\kf100}la"
+
+
+def test_ass_tags_written_in_the_displayed_text_are_kept():
+    """Hors des blocs `{…}`, un « \\kt50 » ou « \\move(…) » est du texte affiché : jamais réécrit."""
+    second = _ass_pieces("{\\i1}Écrire \\kt50 et \\move(0,0,1,1,0,900){\\i0}")[1]
+    assert second == "{\\i1}Écrire \\kt50 et \\move(0,0,1,1,0,900){\\i0}"

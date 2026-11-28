@@ -2335,22 +2335,58 @@ class RemuxPanel(QWidget):
                                if same_applied_sync(self._track_calibration(track), self._track_calibration(gone))])
         }
         replacements = {entry_id: candidates[0].entry_id for entry_id, candidates in equivalents.items()}
+        tracks_by_id = {track.entry_id: track for track in current}
+
+        def substitute(reference_id: str, file_id: str) -> str | None:
+            """Remplaçante pour la source `file_id` : première équivalente dont la position n'en découle pas
+            (une piste qui suit sa source, la variante étant figée, fermerait une boucle) ; référence de son
+            propre fichier : la piste d'origine ; None : aucune."""
+            candidates = equivalents.get(reference_id, [])
+            if candidates and candidates[0].file_id == file_id:
+                return candidates[0].entry_id
+            return next((track.entry_id for track in candidates if not self._track_depends_on(track, file_id)), None)
+
+        def file_of(entry_id: str) -> str:
+            track = tracks_by_id.get(entry_id)
+            return track.file_id if track is not None else ""
+
         for entry_id, link in list(self._track_sync_links.items()):
             if entry_id in present and link.reference_entry_id in replacements:
                 del self._track_sync_links[entry_id]
             elif entry_id not in present or link.reference_entry_id not in present:
                 self._forget_track_link(entry_id)
-        for references in (self._source_reference_ids, self._last_reference_ids):
+        # Liens des sources d'abord : références et analyses reprennent ensuite la même remplaçante.
+        for file_id, link in list(self._sync_links.items()):
+            replacement = substitute(link.reference_entry_id, file_id)
+            if replacement is not None:
+                self._sync_links[file_id] = replace(link, reference_entry_id=replacement)
+            elif link.reference_entry_id in equivalents or link.reference_entry_id in removed_own:
+                # Aucune équivalente hors boucle : lien abandonné comme sans remplaçante.
+                del self._sync_links[file_id]
+                if link.reference_entry_id in equivalents:
+                    self._forget_source_analyses(file_id)
+                self.log_message.emit("INFO", translate_text(
+                    "Piste de référence de « {source} » retirée : sa synchro est conservée, "
+                    "elle ne suit plus sa référence.",
+                    source=self._source_label(file_id),
+                ))
+        for references, key_file in ((self._source_reference_ids, str), (self._last_reference_ids, file_of)):
             for key, reference_id in list(references.items()):
-                if reference_id in replacements:
-                    references[key] = replacements[reference_id]
+                if reference_id in equivalents:
+                    # Présélection : la remplaçante du lien, sinon la piste d'origine (même son).
+                    references[key] = substitute(reference_id, key_file(key)) or replacements[reference_id]
         for entry_id, (reference_id, quick_check) in list(self._audio_sync_results.items()):
-            if reference_id in replacements:
-                # Analyse approfondie : reprend la remplaçante, vérification rapide comprise.
-                self._audio_sync_results[entry_id] = (replacements[reference_id], quick_check)
+            if reference_id in equivalents:
+                # Analyse approfondie : reprend la remplaçante du lien, vérification rapide comprise ;
+                # aucune hors boucle : référence à choisir.
+                replacement = substitute(reference_id, file_of(entry_id)) or ""
+                self._audio_sync_results[entry_id] = (replacement, quick_check)
         dropped = False
         for token, (analysed_id, reference_id, scope) in list(self._cadence_pending.items()):
-            reference_id = replacements.get(reference_id, reference_id)
+            if reference_id in equivalents:
+                # Analyse d'une source : la remplaçante de son lien (aucune : lien et analyse abandonnés).
+                reference_id = (replacements[reference_id] if scope.startswith("track:")
+                                else substitute(reference_id, scope) or reference_id)
             # Analyse d'une source lancée depuis une piste retirée : elle vaut encore pour la source.
             if reference_id in removed_ids or (scope.startswith("track:") and analysed_id in removed_ids):
                 del self._cadence_pending[token]
@@ -2364,24 +2400,6 @@ class RemuxPanel(QWidget):
             self._cadence_pending[token] = (analysed_id, reference_id, scope)
         if dropped:
             self.ready_changed.emit(self._has_ready_files())
-        for file_id, link in list(self._sync_links.items()):
-            candidates = equivalents.get(link.reference_entry_id, [])
-            # Première équivalente dont la position ne découle pas de cette source : une piste qui suit
-            # sa source (la variante était figée) fermerait une boucle.
-            replacement = next((track.entry_id for track in candidates
-                                if not self._track_depends_on(track, file_id)), None)
-            if replacement is not None:
-                self._sync_links[file_id] = replace(link, reference_entry_id=replacement)
-            elif candidates or link.reference_entry_id in removed_own:
-                # Aucune équivalente hors boucle : lien abandonné comme sans remplaçante.
-                del self._sync_links[file_id]
-                if candidates:
-                    self._forget_source_analyses(file_id)
-                self.log_message.emit("INFO", translate_text(
-                    "Piste de référence de « {source} » retirée : sa synchro est conservée, "
-                    "elle ne suit plus sa référence.",
-                    source=self._source_label(file_id),
-                ))
         self._own_sync_entry_ids.intersection_update(present)
 
     def _follow_track_links(self, *, log: bool = True) -> set[str]:

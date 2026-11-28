@@ -27,7 +27,9 @@ def format_time(value: float, *, ass=False, vtt=False) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}{'.' if vtt else ','}{fraction:03d}"
 
 
-_ASS_KARAOKE = re.compile(r"\\(?:(kt)(-?\d+(?:\.\d+)?)|(kf|ko|k|K)(\d+(?:\.\d+)?))")
+# Argument lu comme libass / VSFilter : espaces et signe « + » admis.
+_ASS_KARAOKE = re.compile(r"\\(?:(kt)\s*([+-]?\d+(?:\.\d+)?)|(kf|ko|k|K)\s*(\+?\d+(?:\.\d+)?))")
+_ASS_OVERRIDE_BLOCK = re.compile(r"\{[^}]*\}")
 _ASS_TIMED_TAG = re.compile(r"\\(move|fade|fad|t)\(")
 
 
@@ -99,66 +101,71 @@ def _retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, du
         value, karaoke_out[0] = end - karaoke_out[0], end
         return tag + str(value)
 
-    text = _ASS_KARAOKE.sub(karaoke, text)
-    result: list[str] = []
-    position = 0
-    while (match := _ASS_TIMED_TAG.search(text, position)) is not None:
-        start = match.end()
-        depth, end = 1, start
-        while end < len(text) and depth:
-            depth += text[end] == "("
-            depth -= text[end] == ")"
-            end += 1
-        if depth:
-            break  # parenthèse non fermée : balise laissée telle quelle
-        name, args = match[1], _split_args(text[start:end - 1])
-        values = [_float(arg) for arg in args]
-        replacement = None
-        if name == "move" and len(args) in {4, 6} and all(value is not None for value in values):
-            x1, y1, x2, y2 = (float(value or 0.0) for value in values[:4])
-            t1, t2 = (float(values[4] or 0.0), float(values[5] or 0.0)) if len(args) == 6 else (0.0, 0.0)
-            t1, t2 = min(t1, t2), max(t1, t2)  # bornes inversées remises dans l'ordre (libass, VSFilter)
-            if t2 <= 0:
-                t1, t2 = 0.0, duration_ms  # bornes nulles ou négatives : tout l'événement (libass, VSFilter)
-            if not split:
-                replacement = (f"\\move({','.join(args[:4])},{out(t1)},{out(t2)})" if len(args) == 6
-                               else text[match.start():end])
-            elif elapsed_ms >= t2:
-                replacement = f"\\pos({_number(x2)},{_number(y2)})"
-            elif elapsed_ms > t1:
-                k = (elapsed_ms - t1) / (t2 - t1)
-                replacement = (f"\\move({_number(x1 + (x2 - x1) * k)},{_number(y1 + (y2 - y1) * k)},"
-                               f"{_number(x2)},{_number(y2)},0,{out(t2)})")
-            else:
-                replacement = f"\\move({','.join(args[:4])},{out(t1)},{out(t2)})"
-        elif name == "fad" and len(args) == 2 and None not in values:
-            fade_in, fade_out = float(values[0] or 0.0), float(values[1] or 0.0)
-            if split:
-                # Opacité de l'événement d'origine à chaque instant du morceau (\fade, temps négatifs avant
-                # son début) : fondu coupé repris où il en était, fondu de sortie là où l'original le jouait.
-                replacement = (f"\\fade(255,0,255,{out(0.0)},{out(fade_in)},"
-                               f"{out(duration_ms - fade_out)},{out(duration_ms)})")
-            else:
-                replacement = f"\\fad({round(fade_in * ratio)},{round(fade_out * ratio)})"
-        elif name == "fade" and len(args) == 7 and None not in values:
-            times = ",".join(str(out(float(value or 0.0))) for value in values[3:])
-            replacement = f"\\fade({','.join(args[:3])},{times})"
-        elif name == "t":
-            timed = len(args) >= 3 and values[0] is not None and values[1] is not None
-            if timed or split:
-                t1, t2 = (float(values[0] or 0.0), float(values[1] or 0.0)) if timed else (0.0, duration_ms)
-                if not t2:
-                    t2 = duration_ms  # fin 0 : jusqu'à la fin de l'événement (libass, VSFilter)
-                rest = args[2:] if timed else args
-                o1, o2 = out(t1), out(t2)
-                if o2 <= 0:
-                    # Transformation déjà achevée : jamais une fin à 0, qui la rejouerait sur le morceau.
-                    o1, o2 = -2, -1
-                replacement = f"\\t({o1},{o2},{','.join(rest)})"
-        result.append(text[position:match.start()] + (replacement or text[match.start():end]))
-        position = end
-    result.append(text[position:])
-    return "".join(result)
+    def retime_block(block: str) -> str:
+        """Balises d'un bloc `{…}` ; karaoké cumulé d'un bloc à l'autre."""
+        block = _ASS_KARAOKE.sub(karaoke, block)
+        result: list[str] = []
+        position = 0
+        while (match := _ASS_TIMED_TAG.search(block, position)) is not None:
+            start = match.end()
+            depth, end = 1, start
+            while end < len(block) and depth:
+                depth += block[end] == "("
+                depth -= block[end] == ")"
+                end += 1
+            if depth:
+                break  # parenthèse non fermée : balise laissée telle quelle
+            name, args = match[1], _split_args(block[start:end - 1])
+            values = [_float(arg) for arg in args]
+            replacement = None
+            if name == "move" and len(args) in {4, 6} and all(value is not None for value in values):
+                x1, y1, x2, y2 = (float(value or 0.0) for value in values[:4])
+                t1, t2 = (float(values[4] or 0.0), float(values[5] or 0.0)) if len(args) == 6 else (0.0, 0.0)
+                t1, t2 = min(t1, t2), max(t1, t2)  # bornes inversées remises dans l'ordre (libass, VSFilter)
+                if t2 <= 0:
+                    t1, t2 = 0.0, duration_ms  # bornes nulles ou négatives : tout l'événement (libass, VSFilter)
+                if not split:
+                    replacement = (f"\\move({','.join(args[:4])},{out(t1)},{out(t2)})" if len(args) == 6
+                                   else block[match.start():end])
+                elif elapsed_ms >= t2:
+                    replacement = f"\\pos({_number(x2)},{_number(y2)})"
+                elif elapsed_ms > t1:
+                    k = (elapsed_ms - t1) / (t2 - t1)
+                    replacement = (f"\\move({_number(x1 + (x2 - x1) * k)},{_number(y1 + (y2 - y1) * k)},"
+                                   f"{_number(x2)},{_number(y2)},0,{out(t2)})")
+                else:
+                    replacement = f"\\move({','.join(args[:4])},{out(t1)},{out(t2)})"
+            elif name == "fad" and len(args) == 2 and None not in values:
+                fade_in, fade_out = float(values[0] or 0.0), float(values[1] or 0.0)
+                if split:
+                    # Opacité de l'événement d'origine à chaque instant du morceau (\fade, temps négatifs avant
+                    # son début) : fondu coupé repris où il en était, fondu de sortie là où l'original le jouait.
+                    replacement = (f"\\fade(255,0,255,{out(0.0)},{out(fade_in)},"
+                                   f"{out(duration_ms - fade_out)},{out(duration_ms)})")
+                else:
+                    replacement = f"\\fad({round(fade_in * ratio)},{round(fade_out * ratio)})"
+            elif name == "fade" and len(args) == 7 and None not in values:
+                times = ",".join(str(out(float(value or 0.0))) for value in values[3:])
+                replacement = f"\\fade({','.join(args[:3])},{times})"
+            elif name == "t":
+                timed = len(args) >= 3 and values[0] is not None and values[1] is not None
+                if timed or split:
+                    t1, t2 = (float(values[0] or 0.0), float(values[1] or 0.0)) if timed else (0.0, duration_ms)
+                    if not t2:
+                        t2 = duration_ms  # fin 0 : jusqu'à la fin de l'événement (libass, VSFilter)
+                    rest = args[2:] if timed else args
+                    o1, o2 = out(t1), out(t2)
+                    if o2 <= 0:
+                        # Transformation déjà achevée : jamais une fin à 0, qui la rejouerait sur le morceau.
+                        o1, o2 = -2, -1
+                    replacement = f"\\t({o1},{o2},{','.join(rest)})"
+            result.append(block[position:match.start()] + (replacement or block[match.start():end]))
+            position = end
+        result.append(block[position:])
+        return "".join(result)
+
+    # Balises seulement dans les blocs `{…}` : un « \kt50 » du texte affiché reste tel quel.
+    return _ASS_OVERRIDE_BLOCK.sub(lambda block: retime_block(block[0]), text)
 
 
 def shift_text(text: str, calibration: SyncCalibration, *, suffix=".srt") -> str:
