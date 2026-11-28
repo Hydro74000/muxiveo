@@ -2982,3 +2982,59 @@ def test_measure_returning_after_its_reference_was_removed(films, monkeypatch):
     assert master.time_shift_ms == 180 and panel._sync_links["A"].reference_entry_id == vf.entry_id
     assert any(level == "WARN" and ("retirée pendant l'analyse" in text or "removed during" in text)
                for level, text in logs)
+
+
+# --- Relecture Codex (41fe388). ---
+
+
+def test_measure_returning_never_picks_a_replacement_that_loops_once_rejoined(qt_app, tmp_path, monkeypatch):
+    """A : piste #2 indépendante (+200) ; B suit cette piste (+300 → +500) ; variantes AAC et E-AC3 de la VF
+    indépendantes à +500. Mesure de la piste #2 face à l'AAC, AAC retirée pendant l'analyse : la piste
+    rejoint A au retour, la VF (qui suit B, donc elle) fermerait une boucle ; l'E-AC3 la remplace, B garde
+    son lien."""
+    panel = RemuxPanel(AppConfig())
+    m1, m2 = _track(1, "audio", file_id="A"), _track(2, "audio", file_id="A", language="eng")
+    vf, vo = _track(1, "audio", file_id="B"), _track(2, "audio", file_id="B", language="eng")
+    _add_source(panel, tmp_path, "A", [m1, m2])
+    _add_source(panel, tmp_path, "B", [vf, vo])
+    panel._refresh_audio_sync_buttons()
+    panel._output_edit.setText(str(tmp_path / "output.mkv"))
+    try:
+        _independent(panel, monkeypatch, m2, m1, 200)
+        panel._on_audio_sync_done(vf.entry_id, m2.entry_id, 300, .95, None)
+        assert vf.time_shift_ms == 500
+        vf_aac = _variant(panel, vf, "vf_aac")
+        panel.add_audio_track_variant(vf, entry_id="vf_eac3", codec="eac3", bitrate_kbps=640)
+        vf_eac3 = next(track for track in panel._track_table.current_tracks() if track.entry_id == "vf_eac3")
+        _independent(panel, monkeypatch, vf_aac, vo, 500)
+        _independent(panel, monkeypatch, vf_eac3, vo, 500)
+        panel.remove_audio_track_variant("vf_aac")
+        panel._on_audio_sync_done(m2.entry_id, "vf_aac", -120, .95, None)
+        assert {file_id: link.reference_entry_id for file_id, link in panel._sync_links.items()} == {
+            "A": "vf_eac3", "B": m2.entry_id}
+        assert _shifts(m1, m2) == [380, 380]
+    finally:
+        panel.close()
+
+
+def test_measure_returning_follows_successive_replacements(films, monkeypatch):
+    """A suit une variante AAC indépendante (+300) ; mesure en cours, AAC retirée → E-AC3 (+300) ; E-AC3 et
+    VF passées à +500, E-AC3 retirée → VF. Le résultat, qui cite l'AAC, suit les remplacements jusqu'à la
+    VF : A à +350, jamais écarté."""
+    panel, master, vf, vo, _subtitle, _logs = films
+    vf_aac = _variant(panel, vf, "vf_aac")
+    panel.add_audio_track_variant(vf, entry_id="vf_eac3", codec="eac3", bitrate_kbps=640)
+    vf_eac3 = next(track for track in panel._track_table.current_tracks() if track.entry_id == "vf_eac3")
+    _independent(panel, monkeypatch, vf_aac, vo, 300)
+    _independent(panel, monkeypatch, vf_eac3, vo, 300)
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", 80, .95, None)
+    panel.remove_audio_track_variant("vf_aac")
+    assert panel._sync_links["A"].reference_entry_id == "vf_eac3"
+    vf_eac3.time_shift_ms = 500
+    panel._track_table.time_shift_edited.emit(vf_eac3)
+    panel._apply_source_sync_offset("B", 500)
+    panel._propagate_sync({"B"})
+    panel.remove_audio_track_variant("vf_eac3")
+    assert panel._sync_links["A"].reference_entry_id == vf.entry_id
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", -150, .95, None)
+    assert master.time_shift_ms == 350 and panel._sync_links["A"].reference_entry_id == vf.entry_id

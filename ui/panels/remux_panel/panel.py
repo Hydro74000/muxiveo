@@ -3103,17 +3103,27 @@ class RemuxPanel(QWidget):
         self._executor.submit(_task)
 
     def _measured_reference_id(self, entry_id: str, reference_entry_id: str) -> str | None:
-        """Référence d'une mesure terminée. Retirée pendant l'analyse (variante) : sa première équivalente
-        encore chargée dont la position ne découle pas de la source mesurée (celle que suit son lien) ;
-        None : aucune, la mesure (relative à elle) n'a plus de position à laquelle se rapporter."""
+        """Référence d'une mesure terminée. Retirée pendant l'analyse (variante) : première équivalente
+        encore chargée (remplacements successifs suivis) dont la position ne découle ni de la source
+        mesurée ni de la piste mesurée (une piste à synchro propre la rejoint) ; None : aucune, la mesure
+        (relative à elle) n'a plus de position à laquelle se rapporter."""
         tracks = {track.entry_id: track for track in self._track_table.current_tracks()}
         if not reference_entry_id or reference_entry_id in tracks:
             return reference_entry_id
         target = tracks.get(entry_id)
-        for candidate_id in self._removed_reference_equivalents.get(reference_entry_id, []):
+        queue = list(self._removed_reference_equivalents.get(reference_entry_id, []))
+        seen = {reference_entry_id}
+        while queue:
+            candidate_id = queue.pop(0)
+            if candidate_id in seen:
+                continue
+            seen.add(candidate_id)
             candidate = tracks.get(candidate_id)
-            if candidate is not None and (target is None or candidate.file_id == target.file_id
-                                          or not self._track_depends_on(candidate, target.file_id)):
+            if candidate is None:
+                # Remplaçante retirée à son tour : ses propres équivalentes.
+                queue.extend(self._removed_reference_equivalents.get(candidate_id, []))
+            elif (target is None or candidate.file_id == target.file_id
+                  or not self._track_depends_on(candidate, target.file_id, entry_id=target.entry_id)):
                 return candidate_id
         return None
 
