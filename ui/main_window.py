@@ -285,11 +285,12 @@ _LIBVMAF_NOISE_TEMPLATE = (
 # Diagnostic de FFmpeg (« [libx265 @ 0x…] Unknown option: libvmaf. ») : jamais du bruit, libvmaf écrit
 # ses messages sans ce préfixe.
 _FFMPEG_LOG_CONTEXT_RE = re.compile(r"^\[[^\]]+ @ (?:0x)?[0-9A-Fa-f]+\]")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # couleurs forcées (AV_LOG_FORCE_COLOR)
 
 
 def _is_libvmaf_noise(line: str) -> bool:
     """Bruit libvmaf de libx265, fragments de lignes déchirées compris (morceau court du message)."""
-    text = line.strip()
+    text = _ANSI_ESCAPE_RE.sub("", line).strip()
     if not text or _FFMPEG_LOG_CONTEXT_RE.match(text):
         return False
     return bool(_LIBVMAF_NOISE_RE.search(text)) or (len(text) <= 16 and text in _LIBVMAF_NOISE_TEMPLATE)

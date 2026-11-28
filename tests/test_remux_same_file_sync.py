@@ -2830,3 +2830,40 @@ def test_ass_move_with_reversed_times_resumes_on_its_path():
     au point du trajet (x = 340), jamais à la position finale."""
     second = _ass_pieces("{\\move(100,50,400,50,1000,0)}x")[1]
     assert second == "{\\move(340,50,400,50,0,200)}x"
+
+
+# --- Relecture Codex (9aef73a). ---
+
+
+def test_removed_variant_is_replaced_by_an_equivalent_outside_the_loop(films, monkeypatch):
+    """B suit A (+300) ; variantes AAC et E-AC3 de la VF indépendantes à la même position ; A calée sur
+    l'AAC. AAC retirée : la VF fermerait une boucle, l'E-AC3 (même flux, même position, indépendante)
+    la remplace ; A suit ensuite ses déplacements."""
+    panel, master, vf, vo, _subtitle, _logs = films
+    panel._on_audio_sync_done(vf.entry_id, master.entry_id, 300, .95, None)
+    vf_aac = _variant(panel, vf, "vf_aac")
+    panel.add_audio_track_variant(vf, entry_id="vf_eac3", codec="eac3", bitrate_kbps=640)
+    vf_eac3 = next(track for track in panel._track_table.current_tracks() if track.entry_id == "vf_eac3")
+    _independent(panel, monkeypatch, vf_aac, vo, 300)
+    _independent(panel, monkeypatch, vf_eac3, vo, 300)
+    panel._on_audio_sync_done(master.entry_id, "vf_aac", -300, .95, None)
+    panel.remove_audio_track_variant("vf_aac")
+    assert {file_id: link.reference_entry_id for file_id, link in panel._sync_links.items()} == {
+        "A": "vf_eac3", "B": master.entry_id}
+    vf_eac3.time_shift_ms = 400
+    panel._track_table.time_shift_edited.emit(vf_eac3)
+    assert master.time_shift_ms == 100
+
+
+def test_ass_karaoke_explicit_start_is_retimed():
+    """\\kt existant (début des syllabes) : compté dans la reprise et réécrit aux temps du morceau, jamais
+    doublé d'un second \\kt ; libass rend l'original au même instant (vérifié au pixel)."""
+    first, second = _ass_pieces("{\\kt50\\kf100}MMMMMM")
+    assert first == "{\\kt50\\kf100}MMMMMM"
+    assert second == "{\\kt-30\\kf100}MMMMMM"
+
+
+def test_ass_move_with_non_positive_times_spans_the_event():
+    """\\move(…,0,−500) : bornes nulles ou négatives = tout l'événement (libass, VSFilter) ; le morceau
+    coupé à 0,8 s reprend au point du trajet (x = 220), vérifié au pixel avec libass."""
+    assert _ass_pieces("{\\move(100,50,400,50,0,-500)}x")[1] == "{\\move(220,50,400,50,0,1200)}x"

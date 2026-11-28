@@ -27,7 +27,7 @@ def format_time(value: float, *, ass=False, vtt=False) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}{'.' if vtt else ','}{fraction:03d}"
 
 
-_ASS_KARAOKE = re.compile(r"(\\(?:kf|ko|k|K))(\d+(?:\.\d+)?)")
+_ASS_KARAOKE = re.compile(r"\\(?:(kt)(-?\d+(?:\.\d+)?)|(kf|ko|k|K)(\d+(?:\.\d+)?))")
 _ASS_TIMED_TAG = re.compile(r"\\(move|fade|fad|t)\(")
 
 
@@ -79,18 +79,25 @@ def _retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, du
     karaoke_out = [0]
 
     def karaoke(match: re.Match) -> str:
+        if match[1]:
+            # \kt : début des syllabes suivantes depuis le début de l'événement (libass, VSFilter).
+            karaoke_source[0] = float(match[2]) * 10
+            karaoke_out[0] = round((karaoke_source[0] - elapsed_ms) * ratio / 10)
+            return f"\\kt{karaoke_out[0]}"
         # Bornes cumulées étirées puis différences : aucune dérive d'arrondi syllabe après syllabe.
+        tag = "\\" + match[3]
         start_source = karaoke_source[0]
-        karaoke_source[0] += float(match[2]) * 10
+        karaoke_source[0] += float(match[4]) * 10
         end = round(max(0.0, karaoke_source[0] - elapsed_ms) * ratio / 10)
-        if match[1] in {"\\kf", "\\K"} and start_source < elapsed_ms < karaoke_source[0]:
+        if tag in {"\\kf", "\\K"} and start_source < elapsed_ms < karaoke_source[0]:
             # Remplissage progressif coupé : la syllabe garde sa durée et commence avant le morceau
-            # (\kt négatif, libass et VSFilter), le remplissage reprend où il en était.
+            # (\kt négatif), le remplissage reprend où il en était.
             begin = round((start_source - elapsed_ms) * ratio / 10)
+            restart = f"\\kt{begin}" if begin != karaoke_out[0] else ""
             karaoke_out[0] = end
-            return f"\\kt{begin}{match[1]}{end - begin}"
+            return f"{restart}{tag}{end - begin}"
         value, karaoke_out[0] = end - karaoke_out[0], end
-        return match[1] + str(value)
+        return tag + str(value)
 
     text = _ASS_KARAOKE.sub(karaoke, text)
     result: list[str] = []
@@ -111,8 +118,8 @@ def _retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, du
             x1, y1, x2, y2 = (float(value or 0.0) for value in values[:4])
             t1, t2 = (float(values[4] or 0.0), float(values[5] or 0.0)) if len(args) == 6 else (0.0, 0.0)
             t1, t2 = min(t1, t2), max(t1, t2)  # bornes inversées remises dans l'ordre (libass, VSFilter)
-            if not t1 and not t2:
-                t1, t2 = 0.0, duration_ms  # mouvement sur tout l'événement
+            if t2 <= 0:
+                t1, t2 = 0.0, duration_ms  # bornes nulles ou négatives : tout l'événement (libass, VSFilter)
             if not split:
                 replacement = (f"\\move({','.join(args[:4])},{out(t1)},{out(t2)})" if len(args) == 6
                                else text[match.start():end])

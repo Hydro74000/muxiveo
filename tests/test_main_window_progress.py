@@ -593,3 +593,11 @@ def test_ffmpeg_diagnostic_citing_libvmaf_is_not_hidden(tmp_path, pointer) -> No
     dummy._on_op_progress(warning)
     dummy.log_requested.emit.assert_called_once_with("INFO", f"[MEDIA] {warning}")
     assert all(_is_libvmaf_noise(line) for line in _LIBVMAF_SPAM)
+
+
+def test_coloured_ffmpeg_diagnostic_citing_libvmaf_is_not_hidden() -> None:
+    """Couleurs forcées (AV_LOG_FORCE_COLOR) : le préfixe FFmpeg reconnu malgré les séquences ANSI ;
+    le bruit libvmaf coloré reste reconnu."""
+    coloured = "\x1b[0;33m[libx265 @ 0x55d0c8a3c2c0] \x1b[0m\x1b[0;33mUnknown option: libvmaf.\n\x1b[0m"
+    assert not _is_libvmaf_noise(coloured)
+    assert _is_libvmaf_noise(f"\x1b[0;31m{_LIBVMAF_SPAM[-1]}\x1b[0m")

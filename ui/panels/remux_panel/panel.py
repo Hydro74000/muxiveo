@@ -2329,11 +2329,12 @@ class RemuxPanel(QWidget):
         # Référence retirée (variante) : une piste du même flux à la même position la remplace pour la
         # synchro des sources, les analyses en cours et les dernières références (le même son au même
         # endroit). Une piste recalée sur elle dans son fichier reste figée, son analyse continue.
-        replacements = {
-            entry_id: candidates[0].entry_id for entry_id, gone in removed.items()
+        equivalents = {
+            entry_id: candidates for entry_id, gone in removed.items()
             if (candidates := [track for track in same_stream(gone)
                                if same_applied_sync(self._track_calibration(track), self._track_calibration(gone))])
         }
+        replacements = {entry_id: candidates[0].entry_id for entry_id, candidates in equivalents.items()}
         for entry_id, link in list(self._track_sync_links.items()):
             if entry_id in present and link.reference_entry_id in replacements:
                 del self._track_sync_links[entry_id]
@@ -2363,16 +2364,18 @@ class RemuxPanel(QWidget):
             self._cadence_pending[token] = (analysed_id, reference_id, scope)
         if dropped:
             self.ready_changed.emit(self._has_ready_files())
-        tracks_by_id = {track.entry_id: track for track in current}
         for file_id, link in list(self._sync_links.items()):
-            replacement = replacements.get(link.reference_entry_id)
-            if replacement is not None and not self._track_depends_on(tracks_by_id[replacement], file_id):
+            candidates = equivalents.get(link.reference_entry_id, [])
+            # Première équivalente dont la position ne découle pas de cette source : une piste qui suit
+            # sa source (la variante était figée) fermerait une boucle.
+            replacement = next((track.entry_id for track in candidates
+                                if not self._track_depends_on(track, file_id)), None)
+            if replacement is not None:
                 self._sync_links[file_id] = replace(link, reference_entry_id=replacement)
-            elif replacement is not None or link.reference_entry_id in removed_own:
-                # Remplaçante dont la position découle de cette source (elle suit sa source, la variante
-                # était figée) : le lien fermerait une boucle, abandonné comme sans remplaçante.
+            elif candidates or link.reference_entry_id in removed_own:
+                # Aucune équivalente hors boucle : lien abandonné comme sans remplaçante.
                 del self._sync_links[file_id]
-                if replacement is not None:
+                if candidates:
                     self._forget_source_analyses(file_id)
                 self.log_message.emit("INFO", translate_text(
                     "Piste de référence de « {source} » retirée : sa synchro est conservée, "
