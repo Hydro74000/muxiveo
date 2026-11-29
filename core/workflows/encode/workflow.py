@@ -1255,7 +1255,7 @@ class EncodeWorkflow(QObject):
         _assemble_encode_output_native(
             config,
             video_artifacts=[
-                _NativeVideoArtifactRef(Path(intermediate), 0, int(video_offset_ms or 0)),
+                _NativeVideoArtifactRef(Path(intermediate), 0, int(video_offset_ms or 0), reencoded=True),
             ],
             validation_override=self._validation_override_for(config),
             resolved_subtitles=self._plan_resolved_subtitles(plan),
@@ -1300,7 +1300,7 @@ class EncodeWorkflow(QObject):
                     Path(prepared.path), int(spec.stream_index), int(spec.offset_ms or 0),
                 ))
             else:
-                refs.append(_NativeVideoArtifactRef(Path(prepared.path), 0, 0))
+                refs.append(_NativeVideoArtifactRef(Path(prepared.path), 0, 0, reencoded=True))
         _assemble_encode_output_native(
             config,
             video_artifacts=refs,
@@ -4590,7 +4590,7 @@ class EncodeWorkflow(QObject):
             commands = self._build_video_only_mkv_commands(
                 config, video, source, intermediate, offset_ms=video_offset_ms,
             )
-            video_artifacts = [_NativeVideoArtifactRef(intermediate)]
+            video_artifacts = [_NativeVideoArtifactRef(intermediate, reencoded=True)]
 
         def _task() -> None:
             try:

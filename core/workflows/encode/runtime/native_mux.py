@@ -45,6 +45,7 @@ from core.matroska.assembly import (
     assembly_output_contract,
     compile_assembly_plan,
 )
+from core.matroska.hevc.static_hdr import track_static_hdr
 from core.matroska.mux_plan import deterministic_source_identity
 from core.matroska.validation import MatroskaPacketValidation, validate_matroska_output
 from core.matroska.reader import MatroskaReader
@@ -83,6 +84,10 @@ class NativeVideoArtifactRef:
     path: Path
     track_index: int = 0
     offset_ms: int = 0
+    #: Piste produite par l'encodeur (jamais une copie) : le HDR10 statique de son flux (SEI MDCV / CLL)
+    #: est posé dans l'élément Colour de sortie, que l'encodeur n'écrit pas quand ses images arrivent
+    #: sans métadonnées (pipe y4m du moteur MVO, side data retirée).
+    reencoded: bool = False
 
 
 @dataclass(frozen=True)
@@ -678,6 +683,7 @@ def build_encode_assembly_plan(
             artifact_track_index=track_index,
             source_identity=_identity(ref.path),
             time_shift_ms=int(ref.offset_ms or 0),
+            static_hdr=track_static_hdr(artifact, track_index) if ref.reencoded else None,
         ))
 
     for audio_index, audio in enumerate(config.audio_tracks):
