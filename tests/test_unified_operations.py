@@ -342,6 +342,63 @@ def test_menu_keyboard_and_single_ready(qt_app):
     bar.close()
 
 
+def test_multiline_failure_keeps_the_bar_on_one_line(qt_app):
+    """Échec portant la sortie d'un outil : une ligne élidée, détail en info-bulle (la barre ne grandit pas)."""
+    from PySide6.QtGui import QTextDocument
+    from core.i18n import apply_translations, current_language, set_current_language
+
+    bar = OperationBar()
+    bar.resize(bar.minimumSizeHint().width() + 600, bar.sizeHint().height())  # indépendant de l'échelle d'interface
+    bar.show()
+    height = bar.sizeHint().height()
+    # chemin quelconque : jamais interprété comme du HTML (libellé ni info-bulle)
+    first = "Commande échouée (code -6) : /media/a<br><br><br>b<b>.mkv " + "/plugins/mvo-rife/muxiveo-rife --factor 5/2 " * 10
+    message = first + "\n" + "\n".join(f"progress in={i}" for i in range(40)) + "\nfree(): double free"
+    bar.set_operations([OperationState("media", 2, "Relancer", message.replace("\n", "\r\n", 1), True)], "media")
+    qt_app.processEvents()
+    label = bar.status_label
+    assert label.text() == message.replace("\n", "\r\n", 1)
+    assert bar.sizeHint().height() == height
+
+    def tooltip_plain(widget) -> str:
+        doc = QTextDocument()
+        doc.setHtml(widget.toolTip())
+        return doc.toPlainText()
+
+    assert len(message) < 2000 and tooltip_plain(label) == message == tooltip_plain(bar.run_button)
+    # accessibilité : nom et descriptions en texte brut complet (jamais la ligne élidée ni le balisage)
+    assert label.accessibleName() == label.accessibleDescription() == message
+    assert bar.run_button.accessibleDescription() == message
+
+    def fits() -> bool:
+        shown = label.displayed_text()
+        return shown.endswith("…") and label.fontMetrics().horizontalAdvance(shown) <= label.contentsRect().width()
+
+    assert fits()
+    # bouton actif plus long, barre de même largeur : élision recalculée sur la largeur du libellé
+    wide = label.width()
+    bar.set_operations([OperationState("media", 2, "Relancer l’opération avec un libellé de bouton très long", message, True)], "media")
+    qt_app.processEvents()
+    assert label.width() < wide and fits()
+    # écriture directe gardée au redimensionnement ; info-bulle bornée ; texte dynamique jamais retraduit
+    # (cache i18n du premier texte vu) : la barre est recalculée au changement de langue
+    label.setText("Configuration invalide.")
+    label.setToolTip("x" * 5000)
+    bounded = "x" * 1999 + "…"
+    assert tooltip_plain(label) == bounded
+    bar.resize(bar.width() - 100, bar.height())
+    previous = current_language()
+    try:
+        set_current_language("eng")
+        apply_translations(bar)
+    finally:
+        set_current_language(previous)
+    qt_app.processEvents()
+    assert label.text() == "Configuration invalide." and tooltip_plain(label) == bounded
+    assert label.accessibleName() == "Configuration invalide." and label.accessibleDescription() == bounded
+    bar.close()
+
+
 def test_failure_retry_and_stale_auxiliary_messages(window, tmp_path, qt_app):
     panel = ready_hybrid(window, tmp_path)
     window._on_studio_op_state("hybrid", "started", "Analyse")

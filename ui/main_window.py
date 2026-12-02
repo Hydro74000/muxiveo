@@ -2425,6 +2425,8 @@ class MainWindow(QMainWindow):
         install_qt_translations()
         apply_translations(self)
         self._sidebar._refresh_support_button()
+        # statut de la barre d'opération (texte dynamique, hors apply_translations) recalculé dans la langue
+        self._request_operation_refresh()
 
     # ------------------------------------------------------------------
     # Bouton "Exécuter l'opération" — logique hybride remux / encode
