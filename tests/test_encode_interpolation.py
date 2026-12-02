@@ -31,6 +31,7 @@ from core.pipeline_command import (
     PipelineCommand,
     command_display,
     command_stages,
+    completed_before_crash,
     is_broken_pipe_exit,
     pipeline_root_failure,
 )
@@ -624,6 +625,43 @@ class TestRunnerPipeline:
         assert exc.value.returncode == 5
         assert "VRAM" in exc.value.stderr
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="étage exécutable par shebang")
+    def test_engine_crash_after_completion_keeps_output(self, qt_app, tmp_path):
+        """muxiveo-rife livre tout, écrit « done … exit=0 » puis plante (double free) : sortie conservée."""
+        _ = qt_app
+        engine = tmp_path / "muxiveo-rife"
+        engine.write_text(
+            f"#!{_PY}\nimport os, sys\nsys.stdout.write(sys.stdin.read().upper()); sys.stdout.flush()\n"
+            "sys.stderr.write('done in=3 out=3 interpolated=0 scenes=0 static=0 seconds=0.01 exit=0\\n')\n"
+            "sys.stderr.flush(); os.abort()\n"
+        )
+        engine.chmod(0o755)
+        lines: list[str] = []
+        out = ToolRunner()._run_cmd(PipelineCommand(_CONSUMER, [_PRODUCER, [str(engine)]]), progress_cb=lines.append)
+        assert "frames=3" in out
+        assert any("arrêt anormal" in line and "encodage conservé" in line for line in lines)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="étage exécutable par shebang")
+    @pytest.mark.parametrize("done", [True, False])
+    def test_engine_crash_decision_survives_long_diagnostics(self, qt_app, tmp_path, done):
+        """Marqueur de fin suivi de plus de 40 lignes : toujours reconnu ; sans marqueur, l'abandon reste un échec."""
+        _ = qt_app
+        engine = tmp_path / "muxiveo-rife"
+        marker = "done in=3 out=3 interpolated=0 scenes=0 static=0 seconds=0.01 exit=0\\n" if done else ""
+        engine.write_text(
+            f"#!{_PY}\nimport os, sys\nsys.stdout.write(sys.stdin.read().upper()); sys.stdout.flush()\n"
+            f"sys.stderr.write('{marker}' + 'diagnostic\\n' * 60)\n"
+            "sys.stderr.flush(); os.abort()\n"
+        )
+        engine.chmod(0o755)
+        run = lambda: ToolRunner()._run_cmd(PipelineCommand(_CONSUMER, [_PRODUCER, [str(engine)]]))  # noqa: E731
+        if done:
+            assert "frames=3" in run()
+        else:
+            with pytest.raises(CommandError) as exc:
+                run()
+            assert exc.value.returncode == -6
+
 
 _ENDLESS_PRODUCER = [_PY, "-c", "import sys\nwhile True: sys.stdout.write('x' * 65536)"]
 _VRAM_FAILURE = [_PY, "-c", "import sys; sys.stdin.read(1 << 16); sys.stderr.write('error: VRAM\\n'); sys.exit(5)"]
@@ -640,6 +678,18 @@ def test_pipeline_root_failure_rules():
     # décodage en échec : RIFE reçoit une trame tronquée
     assert pipeline_root_failure([(dec, 1, "Invalid data"), (rife, 2, "tronquée"), (enc, 0, "")]) == 0
     assert is_broken_pipe_exit(rife, 4) and not is_broken_pipe_exit(dec, 4)
+    # plantage après « done … exit=0 » (libération des ressources) : pas une cause d'échec
+    done = "progress in=9\ndone in=10 out=25 interpolated=15 scenes=0 static=0 seconds=1.00 exit=0\nfree(): double free"
+    assert pipeline_root_failure([(dec, 0, ""), (rife, -6, done), (enc, 0, "")]) is None
+    assert completed_before_crash(rife, 3221226356, done)  # Windows : STATUS_HEAP_CORRUPTION
+    # aval en échec : il reste la cause
+    assert pipeline_root_failure([(dec, 0, ""), (rife, -6, done), (enc, 1, "")]) == 2
+    # codes propres du moteur, fin non atteinte ou en erreur, autre outil : échec
+    assert not completed_before_crash(rife, 3, done)
+    assert not completed_before_crash(rife, -6, "progress in=9\nfree(): double free")
+    assert not completed_before_crash(rife, -6, done.replace("exit=0", "exit=4"))
+    assert not completed_before_crash(dec, -6, done)
+    assert pipeline_root_failure([(dec, 0, ""), (rife, -11, "progress in=9"), (enc, 0, "")]) == 1
 
 
 def test_nvencc_executor_runs_intermediate_stage(qt_app):
@@ -652,6 +702,26 @@ def test_nvencc_executor_runs_intermediate_stage(qt_app):
         signals=signals,
     )
     assert "frames=3" in out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="étage exécutable par shebang")
+def test_nvencc_executor_keeps_output_after_engine_crash_on_exit(qt_app, tmp_path):
+    _ = qt_app
+    engine = tmp_path / "muxiveo-rife"
+    engine.write_text(
+        f"#!{_PY}\nimport os, sys\nsys.stdout.write(sys.stdin.read().upper()); sys.stdout.flush()\n"
+        "sys.stderr.write('done in=3 out=3 interpolated=0 scenes=0 static=0 seconds=0.01 exit=0\\n')\n"
+        "sys.stderr.flush(); os.abort()\n"
+    )
+    engine.chmod(0o755)
+    signals = TaskSignals()
+    lines: list[str] = []
+    signals.progress.connect(lines.append, Qt.ConnectionType.DirectConnection)
+    out = NvenccPipeExecutor().run(
+        decode_cmd=PipelineCommand([str(engine)], [_PRODUCER]), encode_cmd=_CONSUMER, cwd=Path.cwd(), signals=signals,
+    )
+    assert "frames=3" in out
+    assert any("arrêt anormal" in line for line in lines)
 
 
 def test_nvencc_executor_reports_intermediate_root_cause(qt_app):

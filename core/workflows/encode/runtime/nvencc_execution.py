@@ -17,7 +17,14 @@ from typing import Callable
 
 from core.bluray import append_ffmpeg_input_args, is_bluray_playlist
 from core.i18n import translate_text
-from core.pipeline_command import command_preview_tokens, command_stages, is_broken_pipe_exit, pipeline_root_failure
+from core.pipeline_command import (
+    command_preview_tokens,
+    command_stages,
+    completed_crash_warning,
+    crashed_after_completion,
+    is_broken_pipe_exit,
+    pipeline_root_failure,
+)
 from core.workflows.encode.backends.progress import parse_nvencc_progress
 from core.workflows.encode.interpolation import (
     expand_dynamic_hdr_metadata as _expand_dynamic_hdr_metadata,
@@ -383,6 +390,9 @@ class NvenccPipeExecutor:
                 (list(encode_cmd), encode_rc, "\n".join(encode_lines)),
             ]
             root = pipeline_root_failure(results)
+            if root is None:
+                for index in crashed_after_completion(results):
+                    signals.progress.emit(completed_crash_warning(producer_stages[index], producer_rcs[index]))
             if root == len(producers):
                 tail = "\n".join(encode_lines[-40:])
                 raise EncodeError(f"NVEncC a échoué.\n{tail}")
