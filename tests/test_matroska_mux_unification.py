@@ -1749,3 +1749,76 @@ class TestNativeSyncRewrite:
             track_time_offsets=[TrackOffset("audio", source, 1, offset_ms=40, calibration={"segments": []})],
         )
         assert not encode_native_mux_blockers(config, pipeline=PIPELINE_FFMPEG_DIRECT)
+
+
+class TestBlurayNativeInputs:
+    """Source = playlist Blu-ray : FFmpeg n'ouvre pas un ``.mpls`` brut,
+    seule la forme libbluray (« -playlist N -i bluray:racine ») est lisible
+    (régression : assemblage natif en échec, code 183, après l'encodage)."""
+
+    @staticmethod
+    def _playlist(tmp_path: Path) -> tuple[Path, Path]:
+        root = tmp_path / "disc"
+        playlist = root / "BDMV" / "PLAYLIST" / "00800.mpls"
+        playlist.parent.mkdir(parents=True)
+        playlist.write_bytes(b"MPLS")
+        return root, playlist
+
+    @staticmethod
+    def _title(root: Path):
+        from types import SimpleNamespace
+        return lambda _path: SimpleNamespace(playlist_id=800, disc_root=root)
+
+    def test_canonical_source_uses_libbluray_input(self, tmp_path: Path) -> None:
+        root, playlist = self._playlist(tmp_path)
+        work = tmp_path / "work"
+        work.mkdir()
+        config = _encode_config(
+            tmp_path,
+            source=playlist,
+            audio_tracks=[AudioTrackSettings(stream_index=1, codec="copy", source_path=playlist)],
+            keep_chapters=True,
+            chapter_overrides=None,
+        )
+        commands: list[list[str]] = []
+
+        def _run(command: list[str], _label: str) -> str:
+            commands.append(command)
+            Path(command[-1]).write_bytes(b"mkv")
+            return "ok"
+
+        with patch("core.bluray.title_for_playlist", self._title(root)), patch(
+            "core.workflows.encode.runtime.native_mux.probe_source_streams",
+            return_value={0: ProbedStream("video", "hevc"), 1: ProbedStream("audio", "truehd")},
+        ):
+            prepare_native_encode_inputs(config, work_dir=work, ffmpeg_bin="ffmpeg", run_cmd=_run)
+
+        container = next(c for c in commands if "native_source_0" in c[-1])
+        position = container.index("-i")
+        assert container[position - 2:position + 2] == ["-playlist", "800", "-i", f"bluray:{root}"]
+        assert str(playlist) not in container
+
+    def test_encoded_audio_reads_libbluray_input(self, tmp_path: Path) -> None:
+        from core.workflows.encode.runtime.native_mux import materialize_audio_artifacts
+
+        root, playlist = self._playlist(tmp_path)
+        config = _encode_config(
+            tmp_path,
+            source=playlist,
+            audio_tracks=[AudioTrackSettings(
+                stream_index=1, codec="aac", bitrate_kbps=128, input_channels=6, source_path=playlist,
+            )],
+        )
+        commands: list[list[str]] = []
+
+        def _run(command: list[str], _label: str) -> str:
+            commands.append(command)
+            return "ok"
+
+        with patch("core.bluray.title_for_playlist", self._title(root)):
+            materialize_audio_artifacts(config, work_dir=tmp_path, ffmpeg_bin="ffmpeg", run_cmd=_run)
+
+        audio = next(c for c in commands if "native_audio_0" in c[-1])
+        position = audio.index("-i")
+        assert audio[position - 2:position + 3] == ["-playlist", "800", "-i", f"bluray:{root}", "-map"]
+        assert audio[position + 3] == "0:1"

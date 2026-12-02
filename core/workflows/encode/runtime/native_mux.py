@@ -16,7 +16,7 @@ from pathlib import Path
 from collections.abc import Iterable
 from typing import Callable
 
-from core.bluray import ffprobe_input_args
+from core.bluray import append_ffmpeg_input_args, ffprobe_input_args
 from core.runner import TaskCancelledError, TaskSignals
 from core.workflows.common.validation_override import ValidationOverride, accept_validation_override, validate_final_output
 from core.subprocess_utils import subprocess_text_kwargs
@@ -417,8 +417,9 @@ def prepare_native_encode_inputs(
             command = [
                 ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
                 *ffmpeg_progress_args(),
-                "-i", str(source),
             ]
+            # Playlist Blu-ray : forme libbluray (« -playlist N -i bluray:racine »).
+            append_ffmpeg_input_args(command, source)
             for index in indexes:
                 command.extend(["-map", f"0:{index}"])
             command.extend(["-c", "copy"])
@@ -872,8 +873,9 @@ def materialize_audio_artifacts(
         command = [
             ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
             *ffmpeg_progress_args(),
-            "-i", str(source), "-map", f"0:{stream_index}",
         ]
+        append_ffmpeg_input_args(command, source)
+        command.extend(["-map", f"0:{stream_index}"])
         command.extend(audio_codec_args(0, audio))
         command.extend(matroska_output_args(ffmpeg_bin, target))
         command.append(str(target))
