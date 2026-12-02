@@ -65,12 +65,12 @@
     {
       "locale": "fr",
       "file": "Muxiveo-fr-02.png",
-      "sha256": "f4f189812c9fcce24fa3b1c59ab1a51653e965eb11bc412c89c02c02ebe77c73"
+      "sha256": "fde09f33f09fd8dc7b04da5deb28c5ba6d2459b581709f45510044547b9788e8"
     },
     {
       "locale": "fr",
       "file": "Muxiveo-fr-03.png",
-      "sha256": "80a7fb003864e7cbc7516eb81917668ed756e407feab43f0ad282f51c0ab06c9"
+      "sha256": "f20f48013021b9c7475dbae88489fd707d4b07fe7b1acbccb06bb34f465e30a2"
     },
     {
       "locale": "fr",
@@ -95,7 +95,7 @@
     {
       "locale": "fr",
       "file": "Muxiveo-fr-08.png",
-      "sha256": "978e560ea53fc8f8baa1554ceb49792531d588becea782931e655686da0c4a61"
+      "sha256": "16b59a3c986dbadb94c63f7468cba42d9485c34d75b77442bed3d7db52c94cbc"
     },
     {
       "locale": "fr",
@@ -105,7 +105,7 @@
     {
       "locale": "fr",
       "file": "Muxiveo-fr-10.png",
-      "sha256": "011a4fb49a54f7c6f1fc59a9cfb83cad814a45a60d0237ce55be178e86f510dc"
+      "sha256": "dc1b41b7ea8e1123d841acc2a183b5a2a214fc6167a45a834a079ed99409eaa6"
     },
     {
       "locale": "fr",
@@ -130,12 +130,12 @@
     {
       "locale": "fr",
       "file": "Muxiveo-fr-closed-captions.png",
-      "sha256": "963905ced450820417b16546b9e40a9bbc4fab80cf382ae185f8202138b41730"
+      "sha256": "ceee470fa861c94b449287d73dff8198f68a0504db75806562eada545c3c47cf"
     },
     {
       "locale": "fr",
       "file": "Muxiveo-fr-fel-encoding.png",
-      "sha256": "3f879361b8faf057100e63f2e60c214d804cd0ff09084cc0b18413d4205ddec5"
+      "sha256": "1c54fabe322cbf30b2d0e7f7c89ca6caae93ee711faa9ae57d0756761139b5db"
     },
     {
       "locale": "fr",
@@ -185,12 +185,12 @@
     {
       "locale": "fr",
       "file": "Muxiveo-fr-interpolation.png",
-      "sha256": "08c6818665f0b892953865e0667c918360caf15bbc48b3d9483747cab4920b2a"
+      "sha256": "43dc999d7e47bccfb6573c6561367984b7b3fde5c74a60d2046d8781fc896c7b"
     },
     {
       "locale": "fr",
       "file": "Muxiveo-fr-operations.png",
-      "sha256": "f2a7c585792a4e47526087119f597bdfa90cf2e4cd143ff749177ad3ea7ded86"
+      "sha256": "28fc1bfbd02af99af05c90b9eab5ee849ddb30a3302136bc1377e4fdade599a9"
     },
     {
       "locale": "fr",
@@ -205,12 +205,12 @@
     {
       "locale": "fr",
       "file": "Muxiveo-fr-video-budget.png",
-      "sha256": "f881a8b31af024dd868232cbfc5d8e91b9e97e99054d0fd4a1bee8ea4b025ae1"
+      "sha256": "f21f92a2bd15e6a4dd47681ce5bd699b3b0186c3f019ad7f22f6a058976ce1e7"
     },
     {
       "locale": "fr",
       "file": "Muxiveo-fr-workflow-menu.png",
-      "sha256": "f3f0d109849461cacf6db12fa83ed4688d3a355f4e6c5d9f40d17f0980cdb715"
+      "sha256": "146a72449eecd53c7e4a0037a3dd2c94eace576dab2c207d7d06ab8be3558f0e"
     },
     {
       "locale": "en",
@@ -220,7 +220,7 @@
     {
       "locale": "en",
       "file": "Muxiveo-en-01.png",
-      "sha256": "ea1949192328dbda27c82c060622d485165a113cb44e8f9a4768dbc8e5cef2a5"
+      "sha256": "492240824e0d165fb009578e70c28b7afffd7d20d125ac36f95297c699fbb730"
     },
     {
       "locale": "en",
@@ -245,7 +245,7 @@
     {
       "locale": "en",
       "file": "Muxiveo-en-06.png",
-      "sha256": "5a2ca9ec8ca96731e342c0e21e4ca3e44ed925acc39bce5285f71dc3908b5cb9"
+      "sha256": "7f7609a5734481c1bb92fbeec628365bfe7ed01936f485b75112cd907b76c42e"
     },
     {
       "locale": "en",
@@ -280,12 +280,12 @@
     {
       "locale": "en",
       "file": "Muxiveo-en-closed-captions.png",
-      "sha256": "9f05b056df7951f216b675c3ad9e4df00248457f586b2137f8e9dfc36aa79610"
+      "sha256": "9a86019307fe9987bf5f85b04c0f7973cfea5f0da7e532c7693f09dad029df64"
     },
     {
       "locale": "en",
       "file": "Muxiveo-en-fel-encoding.png",
-      "sha256": "efa59d5d19e76febc919daef757705e79d37620c1d7237582d6f1d3965f9f73f"
+      "sha256": "a0aff0b1f6fe488dd2c95d67aacce4773f33f819c0a699d390e6a631de486843"
     },
     {
       "locale": "en",
@@ -335,12 +335,12 @@
     {
       "locale": "en",
       "file": "Muxiveo-en-interpolation.png",
-      "sha256": "4b51e3e5b79b4634358ba856ecfe5357cc6e7f9d3c149931f3a432de88984d2a"
+      "sha256": "f67f388fa0e8e07ed27383cb9a087676d840410dad9df79bbb0c2adf70ce772d"
     },
     {
       "locale": "en",
       "file": "Muxiveo-en-operations.png",
-      "sha256": "3f7e8a157bb50c29e4d5485c3361683ea99128ed004bc67fc1a1c4cd6ba600da"
+      "sha256": "ffe7510ad84eefe75c393dea896e1537d28822c9afa0c99d97e7d6e3ac3777b6"
     },
     {
       "locale": "en",
@@ -355,12 +355,12 @@
     {
       "locale": "en",
       "file": "Muxiveo-en-video-budget.png",
-      "sha256": "6fc71007c97e242dd364cab1abe8069feb4841d2486e8d0b1dc4a8813e1715e4"
+      "sha256": "4944cfb258abda575426d8709ac1c3920d76666d1843c2bd125b88954e2d2cfc"
     },
     {
       "locale": "en",
       "file": "Muxiveo-en-workflow-menu.png",
-      "sha256": "649264989cae5ca3232b23352ef29d0d8f37adbfcc3508e63b2bf12f3201ffe1"
+      "sha256": "7060768a10aecf68c7722f1cdade0ee5659696a382ee02439bc98ca51fe1d1a6"
     }
   ]
 }

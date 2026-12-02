@@ -41,6 +41,7 @@ from .mux_plan import (
     deterministic_uid,
     deterministic_uid128,
 )
+from .hevc.static_hdr import StaticHdrColour, with_track_static_hdr
 from .reader import MatroskaAttachment, MatroskaBlock, MatroskaReader, MatroskaTrack
 from .validation import TRACK_TYPE_LABELS
 from .writer import (
@@ -457,6 +458,9 @@ class MatroskaAssemblyTrack:
     #: sont repris, et ses tags ciblés suivent la piste de sortie.
     origin: tuple[Path, int] | None = None
     remove_closed_captions: bool = False
+    #: HDR10 statique du flux (SEI MDCV / CLL) posé dans l'élément Colour du TrackEntry : piste réencodée dont
+    #: l'artefact ne le déclare pas (images arrivées sans métadonnées à l'encodeur).
+    static_hdr: StaticHdrColour | None = None
 
 
 def _origin_identity(origin: tuple[Path, int], stream_keys: Mapping[tuple[Path, int], str] | None) -> tuple:
@@ -755,6 +759,9 @@ def compile_assembly_plan(
                 f"Piste d'assemblage introuvable : {track.artifact} #{track.artifact_track_index}"
             )
         source_track = artifact_tracks[track.artifact_track_index]
+        if track.static_hdr is not None and not track.static_hdr.empty:
+            source_track = replace(source_track, raw_entry=with_track_static_hdr(source_track.raw_entry,
+                                                                                  track.static_hdr))
         origin_track = _origin_track(track, _tracks_of)
         track = _with_origin_metadata(track, origin_track)
         identity = (
@@ -936,7 +943,9 @@ def compile_assembly_plan(
               for track in output_tracks),
         tuple((int(track.time_shift_ms or 0), str(track.provenance or ""),
                None if track.origin is None else _origin_identity(track.origin, stream_keys),
-               bool(track.remove_closed_captions)) for track in plan.ordered_tracks),
+               bool(track.remove_closed_captions),
+               *(() if track.static_hdr is None or track.static_hdr.empty else (track.static_hdr,)))
+              for track in plan.ordered_tracks),
         segment_title,
         opaque_digest,
         timestamp_scale_ns,

@@ -1,10 +1,11 @@
 """Barre d'exécution commune et description légère des opérations configurées."""
 from __future__ import annotations
 
+import html
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton, QSizePolicy,
     QVBoxLayout, QWidget, QWidgetAction,
@@ -25,6 +26,69 @@ class OperationState:
     reason: str = ""
     #: Nom affiché dans le titre de l'espace de travail ; vide : déduit de ``summary`` (« sortie ← source »).
     project: str = ""
+
+
+#: Info-bulle du statut bornée (sortie d'outil complète au journal).
+_TOOLTIP_MAX_CHARS = 2000
+
+
+def bounded_plain(text: str) -> str:
+    """Texte brut aux fins de ligne normalisées, borné à ``_TOOLTIP_MAX_CHARS`` (ellipse comprise)."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text if len(text) <= _TOOLTIP_MAX_CHARS else text[:_TOOLTIP_MAX_CHARS - 1] + "…"
+
+
+def plain_tooltip(text: str) -> str:
+    """Info-bulle en texte brut bornée (``bounded_plain``).
+
+    Qt interprète une info-bulle comme du HTML dès qu'elle y ressemble (chemin contenant ``<br>``) :
+    le texte est échappé, retours à la ligne conservés. Les descriptions accessibles reprennent
+    ``bounded_plain`` (sinon Qt y exposerait le balisage).
+    """
+    return f"<p style='white-space:pre-wrap'>{html.escape(bounded_plain(text))}</p>" if text else ""
+
+
+class ElidedStatusLabel(QLabel):
+    """Statut sur une ligne : première ligne du texte, en texte brut, élidée à la largeur au dessin.
+
+    Un message d'échec porte la sortie de l'outil (plusieurs dizaines de lignes, chemins quelconques) :
+    affiché tel quel, il agrandissait la barre jusqu'à masquer la page. ``text()`` rend le texte complet,
+    repris en info-bulle ; le détail reste au journal. Texte dynamique : jamais retraduit par
+    ``apply_translations`` (la barre est recalculée au changement de langue).
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(False)
+        self.setProperty("_i18n_skip", True)
+        self._full = ""
+
+    def setText(self, text: str) -> None:  # noqa: N802 (API Qt)
+        self._full = text
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        line = lines[0] if lines else ""
+        super().setText(f"{line} …" if len(lines) > 1 else line)
+        self.setAccessibleName(bounded_plain(text))
+        self.setToolTip(text)
+
+    def text(self) -> str:
+        return self._full
+
+    def setToolTip(self, text: str) -> None:  # noqa: N802 (API Qt)
+        super().setToolTip(plain_tooltip(text))
+        self.setAccessibleDescription(bounded_plain(text))
+
+    def displayed_text(self) -> str:
+        """Ligne dessinée : première ligne élidée à la largeur courante du libellé."""
+        return self.fontMetrics().elidedText(super().text(), Qt.TextElideMode.ElideRight, self.contentsRect().width())
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        painter = QPainter(self)
+        self.style().drawItemText(
+            painter, self.contentsRect(), int(self.alignment()), self.palette(), self.isEnabled(),
+            self.displayed_text(), self.foregroundRole(),
+        )
 
 
 class OperationBar(QWidget):
@@ -50,7 +114,7 @@ class OperationBar(QWidget):
         info.setSpacing(scale(5))
         self.heading = QLabel()
         self.heading.setStyleSheet(f"color:{C.TEXT_SEC};font-size:{font_px(9)}px;font-weight:700;letter-spacing:1.5px;")
-        self.status_label = QLabel()
+        self.status_label = ElidedStatusLabel()
         self.status_label.setMinimumWidth(0)
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setStyleSheet(f"color:{C.TEXT_SEC};font-size:{font_px(11)}px;")
@@ -124,7 +188,9 @@ class OperationBar(QWidget):
         ready = [op for op in operations if op.ready]
         self.run_button.setEnabled(not self._busy and (current.ready if current else bool(ready)))
         self.run_button.setText(running_label or (current.label if current else translate_text("Choisir une opération")))
-        self.run_button.setToolTip(current.summary if current else translate_text("Choisir une opération prête"))
+        run_hint = current.summary if current else translate_text("Choisir une opération prête")
+        self.run_button.setToolTip(plain_tooltip(run_hint))
+        self.run_button.setAccessibleDescription(bounded_plain(run_hint))
         self.arrow_button.setVisible(not self._busy and active is not None and any(op.key != active for op in ready))
         has_menu = not self.arrow_button.isHidden()
         if self.run_button.property("hasMenu") != has_menu:
@@ -137,7 +203,6 @@ class OperationBar(QWidget):
         if not self._busy:
             self.status_label.setVisible(True)
             self.status_label.setText((current.summary if current.ready else current.reason) if current else translate_text("{count} opérations prêtes", count=len(ready)))
-            self.status_label.setToolTip(self.status_label.text())
         else:
             self.menu.close()
             self.status_label.hide()

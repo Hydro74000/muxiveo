@@ -29,7 +29,13 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from PySide6.QtCore import QCoreApplication, QObject, Signal, Slot, Qt
-from core.pipeline_command import PipelineCommand, command_display, pipeline_root_failure
+from core.pipeline_command import (
+    PipelineCommand,
+    command_display,
+    completed_crash_warning,
+    crashed_after_completion,
+    pipeline_root_failure,
+)
 from core.subprocess_utils import (
     decode_subprocess_output,
     format_returncode,
@@ -818,15 +824,19 @@ class ToolRunner(QObject):
         stages = cmd.stages()
         procs: list[subprocess.Popen] = []
         tails: list[deque[str]] = []
+        # ligne finale « done … » de chaque étage amont, gardée hors de la file bornée
+        finals: list[list[str]] = []
         readers: list[threading.Thread] = []
         producer = None
 
-        def _relay(stream, label: str, tail: deque[str]) -> None:
+        def _relay(stream, label: str, tail: deque[str], final: list[str]) -> None:
             for raw in iter(stream.readline, b""):
                 line = decode_subprocess_output(raw).rstrip()
                 if not line:
                     continue
                 tail.append(line)
+                if line.startswith("done "):
+                    final[:] = [line]
                 if progress_cb:
                     progress_cb(f"[{label}] {line}")
             stream.close()
@@ -860,10 +870,12 @@ class ToolRunner(QObject):
                 if not last:
                     prev_stdout = proc.stdout
                     tail: deque[str] = deque(maxlen=40)
+                    final: list[str] = []
                     tails.append(tail)
+                    finals.append(final)
                     reader = threading.Thread(
                         target=_relay,
-                        args=(proc.stderr, Path(stage[0]).stem, tail),
+                        args=(proc.stderr, Path(stage[0]).stem, tail, final),
                         daemon=True,
                     )
                     reader.start()
@@ -895,10 +907,20 @@ class ToolRunner(QObject):
             output = "\n".join(lines[-10000:])
             # Cause première : un étage tué par un pipe fermé (aval arrêté) ou
             # l'encodeur privé de flux (amont arrêté) n'est qu'une conséquence.
-            root = pipeline_root_failure([
-                *((stage, proc.returncode, "\n".join(tail)) for stage, proc, tail in zip(stages[:-1], procs[:-1], tails)),
+            def _diagnostic(tail: deque[str], final: list[str]) -> str:
+                # marqueur de fin repris s'il est sorti de la file (diagnostics écrits après lui)
+                lines = list(tail)
+                return "\n".join(final + lines if final and final[0] not in lines else lines)
+
+            results = [
+                *((stage, proc.returncode, _diagnostic(tail, final))
+                  for stage, proc, tail, final in zip(stages[:-1], procs[:-1], tails, finals)),
                 (stages[-1], last_proc.returncode, output[-2000:]),
-            ])
+            ]
+            root = pipeline_root_failure(results)
+            if root is None and progress_cb:
+                for index in crashed_after_completion(results):
+                    progress_cb(completed_crash_warning(stages[index], procs[index].returncode))
             if root == len(stages) - 1:
                 upstream_tail = "\n".join(line for tail in tails for line in tail)
                 raise CommandError(

@@ -31,23 +31,9 @@ from ..ids import (
     TAGS_ID,
     CODEC_PRIVATE_ID,
     MAX_BLOCK_ADDITION_ID_ID,
-    COLOUR_ID,
-    LUMINANCE_MAX_ID,
-    LUMINANCE_MIN_ID,
-    MASTERING_METADATA_ID,
-    MAX_CLL_ID,
-    MAX_FALL_ID,
-    PRIMARY_B_CHROMATICITY_X_ID,
-    PRIMARY_B_CHROMATICITY_Y_ID,
-    PRIMARY_G_CHROMATICITY_X_ID,
-    PRIMARY_G_CHROMATICITY_Y_ID,
-    PRIMARY_R_CHROMATICITY_X_ID,
-    PRIMARY_R_CHROMATICITY_Y_ID,
     VIDEO_ID,
-    WHITE_POINT_CHROMATICITY_X_ID,
-    WHITE_POINT_CHROMATICITY_Y_ID,
 )
-from ..ebml import binary_element, element, float_element, uint_element
+from ..ebml import binary_element, element, uint_element
 from .access_units import (
     DEFAULT_HEVC_CHUNK_SIZE,
     HevcAccessUnit,
@@ -62,6 +48,8 @@ from ..native_muxer import (
 )
 from ..reader import MatroskaReader, payload_children
 from ..writer import MatroskaWriteProgress, MatroskaWriter
+from .static_hdr import MasteringColour, static_hdr_from_nals
+from .static_hdr import with_colour_static_hdr as _with_light_levels
 from ..validation import MatroskaPacketValidation
 
 
@@ -190,40 +178,6 @@ def _first_access_unit(injected_hevc: Path, chunk_size: int) -> HevcAccessUnit |
     return None
 
 
-#: MasteringMetadata : chromaticités R, G, B, point blanc (x, y) puis luminances max. et min. (nits).
-MasteringColour = tuple[float, float, float, float, float, float, float, float, float, float]
-_MASTERING_IDS = (PRIMARY_R_CHROMATICITY_X_ID, PRIMARY_R_CHROMATICITY_Y_ID, PRIMARY_G_CHROMATICITY_X_ID,
-                  PRIMARY_G_CHROMATICITY_Y_ID, PRIMARY_B_CHROMATICITY_X_ID, PRIMARY_B_CHROMATICITY_Y_ID,
-                  WHITE_POINT_CHROMATICITY_X_ID, WHITE_POINT_CHROMATICITY_Y_ID, LUMINANCE_MAX_ID, LUMINANCE_MIN_ID)
-
-
-def _with_light_levels(video_payload: bytes, light_levels: tuple[int, int] | None,
-                       mastering: MasteringColour | None = None) -> bytes:
-    """Video → Colour : MaxCLL/MaxFALL et MasteringMetadata remplacés (ou ajoutés), autres éléments inchangés."""
-    replaced: set[bytes] = set()
-    added = b""
-    if light_levels is not None:
-        replaced |= {MAX_CLL_ID, MAX_FALL_ID}
-        added += uint_element(MAX_CLL_ID, light_levels[0]) + uint_element(MAX_FALL_ID, light_levels[1])
-    if mastering is not None:
-        replaced.add(MASTERING_METADATA_ID)
-        added += element(MASTERING_METADATA_ID, b"".join(
-            float_element(element_id, float(value)) for element_id, value in zip(_MASTERING_IDS, mastering)))
-    children: list[bytes] = []
-    found = False
-    for element_id, payload in payload_children(video_payload):
-        if element_id == COLOUR_ID:
-            colour = b"".join(element(child_id, child) for child_id, child in payload_children(payload)
-                              if child_id not in replaced)
-            children.append(element(COLOUR_ID, colour + added))
-            found = True
-            continue
-        children.append(element(element_id, payload))
-    if not found:
-        children.append(element(COLOUR_ID, added))
-    return b"".join(children)
-
-
 def _patched_raw_entry(
     raw_entry: bytes,
     *,
@@ -279,7 +233,8 @@ class MatroskaHevcPayloadRewriter:
     ) -> HevcPayloadRewriteResult:
         """Écrit ``output`` : blocs du MKV encodé, payloads du flux injecté.
 
-        ``light_levels`` : MaxCLL/MaxFALL posés dans l'élément Colour de la piste.
+        ``light_levels`` : MaxCLL/MaxFALL posés dans l'élément Colour de la piste (défaut : SEI CLL de la
+        première image) ; MasteringMetadata d'après son SEI MDCV.
 
         L'ordre de décodage, les PTS, durées, keyframes et références des
         blocs encodés sont conservés à l'identique ; seul le payload change.
@@ -302,6 +257,10 @@ class MatroskaHevcPayloadRewriter:
                 f"Aucun access unit HEVC dans le flux injecté {injected_hevc.name}."
             )
         components = _extract_hvcc_components(first_au)
+        # Colour du conteneur = HDR10 statique écrit dans le flux (SEI MDCV / CLL de la première image) :
+        # l'encodeur ne l'a pas posé quand ses images arrivaient sans métadonnées (pipe y4m du moteur MVO).
+        # MaxCLL/MaxFALL explicites (mesurés pendant l'encodage) prioritaires.
+        static_hdr = static_hdr_from_nals(nal.payload for nal in first_au.nal_units)
         length_size = _hvcc_length_size(video.codec_private)
         updated_codec_private: bytes | None = None
         if video.codec_private and components.sps:
@@ -318,7 +277,8 @@ class MatroskaHevcPayloadRewriter:
             video.raw_entry,
             codec_private=updated_codec_private,
             dovi_mapping=dovi_mapping,
-            light_levels=light_levels,
+            light_levels=light_levels or static_hdr.light_levels,
+            mastering=static_hdr.mastering,
         )
         rewritten_track = replace(
             video,
