@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from core.bluray_dovi import BluRayDolbyVision
+from core.i18n import translate_text
 from core.inspector import AttachmentInfo, FileInfo, HDRType, VideoTrack
 
 
@@ -188,8 +189,8 @@ class TrackEntry:
             for p in (
                 "NEW" if self.is_new else "",
                 self.display_info,
-                "HDR10 (base seule)" if self.bluray_base_only else "",
-                "FEL/MEL indéterminé" if (
+                translate_text("HDR10 (base seule)") if self.bluray_base_only else "",
+                translate_text("FEL/MEL indéterminé") if (
                     self.bluray_dolby_vision is not None
                     and self.bluray_dolby_vision.el_type is None
                     and not self.bluray_base_only

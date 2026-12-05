@@ -207,7 +207,7 @@ def profile_preview(request: ProfilePreviewRequest, ctx: ExecutionContext) -> Pr
     errors = wf.validate(remux_config)
     base.update(valid=not errors, errors=tuple(errors))
     if not errors and request.include_command:
-        base.update(command=wf.build_command(remux_config), command_text=wf.preview_command(remux_config),
+        base.update(command=wf.planned_command(remux_config), command_text=wf.preview_command(remux_config),
                     execution=dict(wf.execution_preview(remux_config)))
     return ProfilePreviewResult(**base)
 

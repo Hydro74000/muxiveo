@@ -407,7 +407,7 @@ def media_preview(request: MediaJobRequest, ctx: ExecutionContext) -> MediaPrevi
     return MediaPreviewResult(
         valid=True,
         config=config,
-        command=wf.build_command(remux_config),
+        command=wf.planned_command(remux_config),
         command_text=wf.preview_command(remux_config),
         execution=dict(wf.execution_preview(remux_config)),
         encode=plan,

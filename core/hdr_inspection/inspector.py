@@ -103,8 +103,12 @@ class DynamicInspector:
         try:
             start = 0.0
             if wants_dovi:
+                # Blu-ray à double couche : RPU porté par le flux physique de l'EL.
+                pair = getattr(info, "bluray_dolby_vision", None)
+                rpu_stream = (pair.enhancement_index if pair is not None and pair.base_index == snapshot.stream_index
+                              else snapshot.stream_index)
                 try:
-                    dovi = self._dovi(path, snapshot.stream_index, start, span)
+                    dovi = self._dovi(path, rpu_stream, start, span)
                 except (InspectionCancelled, TaskCancelledError, InterruptedError):
                     raise
                 except Exception as exc:

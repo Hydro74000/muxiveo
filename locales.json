@@ -7515,6 +7515,18 @@
     "fra": "Remux HDR10, base seule",
     "eng": "HDR10 remux, base layer only"
   },
+  "HDR10 (base seule)": {
+    "fra": "HDR10 (base seule)",
+    "eng": "HDR10 (base layer only)"
+  },
+  "FEL/MEL indéterminé": {
+    "fra": "FEL/MEL indéterminé",
+    "eng": "FEL/MEL unknown"
+  },
+  "FEL Analyzer : couches Dolby Vision Blu-ray sur deux flux, non lisibles ensemble par l'extension. Remuxez la playlist en MKV (piste P7), puis analysez ce fichier.": {
+    "fra": "FEL Analyzer : couches Dolby Vision Blu-ray sur deux flux, non lisibles ensemble par l'extension. Remuxez la playlist en MKV (piste P7), puis analysez ce fichier.",
+    "eng": "FEL Analyzer: the Blu-ray Dolby Vision layers are on two streams, which the extension cannot read together. Remux the playlist to MKV (P7 track), then analyse that file."
+  },
   "Défaut": {
     "fra": "Défaut",
     "eng": "Default"

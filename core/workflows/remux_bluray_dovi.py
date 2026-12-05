@@ -39,13 +39,15 @@ def validate_bluray_dovi_output(path: Path, video_positions: tuple[int, ...]) ->
             raise RemuxError(f"Signalisation Dolby Vision P7 absente de la piste vidéo #{index + 1}.")
 
 
-def prepare_remux_bluray_dovi(
-    config: RemuxConfig, work_dir: Path, *, ffmpeg: str, ffprobe: str, dovi_tool: str,
-    run: Callable[[list[str], str], object], cancelled: Callable[[], bool], native: bool = False,
-) -> RemuxConfig:
-    """Configuration dont chaque vidéo P7 retenue lit sa piste reconstituée (une préparation par couple)."""
+#: Dossier des vidéos P7 dans les aperçus : créé au lancement seulement.
+PLANNED_WORK_DIR = Path("<dossier de travail>")
+
+
+def _with_prepared_videos(
+    config: RemuxConfig, artifact: Callable[[Path, BluRayDolbyVision, int], Path],
+) -> tuple[RemuxConfig, dict[tuple[Path, BluRayDolbyVision], Path]]:
+    """Configuration dont chaque vidéo P7 retenue lit ``artifact(source, couple, rang)`` (un par couple)."""
     sources = list(config.sources)
-    offsets = dict(config.input_timestamp_offsets)
     order = list(config.track_order)
     prepared: dict[tuple[Path, BluRayDolbyVision], Path] = {}
     for position, mapped in enumerate(resolve_mapped_tracks(config)):
@@ -56,26 +58,51 @@ def prepare_remux_bluray_dovi(
         source_path = Path(mapped.source_path)
         key = (source_path, pair)
         if key not in prepared:
-            path = prepare_bluray_dolby_vision(
-                source_path, pair, work_dir / f"bluray-dovi-{len(prepared)}",
-                ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run, cancelled=cancelled,
-            )
-            prepared[key] = path
-            # FFmpeg ramène chaque entrée à son départ déclaré : origine de la piste vidéo seule
-            # rétablie, pour que l'audio de la playlist reste aligné.
-            if not native:
-                from core.workflows.common.audio_timestamps import probe_timestamp_payload, timestamp_seconds
-
-                payload = probe_timestamp_payload(path, ffprobe, cancel_cb=cancelled)
-                container = payload.get("format")
-                offsets[path] = timestamp_seconds(container.get("start_time") if isinstance(container, dict) else None)
-        path = prepared[key]
+            prepared[key] = artifact(source_path, pair, len(prepared))
         index = max(entry.file_index for entry in sources) + 1
         origin = f"{deterministic_source_identity(source_path)}:p7:{pair.base_pid}"
         sources.append(SourceInput(
-            path, index, [replace(track, mkv_tid=0, bluray_dolby_vision=None)], origin_identity=origin,
+            prepared[key], index, [replace(track, mkv_tid=0, bluray_dolby_vision=None)], origin_identity=origin,
         ))
         order[position] = (index, 0, track.entry_id)
     if not prepared:
-        return config
-    return replace(config, sources=sources, track_order=order, input_timestamp_offsets=offsets)
+        return config, prepared
+    return replace(config, sources=sources, track_order=order), prepared
+
+
+def planned_remux_bluray_dovi(config: RemuxConfig) -> RemuxConfig:
+    """Configuration du muxage final telle qu'après la préparation P7 (aperçus : rien n'est lu ni écrit)."""
+    planned, _prepared = _with_prepared_videos(
+        config, lambda _source, _pair, rank: PLANNED_WORK_DIR / f"bluray-dovi-{rank}" / "p7.mkv",
+    )
+    return planned
+
+
+def prepare_remux_bluray_dovi(
+    config: RemuxConfig, work_dir: Path, *, ffmpeg: str, ffprobe: str, dovi_tool: str,
+    run: Callable[[list[str], str], object], cancelled: Callable[[], bool], native: bool = False,
+) -> RemuxConfig:
+    """Configuration dont chaque vidéo P7 retenue lit sa piste reconstituée (une préparation par couple).
+
+    Muxage natif : horodatages bruts de la playlist, comme ses producteurs (``-copyts``) ; muxage FFmpeg :
+    chronologie de FFmpeg, comme sa lecture de l'audio, et départ de la vidéo rétabli par ``-itsoffset``.
+    """
+    def artifact(source: Path, pair: BluRayDolbyVision, rank: int) -> Path:
+        return prepare_bluray_dolby_vision(
+            source, pair, work_dir / f"bluray-dovi-{rank}",
+            ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run, cancelled=cancelled,
+            source_timestamps=native,
+        )
+
+    prepared_config, prepared = _with_prepared_videos(config, artifact)
+    if native or not prepared:
+        return prepared_config
+    from core.workflows.common.audio_timestamps import probe_timestamp_payload, timestamp_seconds
+
+    offsets = dict(config.input_timestamp_offsets)
+    for path in prepared.values():
+        # FFmpeg ramène chaque entrée à son départ : celui de la vidéo dans la playlist est rétabli.
+        payload = probe_timestamp_payload(path, ffprobe, cancel_cb=cancelled)
+        container = payload.get("format")
+        offsets[path] = timestamp_seconds(container.get("start_time") if isinstance(container, dict) else None)
+    return replace(prepared_config, input_timestamp_offsets=offsets)

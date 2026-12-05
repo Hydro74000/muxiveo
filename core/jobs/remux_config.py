@@ -490,7 +490,7 @@ def build_remux_config(
     strict_selectors = str(job.get("kind") or "") == "exact-job"
     relaxed_selectors = bool(job.get("_relaxed_selectors"))
     if isinstance(job.get("track_order"), list):
-        # An explicit legacy order can still refer to the physical EL.
+        # Un ordre explicite (ancien job) peut encore désigner l'EL physique.
         for source, info in zip(sources, infos):
             if pair := getattr(info, "bluray_dolby_vision", None):
                 for entry in source.tracks:
@@ -519,8 +519,8 @@ def build_remux_config(
         for _, entry in edited_tracks:
             if (entry.entry_id not in explicit_selection and entry.time_shift_ms
                     and (entry.file_id, entry.mkv_tid) in physical_el_keys):
-                # Preserve legacy timeline edits without selecting the physical
-                # EL merely because a job sets its title or language.
+                # Décalage d'un ancien job sur l'EL physique conservé, sans la retenir pour un simple
+                # titre ou une langue.
                 entry.enabled = True
     if select_tracks is not None:
         select_tracks(sources)
@@ -605,8 +605,8 @@ def build_remux_config(
         if pair.base_index in selected:
             for entry in source.tracks:
                 if entry.mkv_tid == pair.base_index and entry.bluray_base_only is None:
-                    # Preserve the physical layout of legacy selections. New exact jobs
-                    # request a logical P7 track with an explicit bluray_base_only=False.
+                    # Ancienne sélection : disposition physique conservée. Un exact-job récent demande la piste
+                    # P7 logique par bluray_base_only=False explicite.
                     entry.bluray_base_only = physical_el_selected or isinstance(job.get("track_order"), list)
         if not physical_el_selected:
             source.tracks = [entry for entry in source.tracks if entry.mkv_tid != pair.enhancement_index]

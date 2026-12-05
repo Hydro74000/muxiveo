@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from core.bluray import append_ffmpeg_input_args, ffmpeg_input_args
+from core.bluray_dovi import BluRayDolbyVision
 from core.extractor import ExtractPlan, TrackExtractor
 from core.inspector import FileInfo, HDRType
 from core.jobs.constants import EXIT_ARGS, EXIT_EXISTS, EXIT_TOOL, EXIT_VALIDATION, EXIT_WORKFLOW
@@ -54,6 +55,8 @@ class ExtractionPlan:
     attachment: int | None = None  # rang de la pièce jointe Matroska (local_index)
     attached_pic: bool = False  # image de couverture portée par un flux (MP4)
     physical_layer_index: int | None = None  # couche déjà séparée dans le Blu-ray
+    #: Flux vidéo d'une piste Dolby Vision Blu-ray à deux flux : BL et EL réunies en P7 avant écriture.
+    bluray_layers: BluRayDolbyVision | None = None
 
     def describe(self) -> dict[str, Any]:
         return {"kind": self.kind, "stream_index": self.stream_index, "layer": self.layer,
@@ -65,6 +68,7 @@ class ExtractTools:
     ffmpeg: str
     dovi_tool: str = "dovi_tool"
     hdr10plus_tool: str = "hdr10plus_tool"
+    ffprobe: str = "ffprobe"
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +151,11 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
         plan = TrackExtractor.plan_video(codec, container=container)
     language = str(getattr(track, "language", "") or "und")
     name = TrackExtractor.default_output_name(info.path.stem, language, index, plan.extension)
+    found = getattr(info, "bluray_dolby_vision", None)
+    if kind == "video" and found is not None and found.base_index == index:
+        # Piste logique P7 : la BL seule reste disponible par la couche ``bl``.
+        return ExtractionPlan(kind, index, layer, plan, name, f"{plan.format_label} — Dolby Vision P7 (BL+EL+RPU)",
+                              bluray_layers=found)
     return ExtractionPlan(kind, index, layer, plan, name, plan.format_label)
 
 
@@ -273,7 +282,9 @@ def required_tools(plans: Sequence[ExtractionPlan], tools: ExtractTools) -> None
     """Refus avant toute extraction si un outil nécessaire est introuvable."""
     needed = {tools.ffmpeg}
     for plan in plans:
-        if plan.layer == "rpu" or (plan.layer in ("el", "bl") and plan.physical_layer_index is None):
+        if plan.bluray_layers is not None:
+            needed.update((tools.dovi_tool, tools.ffprobe))
+        elif plan.layer == "rpu" or (plan.layer in ("el", "bl") and plan.physical_layer_index is None):
             needed.add(tools.dovi_tool)
         elif plan.layer == "hdr10plus":
             needed.add(tools.hdr10plus_tool)
@@ -323,7 +334,7 @@ def task_runner(signals: Any) -> RunCommand:
 
 def start_extraction(info: FileInfo, targets: Sequence[tuple[ExtractionPlan, Path]], *, tools: ExtractTools,
                      force: bool = False, existing: ExistingPolicy | None = None,
-                     progress_args: Sequence[str] = ()) -> Any:
+                     progress_args: Sequence[str] = (), work_root: Path | None = None) -> Any:
     """Extractions en tâche de fond (panneau Conteneur) : ``TaskSignals`` finished (chemins) / failed / cancelled.
 
     ``existing`` (une seule cible) : état de la destination confirmé par l'utilisateur, prioritaire sur ``force``.
@@ -341,7 +352,8 @@ def start_extraction(info: FileInfo, targets: Sequence[tuple[ExtractionPlan, Pat
         try:
             run = task_runner(signals)
             done = [str(extract(info, plan, output, tools=tools, run=run, force=force, existing=existing,
-                                progress_args=progress_args))
+                                progress_args=progress_args, work_root=work_root,
+                                cancelled=signals._cancel_event.is_set))
                     for plan, output in targets]
             signals.finished.emit("\n".join(done))
         except TaskCancelledError:
@@ -354,6 +366,45 @@ def start_extraction(info: FileInfo, targets: Sequence[tuple[ExtractionPlan, Pat
     signals.watch_future(executor.submit(task))
     executor.shutdown(wait=False)
     return signals
+
+
+def _extract_p7(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tools: ExtractTools, run: RunCommand,
+                work_root: Path | None, cancelled: Callable[[], bool] | None) -> None:
+    """Piste Dolby Vision Blu-ray : BL et EL réunies en P7 (dossier process neuf), puis copiées vers ``candidate``."""
+    from core.bluray_dovi import prepare_bluray_dolby_vision
+    from core.matroska.hevc.access_units import HevcStreamCancelled
+    from core.matroska.writer import MatroskaWriteCancelled
+    from core.runner import TaskCancelledError
+    from core.workdir import create_process_work_dir
+
+    pair = plan.bluray_layers
+    if pair is None or plan.plan is None:
+        raise ValueError("Extraction P7 sans couple Blu-ray.")
+    if work_root is None:
+        raise JobError("Extraction Dolby Vision P7 : dossier de travail non fourni.", EXIT_ARGS)
+    owned = create_process_work_dir(Path(work_root), output_path=candidate, fallback_name="extract_job")
+    try:
+        try:
+            p7 = prepare_bluray_dolby_vision(
+                Path(info.path), pair, owned.path / "p7", ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe,
+                dovi_tool=tools.dovi_tool, run=run, cancelled=cancelled,
+            )
+        except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
+            raise TaskCancelledError() from exc
+        except JobError:
+            raise
+        except (OSError, RuntimeError) as exc:
+            raise JobError(f"Extraction Dolby Vision P7 : {exc}", EXIT_WORKFLOW) from exc
+        if plan.plan.extension == ".mkv":
+            shutil.move(str(p7), str(candidate))
+        else:
+            run([tools.ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(p7), "-map", "0:v:0", "-c:v", "copy",
+                 "-f", "hevc", str(candidate)], "extract-p7")
+    finally:
+        try:
+            owned.remove()
+        except OSError:
+            pass
 
 
 def read_attachment(path: Path, local_index: int) -> bytes:
@@ -374,10 +425,14 @@ def extract(
     existing: ExistingPolicy | None = None,
     progress_args: Sequence[str] = (),
     attachment_reader: Callable[[Path, int], bytes] = read_attachment,
+    work_root: Path | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> Path:
     """Extrait ``plan`` vers ``output`` (candidat ``.partial`` publié à la fin).
 
     ``existing`` : sort d'une destination présente (défaut : d'après ``force``), décidé sous la réservation.
+    ``work_root`` : dossier de travail de la reconstitution P7 d'une piste Dolby Vision Blu-ray (``cancelled``
+    interrompt ses étapes internes).
     """
     output = Path(output).expanduser()
     policy = existing or ExistingPolicy.from_force(force)
@@ -403,6 +458,8 @@ def extract(
             if plan.attachment is None:
                 raise ValueError("Pièce jointe à extraire non désignée.")
             candidate.write_bytes(attachment_reader(Path(info.path), plan.attachment))
+        elif plan.bluray_layers is not None and plan.layer == "stream":
+            _extract_p7(info, plan, candidate, tools=tools, run=run, work_root=work_root, cancelled=cancelled)
         elif plan.layer != "stream":
             commands = layer_commands(plan.layer, tools, Path(info.path), plan.stream_index, candidate,
                                       scratch or candidate, physical_layer_index=plan.physical_layer_index)

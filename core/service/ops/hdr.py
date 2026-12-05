@@ -39,6 +39,7 @@ from core.hdr_inspection.measure import (
     packet_counter,
 )
 from core.hdr_inspection.report import report_data, write_report
+from core.hdr_inspection.snapshot import SEPARATE_LAYERS_FEL, separate_layers
 from core.hdr_inspection.tonemap import TvModel
 from core.i18n import translate_text
 from core.inspector import FileInspector
@@ -249,6 +250,8 @@ def fel_analysis(config: AppConfig, report: InspectionReport, *, interval_s: int
     from core.hdr_inspection.fel_layer import scan_in_background
 
     snapshot, dovi = report.snapshot, report.dovi
+    if separate_layers(snapshot):
+        raise JobError(translate_text(SEPARATE_LAYERS_FEL), EXIT_ARGS)
     if dovi is None or dovi.el_type is None:
         raise JobError("FEL Analyzer : aucune couche d'amélioration Dolby Vision (profil 7 attendu).", EXIT_ARGS)
     kind = nothing_to_measure(dovi)

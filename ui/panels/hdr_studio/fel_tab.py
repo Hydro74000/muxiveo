@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QComboBox, QGridLayout, QHBoxLayout, QLabel, QSpin
 
 from core.hdr_inspection import InspectionReport
 from core.hdr_inspection.fel_analyzer import CATEGORIES, JND_NOTE, LEVELS, FelReport, Moment, recommendation
+from core.hdr_inspection.snapshot import SEPARATE_LAYERS_FEL, separate_layers
 from core.i18n import translate_text
 from ui.design_system import colors as C, font_px, scale
 from ui.panels.hdr_studio.chart import format_time
@@ -176,10 +177,13 @@ class FelTab(QWidget):
         snapshot = self._report.snapshot if self._report is not None else None
         return snapshot is not None and snapshot.dovi is not None and snapshot.dovi.el
 
+    def _separate_layers(self) -> bool:
+        return self._report is not None and separate_layers(self._report.snapshot)
+
     def _sync(self) -> None:
         dovi = self._report.dovi if self._report is not None else None
         residual = dovi is None or (dovi.el_type == "FEL" and dovi.residual_active_frames > 0)
-        self.analyse_btn.setEnabled(self.available() and residual and not self._busy)
+        self.analyse_btn.setEnabled(self.available() and not self._separate_layers() and residual and not self._busy)
         self.density.setEnabled(not self._busy)
         self.survival_btn.setEnabled(self._fel is not None and bool(self._fel.samples) and not self._busy)
 
@@ -192,6 +196,9 @@ class FelTab(QWidget):
             self._facts.addWidget(_text(translate_text(
                 "Aucune couche d'amélioration (EL) : le FEL Analyzer concerne les sources Dolby Vision profil 7."),
                 color=C.TEXT_DIM))
+            return
+        if self._separate_layers():
+            self._facts.addWidget(_text(translate_text(SEPARATE_LAYERS_FEL), color=C.TEXT_SEC))
             return
         self._render_facts()
         fel = self._fel

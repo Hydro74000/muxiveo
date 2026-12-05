@@ -4437,10 +4437,11 @@ class RemuxPanel(QWidget):
                                 translate_text("La sortie ne peut pas être la source."))
             return
         tools = ExtractTools(ffmpeg=str(self._config.tool_ffmpeg), dovi_tool=str(self._config.tool_dovi_tool),
-                             hdr10plus_tool=str(self._config.tool_hdr10plus))
+                             hdr10plus_tool=str(self._config.tool_hdr10plus), ffprobe=str(self._config.tool_ffprobe))
         self.log_message.emit("INFO", translate_text("{label} vers {name}…", label=label, name=out_path.name))
         signals = start_extraction(info, [(plan, out_path)], tools=tools, existing=existing,
-                                   progress_args=ffmpeg_progress_args())
+                                   progress_args=ffmpeg_progress_args(),
+                                   work_root=Path(self._config.work_dir) if plan.bluray_layers is not None else None)
         self.extract_started.emit(
             signals,
             {

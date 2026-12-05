@@ -69,14 +69,8 @@ def test_remux_routes_a_shared_p7_artifact_only_for_selected_logical_video(tmp_p
     assert remux_bluray_dovi.bluray_dovi_video_positions(config) == ()
 
 
-def test_equal_picture_counts_do_not_allow_timestamp_shift():
-    base = SimpleNamespace(timestamp_ns=0)
-    enhancement = SimpleNamespace(timestamp_ns=41_708_333)
-    assert not bluray_dovi._matching_picture((base, enhancement), (((0, 1), {1}), ((0, 1), {1, 62})))
-
-
 @pytest.mark.parametrize("has_stream_group", [False, True])
-def test_pair_is_retained_when_the_rpu_tool_is_unavailable(monkeypatch, has_stream_group):
+def test_unsignalled_pair_needs_an_rpu_read_in_the_el(monkeypatch, has_stream_group):
     declared = [SimpleNamespace(kind="video", pid=PAIR.base_pid)]
     monkeypatch.setattr(bluray_dovi, "title_for_playlist", lambda _path: SimpleNamespace(streams=declared))
     monkeypatch.setattr(bluray_dovi, "_dolby_vision_groups",
@@ -86,29 +80,43 @@ def test_pair_is_retained_when_the_rpu_tool_is_unavailable(monkeypatch, has_stre
     pair = bluray_dovi.detect_bluray_dolby_vision(
         Path("00800.mpls"), [_video(0, PAIR.base_pid), _video(4, PAIR.enhancement_pid)], detector,
     )
-    assert pair == replace(PAIR, el_type=None)
+    assert pair == (replace(PAIR, el_type=None) if has_stream_group else None)
 
 
-def test_bluray_timeline_uses_playlist_origin_before_video_mapping(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source_timestamps", [False, True])
+def test_layers_keep_their_place_on_the_playlist_timeline(tmp_path, monkeypatch, source_timestamps):
+    from core.workflows import remux_sync_rewrite
     from core.workflows.common import audio_timestamps
 
     source = tmp_path / "00800.mpls"
     monkeypatch.setattr(bluray_dovi, "title_for_playlist", lambda _path: SimpleNamespace(segments=()))
     monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload",
                         lambda *_args, **_kwargs: {"format": {"start_time": "4199"}})
+    monkeypatch.setattr(remux_sync_rewrite, "probe_origin_payload", lambda *_a, **_k: {
+        "format": {"start_time": "4199", "format_name": "mpegts"},
+        "streams": [{"index": 0, "start_time": "4200.5"}, {"index": 4, "start_time": "4200.5"},
+                    {"index": 2, "start_time": "4199"}],
+    })
 
     class StopAfterCommand(Exception):
         pass
 
     def run(command, label):
-        assert command[command.index("-itsoffset") + 1] == "-4199.000000000"
-        assert command.index("-copyts") < command.index("-i") < command.index("-map")
-        assert "-start_at_zero" not in command
+        offset = command[command.index("-itsoffset") + 1]
+        if source_timestamps:
+            # Producteurs du muxage natif : horodatages bruts rebasés sur l'origine de la playlist.
+            assert offset == "-4199.000000000"
+            assert command.index("-copyts") < command.index("-i") < command.index("-map")
+        else:
+            # Chronologie de FFmpeg (sauts de jonction corrigés) : départ des couches rétabli.
+            assert offset == "1.500000000"
+            assert "-copyts" not in command
         raise StopAfterCommand
 
     with pytest.raises(StopAfterCommand):
         bluray_dovi.prepare_bluray_dolby_vision(
             source, PAIR, tmp_path / "work", ffmpeg="ffmpeg", dovi_tool="dovi_tool", run=run, cancelled=None,
+            source_timestamps=source_timestamps,
         )
 
 
@@ -122,17 +130,41 @@ def _m2ts(path, pids):
     return path
 
 
-def test_layer_size_is_estimated_from_sampled_m2ts_packets(tmp_path):
-    clip = _m2ts(tmp_path / "00001.m2ts", [PAIR.base_pid, PAIR.enhancement_pid, 0x1100, 0x1200] * 64)
-    segment = SimpleNamespace(path=clip)
-    title = SimpleNamespace(segments=(segment, segment))
-    assert bluray_dovi.estimated_layer_bytes(title, {PAIR.base_pid, PAIR.enhancement_pid}) == clip.stat().st_size // 2
+def _clpi(path, duration_s):
+    sequence = bytes(4) + bytes([0, 1]) + bytes(4) + bytes([1, 0]) + bytes(6) + bytes(4) + \
+        round(duration_s * 45000).to_bytes(4, "big")
+    path.write_bytes(b"HDMV0300" + (40).to_bytes(4, "big") + bytes(28) + sequence)
+    return path
+
+
+def _segment(clip, start, end):
+    return SimpleNamespace(path=clip, clip_id=clip.stem, in_time_s=start, out_time_s=end)
+
+
+def test_clip_duration_is_read_from_its_clpi(tmp_path):
+    assert bluray_dovi.clip_duration_s(_clpi(tmp_path / "00001.clpi", 7863.856)) == pytest.approx(7863.856)
+    assert bluray_dovi.clip_duration_s(tmp_path / "missing.clpi") is None
+
+
+def test_layer_size_counts_every_played_segment(tmp_path):
+    (tmp_path / "STREAM").mkdir()
+    (tmp_path / "CLIPINF").mkdir()
+    clip = _m2ts(tmp_path / "STREAM" / "00001.m2ts", [PAIR.base_pid, PAIR.enhancement_pid, 0x1100, 0x1200] * 64)
+    pids = {PAIR.base_pid, PAIR.enhancement_pid}
+    size = clip.stat().st_size
+    # Clip rejoué : réécrit à chaque passage (sans CLPI : clip entier par segment).
+    title = SimpleNamespace(segments=(_segment(clip, 0, 46), _segment(clip, 0, 46)))
+    assert bluray_dovi.estimated_layer_bytes(title, pids) == size
+    # Part jouée d'après la durée du clip lue dans son CLPI.
+    _clpi(tmp_path / "CLIPINF" / "00001.clpi", 40)
+    title = SimpleNamespace(segments=(_segment(clip, 4199, 4209),))
+    assert bluray_dovi.estimated_layer_bytes(title, pids) == size // 8
 
 
 def test_insufficient_space_stops_before_demuxing_the_layers(tmp_path, monkeypatch):
     clip = _m2ts(tmp_path / "00001.m2ts", [PAIR.base_pid] * 32)
     monkeypatch.setattr(bluray_dovi, "title_for_playlist",
-                        lambda _path: SimpleNamespace(segments=(SimpleNamespace(path=clip),)))
+                        lambda _path: SimpleNamespace(segments=(_segment(clip, 0, 10),)))
     monkeypatch.setattr(bluray_dovi, "disk_usage", lambda _path: SimpleNamespace(free=clip.stat().st_size - 1))
     run = Mock()
     with pytest.raises(RuntimeError, match="Espace de travail insuffisant"):
@@ -143,28 +175,49 @@ def test_insufficient_space_stops_before_demuxing_the_layers(tmp_path, monkeypat
     run.assert_not_called()
 
 
-@pytest.mark.parametrize("enhancement_nals,message", [
-    ({1}, "sans RPU Dolby Vision à l'image 1"),
-    ({1, 62}, None),
+def _nals(*types):
+    return b"".join((2).to_bytes(4, "big") + bytes([nal_type << 1, 1]) for nal_type in types)
+
+
+_SPS = b"\x42\x01\xaa"
+_HVCC = bytes([1]) + bytes(20) + bytes([0x03, 1, 33]) + (1).to_bytes(2, "big") + (3).to_bytes(2, "big") + _SPS
+
+
+@pytest.mark.parametrize("base_ms,enhancement_types,message,parameter_sets", [
+    # Images clés de l'EL ailleurs que celles de la BL (POC différents) : seuls instant et RPU comptent.
+    ((0, 42), [(19, 32, 33, 34, 62), (1, 62)], None, False),
+    ((0, 42), [(1, 62), (1, 62)], None, True),   # extrait en milieu de GOP de l'EL
+    ((0, 42), [(19, 62), (1,)], "sans RPU Dolby Vision à l'image 2", False),
+    ((0, 41), [(19, 62), (1, 62)], "désalignées à l'image 2", False),
 ])
-def test_layers_are_combined_only_when_every_el_picture_carries_an_rpu(tmp_path, monkeypatch, enhancement_nals,
-                                                                      message):
+def test_layers_are_paired_by_instant_and_rpu(tmp_path, monkeypatch, base_ms, enhancement_types, message,
+                                              parameter_sets):
     from core.matroska import reader
-    from core.matroska.hevc import payload_rewriter, poc
+    from core.matroska.hevc import payload_rewriter
 
     timed, timed_enhancement = tmp_path / "base.mkv", tmp_path / "enhancement.mkv"
     timed.write_bytes(b"bl")
     timed_enhancement.write_bytes(b"el")
-    packet = SimpleNamespace(timestamp_ns=0)
-    monkeypatch.setattr(reader, "MatroskaReader", lambda _path: SimpleNamespace(blocks=lambda: iter([packet])))
-    monkeypatch.setattr(poc, "iter_pictures", lambda path, **_k: iter(
-        [((0, 0), frozenset(enhancement_nals if path.name == "enhancement.hevc" else {1}))]))
+
+    def block(ms, payload=b""):
+        return SimpleNamespace(timestamp_ns=None, timestamp_ms=ms, payload=payload)
+
+    blocks = {
+        timed: [block(ms) for ms in base_ms],
+        timed_enhancement: [block(ms, _nals(*types)) for ms, types in zip((0, 42), enhancement_types)],
+    }
+    monkeypatch.setattr(reader, "MatroskaReader", lambda path: SimpleNamespace(
+        tracks=lambda: [SimpleNamespace(codec_private=_HVCC)],
+        blocks=lambda **_k: iter(blocks[path]),
+    ))
     rewrite = Mock(side_effect=lambda **kw: kw["output"].write_bytes(b"p7"))
     monkeypatch.setattr(payload_rewriter.MatroskaHevcPayloadRewriter, "rewrite", lambda _self, **kw: rewrite(**kw))
-    commands = []
+    commands, muxed_enhancement = [], []
 
     def run(command, _label):
         commands.append(command)
+        if command[:2] == ["dovi_tool", "mux"]:
+            muxed_enhancement.append(Path(command[command.index("--el") + 1]).read_bytes())
         for output in (Path(arg) for arg in command if arg.endswith(".hevc")):
             if output.parent == tmp_path and not output.exists():
                 output.write_bytes(b"x")
@@ -173,11 +226,12 @@ def test_layers_are_combined_only_when_every_el_picture_carries_an_rpu(tmp_path,
     if message:
         with pytest.raises(RuntimeError, match=message):
             bluray_dovi.combine_dolby_vision_layers(timed, timed_enhancement, PAIR, tmp_path, **kwargs)
-        assert not any("mux" in command for command in commands)
+        assert not commands
         return
     output = bluray_dovi.combine_dolby_vision_layers(timed, timed_enhancement, PAIR, tmp_path, **kwargs)
     assert output.read_bytes() == b"p7"
     assert commands[-1][:2] == ["dovi_tool", "mux"]
+    assert muxed_enhancement == [b"\x00\x00\x00\x01" + _SPS + b"x" if parameter_sets else b"x"]
     record = rewrite.call_args.kwargs["dovi_record"]
     assert (record.profile, record.el_present, record.bl_signal_compat_id) == (7, True, 6)
     assert not timed.exists() and not timed_enhancement.exists()
@@ -200,3 +254,23 @@ def test_p7_remux_requires_dovi_tool_but_not_a_known_layer_type(tmp_path):
     assert not any("FEL/MEL" in error for error in errors)
     base.bluray_base_only = True
     assert "dovi_tool" not in workflow.compile_plan(config).required_tools
+
+
+def test_ffmpeg_preview_reads_the_planned_p7_instead_of_the_base_layer(tmp_path):
+    from core.workflows.remux import RemuxWorkflow
+
+    source = tmp_path / "00800.mpls"
+    source.touch()
+    base = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
+    audio = TrackEntry(2, "audio", "DTS", "", "", "")
+    config = RemuxConfig([SourceInput(source, 0, [base, audio])], tmp_path / "out.mkv",
+                         [(0, 0, base.entry_id), (0, 2, audio.entry_id)])
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    command = workflow.planned_command(config)
+    planned = str(remux_bluray_dovi.PLANNED_WORK_DIR / "bluray-dovi-0" / "p7.mkv")
+    assert planned in command
+    assert command[command.index("-map") + 1] == "1:0"  # vidéo lue dans la P7 préparée, audio dans la playlist
+    assert "dovi_tool mux" in workflow.preview_command(config)
+    assert workflow.execution_preview(config).get("command", command) == command
+    base.bluray_base_only = True
+    assert workflow.planned_command(config) == workflow.build_command(config)

@@ -5041,8 +5041,12 @@ class EncodePanel(QWidget):
             not self._displayed_bluray_base_only and wants_fel_bake(self._bake_fel_choice, sub_profile)
         )
         self._bake_fel_cb.setEnabled(codec != "copy" and not self._displayed_bluray_base_only)
-        # Analyse : sources à couche d'amélioration (profil 7) seulement.
-        self._fel_analyse_btn.setVisible(getattr(source, "dovi_profile", None) == 7)
+        # Analyse : sources à couche d'amélioration (profil 7) lisibles en une piste (pas un Blu-ray à deux flux).
+        pair = getattr(self._file_info, "bluray_dolby_vision", None)
+        self._fel_analyse_btn.setVisible(
+            getattr(source, "dovi_profile", None) == 7
+            and (pair is None or pair.base_index != getattr(source, "index", None))
+        )
         self._fel_device_combo.setEnabled(codec != "copy" and self._bake_fel_cb.isChecked())
         self._fel_precision_combo.setEnabled(codec != "copy" and self._bake_fel_cb.isChecked())
         self._sync_fel_hdr10plus_option()

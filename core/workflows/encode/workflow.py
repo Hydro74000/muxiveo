@@ -2802,9 +2802,11 @@ class EncodeWorkflow(QObject):
         return float(keyframe_s)
 
     def _cut_preview_stream(self, source: Path, output: Path, stream_index: int, keyframe_s: Fraction,
-                            duration_s: float, signals: TaskSignals, *, label: str = "ffmpeg-preview-source") -> None:
+                            duration_s: float, signals: TaskSignals, *, label: str = "ffmpeg-preview-source",
+                            from_any_picture: bool = False) -> None:
         cmd = self._build_preview_source_segment_cmd(source, output, stream_index=stream_index, start_s=keyframe_s,
-                                                     duration_s=max(0.5, duration_s))
+                                                     duration_s=max(0.5, duration_s),
+                                                     from_any_picture=from_any_picture)
         self._runner._run_cmd(cmd, cwd=output.parent, label=label,
                               progress_cb=lambda line: signals.progress.emit(line),
                               progress_pct_cb=lambda _pct: None, signals=signals)
@@ -2822,8 +2824,10 @@ class EncodeWorkflow(QObject):
             base, enhancement = work / "base.mkv", work / "enhancement.mkv"
             self._cut_preview_stream(source, base, layers.base_index, keyframe_s, duration_s, signals)
             self._check_cancelled(signals)
+            # EL copiée dès l'image clé de la BL : ses images clés peuvent tomber ailleurs (premières images
+            # alors reconstruites sans résiduel jusqu'à la sienne).
             self._cut_preview_stream(source, enhancement, layers.enhancement_index, keyframe_s, duration_s, signals,
-                                     label="ffmpeg-preview-source-el")
+                                     label="ffmpeg-preview-source-el", from_any_picture=True)
             self._check_cancelled(signals)
 
             def run(command: list[str], label: str) -> None:
@@ -2974,9 +2978,13 @@ class EncodeWorkflow(QObject):
         stream_index: int,
         start_s: Fraction | float,
         duration_s: float,
+        from_any_picture: bool = False,
     ) -> list[str]:
         """Copie du segment depuis l'image clé ``start_s`` (instant exact) : ``-ss`` au µs supérieur, images de tête
-        de PTS négatif (RASL d'un GOP ouvert, non décodables) retirées avec leurs RPU / EL."""
+        de PTS négatif (RASL d'un GOP ouvert, non décodables) retirées avec leurs RPU / EL.
+
+        ``from_any_picture`` : copie dès la première image au-delà de ``start_s``, image clé ou non (EL Blu-ray
+        découpée à l'image clé de la BL, sans attendre la sienne)."""
         cmd = [
             self._ffmpeg,
             "-hide_banner",
@@ -2993,6 +3001,7 @@ class EncodeWorkflow(QObject):
             "-sn",
             "-dn",
             "-map_metadata", "-1",
+            *(["-copyinkf"] if from_any_picture else []),
             *matroska_output_args(self._ffmpeg, output),
             str(output),
         ])
@@ -3501,10 +3510,15 @@ class EncodeWorkflow(QObject):
         """Type FEL / MEL du couple, relu sur la vidéo P7 reconstituée s'il n'a pas été identifié à l'inspection."""
         if pair.el_type in {"FEL", "MEL"}:
             return pair.el_type
+        from core.subprocess_utils import ProbeCancelledError
+
         detector = _DoviProfileDetector(ffmpeg_bin=self._ffmpeg, dovi_tool_bin=self._bins.get("dovi_tool") or "dovi_tool")
-        found = detector.detect_from_dovi_tool(
-            artifact, cancel_event=signals._cancel_event if signals is not None else None,
-        )
+        try:
+            found = detector.detect_from_dovi_tool(
+                artifact, cancel_event=signals._cancel_event if signals is not None else None,
+            )
+        except ProbeCancelledError as exc:
+            raise TaskCancelledError() from exc
         self._check_cancelled(signals)
         if found.profile == 7 and found.el_type in {"FEL", "MEL"}:
             return found.el_type
@@ -3557,10 +3571,12 @@ class EncodeWorkflow(QObject):
                 kind = f"P7 {pair.el_type}" if pair.el_type else "P7"
                 self.log_message.emit("INFO", f"Préparation Dolby Vision {kind} : {source.name}")
                 try:
+                    # Audio de la playlist lu par FFmpeg sans -copyts : même chronologie pour la vidéo.
                     artifact = prepare_bluray_dolby_vision(
                         source, pair, work_dir / f"bluray-dovi-{len(artifacts)}",
                         ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), dovi_tool=dovi_tool, run=run,
                         cancelled=cancel_event.is_set if cancel_event is not None else None,
+                        source_timestamps=False,
                     )
                 except (ProbeCancelledError, HevcStreamCancelled, MatroskaWriteCancelled) as exc:
                     raise TaskCancelledError() from exc

@@ -275,14 +275,24 @@ class RemuxWorkflow(QObject):
             needs_strict_interleave_fn=_common_needs_strict_interleave,
         )
 
-    def preview_command(self, config: RemuxConfig) -> str:
-        from core.workflows.remux_bluray_dovi import bluray_dovi_video_positions
+    def planned_command(self, config: RemuxConfig) -> list[str]:
+        """Commande FFmpeg du muxage final : vidéos Dolby Vision Blu-ray lues dans leur P7 préparée."""
+        from core.workflows.remux_bluray_dovi import planned_remux_bluray_dovi
 
-        reference = _preview_remux_command_helper(config, build_command=self.build_command)
+        return self.build_command(planned_remux_bluray_dovi(config))
+
+    def preview_command(self, config: RemuxConfig) -> str:
+        from core.workflows.remux_bluray_dovi import (
+            PLANNED_WORK_DIR, bluray_dovi_video_positions, planned_remux_bluray_dovi,
+        )
+
+        reference = _preview_remux_command_helper(planned_remux_bluray_dovi(config), build_command=self.build_command)
         if bluray_dovi_video_positions(config):
             reference = "\n".join((
-                preview_comment("Préparation Dolby Vision P7 : reconstitution BL+EL+RPU avant le muxage."),
-                preview_comment("Référence du mapping de la playlist avant préparation :"),
+                preview_comment("Préparation Dolby Vision P7 par Muxiveo avant le muxage : BL et EL de la playlist "
+                                "démuxées, vérifiées image par image, réunies par dovi_tool mux (BL+EL+RPU)."),
+                preview_comment(f"Vidéo P7 lue dans {PLANNED_WORK_DIR}/bluray-dovi-N/p7.mkv, créé au lancement ; "
+                                "son départ dans la playlist (-itsoffset) est mesuré à ce moment."),
                 reference,
             ))
         report = self.backend_report(config)
@@ -315,7 +325,7 @@ class RemuxWorkflow(QObject):
             return {
                 **report,
                 "action": "external_ffmpeg",
-                "command": self.build_command(config),
+                "command": self.planned_command(config),
             }
         return {
             **report,

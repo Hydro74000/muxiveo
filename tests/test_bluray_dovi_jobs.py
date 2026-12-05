@@ -121,3 +121,93 @@ def test_remux_panel_extracts_from_logical_bluray_track(qt_app, tmp_path, monkey
     assert plan.layer == layer
     assert plan.physical_layer_index == pair.enhancement_index
     assert actual_output == output
+
+
+def _bluray_hdr_info(tmp_path):
+    from core.inspector import HDRType, VideoTrack
+
+    path = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
+    pair = BluRayDolbyVision(0, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
+    track = VideoTrack(
+        index=0, codec="hevc", codec_long="hevc", width=3840, height=2160, frame_rate="24000/1001", bit_depth=10,
+        color_space="yuv420p10le", color_primaries="bt2020", color_transfer="smpte2084", color_matrix="bt2020nc",
+        hdr_type=HDRType.DOLBY_VISION, dovi_profile=7, raw={},
+    )
+    info = FileInfo(path, "mpegts", 10.0, 1, None, video_tracks=[track], hdr_type=HDRType.DOLBY_VISION,
+                    bluray_dolby_vision=pair)
+    return info, pair
+
+
+def test_hdr_inspection_reads_the_rpu_on_the_enhancement_stream(tmp_path):
+    from core.hdr_inspection.inspector import DynamicInspector
+    from core.hdr_inspection.snapshot import build_snapshot, separate_layers
+
+    info, pair = _bluray_hdr_info(tmp_path)
+    snapshot = build_snapshot(info, 0)
+    assert snapshot.dovi is not None and snapshot.dovi.el and separate_layers(snapshot)
+    inspector = DynamicInspector(ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool", hdr10plus_bin="hdr10plus_tool",
+                                 run_cmd=lambda *_a, **_k: None, work_dir=tmp_path)
+    streams = []
+
+    def dovi(_path, stream_index, _start, _span):
+        streams.append(stream_index)
+        raise RuntimeError("arrêt du test")
+
+    inspector._dovi = dovi  # type: ignore[method-assign]
+    inspector.analyze(info, 0)
+    assert streams == [pair.enhancement_index]
+
+
+def test_fel_analyzer_refuses_separate_bluray_layers(tmp_path):
+    from cli.logging import Logger
+    from core.hdr_inspection.snapshot import SEPARATE_LAYERS_FEL, build_snapshot
+    from core.jobs.errors import JobError
+    from core.service.ops import hdr
+
+    info, _pair = _bluray_hdr_info(tmp_path)
+    report = SimpleNamespace(snapshot=build_snapshot(info, 0), dovi=SimpleNamespace(el_type="FEL"))
+    from core.i18n import translate_text
+
+    with pytest.raises(JobError) as raised:
+        hdr.fel_analysis(AppConfig(), report, interval_s=60, survival=None, ffmpeg="ffmpeg", threads=1,  # type: ignore[arg-type]
+                         logger=Logger())
+    assert str(raised.value) == translate_text(SEPARATE_LAYERS_FEL)
+
+
+@pytest.mark.parametrize("container", [False, True])
+def test_logical_bluray_video_is_extracted_as_rebuilt_p7(tmp_path, monkeypatch, container):
+    from core import bluray_dovi
+    from core.jobs import extract
+
+    path = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
+    pair = BluRayDolbyVision(0, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
+    info = FileInfo(path, "mpegts", 1, None, None, bluray_dolby_vision=pair)
+    info.video_tracks = [SimpleNamespace(index=0, codec="hevc", dovi_profile=7, language=None)]
+    plan = extract.plan_track(info, 0, container=container)
+    assert plan.bluray_layers == pair and "P7" in plan.label
+    with pytest.raises(extract.JobError, match="introuvable"):
+        extract.required_tools([plan], extract.ExtractTools("sh", "missing-dovi-tool-test", ffprobe="sh"))
+    work_root = tmp_path / "work"
+    prepared = []
+
+    def prepare(source, layers, work_dir, **kwargs):
+        prepared.append((source, layers, work_dir.parent.parent == work_root))
+        work_dir.mkdir()
+        (work_dir / "p7.mkv").write_bytes(b"p7")
+        return work_dir / "p7.mkv"
+
+    monkeypatch.setattr(bluray_dovi, "prepare_bluray_dolby_vision", prepare)
+    commands = []
+
+    def run(command, label):
+        commands.append((command, label))
+        Path(command[-1]).write_bytes(Path(command[command.index("-i") + 1]).read_bytes())
+
+    output = tmp_path / ("video.mkv" if container else "video.hevc")
+    extract.extract(info, plan, output, tools=extract.ExtractTools("ffmpeg", "dovi_tool"), run=run,
+                    work_root=work_root)
+    assert output.read_bytes() == b"p7"
+    assert prepared == [(path, pair, True)]
+    assert [label for _command, label in commands] == ([] if container else ["extract-p7"])
+    assert not [entry for entry in work_root.iterdir() if entry.is_dir()]  # dossier process supprimé
+    assert extract.plan_track(info, 0, layer="bl").bluray_layers is None

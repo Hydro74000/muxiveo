@@ -25,7 +25,7 @@ def _panel(tmp_path: Path, monkeypatch, outcome: dict[str, Any], before_extract=
     plan = ExtractionPlan("attachment", -1, default_name="police.ttf", label="Police", attachment=0)
     monkeypatch.setattr(panel_module, "plan_attachment", lambda _info, _index: plan)
 
-    def start_extraction(info_, targets, *, tools, existing=None, force=False, progress_args=()):
+    def start_extraction(info_, targets, *, tools, existing=None, force=False, progress_args=(), work_root=None):
         (plan_, output), = targets
         if before_extract is not None:
             before_extract(output)
@@ -39,7 +39,8 @@ def _panel(tmp_path: Path, monkeypatch, outcome: dict[str, Any], before_extract=
 
     monkeypatch.setattr(panel_module, "start_extraction", start_extraction)
     fake = SimpleNamespace(
-        _config=SimpleNamespace(tool_ffmpeg="ffmpeg", tool_dovi_tool="dovi_tool", tool_hdr10plus="hdr10plus_tool"),
+        _config=SimpleNamespace(tool_ffmpeg="ffmpeg", tool_dovi_tool="dovi_tool", tool_hdr10plus="hdr10plus_tool",
+                                tool_ffprobe="ffprobe"),
         _find_source=lambda _id: source,
         _can_start_auxiliary_operation=lambda: True,
         extract_started=SimpleNamespace(emit=lambda *_a: None),

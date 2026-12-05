@@ -149,7 +149,8 @@ def _light_levels(track: VideoTrack, mediainfo: dict) -> tuple[int | None, int |
     return (int(cll) if cll is not None else None), (int(fall) if fall is not None else None)
 
 
-def _dovi(track: VideoTrack) -> DoviRecord | None:
+def _dovi(track: VideoTrack, *, separate_el: bool = False) -> DoviRecord | None:
+    """Record Dolby Vision de la piste ; ``separate_el`` : EL Blu-ray portée par un autre flux physique."""
     data = _side_data(track, "DOVI configuration record")
     if data is not None and isinstance(data.get("dv_profile"), int):
         return DoviRecord(
@@ -162,8 +163,20 @@ def _dovi(track: VideoTrack) -> DoviRecord | None:
             rpu=bool(data.get("rpu_present_flag", 1)),
         )
     if track.dovi_profile is not None:
-        return DoviRecord(track.dovi_profile, None, track.dovi_compat_id, True, False, True)
+        return DoviRecord(track.dovi_profile, None, track.dovi_compat_id, True, separate_el, True)
     return None
+
+
+def separate_layers(snapshot: HdrSnapshot) -> bool:
+    """BL et EL Dolby Vision sur deux flux d'une playlist Blu-ray (aucune piste P7 unique à lire)."""
+    from core.bluray import is_bluray_playlist
+
+    return snapshot.dovi is not None and snapshot.dovi.el and is_bluray_playlist(snapshot.path)
+
+
+#: FEL Analyzer : capture d'une piste P7 unique par l'extension mvo-fel.
+SEPARATE_LAYERS_FEL = ("FEL Analyzer : couches Dolby Vision Blu-ray sur deux flux, non lisibles ensemble par "
+                       "l'extension. Remuxez la playlist en MKV (piste P7), puis analysez ce fichier.")
 
 
 class TrackNotFoundError(ValueError):
@@ -218,7 +231,8 @@ def build_snapshot(info: FileInfo, stream_index: int | None = None) -> HdrSnapsh
         mastering=_mastering(track, mediainfo),
         max_cll=max_cll,
         max_fall=max_fall,
-        dovi=_dovi(track),
+        dovi=_dovi(track, separate_el=getattr(getattr(info, "bluray_dolby_vision", None), "base_index", None)
+                   == track.index),
         hdr10plus=track.hdr_type in (HDRType.HDR10PLUS, HDRType.DOLBY_VISION_HDR10PLUS) or "2094" in hdr_format,
         duration_s=duration,
         frames=frames,

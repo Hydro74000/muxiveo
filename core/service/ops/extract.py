@@ -119,8 +119,11 @@ def media_extract(request: ExtractRequest, ctx: ExecutionContext) -> ExtractResu
     if request.dry_run:
         return ExtractResult(outputs=tuple(results), dry_run=True)
     tools = ExtractTools(ffmpeg=ctx.tool("ffmpeg"), dovi_tool=ctx.tool("dovi_tool"),
-                         hdr10plus_tool=ctx.tool("hdr10plus"))
+                         hdr10plus_tool=ctx.tool("hdr10plus"), ffprobe=ctx.tool("ffprobe"))
     required_tools([plan for plan, _target in targets], tools)
+    # Dossier de travail : reconstitution P7 d'une piste Dolby Vision Blu-ray seulement.
+    work_root = (Path(ctx.overrides.work_dir or ctx.config.work_dir)
+                 if any(plan.bluray_layers is not None for plan, _target in targets) else None)
     total = len(targets)
     for position, (plan, target) in enumerate(targets):
         ctx.cancel.raise_if_cancelled()
@@ -130,7 +133,8 @@ def media_extract(request: ExtractRequest, ctx: ExecutionContext) -> ExtractResu
         def stage_pct(pct: int, done: int = position) -> None:
             ctx.events.progress(pct=(done + pct / 100.0) * 100.0 / total)
 
-        extract(info, plan, target, tools=tools, run=tool_runner(ctx.cancel, stage_pct), force=request.force)
+        extract(info, plan, target, tools=tools, run=tool_runner(ctx.cancel, stage_pct), force=request.force,
+                work_root=work_root, cancelled=ctx.cancel.event.is_set)
         ctx.events.artifact("output", str(target))
     ctx.events.progress(pct=100.0)
     return ExtractResult(outputs=tuple(results))

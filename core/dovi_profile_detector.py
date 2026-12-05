@@ -52,6 +52,9 @@ from core.matroska.reader import strict_demuxer_reads_tracks
 from core.subprocess_utils import ProbeCancelledError, run_probe, subprocess_text_kwargs
 from core.video_sampling import probe_video_duration, video_sample_times
 
+#: Délai d'une commande dovi_tool lancée avec un jeton d'annulation (lecture de 100 RPU au plus).
+_TOOL_PROBE_TIMEOUT_S = 120.0
+
 
 class DoviSubProfile(Enum):
     """Sous-profil Dolby Vision pour le routage encode."""
@@ -304,11 +307,11 @@ class DoviProfileDetector:
             if stream_index is None and direct and ext in {".mkv", ".hevc", ".h265", ".265", ".x265"}:
                 # dovi_tool / FFmpeg configurés, arguments séparés, sans shell.
                 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-                extract = subprocess.run(
+                extract = self._run_tool(
                     [self._dovi_tool, "extract-rpu", "-i", str(source), "-l", "100", "-o", str(rpu_bin)],
-                    capture_output=True, check=False, **subprocess_text_kwargs(),
+                    cancel_event,
                 )
-                if extract.returncode != 0 or not rpu_bin.exists():
+                if extract is None or extract.returncode != 0 or not rpu_bin.exists():
                     return DoviDetectionResult(
                         sub_profile=DoviSubProfile.UNKNOWN,
                         profile=None, level=None, bl_signal_compat_id=None,
@@ -347,17 +350,16 @@ class DoviProfileDetector:
             try:
                 # dovi_tool / FFmpeg configurés, arguments séparés, sans shell.
                 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-                result = subprocess.run(
-                    [self._dovi_tool, "info", "-i", str(rpu_bin), "--summary"],
-                    capture_output=True, check=False, **subprocess_text_kwargs(),
-                )
+                summary = self._run_tool([self._dovi_tool, "info", "-i", str(rpu_bin), "--summary"], cancel_event)
+                if summary is None:
+                    return self.parse_dovi_tool_output("")
             except (FileNotFoundError, OSError):
                 return DoviDetectionResult(
                     sub_profile=DoviSubProfile.UNKNOWN,
                     profile=None, level=None, bl_signal_compat_id=None,
                     raw_source="none",
                 )
-            text = (result.stdout or "") + (result.stderr or "")
+            text = (summary.stdout or "") + (summary.stderr or "")
             return self.parse_dovi_tool_output(text)
         except (FileNotFoundError, OSError):
             return DoviDetectionResult(
@@ -371,6 +373,18 @@ class DoviProfileDetector:
                 rpu_dir.rmdir()
             except OSError:
                 pass
+
+    @staticmethod
+    def _run_tool(command: list[str], cancel_event: threading.Event | None) -> subprocess.CompletedProcess | None:
+        """Commande dovi_tool ; avec jeton : bornée et annulable (:class:`ProbeCancelledError`), ``None`` au délai."""
+        if cancel_event is None:
+            # dovi_tool configuré, arguments séparés, sans shell.
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+            return subprocess.run(command, capture_output=True, check=False, **subprocess_text_kwargs())
+        try:
+            return run_probe(command, timeout=_TOOL_PROBE_TIMEOUT_S, cancel_event=cancel_event)
+        except subprocess.TimeoutExpired:
+            return None
 
     def parse_dovi_tool_output(self, text: str) -> DoviDetectionResult:
         """Parse une sortie texte ``dovi_tool info`` (testable sans subprocess)."""

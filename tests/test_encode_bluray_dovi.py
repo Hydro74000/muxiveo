@@ -122,6 +122,8 @@ def test_preview_cuts_both_layers_at_the_same_keyframe_and_rebuilds_p7(bluray_en
     assert start == 12.0 and output.read_bytes() == b"p7"
     assert [cmd[cmd.index("-map") + 1] for cmd in cuts] == ["0:3", "0:4"]
     assert len({cmd[cmd.index("-ss") + 1] for cmd in cuts}) == 1
+    # BL depuis son image clé ; EL dès la même image, même hors image clé de sa couche.
+    assert ["-copyinkf" in cmd for cmd in cuts] == [False, True]
     assert not (config.work_dir / "token_source.dovi").exists()
 
 
@@ -209,3 +211,25 @@ def test_p7_and_base_only_clones_keep_the_video_delay(bluray_encode):
         TrackOffset("video", prepare.return_value, 0, 125),
         TrackOffset("audio", config.source, 2, 250),
     ]
+
+
+def test_layer_type_relecture_is_cancellable(bluray_encode, monkeypatch):
+    from core.dovi_profile_detector import DoviProfileDetector
+    from core.runner import TaskCancelledError, TaskSignals
+
+    workflow, config, detect, _ = bluray_encode
+    pair = replace(detect.return_value, el_type=None)
+    calls = []
+
+    def cancelled_probe(command, *, timeout, cancel_event):
+        calls.append(command)
+        cancel_event.set()
+        raise ProbeCancelledError("Sonde annulée.")
+
+    monkeypatch.setattr("core.dovi_profile_detector.run_probe", cancelled_probe)
+    artifact = config.work_dir / "p7.mkv"
+    artifact.write_bytes(b"")
+    with pytest.raises(TaskCancelledError):
+        workflow._prepared_p7_el_type(artifact, pair, TaskSignals())
+    assert calls and calls[0][1:3] == ["extract-rpu", "-i"]
+    assert DoviProfileDetector._run_tool(["true"], None).returncode == 0  # sans jeton : comportement inchangé
