@@ -1463,6 +1463,7 @@ class EncodeWorkflow(QObject):
                 ffmpeg_thread_args=self._ffmpeg_thread_args,
                 log=self.log_message.emit,
                 build_encode_plan=self._build_encode_plan,
+                ffprobe_bin=self._ffprobe_path(),
                 decide_strict_interleave_with_prescan=self._postprocess_service.decide_strict_interleave_with_prescan,
                 syncer_factory=FfmpegTimelineSync,
                 fallback_helper_factory=TimelineSyncFallbackHelper,
@@ -3201,9 +3202,11 @@ class EncodeWorkflow(QObject):
         errors.extend(self._restoration_validation_errors(config))
         # Backend natif strict : toute incompatibilité est signalée avant
         # l'encodage lourd, aucun repli FFmpeg n'est autorisé.
-        # Vidéos Blu-ray à reconstituer : lues dans leur P7 Matroska au muxage (prévision).
-        mux_decision = self.select_mux_backend(
-            self._with_planned_p7(config, lambda video: self._requests_bluray_layers(config, video)))
+        # Vidéos Blu-ray reconstituées (couple signalé par l'inspection) : lues dans leur P7 Matroska au muxage.
+        mux_decision = self.select_mux_backend(self._with_planned_p7(
+            config,
+            lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video),
+        ))
         if mux_decision.requested == "native" and mux_decision.diagnostics:
             errors.extend(
                 f"Backend natif indisponible : {reason}."
@@ -3553,7 +3556,7 @@ class EncodeWorkflow(QObject):
         return dataclasses.replace(config, video=planned[0], video_tracks=planned)
 
     def _requests_bluray_layers(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
-        """Vidéo d'une playlist Blu-ray à lire en P7 si la playlist porte un couple (prévision de la validation)."""
+        """Vidéo d'une playlist Blu-ray à lire en P7 si la playlist porte un couple (détection à la préparation)."""
         from core.bluray import is_bluray_playlist
 
         return self._needs_bluray_layers(video) and is_bluray_playlist(self._video_source_from_settings(config, video))

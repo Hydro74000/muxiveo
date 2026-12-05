@@ -449,7 +449,8 @@ def resolve_encode(
             state["crop"] = _detect_crop(crop, info, track, state, detect_crop, logger, label)
         settings = video_settings_from_state(state, ctx, stream_index=track.mkv_tid, source_path=source.path,
                                              track_entry_id=track.entry_id,
-                                             bluray_base_only=bool(track.bluray_base_only), env=env)
+                                             bluray_base_only=bool(track.bluray_base_only), env=env,
+                                             bluray_dolby_vision_pair=track.bluray_dolby_vision is not None)
         if block.target_size_mb is not None and settings.quality_mode == QualityMode.SIZE:
             settings = dataclasses.replace(settings, target_size_mb=block.target_size_mb)
         video_tracks.append(settings)

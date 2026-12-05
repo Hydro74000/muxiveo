@@ -34,6 +34,8 @@ class EncodeMultisourceSyncCallbacks:
     decide_strict_interleave_with_prescan: Callable[..., bool]
     syncer_factory: Callable[..., FfmpegTimelineSync] = FfmpegTimelineSync
     fallback_helper_factory: Callable[..., TimelineSyncFallbackHelper] = TimelineSyncFallbackHelper
+    #: ffprobe configuré : origine des sous-titres extraits (sinon celui voisin de ffmpeg).
+    ffprobe_bin: str | None = None
 
 
 def append_offset_aux_inputs(
@@ -135,6 +137,7 @@ class EncodeMultisourceSyncService:
             ffmpeg_bin=cb.ffmpeg_bin,
             ffmpeg_thread_args=cb.ffmpeg_thread_args(),
             log_cb=lambda msg: cb.log("INFO", msg),
+            **({"ffprobe_bin": cb.ffprobe_bin} if cb.ffprobe_bin else {}),
         )
 
         cancel_cb = signals._cancel_event.is_set if signals is not None else None

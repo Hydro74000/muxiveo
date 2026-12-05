@@ -806,6 +806,7 @@ def video_settings_from_state(
     track_entry_id: str | None,
     bluray_base_only: bool = False,
     env: EncoderEnvironment | None = None,
+    bluray_dolby_vision_pair: bool = False,
 ) -> VideoEncodeSettings:
     """Réglages d'encodage d'une piste d'après son état (HDR effectif selon la source et le codec)."""
     env = env or EncoderEnvironment()
@@ -824,6 +825,7 @@ def video_settings_from_state(
         source_path=source_path,
         track_entry_id=track_entry_id,
         bluray_base_only=bluray_base_only,
+        bluray_dolby_vision_pair=bluray_dolby_vision_pair,
         codec=codec,
         quality_mode=mode,
         rate_control=str(state.get("rate_control") or ""),

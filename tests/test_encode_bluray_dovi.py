@@ -282,9 +282,32 @@ def test_native_decision_counts_only_the_videos_really_rebuilt(bluray_encode, mo
 def test_strict_native_validation_plans_the_rebuilt_p7_inputs(bluray_encode):
     workflow, config, _, _ = bluray_encode
     # Deux vidéos P7 en Copy, sans piste annexe copiée de la playlist (scénario de la relecture).
-    strict = replace(config, mux_backend="native", video_tracks=[config.video, replace(config.video)],
+    p7 = replace(config.video, bluray_dolby_vision_pair=True)
+    strict = replace(config, mux_backend="native", video=p7, video_tracks=[p7, replace(p7)],
                      audio_tracks=[], track_time_offsets=[])
     assert workflow.select_mux_backend(strict).diagnostics  # playlists copiées : non Matroska avant préparation
-    planned = workflow._with_planned_p7(strict, lambda video: workflow._requests_bluray_layers(strict, video))
-    assert not workflow.select_mux_backend(planned).diagnostics
     assert not any("Backend natif indisponible" in error for error in workflow.validate(strict))
+    # Playlist sans couple signalé par l'inspection : rien n'est reconstitué, l'incompatibilité reste signalée.
+    plain = replace(strict, video=config.video, video_tracks=[config.video, replace(config.video)])
+    assert any("Backend natif indisponible" in error for error in workflow.validate(plain))
+
+
+def test_encode_timeline_sync_uses_the_configured_ffprobe(bluray_encode, monkeypatch):
+    from core.workflows.encode.runtime import multisource_sync
+
+    workflow, config, _, _ = bluray_encode
+    workflow._bins["ffprobe"] = "/opt/configured/ffprobe"
+    built = {}
+
+    class _Service:
+        def __init__(self, callbacks):
+            built["ffprobe"] = callbacks.ffprobe_bin
+
+        def prepare(self, **_kwargs):
+            return {}, [], None, False
+
+    monkeypatch.setattr("core.workflows.encode.workflow._EncodeMultisourceSyncService", _Service)
+    workflow._prepare_multisource_sync(config=config, all_sources=[config.source], sync_base_input_idx=1,
+                                       work_dir=config.work_dir)
+    assert built["ffprobe"] == workflow._ffprobe_path()
+    assert multisource_sync.EncodeMultisourceSyncCallbacks.__dataclass_fields__["ffprobe_bin"].default is None

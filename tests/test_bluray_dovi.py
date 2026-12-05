@@ -449,3 +449,6 @@ def test_remux_validation_reports_an_invalid_mapping_without_raising(tmp_path):
                          [(0, 0, base.entry_id), (0, 9, "missing")], mux_backend="ffmpeg")
     errors = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(config)
     assert errors and remux_bluray_dovi.P7_NATIVE_MUX_REQUIRED not in errors
+    # Synchro physique : le plan lui-même ne se compile pas ; diagnostic rendu, aucune exception.
+    physical = replace(config, sync_mode="physical")
+    assert RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(physical)

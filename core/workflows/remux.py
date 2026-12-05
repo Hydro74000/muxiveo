@@ -235,7 +235,11 @@ class RemuxWorkflow(QObject):
     def validate(self, config: RemuxConfig, *, plan: MuxExecutionPlan | None = None) -> list[str]:
         from core.workflows.remux_bluray_dovi import P7_NATIVE_MUX_REQUIRED, bluray_dovi_video_positions
 
-        plan = plan if plan is not None else self.compile_plan(config)
+        if plan is None:
+            try:
+                plan = self.compile_plan(config)
+            except RemuxError as exc:
+                return [str(exc)]  # mapping impossible à compiler (synchro physique) : diagnostic, pas d'exception
         errors = _validate_remux_config(
             config,
             track_order_parts=self._track_order_parts,

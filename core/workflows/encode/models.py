@@ -422,6 +422,9 @@ class VideoEncodeSettings:
     fel_hdr10plus: str = "recompute"
     fel_context: FelExecution | None = field(default=None, repr=False, compare=False)
     bluray_base_only: bool = False
+    # Inspection : piste logique d'un couple Dolby Vision Blu-ray (BL + EL sur deux flux) ; la préparation
+    # le confirme par sa propre détection, la validation s'en sert sans sonder la playlist.
+    bluray_dolby_vision_pair: bool = field(default=False, repr=False, compare=False)
     bluray_dovi_el_type: str | None = field(default=None, repr=False, compare=False)
     # Départ de la BL relativement à la playlist complète, avant séparation audio/vidéo.
     bluray_dovi_start_offset_s: float | None = field(default=None, repr=False, compare=False)

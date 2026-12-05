@@ -6001,6 +6001,8 @@ class EncodePanel(QWidget):
             source_path=video_source,
             track_entry_id=track_entry_id,
             bluray_base_only=base_only,
+            bluray_dolby_vision_pair=bool(selected_track is not None
+                                          and selected_track.bluray_dolby_vision is not None),
             codec=codec,
             quality_mode=mode,
             rate_control=rc_spec.rc_id if rc_spec is not None else "",
@@ -6060,6 +6062,7 @@ class EncodePanel(QWidget):
             track_entry_id=self._video_entry_id(track),
             bluray_base_only=bool(track.bluray_base_only),
             env=self._encoder_environment(),
+            bluray_dolby_vision_pair=track.bluray_dolby_vision is not None,
         )
 
     @staticmethod
