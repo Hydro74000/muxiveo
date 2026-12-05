@@ -229,3 +229,22 @@ def test_cross_volume_p7_move_stops_when_cancelled(tmp_path, monkeypatch):
     assert source.exists()
     extract._move_cancellable(source, target, lambda: False)
     assert target.read_bytes() == b"p7" * 1024 and not source.exists()
+
+
+@pytest.mark.parametrize("note", ["", "Dolby Vision Blu-ray : playlist de plusieurs segments, reconstitution P7 non "
+                                      "prise en charge ; BL et EL laissées en pistes séparées."])
+def test_exact_job_asking_for_p7_is_refused_when_the_pair_is_unavailable(tmp_path, monkeypatch, note):
+    from core.jobs.errors import JobError
+
+    path = tmp_path / "00800.mpls"
+    info = FileInfo(path, "mpegts", 1, None, None, bluray_dolby_vision_note=note)
+    base = TrackEntry(0, "video", "HEVC", "", "", "", file_id="src0")
+    el = TrackEntry(4, "video", "HEVC", "", "", "", file_id="src0")
+    source = SourceInput(path, 0, [base, el])
+    monkeypatch.setattr("core.jobs.remux_config.inspect_sources", lambda *a, **k: ([source], [info], [base, el]))
+    job = {"kind": "exact-job", "sources": [{"path": str(path)}], "output": str(tmp_path / "out.mkv"),
+           "track_order": [{"selector": {"source": 0, "type": "video", "id": 0}}],
+           "tracks": [{"selector": {"source": 0, "type": "video", "id": 0}, "bluray_base_only": False}]}
+    with pytest.raises(JobError, match="P7 demandée mais indisponible") as raised:
+        build_remux_config(job, AppConfig(), CommonOptions(), Logger())
+    assert (note or "aucune couche") in str(raised.value)

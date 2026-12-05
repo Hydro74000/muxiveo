@@ -27,7 +27,6 @@ from core.subprocess_utils import (
 from core.bluray import append_ffmpeg_input_args
 from core.workflows.common.ffmpeg_runtime import cli_path as _cli_path
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
-from core.workflows.common.timeline_sync import timeline_group
 from core.workflows.remux_models import RemuxError, SourceInput
 
 
@@ -673,7 +672,7 @@ class FfmpegTimelineSync:
         for mt in mapped_tracks:
             if mt.track.track_type not in {"audio", "subtitle"}:
                 continue
-            if timeline_group(mt) == timeline_group(primary_video):
+            if mt.source_file_index == primary_video.source_file_index:
                 continue
 
             if cancel_cb is not None and cancel_cb():

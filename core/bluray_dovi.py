@@ -42,19 +42,15 @@ def _pid(stream: dict) -> int | None:
         return None
 
 
-#: Couple écarté, playlist de plusieurs clips : chaque lecture de la playlist y corrige les jonctions
-#: d'après ses propres flux, la vidéo P7 lue à part pourrait se décaler de l'audio.
-MULTI_CLIP_REASON = ("Dolby Vision Blu-ray : playlist de plusieurs clips (ou clip rejoué), reconstitution P7 non "
-                     "prise en charge ; BL et EL laissées en pistes séparées.")
+#: Couple écarté hors d'une playlist d'un seul PlayItem : jonctions corrigées par chaque lecture d'après ses
+#: propres flux, bornes rouvertes au point d'accès voisin ; la vidéo P7 lue à part pourrait se décaler de l'audio.
+SINGLE_PLAY_ITEM_REASON = ("Dolby Vision Blu-ray : playlist de plusieurs segments, reconstitution P7 non prise en "
+                           "charge ; BL et EL laissées en pistes séparées.")
 
 
-def single_clip_timeline(title: BluRayTitle) -> bool:
-    """Playlist lue d'un seul tenant : un clip, segments contigus (aucune jonction que FFmpeg corrigerait)."""
-    segments = title.segments
-    return bool(segments) and all(
-        current.clip_id == previous.clip_id and abs(current.in_time_s - previous.out_time_s) < 0.001
-        for previous, current in zip(segments, segments[1:])
-    )
+def single_play_item(title: BluRayTitle) -> bool:
+    """Playlist d'un seul PlayItem : une seule plage d'un clip, lue sans aucune jonction."""
+    return len(title.segments) == 1
 
 
 def detect_bluray_dolby_vision(
@@ -64,7 +60,7 @@ def detect_bluray_dolby_vision(
 ) -> BluRayDolbyVision | None:
     """Couple BL / EL d'une playlist Blu-ray Dolby Vision, ``None`` si la playlist n'en porte pas.
 
-    Playlist de plusieurs clips : couple écarté (``rejected`` reçoit la raison), comme avant sa prise en charge.
+    Playlist de plusieurs segments : couple écarté (``rejected`` reçoit la raison), comme avant sa prise en charge.
     """
     title = title_for_playlist(source)
     if title is None:
@@ -120,9 +116,9 @@ def detect_bluray_dolby_vision(
             return None
     except (ValueError, ZeroDivisionError):
         return None
-    if not single_clip_timeline(title):
+    if not single_play_item(title):
         if rejected is not None:
-            rejected(MULTI_CLIP_REASON)
+            rejected(SINGLE_PLAY_ITEM_REASON)
         return None
     return BluRayDolbyVision(
         base_index, enhancement_index, base_pid, enhancement_pid, el_type, width, height, rate,
@@ -295,27 +291,29 @@ def require_common_origin(
     source: Path, pair: BluRayDolbyVision, ffprobe: str, *, retained_streams: Sequence[int],
     cancelled: Callable[[], bool] | None,
 ) -> None:
-    """Refus avant tout démuxage si la vidéo P7 ne partage pas l'origine des autres pistes lues dans la playlist.
+    """Refus avant tout démuxage si la vidéo P7 ne partage pas l'origine des pistes lues dans la playlist.
 
-    Vidéo P7 lue à part : sa place n'est sûre que si la playlist (conteneur), les couches et le premier des
-    flux retenus démarrent au même instant (1 ms près), origine que retiennent alors toutes les lectures.
+    Vidéo P7 lue à part : sa place n'est sûre que si le conteneur, la BL, l'EL et chacun des flux retenus
+    démarrent au même instant (1 ms près) ; toute lecture de la playlist, quels que soient ses flux (piste
+    décalée ou réécrite relue seule), retient alors cette même origine.
     """
     from core.workflows.common.audio_timestamps import timestamp_seconds
 
     payload = _origin_payload(source, ffprobe, cancelled)
     container = payload.get("format")
-    layers = _stream_starts(payload, (pair.base_index, pair.enhancement_index))
-    if not layers or not isinstance(container, dict) or container.get("start_time") in (None, "", "N/A"):
+    expected = (pair.base_index, pair.enhancement_index, *retained_streams)
+    starts = dict(zip(expected, (_stream_starts(payload, (index,)) for index in expected)))
+    if (not isinstance(container, dict) or container.get("start_time") in (None, "", "N/A")
+            or not starts[pair.base_index] or not starts[pair.enhancement_index]):
         raise RuntimeError(f"Origine temporelle de la playlist Blu-ray introuvable : {source.name}")
-    origins = [min(layers), timestamp_seconds(container.get("start_time"))]
-    others = _stream_starts(payload, retained_streams)
-    if others:
-        origins.append(min(others))
+    origins = [timestamp_seconds(container.get("start_time"))] + [start for values in starts.values()
+                                                                    for start in values]
     spread_ms = (max(origins) - min(origins)) * 1000
     if spread_ms > 1:
         raise RuntimeError(
-            f"Dolby Vision Blu-ray : pistes de la playlist décalées de {spread_ms:.0f} ms par rapport à la vidéo "
-            f"({source.name}) ; reconstitution P7 non prise en charge, choisissez « Remux HDR10, base seule »."
+            f"Dolby Vision Blu-ray : pistes de la playlist décalées de {spread_ms:.0f} ms entre elles ou par rapport "
+            f"à la vidéo ({source.name}) ; reconstitution P7 non prise en charge, choisissez « Remux HDR10, base "
+            "seule »."
         )
 
 

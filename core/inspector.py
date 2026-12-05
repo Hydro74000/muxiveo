@@ -341,6 +341,8 @@ class FileInfo:
     bluray_playlist_id: int | None  = None
     bluray_segments: list[str]      = field(default_factory=list)
     bluray_dolby_vision: BluRayDolbyVision | None = None
+    #: Couple Dolby Vision Blu-ray écarté (playlist hors des cas pris en charge) : raison, sinon "".
+    bluray_dolby_vision_note: str = ""
     mediainfo_json: dict[str, Any] | None = field(default=None, repr=False)
     #: JSON ffprobe complet de l'inspection (-show_streams/-show_format/-show_chapters),
     #: réutilisé par les workflows pour ne pas relancer ffprobe.
@@ -640,12 +642,17 @@ class FileInspector:
             detector = DoviProfileDetector(
                 ffmpeg_bin=str(self._ffmpeg_bin), dovi_tool_bin=str(self._dovi_tool_bin),
             )
+
+            def rejected(reason: str) -> None:
+                info.bluray_dolby_vision_note = reason
+                self._emit_verbose(reason)
+
             try:
                 pair = detect_bluray_dolby_vision(
                     path, [video.raw for video in info.video_tracks], detector,
                     ffprobe=str(self._ffprobe),
                     cancel_event=self._cancel_event,
-                    rejected=self._emit_verbose,
+                    rejected=rejected,
                 )
             except ProbeCancelledError as exc:
                 raise InspectionCancelled(path, "inspection annulée") from exc

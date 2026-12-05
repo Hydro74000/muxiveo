@@ -15,7 +15,6 @@ from core.workflows.common.metadata import (
     resolve_global_tags,
 )
 from core.workflows.common.timeline_sync import needs_strict_interleave as common_needs_strict_interleave
-from core.workflows.common.timeline_sync import timeline_group
 from core.workflows.remux_models import RemuxConfig, RemuxError, TrackEntry
 from core.workflows.sync_calibration import resolve_track_sync
 
@@ -28,8 +27,6 @@ class MappedTrack:
     stream_index: int
     track: TrackEntry
     out_type_index: int
-    #: Source dont la piste partage la chronologie (``SourceInput.timeline_of``), sinon la sienne.
-    timeline_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -90,10 +87,6 @@ def resolve_mapped_tracks(config: RemuxConfig) -> list[MappedTrack]:
         src.file_index: i
         for i, src in enumerate(config.sources)
     }
-    timeline_by_index = {
-        src.file_index: src.timeline_of if src.timeline_of is not None else src.file_index
-        for src in config.sources
-    }
 
     track_map_by_id = {
         (src.file_index, track.entry_id): (src.path, track)
@@ -145,7 +138,6 @@ def resolve_mapped_tracks(config: RemuxConfig) -> list[MappedTrack]:
             stream_index=mkv_tid,
             track=track,
             out_type_index=out_type_index,
-            timeline_index=timeline_by_index.get(file_index, file_index),
         ))
 
     return mapped
@@ -226,7 +218,7 @@ def requires_file_sync_fallback_for_offsets(mapped_tracks: list[MappedTrack]) ->
 
     return any(
         mapped_track.track.track_type in {"audio", "subtitle"}
-        and timeline_group(mapped_track) != timeline_group(primary_video)
+        and mapped_track.source_file_index != primary_video.source_file_index
         and int(getattr(mapped_track.track, "time_shift_ms", 0) or 0) != 0
         for mapped_track in mapped_tracks
     )

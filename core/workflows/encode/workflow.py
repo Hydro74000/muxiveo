@@ -3610,7 +3610,6 @@ class EncodeWorkflow(QObject):
                 dovi_source_profile=f"p7_{el_type.lower()}",
                 bluray_dovi_el_type=el_type,
                 bluray_dovi_start_offset_s=start_offset_s,
-                bluray_dovi_source=source,
             ))
         if not artifacts:
             return config

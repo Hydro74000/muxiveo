@@ -98,6 +98,8 @@ def apply_inspection(panel: "RemuxPanel", file_id: str, info: FileInfo) -> None:
     sf.tracks = tracks_from_file_info(info, file_id=file_id)
     if pair := info.bluray_dolby_vision:
         sf.tracks = [track for track in sf.tracks if track.mkv_tid != pair.enhancement_index]
+    elif info.bluray_dolby_vision_note:
+        panel.log_message.emit("INFO", info.bluray_dolby_vision_note)
 
     panel._file_list.update_file(sf)
 

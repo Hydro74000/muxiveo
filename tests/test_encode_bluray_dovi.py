@@ -236,19 +236,11 @@ def test_layer_type_relecture_is_cancellable(bluray_encode, monkeypatch):
     assert DoviProfileDetector._run_tool(["true"], None).returncode == 0  # sans jeton : comportement inchangé
 
 
-def test_p7_encode_checks_the_playlist_origin_and_keeps_its_tracks_on_the_same_timeline(bluray_encode, monkeypatch):
-    from core.workflows.encode.planning.sync_plan import build_sync_mapped_tracks, needs_strict_interleave_for_encode
-
+def test_p7_encode_checks_the_origin_of_every_playlist_track_it_reads(bluray_encode, monkeypatch):
     workflow, config, _, prepare = bluray_encode
     config = replace(config, subtitle_tracks=[(config.source, 6)], copy_subtitles=False)
-    actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
-    check = bluray_dovi.require_common_origin
-    assert check.call_args.kwargs["retained_streams"] == [2, 6]
-    assert actual.video.bluray_dovi_source == config.source
-    sources = {prepare.return_value: 0, config.source: 1}
-    mapped = build_sync_mapped_tracks(actual, sources, [(config.source, 6)])
-    assert {track.source_file_index for track in mapped} == {1}  # audio et PGS de la playlist non étrangers
-    assert not needs_strict_interleave_for_encode(mapped)
+    workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    assert bluray_dovi.require_common_origin.call_args.kwargs["retained_streams"] == [2, 6]
 
     monkeypatch.setattr(bluray_dovi, "require_common_origin",
                         Mock(side_effect=RuntimeError("pistes décalées ; base seule")))

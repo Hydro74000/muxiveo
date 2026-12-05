@@ -91,16 +91,16 @@ def test_unsignalled_pair_needs_an_rpu_read_in_the_el(monkeypatch, has_stream_gr
 
 @pytest.mark.parametrize("segments,accepted", [
     (_ONE_CLIP, True),
-    # Segments contigus d'un même clip : lecture d'un seul tenant.
+    # Segments contigus d'un même clip : bornes rouvertes au point d'accès voisin (paquets rejoués).
     ((SimpleNamespace(clip_id="00070", in_time_s=4199.0, out_time_s=5000.0),
-      SimpleNamespace(clip_id="00070", in_time_s=5000.0, out_time_s=12062.856)), True),
+      SimpleNamespace(clip_id="00070", in_time_s=5000.0, out_time_s=12062.856)), False),
     # Seamless branching : clips qui se chevauchent (jonctions corrigées par FFmpeg).
     ((SimpleNamespace(clip_id="00055", in_time_s=4198.333, out_time_s=4606.283),
       SimpleNamespace(clip_id="00041", in_time_s=4605.875, out_time_s=4689.25)), False),
     # Boucle de menu : même clip rejoué, horodatages qui repartent.
     ((SimpleNamespace(clip_id="00038", in_time_s=4199.0, out_time_s=4214.015),) * 2, False),
 ])
-def test_only_single_clip_playlists_get_a_p7_pair(monkeypatch, segments, accepted):
+def test_only_single_play_item_playlists_get_a_p7_pair(monkeypatch, segments, accepted):
     declared = [SimpleNamespace(kind="video", pid=PAIR.base_pid)]
     monkeypatch.setattr(bluray_dovi, "title_for_playlist",
                         lambda _path: SimpleNamespace(streams=declared, segments=segments))
@@ -113,30 +113,37 @@ def test_only_single_clip_playlists_get_a_p7_pair(monkeypatch, segments, accepte
         rejected=reasons.append,
     )
     assert (pair is not None) == accepted
-    assert reasons == ([] if accepted else [bluray_dovi.MULTI_CLIP_REASON])
+    assert reasons == ([] if accepted else [bluray_dovi.SINGLE_PLAY_ITEM_REASON])
 
 
-def _origin(monkeypatch, *, container, layers, audio, subtitle=None):
+def _origin(monkeypatch, *, container, layers, audio, enhancement=None, second_audio=None, subtitle=None):
     from core.workflows import remux_sync_rewrite
 
-    streams = [{"index": 0, "start_time": str(layers)}, {"index": 4, "start_time": str(layers)},
+    streams = [{"index": 0, "start_time": str(layers)},
+               {"index": 4, "start_time": str(layers if enhancement is None else enhancement)},
                {"index": 2, "start_time": str(audio)}]
+    if second_audio is not None:
+        streams.append({"index": 3, "start_time": str(second_audio)})
     if subtitle is not None:
         streams.append({"index": 6, "start_time": str(subtitle)})
     monkeypatch.setattr(remux_sync_rewrite, "probe_origin_payload", lambda *_a, **_k: {
         "format": {"start_time": str(container), "format_name": "mpegts"}, "streams": streams})
 
 
-@pytest.mark.parametrize("container,layers,audio,retained,accepted", [
-    (4199.0, 4199.0, 4199.0, [2], True),       # disque réel : tout à 4199,000 s
-    (4199.0, 4199.0, 4199.0005, [2], True),    # écart sous la milliseconde
-    (4199.0, 4199.0, 4200.0, [2], False),      # audio retenu en retard sur la vidéo
-    (4199.0, 4199.5, 4199.0, [2], False),      # vidéo en retard sur le conteneur
-    (4199.0, 4199.0, 4200.0, [], True),        # vidéo seule de la playlist
+@pytest.mark.parametrize("starts,retained,accepted", [
+    ({}, [2], True),                                    # disque réel : tout à 4199,000 s
+    ({"audio": 4199.0005}, [2], True),                  # écart sous la milliseconde
+    ({"audio": 4200.0}, [2], False),                    # audio retenu en retard sur la vidéo
+    ({"layers": 4199.5}, [2], False),                   # vidéo en retard sur le conteneur
+    ({"enhancement": 4199.042}, [2], False),            # EL décalée de la BL
+    ({"second_audio": 4200.0}, [2, 3], False),          # second audio relu seul s'il est décalé ou réécrit
+    ({"subtitle": 4225.943}, [2, 6], False),            # PGS retenu démarrant plus tard
+    ({"audio": 4200.0}, [], True),                      # vidéo seule de la playlist
 ])
-def test_p7_requires_the_origin_of_the_retained_playlist_tracks(monkeypatch, container, layers, audio, retained,
-                                                                accepted):
-    _origin(monkeypatch, container=container, layers=layers, audio=audio)
+def test_p7_requires_every_retained_playlist_track_on_the_video_origin(monkeypatch, starts, retained, accepted):
+    _origin(monkeypatch, container=4199.0, layers=starts.get("layers", 4199.0), audio=starts.get("audio", 4199.0),
+            enhancement=starts.get("enhancement"), second_audio=starts.get("second_audio", 4199.0),
+            subtitle=starts.get("subtitle", 4199.0))
 
     def check():
         bluray_dovi.require_common_origin(Path("00800.mpls"), PAIR, "ffprobe", retained_streams=retained,
@@ -172,7 +179,7 @@ def test_layers_are_demuxed_on_the_ffmpeg_timeline(tmp_path, monkeypatch):
 
 def test_remux_checks_the_origin_of_the_tracks_read_with_the_p7(tmp_path, monkeypatch):
     from core.workflows.common.timeline_sync import needs_strict_interleave
-    from core.workflows.remux_mapping import requires_file_sync_fallback_for_offsets, resolve_mapped_tracks
+    from core.workflows.remux_mapping import resolve_mapped_tracks
     from core.workflows.remux_timeline_sync import FfmpegTimelineSync
 
     source = tmp_path / "00800.mpls"
@@ -194,11 +201,12 @@ def test_remux_checks_the_origin_of_the_tracks_read_with_the_p7(tmp_path, monkey
     assert checked == [[2, 6]]
     assert result.input_timestamp_offsets == config.input_timestamp_offsets
     mapped = resolve_mapped_tracks(result)
-    # Pistes de la playlist sur la chronologie de la P7 : ni « étrangères », ni normalisées à part.
-    assert not needs_strict_interleave(mapped)
-    assert not requires_file_sync_fallback_for_offsets(mapped)
+    # P7 sur une entrée distincte : protection d'entrelacement et entrées dédiées aux pistes de la playlist,
+    # sûres puisque toutes partagent l'origine de la vidéo.
+    assert needs_strict_interleave(mapped)
     assert FfmpegTimelineSync._collect_foreign_targets(
-        mapped_tracks=mapped, source_by_index={s.file_index: s for s in result.sources}) == []
+        mapped_tracks=mapped, source_by_index={s.file_index: s for s in result.sources}) == [
+        (0, 2, "audio"), (0, 6, "subtitle")]
 
     monkeypatch.setattr(remux_bluray_dovi, "require_common_origin", Mock(side_effect=RuntimeError("base seule")))
     prepare = Mock()

@@ -274,8 +274,6 @@ class SourceInput:
     has_chapters:            bool                   = False
     #: Identité stable de la source d'origine, conservée lors des matérialisations temporaires.
     origin_identity:         str                    = field(default="", repr=False)
-    #: ``file_index`` de la source dont cette entrée partage la chronologie (vidéo P7 d'une playlist Blu-ray).
-    timeline_of:             int | None             = field(default=None, repr=False)
 
 
 # =============================================================================

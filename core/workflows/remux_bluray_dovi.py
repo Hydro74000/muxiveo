@@ -61,10 +61,8 @@ def _with_prepared_videos(
             prepared[key] = artifact(source_path, pair, len(prepared))
         index = max(entry.file_index for entry in sources) + 1
         origin = f"{deterministic_source_identity(source_path)}:p7:{pair.base_pid}"
-        # Même chronologie que la playlist : ses autres pistes ne sont pas « étrangères » à cette vidéo.
         sources.append(SourceInput(
             prepared[key], index, [replace(track, mkv_tid=0, bluray_dolby_vision=None)], origin_identity=origin,
-            timeline_of=mapped.source_file_index,
         ))
         order[position] = (index, 0, track.entry_id)
     if not prepared:
