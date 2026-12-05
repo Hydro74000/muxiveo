@@ -509,16 +509,6 @@ def build_remux_config(
         strict_selectors=strict_selectors,
         relaxed_selectors=relaxed_selectors,
     )
-    notes = {f"src{source.file_index}": str(getattr(info, "bluray_dolby_vision_note", "") or "")
-             for source, info in zip(sources, infos)}
-    for spec, entry in edited_tracks:
-        if spec.get("bluray_base_only") is False and entry.is_video and entry.bluray_dolby_vision is None:
-            # Piste P7 demandée explicitement : jamais une sortie HDR10 seule à la place.
-            raise JobError(
-                f"Piste vidéo {entry.mkv_tid} : Dolby Vision Blu-ray P7 demandée mais indisponible — "
-                + (notes.get(entry.file_id) or "aucune couche d'amélioration Dolby Vision associée."),
-                EXIT_VALIDATION,
-            )
     if not isinstance(job.get("track_order"), list):
         physical_el_keys = {
             (f"src{source.file_index}", pair.enhancement_index)
@@ -606,6 +596,18 @@ def build_remux_config(
         strict_selectors=strict_selectors,
         relaxed_selectors=relaxed_selectors,
     )
+    notes = {f"src{source.file_index}": str(getattr(info, "bluray_dolby_vision_note", "") or "")
+             for source, info in zip(sources, infos)}
+    written = {(f"src{index}", stream) for index, stream, _ in final_track_order}
+    for spec, entry in edited_tracks:
+        if (spec.get("bluray_base_only") is False and entry.is_video and entry.bluray_dolby_vision is None
+                and (entry.file_id, entry.mkv_tid) in written):
+            # Piste P7 demandée explicitement et écrite : jamais une sortie HDR10 seule à la place.
+            raise JobError(
+                f"Piste vidéo {entry.mkv_tid} : Dolby Vision Blu-ray P7 demandée mais indisponible — "
+                + (notes.get(entry.file_id) or "aucune couche d'amélioration Dolby Vision associée."),
+                EXIT_VALIDATION,
+            )
     for source, info in zip(sources, infos):
         pair = getattr(info, "bluray_dolby_vision", None)
         if pair is None:

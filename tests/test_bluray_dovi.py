@@ -136,6 +136,8 @@ def _origin(monkeypatch, *, container, layers, audio, enhancement=None, second_a
     ({"audio": 4200.0}, [2], False),                    # audio retenu en retard sur la vidéo
     ({"layers": 4199.5}, [2], False),                   # vidéo en retard sur le conteneur
     ({"enhancement": 4199.042}, [2], False),            # EL décalée de la BL
+    ({"enhancement": 4199.0007}, [2], False),           # même sous la milliseconde : appariement exact exigé
+    ({"second_audio": "N/A"}, [2, 3], False),           # flux retenu sans origine lisible
     ({"second_audio": 4200.0}, [2, 3], False),          # second audio relu seul s'il est décalé ou réécrit
     ({"subtitle": 4225.943}, [2, 6], False),            # PGS retenu démarrant plus tard
     ({"audio": 4200.0}, [], True),                      # vidéo seule de la playlist

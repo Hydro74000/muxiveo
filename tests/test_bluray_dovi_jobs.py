@@ -248,3 +248,11 @@ def test_exact_job_asking_for_p7_is_refused_when_the_pair_is_unavailable(tmp_pat
     with pytest.raises(JobError, match="P7 demandée mais indisponible") as raised:
         build_remux_config(job, AppConfig(), CommonOptions(), Logger())
     assert (note or "aucune couche") in str(raised.value)
+    # Vidéo non écrite (job audio seul) : aucune exigence sur sa couche d'amélioration.
+    audio = TrackEntry(2, "audio", "DTS", "", "", "", file_id="src0")
+    source = SourceInput(path, 0, [base, el, audio])
+    monkeypatch.setattr("core.jobs.remux_config.inspect_sources",
+                        lambda *a, **k: ([source], [info], [base, el, audio]))
+    job["track_order"] = [{"selector": {"source": 0, "type": "audio", "id": 2}}]
+    config = build_remux_config(job, AppConfig(), CommonOptions(), Logger())
+    assert [stream for _, stream, _ in config.track_order] == [2]

@@ -303,9 +303,15 @@ def require_common_origin(
     container = payload.get("format")
     expected = (pair.base_index, pair.enhancement_index, *retained_streams)
     starts = dict(zip(expected, (_stream_starts(payload, (index,)) for index in expected)))
-    if (not isinstance(container, dict) or container.get("start_time") in (None, "", "N/A")
-            or not starts[pair.base_index] or not starts[pair.enhancement_index]):
-        raise RuntimeError(f"Origine temporelle de la playlist Blu-ray introuvable : {source.name}")
+    if not isinstance(container, dict) or container.get("start_time") in (None, "", "N/A") or not all(
+            starts.values()):
+        # Flux retenu sans origine lisible : sa place ne peut pas être garantie.
+        raise RuntimeError(f"Origine temporelle d'une piste de la playlist Blu-ray introuvable ({source.name}) ; "
+                           "choisissez « Remux HDR10, base seule ».")
+    if starts[pair.base_index] != starts[pair.enhancement_index]:
+        # BL et EL appariées à l'image près : le moindre écart de départ fait échouer la reconstruction.
+        raise RuntimeError(f"Dolby Vision Blu-ray : EL décalée de la BL ({source.name}) ; choisissez « Remux "
+                           "HDR10, base seule ».")
     origins = [timestamp_seconds(container.get("start_time"))] + [start for values in starts.values()
                                                                     for start in values]
     spread_ms = (max(origins) - min(origins)) * 1000
