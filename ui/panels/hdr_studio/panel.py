@@ -446,13 +446,15 @@ class HdrStudio(QWidget):
         self._track_combo.blockSignals(False)
         self._render(None)
         ffprobe, mediainfo = str(self._config.tool_ffprobe), str(self._config.tool_mediainfo)
+        ffmpeg, dovi_tool = str(self._config.tool_ffmpeg), str(self._config.tool_dovi_tool)
         cancel = self._cache_cancel("main")
         self._cancel = cancel
         self._begin_inspection("main", token, cancel, translate_text("Inspection de {name}…", name=path.name))
 
         def task() -> None:
             try:
-                info = FileInspector(ffprobe, mediainfo, cancel_event=cancel).inspect(path)  # sondes tuées
+                info = FileInspector(ffprobe, mediainfo, cancel_event=cancel,  # sondes tuées
+                                     ffmpeg_bin=ffmpeg, dovi_tool_bin=dovi_tool).inspect(path)
                 video = info.video_tracks
                 index = _requested_track(info, stream_index)
                 cached = self._cached(path, index, _inspected_frames(info, index), cancel) if video else None
@@ -1074,12 +1076,14 @@ class HdrStudio(QWidget):
         status = translate_text("Inspection de {name}…", name=path.name)
         self._compare_tab.set_status(status)
         ffprobe, mediainfo = str(self._config.tool_ffprobe), str(self._config.tool_mediainfo)
+        ffmpeg, dovi_tool = str(self._config.tool_ffmpeg), str(self._config.tool_dovi_tool)
         cancel = self._cache_cancel("compare")
         self._begin_inspection("compare", token, cancel, status)
 
         def task() -> None:
             try:
-                info = FileInspector(ffprobe, mediainfo, cancel_event=cancel).inspect(path)  # sondes tuées
+                info = FileInspector(ffprobe, mediainfo, cancel_event=cancel,  # sondes tuées
+                                     ffmpeg_bin=ffmpeg, dovi_tool_bin=dovi_tool).inspect(path)
                 video = info.video_tracks
                 index = _requested_track(info, stream_index)
                 self._compare_inspected.emit(token, info, index, self._cached(

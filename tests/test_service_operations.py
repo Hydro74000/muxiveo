@@ -259,8 +259,9 @@ def test_media_inspect_uses_tool_overrides(monkeypatch, tmp_path):
     seen: dict[str, Any] = {}
 
     class _Inspector:
-        def __init__(self, ffprobe_bin, mediainfo_bin, cancel_event=None):  # signature réelle (jeton)
-            seen["bins"] = (ffprobe_bin, mediainfo_bin)
+        def __init__(self, ffprobe_bin, mediainfo_bin, cancel_event=None, *,  # signature réelle (jeton)
+                     ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool"):
+            seen["bins"] = (ffprobe_bin, mediainfo_bin, ffmpeg_bin, dovi_tool_bin)
 
         def inspect(self, path):
             seen.setdefault("paths", []).append(path)
@@ -268,9 +269,10 @@ def test_media_inspect_uses_tool_overrides(monkeypatch, tmp_path):
 
     monkeypatch.setattr(media, "FileInspector", _Inspector)
     monkeypatch.setattr(media, "serialize_file_info", lambda info: {"path": str(info.path)})
-    ctx, _ = _ctx(SimpleNamespace(tool_ffprobe="fp", tool_mediainfo="mi"), overrides=Overrides(ffprobe="/o/fp"))
+    ctx, _ = _ctx(SimpleNamespace(tool_ffprobe="fp", tool_mediainfo="mi", tool_ffmpeg="ff", tool_dovi_tool="dt"),
+                  overrides=Overrides(ffprobe="/o/fp"))
     result = call(CATALOG, "media.inspect", {"inputs": ["a.mkv"]}, ctx, base_dir=tmp_path)
-    assert seen == {"bins": ("/o/fp", "mi"), "paths": [tmp_path / "a.mkv"]}
+    assert seen == {"bins": ("/o/fp", "mi", "ff", "dt"), "paths": [tmp_path / "a.mkv"]}
     assert result.to_dict() == {"files": [{"path": str(tmp_path / "a.mkv")}], "template": None}
 
 

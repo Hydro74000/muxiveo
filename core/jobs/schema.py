@@ -85,6 +85,10 @@ def _track_edit_schema(flag_properties: dict[str, Any]) -> dict[str, Any]:
             "stream": {"type": "integer"},
             "enabled": {"type": "boolean"},
             "remove_closed_captions": {"type": "boolean"},
+            "bluray_base_only": {
+                "type": "boolean",
+                "description": "Vidéo Dolby Vision Blu-ray : base HDR10 seule (vrai) ou piste P7 complète (faux).",
+            },
             "language": {"type": "string"},
             "title": {"type": "string"},
             "flags": {"type": "object", "additionalProperties": False, "properties": flag_properties},

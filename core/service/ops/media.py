@@ -107,7 +107,8 @@ class InspectResult(Model):
 )
 def media_inspect(request: InspectRequest, ctx: ExecutionContext) -> InspectResult:
     inspector = FileInspector(ffprobe_bin=ctx.tool("ffprobe"), mediainfo_bin=ctx.tool("mediainfo"),
-                              cancel_event=ctx.cancel.event)  # sondes en cours tuées par le jeton
+                              cancel_event=ctx.cancel.event,  # sondes en cours tuées par le jeton
+                              ffmpeg_bin=ctx.tool("ffmpeg"), dovi_tool_bin=ctx.tool("dovi_tool"))
     infos = []
     for path in request.inputs:
         ctx.cancel.raise_if_cancelled()

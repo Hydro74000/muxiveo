@@ -106,7 +106,8 @@ def _plans(request: ExtractRequest, info: Any) -> list[tuple[ExtractionPlan, Pat
 )
 def media_extract(request: ExtractRequest, ctx: ExecutionContext) -> ExtractResult:
     info = FileInspector(ffprobe_bin=ctx.tool("ffprobe"), mediainfo_bin=ctx.tool("mediainfo"),
-                         cancel_event=ctx.cancel.event).inspect(request.source)
+                         cancel_event=ctx.cancel.event, ffmpeg_bin=ctx.tool("ffmpeg"),
+                         dovi_tool_bin=ctx.tool("dovi_tool")).inspect(request.source)
     planned = _plans(request, info)
     if request.all:
         for track, reason in skip_reasons(info, [plan for plan, _out in planned]):

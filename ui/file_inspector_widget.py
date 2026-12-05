@@ -562,6 +562,8 @@ class FileInspectorWidget(QWidget):
             ffprobe_bin   = config.tool_ffprobe,
             mediainfo_bin = config.tool_mediainfo,
             cancel_event  = self._probe_cancel,
+            ffmpeg_bin    = config.tool_ffmpeg,
+            dovi_tool_bin = config.tool_dovi_tool,
         )
         self._executor  = ThreadPoolExecutor(max_workers=1)
         self._current_info: FileInfo | None = None

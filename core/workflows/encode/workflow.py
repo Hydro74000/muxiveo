@@ -273,6 +273,7 @@ from core.workflows.encode.planning.subtitles import (
 from core.workflows.encode.hdr_policy import hdr_warnings as _hdr_warnings
 from core.workflows.encode.hdr10plus_output import generates_hdr10plus as _generates_hdr10plus
 from core.workflows.encode.hdr10plus_output import outputs_dynamic_hdr as _outputs_dynamic_hdr
+from core.bluray_dovi import BluRayDolbyVision
 from core.dovi_profile_detector import DoviProfileDetector as _DoviProfileDetector
 from core.dovi_profile_detector import DoviSubProfile as _DoviSubProfile
 from core.workflows.encode.dovi_policy import (
@@ -2459,12 +2460,13 @@ class EncodeWorkflow(QObject):
             # Jusqu'à l'image clé suivante (incluse, ses RASL éventuelles avec elle) : toutes les images du GOP de la
             # cible, quel que soit l'ordre de décodage ; sinon (fin de la source) marge après la cible.
             span = (float(next_key) - float(keyframe)) + margin if next_key is not None else (reach - float(keyframe)) + margin
+            layers = self._preview_bluray_layers(source_path, source_stream, source_video, signals)
             segment_start = self._cut_preview_segment(
                 source_path, source_segment, stream_index=source_stream, keyframe_s=keyframe,
-                duration_s=span, signals=signals,
+                duration_s=span, signals=signals, layers=layers,
             )
             signals.progress_pct.emit(15)
-            self._encode_preview_segment(config, source_segment, encoded_clip,
+            self._encode_preview_segment(self._with_bluray_el_type(config, layers), source_segment, encoded_clip,
                                          max(_PREVIEW_IMAGE_MARGIN_S, (reach - segment_start) + margin),
                                          signals, active_inner=active_inner)
             signals.progress_pct.emit(80)
@@ -2556,10 +2558,13 @@ class EncodeWorkflow(QObject):
             )
         signals.progress.emit("Préparation du segment source preview…")
         try:
+            layers = self._preview_bluray_layers(source_path, source_stream, source_video, signals)
             segment_start = self._cut_preview_segment(source_path, source_segment, stream_index=source_stream,
-                                                      keyframe_s=keyframe, duration_s=clip_duration, signals=signals)
+                                                      keyframe_s=keyframe, duration_s=clip_duration, signals=signals,
+                                                      layers=layers)
             signals.progress_pct.emit(15)
-            self._encode_preview_segment(config, source_segment, encoded_clip, clip_duration, signals,
+            self._encode_preview_segment(self._with_bluray_el_type(config, layers), source_segment, encoded_clip,
+                                         clip_duration, signals,
                                          active_inner=active_inner)
         except BaseException:
             self._remove_preview_temp(encoded_clip)
@@ -2769,18 +2774,19 @@ class EncodeWorkflow(QObject):
         return f"{micros // 1_000_000}.{micros % 1_000_000:06d}"
 
     def _cut_preview_segment(self, source: Path, output: Path, *, stream_index: int, keyframe_s: Fraction,
-                             duration_s: float, signals: TaskSignals) -> float:
+                             duration_s: float, signals: TaskSignals,
+                             layers: BluRayDolbyVision | None = None) -> float:
         """Segment source copié depuis l'image clé ``keyframe_s`` ; renvoie son instant source (début réel).
 
         Les images de tête non décodables (RASL d'un GOP ouvert, PTS négatifs après la découpe) sont retirées avec
         leurs RPU / EL ; la première image du segment est vérifiée : l'image clé visée, à l'instant 0.
+        ``layers`` : couple Blu-ray Dolby Vision, BL et EL découpées à l'identique puis réunies en P7.
         """
         self._check_cancelled(signals)
-        cmd = self._build_preview_source_segment_cmd(source, output, stream_index=stream_index, start_s=keyframe_s,
-                                                     duration_s=max(0.5, duration_s))
-        self._runner._run_cmd(cmd, cwd=output.parent, label="ffmpeg-preview-source",
-                              progress_cb=lambda line: signals.progress.emit(line),
-                              progress_pct_cb=lambda _pct: None, signals=signals)
+        if layers is None:
+            self._cut_preview_stream(source, output, stream_index, keyframe_s, duration_s, signals)
+        else:
+            self._cut_preview_layers(source, output, layers, keyframe_s, duration_s, signals)
         self._check_cancelled(signals)
         payload = json.loads(self._preview_probe(
             [self._ffprobe_path(), "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
@@ -2794,6 +2800,72 @@ class EncodeWorkflow(QObject):
             raise EncodeError("Aperçu : le segment source ne commence pas par l'image clé attendue "
                               f"({self._seconds_label(float(keyframe_s))}).")
         return float(keyframe_s)
+
+    def _cut_preview_stream(self, source: Path, output: Path, stream_index: int, keyframe_s: Fraction,
+                            duration_s: float, signals: TaskSignals, *, label: str = "ffmpeg-preview-source") -> None:
+        cmd = self._build_preview_source_segment_cmd(source, output, stream_index=stream_index, start_s=keyframe_s,
+                                                     duration_s=max(0.5, duration_s))
+        self._runner._run_cmd(cmd, cwd=output.parent, label=label,
+                              progress_cb=lambda line: signals.progress.emit(line),
+                              progress_pct_cb=lambda _pct: None, signals=signals)
+
+    def _cut_preview_layers(self, source: Path, output: Path, layers: BluRayDolbyVision, keyframe_s: Fraction,
+                            duration_s: float, signals: TaskSignals) -> None:
+        """Segment P7 d'une playlist Blu-ray : BL et EL découpées au même instant, réunies (RPU compris)."""
+        from core.bluray_dovi import combine_dolby_vision_layers
+        from core.matroska.hevc.access_units import HevcStreamCancelled
+        from core.matroska.writer import MatroskaWriteCancelled
+
+        work = output.parent / f"{output.stem}.dovi"
+        work.mkdir()
+        try:
+            base, enhancement = work / "base.mkv", work / "enhancement.mkv"
+            self._cut_preview_stream(source, base, layers.base_index, keyframe_s, duration_s, signals)
+            self._check_cancelled(signals)
+            self._cut_preview_stream(source, enhancement, layers.enhancement_index, keyframe_s, duration_s, signals,
+                                     label="ffmpeg-preview-source-el")
+            self._check_cancelled(signals)
+
+            def run(command: list[str], label: str) -> None:
+                self._check_cancelled(signals)
+                self._runner._run_cmd(command, cwd=work, label=label, signals=signals)
+
+            try:
+                combined = combine_dolby_vision_layers(
+                    base, enhancement, layers, work, ffmpeg=self._ffmpeg,
+                    dovi_tool=self._bins.get("dovi_tool") or "dovi_tool", run=run,
+                    cancelled=signals._cancel_event.is_set, name=source.name,
+                )
+            except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
+                raise TaskCancelledError() from exc
+            except (CommandError, OSError, RuntimeError) as exc:
+                raise EncodeError(f"Aperçu : couches Dolby Vision Blu-ray non réunies ({exc}).") from exc
+            os.replace(combined, output)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _preview_bluray_layers(self, source: Path, stream_index: int, video: VideoEncodeSettings,
+                               signals: TaskSignals) -> BluRayDolbyVision | None:
+        """Couple Blu-ray à découper en P7 pour l'aperçu : même règle que l'encodage (Copy ou option DV)."""
+        from core.bluray import is_bluray_playlist
+
+        if not is_bluray_playlist(source) or not self._needs_bluray_layers(video):
+            return None
+        pair, _start = self._bluray_dolby_vision_pair(source, signals)
+        return pair if pair is not None and pair.base_index == stream_index else None
+
+    @classmethod
+    def _with_bluray_el_type(cls, config: EncodeConfig, layers: BluRayDolbyVision | None) -> EncodeConfig:
+        """Aperçu d'un couple Blu-ray : type FEL / MEL connu porté par la vidéo, comme à l'encodage."""
+        if layers is None or layers.el_type not in {"FEL", "MEL"}:
+            return config
+        videos = cls._video_tracks(config)
+        if not videos:
+            return config
+        primary = dataclasses.replace(videos[0], bluray_dovi_el_type=layers.el_type)
+        if not config.video_tracks:
+            return dataclasses.replace(config, video=primary)
+        return dataclasses.replace(config, video=primary, video_tracks=[primary, *videos[1:]])
 
     def _preview_clip_frame_times(self, clip: Path, signals: TaskSignals) -> list[float]:
         """Instants des images décodées du clip (ordre d'affichage), relatifs à sa première image."""
@@ -3391,24 +3463,70 @@ class EncodeWorkflow(QObject):
                 f"Conversion P5 native NVEncC écartée ({result.reason}) : conversion par FFmpeg (libplacebo).",
             )
 
+    @staticmethod
+    def _needs_bluray_layers(video: VideoEncodeSettings) -> bool:
+        """Vidéo à lire en P7 complète (BL + EL) : Copy ou option Dolby Vision, hors base seule."""
+        if video.bluray_base_only:
+            return False
+        return bool(video.codec == "copy" or video.copy_dv or video.bake_dovi_fel or _generates_hdr10plus(video))
+
+    def _bluray_dolby_vision_pair(
+        self, source: Path, signals: TaskSignals | None,
+    ) -> tuple[BluRayDolbyVision | None, float]:
+        """Couple BL / EL d'une playlist et départ de la BL sur la playlist entière (s)."""
+        from core.bluray_dovi import detect_bluray_dolby_vision
+        from core.subprocess_utils import ProbeCancelledError
+
+        cancel_event = signals._cancel_event if signals is not None else None
+        detector = _DoviProfileDetector(ffmpeg_bin=self._ffmpeg, dovi_tool_bin=self._bins.get("dovi_tool") or "dovi_tool")
+        try:
+            payload = self._hdr_metadata_service.ffprobe_streams_payload(source, cancel_event=cancel_event) or {}
+            streams = self._ffprobe_stream_dicts(payload)
+            pair = detect_bluray_dolby_vision(
+                source, streams, detector, ffprobe=self._ffprobe_path(), cancel_event=cancel_event,
+            )
+        except ProbeCancelledError as exc:
+            raise TaskCancelledError() from exc
+        self._check_cancelled(signals)
+        start_offset_s = 0.0
+        if pair is not None:
+            base = next((stream for stream in streams if stream.get("index") == pair.base_index), {})
+            if base.get("start_time") not in (None, "N/A"):
+                container = payload.get("format")
+                origin = timestamp_seconds(container.get("start_time") if isinstance(container, dict) else None)
+                start_offset_s = max(0.0, timestamp_seconds(base["start_time"]) - origin)
+        return pair, start_offset_s
+
+    def _prepared_p7_el_type(self, artifact: Path, pair: BluRayDolbyVision, signals: TaskSignals | None) -> str:
+        """Type FEL / MEL du couple, relu sur la vidéo P7 reconstituée s'il n'a pas été identifié à l'inspection."""
+        if pair.el_type in {"FEL", "MEL"}:
+            return pair.el_type
+        detector = _DoviProfileDetector(ffmpeg_bin=self._ffmpeg, dovi_tool_bin=self._bins.get("dovi_tool") or "dovi_tool")
+        found = detector.detect_from_dovi_tool(
+            artifact, cancel_event=signals._cancel_event if signals is not None else None,
+        )
+        self._check_cancelled(signals)
+        if found.profile == 7 and found.el_type in {"FEL", "MEL"}:
+            return found.el_type
+        raise EncodeError(f"Dolby Vision P7 Blu-ray : type FEL/MEL illisible sur la vidéo reconstituée ({artifact.name}).")
+
     def _prepare_bluray_dolby_vision(
         self, config: EncodeConfig, work_dir: Path, signals: TaskSignals | None,
     ) -> EncodeConfig:
+        """Vidéos Blu-ray Dolby Vision lues en P7 : couches réunies une fois par playlist, sources remplacées."""
         from core.bluray import is_bluray_playlist
-        from core.bluray_dovi import BluRayDolbyVision, detect_bluray_dolby_vision, prepare_bluray_dolby_vision
+        from core.bluray_dovi import prepare_bluray_dolby_vision
         from core.matroska.hevc.access_units import HevcStreamCancelled
         from core.matroska.writer import MatroskaWriteCancelled
         from core.subprocess_utils import ProbeCancelledError
 
         resolved: list[VideoEncodeSettings] = []
         pairs: dict[Path, tuple[BluRayDolbyVision | None, float]] = {}
-        artifacts: dict[Path, Path] = {}
+        artifacts: dict[Path, tuple[Path, str]] = {}
         source_remap: dict[tuple[Path, int], Path] = {}
         unchanged_inputs: set[tuple[Path, int]] = set()
         cancel_event = signals._cancel_event if signals is not None else None
         dovi_tool = self._bins.get("dovi_tool") or "dovi_tool"
-        ffprobe = self._ffprobe_path()
-        detector = _DoviProfileDetector(ffmpeg_bin=self._ffmpeg, dovi_tool_bin=dovi_tool)
 
         def run(command, label):
             self._check_cancelled(signals)
@@ -3418,66 +3536,42 @@ class EncodeWorkflow(QObject):
             source = self._video_source_from_settings(config, video)
             stream_index = self._video_stream_from_settings(video)
             requests_dovi = video.copy_dv or video.bake_dovi_fel or _generates_hdr10plus(video)
-            if video.bluray_base_only:
-                if requests_dovi:
-                    raise EncodeError(
-                        f"{source.name} : les options Dolby Vision exigent la piste P7 complète, "
-                        "base et couche d’amélioration."
-                    )
-                unchanged_inputs.add((source, stream_index))
-                resolved.append(video)
-                continue
-            needs_dovi = video.codec == "copy" or requests_dovi
-            if not needs_dovi or not is_bluray_playlist(source):
+            if video.bluray_base_only and requests_dovi:
+                raise EncodeError(
+                    f"{source.name} : les options Dolby Vision exigent la piste P7 complète, "
+                    "base et couche d’amélioration."
+                )
+            if not self._needs_bluray_layers(video) or not is_bluray_playlist(source):
                 unchanged_inputs.add((source, stream_index))
                 resolved.append(video)
                 continue
             self._check_cancelled(signals)
             if source not in pairs:
-                try:
-                    payload = self._hdr_metadata_service.ffprobe_streams_payload(
-                        source, cancel_event=cancel_event,
-                    ) or {}
-                    streams = self._ffprobe_stream_dicts(payload)
-                    pair = detect_bluray_dolby_vision(
-                        source, streams, detector, ffprobe=ffprobe, cancel_event=cancel_event,
-                    )
-                except ProbeCancelledError as exc:
-                    raise TaskCancelledError() from exc
-                self._check_cancelled(signals)
-                start_offset_s = 0.0
-                if pair is not None:
-                    base = next((stream for stream in streams if stream.get("index") == pair.base_index), {})
-                    if base.get("start_time") not in (None, "N/A"):
-                        origin = timestamp_seconds((payload.get("format") or {}).get("start_time"))
-                        start_offset_s = max(0.0, timestamp_seconds(base["start_time"]) - origin)
-                pairs[source] = pair, start_offset_s
+                pairs[source] = self._bluray_dolby_vision_pair(source, signals)
             pair, start_offset_s = pairs[source]
             if pair is None or pair.base_index != stream_index:
                 unchanged_inputs.add((source, stream_index))
                 resolved.append(video)
                 continue
-            if pair.el_type is None:
-                raise EncodeError(
-                    f"Dolby Vision P7 Blu-ray : identification FEL/MEL impossible pour {source.name}. "
-                    "Vérifiez dovi_tool et la lisibilité de la couche d’amélioration."
-                )
             if source not in artifacts:
-                self.log_message.emit("INFO", f"Préparation Dolby Vision P7 {pair.el_type} : {source.name}")
+                kind = f"P7 {pair.el_type}" if pair.el_type else "P7"
+                self.log_message.emit("INFO", f"Préparation Dolby Vision {kind} : {source.name}")
                 try:
-                    artifacts[source] = prepare_bluray_dolby_vision(
+                    artifact = prepare_bluray_dolby_vision(
                         source, pair, work_dir / f"bluray-dovi-{len(artifacts)}",
-                        ffmpeg=self._ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run,
+                        ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), dovi_tool=dovi_tool, run=run,
                         cancelled=cancel_event.is_set if cancel_event is not None else None,
                     )
                 except (ProbeCancelledError, HevcStreamCancelled, MatroskaWriteCancelled) as exc:
                     raise TaskCancelledError() from exc
                 self._check_cancelled(signals)
-            source_remap[(source, stream_index)] = artifacts[source]
+                artifacts[source] = artifact, self._prepared_p7_el_type(artifact, pair, signals)
+            artifact, el_type = artifacts[source]
+            source_remap[(source, stream_index)] = artifact
             resolved.append(dataclasses.replace(
-                video, source_path=artifacts[source], stream_index=0,
-                dovi_source_profile=f"p7_{pair.el_type.lower()}",
-                bluray_dovi_el_type=pair.el_type,
+                video, source_path=artifact, stream_index=0,
+                dovi_source_profile=f"p7_{el_type.lower()}",
+                bluray_dovi_el_type=el_type,
                 bluray_dovi_start_offset_s=start_offset_s,
             ))
         if not artifacts:

@@ -232,23 +232,13 @@ class RemuxWorkflow(QObject):
         )
 
     def validate(self, config: RemuxConfig, *, plan: MuxExecutionPlan | None = None) -> list[str]:
-        plan = plan if plan is not None else self.compile_plan(config)
-        errors = _validate_remux_config(
+        return _validate_remux_config(
             config,
             track_order_parts=self._track_order_parts,
             dir_writable=self._is_dir_writable,
-            plan=plan,
-            tool_paths={"ffmpeg": self._ffmpeg, "ffprobe": self._ffprobe},
+            plan=plan if plan is not None else self.compile_plan(config),
+            tool_paths={"ffmpeg": self._ffmpeg, "ffprobe": self._ffprobe, "dovi_tool": self._dovi_tool},
         )
-        for item in plan.mapped_tracks:
-            track = item.track
-            if track.bluray_dolby_vision is not None and track.bluray_dolby_vision.el_type is None and not track.bluray_base_only:
-                errors.append(
-                    "Dolby Vision Blu-ray : impossible de lire le type FEL/MEL. "
-                    "Vérifiez dovi_tool ou choisissez explicitement la base seule."
-                )
-                break
-        return errors
 
     @staticmethod
     def _is_dir_writable(path: Path) -> bool:

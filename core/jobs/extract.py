@@ -110,11 +110,10 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
             raise JobError("Extraction : couches Dolby Vision / HDR10+ réservées aux pistes vidéo HEVC.",
                            EXIT_VALIDATION)
         profile = getattr(track, "dovi_profile", None)
-        pair = getattr(info, "bluray_dolby_vision", None)
-        split_layer = (
-            pair is not None and index == pair.base_index and layer in ("bl", "el", "rpu")
-        )
-        if split_layer:
+        found = getattr(info, "bluray_dolby_vision", None)
+        # Couple Blu-ray : BL, EL et RPU lus directement sur leur flux physique.
+        pair = found if found is not None and index == found.base_index and layer in ("bl", "el", "rpu") else None
+        if pair is not None:
             profile = 7
         if layer in ("el", "bl") and profile != 7:
             raise JobError("Extraction : couches BL / EL réservées au Dolby Vision profil 7 (double couche).",
@@ -124,11 +123,11 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
         if layer == "hdr10plus" and getattr(track, "hdr_type", None) not in _HDR10PLUS_TYPES:
             raise JobError("Extraction : aucune métadonnée HDR10+ dans cette piste.", EXIT_VALIDATION)
         label = LAYER_LABELS[layer]
-        el_type = pair.el_type if split_layer else getattr(track, "dovi_el_type", None)
+        el_type = pair.el_type if pair is not None else getattr(track, "dovi_el_type", None)
         if layer == "el" and el_type:
             label = f"{label} ({el_type})"
         physical_index = None
-        if split_layer:
+        if pair is not None:
             physical_index = pair.base_index if layer == "bl" else pair.enhancement_index
         return ExtractionPlan(kind, index, layer, None, f"{info.path.stem}.t{index}{_LAYER_SUFFIX[layer]}", label,
                               physical_layer_index=physical_index)

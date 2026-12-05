@@ -1110,6 +1110,10 @@ def plan_remux(
         required_tools = ("ffprobe", "ffmpeg") if needs_ffmpeg_preparation else ("ffprobe",)
     else:
         required_tools = ("ffmpeg", "ffprobe")
+    if any(item.track.bluray_dolby_vision is not None and not item.track.bluray_base_only
+           for item in compiled_mapped_tracks):
+        # Couches Dolby Vision Blu-ray réunies en P7 avant le muxage (``remux_bluray_dovi``).
+        required_tools = tuple(dict.fromkeys((*required_tools, "ffmpeg", "dovi_tool")))
 
     output_contract = _output_contract(
         config,

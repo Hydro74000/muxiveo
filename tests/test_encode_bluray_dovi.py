@@ -1,4 +1,5 @@
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -65,12 +66,63 @@ def test_hdr10plus_only_gets_an_aligned_rpu_source(bluray_encode):
     assert actual.video.generate_hdr10plus and not actual.video.copy_dv and not actual.video.bake_dovi_fel
 
 
-def test_signalled_p7_with_unknown_layer_type_stops_before_transcoding(bluray_encode):
+@pytest.mark.parametrize("found,expected", [
+    (SimpleNamespace(profile=7, el_type="MEL"), "MEL"),
+    (SimpleNamespace(profile=None, el_type=None), None),
+])
+def test_unknown_layer_type_is_read_on_the_rebuilt_p7(bluray_encode, monkeypatch, found, expected):
+    from core.dovi_profile_detector import DoviProfileDetector
+
     workflow, config, detect, prepare = bluray_encode
     detect.return_value = replace(detect.return_value, el_type=None)
-    with pytest.raises(EncodeError, match="identification FEL/MEL impossible"):
-        workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
-    prepare.assert_not_called()
+    read = Mock(return_value=found)
+    monkeypatch.setattr(DoviProfileDetector, "detect_from_dovi_tool", read)
+    if expected is None:
+        with pytest.raises(EncodeError, match="type FEL/MEL illisible"):
+            workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    else:
+        actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+        assert actual.video.bluray_dovi_el_type == expected
+        assert actual.video.dovi_source_profile == f"p7_{expected.lower()}"
+    prepare.assert_called_once()
+    assert read.call_args.args[0] == prepare.return_value
+
+
+def test_preview_cuts_both_layers_at_the_same_keyframe_and_rebuilds_p7(bluray_encode, monkeypatch):
+    import json
+    from fractions import Fraction
+
+    from core.runner import TaskSignals
+
+    workflow, config, detect, _ = bluray_encode
+    pair = detect.return_value
+    video = replace(config.video, codec="libx265", copy_dv=True)
+    assert workflow._preview_bluray_layers(config.source, 3, video, TaskSignals()) == pair
+    assert workflow._preview_bluray_layers(config.source, 3, replace(video, bluray_base_only=True,
+                                                                     copy_dv=False), TaskSignals()) is None
+    assert workflow._preview_bluray_layers(config.source, 3, replace(video, copy_dv=False), TaskSignals()) is None
+    cuts = []
+
+    def run_cmd(cmd, **_kwargs):
+        cuts.append(cmd)
+        Path(cmd[-1]).write_bytes(b"layer")
+
+    def combine(base, enhancement, layers, work, **_kwargs):
+        assert base.read_bytes() == enhancement.read_bytes() == b"layer" and layers == pair
+        (work / "p7.mkv").write_bytes(b"p7")
+        return work / "p7.mkv"
+
+    monkeypatch.setattr(workflow._runner, "_run_cmd", run_cmd)
+    monkeypatch.setattr(bluray_dovi, "combine_dolby_vision_layers", combine)
+    monkeypatch.setattr(workflow, "_preview_probe", lambda *_a, **_k: json.dumps(
+        {"packets": [{"pts_time": "0.000000", "flags": "K__"}]}))
+    output = config.work_dir / "token_source.mkv"
+    start = workflow._cut_preview_segment(config.source, output, stream_index=3, keyframe_s=Fraction(12),
+                                          duration_s=2.0, signals=TaskSignals(), layers=pair)
+    assert start == 12.0 and output.read_bytes() == b"p7"
+    assert [cmd[cmd.index("-map") + 1] for cmd in cuts] == ["0:3", "0:4"]
+    assert len({cmd[cmd.index("-ss") + 1] for cmd in cuts}) == 1
+    assert not (config.work_dir / "token_source.dovi").exists()
 
 
 def test_bluray_base_only_copy_bypasses_p7_detection(bluray_encode):

@@ -20,7 +20,8 @@ from core.update_check import UpdateInfo
 
 def _fake_inspection(monkeypatch) -> None:
     class _Inspector:
-        def __init__(self, ffprobe_bin, mediainfo_bin, cancel_event=None):  # signature réelle (jeton)
+        def __init__(self, ffprobe_bin, mediainfo_bin, cancel_event=None, *,  # signature réelle (jeton)
+                     ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool"):
             pass
 
         def inspect(self, path):

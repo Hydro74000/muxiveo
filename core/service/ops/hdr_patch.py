@@ -395,7 +395,8 @@ def _load(request: HdrPatchRequest, ctx: ExecutionContext,
           logger: EmitterLogger) -> tuple[InspectionReport, ImageMeasurement | None, FrameCountCheck]:
     config = ctx.config
     info = ctx.port("file_inspector", FileInspector)(ffprobe_bin=ctx.tool("ffprobe"), mediainfo_bin=ctx.tool("mediainfo"),
-                                                    cancel_event=ctx.cancel.event).inspect(request.source)
+                                                    cancel_event=ctx.cancel.event, ffmpeg_bin=ctx.tool("ffmpeg"),
+                                                    dovi_tool_bin=ctx.tool("dovi_tool")).inspect(request.source)
     ctx.cancel.raise_if_cancelled()  # sonde terminée malgré une annulation : ni plan ni écriture
     if not info.video_tracks:
         raise JobError(f"Aucune piste vidéo : {request.source}", EXIT_ARGS)

@@ -1019,7 +1019,9 @@ class HybridStudio(QWidget):
 
         def task():
             from core.inspector import FileInspector
-            inspector = FileInspector(str(self.config.tool_ffprobe), str(self.config.tool_mediainfo))
+            inspector = FileInspector(str(self.config.tool_ffprobe), str(self.config.tool_mediainfo),
+                                      ffmpeg_bin=str(self.config.tool_ffmpeg),
+                                      dovi_tool_bin=str(self.config.tool_dovi_tool))
             sources_tracks = []
             try:
                 master_info = self._prep_cache.inspect(inspector, master_file)
@@ -2799,6 +2801,7 @@ class HybridStudio(QWidget):
                 ffmpeg_bin=str(self.config.tool_ffmpeg),
                 ffprobe_bin=str(self.config.tool_ffprobe),
                 mediainfo_bin=str(self.config.tool_mediainfo),
+                dovi_tool_bin=str(self.config.tool_dovi_tool),
             )
         except Exception as exc:
             self.on_failed(str(exc))

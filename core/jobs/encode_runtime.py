@@ -149,7 +149,8 @@ def _dimensions(wf: EncodeWorkflow, video: VideoEncodeSettings, config: EncodeCo
     from core.inspector import FileInspector, InspectionCancelled
 
     try:
-        info = FileInspector(ffprobe_bin=wf._ffprobe_bin_from_ffmpeg(wf._ffmpeg), cancel_event=cancel_event).inspect(
+        info = FileInspector(ffprobe_bin=wf._ffprobe_bin_from_ffmpeg(wf._ffmpeg), cancel_event=cancel_event,
+                             ffmpeg_bin=wf._ffmpeg, dovi_tool_bin=wf._bins.get("dovi_tool") or "dovi_tool").inspect(
             video.source_path or config.source)
     except InspectionCancelled:
         raise
@@ -344,7 +345,9 @@ def _progress_tracker(encode_config: EncodeConfig, *, config: Any, options: Comm
     inspector = FileInspector(ffprobe_bin=str(options.ffprobe or getattr(config, "tool_ffprobe", None) or "ffprobe"),
                               mediainfo_bin=str(options.mediainfo or getattr(config, "tool_mediainfo", None)
                                                 or "mediainfo"),
-                              cancel_event=cancel.event)
+                              cancel_event=cancel.event,
+                              ffmpeg_bin=str(options.ffmpeg or getattr(config, "tool_ffmpeg", None) or "ffmpeg"),
+                              dovi_tool_bin=str(getattr(config, "tool_dovi_tool", None) or "dovi_tool"))
     store = cache if cache is not None else PreparationCache()
 
     def info_for(path: Any) -> Any:

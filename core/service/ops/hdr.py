@@ -457,7 +457,8 @@ def hdr_inspect(request: HdrInspectRequest, ctx: ExecutionContext) -> HdrInspect
     ffmpeg = ctx.tool("ffmpeg")
     inspector = ctx.port("file_inspector", FileInspector)(ffprobe_bin=ctx.tool("ffprobe"),
                                                          mediainfo_bin=ctx.tool("mediainfo"),
-                                                         cancel_event=ctx.cancel.event)  # sondes tuées par le jeton
+                                                         cancel_event=ctx.cancel.event,  # sondes tuées par le jeton
+                                                         ffmpeg_bin=ffmpeg, dovi_tool_bin=ctx.tool("dovi_tool"))
     dynamic = ctx.port("dynamic_report", dynamic_report)
     cache = InspectionCache(Path(config.app_data_dir) / "hdr_inspection")
     work_root = ctx.overrides.work_dir or config.ensure_work_dir()

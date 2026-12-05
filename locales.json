@@ -7511,6 +7511,10 @@
     "fra": "Inspecter le HDR…",
     "eng": "Inspect HDR…"
   },
+  "Remux HDR10, base seule": {
+    "fra": "Remux HDR10, base seule",
+    "eng": "HDR10 remux, base layer only"
+  },
   "Défaut": {
     "fra": "Défaut",
     "eng": "Default"

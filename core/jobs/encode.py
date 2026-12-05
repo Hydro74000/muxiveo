@@ -575,7 +575,9 @@ def resolve_from_job(
     ffprobe = str(getattr(options, "ffprobe", None) or config.tool_ffprobe)
     inspector = FileInspector(ffprobe_bin=ffprobe, mediainfo_bin=str(getattr(options, "mediainfo", None)
                                                                       or config.tool_mediainfo),
-                              cancel_event=cancel_event)
+                              cancel_event=cancel_event,
+                              ffmpeg_bin=str(getattr(options, "ffmpeg", None) or config.tool_ffmpeg),
+                              dovi_tool_bin=str(config.tool_dovi_tool))
     infos = {str(source.path): (cache.inspect(inspector, Path(source.path)) if cache is not None
                                 else inspector.inspect(Path(source.path)))
              for source in remux_config.sources}
