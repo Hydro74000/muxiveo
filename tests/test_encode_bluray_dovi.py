@@ -292,22 +292,45 @@ def test_strict_native_validation_plans_the_rebuilt_p7_inputs(bluray_encode):
     assert any("Backend natif indisponible" in error for error in workflow.validate(plain))
 
 
-def test_encode_timeline_sync_uses_the_configured_ffprobe(bluray_encode, monkeypatch):
-    from core.workflows.encode.runtime import multisource_sync
+@pytest.mark.parametrize("configured", ["/opt/configured/ffprobe", None])
+def test_encode_timeline_sync_uses_the_configured_ffprobe(tmp_path, monkeypatch, configured):
+    from types import SimpleNamespace
 
-    workflow, config, _, _ = bluray_encode
-    workflow._bins["ffprobe"] = "/opt/configured/ffprobe"
-    built = {}
+    import core.workflows.encode.workflow as module
+    from core.workflows.encode.runtime.multisource_sync import EncodeMultisourceSyncService
+
+    workflow = EncodeWorkflow(ffmpeg_bin="/opt/video/ffmpeg-custom", ffprobe_bin=configured, generate_nfo=False)
+    seen = {}
 
     class _Service:
         def __init__(self, callbacks):
-            built["ffprobe"] = callbacks.ffprobe_bin
+            seen["callbacks"] = callbacks
 
         def prepare(self, **_kwargs):
             return {}, [], None, False
 
-    monkeypatch.setattr("core.workflows.encode.workflow._EncodeMultisourceSyncService", _Service)
-    workflow._prepare_multisource_sync(config=config, all_sources=[config.source], sync_base_input_idx=1,
-                                       work_dir=config.work_dir)
-    assert built["ffprobe"] == workflow._ffprobe_path()
-    assert multisource_sync.EncodeMultisourceSyncCallbacks.__dataclass_fields__["ffprobe_bin"].default is None
+    monkeypatch.setattr(module, "_EncodeMultisourceSyncService", _Service)
+    workflow._prepare_multisource_sync(config=SimpleNamespace(), all_sources=[], sync_base_input_idx=0,
+                                       work_dir=tmp_path)
+    # FFprobe configuré transmis ; sinon aucun : le synchroniseur prend celui voisin de FFmpeg.
+    assert seen["callbacks"].ffprobe_bin == configured
+
+    captured = {}
+
+    class _Helper:
+        def __init__(self, **_kwargs):
+            pass
+
+        def prepare(self, **_kwargs):
+            return SimpleNamespace(prepared_inputs=[], live_session=None)
+
+    plan = SimpleNamespace(sync_analysis=SimpleNamespace(
+        enabled=True, offset_requires_file_fallback=True, mapped_tracks=(), allow_live_sync=False))
+    callbacks = replace(seen["callbacks"], build_encode_plan=lambda _config: plan,
+                        syncer_factory=lambda **kwargs: captured.update(kwargs) or SimpleNamespace(),
+                        fallback_helper_factory=_Helper)
+    EncodeMultisourceSyncService(callbacks).prepare(
+        config=SimpleNamespace(), all_sources=[tmp_path / "a.mkv", tmp_path / "b.mkv"], sync_base_input_idx=2,
+        work_dir=tmp_path, plan=plan,
+    )
+    assert captured.get("ffprobe_bin") == configured

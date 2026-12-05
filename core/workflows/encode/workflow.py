@@ -1463,7 +1463,8 @@ class EncodeWorkflow(QObject):
                 ffmpeg_thread_args=self._ffmpeg_thread_args,
                 log=self.log_message.emit,
                 build_encode_plan=self._build_encode_plan,
-                ffprobe_bin=self._ffprobe_path(),
+                # FFprobe configuré seulement : sinon le synchroniseur prend celui voisin de FFmpeg.
+                ffprobe_bin=self._ffprobe_explicit,
                 decide_strict_interleave_with_prescan=self._postprocess_service.decide_strict_interleave_with_prescan,
                 syncer_factory=FfmpegTimelineSync,
                 fallback_helper_factory=TimelineSyncFallbackHelper,
