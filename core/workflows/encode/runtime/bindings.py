@@ -6,7 +6,6 @@ from typing import Callable
 
 from core.runner import TaskSignals
 from core.workdir import remove_path
-from core.workflows.remux_timeline_sync import LiveSyncSession
 
 
 def _connect_terminal_hook(signals: TaskSignals, hook: Callable[..., object]) -> None:
@@ -27,28 +26,6 @@ class SignalBindingService:
 
     def __init__(self, callbacks: SignalBindingServiceCallbacks) -> None:
         self._callbacks = callbacks
-
-    def bind_live_sync_cleanup(
-        self,
-        signals: TaskSignals,
-        session: LiveSyncSession | None,
-    ) -> None:
-        if session is None:
-            return
-
-        done = {"closed": False}
-        for proc in session.processes:
-            signals._register_proc(proc)
-
-        def _cleanup(*_args) -> None:
-            if done["closed"]:
-                return
-            done["closed"] = True
-            for proc in session.processes:
-                signals._unregister_proc(proc)
-            session.close()
-
-        _connect_terminal_hook(signals, _cleanup)
 
     def bind_temp_cleanup(self, signals: TaskSignals, cleanup_paths: list[Path]) -> None:
         if not cleanup_paths:

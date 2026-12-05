@@ -157,7 +157,7 @@ def test_cancelled_p7_probe_emits_cancelled(bluray_encode, qt_app, monkeypatch, 
 def test_ffmpeg_copy_combines_user_delay_and_p7_start_on_video_input(bluray_encode):
     workflow, config, _, prepare = bluray_encode
     actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
-    command, _, _ = workflow._build_runtime_single_pass_with_sync(actual)
+    command = workflow._build_runtime_single_pass_with_sync(actual)
     source = str(prepare.return_value)
     video_input = next(i for i, value in enumerate(command) if value == source and command[i - 1] == "-i"
                        and command[i - 3] == "-itsoffset")
@@ -287,50 +287,6 @@ def test_strict_native_validation_plans_the_rebuilt_p7_inputs(bluray_encode):
     # Playlist sans couple signalé par l'inspection : rien n'est reconstitué, l'incompatibilité reste signalée.
     plain = replace(strict, video=config.video, video_tracks=[config.video, replace(config.video)])
     assert any("Backend natif indisponible" in error for error in workflow.validate(plain))
-
-
-@pytest.mark.parametrize("configured", ["/opt/configured/ffprobe", None])
-def test_encode_timeline_sync_uses_the_configured_ffprobe(tmp_path, monkeypatch, configured):
-    from types import SimpleNamespace
-
-    import core.workflows.encode.workflow as module
-    from core.workflows.encode.runtime.multisource_sync import EncodeMultisourceSyncService
-
-    workflow = EncodeWorkflow(ffmpeg_bin="/opt/video/ffmpeg-custom", ffprobe_bin=configured, generate_nfo=False)
-    seen = {}
-
-    class _Service:
-        def __init__(self, callbacks):
-            seen["callbacks"] = callbacks
-
-        def prepare(self, **_kwargs):
-            return {}, [], None, False
-
-    monkeypatch.setattr(module, "_EncodeMultisourceSyncService", _Service)
-    workflow._prepare_multisource_sync(config=SimpleNamespace(), all_sources=[], sync_base_input_idx=0,
-                                       work_dir=tmp_path)
-    # FFprobe configuré transmis ; sinon aucun : le synchroniseur prend celui voisin de FFmpeg.
-    assert seen["callbacks"].ffprobe_bin == configured
-
-    captured = {}
-
-    class _Helper:
-        def __init__(self, **_kwargs):
-            pass
-
-        def prepare(self, **_kwargs):
-            return SimpleNamespace(prepared_inputs=[], live_session=None)
-
-    plan = SimpleNamespace(sync_analysis=SimpleNamespace(
-        enabled=True, offset_requires_file_fallback=True, mapped_tracks=(), allow_live_sync=False))
-    callbacks = replace(seen["callbacks"], build_encode_plan=lambda _config: plan,
-                        syncer_factory=lambda **kwargs: captured.update(kwargs) or SimpleNamespace(),
-                        fallback_helper_factory=_Helper)
-    EncodeMultisourceSyncService(callbacks).prepare(
-        config=SimpleNamespace(), all_sources=[tmp_path / "a.mkv", tmp_path / "b.mkv"], sync_base_input_idx=2,
-        work_dir=tmp_path, plan=plan,
-    )
-    assert captured.get("ffprobe_bin") == configured
 
 
 def test_implicit_subtitle_copy_from_the_playlist_is_checked_even_when_another_file_is_the_main_source(

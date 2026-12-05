@@ -35,9 +35,7 @@ from core.workflows.common.sync_rewrite import (
 )
 from core.workflows.common.timeline_sync import (
     append_strict_interleave_mux_flags,
-    append_sync_inputs,
     needs_strict_interleave,
-    sync_cleanup_paths,
 )
 from core.workflows.common.track_types import (
     TrackMetaEdit,
@@ -122,27 +120,6 @@ class TestCommonTimelineSync:
         cmd: list[str] = []
         append_strict_interleave_mux_flags(cmd)
         assert cmd == ["-max_interleave_delta", "5000000", "-max_muxing_queue_size", "9999"]
-
-    def test_append_sync_inputs_uses_formats_and_sync_cleanup_paths_returns_paths(self, tmp_path):
-        sync_path = tmp_path / "sync.mka"
-        sync_path.touch()
-        cmd: list[str] = []
-        append_sync_inputs(cmd, [sync_path, "pipe:sync"], input_formats=["matroska", "nut"])
-        assert cmd == ["-f", "matroska", "-i", str(sync_path), "-f", "nut", "-i", "pipe:sync"]
-        assert sync_cleanup_paths([sync_path, "pipe:sync"]) == [sync_path]
-
-    def test_prepared_sync_inputs_carry_their_container(self, tmp_path):
-        from core.workflows.encode.planning.track_assembly import build_track_input_paths
-        from core.workflows.remux_timeline_sync import SyncPreparedInput
-
-        fifo = tmp_path / "live.fifo"
-        prepared = [SyncPreparedInput((1, 1, "audio"), fifo, 2, container_format="nut"),
-                    SyncPreparedInput((1, 2, "audio"), "pipe:sync", 3)]
-        cmd: list[str] = []
-        append_sync_inputs(cmd, prepared)
-        assert cmd == ["-f", "nut", "-i", str(fifo), "-f", "matroska", "-i", "pipe:sync"]
-        assert sync_cleanup_paths(prepared) == [fifo]
-        assert build_track_input_paths(sync_inputs=prepared) == (fifo, "pipe:sync")
 
 
 class TestCommonSyncRewrite:
@@ -496,16 +473,3 @@ def test_matroska_video_tag_args_neutralizes_mp4_dolby_vision_tags():
 
     assert matroska_video_tag_args(["HEVC", "MJPEG", "H264"]) == ["-tag:v:0", "hvc1", "-tag:v:2", "avc1"]
     assert matroska_video_tag_args([]) == []
-
-
-def test_prepared_sync_input_restores_the_origin_ffmpeg_removes(tmp_path):
-    from core.workflows.common.timeline_sync import append_sync_inputs as append
-    from core.workflows.remux_timeline_sync import SyncPreparedInput
-
-    subtitle = tmp_path / "pgs.mks"
-    prepared = [SyncPreparedInput((1, 11, "subtitle"), subtitle, 2, input_offset_s=25.943),
-                SyncPreparedInput((1, 2, "audio"), "pipe:sync", 3)]
-    cmd: list[str] = []
-    append(cmd, prepared)
-    assert cmd == ["-itsoffset", "25.943000000", "-f", "matroska", "-i", str(subtitle),
-                   "-f", "matroska", "-i", "pipe:sync"]

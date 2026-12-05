@@ -1,8 +1,6 @@
 """Muxage FFmpeg multi-source : TrueHD et sous-titre tardif d'une autre source que la vidéo.
 
-Remux complet (pistes étrangères lues depuis leur source, entrelacement strict) et normalisation de
-``FfmpegTimelineSync`` appelée directement : TrueHD par une FIFO Matroska (NUT le refuse depuis FFmpeg 9),
-sous-titre extrait dans un fichier Matroska puis relu à sa place.
+Remux complet : pistes étrangères lues directement dans leur source, entrelacement strict.
 """
 from __future__ import annotations
 
@@ -76,45 +74,3 @@ def test_ffmpeg_backend_keeps_foreign_truehd_and_late_subtitle(tmp_path: Path) -
     probe = ffprobe_json(output)
     assert [stream.get("codec_name") for stream in streams_of_type(probe, "audio")] == ["truehd"]
     assert _first_packet_s(output, "s:0") == pytest.approx(25.0, abs=0.01)
-
-
-def test_timeline_sync_carries_truehd_and_restores_the_subtitle_origin(tmp_path: Path) -> None:
-    import os
-
-    from core.workflows.remux_mapping import resolve_mapped_tracks
-    from core.workflows.remux_timeline_sync import FfmpegTimelineSync
-
-    if not hasattr(os, "mkfifo"):
-        pytest.skip("mkfifo indisponible")
-    video, audio = _sources(tmp_path)
-    video_tracks = tracks_from_file_info(FileInspector().inspect(video), file_id="src-0")
-    audio_tracks = tracks_from_file_info(FileInspector().inspect(audio), file_id="src-1")
-    sources = [SourceInput(path=video, file_index=0, tracks=video_tracks),
-               SourceInput(path=audio, file_index=1, tracks=audio_tracks)]
-    config = RemuxConfig(sources=sources, output=tmp_path / "out.mkv",
-                         track_order=[(0, video_tracks[0].mkv_tid, video_tracks[0].entry_id)]
-                         + [(1, track.mkv_tid, track.entry_id) for track in audio_tracks])
-    mapped = resolve_mapped_tracks(config)
-    truehd = [track for track in mapped if track.track.track_type != "subtitle"]
-    subtitle = [track for track in mapped if track.track.track_type != "audio"]
-    syncer = FfmpegTimelineSync(ffmpeg_bin="ffmpeg")
-
-    session = syncer.start_live_demux_session(mapped_tracks=truehd, sources=sources, tmp_dir=tmp_path,
-                                              base_input_idx=2)
-    try:
-        (live,) = session.inputs
-        copied = tmp_path / "live.mka"
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", live.container_format, "-i", str(live.path),
-                        "-map", "0", "-c", "copy", str(copied)], check=True, timeout=60)
-    finally:
-        session.close()
-    assert [stream.get("codec_name") for stream in streams_of_type(ffprobe_json(copied), "audio")] == ["truehd"]
-
-    (prepared,) = syncer.prepare_from_mapped_tracks(mapped_tracks=subtitle, sources=sources, tmp_dir=tmp_path,
-                                                     base_input_idx=2)
-    remuxed = tmp_path / "subtitle.mkv"
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video),
-                    *(["-itsoffset", f"{prepared.input_offset_s:.9f}"] if prepared.input_offset_s else []),
-                    "-f", prepared.container_format, "-i", str(prepared.path),
-                    "-map", "0:v", "-map", "1:s", "-c", "copy", str(remuxed)], check=True, timeout=60)
-    assert _first_packet_s(remuxed, "s:0") == pytest.approx(25.0, abs=0.01)

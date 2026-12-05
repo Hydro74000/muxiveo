@@ -13,7 +13,7 @@ WINDOWS_FFMPEG_BIN="$WINEPREFIX/drive_c/tools/ffmpeg/bin"
 FFMPEG_URL=${FFMPEG_URL:-https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip}
 FFMPEG_ARCHIVE="$WINE_TEST_ROOT/ffmpeg-release-essentials.zip"
 FFMPEG_EXTRACT_ROOT="$WINE_TEST_ROOT/ffmpeg-extract"
-TEST_ARGS=${TEST_ARGS:-"tests/test_remux_timeline_sync.py tests/test_remux_ffmpeg_workflow.py"}
+TEST_ARGS=${TEST_ARGS:-"tests/test_remux_workflow.py"}
 
 export WINEPREFIX
 export WINEDEBUG=${WINEDEBUG:--all}

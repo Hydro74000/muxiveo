@@ -6,8 +6,6 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -20,8 +18,6 @@ from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwarg
 from core.workflows.common.matroska_finalize import MatroskaOutputTransaction
 from core.workflows.common.validation_override import ValidationOverrideRequest, validate_final_output
 from core.workflows.encode.models import EncodeConfig, VideoEncodeSettings
-from core.workflows.encode.planning.plan_models import EncodePlan
-from core.workflows.encode.runtime.direct_output import DirectOutputRunner, DirectOutputRunnerCallbacks
 from core.workflows.encode.workflow import EncodeWorkflow
 from core.workflows.encode.runtime.frame_count_guard import FrameCountGuard, MetadataAdjustment
 from ui.confirm import ValidationOverridePrompt
@@ -180,31 +176,6 @@ def test_encode_preparation_failure_removes_owned_workspace(qt_app, tmp_path, mo
     with pytest.raises(type(error)):
         wf._run_with_preparation(cfg, validate=False)
     assert list(work.iterdir()) == [sentinel]
-
-
-@pytest.mark.parametrize("two_pass", [False, True])
-def test_direct_encode_cancel_closes_live_sync_session(qt_app, tmp_path, two_pass):
-    session = MagicMock()
-    signals = TaskSignals()
-
-    def cancelled(*_args, **_kwargs):
-        raise TaskCancelledError()
-
-    cb = SimpleNamespace(
-        check_cancelled=lambda _s: None, log_step=MagicMock(), log_info=MagicMock(),
-        uses_two_pass=lambda _c: two_pass,
-        build_runtime_two_pass_with_sync=lambda *_a, **_k: ([["ffmpeg"], ["ffmpeg"]], session, []),
-        build_runtime_single_pass_with_sync=lambda *_a, **_k: (["ffmpeg"], session, []),
-        run_cmd=cancelled, finalize_ffmpeg=cancelled,
-        bind_live_sync_cleanup=MagicMock(),
-    )
-    cfg = EncodeConfig(source=tmp_path / "s.mkv", output=tmp_path / "o.mkv", video=VideoEncodeSettings())
-    with pytest.raises(TaskCancelledError):
-        DirectOutputRunner(cast(DirectOutputRunnerCallbacks, cb)).run(
-            config=cfg, cleanup_paths=[], cwd=tmp_path, prep_signals=signals,
-            plan=cast(EncodePlan, SimpleNamespace(all_sources=[cfg.source])),
-        )
-    session.close.assert_called_once()
 
 
 def test_secondary_video_audit_counts_selected_stream(tmp_path):

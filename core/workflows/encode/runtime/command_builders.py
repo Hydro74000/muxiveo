@@ -9,7 +9,6 @@ from core.bluray import append_ffmpeg_input_args
 from core.runner import TaskSignals
 from core.workflows.common.audio_timestamps import adjust_input_timestamp
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
-from core.workflows.common.timeline_sync import sync_cleanup_paths as _common_sync_cleanup_paths
 from core.workflows.encode.domain import (
     EncodeCodecDomainCallbacks as _EncodeCodecDomainCallbacks,
     build_encoder_vf as _build_encoder_vf_domain,
@@ -25,8 +24,6 @@ from core.workflows.encode.planning.plan_models import (
     ResolvedTrackAssembly as _ResolvedTrackAssembly,
 )
 from core.workflows.encode.planning.track_assembly import build_track_input_paths as _build_track_input_paths_plan
-from core.workflows.remux_timeline_sync import LiveSyncSession
-from core.workflows.common.timeline_sync import SyncInput
 
 
 @dataclass(frozen=True)
@@ -42,8 +39,7 @@ class EncodeCommandBuilderCallbacks:
     resolve_track_assembly_and_offset_remap: Callable[..., tuple[_ResolvedTrackAssembly, dict[tuple[Path, int, str], tuple[int, int]]]]
     append_primary_video_map_and_codec: Callable[..., None]
     append_common_streams_and_metadata: Callable[..., None]
-    prepare_multisource_sync: Callable[..., tuple[dict[tuple[Path, int, str], tuple[int, int]], list[SyncInput], LiveSyncSession | None, bool]]
-    append_sync_inputs: Callable[[list[str], list[SyncInput]], None]
+    strict_interleave: Callable[..., bool]
     append_offset_aux_inputs: Callable[..., tuple[int, dict[tuple[Path, int, str], tuple[int, int]]]]
     video_track_mapping: Callable[..., tuple[tuple[Path, int, str], Path | str, int]]
 
@@ -281,39 +277,28 @@ def build_runtime_single_pass_with_sync(
     chapter_materialize_dir: Path | None = None,
     signals: TaskSignals | None = None,
     plan: _EncodePlan | None = None,
-) -> tuple[list[str], LiveSyncSession | None, list[Path]]:
+) -> list[str]:
     plan = plan or callbacks.build_encode_plan(config)
     video = callbacks.primary_video_settings(config)
     all_sources = list(plan.all_sources)
     source_idx = dict(plan.source_idx)
     work_dir = config.work_dir or config.source.parent
-
-    sync_remap, sync_inputs, live_session, strict_interleave = callbacks.prepare_multisource_sync(
-        config=config,
-        all_sources=all_sources,
-        sync_base_input_idx=len(all_sources),
-        work_dir=work_dir,
-        signals=signals,
-        allow_live=True,
-        plan=plan,
-    )
+    strict_interleave = callbacks.strict_interleave(config=config, all_sources=all_sources, plan=plan)
 
     cmd: list[str] = [callbacks.ffmpeg_bin, "-hide_banner", "-y"]
     cmd.extend(callbacks.ffmpeg_progress_args())
     cmd.extend(_hardware_input_args_domain(video, callbacks=callbacks.codec_domain_callbacks()))
     for src in all_sources:
         append_ffmpeg_input_args(cmd, src)
-    callbacks.append_sync_inputs(cmd, sync_inputs)
     subtitles = _isolate_subtitles(
-        cmd, config, plan, source_idx=source_idx, sync_remap=sync_remap,
-        start_input_index=len(all_sources) + len(sync_inputs),
+        cmd, config, plan, source_idx=source_idx, sync_remap={}, start_input_index=len(all_sources),
     )
     sync_remap = subtitles.remap
 
     metadata_inputs = callbacks.materialize_container_metadata_inputs(
         config,
         source_idx=source_idx,
-        next_input_index=len(all_sources) + len(sync_inputs) + len(subtitles.paths),
+        next_input_index=len(all_sources) + len(subtitles.paths),
         plan=plan,
         chapter_materialize_dir=chapter_materialize_dir,
         chapter_probe_source=config.source,
@@ -325,10 +310,7 @@ def build_runtime_single_pass_with_sync(
         config=config,
         plan=plan,
         source_idx=source_idx,
-        track_input_paths=_build_track_input_paths_plan(
-            all_sources=all_sources,
-            sync_inputs=sync_inputs,
-        ) + subtitles.paths,
+        track_input_paths=_build_track_input_paths_plan(all_sources=all_sources) + subtitles.paths,
         start_input_index=metadata_inputs.next_input_index,
         sync_remap=sync_remap,
         video_fallback_input=plan.video_source,
@@ -361,7 +343,7 @@ def build_runtime_single_pass_with_sync(
     )
     cmd.extend(matroska_output_args(cmd[0], config.output))
     cmd.append(str(config.output))
-    return cmd, live_session, _common_sync_cleanup_paths(sync_inputs)
+    return cmd
 
 
 def build_runtime_two_pass_with_sync(
@@ -371,38 +353,27 @@ def build_runtime_two_pass_with_sync(
     chapter_materialize_dir: Path | None = None,
     signals: TaskSignals | None = None,
     plan: _EncodePlan | None = None,
-) -> tuple[list[list[str]], LiveSyncSession | None, list[Path]]:
+) -> list[list[str]]:
     video = callbacks.primary_video_settings(config)
     bitrate = callbacks.size_to_bitrate_kbps(config)
     plan = plan or callbacks.build_encode_plan(config)
     all_sources = list(plan.all_sources)
     source_idx = dict(plan.source_idx)
     work_dir = config.work_dir or config.source.parent
+    strict_interleave = callbacks.strict_interleave(config=config, all_sources=all_sources, plan=plan)
 
-    sync_remap, sync_inputs, live_session, strict_interleave = callbacks.prepare_multisource_sync(
-        config=config,
-        all_sources=all_sources,
-        sync_base_input_idx=len(all_sources),
-        work_dir=work_dir,
-        signals=signals,
-        allow_live=False,
-        plan=plan,
-    )
-
-    def _base(include_sync_inputs: bool) -> list[str]:
+    def _base() -> list[str]:
         c = [callbacks.ffmpeg_bin, "-hide_banner", "-y"]
         c.extend(callbacks.ffmpeg_progress_args())
         c.extend(_hardware_input_args_domain(video, callbacks=callbacks.codec_domain_callbacks()))
         for src in all_sources:
             append_ffmpeg_input_args(c, src)
-        if include_sync_inputs:
-            callbacks.append_sync_inputs(c, sync_inputs)
         return c
 
     video_key = plan.video_key
     video_default_map = plan.video_default_map
 
-    pass1 = _base(False)
+    pass1 = _base()
     _next1, pass1_offset_remap = callbacks.append_offset_aux_inputs(
         pass1,
         _build_offset_specs_plan(
@@ -427,16 +398,15 @@ def build_runtime_two_pass_with_sync(
     )
     pass1.extend(["-pass", "1", "-an", "-f", "null", os.devnull])
 
-    pass2 = _base(True)
+    pass2 = _base()
     subtitles = _isolate_subtitles(
-        pass2, config, plan, source_idx=source_idx, sync_remap=sync_remap,
-        start_input_index=len(all_sources) + len(sync_inputs),
+        pass2, config, plan, source_idx=source_idx, sync_remap={}, start_input_index=len(all_sources),
     )
     sync_remap = subtitles.remap
     metadata_inputs = callbacks.materialize_container_metadata_inputs(
         config,
         source_idx=source_idx,
-        next_input_index=len(all_sources) + len(sync_inputs) + len(subtitles.paths),
+        next_input_index=len(all_sources) + len(subtitles.paths),
         plan=plan,
         chapter_materialize_dir=chapter_materialize_dir,
         chapter_probe_source=config.source,
@@ -448,13 +418,10 @@ def build_runtime_two_pass_with_sync(
         config=config,
         plan=plan,
         source_idx=source_idx,
-        track_input_paths=_build_track_input_paths_plan(
-            all_sources=all_sources,
-            sync_inputs=sync_inputs,
-        ) + subtitles.paths,
+        track_input_paths=_build_track_input_paths_plan(all_sources=all_sources) + subtitles.paths,
         start_input_index=metadata_inputs.next_input_index,
         sync_remap=sync_remap,
-        video_default_map=sync_remap.get(video_key, video_default_map),
+        video_default_map=video_default_map,
         video_fallback_input=plan.video_source,
         allow_sync_rewrite=True,
         sync_rewrite_work_dir=work_dir,
@@ -486,4 +453,4 @@ def build_runtime_two_pass_with_sync(
     )
     pass2.extend(matroska_output_args(pass2[0], config.output))
     pass2.append(str(config.output))
-    return [pass1, pass2], live_session, _common_sync_cleanup_paths(sync_inputs)
+    return [pass1, pass2]

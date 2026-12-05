@@ -12,8 +12,6 @@ import pytest
 from core.runner import TaskCancelledError, TaskSignals, ToolRunner
 from core.subprocess_utils import kill_process_tree
 from core.workflows.common.sync_rewrite import SyncRewriteService
-from core.workflows.remux_models import RemuxError
-from core.workflows.remux_timeline_sync import FfmpegTimelineSync
 
 
 def test_cancel_between_registration_and_read(qt_app, monkeypatch):
@@ -97,8 +95,7 @@ def test_kill_does_not_wait_for_reader_or_close_its_stream(tmp_path):
         stdout.close()
 
 
-@pytest.mark.parametrize('operation', ['rewrite', 'mmap'])
-def test_silent_process_can_be_cancelled(tmp_path, monkeypatch, operation):
+def test_silent_process_can_be_cancelled(tmp_path, monkeypatch):
     real_popen = subprocess.Popen
     started, cancelled = threading.Event(), threading.Event()
     processes, outcomes = [], []
@@ -114,13 +111,8 @@ def test_silent_process_can_be_cancelled(tmp_path, monkeypatch, operation):
 
     def worker():
         try:
-            if operation == 'rewrite':
-                SyncRewriteService(ffmpeg_bin='ffmpeg')._run_checked(
-                    ['ffmpeg'], destination, 'failure', cancel_cb=cancelled.is_set)
-            else:
-                FfmpegTimelineSync(ffmpeg_bin='ffmpeg')._extract_stream_via_mmap(
-                    source=tmp_path / 'in.mkv', stream_index=0,
-                    destination=destination, cancel_cb=cancelled.is_set)
+            SyncRewriteService(ffmpeg_bin='ffmpeg')._run_checked(
+                ['ffmpeg'], destination, 'failure', cancel_cb=cancelled.is_set)
         except BaseException as exc:
             outcomes.append(exc)
 
@@ -140,39 +132,12 @@ def test_silent_process_can_be_cancelled(tmp_path, monkeypatch, operation):
         assert processes[0].poll() is not None
         assert processes[0].stdout.closed
         if destination.exists():
-            destination.unlink()  # mmap/file must be released on Windows too.
+            destination.unlink()  # file must be released on Windows too.
     finally:
         for proc in processes:
             if proc.poll() is None:
                 proc.kill()
         thread.join(5)
-
-
-@pytest.mark.parametrize('returncode', [0, 7])
-def test_mmap_waits_for_producer_after_eof(tmp_path, monkeypatch, returncode):
-    real_popen = subprocess.Popen
-    processes = []
-    script = ("import os,time; os.write(1,b'complete-data'); os.close(1); "
-              f'time.sleep(0.15); raise SystemExit({returncode})')
-    def popen(cmd, **kwargs):
-        if cmd[0] != 'ffmpeg':
-            return real_popen(cmd, **kwargs)
-        proc = real_popen([sys.executable, '-c', script], **kwargs)
-        processes.append(proc)
-        return proc
-    monkeypatch.setattr(subprocess, 'Popen', popen)
-    destination = tmp_path / 'out.mka'
-    def extract():
-        FfmpegTimelineSync(ffmpeg_bin='ffmpeg')._extract_stream_via_mmap(
-            source=tmp_path / 'source.mkv', stream_index=0, destination=destination)
-    if returncode:
-        with pytest.raises(RemuxError):
-            extract()
-    else:
-        extract()
-    assert destination.read_bytes() == b'complete-data'
-    assert processes[0].returncode == returncode
-    assert processes[0].stdout.closed and processes[0].stderr.closed
 
 
 def test_rewrite_keeps_progress_and_successful_output(tmp_path):

@@ -181,7 +181,6 @@ def build_sync_analysis_plan(
             offset_requires_file_fallback=False,
             needs_subtitle_prescan=False,
             strict_interleave_without_prescan=False,
-            allow_live_sync=True,
             probe_remux_config=None,
         )
 
@@ -206,7 +205,6 @@ def build_sync_analysis_plan(
             offset_requires_file_fallback=True,
             needs_subtitle_prescan=False,
             strict_interleave_without_prescan=True,
-            allow_live_sync=False,
             probe_remux_config=None,
         )
 
@@ -217,7 +215,6 @@ def build_sync_analysis_plan(
             offset_requires_file_fallback=False,
             needs_subtitle_prescan=True,
             strict_interleave_without_prescan=False,
-            allow_live_sync=True,
             probe_remux_config=build_probe_remux_config(
                 config,
                 all_sources,
@@ -233,6 +230,5 @@ def build_sync_analysis_plan(
         offset_requires_file_fallback=False,
         needs_subtitle_prescan=False,
         strict_interleave_without_prescan=strict_without_prescan,
-        allow_live_sync=True,
         probe_remux_config=None,
     )

@@ -114,7 +114,6 @@ class SyncAnalysisPlan:
     offset_requires_file_fallback: bool
     needs_subtitle_prescan: bool
     strict_interleave_without_prescan: bool
-    allow_live_sync: bool
     probe_remux_config: RemuxConfig | None
 
 

@@ -59,9 +59,7 @@ from core.workflows.encode.runtime_helpers import (
     VideoTrackPrepSpec,
     VideoTrackPrepTask,
 )
-from core.workflows.remux_timeline_sync import LiveSyncSession
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
-from core.workflows.common.timeline_sync import SyncInput
 
 
 @dataclass(frozen=True)
@@ -93,9 +91,7 @@ class MultiVideoPipelineRunnerCallbacks:
     format_bytes: Callable[[int], str]
     available_ram_bytes: Callable[[], int]
     source_input_index_map: Callable[[list[Path], int], dict[Path, int]]
-    prepare_multisource_sync: Callable[..., tuple[dict[tuple[Path, int, str], tuple[int, int]], list[SyncInput], LiveSyncSession | None, bool]]
-    sync_cleanup_paths: Callable[[list[SyncInput]], list[Path]]
-    append_sync_inputs: Callable[[list[str], list[SyncInput]], None]
+    strict_interleave: Callable[..., bool]
     prepare_container_metadata_inputs: Callable[..., tuple[int, int | None, int | None]]
     ffmpeg_thread_args: Callable[[], list[str]]
     append_offset_aux_inputs: Callable[..., tuple[int, dict[tuple[Path, int, str], tuple[int, int]]]]
@@ -655,8 +651,6 @@ class MultiVideoPipelineRunner:
             work_dir = config.work_dir or config.source.parent
             encode_plan = plan or cb.build_encode_plan(config)
             chapter_dir: Path | None = None
-            live_sync_session: LiveSyncSession | None = None
-            sync_cleanup_paths: list[Path] = []
 
             def _run(cmd: list[str], *, cwd: Path | None = work_dir, label: str = "ffmpeg") -> str:
                 is_multi_video_ffmpeg = label.startswith("ffmpeg-video-")
@@ -827,10 +821,6 @@ class MultiVideoPipelineRunner:
                 cb.log_step(5, "Reconstruction finale multi-pistes vidéo")
                 all_sources = list(encode_plan.all_sources)
                 source_idx = cb.source_input_index_map(all_sources, len(prepared_inputs_ready))
-                sync_remap: dict[tuple[Path, int, str], tuple[int, int]] = {}
-                sync_inputs: list[SyncInput] = []
-                strict_interleave = False
-
                 final_cmd: list[str] = [cb.ffmpeg_bin, "-hide_banner", "-y"]
                 final_cmd.extend(cb.ffmpeg_progress_args())
                 for prepared_input in prepared_inputs_ready:
@@ -841,24 +831,11 @@ class MultiVideoPipelineRunner:
                 for src in all_sources:
                     append_ffmpeg_input_args(final_cmd, src)
 
-                sync_remap, sync_inputs, live_sync_session, strict_interleave = cb.prepare_multisource_sync(
-                    config=config,
-                    all_sources=all_sources,
-                    sync_base_input_idx=len(prepared_inputs_ready) + len(all_sources),
-                    work_dir=work_dir,
-                    signals=signals,
-                    allow_live=True,
-                    plan=encode_plan,
-                )
-                sync_cleanup_paths = cb.sync_cleanup_paths(sync_inputs)
-                cb.append_sync_inputs(final_cmd, sync_inputs)
-                if live_sync_session is not None:
-                    for proc in live_sync_session.processes:
-                        signals._register_proc(proc)
+                strict_interleave = cb.strict_interleave(config=config, all_sources=all_sources, plan=encode_plan)
 
                 subtitle_inputs = plan_isolated_subtitle_inputs(
-                    config, encode_plan, source_idx=source_idx, sync_remap=sync_remap,
-                    start_input_index=len(prepared_inputs_ready) + len(all_sources) + len(sync_inputs),
+                    config, encode_plan, source_idx=source_idx, sync_remap={},
+                    start_input_index=len(prepared_inputs_ready) + len(all_sources),
                 )
                 for source in subtitle_inputs.paths:
                     append_ffmpeg_input_args(final_cmd, source)
@@ -868,7 +845,7 @@ class MultiVideoPipelineRunner:
                     final_cmd,
                     config,
                     source_idx=source_idx,
-                    next_input_index=len(prepared_inputs_ready) + len(all_sources) + len(sync_inputs) + len(subtitle_inputs.paths),
+                    next_input_index=len(prepared_inputs_ready) + len(all_sources) + len(subtitle_inputs.paths),
                     plan=encode_plan,
                     chapter_materialize_dir=chapter_dir,
                     chapter_probe_source=config.source,
@@ -877,7 +854,6 @@ class MultiVideoPipelineRunner:
                 track_input_paths = build_track_input_paths(
                     leading_inputs=[prepared_input.path for prepared_input in prepared_inputs_ready],
                     all_sources=all_sources,
-                    sync_inputs=sync_inputs,
                 ) + subtitle_inputs.paths
                 if cb.resolve_track_assembly_and_offset_remap is not None:
                     _track_assembly, offset_remap = cb.resolve_track_assembly_and_offset_remap(
@@ -958,16 +934,6 @@ class MultiVideoPipelineRunner:
                 signals.cancelled.emit()
             except Exception as exc:
                 signals.failed.emit(str(exc), exc)
-            finally:
-                if live_sync_session is not None:
-                    for proc in live_sync_session.processes:
-                        signals._unregister_proc(proc)
-                    live_sync_session.close()
-                for path in sync_cleanup_paths:
-                    try:
-                        remove_path(path)
-                    except OSError:
-                        pass
 
         if prep_signals is not None:
             _run_pipeline()

@@ -182,7 +182,6 @@ def test_layers_are_demuxed_on_the_ffmpeg_timeline(tmp_path, monkeypatch):
 def test_remux_checks_the_origin_of_the_tracks_read_with_the_p7(tmp_path, monkeypatch):
     from core.workflows.common.timeline_sync import needs_strict_interleave
     from core.workflows.remux_mapping import resolve_mapped_tracks
-    from core.workflows.remux_timeline_sync import FfmpegTimelineSync
 
     source = tmp_path / "00800.mpls"
     source.touch()
@@ -203,12 +202,8 @@ def test_remux_checks_the_origin_of_the_tracks_read_with_the_p7(tmp_path, monkey
     assert checked == [[2, 6]]
     assert result.input_timestamp_offsets == config.input_timestamp_offsets
     mapped = resolve_mapped_tracks(result)
-    # P7 sur une entrée distincte : protection d'entrelacement et entrées dédiées aux pistes de la playlist,
-    # sûres puisque toutes partagent l'origine de la vidéo.
+    # P7 sur une entrée distincte : entrelacement strict, pistes lues dans la playlist (même origine que la vidéo).
     assert needs_strict_interleave(mapped)
-    assert FfmpegTimelineSync._collect_foreign_targets(
-        mapped_tracks=mapped, source_by_index={s.file_index: s for s in result.sources}) == [
-        (0, 2, "audio"), (0, 6, "subtitle")]
 
     monkeypatch.setattr(remux_bluray_dovi, "require_common_origin", Mock(side_effect=RuntimeError("base seule")))
     prepare = Mock()
@@ -219,16 +214,6 @@ def test_remux_checks_the_origin_of_the_tracks_read_with_the_p7(tmp_path, monkey
             cancelled=lambda: False,
         )
     prepare.assert_not_called()  # refus avant tout démuxage
-
-
-def test_timeline_sync_opens_a_bluray_playlist_through_libbluray(tmp_path, monkeypatch):
-    from core.workflows import remux_timeline_sync
-
-    playlist = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
-    monkeypatch.setattr("core.bluray.title_for_playlist",
-                        lambda _path: SimpleNamespace(playlist_id=800, disc_root=tmp_path))
-    assert remux_timeline_sync._input_args(playlist) == ["-playlist", "800", "-i", f"bluray:{tmp_path}"]
-    assert remux_timeline_sync._input_args(tmp_path / "audio.mka")[0] == "-i"
 
 
 def _m2ts(path, pids):

@@ -67,9 +67,6 @@ from core.workflows.common.sync_rewrite import (
     normalized_sync_rewrite_mode,
     sync_rewrite_output_token,
 )
-from core.workflows.common.timeline_sync import (
-    sync_cleanup_paths as _common_sync_cleanup_paths,
-)
 from core.workflows.common.track_statistics import derive_output_statistics
 from core.workflows.encode.catalog import (
     is_h264_video_codec,
@@ -81,11 +78,6 @@ from core.workflows.encode.domain import (
     uses_two_pass_video as _uses_two_pass_video_domain,
     EncodeCodecDomainCallbacks as _EncodeCodecDomainCallbacks,
     needs_static_hdr_sei_reinjection as _needs_static_hdr_sei_reinjection_domain,
-)
-from core.workflows.remux_timeline_sync import (
-    FfmpegTimelineSync,
-    LiveSyncSession,
-    TimelineSyncFallbackHelper,
 )
 from core.workflows.encode import runtime_helpers as _runtime_helpers
 from core.workflows.encode.runtime_helpers import (
@@ -164,7 +156,6 @@ from core.workflows.encode.runtime.multisource_sync import (
     EncodeMultisourceSyncService as _EncodeMultisourceSyncService,
     append_offset_aux_inputs as _append_offset_aux_inputs_runtime,
     append_strict_interleave_mux_flags as _append_strict_interleave_mux_flags_runtime,
-    append_sync_inputs as _append_sync_inputs_runtime,
 )
 from core.workflows.encode.runtime.nvencc import (
     build_nvencc_command as _build_nvencc_command_runtime,
@@ -334,7 +325,6 @@ from core.workflows.encode.planning.plan_models import (
 from core.workflows.common.ffmpeg_runtime import ffmpeg_version_log_line, matroska_output_args
 from core.workflows.common.native_stream_inputs import is_streamable_source
 from core.workflows.remux_models import normalize_mux_backend as _normalize_mux_backend
-from core.workflows.common.timeline_sync import SyncInput
 
 #: Aperçu image : durée encodée au-delà de l'instant demandé (au moins deux images, tampon des encodeurs).
 _PREVIEW_IMAGE_MARGIN_S = 0.5
@@ -448,7 +438,7 @@ class EncodeWorkflow(QObject):
         `_build_multi_video_track_encode_commands`,
         `_build_runtime_single_pass_with_sync`,
         `_build_runtime_two_pass_with_sync`, `_build_track_meta_args`.
-      - Sondes / décisions : `_prepare_multisource_sync`,
+      - Sondes / décisions : `_strict_interleave`,
         `_detect_source_dynamic_hdr_presence`, `_bind_nfo_write`.
       - Attributs init exposés pour assertion de configuration : `_runner`,
         `_ffmpeg_threads`, `_max_parallel_video_encodes`, `_ram_buffer_threshold_pct`,
@@ -1088,9 +1078,8 @@ class EncodeWorkflow(QObject):
         *,
         video_offset_ms: int = 0,
         chapter_materialize_dir: Path | None = None,
-        signals: TaskSignals | None = None,
         plan: _EncodePlan | None = None,
-    ) -> tuple[list[str], LiveSyncSession | None, list[Path]]:
+    ) -> list[str]:
         return _NvenccRuntimeRemuxBuilder(
             _NvenccRuntimeRemuxBuilderCallbacks(
                 ffmpeg_bin=self._ffmpeg,
@@ -1098,8 +1087,7 @@ class EncodeWorkflow(QObject):
                 ffmpeg_thread_args=self._ffmpeg_thread_args,
                 offset_input_args=self._offset_input_args,
                 build_encode_plan=self._build_encode_plan,
-                prepare_multisource_sync=self._prepare_multisource_sync,
-                append_sync_inputs=self._append_sync_inputs,
+                strict_interleave=self._strict_interleave,
                 materialize_container_metadata_inputs=self._materialize_container_metadata_inputs,
                 append_offset_aux_inputs=self._append_offset_aux_inputs,
                 append_stream_maps_and_attachments=self._append_stream_maps_and_attachments,
@@ -1111,7 +1099,6 @@ class EncodeWorkflow(QObject):
             encoded_video,
             video_offset_ms=video_offset_ms,
             chapter_materialize_dir=chapter_materialize_dir,
-            signals=signals,
             plan=plan,
         )
 
@@ -1446,46 +1433,24 @@ class EncodeWorkflow(QObject):
         )
         return list(resolved.tracks), resolved.complete
 
-    def _prepare_multisource_sync(
+    def _strict_interleave(
         self,
         *,
         config: EncodeConfig,
         all_sources: list[Path],
-        sync_base_input_idx: int,
-        work_dir: Path,
-        signals: TaskSignals | None = None,
-        allow_live: bool = True,
         plan: _EncodePlan | None = None,
-    ) -> tuple[dict[tuple[Path, int, str], tuple[int, int]], list[SyncInput], LiveSyncSession | None, bool]:
+    ) -> bool:
         return _EncodeMultisourceSyncService(
             _EncodeMultisourceSyncCallbacks(
-                ffmpeg_bin=self._ffmpeg,
-                ffmpeg_thread_args=self._ffmpeg_thread_args,
                 log=self.log_message.emit,
                 build_encode_plan=self._build_encode_plan,
-                # FFprobe configuré seulement : sinon le synchroniseur prend celui voisin de FFmpeg.
-                ffprobe_bin=self._ffprobe_explicit,
                 decide_strict_interleave_with_prescan=self._postprocess_service.decide_strict_interleave_with_prescan,
-                syncer_factory=FfmpegTimelineSync,
-                fallback_helper_factory=TimelineSyncFallbackHelper,
             )
-        ).prepare(
-            config=config,
-            all_sources=all_sources,
-            sync_base_input_idx=sync_base_input_idx,
-            work_dir=work_dir,
-            signals=signals,
-            allow_live=allow_live,
-            plan=plan,
-        )
+        ).strict_interleave(config=config, all_sources=all_sources, plan=plan)
 
     @staticmethod
     def _append_strict_interleave_mux_flags(cmd: list[str]) -> None:
         _append_strict_interleave_mux_flags_runtime(cmd)
-
-    @staticmethod
-    def _append_sync_inputs(cmd: list[str], sync_inputs: list[SyncInput]) -> None:
-        _append_sync_inputs_runtime(cmd, sync_inputs)
 
     def _append_stream_maps_and_attachments(
         self,
@@ -1841,8 +1806,7 @@ class EncodeWorkflow(QObject):
             resolve_track_assembly_and_offset_remap=self._resolve_track_assembly_and_offset_remap,
             append_primary_video_map_and_codec=self._append_primary_video_map_and_codec,
             append_common_streams_and_metadata=self._append_common_streams_and_metadata,
-            prepare_multisource_sync=self._prepare_multisource_sync,
-            append_sync_inputs=self._append_sync_inputs,
+            strict_interleave=self._strict_interleave,
             append_offset_aux_inputs=self._append_offset_aux_inputs,
             video_track_mapping=self._video_track_mapping,
         )
@@ -1882,7 +1846,7 @@ class EncodeWorkflow(QObject):
         chapter_materialize_dir: Path | None = None,
         signals: TaskSignals | None = None,
         plan: _EncodePlan | None = None,
-    ) -> tuple[list[str], LiveSyncSession | None, list[Path]]:
+    ) -> list[str]:
         return _build_runtime_single_pass_with_sync_runtime(
             self._encode_command_builder_callbacks(),
             config,
@@ -1898,7 +1862,7 @@ class EncodeWorkflow(QObject):
         chapter_materialize_dir: Path | None = None,
         signals: TaskSignals | None = None,
         plan: _EncodePlan | None = None,
-    ) -> tuple[list[list[str]], LiveSyncSession | None, list[Path]]:
+    ) -> list[list[str]]:
         return _build_runtime_two_pass_with_sync_runtime(
             self._encode_command_builder_callbacks(),
             config,
@@ -4981,7 +4945,6 @@ class EncodeWorkflow(QObject):
                 ),
                 run_tool=lambda cmd, cwd, label: self._runner.run(cmd, cwd=cwd, label=label),
                 finalize_ffmpeg=self._finalize_ffmpeg_output,
-                bind_live_sync_cleanup=self._bind_live_sync_cleanup,
                 cleanup_two_pass_logs=self._cleanup_two_pass_logs,
                 before_async_start=lambda task_signals: self._bind_temp_cleanup(
                     task_signals, cleanup_paths,
@@ -5024,7 +4987,6 @@ class EncodeWorkflow(QObject):
                 ),
                 run_tool=lambda cmd, cwd, label: self._runner.run(cmd, cwd=cwd, label=label),
                 finalize_ffmpeg=self._finalize_ffmpeg_output,
-                bind_live_sync_cleanup=self._bind_live_sync_cleanup,
                 cleanup_two_pass_logs=self._cleanup_two_pass_logs,
                 before_async_start=lambda task_signals: self._bind_temp_cleanup(
                     task_signals, cleanup_paths,
@@ -5070,9 +5032,7 @@ class EncodeWorkflow(QObject):
                     sources,
                     start_index=start_index,
                 ),
-                prepare_multisource_sync=self._prepare_multisource_sync,
-                sync_cleanup_paths=_common_sync_cleanup_paths,
-                append_sync_inputs=self._append_sync_inputs,
+                strict_interleave=self._strict_interleave,
                 prepare_container_metadata_inputs=self._prepare_container_metadata_inputs,
                 ffmpeg_thread_args=self._ffmpeg_thread_args,
                 append_offset_aux_inputs=self._append_offset_aux_inputs,
@@ -5110,13 +5070,6 @@ class EncodeWorkflow(QObject):
             prep_signals=prep_signals,
             plan=plan,
         )
-
-    def _bind_live_sync_cleanup(
-        self,
-        signals: TaskSignals,
-        session: LiveSyncSession | None,
-    ) -> None:
-        self._signal_binding_service.bind_live_sync_cleanup(signals, session)
 
     def _retain_failed_work_dir(self, cleanup_paths: list[Path]) -> bool:
         """Échec : dossier de travail demandé gardé s'il contient déjà des fichiers produits.
@@ -5721,9 +5674,7 @@ class EncodeWorkflow(QObject):
                 cleanup_two_pass_logs_for_prefix=self._cleanup_two_pass_logs_for_prefix,
                 build_encode_plan=self._build_encode_plan,
                 source_input_index_map=lambda sources: _source_input_index_map_plan(sources, start_index=1),
-                prepare_multisource_sync=self._prepare_multisource_sync,
-                sync_cleanup_paths=_common_sync_cleanup_paths,
-                append_sync_inputs=self._append_sync_inputs,
+                strict_interleave=self._strict_interleave,
                 prepare_container_metadata_inputs=self._prepare_container_metadata_inputs,
                 ffmpeg_thread_args=self._ffmpeg_thread_args,
                 ffmpeg_progress_args=self._ffmpeg_progress_args,

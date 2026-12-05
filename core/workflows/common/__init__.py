@@ -29,9 +29,7 @@ from core.workflows.common.metadata import (
 )
 from core.workflows.common.timeline_sync import (
     append_strict_interleave_mux_flags,
-    append_sync_inputs,
     needs_strict_interleave,
-    sync_cleanup_paths,
 )
 from core.workflows.common.track_types import (
     TrackMetaEdit,
@@ -53,7 +51,6 @@ __all__ = [
     "TrackTimeOffset",
     "TrackType",
     "append_strict_interleave_mux_flags",
-    "append_sync_inputs",
     "attachment_filename_from_meta",
     "cli_path",
     "default_ffmpeg_thread_count",
@@ -70,6 +67,5 @@ __all__ = [
     "probe_media_duration_seconds",
     "resolve_global_tags",
     "sanitize_filename",
-    "sync_cleanup_paths",
     "write_ffmetadata_chapters",
 ]

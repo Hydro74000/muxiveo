@@ -40,21 +40,11 @@ from core.workflows.common.track_statistics import derive_output_statistics
 from core.workflows.remux_plan import passthrough_source_refs
 from core.workflows.common.attachments import canonical_attachment_output_name
 from core.workflows.remux_attachments import extract_attached_pics as _extract_attached_pics_helper
-from core.workflows.remux_mapping import (
-    MappedTrack,
-    requires_file_sync_fallback_for_offsets as _requires_file_sync_fallback_for_offsets_helper,
-)
+from core.workflows.remux_mapping import MappedTrack
 from core.workflows.remux_models import RemuxConfig, RemuxError
 from core.workflows.remux_plan import MuxExecutionPlan
 from core.workflows.remux_sync import (
     decide_strict_interleave_with_prescan as _decide_strict_interleave_with_prescan_helper,
-    prepare_timeline_sync_inputs as _prepare_timeline_sync_inputs_helper,
-)
-from core.workflows.remux_timeline_sync import (
-    FfmpegTimelineSync,
-    LiveSyncSession,
-    SyncPreparedInput,
-    TimelineSyncFallbackHelper,
 )
 from core.workflows.common.matroska_finalize import ffmpeg_output_interleave_warnings, repair_ffmpeg_interleave
 
@@ -115,9 +105,7 @@ class RemuxRuntimeRunner:
             nonlocal output_contract, run_config, plan
             tmp_dir = process_work_dir
             chapter_meta_file: Path | None = None
-            live_sync_session: LiveSyncSession | None = None
-            sync_prepared: list[SyncPreparedInput] = []
-            sync_cleanup_paths: list[Path] = []
+            rewritten_paths: list[Path] = []
             candidate: Path | None = None
             try:
                 if signals._cancel_event.is_set():
@@ -218,10 +206,8 @@ class RemuxRuntimeRunner:
                 if extracted_pics:
                     run_config = replace(run_config, extra_attachments=[*run_config.extra_attachments, *extracted_pics])
 
-                # Réécriture d'abord, sur les références d'origine : la synchro
-                # timeline remplace ensuite source et index des pistes étrangères
-                # (fichier extrait, FIFO), qu'une réécriture ne doit jamais lire.
-                rewritten_inputs: list[SyncPreparedInput] = []
+                # Pistes réécrites : lues dans leur artefact Matroska (entrées après les sources) ;
+                # les autres pistes étrangères sont lues directement dans leur source.
                 rewritten_by_index: dict[int, MappedTrack] = {}
                 if rewrite_settings.enabled:
                     cb.log_step(4, "Réécriture réelle des décalages audio/sous-titres")
@@ -260,16 +246,7 @@ class RemuxRuntimeRunner:
                             stream_index=0,
                             track=consumed_track,
                         )
-                        rewritten_inputs.append(SyncPreparedInput(
-                            key=(
-                                mapped_track.source_file_index,
-                                mapped_track.stream_index,
-                                mapped_track.track.track_type,
-                            ),
-                            path=prepared.path,
-                            input_idx=prepared.input_idx,
-                            container_format="matroska",
-                        ))
+                        rewritten_paths.append(prepared.path)
                     # -itsoffset du muxage final (règle partagée avec le placement natif).
                     run_config = replace(run_config, input_timestamp_offsets=rewrite_input_offsets(
                         run_config.input_timestamp_offsets, materialized,
@@ -279,53 +256,9 @@ class RemuxRuntimeRunner:
                 else:
                     cb.log_step(4, "Réécriture réelle des décalages désactivée")
 
-                # Synchro timeline : pistes non réécrites seulement (les autres sont déjà placées).
-                remaining = [track for index, track in enumerate(mapped_tracks) if index not in rewritten_by_index]
-                if strict_interleave:
-                    cb.log_step(5, "Synchronisation timeline multi-source (live/fallback)")
-                    allow_live_sync = True
-                    if _requires_file_sync_fallback_for_offsets_helper(remaining):
-                        allow_live_sync = False
-                        cb.log(
-                            "INFO",
-                            "Décalage sur piste étrangère détecté : sync live désactivé, fallback fichier forcé.",
-                        )
-                    remaining, timeline_prepared, live_sync_session = _prepare_timeline_sync_inputs_helper(
-                        run_config,
-                        remaining,
-                        tmp_dir,
-                        signals,
-                        allow_live=allow_live_sync,
-                        ffmpeg_bin=cb.ffmpeg_bin,
-                        ffmpeg_thread_args=cb.ffmpeg_thread_args(),
-                        log_cb=cb.log,
-                        syncer_factory=FfmpegTimelineSync,
-                        fallback_helper_factory=TimelineSyncFallbackHelper,
-                        base_input_idx=len(run_config.sources) + len(rewritten_inputs),
-                        ffprobe_bin=cb.ffprobe_bin,
-                    )
-                else:
-                    cb.log_step(5, "Synchronisation timeline multi-source (non requise)")
-                    timeline_prepared = []
-                kept = iter(remaining)
-                mapped_tracks = [
-                    rewritten_by_index[index] if index in rewritten_by_index else next(kept)
-                    for index in range(len(mapped_tracks))
-                ]
-                # Ordre des entrées FFmpeg : réécritures, puis synchro timeline.
-                sync_prepared = [*rewritten_inputs, *timeline_prepared]
-                restored = {Path(item.path): item.input_offset_s for item in timeline_prepared
-                            if getattr(item, "input_offset_s", 0.0)}
-                if restored:
-                    # Sous-titres extraits seuls : origine retirée par FFmpeg rétablie (-itsoffset).
-                    offsets = dict(run_config.input_timestamp_offsets)
-                    for path, value in restored.items():
-                        offsets[path] = offsets.get(path, 0.0) + value
-                    run_config = replace(run_config, input_timestamp_offsets=offsets)
-
-                sync_cleanup_paths = [p for p in (item.path for item in sync_prepared) if isinstance(p, Path)]
-                sync_inputs: list[Path | str] = [item.path for item in sync_prepared]
-                sync_input_formats: list[str] = [item.container_format for item in sync_prepared]
+                cb.log_step(5, "Entrelacement strict multi-source" + ("" if strict_interleave else " (non requis)"))
+                mapped_tracks = [rewritten_by_index.get(index, track) for index, track in enumerate(mapped_tracks)]
+                sync_inputs: list[Path | str] = list(rewritten_paths)
 
                 chapter_input_index: int | None = None
                 if run_config.chapter_overrides:
@@ -345,7 +278,6 @@ class RemuxRuntimeRunner:
                 cmd = cb.build_command(
                     run_config,
                     sync_inputs=sync_inputs,
-                    sync_input_formats=sync_input_formats,
                     extra_inputs=extra_inputs,
                     chapter_input_index=chapter_input_index,
                     strict_interleave_override=strict_interleave,
@@ -391,7 +323,7 @@ class RemuxRuntimeRunner:
                 # pistes sources, déjà publiés par leurs tags. Les mesurer sur
                 # la sortie relirait le fichier entier pour rien.
                 derived_statistics = None
-                if not caption_indexes and not any(p for p in sync_cleanup_paths if any(m.source_path == p for m in mapped_tracks)):
+                if not caption_indexes and not any(m.source_path in rewritten_paths for m in mapped_tracks):
                     passthrough_refs = passthrough_source_refs(mapped_tracks)
                     if passthrough_refs is not None:
                         derived_statistics = derive_output_statistics(passthrough_refs)
@@ -476,16 +408,12 @@ class RemuxRuntimeRunner:
                     remove_path(candidate)
                 signals.failed.emit(str(exc), exc)
             finally:
-                if live_sync_session is not None:
-                    for proc in live_sync_session.processes:
-                        signals._unregister_proc(proc)
-                    live_sync_session.close()
                 try:
                     if chapter_meta_file is not None:
                         chapter_meta_file.unlink(missing_ok=True)
                 except Exception:
                     pass
-                for path in sync_cleanup_paths:
+                for path in rewritten_paths:
                     try:
                         remove_path(path)
                     except OSError:

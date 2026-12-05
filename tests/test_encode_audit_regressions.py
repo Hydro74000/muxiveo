@@ -164,7 +164,7 @@ def test_multi_video_assembly_materializes_calibrated_audio(qt_app, tmp_path, mo
 
     monkeypatch.setattr("core.workflows.encode.workflow.SyncRewriteService", _Rewrite)
     with patch.object(wf._runner, "_run_cmd", side_effect=_run), \
-         patch.object(wf, "_prepare_multisource_sync", return_value=({}, [], None, False)), \
+         patch.object(wf, "_strict_interleave", return_value=False), \
          patch.object(wf, "_stream_codec_of", return_value="eac3"), \
          patch.object(wf, "_finalize_ffmpeg_output", side_effect=_finalize):
         wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())

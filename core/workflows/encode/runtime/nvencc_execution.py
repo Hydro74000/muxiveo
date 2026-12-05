@@ -70,8 +70,6 @@ from core.workflows.encode.runtime.frame_count_guard import FrameCountAuditError
 from core.workflows.common.validation_override import ValidationOverride, accept_validation_override
 from core.matroska.editors.dovi import sanitize_dovi_mkv
 from core.workflows.encode.dovi_policy import dovi_output_compat_id_for, rpu_extract_mode
-from core.workflows.common.timeline_sync import sync_cleanup_paths as _common_sync_cleanup_paths
-from core.workflows.remux_timeline_sync import LiveSyncSession
 from core.fel.engine import FelError
 from core.workflows.encode.hdr10plus_output import (
     generates_hdr10plus,
@@ -91,7 +89,6 @@ from core.matroska.hevc.payload_rewriter import MatroskaHevcPayloadRewriter
 from core.matroska.writer import MatroskaWriteCancelled
 from core.workflows.hevc_static_hdr_metadata import replace_content_light_level_sei_file
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
-from core.workflows.common.timeline_sync import SyncInput
 
 
 def nvencc_needs_ffmpeg_pipe(routing: NvenccInputRouting, video: VideoEncodeSettings | None = None) -> bool:
@@ -430,8 +427,7 @@ class NvenccRuntimeRemuxBuilderCallbacks:
     ffmpeg_thread_args: Callable[[int | None], list[str]]
     offset_input_args: Callable[[int], list[str]]
     build_encode_plan: Callable[[EncodeConfig], EncodePlan]
-    prepare_multisource_sync: Callable[..., tuple[dict[tuple[Path, int, str], tuple[int, int]], list[SyncInput], LiveSyncSession | None, bool]]
-    append_sync_inputs: Callable[[list[str], list[SyncInput]], None]
+    strict_interleave: Callable[..., bool]
     materialize_container_metadata_inputs: Callable[..., MaterializedContainerMetadataPlan]
     append_offset_aux_inputs: Callable[..., tuple[int, dict[tuple[Path, int, str], tuple[int, int]]]]
     append_stream_maps_and_attachments: Callable[..., None]
@@ -450,24 +446,13 @@ class NvenccRuntimeRemuxBuilder:
         *,
         video_offset_ms: int = 0,
         chapter_materialize_dir: Path | None = None,
-        signals: TaskSignals | None = None,
         plan: EncodePlan | None = None,
-    ) -> tuple[list[str], LiveSyncSession | None, list[Path]]:
+    ) -> list[str]:
         cb = self._cb
         plan = plan or cb.build_encode_plan(config)
         all_sources = list(plan.all_sources)
         source_idx_shifted = {source: index + 1 for source, index in dict(plan.source_idx).items()}
-        work_dir = config.work_dir or config.source.parent
-
-        sync_remap, sync_inputs, live_session, strict_interleave = cb.prepare_multisource_sync(
-            config=config,
-            all_sources=all_sources,
-            sync_base_input_idx=1 + len(all_sources),
-            work_dir=work_dir,
-            signals=signals,
-            allow_live=True,
-            plan=plan,
-        )
+        strict_interleave = cb.strict_interleave(config=config, all_sources=all_sources, plan=plan)
 
         cmd: list[str] = [cb.ffmpeg_bin, "-hide_banner", "-y"]
         cmd.extend(cb.ffmpeg_progress_args())
@@ -475,11 +460,10 @@ class NvenccRuntimeRemuxBuilder:
         cmd.extend(["-i", str(encoded_video)])
         for src in all_sources:
             append_ffmpeg_input_args(cmd, src)
-        cb.append_sync_inputs(cmd, sync_inputs)
 
         subtitle_inputs = plan_isolated_subtitle_inputs(
-            config, plan, source_idx=source_idx_shifted, sync_remap=sync_remap,
-            start_input_index=1 + len(all_sources) + len(sync_inputs),
+            config, plan, source_idx=source_idx_shifted, sync_remap={},
+            start_input_index=1 + len(all_sources),
         )
         for source in subtitle_inputs.paths:
             append_ffmpeg_input_args(cmd, source)
@@ -488,7 +472,7 @@ class NvenccRuntimeRemuxBuilder:
         metadata_inputs = cb.materialize_container_metadata_inputs(
             config,
             source_idx=source_idx_shifted,
-            next_input_index=1 + len(all_sources) + len(sync_inputs) + len(subtitle_inputs.paths),
+            next_input_index=1 + len(all_sources) + len(subtitle_inputs.paths),
             plan=plan,
             chapter_materialize_dir=chapter_materialize_dir,
             chapter_probe_source=config.source,
@@ -499,7 +483,6 @@ class NvenccRuntimeRemuxBuilder:
         track_input_paths = _build_track_input_paths_plan(
             leading_inputs=(encoded_video,),
             all_sources=all_sources,
-            sync_inputs=sync_inputs,
         ) + subtitle_inputs.paths
         track_assembly = _resolve_track_assembly_plan(
             config,
@@ -548,7 +531,7 @@ class NvenccRuntimeRemuxBuilder:
         )
         cmd.extend(matroska_output_args(cmd[0], config.output))
         cmd.append(str(config.output))
-        return cmd, live_session, _common_sync_cleanup_paths(sync_inputs)
+        return cmd
 
 
 @dataclass(frozen=True)
@@ -563,7 +546,7 @@ class NvenccDirectOutputRunnerCallbacks:
     video_stream_index: Callable[[EncodeConfig], int]
     build_encode_plan: Callable[[EncodeConfig], EncodePlan]
     resolve_input_routing: Callable[[EncodeConfig], NvenccInputRouting]
-    build_runtime_remux_cmd: Callable[..., tuple[list[str], LiveSyncSession | None, list[Path]]]
+    build_runtime_remux_cmd: Callable[..., list[str]]
     run_cmd: Callable[[list[str], Path | None, str, Callable[[str], None], TaskSignals], str]
     finalize_ffmpeg: Callable[..., str]
     #: Assemblage final Matroska natif (lot 2). None → remux final FFmpeg.
@@ -607,8 +590,6 @@ class NvenccDirectOutputRunner:
             nonlocal config
             attempt_start = len(cleanup_paths)
             chapter_dir: Path | None = None
-            live_sync_session: LiveSyncSession | None = None
-            sync_cleanup_paths: list[Path] = []
             try:
                 cb.check_cancelled(signals)
                 if config.chapter_overrides:
@@ -925,18 +906,13 @@ class NvenccDirectOutputRunner:
                     decode_cmd = with_fel_input(decode_cmd, runtime_video)
                 remux_cmd: list[str] | None = None
                 if cb.native_assemble is None:
-                    remux_cmd, live_sync_session, sync_cleanup_paths = cb.build_runtime_remux_cmd(
+                    remux_cmd = cb.build_runtime_remux_cmd(
                         config,
                         intermediate,
                         video_offset_ms=video_offset_ms,
                         chapter_materialize_dir=chapter_dir,
-                        signals=signals,
                         plan=plan,
                     )
-                    cleanup_paths.extend(sync_cleanup_paths)
-                    if live_sync_session is not None:
-                        for proc in live_sync_session.processes:
-                            signals._register_proc(proc)
 
                 cb.check_cancelled(signals)
                 cb.log_step(6, "Encodage NVEncC")
@@ -1073,11 +1049,6 @@ class NvenccDirectOutputRunner:
                 elif original.fel_context is None or original.bluray_dovi_el_type == "FEL":
                     signals.failed.emit(str(exc), exc)
                 else:
-                    if live_sync_session is not None:
-                        for proc in live_sync_session.processes:
-                            signals._unregister_proc(proc)
-                        live_sync_session.close()
-                        live_sync_session = None
                     for path in cleanup_paths[attempt_start:]:
                         remove_path(path)
                     del cleanup_paths[attempt_start:]
@@ -1102,11 +1073,6 @@ class NvenccDirectOutputRunner:
                 signals.cancelled.emit()
             except Exception as exc:
                 signals.failed.emit(str(exc), exc)
-            finally:
-                if live_sync_session is not None:
-                    for proc in live_sync_session.processes:
-                        signals._unregister_proc(proc)
-                    live_sync_session.close()
 
         if prep_signals is not None:
             _task()

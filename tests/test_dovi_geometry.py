@@ -359,7 +359,7 @@ def test_direct_runner_edits_rpu_before_encode_and_does_not_zero_it(tmp_path, qt
         check_cancelled=lambda *_: None, log_step=lambda *_: None, log_info=lambda *_: None,
         primary_video_settings=lambda _: video, video_source_path=lambda _: config.source,
         video_stream_index=lambda _: 0, build_encode_plan=lambda _: cast(Any, SimpleNamespace(offset_lookup={})),
-        resolve_input_routing=lambda _: routing, build_runtime_remux_cmd=lambda *a, **k: ([], None, []),
+        resolve_input_routing=lambda _: routing, build_runtime_remux_cmd=lambda *a, **k: [],
         run_cmd=run, finalize_ffmpeg=lambda *a, **k: str(config.output), native_assemble=lambda *a, **k: None,
     )
     failures = []

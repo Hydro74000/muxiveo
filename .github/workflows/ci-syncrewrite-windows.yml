@@ -18,7 +18,6 @@ on:
       - "core/workflows/audio_sync.py"
       - "core/workflows/common/sync_rewrite.py"
       - "core/workflows/common/track_types.py"
-      - "core/workflows/remux_timeline_sync.py"
       - "core/workflows/remux.py"
       - "core/workflows/remux_models.py"
       - "core/workflows/remux_runtime.py"
@@ -34,7 +33,6 @@ on:
       # --- tests ---
       - "tests/test_audio_sync_workflow.py"
       - "tests/test_workflows_common.py"
-      - "tests/test_remux_timeline_sync.py"
       - "tests/test_remux_workflow.py"
       - "tests/test_decision_profiles.py"
       - "tests/test_profiles_selectors.py"
@@ -49,7 +47,6 @@ on:
       - "core/workflows/audio_sync.py"
       - "core/workflows/common/sync_rewrite.py"
       - "core/workflows/common/track_types.py"
-      - "core/workflows/remux_timeline_sync.py"
       - "core/workflows/remux.py"
       - "core/workflows/remux_models.py"
       - "core/workflows/remux_runtime.py"
@@ -63,7 +60,6 @@ on:
       - "cli/**"
       - "tests/test_audio_sync_workflow.py"
       - "tests/test_workflows_common.py"
-      - "tests/test_remux_timeline_sync.py"
       - "tests/test_remux_workflow.py"
       - "tests/test_decision_profiles.py"
       - "tests/test_profiles_selectors.py"
@@ -106,7 +102,6 @@ jobs:
           python scripts/windows_pytest_bootstrap.py `
             tests/test_audio_sync_workflow.py `
             tests/test_workflows_common.py `
-            tests/test_remux_timeline_sync.py `
             tests/test_remux_workflow.py `
             tests/test_decision_profiles.py `
             tests/test_profiles_selectors.py `

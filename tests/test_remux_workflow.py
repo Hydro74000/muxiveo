@@ -34,7 +34,6 @@ import pytest
 from PySide6.QtCore import QCoreApplication, Qt
 
 from core.inspector import AttachmentInfo, ChapterEntry
-from core.runner import TaskSignals
 from core.version import APP_VERSION_LABEL
 from core.matroska.editors.segment_info import MatroskaSegmentInfoHeaderEditor
 from core.matroska.reader import MatroskaReader
@@ -43,20 +42,12 @@ from core.workflows.remux_mapping import (
     requires_file_sync_fallback_for_offsets,
     resolve_mapped_tracks,
 )
-from core.workflows.remux_models import RemuxConfig, RemuxError, SourceInput, TrackEntry
+from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.remux import RemuxWorkflow
 from core.workflows.remux_runtime import RemuxRuntimeRunner, RemuxRuntimeRunnerCallbacks
 from core.workflows.remux_plan import plan_remux
 from core.matroska.contract import ExpectedMatroskaTrack, MatroskaOutputContract
-from core.workflows.remux_sync import (
-    decide_strict_interleave_with_prescan,
-    prepare_timeline_sync_inputs,
-)
-from core.workflows.remux_timeline_sync import (
-    LiveSyncNotSupportedError,
-    SyncPreparedInput,
-    TimelineSyncFallbackHelper,
-)
+from core.workflows.remux_sync import decide_strict_interleave_with_prescan
 from core.workflows.common.sync_rewrite import SyncRewritePreparedInput
 from core.matroska.ebml import ascii_element, element, uint_element
 from core.matroska.ids import (
@@ -900,105 +891,6 @@ class TestRemuxWorkflowBuildCommand:
         cmd = wf.build_command(cfg)
         assert cmd[cmd.index("-max_interleave_delta") + 1] == "5000000"
         assert cmd[cmd.index("-max_muxing_queue_size") + 1] == "9999"
-
-    def test_prepare_sync_inputs_uses_workspace_when_live_unavailable(self, tmp_path, monkeypatch):
-        wf = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
-        src_a = tmp_path / "a.mkv"
-        src_b = tmp_path / "b.mkv"
-        src_a.touch()
-        src_b.touch()
-
-        cfg = RemuxConfig(
-            sources=[
-                SourceInput(path=src_a, file_index=0, tracks=[_track(0, "video"), _track(2, "subtitle")]),
-                SourceInput(path=src_b, file_index=1, tracks=[_track(1, "audio")]),
-            ],
-            output=tmp_path / "out.mkv",
-            track_order=[(0, 0), (1, 1), (0, 2)],
-            keep_chapters=False,
-        )
-        mapped = resolve_mapped_tracks(cfg)
-
-        class _FakeSyncer:
-            def __init__(self, **_kwargs):
-                pass
-
-            def start_live_demux_session(self, **_kwargs):
-                raise LiveSyncNotSupportedError("no live")
-
-            def prepare_from_mapped_tracks_mmap(self, **_kwargs):
-                pytest.fail("unbounded mmap fallback must not run")
-
-            def prepare_from_mapped_tracks(self, **_kwargs):
-                assert _kwargs["tmp_dir"] == tmp_path
-                return [SyncPreparedInput(key=(1, 1, "audio"), path=tmp_path / "mmap.mka", input_idx=2)]
-
-        remapped, extra_inputs, live = prepare_timeline_sync_inputs(
-            cfg,
-            mapped,
-            tmp_path,
-            TaskSignals(),
-            allow_live=True,
-            ffmpeg_bin="ffmpeg",
-            ffmpeg_thread_args=wf._ffmpeg_thread_args(),
-            log_cb=lambda *_args: None,
-            syncer_factory=_FakeSyncer,
-            fallback_helper_factory=TimelineSyncFallbackHelper,
-        )
-        assert live is None
-        assert [item.path for item in extra_inputs] == [tmp_path / "mmap.mka"]
-        audio = next(mt for mt in remapped if mt.track.track_type == "audio")
-        assert audio.source_input_idx == 2
-        assert audio.stream_index == 0
-
-    def test_prepare_sync_inputs_works_without_mmap(self, tmp_path, monkeypatch):
-        wf = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
-        src_a = tmp_path / "a.mkv"
-        src_b = tmp_path / "b.mkv"
-        src_a.touch()
-        src_b.touch()
-
-        cfg = RemuxConfig(
-            sources=[
-                SourceInput(path=src_a, file_index=0, tracks=[_track(0, "video"), _track(2, "subtitle")]),
-                SourceInput(path=src_b, file_index=1, tracks=[_track(1, "audio")]),
-            ],
-            output=tmp_path / "out.mkv",
-            track_order=[(0, 0), (1, 1), (0, 2)],
-            keep_chapters=False,
-        )
-        mapped = resolve_mapped_tracks(cfg)
-
-        class _FakeSyncer:
-            def __init__(self, **_kwargs):
-                pass
-
-            def start_live_demux_session(self, **_kwargs):
-                raise LiveSyncNotSupportedError("no live")
-
-            def prepare_from_mapped_tracks_mmap(self, **_kwargs):
-                raise AssertionError("mmap must not be attempted")
-
-            def prepare_from_mapped_tracks(self, **_kwargs):
-                return [SyncPreparedInput(key=(1, 1, "audio"), path=tmp_path / "temp.mka", input_idx=2)]
-
-        remapped, extra_inputs, live = prepare_timeline_sync_inputs(
-            cfg,
-            mapped,
-            tmp_path,
-            TaskSignals(),
-            allow_live=True,
-            ffmpeg_bin="ffmpeg",
-            ffmpeg_thread_args=wf._ffmpeg_thread_args(),
-            log_cb=lambda *_args: None,
-            syncer_factory=_FakeSyncer,
-            fallback_helper_factory=TimelineSyncFallbackHelper,
-        )
-        assert live is None
-        assert [item.path for item in extra_inputs] == [tmp_path / "temp.mka"]
-        audio = next(mt for mt in remapped if mt.track.track_type == "audio")
-        assert audio.source_input_idx == 2
-        assert audio.stream_index == 0
 
     def test_validate_rejects_invalid_selected_attachments(self, tmp_path):
         wf = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")

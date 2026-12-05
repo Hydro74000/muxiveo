@@ -15,7 +15,6 @@ from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwarg
 from core.workflows.common.validation_override import ValidationOverride, accept_validation_override
 
 from core.runner import TaskCancelledError, TaskSignals
-from core.workdir import remove_path
 from core.workflows.encode.domain import should_reinject_static_hdr_metadata
 from core.workflows.encode.domain.codecs import uses_two_pass_video
 from core.workflows.encode.models import EncodeConfig, EncodeError
@@ -72,9 +71,7 @@ from core.matroska.hevc.access_units import HevcStreamCancelled
 from core.matroska.hevc.payload_rewriter import MatroskaHevcPayloadRewriter, discarded_nal_message
 from core.matroska.hevc.timing_skeleton import write_timing_skeleton
 from core.matroska.writer import MatroskaWriteCancelled
-from core.workflows.remux_timeline_sync import LiveSyncSession
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
-from core.workflows.common.timeline_sync import SyncInput
 
 import dataclasses
 
@@ -131,9 +128,7 @@ class MetadataInjectRunnerCallbacks:
     cleanup_two_pass_logs_for_prefix: Callable[[Path], None]
     build_encode_plan: Callable[[EncodeConfig], EncodePlan]
     source_input_index_map: Callable[[list[Path]], dict[Path, int]]
-    prepare_multisource_sync: Callable[..., tuple[dict[tuple[Path, int, str], tuple[int, int]], list[SyncInput], LiveSyncSession | None, bool]]
-    sync_cleanup_paths: Callable[[list[SyncInput]], list[Path]]
-    append_sync_inputs: Callable[[list[str], list[SyncInput]], None]
+    strict_interleave: Callable[..., bool]
     prepare_container_metadata_inputs: Callable[..., tuple[int, int | None, int | None]]
     ffmpeg_thread_args: Callable[[], list[str]]
     ffmpeg_progress_args: Callable[[], list[str]]
@@ -181,8 +176,6 @@ class MetadataInjectRunner:
             )
             tmp = Path(tmp_dir)
             ext_files: list[Path] = []
-            live_sync_session: LiveSyncSession | None = None
-            sync_cleanup_paths: list[Path] = []
 
             def _run(cmd: list[str]) -> str:
                 return cb.run_cmd(
@@ -1006,10 +999,6 @@ class MetadataInjectRunner:
                 all_sources = list(encode_plan.all_sources)
                 extra_sources = all_sources[1:]
                 recon_source_idx = cb.source_input_index_map(all_sources)
-                sync_remap: dict[tuple[Path, int, str], tuple[int, int]] = {}
-                sync_inputs: list[SyncInput] = []
-                strict_interleave = False
-
                 recon_cmd = [
                     cb.ffmpeg_bin,
                     "-hide_banner",
@@ -1022,24 +1011,11 @@ class MetadataInjectRunner:
                 for sp in extra_sources:
                     append_ffmpeg_input_args(recon_cmd, sp)
 
-                sync_remap, sync_inputs, live_sync_session, strict_interleave = cb.prepare_multisource_sync(
-                    config=config,
-                    all_sources=all_sources,
-                    sync_base_input_idx=2 + len(extra_sources),
-                    work_dir=tmp,
-                    signals=signals,
-                    allow_live=True,
-                    plan=encode_plan,
-                )
-                sync_cleanup_paths = cb.sync_cleanup_paths(sync_inputs)
-                cb.append_sync_inputs(recon_cmd, sync_inputs)
-                if live_sync_session is not None:
-                    for proc in live_sync_session.processes:
-                        signals._register_proc(proc)
+                strict_interleave = cb.strict_interleave(config=config, all_sources=all_sources, plan=encode_plan)
 
                 subtitle_inputs = plan_isolated_subtitle_inputs(
-                    config, encode_plan, source_idx=recon_source_idx, sync_remap=sync_remap,
-                    start_input_index=2 + len(extra_sources) + len(sync_inputs),
+                    config, encode_plan, source_idx=recon_source_idx, sync_remap={},
+                    start_input_index=2 + len(extra_sources),
                 )
                 for source in subtitle_inputs.paths:
                     append_ffmpeg_input_args(recon_cmd, source)
@@ -1049,7 +1025,7 @@ class MetadataInjectRunner:
                     recon_cmd,
                     config,
                     source_idx=recon_source_idx,
-                    next_input_index=2 + len(extra_sources) + len(sync_inputs) + len(subtitle_inputs.paths),
+                    next_input_index=2 + len(extra_sources) + len(subtitle_inputs.paths),
                     plan=encode_plan,
                     chapter_materialize_dir=tmp,
                     chapter_probe_source=config.source,
@@ -1066,7 +1042,6 @@ class MetadataInjectRunner:
                     track_input_paths=build_track_input_paths(
                         leading_inputs=[current_video_input],
                         all_sources=all_sources,
-                        sync_inputs=sync_inputs,
                     ) + subtitle_inputs.paths,
                     sync_remap=sync_remap,
                     video_default_map=video_default_map,
@@ -1189,15 +1164,6 @@ class MetadataInjectRunner:
             except Exception as exc:
                 signals.failed.emit(str(exc), exc)
             finally:
-                if live_sync_session is not None:
-                    for proc in live_sync_session.processes:
-                        signals._unregister_proc(proc)
-                    live_sync_session.close()
-                for path in sync_cleanup_paths:
-                    try:
-                        remove_path(path)
-                    except OSError:
-                        pass
                 for p in list(ext_files):
                     try:
                         p.unlink(missing_ok=True)

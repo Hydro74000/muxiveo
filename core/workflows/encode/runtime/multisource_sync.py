@@ -1,4 +1,8 @@
-"""Multi-source timeline sync helpers for encode workflows."""
+"""Encodage multi-source : décision d'entrelacement strict et entrées décalées.
+
+Les pistes d'une autre source que la vidéo sont lues directement dans leur source ; l'entrelacement strict
+(``-max_interleave_delta``) borne l'écart entre entrées quand des sous-titres en font partie.
+"""
 
 from __future__ import annotations
 
@@ -7,35 +11,20 @@ from pathlib import Path
 from typing import Callable
 
 from core.bluray import append_ffmpeg_input_args
-from core.runner import TaskSignals
 from core.workflows.common.timeline_sync import (
     append_strict_interleave_mux_flags as _common_append_strict_interleave_mux_flags,
-    append_sync_inputs as _common_append_sync_inputs,
 )
 from core.workflows.encode.planning.offsets import offset_seconds as _offset_seconds_plan
 from core.workflows.encode.planning.plan_models import EncodePlan
 from core.workflows.encode.models import EncodeConfig
 from core.workflows.encode.runtime_helpers import EncodeOffsetInputSpec
-from core.workflows.remux_models import SourceInput
-from core.workflows.remux_timeline_sync import (
-    FfmpegTimelineSync,
-    LiveSyncSession,
-    TimelineSyncFallbackHelper,
-)
-from core.workflows.common.timeline_sync import SyncInput
 
 
 @dataclass(frozen=True)
 class EncodeMultisourceSyncCallbacks:
-    ffmpeg_bin: str
-    ffmpeg_thread_args: Callable[[], list[str]]
     log: Callable[[str, str], None]
     build_encode_plan: Callable[[EncodeConfig], EncodePlan]
     decide_strict_interleave_with_prescan: Callable[..., bool]
-    syncer_factory: Callable[..., FfmpegTimelineSync] = FfmpegTimelineSync
-    fallback_helper_factory: Callable[..., TimelineSyncFallbackHelper] = TimelineSyncFallbackHelper
-    #: ffprobe configuré : origine des sous-titres extraits (sinon celui voisin de ffmpeg).
-    ffprobe_bin: str | None = None
 
 
 def append_offset_aux_inputs(
@@ -80,98 +69,39 @@ class EncodeMultisourceSyncService:
     def __init__(self, callbacks: EncodeMultisourceSyncCallbacks) -> None:
         self._cb = callbacks
 
-    def prepare(
+    def strict_interleave(
         self,
         *,
         config: EncodeConfig,
         all_sources: list[Path],
-        sync_base_input_idx: int,
-        work_dir: Path,
-        signals: TaskSignals | None = None,
-        allow_live: bool = True,
         plan: EncodePlan | None = None,
-    ) -> tuple[dict[tuple[Path, int, str], tuple[int, int]], list[SyncInput], LiveSyncSession | None, bool]:
+    ) -> bool:
+        """Entrelacement strict du muxage final : pistes d'une autre source que la vidéo et sous-titres."""
         cb = self._cb
-        encode_plan = plan
-        source_idx_local = {p: i for i, p in enumerate(all_sources)}
-        if len(source_idx_local) < 2:
-            return {}, [], None, False
-        cb.log("INFO", "Analyse sync timeline multi-source : pré-scan/remap en cours…")
-        if encode_plan is None:
-            encode_plan = cb.build_encode_plan(config)
+        if len({Path(source) for source in all_sources}) < 2:
+            return False
+        encode_plan = plan or cb.build_encode_plan(config)
         sync_analysis = encode_plan.sync_analysis
         if not sync_analysis.enabled:
-            return {}, [], None, False
-
-        strict_interleave = False
+            return False
         if sync_analysis.offset_requires_file_fallback:
-            strict_interleave = True
-            cb.log("INFO", "Décalage sur piste étrangère détecté : sync timeline activé.")
-        elif sync_analysis.needs_subtitle_prescan and sync_analysis.probe_remux_config is not None:
+            cb.log("INFO", "Décalage sur piste étrangère détecté : entrelacement strict activé.")
+            return True
+        if sync_analysis.needs_subtitle_prescan and sync_analysis.probe_remux_config is not None:
             cb.log("INFO", "Pré-scan ffprobe des sous-titres (décision interleave strict)…")
-            strict_interleave = cb.decide_strict_interleave_with_prescan(
+            return bool(cb.decide_strict_interleave_with_prescan(
                 sync_analysis.probe_remux_config,
                 log_cb=cb.log,
-            )
-        elif sync_analysis.strict_interleave_without_prescan:
-            strict_interleave = True
+            ))
+        if sync_analysis.strict_interleave_without_prescan:
             cb.log(
                 "WARNING",
                 "Pré-scan sous-titres indisponible en mode copy_subtitles ; "
-                "activation sync timeline par sécurité.",
+                "entrelacement strict activé par sécurité.",
             )
-
-        if not strict_interleave:
-            return {}, [], None, False
-
-        allow_live_sync = bool(allow_live)
-        if allow_live_sync and not sync_analysis.allow_live_sync:
-            allow_live_sync = False
-            cb.log(
-                "INFO",
-                "Décalage sur piste étrangère détecté : sync live désactivé, fallback fichier forcé.",
-            )
-
-        sync_sources = [SourceInput(path=p, file_index=i, tracks=[]) for i, p in enumerate(all_sources)]
-        syncer = cb.syncer_factory(
-            ffmpeg_bin=cb.ffmpeg_bin,
-            ffmpeg_thread_args=cb.ffmpeg_thread_args(),
-            log_cb=lambda msg: cb.log("INFO", msg),
-            **({"ffprobe_bin": cb.ffprobe_bin} if cb.ffprobe_bin else {}),
-        )
-
-        cancel_cb = signals._cancel_event.is_set if signals is not None else None
-        prepared_result = cb.fallback_helper_factory(
-            syncer=syncer,
-            work_dir=work_dir,
-            log_cb=lambda msg: cb.log("INFO", msg),
-        ).prepare(
-            mapped_tracks=list(sync_analysis.mapped_tracks),
-            sources=sync_sources,
-            base_input_idx=sync_base_input_idx,
-            allow_live=allow_live_sync,
-            cancel_cb=cancel_cb,
-        )
-        prepared = prepared_result.prepared_inputs
-        live_session = prepared_result.live_session
-
-        # Entrées préparées complètes : conteneur et origine à rétablir suivent jusqu'à la commande.
-        sync_inputs: list[SyncInput] = list(prepared)
-        remap: dict[tuple[Path, int, str], tuple[int, int]] = {}
-        path_by_source_idx = {idx: path for path, idx in source_idx_local.items()}
-        for item in prepared:
-            src_file_idx, src_stream_idx, track_type = item.key
-            src_path = path_by_source_idx.get(src_file_idx)
-            if src_path is None:
-                continue
-            remap[(src_path, int(src_stream_idx), track_type)] = (int(item.input_idx), 0)
-
-        return remap, sync_inputs, live_session, True
+            return True
+        return False
 
 
 def append_strict_interleave_mux_flags(cmd: list[str]) -> None:
     _common_append_strict_interleave_mux_flags(cmd)
-
-
-def append_sync_inputs(cmd: list[str], sync_inputs: list[SyncInput]) -> None:
-    _common_append_sync_inputs(cmd, sync_inputs)

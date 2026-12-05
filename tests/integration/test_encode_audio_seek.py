@@ -65,8 +65,7 @@ def test_prepared_video_mux_preserves_audio_after_video_seek(sparse_subtitle_sou
     )
     workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False)
     if builder == "nvencc":
-        command, live, cleanup = workflow._build_runtime_nvencc_remux_cmd(config, prepared)
-        assert live is None and cleanup == []
+        command = workflow._build_runtime_nvencc_remux_cmd(config, prepared)
     else:
         command = workflow._build_multi_video_final_mux_command(
             config, [{"path": prepared, "map_arg": "0:v:0", "input_args": []}],

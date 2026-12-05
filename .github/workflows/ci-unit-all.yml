@@ -143,7 +143,6 @@ jobs:
           tests/test_service_hdr_cancel.py
           tests/test_encode_preview_image.py
           tests/integration/test_encode_preview_image.py
-          tests/test_windows_named_pipe.py
           tests/test_cli_batch_collisions.py
           tests/test_profile_store.py
           tests/test_json_documents.py

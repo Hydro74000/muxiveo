@@ -82,7 +82,6 @@ def build_remux_command(
     ffmpeg_thread_args: list[str],
     cli_path: Callable[[Path | str], str],
     sync_inputs: list[Path | str] | None = None,
-    sync_input_formats: list[str] | None = None,
     extra_inputs: list[Path | str] | None = None,
     chapter_input_index: int | None = None,
     strict_interleave_override: bool | None = None,
@@ -104,10 +103,10 @@ def build_remux_command(
     for source in config.sources:
         cmd.extend(input_timestamp_offset_args(config.input_timestamp_offsets.get(source.path, 0.0)))
         append_ffmpeg_input_args(cmd, source.path, cli_path=cli_path)
-    for index, path in enumerate(sync_inputs or []):
+    for path in sync_inputs or []:
+        # Artefacts de la synchro réécrite : Matroska.
         cmd.extend(input_timestamp_offset_args(config.input_timestamp_offsets.get(Path(path), 0.0)))
-        fmt = (sync_input_formats or [])[index] if sync_input_formats and index < len(sync_input_formats) else "matroska"
-        cmd.extend(["-f", fmt, "-i", cli_path(path)])
+        cmd.extend(["-f", "matroska", "-i", cli_path(path)])
     for path in (extra_inputs or []):
         cmd.extend(["-i", cli_path(path)])
 

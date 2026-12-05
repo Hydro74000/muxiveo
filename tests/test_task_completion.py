@@ -90,7 +90,7 @@ def test_cli_receives_completion_before_run_returns(qt_app, tmp_path, monkeypatc
 def test_cli_transmits_sync_preferences(monkeypatch):
     captured = {}
     config = SimpleNamespace(
-        tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe", tool_mediainfo="mediainfo",
+        tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe", tool_mediainfo="mediainfo", tool_dovi_tool="dovi_tool",
         ffmpeg_threads=2, generate_nfo=False, sync_rewrite_enabled=True,
         sync_advanced_audio_rewrite_enabled=True,
         aac_bitrate_per_channel_kbps=80, eac3_bitrate_per_channel_kbps=112,

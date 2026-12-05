@@ -6,12 +6,10 @@ on:
     paths:
       - "core/workflows/remux.py"
       - "core/workflows/remux_models.py"
-      - "core/workflows/remux_timeline_sync.py"
       - "core/workflows/common/native_stream_inputs.py"
       - "core/matroska/stream_source.py"
       - "tests/integration/test_native_stream_inputs.py"
       - "tests/test_remux_workflow.py"
-      - "tests/test_remux_timeline_sync.py"
       - "scripts/windows_pytest_bootstrap.py"
       - "requirements.txt"
       - "core/python_requirements.py"
@@ -25,12 +23,10 @@ on:
     paths:
       - "core/workflows/remux.py"
       - "core/workflows/remux_models.py"
-      - "core/workflows/remux_timeline_sync.py"
       - "core/workflows/common/native_stream_inputs.py"
       - "core/matroska/stream_source.py"
       - "tests/integration/test_native_stream_inputs.py"
       - "tests/test_remux_workflow.py"
-      - "tests/test_remux_timeline_sync.py"
       - "scripts/windows_pytest_bootstrap.py"
       - "requirements.txt"
       - "core/python_requirements.py"
@@ -64,4 +60,4 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python scripts/windows_pytest_bootstrap.py tests/test_remux_workflow.py tests/test_remux_timeline_sync.py tests/integration/test_native_stream_inputs.py
+          python scripts/windows_pytest_bootstrap.py tests/test_remux_workflow.py tests/integration/test_native_stream_inputs.py

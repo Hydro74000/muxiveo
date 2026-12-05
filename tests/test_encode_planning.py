@@ -482,7 +482,6 @@ def test_build_sync_analysis_plan_marks_foreign_offset_as_file_fallback(tmp_path
     assert analysis.enabled is True
     assert analysis.offset_requires_file_fallback is True
     assert analysis.strict_interleave_without_prescan is True
-    assert analysis.allow_live_sync is False
     assert analysis.probe_remux_config is None
 
 
@@ -515,7 +514,7 @@ def test_resolve_track_assembly_reuses_sync_and_video_maps(tmp_path):
         cfg,
         plan,
         source_idx={src: 0, alt: 1},
-        track_input_paths=build_track_input_paths(all_sources=[src, alt], sync_inputs=[sync_audio]),
+        track_input_paths=build_track_input_paths(all_sources=[src, alt]) + (sync_audio,),
         sync_remap={(alt, 1, "audio"): (2, 0)},
     )
 

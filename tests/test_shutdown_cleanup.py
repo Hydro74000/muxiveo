@@ -10,7 +10,6 @@ from typing import Any
 import pytest
 
 from core.subprocess_utils import kill_process_tree
-from core.workflows.remux_timeline_sync import LiveSyncSession
 
 
 def test_kill_process_tree_none() -> None:
@@ -38,39 +37,6 @@ def test_kill_process_tree_real_process() -> None:
     assert proc.stdout is not None and not proc.stdout.closed
     assert proc.stderr is not None and not proc.stderr.closed
     assert proc.communicate(timeout=5) == (b"", b"")
-
-
-def test_live_sync_session_close_idempotent(tmp_path: Path) -> None:
-    fifo = tmp_path / "test.fifo"
-    fifo.touch()
-
-    callback_count = [0]
-
-    def _cleanup():
-        callback_count[0] += 1
-
-    def _worker():
-        pass
-
-    t = threading.Thread(target=_worker)
-    t.start()
-
-    session = LiveSyncSession(
-        inputs=[],
-        processes=[],
-        fifo_paths=[fifo],
-        _cleanup_callbacks=[_cleanup],
-        _threads=[t],
-    )
-
-    session.close()
-    assert callback_count[0] == 1
-    assert not fifo.exists()
-    assert not t.is_alive()
-
-    # Second appel idempotent : la callback ne doit pas être rappelée
-    session.close()
-    assert callback_count[0] == 1
 
 
 @pytest.mark.parametrize("action", ["close", "accept", "reject"])

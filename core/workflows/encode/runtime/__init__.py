@@ -28,9 +28,8 @@
   le pipeline du runner.
 - `run_cmd(...)` est la seule porte d'execution process et doit relayer la
   progression vers `signals.progress`.
-- Les callbacks de mapping/sync (`prepare_multisource_sync`,
-  `append_sync_inputs`, `append_offset_aux_inputs`) doivent preserver les
-  index d'inputs pour garder les `-map` deterministes.
+- Les callbacks de mapping (`strict_interleave`, `append_offset_aux_inputs`)
+  doivent preserver les index d'inputs pour garder les `-map` deterministes.
 """
 
 from .attachment_preparation import (

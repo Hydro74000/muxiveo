@@ -4181,19 +4181,17 @@ class TestEncodeExtraAttachments:
 
 
 # ===========================================================================
-# Sync timeline multi-source (encode runtime)
+# Multi-source : pistes étrangères lues dans leur source, entrelacement strict
 # ===========================================================================
 
 class TestEncodeRuntimeMultiSourceSync:
 
-    def test_runtime_single_pass_uses_sync_remap_and_strict_flags(self, tmp_path):
+    def test_runtime_single_pass_reads_foreign_audio_from_its_source_with_strict_flags(self, tmp_path):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
         out = tmp_path / "out.mkv"
-        sync_audio = tmp_path / "sync_audio.mka"
         src_main.touch()
         src_alt.touch()
-        sync_audio.touch()
 
         wf = _make_workflow()
         cfg = _make_config(
@@ -4206,29 +4204,15 @@ class TestEncodeRuntimeMultiSourceSync:
             subtitle_tracks=[(src_main, 3)],
         )
 
-        with patch.object(
-            wf,
-            "_prepare_multisource_sync",
-            return_value=(
-                {(src_alt, 1, "audio"): (2, 0)},
-                [sync_audio],
-                None,
-                True,
-            ),
-        ):
-            cmd, live, cleanup = wf._build_runtime_single_pass_with_sync(cfg)
+        with patch.object(wf, "_strict_interleave", return_value=True):
+            cmd = wf._build_runtime_single_pass_with_sync(cfg)
 
-        assert live is None
-        assert cleanup == [sync_audio]
-        assert str(sync_audio) in cmd
-        sync_i = cmd.index(str(sync_audio))
-        assert cmd[sync_i - 1] == "-i"
-        assert cmd[sync_i - 2] == "matroska"
-        assert cmd[sync_i - 3] == "-f"
+        inputs = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-i"]
+        assert inputs == [str(src_main), str(src_alt)]
         assert "-max_interleave_delta" in cmd
         assert "-max_muxing_queue_size" in cmd
         map_values = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
-        assert "2:0" in map_values
+        assert "1:1" in map_values
 
     @pytest.mark.parametrize("calibrated,applicable", [(False, True), (True, True), (True, False)])
     def test_runtime_single_pass_sync_rewrite_consumes_audio_offset(self, tmp_path, monkeypatch, calibrated, applicable):
@@ -4279,16 +4263,14 @@ class TestEncodeRuntimeMultiSourceSync:
             FakeSyncRewriteService,
         )
 
-        with patch.object(wf, "_prepare_multisource_sync", return_value=({}, [], None, False)), \
+        with patch.object(wf, "_strict_interleave", return_value=False), \
              patch.object(wf, "_stream_codec_of", return_value="eac3"):
             if not applicable:
                 with pytest.raises(EncodeError, match="multi-segments"):
                     wf._build_runtime_single_pass_with_sync(cfg)
                 return
-            cmd, live, cleanup = wf._build_runtime_single_pass_with_sync(cfg)
+            cmd = wf._build_runtime_single_pass_with_sync(cfg)
 
-        assert live is None
-        assert cleanup == []
         assert "-itsoffset" not in cmd
         assert str(rewritten) in cmd
         map_values = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
@@ -4334,22 +4316,18 @@ class TestEncodeRuntimeMultiSourceSync:
             FakeSyncRewriteService,
         )
 
-        with patch.object(wf, "_prepare_multisource_sync", return_value=({}, [], None, False)):
-            cmd, live, cleanup = wf._build_runtime_single_pass_with_sync(cfg)
+        with patch.object(wf, "_strict_interleave", return_value=False):
+            cmd = wf._build_runtime_single_pass_with_sync(cfg)
 
-        assert live is None
-        assert cleanup == []
         assert "-itsoffset" in cmd
         assert cmd[cmd.index("-itsoffset") + 1] == "0.125"
 
-    def test_runtime_two_pass_disables_live_and_applies_sync_to_pass2_only(self, tmp_path):
+    def test_runtime_two_pass_applies_strict_interleave_to_pass2_only(self, tmp_path):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
         out = tmp_path / "out.mkv"
-        sync_audio = tmp_path / "sync_audio.mka"
         src_main.touch()
         src_alt.touch()
-        sync_audio.touch()
 
         wf = _make_workflow()
         cfg = _make_config(
@@ -4363,40 +4341,20 @@ class TestEncodeRuntimeMultiSourceSync:
             subtitle_tracks=[(src_main, 3)],
         )
 
-        recorded_allow_live: list[bool] = []
+        with patch.object(wf, "_strict_interleave", return_value=True):
+            pass1, pass2 = wf._build_runtime_two_pass_with_sync(cfg)
 
-        def _fake_prepare(**kwargs):
-            recorded_allow_live.append(bool(kwargs.get("allow_live")))
-            return (
-                {(src_alt, 1, "audio"): (2, 0)},
-                [sync_audio],
-                None,
-                True,
-            )
-
-        with patch.object(wf, "_prepare_multisource_sync", side_effect=_fake_prepare):
-            cmds, live, cleanup = wf._build_runtime_two_pass_with_sync(cfg)
-
-        assert live is None
-        assert cleanup == [sync_audio]
-        assert recorded_allow_live == [False]
-
-        pass1, pass2 = cmds
-        assert str(sync_audio) not in pass1
-        assert str(sync_audio) in pass2
         assert "-max_interleave_delta" not in pass1
         assert "-max_interleave_delta" in pass2
         map_values_pass2 = [pass2[i + 1] for i, tok in enumerate(pass2[:-1]) if tok == "-map"]
-        assert "2:0" in map_values_pass2
+        assert "1:1" in map_values_pass2
 
-    def test_metadata_inject_reconstruction_uses_sync_inputs(self, tmp_path):
+    def test_metadata_inject_reconstruction_reads_foreign_audio_from_its_source(self, tmp_path):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
         out = tmp_path / "out.mkv"
-        sync_audio = tmp_path / "sync_audio.mka"
         src_main.write_bytes(b"\x00" * 200_000)
         src_alt.write_bytes(b"\x00" * 100_000)
-        sync_audio.touch()
 
         wf = _make_workflow()
         cfg = _make_config(
@@ -4424,16 +4382,7 @@ class TestEncodeRuntimeMultiSourceSync:
                     break
             return ""
 
-        with patch.object(
-            wf,
-            "_prepare_multisource_sync",
-            return_value=(
-                {(src_alt, 1, "audio"): (3, 0)},
-                [sync_audio],
-                None,
-                True,
-            ),
-        ):
+        with patch.object(wf, "_strict_interleave", return_value=True):
             with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run):
                 sigs = wf._run_with_metadata_inject(cfg)
                 _collect_signals(sigs)
@@ -4441,24 +4390,19 @@ class TestEncodeRuntimeMultiSourceSync:
         recon = [c for c in ran_cmds if _targets_output(c, out.name)]
         assert len(recon) == 1
         cmd = recon[0]
-        assert str(sync_audio) in cmd
-        sync_i = cmd.index(str(sync_audio))
-        assert cmd[sync_i - 1] == "-i"
-        assert cmd[sync_i - 2] == "matroska"
-        assert cmd[sync_i - 3] == "-f"
+        inputs = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-i"]
+        assert inputs[1:3] == [str(src_main), str(src_alt)]
         assert "-max_interleave_delta" in cmd
         assert "-max_muxing_queue_size" in cmd
         map_values = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
-        assert "3:0" in map_values
+        assert "2:1" in map_values
 
-    def test_metadata_inject_reconstruction_applies_offsets_after_sync_remap(self, tmp_path):
+    def test_metadata_inject_reconstruction_applies_foreign_audio_offset(self, tmp_path):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
         out = tmp_path / "out.mkv"
-        sync_audio = tmp_path / "sync_audio.mka"
         src_main.write_bytes(b"\x00" * 200_000)
         src_alt.write_bytes(b"\x00" * 100_000)
-        sync_audio.touch()
 
         wf = _make_workflow()
         cfg = _make_config(
@@ -4489,16 +4433,7 @@ class TestEncodeRuntimeMultiSourceSync:
                     break
             return ""
 
-        with patch.object(
-            wf,
-            "_prepare_multisource_sync",
-            return_value=(
-                {(src_alt, 1, "audio"): (3, 0)},
-                [sync_audio],
-                None,
-                True,
-            ),
-        ):
+        with patch.object(wf, "_strict_interleave", return_value=True):
             with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run):
                 sigs = wf._run_with_metadata_inject(cfg)
                 _collect_signals(sigs)
@@ -4509,157 +4444,16 @@ class TestEncodeRuntimeMultiSourceSync:
         assert "-itsoffset" in cmd
         assert cmd[cmd.index("-itsoffset") + 1] == "0.120"
         map_values = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
-        assert "4:0" in map_values
+        inputs = [i for i, tok in enumerate(cmd) if tok == "-i"]
+        offset_input = next(n for n, i in enumerate(inputs) if cmd[i - 2:i] == ["-itsoffset", "0.120"])
+        assert f"{offset_input}:1" in map_values
 
-    def test_prepare_multisource_sync_prefers_live_when_available(self, tmp_path, monkeypatch):
+    def test_runtime_single_pass_copy_subtitles_maps_resolved_tracks(self, tmp_path):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
         out = tmp_path / "out.mkv"
-        sync_audio = tmp_path / "sync_audio.mka"
         src_main.touch()
         src_alt.touch()
-        sync_audio.touch()
-
-        wf = _make_workflow()
-        cfg = _make_config(
-            src_main,
-            out,
-            video=_make_video_settings(codec="copy"),
-            audio_tracks=[
-                AudioTrackSettings(stream_index=1, codec="copy", source_path=src_alt),
-            ],
-            subtitle_tracks=[(src_main, 3)],
-        )
-
-        calls = {"live": 0, "file": 0}
-
-        class _FakeSyncer:
-            def __init__(self, **_kwargs):
-                pass
-
-            def start_live_demux_session(self, **_kwargs):
-                calls["live"] += 1
-                return SimpleNamespace(inputs=[SimpleNamespace(key=(1, 1, "audio"), path=sync_audio, input_idx=2)])
-
-            def prepare_from_mapped_tracks(self, **_kwargs):
-                calls["file"] += 1
-                return [SimpleNamespace(key=(1, 1, "audio"), path=sync_audio, input_idx=2)]
-
-            def prepare_from_mapped_tracks_mmap(self, **_kwargs):
-                calls["file"] += 1
-                return [SimpleNamespace(key=(1, 1, "audio"), path=sync_audio, input_idx=2)]
-
-        # The syncer is fully stubbed here; patching os.name would leak into pathlib
-        # on Windows if the assertion fails, which breaks pytest error reporting.
-        monkeypatch.setattr("core.workflows.encode.workflow.FfmpegTimelineSync", _FakeSyncer)
-
-        remap, sync_inputs, live, strict = wf._prepare_multisource_sync(
-            config=cfg,
-            all_sources=[src_main, src_alt],
-            sync_base_input_idx=2,
-            work_dir=tmp_path,
-            allow_live=True,
-        )
-
-        assert calls["live"] == 1
-        assert calls["file"] == 0
-        assert live is not None
-        assert strict is True
-        assert [item.path for item in sync_inputs] == [sync_audio]
-        assert remap[(src_alt, 1, "audio")] == (2, 0)
-
-    def test_live_sync_fifo_is_read_in_its_written_container(self, tmp_path, monkeypatch):
-        """FIFO live POSIX écrite en NUT : l'encodage la lit en ``-f nut``, jamais en Matroska."""
-        from core.workflows.remux_timeline_sync import SyncPreparedInput
-
-        src_main = tmp_path / "main.mkv"
-        src_alt = tmp_path / "alt.mkv"
-        src_main.touch()
-        src_alt.touch()
-        fifo = tmp_path / "sync_audio.fifo"
-        wf = _make_workflow()
-        cfg = _make_config(
-            src_main, tmp_path / "out.mkv", video=_make_video_settings(codec="copy"),
-            audio_tracks=[AudioTrackSettings(stream_index=1, codec="copy", source_path=src_alt)],
-            subtitle_tracks=[(src_main, 3)],
-        )
-
-        class _FakeSyncer:
-            def __init__(self, **_kwargs):
-                pass
-
-            def start_live_demux_session(self, **_kwargs):
-                return SimpleNamespace(inputs=[SyncPreparedInput((1, 1, "audio"), fifo, 2, container_format="nut")])
-
-        monkeypatch.setattr("core.workflows.encode.workflow.FfmpegTimelineSync", _FakeSyncer)
-        _remap, sync_inputs, _live, _strict = wf._prepare_multisource_sync(
-            config=cfg, all_sources=[src_main, src_alt], sync_base_input_idx=2, work_dir=tmp_path, allow_live=True,
-        )
-        cmd: list[str] = []
-        wf._append_sync_inputs(cmd, sync_inputs)
-        assert cmd == ["-f", "nut", "-i", str(fifo)]
-
-    def test_prepare_multisource_sync_fallback_uses_workspace(self, tmp_path, monkeypatch):
-        src_main = tmp_path / "main.mkv"
-        src_alt = tmp_path / "alt.mkv"
-        out = tmp_path / "out.mkv"
-        sync_audio = tmp_path / "sync_audio.mka"
-        src_main.touch()
-        src_alt.touch()
-
-        wf = _make_workflow()
-        cfg = _make_config(
-            src_main,
-            out,
-            video=_make_video_settings(codec="copy"),
-            audio_tracks=[
-                AudioTrackSettings(stream_index=1, codec="copy", source_path=src_alt),
-            ],
-            subtitle_tracks=[(src_main, 3)],
-        )
-
-        calls: list[Path] = []
-
-        class _FakeSyncer:
-            def __init__(self, **_kwargs):
-                pass
-
-            def start_live_demux_session(self, **_kwargs):
-                raise RuntimeError("live unavailable")
-
-            def prepare_from_mapped_tracks_mmap(self, **_kwargs):
-                pytest.fail("unbounded mmap fallback must not run")
-
-            def prepare_from_mapped_tracks(self, **_kwargs):
-                tmp_dir = Path(_kwargs["tmp_dir"])
-                calls.append(tmp_dir)
-                return [SimpleNamespace(key=(1, 1, "audio"), path=sync_audio, input_idx=2)]
-
-
-        monkeypatch.setattr("core.workflows.encode.workflow.FfmpegTimelineSync", _FakeSyncer)
-
-        remap, sync_inputs, live, strict = wf._prepare_multisource_sync(
-            config=cfg,
-            all_sources=[src_main, src_alt],
-            sync_base_input_idx=2,
-            work_dir=tmp_path,
-            allow_live=True,
-        )
-
-        assert calls == [tmp_path]
-        assert live is None
-        assert strict is True
-        assert [item.path for item in sync_inputs] == [sync_audio]
-        assert remap[(src_alt, 1, "audio")] == (2, 0)
-
-    def test_runtime_single_pass_copy_subtitles_uses_sync_remap_when_resolved(self, tmp_path):
-        src_main = tmp_path / "main.mkv"
-        src_alt = tmp_path / "alt.mkv"
-        out = tmp_path / "out.mkv"
-        sync_sub = tmp_path / "sync_sub.mks"
-        src_main.touch()
-        src_alt.touch()
-        sync_sub.touch()
 
         wf = _make_workflow()
         cfg = _make_config(
@@ -4672,22 +4466,17 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=(
-                {(src_alt, 4, "subtitle"): (2, 0)},
-                [sync_sub],
-                None,
-                True,
-            ),
+            "_strict_interleave",
+            return_value=True,
         ), patch.object(
             wf,
             "_resolved_subtitle_tracks_for_encode",
-            return_value=([(src_alt, 4)], True),
+            return_value=([(src_main, 4)], True),
         ):
-            cmd, _live, _cleanup = wf._build_runtime_single_pass_with_sync(cfg)
+            cmd = wf._build_runtime_single_pass_with_sync(cfg)
 
         map_values = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
-        assert "2:0" in map_values
+        assert "0:4" in map_values
         assert all(":s?" not in mv for mv in map_values)
         assert "-c:s" in cmd and cmd[cmd.index("-c:s") + 1] == "copy"
 
@@ -4710,14 +4499,14 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=({}, [], None, False),
+            "_strict_interleave",
+            return_value=False,
         ), patch.object(
             wf,
             "_resolved_subtitle_tracks_for_encode",
             return_value=([], False),
         ):
-            cmd, _live, _cleanup = wf._build_runtime_single_pass_with_sync(cfg)
+            cmd = wf._build_runtime_single_pass_with_sync(cfg)
 
         map_values = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
         inputs = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-i"]
@@ -4781,14 +4570,12 @@ class TestEncodeRuntimeMultiSourceSync:
         assert "2:1" in map_values
         assert "3:3" in map_values
 
-    def test_runtime_two_pass_applies_offsets_after_sync_remap(self, tmp_path):
+    def test_runtime_two_pass_applies_foreign_audio_offset(self, tmp_path):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
         out = tmp_path / "out.mkv"
-        sync_audio = tmp_path / "sync_audio.mka"
         src_main.touch()
         src_alt.touch()
-        sync_audio.touch()
 
         wf = _make_workflow()
         cfg = _make_config(
@@ -4803,23 +4590,16 @@ class TestEncodeRuntimeMultiSourceSync:
             ],
         )
 
-        with patch.object(
-            wf,
-            "_prepare_multisource_sync",
-            return_value=(
-                {(src_alt, 1, "audio"): (2, 0)},
-                [sync_audio],
-                None,
-                True,
-            ),
-        ):
-            cmds, _live, _cleanup = wf._build_runtime_two_pass_with_sync(cfg)
+        with patch.object(wf, "_strict_interleave", return_value=True):
+            cmds = wf._build_runtime_two_pass_with_sync(cfg)
 
         pass2 = cmds[1]
         assert "-itsoffset" in pass2
         assert pass2[pass2.index("-itsoffset") + 1] == "0.150"
         map_values = [pass2[i + 1] for i, tok in enumerate(pass2[:-1]) if tok == "-map"]
-        assert "3:0" in map_values
+        inputs = [i for i, tok in enumerate(pass2) if tok == "-i"]
+        offset_input = next(n for n, i in enumerate(inputs) if pass2[i - 2:i] == ["-itsoffset", "0.150"])
+        assert f"{offset_input}:1" in map_values
 
     def test_run_multi_video_pipeline_applies_audio_and_subtitle_offsets(self, tmp_path):
         src = tmp_path / "src.mkv"
@@ -4851,8 +4631,8 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run_cmd), patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=({}, [], None, False),
+            "_strict_interleave",
+            return_value=False,
         ):
             wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())
 
@@ -4899,8 +4679,8 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run_cmd), patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=({}, [], None, False),
+            "_strict_interleave",
+            return_value=False,
         ):
             wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())
 
@@ -4951,8 +4731,8 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run_cmd), patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=({}, [], None, False),
+            "_strict_interleave",
+            return_value=False,
         ), patch.object(
             wf,
             "_finalize_ffmpeg_output",
@@ -5196,8 +4976,8 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run_cmd), patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=({}, [], None, False),
+            "_strict_interleave",
+            return_value=False,
         ):
             wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())
 
@@ -5246,8 +5026,8 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run_cmd), patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=({}, [], None, False),
+            "_strict_interleave",
+            return_value=False,
         ):
             wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())
 
@@ -5280,8 +5060,8 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run_cmd), patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=({}, [], None, False),
+            "_strict_interleave",
+            return_value=False,
         ):
             wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())
 
@@ -5316,8 +5096,8 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run_cmd), patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=({}, [], None, False),
+            "_strict_interleave",
+            return_value=False,
         ):
             wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())
 
@@ -5350,8 +5130,8 @@ class TestEncodeRuntimeMultiSourceSync:
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run_cmd), patch.object(
             wf,
-            "_prepare_multisource_sync",
-            return_value=({}, [], None, False),
+            "_strict_interleave",
+            return_value=False,
         ):
             wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())
 
@@ -5360,17 +5140,16 @@ class TestEncodeRuntimeMultiSourceSync:
         assert commands_by_label["ffmpeg-video-2"][commands_by_label["ffmpeg-video-2"].index("-threads") + 1] == "0"
         assert commands_by_label["ffmpeg-multi-video"][commands_by_label["ffmpeg-multi-video"].index("-threads") + 1] == "24"
 
-    def test_prepare_multisource_sync_disables_live_when_foreign_offset(self, tmp_path, monkeypatch):
+    def test_strict_interleave_when_foreign_offset_with_subtitles(self, tmp_path, monkeypatch):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
-        out = tmp_path / "out.mkv"
         src_main.touch()
         src_alt.touch()
 
         wf = _make_workflow()
         cfg = _make_config(
             src_main,
-            out,
+            tmp_path / "out.mkv",
             video=_make_video_settings(codec="copy"),
             audio_tracks=[AudioTrackSettings(stream_index=1, codec="copy", source_path=src_alt)],
             subtitle_tracks=[(src_main, 3)],
@@ -5378,139 +5157,44 @@ class TestEncodeRuntimeMultiSourceSync:
                 TrackTimeOffset(track_type="audio", source_path=src_alt, stream_index=1, offset_ms=120),
             ],
         )
-
-        recorded_allow_live: list[bool] = []
-
-        class _FakeHelper:
-            def __init__(self, **_kwargs):
-                pass
-
-            def prepare(self, **kwargs):
-                recorded_allow_live.append(bool(kwargs.get("allow_live")))
-                return SimpleNamespace(prepared_inputs=[], live_session=None)
-
-        monkeypatch.setattr("core.workflows.encode.workflow.TimelineSyncFallbackHelper", _FakeHelper)
         monkeypatch.setattr(wf._postprocess_service, "decide_strict_interleave_with_prescan", lambda _cfg, *, log_cb: True)
 
-        remap, sync_inputs, live, strict = wf._prepare_multisource_sync(
-            config=cfg,
-            all_sources=[src_main, src_alt],
-            sync_base_input_idx=2,
-            work_dir=tmp_path,
-            allow_live=True,
-        )
+        assert wf._strict_interleave(config=cfg, all_sources=[src_main, src_alt]) is True
 
-        assert strict is True
-        assert remap == {}
-        assert sync_inputs == []
-        assert live is None
-        assert recorded_allow_live == [False]
-
-    def test_prepare_multisource_sync_forces_sync_when_foreign_offset_without_subtitle_risk(
-        self,
-        tmp_path,
-        monkeypatch,
+    @pytest.mark.parametrize("with_subtitle", [False, True])
+    def test_strict_interleave_forced_by_foreign_offset_without_subtitle_prescan(
+        self, tmp_path, monkeypatch, with_subtitle,
     ):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
-        out = tmp_path / "out.mkv"
         src_main.touch()
         src_alt.touch()
 
         wf = _make_workflow()
         cfg = _make_config(
             src_main,
-            out,
+            tmp_path / "out.mkv",
             video=_make_video_settings(codec="copy"),
             copy_subtitles=False,
-            subtitle_tracks=[],
+            subtitle_tracks=[(src_main, 3)] if with_subtitle else [],
             audio_tracks=[AudioTrackSettings(stream_index=1, codec="copy", source_path=src_alt)],
             track_time_offsets=[
                 TrackTimeOffset(track_type="audio", source_path=src_alt, stream_index=1, offset_ms=120),
             ],
         )
-
-        recorded_allow_live: list[bool] = []
-
-        class _FakeHelper:
-            def __init__(self, **_kwargs):
-                pass
-
-            def prepare(self, **kwargs):
-                recorded_allow_live.append(bool(kwargs.get("allow_live")))
-                return SimpleNamespace(prepared_inputs=[], live_session=None)
-
-        monkeypatch.setattr("core.workflows.encode.workflow.TimelineSyncFallbackHelper", _FakeHelper)
-        monkeypatch.setattr(wf._postprocess_service, "decide_strict_interleave_with_prescan", lambda _cfg, *, log_cb: False)
-
-        remap, sync_inputs, live, strict = wf._prepare_multisource_sync(
-            config=cfg,
-            all_sources=[src_main, src_alt],
-            sync_base_input_idx=2,
-            work_dir=tmp_path,
-            allow_live=True,
-        )
-
-        assert strict is True
-        assert remap == {}
-        assert sync_inputs == []
-        assert live is None
-        assert recorded_allow_live == [False]
-
-    def test_prepare_multisource_sync_skips_subtitle_prescan_when_foreign_offset_forces_sync(
-        self,
-        tmp_path,
-        monkeypatch,
-    ):
-        src_main = tmp_path / "main.mkv"
-        src_alt = tmp_path / "alt.mkv"
-        out = tmp_path / "out.mkv"
-        src_main.touch()
-        src_alt.touch()
-
-        wf = _make_workflow()
-        cfg = _make_config(
-            src_main,
-            out,
-            video=_make_video_settings(codec="copy"),
-            copy_subtitles=False,
-            subtitle_tracks=[(src_main, 3)],
-            audio_tracks=[AudioTrackSettings(stream_index=1, codec="copy", source_path=src_alt)],
-            track_time_offsets=[
-                TrackTimeOffset(track_type="audio", source_path=src_alt, stream_index=1, offset_ms=120),
-            ],
-        )
-
-        recorded_allow_live: list[bool] = []
-
-        class _FakeHelper:
-            def __init__(self, **_kwargs):
-                pass
-
-            def prepare(self, **kwargs):
-                recorded_allow_live.append(bool(kwargs.get("allow_live")))
-                return SimpleNamespace(prepared_inputs=[], live_session=None)
-
-        monkeypatch.setattr("core.workflows.encode.workflow.TimelineSyncFallbackHelper", _FakeHelper)
         monkeypatch.setattr(
             wf._postprocess_service,
             "decide_strict_interleave_with_prescan",
-            lambda _cfg, *, log_cb: pytest.fail("subtitle prescan must be skipped when foreign offset already forces sync"),
+            lambda _cfg, *, log_cb: pytest.fail("subtitle prescan must be skipped when a foreign offset forces it"),
         )
 
-        remap, sync_inputs, live, strict = wf._prepare_multisource_sync(
-            config=cfg,
-            all_sources=[src_main, src_alt],
-            sync_base_input_idx=2,
-            work_dir=tmp_path,
-            allow_live=True,
-        )
+        assert wf._strict_interleave(config=cfg, all_sources=[src_main, src_alt]) is True
 
-        assert strict is True
-        assert remap == {}
-        assert sync_inputs == []
-        assert live is None
-        assert recorded_allow_live == [False]
+    def test_strict_interleave_not_needed_for_a_single_source(self, tmp_path):
+        src = tmp_path / "main.mkv"
+        src.touch()
+        cfg = _make_config(src, tmp_path / "out.mkv", video=_make_video_settings(codec="copy"))
+        assert _make_workflow()._strict_interleave(config=cfg, all_sources=[src]) is False
 
 
 # ===========================================================================
@@ -5768,16 +5452,14 @@ class TestNvenccRuntimeRouting:
         assert remux_cmd[remux_cmd.index("-itsoffset") + 1] == f"{1.5 + source_start:.3f}"
         probe.assert_called_once_with("ffprobe", cfg.source, 0)
 
-    def test_build_runtime_nvencc_remux_cmd_uses_sync_input_for_foreign_audio(self, tmp_path):
+    def test_build_runtime_nvencc_remux_cmd_reads_foreign_audio_from_its_source(self, tmp_path):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
         out = tmp_path / "out.mkv"
         encoded = tmp_path / "nvencc.mkv"
-        sync_audio = tmp_path / "sync_audio.mka"
         src_main.touch()
         src_alt.touch()
         encoded.touch()
-        sync_audio.touch()
 
         wf = self._make_workflow()
         cfg = EncodeConfig(
@@ -5791,35 +5473,23 @@ class TestNvenccRuntimeRouting:
             duration_s=120.0,
         )
 
-        with patch.object(
-            wf,
-            "_prepare_multisource_sync",
-            return_value=(
-                {(src_alt, 1, "audio"): (3, 0)},
-                [sync_audio],
-                None,
-                True,
-            ),
-        ):
-            remux_cmd, live, cleanup = wf._build_runtime_nvencc_remux_cmd(cfg, encoded)
+        with patch.object(wf, "_strict_interleave", return_value=True):
+            remux_cmd = wf._build_runtime_nvencc_remux_cmd(cfg, encoded)
 
-        assert live is None
-        assert cleanup == [sync_audio]
-        assert str(sync_audio) in remux_cmd
+        inputs = [remux_cmd[i + 1] for i, tok in enumerate(remux_cmd[:-1]) if tok == "-i"]
+        assert inputs == [str(encoded), str(src_main), str(src_alt)]
+        assert "-max_interleave_delta" in remux_cmd
         map_values = [remux_cmd[i + 1] for i, tok in enumerate(remux_cmd[:-1]) if tok == "-map"]
-        assert "3:0" in map_values
-        assert "4:0" not in map_values
+        assert "2:1" in map_values
 
-    def test_build_runtime_nvencc_remux_cmd_applies_offsets_after_sync_remap(self, tmp_path):
+    def test_build_runtime_nvencc_remux_cmd_applies_foreign_audio_offset(self, tmp_path):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"
         out = tmp_path / "out.mkv"
         encoded = tmp_path / "nvencc.mkv"
-        sync_audio = tmp_path / "sync_audio.mka"
         src_main.touch()
         src_alt.touch()
         encoded.touch()
-        sync_audio.touch()
 
         wf = self._make_workflow()
         cfg = EncodeConfig(
@@ -5841,24 +5511,15 @@ class TestNvenccRuntimeRouting:
             ],
         )
 
-        with patch.object(
-            wf,
-            "_prepare_multisource_sync",
-            return_value=(
-                {(src_alt, 1, "audio"): (3, 0)},
-                [sync_audio],
-                None,
-                True,
-            ),
-        ):
-            remux_cmd, live, cleanup = wf._build_runtime_nvencc_remux_cmd(cfg, encoded)
+        with patch.object(wf, "_strict_interleave", return_value=True):
+            remux_cmd = wf._build_runtime_nvencc_remux_cmd(cfg, encoded)
 
-        assert live is None
-        assert cleanup == [sync_audio]
         assert "-itsoffset" in remux_cmd
         assert remux_cmd[remux_cmd.index("-itsoffset") + 1] == "0.120"
         map_values = [remux_cmd[i + 1] for i, tok in enumerate(remux_cmd[:-1]) if tok == "-map"]
-        assert "4:0" in map_values
+        inputs = [i for i, tok in enumerate(remux_cmd) if tok == "-i"]
+        offset_input = next(n for n, i in enumerate(inputs) if remux_cmd[i - 2:i] == ["-itsoffset", "0.120"])
+        assert f"{offset_input}:1" in map_values
 
     def test_run_nvencc_direct_output_uses_native_dynamic_hdr_copy_from_source(self, tmp_path):
         cfg = self._make_config(
@@ -6347,10 +6008,9 @@ class TestPreparedVideoSubtitleIsolation:
              patch.object(wf._runner, "_run_cmd", side_effect=fake_run), \
              patch.object(wf, "_finalize_ffmpeg_output", side_effect=capture_final):
             if route == "nvencc":
-                cmd, live, cleanup = wf._build_runtime_nvencc_remux_cmd(
+                cmd = wf._build_runtime_nvencc_remux_cmd(
                     cfg, tmp_path / "prepared.mkv", chapter_materialize_dir=tmp_path,
                 )
-                assert live is None and cleanup == []
             elif route == "preview":
                 cmd = wf._build_multi_video_final_mux_command(cfg, [], chapter_materialize_dir=tmp_path)
             else:

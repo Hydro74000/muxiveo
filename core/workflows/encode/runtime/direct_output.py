@@ -9,7 +9,6 @@ from typing import Callable
 from core.runner import TaskCancelledError, TaskSignals
 from core.workflows.encode.models import EncodeConfig
 from core.workflows.encode.planning.plan_models import EncodePlan
-from core.workflows.remux_timeline_sync import LiveSyncSession
 
 
 @dataclass(frozen=True)
@@ -19,19 +18,12 @@ class DirectOutputRunnerCallbacks:
     log_info: Callable[[str], None]
     uses_two_pass: Callable[[EncodeConfig], bool]
     build_encode_plan: Callable[[EncodeConfig], EncodePlan]
-    build_runtime_two_pass_with_sync: Callable[
-        ...,
-        tuple[list[list[str]], LiveSyncSession | None, list[Path]],
-    ]
-    build_runtime_single_pass_with_sync: Callable[
-        ...,
-        tuple[list[str], LiveSyncSession | None, list[Path]],
-    ]
+    build_runtime_two_pass_with_sync: Callable[..., list[list[str]]]
+    build_runtime_single_pass_with_sync: Callable[..., list[str]]
     run_two_pass: Callable[[list[list[str]], Path | None, TaskSignals | None], TaskSignals]
     run_cmd: Callable[[list[str], Path | None, str, Callable[[str], None], TaskSignals], str]
     run_tool: Callable[[list[str], Path | None, str], TaskSignals]
     finalize_ffmpeg: Callable[..., str]
-    bind_live_sync_cleanup: Callable[[TaskSignals, LiveSyncSession | None], None]
     cleanup_two_pass_logs: Callable[[Path | None], None]
     before_async_start: Callable[[TaskSignals], None] = lambda _signals: None
 
@@ -78,66 +70,42 @@ class DirectOutputRunner:
         cb.check_cancelled(prep_signals)
         if cb.uses_two_pass(config):
             cb.log_step(6, "Préparation sync/remap + commandes ffmpeg (2 passes)")
-            cmds: list[list[str]]
-            live_sync_session: LiveSyncSession | None = None
-            sync_cleanup_paths: list[Path] = []
-            try:
-                cmds, live_sync_session, sync_cleanup_paths = cb.build_runtime_two_pass_with_sync(
-                    config,
-                    chapter_materialize_dir=chapter_dir,
-                    signals=prep_signals,
-                    plan=encode_plan,
-                )
-                cleanup_paths.extend(sync_cleanup_paths)
-                cb.check_cancelled(prep_signals)
-                cb.log_step(7, "Exécution ffmpeg en 2 passes (sortie directe)")
-                cb.log_info("Passe 1/2 (analyse)…")
-                cb.run_cmd(
-                    cmds[0], cwd, "ffmpeg-pass1",
-                    lambda line: prep_signals.progress.emit(line), prep_signals,
-                )
-                cb.check_cancelled(prep_signals)
-                cb.log_info("Passe 2/2 (encodage)…")
-                output = cb.finalize_ffmpeg(
-                    config, cmds[1], cwd, "ffmpeg-pass2", prep_signals,
-                    plan=encode_plan,
-                )
-                prep_signals.finished.emit(output)
-                signals = prep_signals
-            except BaseException:
-                if live_sync_session is not None:
-                    live_sync_session.close()
-                raise
-            cb.bind_live_sync_cleanup(signals, live_sync_session)
-            return signals
-
-        cb.log_step(6, "Préparation sync/remap + commande ffmpeg (single pass)")
-        cmd: list[str]
-        live_sync_session = None
-        single_sync_cleanup_paths: list[Path] = []
-        try:
-            cmd, live_sync_session, single_sync_cleanup_paths = cb.build_runtime_single_pass_with_sync(
+            cmds = cb.build_runtime_two_pass_with_sync(
                 config,
                 chapter_materialize_dir=chapter_dir,
                 signals=prep_signals,
                 plan=encode_plan,
             )
-            cleanup_paths.extend(single_sync_cleanup_paths)
             cb.check_cancelled(prep_signals)
-            cb.log_step(7, "Exécution ffmpeg en single pass (sortie directe)")
-            if prep_signals is None:
-                raise RuntimeError("prep_signals is unexpectedly None before ffmpeg finalization")
+            cb.log_step(7, "Exécution ffmpeg en 2 passes (sortie directe)")
+            cb.log_info("Passe 1/2 (analyse)…")
+            cb.run_cmd(
+                cmds[0], cwd, "ffmpeg-pass1",
+                lambda line: prep_signals.progress.emit(line), prep_signals,
+            )
+            cb.check_cancelled(prep_signals)
+            cb.log_info("Passe 2/2 (encodage)…")
             output = cb.finalize_ffmpeg(
-                config, cmd, cwd, "ffmpeg", prep_signals, plan=encode_plan,
+                config, cmds[1], cwd, "ffmpeg-pass2", prep_signals,
+                plan=encode_plan,
             )
             prep_signals.finished.emit(output)
-            signals = prep_signals
-        except BaseException:
-            if live_sync_session is not None:
-                live_sync_session.close()
-            raise
-        cb.bind_live_sync_cleanup(signals, live_sync_session)
-        return signals
+            return prep_signals
+
+        cb.log_step(6, "Préparation sync/remap + commande ffmpeg (single pass)")
+        cmd = cb.build_runtime_single_pass_with_sync(
+            config,
+            chapter_materialize_dir=chapter_dir,
+            signals=prep_signals,
+            plan=encode_plan,
+        )
+        cb.check_cancelled(prep_signals)
+        cb.log_step(7, "Exécution ffmpeg en single pass (sortie directe)")
+        output = cb.finalize_ffmpeg(
+            config, cmd, cwd, "ffmpeg", prep_signals, plan=encode_plan,
+        )
+        prep_signals.finished.emit(output)
+        return prep_signals
 
     def run_multisource_async(
         self,
@@ -156,8 +124,6 @@ class DirectOutputRunner:
 
         def _task() -> None:
             chapter_dir: Path | None = None
-            live_sync_session: LiveSyncSession | None = None
-            sync_cleanup_paths: list[Path] = []
             is_two_pass = cb.uses_two_pass(config)
             encode_plan = plan or cb.build_encode_plan(config)
 
@@ -174,16 +140,12 @@ class DirectOutputRunner:
 
                 if is_two_pass:
                     cb.log_step(6, "Préparation sync/remap + commandes ffmpeg (2 passes)")
-                    cmds, live_sync_session, sync_cleanup_paths = cb.build_runtime_two_pass_with_sync(
+                    cmds = cb.build_runtime_two_pass_with_sync(
                         config,
                         chapter_materialize_dir=chapter_dir,
                         signals=signals,
                         plan=encode_plan,
                     )
-                    cleanup_paths.extend(sync_cleanup_paths)
-                    if live_sync_session is not None:
-                        for proc in live_sync_session.processes:
-                            signals._register_proc(proc)
                     cb.check_cancelled(signals)
                     cb.log_step(7, "Exécution ffmpeg en 2 passes (sortie directe)")
 
@@ -204,16 +166,12 @@ class DirectOutputRunner:
                     signals.finished.emit(output)
                 else:
                     cb.log_step(6, "Préparation sync/remap + commande ffmpeg (single pass)")
-                    cmd, live_sync_session, sync_cleanup_paths = cb.build_runtime_single_pass_with_sync(
+                    cmd = cb.build_runtime_single_pass_with_sync(
                         config,
                         chapter_materialize_dir=chapter_dir,
                         signals=signals,
                         plan=encode_plan,
                     )
-                    cleanup_paths.extend(sync_cleanup_paths)
-                    if live_sync_session is not None:
-                        for proc in live_sync_session.processes:
-                            signals._register_proc(proc)
                     cb.check_cancelled(signals)
                     cb.log_step(7, "Exécution ffmpeg en single pass (sortie directe)")
                     output = cb.finalize_ffmpeg(
@@ -226,10 +184,6 @@ class DirectOutputRunner:
             except Exception as exc:
                 signals.failed.emit(str(exc), exc)
             finally:
-                if live_sync_session is not None:
-                    for proc in live_sync_session.processes:
-                        signals._unregister_proc(proc)
-                    live_sync_session.close()
                 if is_two_pass:
                     cb.cleanup_two_pass_logs(cwd)
 
