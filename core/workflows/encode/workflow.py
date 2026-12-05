@@ -3571,12 +3571,11 @@ class EncodeWorkflow(QObject):
                 kind = f"P7 {pair.el_type}" if pair.el_type else "P7"
                 self.log_message.emit("INFO", f"Préparation Dolby Vision {kind} : {source.name}")
                 try:
-                    # Audio de la playlist lu par FFmpeg sans -copyts : même chronologie pour la vidéo.
+                    # Départ rapporté à l'origine du conteneur, comme bluray_dovi_start_offset_s.
                     artifact = prepare_bluray_dolby_vision(
                         source, pair, work_dir / f"bluray-dovi-{len(artifacts)}",
                         ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), dovi_tool=dovi_tool, run=run,
                         cancelled=cancel_event.is_set if cancel_event is not None else None,
-                        source_timestamps=False,
                     )
                 except (ProbeCancelledError, HevcStreamCancelled, MatroskaWriteCancelled) as exc:
                     raise TaskCancelledError() from exc

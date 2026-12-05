@@ -211,3 +211,21 @@ def test_logical_bluray_video_is_extracted_as_rebuilt_p7(tmp_path, monkeypatch, 
     assert [label for _command, label in commands] == ([] if container else ["extract-p7"])
     assert not [entry for entry in work_root.iterdir() if entry.is_dir()]  # dossier process supprimé
     assert extract.plan_track(info, 0, layer="bl").bluray_layers is None
+
+
+def test_cross_volume_p7_move_stops_when_cancelled(tmp_path, monkeypatch):
+    from core.jobs import extract
+    from core.runner import TaskCancelledError
+
+    source, target = tmp_path / "p7.mkv", tmp_path / "out.mkv.partial"
+    source.write_bytes(b"p7" * 1024)
+
+    def other_volume(self, _target):
+        raise OSError(18, "Invalid cross-device link")
+
+    monkeypatch.setattr(Path, "replace", other_volume)
+    with pytest.raises(TaskCancelledError):
+        extract._move_cancellable(source, target, lambda: True)
+    assert source.exists()
+    extract._move_cancellable(source, target, lambda: False)
+    assert target.read_bytes() == b"p7" * 1024 and not source.exists()

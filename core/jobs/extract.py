@@ -396,7 +396,7 @@ def _extract_p7(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tools:
         except (OSError, RuntimeError) as exc:
             raise JobError(f"Extraction Dolby Vision P7 : {exc}", EXIT_WORKFLOW) from exc
         if plan.plan.extension == ".mkv":
-            shutil.move(str(p7), str(candidate))
+            _move_cancellable(p7, candidate, cancelled)
         else:
             run([tools.ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(p7), "-map", "0:v:0", "-c:v", "copy",
                  "-f", "hevc", str(candidate)], "extract-p7")
@@ -405,6 +405,24 @@ def _extract_p7(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tools:
             owned.remove()
         except OSError:
             pass
+
+
+def _move_cancellable(source: Path, target: Path, cancelled: Callable[[], bool] | None) -> None:
+    """Déplace ``source`` sur ``target`` : renommage sur un même volume, sinon copie par blocs interrompue
+    à l'annulation (copie partielle laissée au nettoyage du candidat)."""
+    from core.runner import TaskCancelledError
+
+    try:
+        source.replace(target)
+        return
+    except OSError:
+        pass  # autre volume : copie
+    with source.open("rb") as origin, target.open("wb") as destination:
+        while chunk := origin.read(16 * 1024**2):
+            if cancelled is not None and cancelled():
+                raise TaskCancelledError()
+            destination.write(chunk)
+    source.unlink()
 
 
 def read_attachment(path: Path, local_index: int) -> bytes:
@@ -476,6 +494,10 @@ def extract(
                 f"extract-{plan.kind}-{plan.stream_index}")
         if not candidate.exists() or candidate.stat().st_size == 0:
             raise JobError("Extraction : sortie vide (piste sans données ou couche absente).", EXIT_VALIDATION)
+        if cancelled is not None and cancelled():
+            from core.runner import TaskCancelledError
+
+            raise TaskCancelledError()  # annulation pendant une étape interne : rien n'est publié
         reservation.publish(candidate)
     except OutputChangedError as exc:  # destination modifiée pendant l'extraction : les deux sont conservés
         raise JobError(str(exc), EXIT_EXISTS) from exc

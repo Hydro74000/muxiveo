@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 from core.command_preview import format_preview_command, preview_comment
+from core.i18n import translate_text
 from core.output_commit import ExistingPolicy, OutputBusyError, OutputReservation
 from core.runner import TaskSignals, ToolRunner
 from core.version import APP_VERSION_LABEL
@@ -289,13 +290,15 @@ class RemuxWorkflow(QObject):
         reference = _preview_remux_command_helper(planned_remux_bluray_dovi(config), build_command=self.build_command)
         if bluray_dovi_video_positions(config):
             reference = "\n".join((
-                preview_comment("Préparation Dolby Vision P7 par Muxiveo avant le muxage : BL et EL de la playlist "
-                                "démuxées, vérifiées image par image, réunies par dovi_tool mux (BL+EL+RPU)."),
-                preview_comment(f"Vidéo P7 lue dans {PLANNED_WORK_DIR}/bluray-dovi-N/p7.mkv, créé au lancement ; "
-                                "son départ dans la playlist (-itsoffset) est mesuré à ce moment."),
+                preview_comment(translate_text(
+                    "Préparation Dolby Vision P7 par Muxiveo avant le muxage : BL et EL de la playlist démuxées, "
+                    "vérifiées image par image, réunies par dovi_tool mux (BL+EL+RPU).")),
+                preview_comment(translate_text(
+                    "Vidéo P7 lue dans {path}, créée au lancement ; son départ (-itsoffset) est mesuré à ce moment.",
+                    path=f"{PLANNED_WORK_DIR}/bluray-dovi-N/p7.mkv")),
                 reference,
             ))
-        report = self.backend_report(config)
+        report = self.execution_preview(config)
         if report["selected_backend"] == "ffmpeg":
             return reference
         preparations = cast(
@@ -316,10 +319,14 @@ class RemuxWorkflow(QObject):
         return mux_backend_report_from_plan(self.compile_plan(config))
 
     def execution_preview(self, config: RemuxConfig) -> dict[str, object]:
-        from core.workflows.remux_bluray_dovi import bluray_dovi_video_positions
+        """Plan d'exécution ; vidéos Dolby Vision Blu-ray : préparations du muxage lisant leur P7 préparée."""
+        from core.workflows.remux_bluray_dovi import bluray_dovi_video_positions, planned_remux_bluray_dovi
 
         report = self.backend_report(config)
         if positions := bluray_dovi_video_positions(config):
+            # Backend décidé sur le job ; préparations (canonicalisation…) sans la BL, lue dans la P7.
+            planned = self.backend_report(planned_remux_bluray_dovi(config))
+            report["preparation_commands"] = planned.get("preparation_commands") or []
             report["bluray_dovi_video_positions"] = list(positions)
         if report["selected_backend"] == "ffmpeg":
             return {

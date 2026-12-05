@@ -9,7 +9,7 @@ from pathlib import Path
 from shutil import copyfileobj, disk_usage
 from subprocess import TimeoutExpired
 from threading import Event
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from core.bluray import BluRayTitle, ffmpeg_input_args, ffprobe_input_args, title_for_playlist
 from core.dovi_profile_detector import DoviProfileDetector
@@ -132,43 +132,65 @@ def _dolby_vision_groups(source: Path, ffprobe: str, cancel_event: Event | None)
     return pairs
 
 
-def clip_duration_s(clpi: Path) -> float | None:
-    """Durée d'un clip d'après son CLPI (SequenceInfo : séquences STC, horloge 45 kHz), ``None`` si illisible."""
+def clip_entry_points(clpi: Path, pid: int) -> list[tuple[float, int]]:
+    """Points d'entrée du CLPI (EP_map) pour ``pid`` : (instant en s, numéro de paquet source), [] si illisible."""
     try:
         data = clpi.read_bytes()
-    except OSError:
-        return None
-    if data[:4] != b"HDMV" or len(data) < 12:
-        return None
-    position = int.from_bytes(data[8:12], "big") + 5
-    if position >= len(data):
-        return None
-    atc_count = data[position]
-    position += 1
-    ticks = 0
-    for _ in range(atc_count):
-        if position + 6 > len(data):
-            return None
-        stc_count = data[position + 4]
-        position += 6
-        for _ in range(stc_count):
-            if position + 14 > len(data):
-                return None
-            start = int.from_bytes(data[position + 6:position + 10], "big")
-            end = int.from_bytes(data[position + 10:position + 14], "big")
-            ticks += max(0, end - start)
-            position += 14
-    return ticks / 45000 if ticks else None
+        if data[:4] != b"HDMV":
+            return []
+        cpi = int.from_bytes(data[16:20], "big")
+        if not int.from_bytes(data[cpi:cpi + 4], "big"):
+            return []
+        ep_map = cpi + 6
+        position = ep_map + 2
+        for _ in range(data[ep_map + 1]):
+            stream_pid = int.from_bytes(data[position:position + 2], "big")
+            bits = int.from_bytes(data[position + 2:position + 8], "big")
+            table = ep_map + int.from_bytes(data[position + 8:position + 12], "big")
+            position += 12
+            if stream_pid == pid:
+                return _entry_points(data, table, (bits >> 18) & 0xFFFF, bits & 0x3FFFF)
+    except (OSError, IndexError, ValueError):
+        return []
+    return []
 
 
-def _layer_share(path: Path, pids: set[int]) -> tuple[int, float]:
-    """Taille du clip et part de ses paquets M2TS portant ``pids``, mesurée sur des fenêtres réparties."""
-    size = path.stat().st_size
+def _entry_points(data: bytes, table: int, coarse_count: int, fine_count: int) -> list[tuple[float, int]]:
+    """Table grossière (PTS 14 bits, paquet 32 bits) affinée par la table fine (PTS 11 bits, paquet 17 bits)."""
+    fine = table + int.from_bytes(data[table:table + 4], "big")
+    coarse = []
+    for index in range(coarse_count):
+        entry = table + 4 + 8 * index
+        head = int.from_bytes(data[entry:entry + 4], "big")
+        coarse.append((head >> 14, head & 0x3FFF, int.from_bytes(data[entry + 4:entry + 8], "big")))
+    points: list[tuple[float, int]] = []
+    for index, (first_fine, pts_coarse, spn_coarse) in enumerate(coarse):
+        last_fine = coarse[index + 1][0] if index + 1 < len(coarse) else fine_count
+        for rank in range(first_fine, last_fine):
+            value = int.from_bytes(data[fine + 4 * rank:fine + 4 * rank + 4], "big")
+            pts = ((pts_coarse & ~0x01) << 19) + (((value >> 17) & 0x7FF) << 9)
+            points.append((pts / 90000, (spn_coarse & ~0x1FFFF) + (value & 0x1FFFF)))
+    return points
+
+
+def _played_range(segment: Any, pid: int, size: int) -> tuple[int, int]:
+    """Octets du clip lus pour le segment : du point d'entrée précédant son début à celui qui suit sa fin."""
+    points = clip_entry_points(segment.path.parent.parent / "CLIPINF" / f"{segment.clip_id}.clpi", pid)
+    if not points:
+        return 0, size  # sans EP_map : clip entier (majorant)
+    first = max((spn for instant, spn in points if instant <= segment.in_time_s + 1e-3), default=0)
+    last = min((spn for instant, spn in points if instant >= segment.out_time_s - 1e-3), default=size // _M2TS_PACKET)
+    return min(size, first * _M2TS_PACKET), min(size, max(first, last) * _M2TS_PACKET)
+
+
+def _layer_share(path: Path, pids: set[int], start: int, end: int) -> float:
+    """Part des paquets M2TS portant ``pids`` entre ``start`` et ``end``, mesurée sur des fenêtres réparties."""
     matched = counted = 0
     with path.open("rb") as handle:
         for window in range(_SAMPLE_WINDOWS):
-            handle.seek(size * window // _SAMPLE_WINDOWS // _M2TS_ALIGNED_UNIT * _M2TS_ALIGNED_UNIT)
-            data = handle.read(_SAMPLE_BYTES)
+            offset = (start + (end - start) * window // _SAMPLE_WINDOWS) // _M2TS_ALIGNED_UNIT * _M2TS_ALIGNED_UNIT
+            handle.seek(offset)
+            data = handle.read(max(0, min(_SAMPLE_BYTES, end - offset)))
             packets = len(data) // _M2TS_PACKET * _M2TS_PACKET
             for sync, high, low in zip(data[4:packets:_M2TS_PACKET], data[5:packets:_M2TS_PACKET],
                                        data[6:packets:_M2TS_PACKET]):
@@ -176,29 +198,30 @@ def _layer_share(path: Path, pids: set[int]) -> tuple[int, float]:
                     continue
                 counted += 1
                 matched += ((high & 0x1F) << 8 | low) in pids
-    return size, (matched / counted if counted else 1.0)
+    return matched / counted if counted else 1.0
 
 
-def estimated_layer_bytes(title: BluRayTitle, pids: set[int]) -> int:
-    """Octets des PID ``pids`` écrits par le démuxage de la playlist, estimés sans la lire.
+def estimated_layer_bytes(title: BluRayTitle, pair: BluRayDolbyVision) -> int:
+    """Octets de la BL et de l'EL écrits par le démuxage de la playlist, estimés sans la lire.
 
-    Chaque segment compte (un clip rejoué est réécrit) pour la part du clip qu'il joue (durée du clip lue
-    dans son CLPI, sinon clip entier) ; part des PID mesurée sur un échantillon de paquets (clip illisible :
-    taille entière, majorant).
+    Chaque segment compte (un clip rejoué est réécrit) pour la plage d'octets qu'il lit, donnée par l'EP_map
+    du CLPI (débit variable compris ; sans EP_map : clip entier, majorant), multipliée par la part des PID
+    mesurée sur un échantillon de paquets de cette plage (points d'entrée : ceux de la BL).
     """
-    shares: dict[Path, tuple[int, float]] = {}
-    total = 0.0
+    pids = {pair.base_pid, pair.enhancement_pid}
+    measured: dict[tuple[Path, int, int], int] = {}
+    total = 0
     for segment in title.segments:
-        if segment.path not in shares:
-            try:
-                shares[segment.path] = _layer_share(segment.path, pids)
-            except OSError:
-                continue
-        size, share = shares[segment.path]
-        duration = clip_duration_s(segment.path.parent.parent / "CLIPINF" / f"{segment.clip_id}.clpi")
-        played = max(0.0, segment.out_time_s - segment.in_time_s)
-        total += size * share * (min(1.0, played / duration) if duration else 1.0)
-    return int(total)
+        try:
+            size = segment.path.stat().st_size
+            start, end = _played_range(segment, pair.base_pid, size)
+            key = (segment.path, start, end)
+            if key not in measured:
+                measured[key] = round((end - start) * _layer_share(segment.path, pids, start, end))
+        except OSError:
+            continue
+        total += measured[key]
+    return total
 
 
 def _require_space(work_dir: Path, bytes_needed: int, name: str) -> None:
@@ -206,27 +229,40 @@ def _require_space(work_dir: Path, bytes_needed: int, name: str) -> None:
         raise RuntimeError(f"Espace de travail insuffisant pour préparer la vidéo Dolby Vision : {name}")
 
 
-def _layers_offset_s(source: Path, pair: BluRayDolbyVision, ffprobe: str,
-                     cancelled: Callable[[], bool] | None) -> float:
-    """Départ des couches (la première des deux) après l'origine de la playlist (s)."""
+def layers_timeline(
+    source: Path, pair: BluRayDolbyVision, ffprobe: str, *, retained_streams: Sequence[int] | None,
+    cancelled: Callable[[], bool] | None,
+) -> tuple[float, float]:
+    """Place de la vidéo P7 sur la chronologie que FFmpeg donne à la playlist (sauts de jonction corrigés).
+
+    Rend (départ de la vidéo, retard des autres pistes de la playlist), en s, tous deux ≥ 0.
+    ``retained_streams`` : flux de la playlist lus avec la vidéo P7 (FFmpeg retire de leur entrée la
+    plus ancienne de leurs origines, ``correct_input_start_times``) ; vidéo antérieure à toutes : elle part
+    de zéro et ces flux sont retardés d'autant, comme quand la BL était lue avec eux. ``None`` : origine du
+    conteneur (convention de l'encodage), sans retard.
+    """
     from core.workflows.common.audio_timestamps import timestamp_seconds
-    from core.workflows.remux_sync_rewrite import probe_origin_payload
+    from core.workflows.remux_sync_rewrite import ffmpeg_input_origin, probe_origin_payload
 
     try:
         payload = probe_origin_payload(source, ffprobe, cancel_cb=cancelled)
     except Exception as exc:  # noqa: BLE001 — sonde illisible : refus explicite
         raise RuntimeError(f"Origine temporelle de la playlist Blu-ray introuvable : {source.name}") from exc
-    container = payload.get("format")
-    origin = container.get("start_time") if isinstance(container, dict) else None
     streams = payload.get("streams")
     starts = [
         timestamp_seconds(stream.get("start_time")) for stream in (streams if isinstance(streams, list) else [])
         if isinstance(stream, dict) and stream.get("index") in (pair.base_index, pair.enhancement_index)
         and stream.get("start_time") not in (None, "", "N/A")
     ]
-    if origin in (None, "", "N/A") or not starts:
+    container = payload.get("format")
+    if not starts or not isinstance(container, dict) or container.get("start_time") in (None, "", "N/A"):
         raise RuntimeError(f"Origine temporelle de la playlist Blu-ray introuvable : {source.name}")
-    return max(0.0, min(starts) - timestamp_seconds(origin))
+    layers = min(starts)
+    if retained_streams is None:
+        return max(0.0, layers - timestamp_seconds(container.get("start_time"))), 0.0
+    others = ffmpeg_input_origin(payload, retained_streams) if retained_streams else layers
+    origin = min(layers, others)
+    return layers - origin, others - origin
 
 
 def prepare_bluray_dolby_vision(
@@ -234,13 +270,14 @@ def prepare_bluray_dolby_vision(
     ffmpeg: str, dovi_tool: str, run: Callable[[list[str], str], object],
     cancelled: Callable[[], bool] | None,
     ffprobe: str = "ffprobe",
-    source_timestamps: bool = False,
+    start_s: float | None = None,
 ) -> Path:
-    """Piste vidéo P7 (BL + EL + RPU) placée sur la chronologie de la playlist, pour le remux et l'encodage.
+    """Piste vidéo P7 (BL + EL + RPU) sur la chronologie que FFmpeg donne à la playlist, pour le remux et
+    l'encodage.
 
-    ``source_timestamps`` : horodatages bruts de la playlist (``-copyts``), comme les producteurs du muxage
-    natif ; sinon chronologie de FFmpeg (sauts de jonction corrigés), comme toute autre lecture de la playlist
-    sans ``-copyts``. Départ des couches rapporté à l'origine de la playlist dans les deux cas.
+    Sauts de jonction des clips corrigés par FFmpeg (lecture sans ``-copyts``), comme toute autre lecture de
+    la playlist ; ``start_s`` : départ de la vidéo dans ses horodatages (défaut : écart à l'origine du
+    conteneur, :func:`layers_timeline`).
     """
     from core.workflows.common.ffmpeg_runtime import matroska_output_args
 
@@ -249,23 +286,14 @@ def prepare_bluray_dolby_vision(
         raise RuntimeError(f"Playlist Blu-ray illisible : {source}")
     work_dir.mkdir()
     # Première écriture : BL et EL entières, avant tout contrôle sur fichiers réels.
-    _require_space(work_dir, estimated_layer_bytes(title, {pair.base_pid, pair.enhancement_pid}), source.name)
+    _require_space(work_dir, estimated_layer_bytes(title, pair), source.name)
     timed = work_dir / "base.mkv"
     timed_enhancement = work_dir / "enhancement.mkv"
-    if source_timestamps:
-        from core.workflows.common.audio_timestamps import probe_timestamp_payload, timestamp_seconds
-
-        payload = probe_timestamp_payload(source, ffprobe, cancel_cb=cancelled)
-        container = payload.get("format")
-        origin = container.get("start_time") if isinstance(container, dict) else None
-        if origin in (None, "", "N/A"):
-            raise RuntimeError(f"Origine temporelle de la playlist Blu-ray introuvable : {source.name}")
-        timeline = ["-copyts", "-itsoffset", f"{-timestamp_seconds(origin):.9f}"]
-    else:
-        # FFmpeg ramène l'entrée au départ des seules couches lues : leur écart à l'origine est rétabli.
-        timeline = ["-itsoffset", f"{_layers_offset_s(source, pair, ffprobe, cancelled):.9f}"]
+    if start_s is None:
+        start_s, _shift = layers_timeline(source, pair, ffprobe, retained_streams=None, cancelled=cancelled)
+    # FFmpeg ramène l'entrée au départ des seules couches lues : leur place est rétablie.
     run([
-        ffmpeg, "-nostdin", "-v", "error", *timeline,
+        ffmpeg, "-nostdin", "-v", "error", "-itsoffset", f"{start_s:.9f}",
         *ffmpeg_input_args(source),
         "-map", f"0:i:0x{pair.base_pid:x}", "-c:v", "copy", "-map_chapters", "-1",
         "-avoid_negative_ts", "disabled", *matroska_output_args(ffmpeg, timed), str(timed),
@@ -321,8 +349,9 @@ def combine_dolby_vision_layers(
     _require_space(work_dir, timed.stat().st_size + timed_enhancement.stat().st_size, name)
     run([
         ffmpeg, "-nostdin", "-v", "error", "-i", str(timed), "-i", str(timed_enhancement),
-        "-map", "0:v:0", "-c:v", "copy", "-f", "hevc", str(base),
-        "-map", "1:v:0", "-c:v", "copy", "-f", "hevc", str(enhancement),
+        # -copyinkf : images d'une couche découpée hors de ses images clés (EL d'un aperçu) gardées.
+        "-map", "0:v:0", "-c:v", "copy", "-copyinkf", "-f", "hevc", str(base),
+        "-map", "1:v:0", "-c:v", "copy", "-copyinkf", "-f", "hevc", str(enhancement),
     ], "Blu-ray BL")
     timed_enhancement.unlink()
     if first_types is not None and 33 not in first_types:

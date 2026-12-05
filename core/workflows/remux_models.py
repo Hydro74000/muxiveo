@@ -328,6 +328,9 @@ class RemuxConfig:
     sync_calibrations: dict[str, dict] = field(default_factory=dict)
     #: Compensation des seules entrées matérialisées (état runtime, absent du contrat JSON).
     input_timestamp_offsets: dict[Path, float] = field(default_factory=dict, repr=False)
+    #: Retard (s) donné à une source non Matroska à sa canonicalisation (muxage natif) : pistes d'une playlist
+    #: Blu-ray dont la vidéo P7, lue à part, commence avant elles.
+    canonical_input_offsets: dict[Path, float] = field(default_factory=dict, repr=False)
     crossfade_ms: int = 80
     clean_nfo: bool = True
 

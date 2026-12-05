@@ -55,6 +55,7 @@ from core.workflows.remux_models import (
     TrackEntry,
     normalize_mux_backend,
 )
+from core.workflows.common.audio_timestamps import input_timestamp_offset_args
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 from core.workflows.common.native_stream_inputs import (
     StreamTrackSpec, group_stream_specs, is_streamable_source, producer_command,
@@ -356,11 +357,13 @@ def build_canonicalization_command(
     ffmpeg_bin: str,
     *,
     selected_streams: list[int] | None = None,
+    input_offset_s: float = 0.0,
 ) -> list[str]:
     """Commande de canonicalisation Matroska d'une source non-MKV.
 
     ``selected_streams`` limite le mapping aux pistes nécessaires ; None
-    conserve le comportement historique ``-map 0``.
+    conserve le comportement historique ``-map 0``. ``input_offset_s`` : retard
+    donné à toutes ses pistes (``-itsoffset``).
     """
     command = [ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error"]
     if source.path.suffix.lower() in RAW_VIDEO_SUFFIXES:
@@ -368,6 +371,7 @@ def build_canonicalization_command(
         fps_match = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:fps|FPS)", display)
         if fps_match:
             command.extend(["-r", fps_match.group(1).replace(",", ".")])
+    command.extend(input_timestamp_offset_args(input_offset_s))
     append_ffmpeg_input_args(command, source.path)
     if selected_streams is None:
         command.extend(["-map", "0"])

@@ -7515,6 +7515,14 @@
     "fra": "Remux HDR10, base seule",
     "eng": "HDR10 remux, base layer only"
   },
+  "Préparation Dolby Vision P7 par Muxiveo avant le muxage : BL et EL de la playlist démuxées, vérifiées image par image, réunies par dovi_tool mux (BL+EL+RPU).": {
+    "fra": "Préparation Dolby Vision P7 par Muxiveo avant le muxage : BL et EL de la playlist démuxées, vérifiées image par image, réunies par dovi_tool mux (BL+EL+RPU).",
+    "eng": "Dolby Vision P7 preparation by Muxiveo before muxing: the playlist BL and EL are demuxed, checked frame by frame and joined by dovi_tool mux (BL+EL+RPU)."
+  },
+  "Vidéo P7 lue dans {path}, créée au lancement ; son départ (-itsoffset) est mesuré à ce moment.": {
+    "fra": "Vidéo P7 lue dans {path}, créée au lancement ; son départ (-itsoffset) est mesuré à ce moment.",
+    "eng": "P7 video read from {path}, created at launch; its start (-itsoffset) is measured then."
+  },
   "HDR10 (base seule)": {
     "fra": "HDR10 (base seule)",
     "eng": "HDR10 (base layer only)"

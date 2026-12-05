@@ -684,6 +684,7 @@ def run_native_remux(
                     cmd = build_canonicalization_command(
                         source, target, ffmpeg_bin,
                         selected_streams=sorted(index_map),
+                        input_offset_s=run_config.canonical_input_offsets.get(source.path, 0.0),
                     )
                     _run_external(cmd, f"Canonicalisation impossible pour {source.path.name}")
                     replacements[source.file_index] = target
