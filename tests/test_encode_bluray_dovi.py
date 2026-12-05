@@ -36,7 +36,7 @@ def bluray_encode(tmp_path, monkeypatch):
         video=VideoEncodeSettings(codec="copy", stream_index=3),
         audio_tracks=[AudioTrackSettings(2, source_path=source)],
         track_time_offsets=[TrackOffset("video", source, 3, 125), TrackOffset("audio", source, 2, 250)],
-        keep_chapters=False, copy_subtitles=False,
+        keep_chapters=False, copy_subtitles=False, mux_backend="auto",
     )
     return workflow, config, detect, prepare
 
@@ -205,6 +205,10 @@ def test_p7_and_base_only_clones_keep_the_video_delay(bluray_encode):
     workflow, config, _, prepare = bluray_encode
     base_only = replace(config.video, bluray_base_only=True)
     config = replace(config, video_tracks=[config.video, base_only])
+    # Copies multi-pistes d'une playlist : muxage FFmpeg en Auto, P7 refusée (voir le test suivant).
+    with pytest.raises(EncodeError, match="muxage natif requis"):
+        workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    config = replace(config, mux_backend="native")
     actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
     assert actual.video_tracks[1] is base_only
     assert actual.track_time_offsets == [
@@ -248,3 +252,13 @@ def test_p7_encode_checks_the_origin_of_every_playlist_track_it_reads(bluray_enc
     with pytest.raises(EncodeError, match="base seule"):
         workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
     prepare.assert_not_called()
+
+
+def test_p7_encode_is_refused_before_demuxing_without_native_muxing(bluray_encode):
+    workflow, config, _, prepare = bluray_encode
+    for refused in (replace(config, mux_backend="ffmpeg"), replace(config, output=config.output.with_suffix(".mp4"))):
+        with pytest.raises(EncodeError, match="muxage natif requis"):
+            workflow._prepare_bluray_dolby_vision(refused, config.work_dir, None)
+    prepare.assert_not_called()
+    workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)  # Auto, sortie .mkv : natif
+    prepare.assert_called_once()

@@ -3536,6 +3536,24 @@ class EncodeWorkflow(QObject):
                         if stream.get("codec_type") == "subtitle" and isinstance(index := stream.get("index"), int)]
         return streams
 
+    def _require_native_mux_for_p7(self, config: EncodeConfig, work_dir: Path) -> None:
+        """Refus avant tout démuxage si le muxage final d'une vidéo P7 Blu-ray ne serait pas natif.
+
+        Décision prise sur la configuration prévue : vidéos des playlists lues dans une P7 Matroska.
+        """
+        from core.bluray import is_bluray_playlist
+        from core.workflows.remux_bluray_dovi import P7_NATIVE_MUX_REQUIRED
+
+        planned = [
+            dataclasses.replace(video, source_path=work_dir / "bluray-dovi" / "p7.mkv", stream_index=0)
+            if self._needs_bluray_layers(video) and is_bluray_playlist(self._video_source_from_settings(config, video))
+            else video
+            for video in self._video_tracks(config)
+        ]
+        planned_config = dataclasses.replace(config, video=planned[0], video_tracks=planned) if planned else config
+        if self.select_mux_backend(planned_config).selected != "native":
+            raise EncodeError(P7_NATIVE_MUX_REQUIRED)
+
     def _prepare_bluray_dolby_vision(
         self, config: EncodeConfig, work_dir: Path, signals: TaskSignals | None,
     ) -> EncodeConfig:
@@ -3579,6 +3597,8 @@ class EncodeWorkflow(QObject):
                 unchanged_inputs.add((source, stream_index))
                 resolved.append(video)
                 continue
+            if not artifacts:
+                self._require_native_mux_for_p7(config, work_dir)
             if source not in artifacts:
                 kind = f"P7 {pair.el_type}" if pair.el_type else "P7"
                 self.log_message.emit("INFO", f"Préparation Dolby Vision {kind} : {source.name}")

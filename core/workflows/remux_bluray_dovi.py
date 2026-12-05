@@ -39,6 +39,11 @@ def validate_bluray_dovi_output(path: Path, video_positions: tuple[int, ...]) ->
             raise RemuxError(f"Signalisation Dolby Vision P7 absente de la piste vidéo #{index + 1}.")
 
 
+#: Vidéo P7 lue à part : seul le muxage natif relit les autres pistes de la playlist en une passe (audio et
+#: sous-titres à leur place relative) ; le muxage FFmpeg les traite en pistes étrangères extraites séparément.
+P7_NATIVE_MUX_REQUIRED = ("Dolby Vision Blu-ray P7 : muxage natif requis (backend Auto ou natif, sortie .mkv) ; "
+                          "sinon choisissez « Remux HDR10, base seule ».")
+
 #: Dossier des vidéos P7 dans les aperçus : créé au lancement seulement.
 PLANNED_WORK_DIR = Path("<dossier de travail>")
 

@@ -418,3 +418,21 @@ def test_native_preview_canonicalizes_the_playlist_without_the_base_layer(tmp_pa
     maps = [canonicalization[index + 1] for index, arg in enumerate(canonicalization) if arg == "-map"]
     assert maps == ["0:2"]  # BL lue dans la P7 préparée, jamais recopiée de la playlist
     assert execution["bluray_dovi_video_positions"] == [0]
+
+
+@pytest.mark.parametrize("backend,refused", [("ffmpeg", True), ("auto", False)])
+def test_p7_remux_requires_native_muxing(tmp_path, backend, refused):
+    from core.workflows.remux import RemuxWorkflow
+
+    source = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
+    source.parent.mkdir(parents=True)
+    source.touch()
+    base = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
+    audio = TrackEntry(2, "audio", "TRUEHD", "", "", "")
+    config = RemuxConfig([SourceInput(source, 0, [base, audio])], tmp_path / "out.mkv",
+                         [(0, 0, base.entry_id), (0, 2, audio.entry_id)], mux_backend=backend)
+    errors = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(config)
+    assert (remux_bluray_dovi.P7_NATIVE_MUX_REQUIRED in errors) == refused
+    base.bluray_base_only = True  # base seule : aucun couple à réunir, tout backend admis
+    assert remux_bluray_dovi.P7_NATIVE_MUX_REQUIRED not in RemuxWorkflow(
+        ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(config)

@@ -233,13 +233,19 @@ class RemuxWorkflow(QObject):
         )
 
     def validate(self, config: RemuxConfig, *, plan: MuxExecutionPlan | None = None) -> list[str]:
-        return _validate_remux_config(
+        from core.workflows.remux_bluray_dovi import P7_NATIVE_MUX_REQUIRED, bluray_dovi_video_positions
+
+        plan = plan if plan is not None else self.compile_plan(config)
+        errors = _validate_remux_config(
             config,
             track_order_parts=self._track_order_parts,
             dir_writable=self._is_dir_writable,
-            plan=plan if plan is not None else self.compile_plan(config),
+            plan=plan,
             tool_paths={"ffmpeg": self._ffmpeg, "ffprobe": self._ffprobe, "dovi_tool": self._dovi_tool},
         )
+        if plan.selected_backend != "native" and bluray_dovi_video_positions(config):
+            errors.append(P7_NATIVE_MUX_REQUIRED)
+        return errors
 
     @staticmethod
     def _is_dir_writable(path: Path) -> bool:
