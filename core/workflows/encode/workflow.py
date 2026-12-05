@@ -3541,7 +3541,12 @@ class EncodeWorkflow(QObject):
         streams = [int(audio.stream_index) for audio in config.audio_tracks
                    if Path(audio.source_path or config.source) == playlist]
         streams += [int(index) for path, index in config.subtitle_tracks if Path(path) == playlist]
-        if config.copy_subtitles and not config.subtitle_tracks and Path(config.source) == playlist:
+        # Copie générique des sous-titres : TOUTES les sources du layout (vidéo, audio…), pas seulement la source
+        # principale — mêmes sources que la résolution du plan.
+        from core.workflows.encode.planning.sources import resolve_source_layout
+
+        swept = {Path(source) for source in resolve_source_layout(config).sources}
+        if config.copy_subtitles and not config.subtitle_tracks and playlist in swept:
             payload = self._hdr_metadata_service.ffprobe_streams_payload(playlist) or {}
             streams += [index for stream in self._ffprobe_stream_dicts(payload)
                         if stream.get("codec_type") == "subtitle" and isinstance(index := stream.get("index"), int)]

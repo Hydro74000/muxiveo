@@ -331,3 +331,20 @@ def test_encode_timeline_sync_uses_the_configured_ffprobe(tmp_path, monkeypatch,
         work_dir=tmp_path, plan=plan,
     )
     assert captured.get("ffprobe_bin") == configured
+
+
+def test_implicit_subtitle_copy_from_the_playlist_is_checked_even_when_another_file_is_the_main_source(
+        bluray_encode, monkeypatch, tmp_path):
+    workflow, config, _, _ = bluray_encode
+    playlist = config.source
+    main = tmp_path / "main.mkv"
+    main.touch()
+    monkeypatch.setattr(workflow._hdr_metadata_service, "ffprobe_streams_payload", lambda _source, **_k: {
+        "format": {"start_time": "0"},
+        "streams": [{"index": 3, "codec_type": "video"}, {"index": 2, "codec_type": "audio"},
+                    {"index": 6, "codec_type": "subtitle"}, {"index": 7, "codec_type": "subtitle"}],
+    })
+    # Source principale MKV ; vidéo P7 et audio lus dans la playlist ; sous-titres copiés sans sélection.
+    video = replace(config.video, source_path=playlist)
+    config = replace(config, source=main, video=video, video_tracks=[video], copy_subtitles=True, subtitle_tracks=[])
+    assert workflow._playlist_streams(config, playlist) == [2, 6, 7]
