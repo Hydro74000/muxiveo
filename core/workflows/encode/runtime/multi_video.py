@@ -162,6 +162,8 @@ class MultiVideoPipelineRunner:
                 return replace(result, path=destination), [destination]
             except FelError as exc:
                 self._callbacks.check_cancelled(signals)
+                if spec.video.bluray_dovi_el_type == "FEL":
+                    raise
                 signals.progress.emit(f"[WARN] Piste vidéo {spec.order+1} : {exc} ; reprise complète sur le BL.")
         fallback = fallback_video(spec.video)
         if generates_hdr10plus(fallback) and fallback.generated_hdr10plus_json is None:

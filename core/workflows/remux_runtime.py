@@ -81,6 +81,7 @@ class RemuxRuntimeRunnerCallbacks:
     sync_advanced_audio_rewrite_enabled: Callable[[], bool] = lambda: False
     sync_rewrite_audio_bitrates: Callable[[], dict[str, int]] = lambda: {}
     validation_override: ValidationOverride | None = None
+    dovi_tool_bin: str = "dovi_tool"
 
 
 class RemuxRuntimeRunner:
@@ -129,9 +130,24 @@ class RemuxRuntimeRunner:
                     process_dir=process_work_dir,
                 )
                 run_config = replace(config, extra_attachments=relocated_attachments)
+                from core.workflows.remux_bluray_dovi import (
+                    bluray_dovi_video_positions, prepare_remux_bluray_dovi, validate_bluray_dovi_output,
+                )
+                from core.workflows.remux_plan import plan_remux
+
+                dovi_positions = bluray_dovi_video_positions(run_config)
+                if dovi_positions:
+                    cb.log("INFO", "Préparation des couches Dolby Vision Blu-ray.")
+                    run_config = prepare_remux_bluray_dovi(
+                        run_config, tmp_dir, ffmpeg=cb.ffmpeg_bin, ffprobe=cb.ffprobe_bin,
+                        dovi_tool=cb.dovi_tool_bin,
+                        run=lambda command, label: cb.run_cmd(command, cwd, label, signals.progress.emit, signals),
+                        cancelled=signals._cancel_event.is_set,
+                    )
+                    plan = plan_remux(run_config, ffmpeg_bin=cb.ffmpeg_bin, ffprobe_bin=cb.ffprobe_bin)
+                    output_contract = plan.output_contract
                 if config.sync_mode == "physical":
                     from core.workflows.physical_sync import prepare_physical
-                    from core.workflows.remux_plan import plan_remux
                     run_config = prepare_physical(
                         run_config,
                         tmp_dir,
@@ -426,6 +442,7 @@ class RemuxRuntimeRunner:
                     cb.log("WARN", message)
                 if signals._cancel_event.is_set():
                     raise TaskCancelledError()
+                validate_bluray_dovi_output(candidate, dovi_positions)
                 publish_candidate(candidate, run_config.output)
                 # Un échec NFO après commit ne transforme plus un média valide
                 # en workflow échoué.

@@ -489,6 +489,13 @@ def build_remux_config(
                                                  cache=context.cache, cancel_event=context.cancel_event)
     strict_selectors = str(job.get("kind") or "") == "exact-job"
     relaxed_selectors = bool(job.get("_relaxed_selectors"))
+    if isinstance(job.get("track_order"), list):
+        # An explicit legacy order can still refer to the physical EL.
+        for source, info in zip(sources, infos):
+            if pair := getattr(info, "bluray_dolby_vision", None):
+                for entry in source.tracks:
+                    if entry.mkv_tid == pair.enhancement_index:
+                        entry.enabled = True
     apply_audio_variants(
         job,
         sources,
@@ -576,6 +583,24 @@ def build_remux_config(
         strict_selectors=strict_selectors,
         relaxed_selectors=relaxed_selectors,
     )
+    for source, info in zip(sources, infos):
+        pair = getattr(info, "bluray_dolby_vision", None)
+        if pair is None:
+            continue
+        selected = {stream for index, stream, _ in final_track_order if index == source.file_index}
+        if pair.enhancement_index in selected and pair.base_index not in selected:
+            raise JobError("Couche Dolby Vision sélectionnée sans sa base vidéo.", EXIT_VALIDATION)
+        if pair.base_index in selected:
+            for entry in source.tracks:
+                if entry.mkv_tid == pair.base_index and entry.bluray_base_only is None:
+                    entry.bluray_base_only = (
+                        isinstance(job.get("track_order"), list) and pair.enhancement_index not in selected
+                    )
+        final_track_order = [
+            item for item in final_track_order
+            if item[:2] != (source.file_index, pair.enhancement_index)
+        ]
+        source.tracks = [entry for entry in source.tracks if entry.mkv_tid != pair.enhancement_index]
     if options.auto_forced_subs:
         from core.workflows.subtitle_heuristics import forced_first
         final_track_order = forced_first(final_track_order, sources)

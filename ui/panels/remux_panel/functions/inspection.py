@@ -68,6 +68,8 @@ def inspect_file(panel: "RemuxPanel", file_id: str, path: Path) -> None:
             mediainfo_bin=panel._config.tool_mediainfo,
             verbose_output=lambda line: panel.tool_output.emit("inspector", line),
             cancel_event=getattr(panel, "_probe_cancel", None),
+            ffmpeg_bin=getattr(panel._config, "tool_ffmpeg", "ffmpeg"),
+            dovi_tool_bin=getattr(panel._config, "tool_dovi_tool", "dovi_tool"),
         )
         info = inspector.inspect(path)
         if not getattr(panel, "_closing", False):
@@ -94,6 +96,8 @@ def apply_inspection(panel: "RemuxPanel", file_id: str, info: FileInfo) -> None:
 
     sf.info = info
     sf.tracks = tracks_from_file_info(info, file_id=file_id)
+    if pair := info.bluray_dolby_vision:
+        sf.tracks = [track for track in sf.tracks if track.mkv_tid != pair.enhancement_index]
 
     panel._file_list.update_file(sf)
 
@@ -111,7 +115,7 @@ def apply_inspection(panel: "RemuxPanel", file_id: str, info: FileInfo) -> None:
         translate_text(
             "{name} chargé — {video}V  {audio}A  {subtitle}S{att}{tag}{chap}",
             name=info.path.name,
-            video=len(info.video_tracks),
+            video=sum(track.is_video for track in sf.tracks),
             audio=len(info.audio_tracks),
             subtitle=len(info.subtitle_tracks),
             att=att_str,

@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from core.bluray import ffmpeg_input_args, is_bluray_playlist
 from core.matroska.reader import strict_demuxer_reads_tracks
 from core.subprocess_utils import ProbeCancelledError, run_probe, subprocess_text_kwargs
 from core.video_sampling import probe_video_duration, video_sample_times
@@ -263,7 +264,10 @@ class DoviProfileDetector:
             raw_source="ffprobe",
         )
 
-    def detect_from_dovi_tool(self, source: Path, *, stream_index: int | None = None) -> DoviDetectionResult:
+    def detect_from_dovi_tool(
+        self, source: Path, *, stream_index: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> DoviDetectionResult:
         """
         Lance ``dovi_tool info -i <RPU>`` après extraction du RPU et parse
         la sortie. ``dovi_tool info`` n'accepte qu'un fichier RPU binaire :
@@ -278,6 +282,25 @@ class DoviProfileDetector:
         try:
             # MKV dont Tracks échappe au premier SeekHead : lu par le pipe FFmpeg ci-dessous.
             direct = ext != ".mkv" or strict_demuxer_reads_tracks(source)
+            if is_bluray_playlist(source):
+                sample = rpu_dir / "sample.hevc"
+                mapping = "0:v:0" if stream_index is None else f"0:{int(stream_index)}"
+                try:
+                    for command in (
+                        [self._ffmpeg, "-nostdin", "-v", "error", *ffmpeg_input_args(source),
+                         "-map", mapping, "-c:v", "copy", "-frames:v", "100", "-fs", "33554432",
+                         "-f", "hevc", str(sample)],
+                        [self._dovi_tool, "extract-rpu", "-i", str(sample), "-o", str(rpu_bin)],
+                        [self._dovi_tool, "info", "-i", str(rpu_bin), "--summary"],
+                    ):
+                        result = run_probe(command, timeout=15, cancel_event=cancel_event)
+                        if result.returncode:
+                            return self.parse_dovi_tool_output("")
+                    return self.parse_dovi_tool_output((result.stdout or "") + (result.stderr or ""))
+                except subprocess.TimeoutExpired:
+                    return self.parse_dovi_tool_output("")
+                finally:
+                    sample.unlink(missing_ok=True)
             if stream_index is None and direct and ext in {".mkv", ".hevc", ".h265", ".265", ".x265"}:
                 # dovi_tool / FFmpeg configurés, arguments séparés, sans shell.
                 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit

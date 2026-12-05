@@ -28,6 +28,7 @@ def remux_workflow(config: AppConfig, options: CommonOptions) -> RemuxWorkflow:
     return RemuxWorkflow(
         ffmpeg_bin=str(options.ffmpeg or config.tool_ffmpeg),
         ffprobe_bin=str(options.ffprobe or config.tool_ffprobe),
+        dovi_tool_bin=str(config.tool_dovi_tool),
         ffmpeg_threads=options.threads if options.threads is not None else config.ffmpeg_threads,
         writing_application=str(options.writing_application or ""),
         generate_nfo=config.generate_nfo if options.nfo is None else bool(options.nfo),

@@ -116,8 +116,9 @@ def _validate_track_edit(errors: list[str], path: str, value: Any) -> None:
         if key in value:
             _expect(errors, f"{path}.{key}", value[key], "integer", _is_int)
     _validate_track_sync_fields(errors, path, value)
-    if "remove_closed_captions" in value:
-        _expect(errors, f"{path}.remove_closed_captions", value["remove_closed_captions"], "bool", _is_bool)
+    for key in ("remove_closed_captions", "bluray_base_only"):
+        if key in value:
+            _expect(errors, f"{path}.{key}", value[key], "bool", _is_bool)
     if "enabled" in value:
         _expect(errors, f"{path}.enabled", value["enabled"], "bool", _is_bool)
     for key in ("language", "title"):

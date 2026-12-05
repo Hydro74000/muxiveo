@@ -421,6 +421,7 @@ class VideoEncodeSettings:
     # reconstruite (plugin ≥ 0.3.0, MaxCLL/MaxFALL exacts) ; « source » : celui de la source (BL).
     fel_hdr10plus: str = "recompute"
     fel_context: FelExecution | None = field(default=None, repr=False, compare=False)
+    bluray_dovi_el_type: str | None = field(default=None, repr=False, compare=False)
     # Restauration en HDR10 : statistiques de l'image restaurée écrites par le moteur (MaxCLL/MaxFALL exacts).
     restore_statistics: Path | None = field(default=None, repr=False, compare=False)
     # Trames lues mesurées avant la Restauration, et MaxCLL,MaxFALL de la source : conservés si la Restauration ne

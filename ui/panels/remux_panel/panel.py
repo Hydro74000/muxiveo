@@ -349,6 +349,7 @@ class RemuxPanel(QWidget):
         workflow = RemuxWorkflow(
             ffmpeg_bin=self._config.tool_ffmpeg,
             ffprobe_bin=self._config.tool_ffprobe,
+            dovi_tool_bin=self._config.tool_dovi_tool,
             ffmpeg_threads=self._config.ffmpeg_threads,
             writing_application=self._writing_application,
             generate_nfo=self._config.generate_nfo,

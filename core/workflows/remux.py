@@ -108,10 +108,12 @@ class RemuxWorkflow(QObject):
         aac_bitrate_per_channel_kbps: int = 96,
         eac3_bitrate_per_channel_kbps: int = 96,
         regenerate_statistics: bool = True,
+        dovi_tool_bin: str = "dovi_tool",
     ) -> None:
         super().__init__(parent)
         self._ffmpeg = ffmpeg_bin
         self._ffprobe = ffprobe_bin
+        self._dovi_tool = dovi_tool_bin
         self._ffmpeg_threads = _normalize_ffmpeg_thread_count(ffmpeg_threads)
         self._generate_nfo = generate_nfo
         self._clean_nfo = True
@@ -274,7 +276,15 @@ class RemuxWorkflow(QObject):
         )
 
     def preview_command(self, config: RemuxConfig) -> str:
+        from core.workflows.remux_bluray_dovi import bluray_dovi_video_positions
+
         reference = _preview_remux_command_helper(config, build_command=self.build_command)
+        if bluray_dovi_video_positions(config):
+            reference = "\n".join((
+                preview_comment("Préparation Dolby Vision P7 : reconstitution BL+EL+RPU avant le muxage."),
+                preview_comment("Référence du mapping de la playlist avant préparation :"),
+                reference,
+            ))
         report = self.backend_report(config)
         if report["selected_backend"] == "ffmpeg":
             return reference
@@ -296,7 +306,11 @@ class RemuxWorkflow(QObject):
         return mux_backend_report_from_plan(self.compile_plan(config))
 
     def execution_preview(self, config: RemuxConfig) -> dict[str, object]:
+        from core.workflows.remux_bluray_dovi import bluray_dovi_video_positions
+
         report = self.backend_report(config)
+        if positions := bluray_dovi_video_positions(config):
+            report["bluray_dovi_video_positions"] = list(positions)
         if report["selected_backend"] == "ffmpeg":
             return {
                 **report,
@@ -366,6 +380,7 @@ class RemuxWorkflow(QObject):
             finalize=self._write_nfo, plan=plan,
             validation_override=self._validation_override,
             sync_rewrite=self.sync_rewrite_settings(),
+            dovi_tool_bin=self._dovi_tool,
         )
         ffmpeg_backend = FfmpegRemuxBackend(
             execute_callback=lambda item: self._run_ffmpeg(item, plan),
@@ -419,6 +434,7 @@ class RemuxWorkflow(QObject):
                 sync_advanced_audio_rewrite_enabled=lambda: self._sync_advanced_audio_rewrite_enabled,
                 sync_rewrite_audio_bitrates=lambda: dict(self._sync_rewrite_audio_bitrates),
                 validation_override=self._validation_override,
+                dovi_tool_bin=self._dovi_tool,
             )
         ).run(config, plan)
 

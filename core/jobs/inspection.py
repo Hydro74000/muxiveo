@@ -58,6 +58,8 @@ def inspect_sources(
         mediainfo_bin=str(mediainfo),
         verbose_output=(lambda line: logger.emit("debug", line)) if options.verbose else None,
         cancel_event=cancel_event,
+        ffmpeg_bin=str(options.ffmpeg or getattr(config, "tool_ffmpeg", "ffmpeg")),
+        dovi_tool_bin=str(getattr(config, "tool_dovi_tool", "dovi_tool")),
     )
     source_items = source_path_items(job, cli_inputs)
     sources: list[SourceInput] = []

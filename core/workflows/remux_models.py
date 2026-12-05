@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
+from core.bluray_dovi import BluRayDolbyVision
 from core.inspector import AttachmentInfo, FileInfo, HDRType, VideoTrack
 
 
@@ -107,6 +108,8 @@ class TrackEntry:
     #: (``orig_*``) de la piste, lues dans le fichier. "" = valeur physique vide (aucun repli).
     file_language: str | None = field(default=None, repr=False)
     file_title: str | None = field(default=None, repr=False)
+    bluray_dolby_vision: BluRayDolbyVision | None = field(default=None, repr=False)
+    bluray_base_only: bool | None = None
 
     @property
     def physical_language(self) -> str:
@@ -185,6 +188,7 @@ class TrackEntry:
             for p in (
                 "NEW" if self.is_new else "",
                 self.display_info,
+                "HDR10 (base seule)" if self.bluray_base_only else "",
                 self.flags_label,
                 self.time_shift_label,
                 self.cuts_label,
@@ -418,6 +422,7 @@ def tracks_from_file_info(info: FileInfo, file_id: str = "") -> list[TrackEntry]
             orig_flag_commentary       = bool(disp.get("comment",          0)),
         )
 
+    pair = getattr(info, "bluray_dolby_vision", None)
     for v in info.video_tracks:
         entries.append(TrackEntry(
             mkv_tid=v.index,
@@ -431,8 +436,11 @@ def tracks_from_file_info(info: FileInfo, file_id: str = "") -> list[TrackEntry]
             orig_title=v.title or "",
             file_id=file_id,
             frame_rate=v.frame_rate or "",
+            bluray_dolby_vision=pair if pair is not None and pair.base_index == v.index else None,
             **_flags_from_disp(v.raw, v.index),
         ))
+        if pair is not None and pair.enhancement_index == v.index:
+            entries[-1].enabled = False
 
     for a in info.audio_tracks:
         parts = [a.channels_label]

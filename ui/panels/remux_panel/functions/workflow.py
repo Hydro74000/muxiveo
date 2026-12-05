@@ -534,6 +534,7 @@ def load(panel, path):
             inspector = FileInspector(
                 ffprobe_bin=str(panel._config.tool_ffprobe), mediainfo_bin=str(panel._config.tool_mediainfo),
                 cancel_event=getattr(panel, "_probe_cancel", None),
+                ffmpeg_bin=str(panel._config.tool_ffmpeg), dovi_tool_bin=str(panel._config.tool_dovi_tool),
             )
             infos = [inspector.inspect(s.path) for s in config.sources]
             session = job.get("_muxiveo_session")

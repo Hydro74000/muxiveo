@@ -37,6 +37,8 @@ from core.bluray import (
     is_bluray_playlist,
     title_for_playlist,
 )
+from core.bluray_dovi import BluRayDolbyVision, detect_bluray_dolby_vision
+from core.dovi_profile_detector import DoviProfileDetector
 from core.frame_count import frame_count_is_plausible, stream_duration_s, stream_fps
 from core.lang_tags import Rfc5646LanguageTags
 from core.matroska.reader import MatroskaReader
@@ -338,6 +340,7 @@ class FileInfo:
     source_label: str               = ""     # libellé source synthétique (ex. 00418.mpls)
     bluray_playlist_id: int | None  = None
     bluray_segments: list[str]      = field(default_factory=list)
+    bluray_dolby_vision: BluRayDolbyVision | None = None
     mediainfo_json: dict[str, Any] | None = field(default=None, repr=False)
     #: JSON ffprobe complet de l'inspection (-show_streams/-show_format/-show_chapters),
     #: réutilisé par les workflows pour ne pas relancer ffprobe.
@@ -457,6 +460,8 @@ class FileInspector:
         *,
         cancel_event: threading.Event | None = None,
         probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+        ffmpeg_bin: str = "ffmpeg",
+        dovi_tool_bin: str = "dovi_tool",
     ) -> None:
         self._ffprobe   = ffprobe_bin
         self._mediainfo = mediainfo_bin
@@ -465,11 +470,13 @@ class FileInspector:
         # retient ni l'inspection, ni l'aperçu, ni la fermeture.
         self._cancel_event = cancel_event
         self._probe_timeout_s = float(probe_timeout_s)
+        self._ffmpeg_bin = ffmpeg_bin
+        self._dovi_tool_bin = dovi_tool_bin
 
     @property
-    def tool_signature(self) -> tuple[str, str]:
+    def tool_signature(self) -> tuple[str, str, str, str]:
         """Outils dont dépend le résultat d'une inspection (clé de cache)."""
-        return str(self._ffprobe), str(self._mediainfo)
+        return str(self._ffprobe), str(self._mediainfo), str(self._ffmpeg_bin), str(self._dovi_tool_bin)
 
     def _probe(self, cmd: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess:
         """Lance une sonde ; ``InspectionCancelled`` remonte telle quelle."""
@@ -629,6 +636,31 @@ class FileInspector:
         if info.primary_video:
             info.hdr_type = self._detect_hdr_from_raw(path, raw, mi_video=mi_video)
             info.primary_video.hdr_type = info.hdr_type
+        if bluray_title is not None and len(info.video_tracks) > 1:
+            detector = DoviProfileDetector(
+                ffmpeg_bin=str(self._ffmpeg_bin), dovi_tool_bin=str(self._dovi_tool_bin),
+            )
+            try:
+                pair = detect_bluray_dolby_vision(
+                    path, [video.raw for video in info.video_tracks], detector,
+                    ffprobe=str(self._ffprobe),
+                    cancel_event=self._cancel_event,
+                )
+            except ProbeCancelledError as exc:
+                raise InspectionCancelled(path, "inspection annulée") from exc
+            if pair is not None:
+                info.bluray_dolby_vision = pair
+                base = next(video for video in info.video_tracks if video.index == pair.base_index)
+                base.dovi_profile = 7
+                base.dovi_compat_id = None
+                base.dovi_el_type = pair.el_type
+                base.hdr_type = (
+                    HDRType.DOLBY_VISION_HDR10PLUS
+                    if base.hdr_type in (HDRType.HDR10PLUS, HDRType.DOLBY_VISION_HDR10PLUS)
+                    else HDRType.DOLBY_VISION
+                )
+                if base is info.primary_video:
+                    info.hdr_type = base.hdr_type
 
         self._detect_closed_captions(info)
 

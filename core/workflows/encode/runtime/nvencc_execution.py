@@ -1065,7 +1065,7 @@ class NvenccDirectOutputRunner:
                 original = cb.primary_video_settings(config)
                 if signals._cancel_event.is_set():
                     signals.cancelled.emit()
-                elif original.fel_context is None:
+                elif original.fel_context is None or original.bluray_dovi_el_type == "FEL":
                     signals.failed.emit(str(exc), exc)
                 else:
                     if live_sync_session is not None:

@@ -1264,6 +1264,11 @@ class _TrackTable(QTableWidget):
         if entry.track_type == "video":
             menu = QMenu(self)
             action_hdr = menu.addAction(translate_text("Inspecter le HDR…"))
+            action_base = None
+            if entry.bluray_dolby_vision is not None:
+                action_base = menu.addAction(translate_text("Remux HDR10, base seule"))
+                action_base.setCheckable(True)
+                action_base.setChecked(bool(entry.bluray_base_only))
             extract_menu = menu.addMenu(translate_text("Extraire"))
             layer_actions = {extract_menu.addAction(translate_text("Flux vidéo…")): "stream"}
             for layer, label in self._extract_layers(entry):
@@ -1271,6 +1276,10 @@ class _TrackTable(QTableWidget):
             chosen = menu.exec(self.viewport().mapToGlobal(pos))
             if chosen is action_hdr:
                 self.hdr_inspect_requested.emit(entry)
+            elif action_base is not None and chosen is action_base:
+                entry.bluray_base_only = action_base.isChecked()
+                self.refresh_entry_info(entry.entry_id)
+                self.order_changed.emit()
             elif chosen in layer_actions:
                 self.extract_requested.emit(entry, layer_actions[chosen])
         elif entry.track_type == "subtitle":

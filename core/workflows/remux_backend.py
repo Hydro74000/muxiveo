@@ -170,6 +170,7 @@ class NativeMatroskaBackend:
     name: str = "native"
     validation_override: ValidationOverride | None = None
     sync_rewrite: SyncRewriteSettings | None = None
+    dovi_tool_bin: str = "dovi_tool"
 
     def validate(self, config: RemuxConfig) -> tuple[str, ...]:
         return native_capability_reasons(config)
@@ -189,6 +190,7 @@ class NativeMatroskaBackend:
             finalize=self.finalize, plan=self.plan,
             validation_override=self.validation_override,
             sync_rewrite=self.sync_rewrite,
+            dovi_tool_bin=self.dovi_tool_bin,
         )
 
 
@@ -446,6 +448,7 @@ def run_native_remux(
     plan: MuxExecutionPlan | None = None,
     validation_override: ValidationOverride | None = None,
     sync_rewrite: SyncRewriteSettings | None = None,
+    dovi_tool_bin: str = "dovi_tool",
 ) -> TaskSignals:
     """Runner natif : mêmes signaux ``TaskSignals`` que le runner FFmpeg.
 
@@ -516,7 +519,19 @@ def run_native_remux(
                 process_dir=process_work_dir,
             )
             runtime_config = replace(config, extra_attachments=relocated_attachments)
+            from core.workflows.remux_bluray_dovi import (
+                bluray_dovi_video_positions, prepare_remux_bluray_dovi, validate_bluray_dovi_output,
+            )
+
+            dovi_positions = bluray_dovi_video_positions(runtime_config)
             prepared_config = runtime_config
+            if dovi_positions:
+                log("INFO", "Préparation des couches Dolby Vision Blu-ray.")
+                prepared_config = prepare_remux_bluray_dovi(
+                    runtime_config, process_work_dir, ffmpeg=ffmpeg_bin, ffprobe=ffprobe_bin,
+                    dovi_tool=dovi_tool_bin, run=_run_external, cancelled=signals._cancel_event.is_set,
+                    native=True,
+                )
             empty_count = [0]
 
             def _empty_subtitle(mapped) -> Path:
@@ -548,7 +563,7 @@ def run_native_remux(
             if config.sync_mode == "physical":
                 from core.workflows.physical_sync import prepare_physical
                 prepared_config = prepare_physical(
-                    runtime_config, _ensure_canonical_root(), ffmpeg_bin, _run_external, log=log,
+                    prepared_config, _ensure_canonical_root(), ffmpeg_bin, _run_external, log=log,
                     ffprobe=ffprobe_bin, cancel_cb=signals._cancel_event.is_set,
                     # Assemblage natif : un Matroska est lu avec ses horodatages bruts.
                     restore_matroska_origin=True, empty_subtitle_artifact=_empty_subtitle,
@@ -802,6 +817,7 @@ def run_native_remux(
                 log("INFO", "Retrait ciblé des sous-titres embarqués EIA-608/708 (sans réencodage)")
 
             def validate_partial(path: Path, packet_validation: MatroskaPacketValidation) -> None:
+                validate_bluray_dovi_output(path, dovi_positions)
                 errors = validate_matroska_output(
                     path, output_contract, packet_validation=packet_validation,
                 )

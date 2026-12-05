@@ -630,6 +630,8 @@ def resolve_track_selector(
 
 
 def apply_track_spec(track: TrackEntry, spec: Mapping[str, Any]) -> None:
+    if "bluray_base_only" in spec and track.bluray_dolby_vision is not None:
+        track.bluray_base_only = bool(spec["bluray_base_only"])
     if "remove_closed_captions" in spec:
         track.remove_closed_captions = bool(spec["remove_closed_captions"])
     if "enabled" in spec:
@@ -727,6 +729,8 @@ def remux_config_to_exact_job(
             payload["sync_calibration"] = track.sync_calibration
         if track.is_video and track.remove_closed_captions is not None:
             payload["remove_closed_captions"] = track.remove_closed_captions
+        if track.bluray_dolby_vision is not None:
+            payload["bluray_base_only"] = bool(track.bluray_base_only)
         if track.is_new:
             # Une variante a sa propre identité ; les métadonnées au moment
             # du clonage peuvent déjà avoir été modifiées par un profil.

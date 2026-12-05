@@ -97,6 +97,8 @@ def prepare_fel(
                              run_cmd=run, cleanup_paths=[], mode="0")
         kind = engine.classify(rpu, cancelled)
         if kind != "fel":
+            if video.bluray_dovi_el_type == "FEL":
+                raise FelError(f"Le RPU de la playlist n'est plus reconnu comme FEL ({kind}).")
             log("INFO", prefix + f"Reconstruction FEL sans effet ({kind}).")
             return replace(video, bake_dovi_fel=False)
         devices = engine.devices()
@@ -154,6 +156,8 @@ def prepare_fel(
     except (FelError, OSError, RuntimeError) as exc:
         if cancelled() or isinstance(exc, TaskCancelledError):
             raise TaskCancelledError() from exc
+        if video.bluray_dovi_el_type == "FEL":
+            raise FelError(f"{prefix}reconstruction FEL Blu-ray indisponible : {exc}") from exc
         log("WARN", prefix + f"Reconstruction indisponible ({exc}) : repli BL.")
         return replace(video, bake_dovi_fel=False, fel_context=None)
 

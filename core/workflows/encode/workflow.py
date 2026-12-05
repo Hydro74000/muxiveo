@@ -3197,11 +3197,14 @@ class EncodeWorkflow(QObject):
             if video.codec == "copy" and not normalize and not _generates_hdr10plus(video):
                 resolved.append(video)
                 continue
-            sub_profile = self._dovi_sub_profile(
-                self._video_source_from_settings(config, video),
-                self._video_stream_from_settings(video),
-                allow_tool_fallback=allow_tool_fallback,
-            )
+            if video.bluray_dovi_el_type in {"FEL", "MEL"}:
+                sub_profile = _sub_profile_from_value(f"p7_{video.bluray_dovi_el_type.lower()}")
+            else:
+                sub_profile = self._dovi_sub_profile(
+                    self._video_source_from_settings(config, video),
+                    self._video_stream_from_settings(video),
+                    allow_tool_fallback=allow_tool_fallback,
+                )
             value = sub_profile.value if sub_profile is not _DoviSubProfile.UNKNOWN else video.dovi_source_profile
             p5 = video.codec != "copy" and (
                 video.p5_to_hdr10 or _sub_profile_from_value(value) is _DoviSubProfile.P5
@@ -3382,6 +3385,56 @@ class EncodeWorkflow(QObject):
                 f"Conversion P5 native NVEncC écartée ({result.reason}) : conversion par FFmpeg (libplacebo).",
             )
 
+    def _prepare_bluray_dolby_vision(
+        self, config: EncodeConfig, work_dir: Path, signals: TaskSignals | None,
+    ) -> EncodeConfig:
+        from core.bluray import is_bluray_playlist
+        from core.bluray_dovi import detect_bluray_dolby_vision, prepare_bluray_dolby_vision
+
+        tracks = self._video_tracks(config)
+        resolved = []
+        pairs = {}
+        artifacts = {}
+        cancel_event = signals._cancel_event if signals is not None else None
+        dovi_tool = self._bins.get("dovi_tool") or "dovi_tool"
+        detector = _DoviProfileDetector(ffmpeg_bin=self._ffmpeg, dovi_tool_bin=dovi_tool)
+
+        def run(command, label):
+            self._check_cancelled(signals)
+            self._runner._run_cmd(command, cwd=work_dir, label=label, signals=signals)
+
+        for video in tracks:
+            source = self._video_source_from_settings(config, video)
+            needs_dovi = video.codec == "copy" or video.copy_dv or video.bake_dovi_fel
+            if not needs_dovi or not is_bluray_playlist(source):
+                resolved.append(video)
+                continue
+            if source not in pairs:
+                payload = self._ffprobe_streams_payload(source) or {}
+                pairs[source] = detect_bluray_dolby_vision(
+                    source, self._ffprobe_stream_dicts(payload), detector,
+                    ffprobe=self._ffprobe_path(), cancel_event=cancel_event,
+                )
+            pair = pairs[source]
+            if pair is None or pair.base_index != self._video_stream_from_settings(video):
+                resolved.append(video)
+                continue
+            if source not in artifacts:
+                self.log_message.emit("INFO", f"Préparation Dolby Vision P7 {pair.el_type} : {source.name}")
+                artifacts[source] = prepare_bluray_dolby_vision(
+                    source, pair, work_dir / f"bluray-dovi-{len(artifacts)}",
+                    ffmpeg=self._ffmpeg, dovi_tool=dovi_tool, run=run,
+                    cancelled=cancel_event.is_set if cancel_event is not None else None,
+                )
+            resolved.append(dataclasses.replace(
+                video, source_path=artifacts[source], stream_index=0,
+                dovi_source_profile=f"p7_{pair.el_type.lower()}",
+                bluray_dovi_el_type=pair.el_type,
+            ))
+        if not artifacts:
+            return config
+        return dataclasses.replace(config, video=resolved[0], video_tracks=resolved)
+
     def prepare_dovi_sources(
         self,
         config: EncodeConfig,
@@ -3400,6 +3453,7 @@ class EncodeWorkflow(QObject):
         HDR10 statique estimé) et complété des images qui n'en portent pas
         (``complete_rpu``, sans objet pour les aperçus image).
         """
+        config = self._prepare_bluray_dolby_vision(config, work_dir, signals)
         config = self.resolve_dovi_sources(config, allow_tool_fallback=True)
         primary = self._primary_video_settings(config)
         if primary.p5_to_hdr10 and _is_nvencc_codec_runtime(primary.codec):
