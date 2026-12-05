@@ -562,7 +562,8 @@ class MultiVideoPipelineRunner:
             local_cleanup.append(wrapped)
             if copy_video:
                 return PreparedVideoInput(
-                    input_args=self._copied_input_args(source, stream_index, wrapped, offset_ms),
+                    input_args=self._copied_input_args(source, stream_index, wrapped, offset_ms)
+                    if video.bluray_dovi_start_offset_s is None else self._bluray_copy_input_args(spec),
                     path=wrapped,
                     map_arg=f"{order}:v:0",
                 ), local_cleanup
@@ -570,7 +571,7 @@ class MultiVideoPipelineRunner:
                 input_args=[],
                 path=wrapped,
                 map_arg=f"{order}:v:0",
-                start_offset_s=self._intended_start_s(source, spec.stream_index, offset_ms),
+                start_offset_s=self._intended_start_s(spec),
             ), local_cleanup
 
         output_path = work_dir / f"video_{index}.mkv"
@@ -604,7 +605,7 @@ class MultiVideoPipelineRunner:
             input_args=[],
             path=output_path,
             map_arg=f"{order}:v:0",
-            start_offset_s=self._intended_start_s(source, spec.stream_index, offset_ms),
+            start_offset_s=self._intended_start_s(spec),
         ), local_cleanup
 
     def _copied_input_args(self, source: Path, stream_index: int, wrapped: Path, offset_ms: int) -> list[str]:
@@ -621,10 +622,22 @@ class MultiVideoPipelineRunner:
             return ["-itsoffset", f"{float(args[1]) + shift:.6f}", *args[2:]]
         return ["-itsoffset", f"{shift:.6f}", *args]
 
-    def _intended_start_s(self, source: Path, stream_index: int, offset_ms: int) -> float:
+    def _bluray_copy_input_args(self, spec: VideoTrackPrepSpec) -> list[str]:
+        start = spec.video.bluray_dovi_start_offset_s or 0.0
+        args = self._callbacks.offset_input_args(spec.offset_ms)
+        if not start:
+            return args
+        if args[:1] == ["-itsoffset"]:
+            return ["-itsoffset", f"{start + float(args[1]):.6f}", *args[2:]]
+        return ["-itsoffset", f"{start:.6f}", *args]
+
+    def _intended_start_s(self, spec: VideoTrackPrepSpec) -> float:
         """Départ voulu d'une piste réencodée : décalage du flux dans la source + retard positif."""
-        start = stream_start_offset((self._callbacks.bins.get("ffprobe") or ffprobe_beside(self._callbacks.ffmpeg_bin)), source, stream_index)
-        return round(start + max(0, offset_ms) / 1000.0, 6)
+        start = spec.video.bluray_dovi_start_offset_s
+        if start is None:
+            ffprobe = self._callbacks.bins.get("ffprobe") or ffprobe_beside(self._callbacks.ffmpeg_bin)
+            start = stream_start_offset(ffprobe, spec.source, spec.stream_index)
+        return round(start + max(0, spec.offset_ms) / 1000.0, 6)
 
     def run(
         self,
@@ -711,7 +724,7 @@ class MultiVideoPipelineRunner:
                     if spec.video.codec == "copy" and not generates_hdr10plus(spec.video):
                         order = spec.order
                         prepared_inputs[order] = PreparedVideoInput(
-                            input_args=cb.offset_input_args(spec.offset_ms),
+                            input_args=self._bluray_copy_input_args(spec),
                             path=spec.source,
                             map_arg=f"{order}:{spec.stream_index}",
                         )

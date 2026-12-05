@@ -12,7 +12,7 @@ import json
 import re
 import subprocess
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +86,10 @@ class SourceVideoContext:
     dovi_profile: str = ""
     master_display: str = ""
     max_cll: str = ""
+
+    def bluray_base_layer(self) -> SourceVideoContext:
+        hdr = HDRType.HDR10PLUS if self.hdr_type is HDRType.DOLBY_VISION_HDR10PLUS else HDRType.HDR10
+        return replace(self, hdr_type=hdr, dovi_profile="")
 
     @classmethod
     def from_file_info(cls, info: FileInfo, mkv_tid: int | None = None, *, master_display: str = "",
@@ -800,6 +804,7 @@ def video_settings_from_state(
     stream_index: int,
     source_path: Path | None,
     track_entry_id: str | None,
+    bluray_base_only: bool = False,
     env: EncoderEnvironment | None = None,
 ) -> VideoEncodeSettings:
     """Réglages d'encodage d'une piste d'après son état (HDR effectif selon la source et le codec)."""
@@ -818,6 +823,7 @@ def video_settings_from_state(
         stream_index=int(stream_index),
         source_path=source_path,
         track_entry_id=track_entry_id,
+        bluray_base_only=bluray_base_only,
         codec=codec,
         quality_mode=mode,
         rate_control=str(state.get("rate_control") or ""),
@@ -842,7 +848,10 @@ def video_settings_from_state(
         inject_hdr_meta=inject_hdr_meta,
         master_display=master_display,
         max_cll=max_cll,
-        bake_dovi_fel=bool(state["bake_dovi_fel"]) if isinstance(state.get("bake_dovi_fel"), bool) else None,
+        bake_dovi_fel=(
+            bool(state["bake_dovi_fel"])
+            if not bluray_base_only and isinstance(state.get("bake_dovi_fel"), bool) else None
+        ),
         fel_device=str(state.get("fel_device") or "auto"),
         fel_precision=str(state.get("fel_precision") or "exact"),
         fel_hdr10plus=str(state.get("fel_hdr10plus") or "recompute"),
@@ -855,7 +864,7 @@ def video_settings_from_state(
         copy_dv=copy_dv,
         copy_hdr10plus=copy_hdr10plus,
         generate_hdr10plus=generate_hdr10plus,
-        dovi_profile=str(state.get("dovi_profile") or "0"),
+        dovi_profile="0" if bluray_base_only else str(state.get("dovi_profile") or "0"),
         source_color_transfer=ctx.transfer,
         tonemap_to_sdr=tonemap,
         tonemap_algorithm=str(state.get("tonemap_algorithm") or "hable"),

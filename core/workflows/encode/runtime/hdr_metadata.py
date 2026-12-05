@@ -10,11 +10,12 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Callable, cast
 
 from core.bluray import ffprobe_input_args
 from core.inspector import frame_dynamic_hdr_flags
-from core.subprocess_utils import subprocess_text_kwargs
+from core.subprocess_utils import run_detection, subprocess_text_kwargs
 
 
 def stream_selector(stream_index: int | None) -> str:
@@ -231,7 +232,9 @@ class HdrMetadataProbeService:
             return None
         return has_dv, has_hdr10plus
 
-    def ffprobe_streams_payload(self, source: Path) -> dict[str, object] | None:
+    def ffprobe_streams_payload(
+        self, source: Path, *, cancel_event: Event | None = None,
+    ) -> dict[str, object] | None:
         cache_key = self.source_cache_key(source)
         if cache_key is not None and cache_key in self._ffprobe_payload_cache:
             return self._ffprobe_payload_cache[cache_key]
@@ -247,8 +250,9 @@ class HdrMetadataProbeService:
         try:
             # Outil configuré, arguments séparés, sans shell.
             # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-            result = subprocess.run(
+            result = run_detection(
                 cmd,
+                cancel_event=cancel_event,
                 capture_output=True,
                 check=False,
                 timeout=20,

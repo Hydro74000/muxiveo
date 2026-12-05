@@ -189,6 +189,11 @@ class TrackEntry:
                 "NEW" if self.is_new else "",
                 self.display_info,
                 "HDR10 (base seule)" if self.bluray_base_only else "",
+                "FEL/MEL indéterminé" if (
+                    self.bluray_dolby_vision is not None
+                    and self.bluray_dolby_vision.el_type is None
+                    and not self.bluray_base_only
+                ) else "",
                 self.flags_label,
                 self.time_shift_label,
                 self.cuts_label,

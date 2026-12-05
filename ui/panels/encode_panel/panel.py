@@ -292,6 +292,7 @@ class EncodePanel(QWidget):
         self._hdr_meta_executor = ThreadPoolExecutor(max_workers=1)
         self._file_info: FileInfo | None = None
         self._video_tracks: list[tuple[FileInfo, TrackEntry, str]] = []
+        self._displayed_bluray_base_only = False
         self._video_settings_by_entry_id: dict[str, dict[str, object]] = {}
         self._current_video_entry_id: str | None = None
         self._loading_video_settings = False
@@ -1022,7 +1023,11 @@ class EncodePanel(QWidget):
         self._adjust_video_list_height()
         self._sync_video_selector_items()
         info, track, _ = tracks[target_row]
-        if selected_entry_id == self._video_entry_id(track) and self._file_info is info:
+        if (
+            selected_entry_id == self._video_entry_id(track)
+            and self._file_info is info
+            and self._displayed_bluray_base_only == bool(track.bluray_base_only)
+        ):
             # Un réordonnancement ne change pas les réglages de la vidéo
             # courante. Réappliquer tous les contrôles déclencherait leurs
             # signaux et invaliderait inutilement les analyses HDR en vol.
@@ -1065,6 +1070,7 @@ class EncodePanel(QWidget):
         # ne doit jamais mettre à jour les champs HDR de la nouvelle piste.
         self._invalidate_hdr_meta_frame_probe()
         self._file_info  = info
+        self._displayed_bluray_base_only = bool(track is not None and track.bluray_base_only)
         self._duration_s = info.duration_s
 
         selected_video = (
@@ -4707,8 +4713,9 @@ class EncodePanel(QWidget):
     def _source_context(self, info: FileInfo, track: TrackEntry | None, *, master_display: str = "",
                         max_cll: str = "") -> SourceVideoContext:
         """Ce que la source de la piste impose aux réglages (``track_settings.SourceVideoContext``)."""
-        return SourceVideoContext.from_file_info(info, track.mkv_tid if track is not None else None,
-                                                 master_display=master_display, max_cll=max_cll)
+        ctx = SourceVideoContext.from_file_info(info, track.mkv_tid if track is not None else None,
+                                                master_display=master_display, max_cll=max_cll)
+        return ctx.bluray_base_layer() if track is not None and track.bluray_base_only else ctx
 
     def _encoder_environment(self) -> EncoderEnvironment:
         """Capacités détectées par ce panneau : 10 bits (NVEncC sondé), préréglage par défaut (pilote VAAPI)."""
@@ -4802,6 +4809,12 @@ class EncodePanel(QWidget):
         if track is not None:
             for video in info.video_tracks:
                 if video.index == track.mkv_tid:
+                    if track.bluray_base_only:
+                        hdr = (HDRType.HDR10PLUS if video.hdr_type is HDRType.DOLBY_VISION_HDR10PLUS
+                               else HDRType.HDR10)
+                        return dataclasses.replace(
+                            video, hdr_type=hdr, dovi_profile=None, dovi_compat_id=None, dovi_el_type=None,
+                        )
                     return video
         return info.primary_video
 
@@ -5024,8 +5037,10 @@ class EncodePanel(QWidget):
         )
         codec = str(self._codec_combo.currentData() or "libx265")
         from core.workflows.encode.dovi_policy import wants_fel_bake
-        self._bake_fel_cb.setChecked(wants_fel_bake(self._bake_fel_choice, sub_profile))
-        self._bake_fel_cb.setEnabled(codec != "copy")
+        self._bake_fel_cb.setChecked(
+            not self._displayed_bluray_base_only and wants_fel_bake(self._bake_fel_choice, sub_profile)
+        )
+        self._bake_fel_cb.setEnabled(codec != "copy" and not self._displayed_bluray_base_only)
         # Analyse : sources à couche d'amélioration (profil 7) seulement.
         self._fel_analyse_btn.setVisible(getattr(source, "dovi_profile", None) == 7)
         self._fel_device_combo.setEnabled(codec != "copy" and self._bake_fel_cb.isChecked())
@@ -5976,10 +5991,12 @@ class EncodePanel(QWidget):
             if inject_hdr_meta
             else ("", "")
         )
+        base_only = bool(selected_track is not None and selected_track.bluray_base_only)
         return VideoEncodeSettings(
             stream_index=stream_index,
             source_path=video_source,
             track_entry_id=track_entry_id,
+            bluray_base_only=base_only,
             codec=codec,
             quality_mode=mode,
             rate_control=rc_spec.rc_id if rc_spec is not None else "",
@@ -6004,7 +6021,7 @@ class EncodePanel(QWidget):
             inject_hdr_meta=inject_hdr_meta,
             master_display=master_display,
             max_cll=max_cll,
-            bake_dovi_fel=self._bake_fel_choice,
+            bake_dovi_fel=None if base_only else self._bake_fel_choice,
             fel_device=self._fel_device_choice,
             fel_precision=self._fel_precision_choice,
             fel_hdr10plus=self._fel_hdr10plus_choice,
@@ -6018,7 +6035,7 @@ class EncodePanel(QWidget):
             copy_dv=copy_dv,
             copy_hdr10plus=copy_hdr10plus,
             generate_hdr10plus=generate_hdr10plus,
-            dovi_profile=self._dovi_profile_choice,
+            dovi_profile="0" if base_only else self._dovi_profile_choice,
             source_color_transfer=source_transfer,
             tonemap_to_sdr=tonemap,
             tonemap_algorithm=self._tonemap_algo.currentData() or "hable",
@@ -6037,6 +6054,7 @@ class EncodePanel(QWidget):
             stream_index=int(track.mkv_tid),
             source_path=file_info.path,
             track_entry_id=self._video_entry_id(track),
+            bluray_base_only=bool(track.bluray_base_only),
             env=self._encoder_environment(),
         )
 

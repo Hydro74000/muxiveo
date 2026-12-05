@@ -406,3 +406,19 @@ def test_apply_all_started_from_h264_keeps_the_copy_intent(qt_app):
         assert [video.copy_hdr10plus for video in config.video_tracks] == [True, True]
     finally:
         panel.close()
+
+
+def test_copy_of_bluray_base_only_keeps_the_physical_video(qt_app):
+    panel = _panel((_PATH_A, DV, 7, None))
+    try:
+        info, track, color = panel._video_tracks[0]
+        track.bluray_base_only = True
+        panel.set_video_tracks([(info, track, color)])
+        _select_codec(panel, "copy")
+        config = panel.collect_config()
+        assert panel._selected_video_hdr_type() is HDRType.HDR10
+        assert not panel._generate_hdr10plus_cb.isEnabled()
+        assert not panel._bake_fel_cb.isEnabled()
+        assert config.video.bluray_base_only and not config.video.copy_dv
+    finally:
+        panel.close()

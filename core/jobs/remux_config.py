@@ -509,6 +509,19 @@ def build_remux_config(
         strict_selectors=strict_selectors,
         relaxed_selectors=relaxed_selectors,
     )
+    if not isinstance(job.get("track_order"), list):
+        physical_el_keys = {
+            (f"src{source.file_index}", pair.enhancement_index)
+            for source, info in zip(sources, infos)
+            if (pair := getattr(info, "bluray_dolby_vision", None)) is not None
+        }
+        explicit_selection = {entry.entry_id for spec, entry in edited_tracks if "enabled" in spec}
+        for _, entry in edited_tracks:
+            if (entry.entry_id not in explicit_selection and entry.time_shift_ms
+                    and (entry.file_id, entry.mkv_tid) in physical_el_keys):
+                # Preserve legacy timeline edits without selecting the physical
+                # EL merely because a job sets its title or language.
+                entry.enabled = True
     if select_tracks is not None:
         select_tracks(sources)
     if options.remove_closed_captions is not None:
@@ -588,19 +601,15 @@ def build_remux_config(
         if pair is None:
             continue
         selected = {stream for index, stream, _ in final_track_order if index == source.file_index}
-        if pair.enhancement_index in selected and pair.base_index not in selected:
-            raise JobError("Couche Dolby Vision sélectionnée sans sa base vidéo.", EXIT_VALIDATION)
+        physical_el_selected = pair.enhancement_index in selected
         if pair.base_index in selected:
             for entry in source.tracks:
                 if entry.mkv_tid == pair.base_index and entry.bluray_base_only is None:
-                    entry.bluray_base_only = (
-                        isinstance(job.get("track_order"), list) and pair.enhancement_index not in selected
-                    )
-        final_track_order = [
-            item for item in final_track_order
-            if item[:2] != (source.file_index, pair.enhancement_index)
-        ]
-        source.tracks = [entry for entry in source.tracks if entry.mkv_tid != pair.enhancement_index]
+                    # Preserve the physical layout of legacy selections. New exact jobs
+                    # request a logical P7 track with an explicit bluray_base_only=False.
+                    entry.bluray_base_only = physical_el_selected or isinstance(job.get("track_order"), list)
+        if not physical_el_selected:
+            source.tracks = [entry for entry in source.tracks if entry.mkv_tid != pair.enhancement_index]
     if options.auto_forced_subs:
         from core.workflows.subtitle_heuristics import forced_first
         final_track_order = forced_first(final_track_order, sources)

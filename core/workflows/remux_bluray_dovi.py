@@ -54,7 +54,7 @@ def prepare_remux_bluray_dovi(
         if key not in prepared:
             path = prepare_bluray_dolby_vision(
                 mapped.source_path, pair, work_dir / f"bluray-dovi-{len(prepared)}",
-                ffmpeg=ffmpeg, dovi_tool=dovi_tool, run=run, cancelled=cancelled,
+                ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run, cancelled=cancelled,
             )
             prepared[key] = path
             # FFmpeg rebases each input to its declared start. Restore the

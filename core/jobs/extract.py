@@ -53,6 +53,7 @@ class ExtractionPlan:
     label: str = ""
     attachment: int | None = None  # rang de la pièce jointe Matroska (local_index)
     attached_pic: bool = False  # image de couverture portée par un flux (MP4)
+    physical_layer_index: int | None = None  # couche déjà séparée dans le Blu-ray
 
     def describe(self) -> dict[str, Any]:
         return {"kind": self.kind, "stream_index": self.stream_index, "layer": self.layer,
@@ -109,6 +110,12 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
             raise JobError("Extraction : couches Dolby Vision / HDR10+ réservées aux pistes vidéo HEVC.",
                            EXIT_VALIDATION)
         profile = getattr(track, "dovi_profile", None)
+        pair = getattr(info, "bluray_dolby_vision", None)
+        split_layer = (
+            pair is not None and index == pair.base_index and layer in ("bl", "el", "rpu")
+        )
+        if split_layer:
+            profile = 7
         if layer in ("el", "bl") and profile != 7:
             raise JobError("Extraction : couches BL / EL réservées au Dolby Vision profil 7 (double couche).",
                            EXIT_VALIDATION)
@@ -117,9 +124,14 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
         if layer == "hdr10plus" and getattr(track, "hdr_type", None) not in _HDR10PLUS_TYPES:
             raise JobError("Extraction : aucune métadonnée HDR10+ dans cette piste.", EXIT_VALIDATION)
         label = LAYER_LABELS[layer]
-        if layer == "el" and getattr(track, "dovi_el_type", None):
-            label = f"{label} ({track.dovi_el_type})"
-        return ExtractionPlan(kind, index, layer, None, f"{info.path.stem}.t{index}{_LAYER_SUFFIX[layer]}", label)
+        el_type = pair.el_type if split_layer else getattr(track, "dovi_el_type", None)
+        if layer == "el" and el_type:
+            label = f"{label} ({el_type})"
+        physical_index = None
+        if split_layer:
+            physical_index = pair.base_index if layer == "bl" else pair.enhancement_index
+        return ExtractionPlan(kind, index, layer, None, f"{info.path.stem}.t{index}{_LAYER_SUFFIX[layer]}", label,
+                              physical_layer_index=physical_index)
     if kind == "subtitle":
         try:
             plan = TrackExtractor.plan_subtitle(codec)
@@ -213,14 +225,14 @@ def skip_reasons(info: FileInfo, plans: Sequence[ExtractionPlan]) -> list[tuple[
 # ---------------------------------------------------------------------------
 
 
-def _annexb(ffmpeg: str, path: Path, stream_index: int) -> list[str]:
-    decode = [ffmpeg, "-nostdin", "-loglevel", "error"]
+def _annexb(ffmpeg: str, path: Path, stream_index: int, output: str = "-") -> list[str]:
+    decode = [ffmpeg, "-nostdin", "-y", "-loglevel", "error"]
     append_ffmpeg_input_args(decode, path)
-    return decode + ["-map", f"0:{stream_index}", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "-"]
+    return decode + ["-map", f"0:{stream_index}", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", output]
 
 
 def layer_commands(layer: str, tools: ExtractTools, path: Path, stream_index: int, output: Path,
-                   scratch: Path) -> list[Any]:
+                   scratch: Path, *, physical_layer_index: int | None = None) -> list[Any]:
     """Commandes d'une couche HDR à essayer dans l'ordre : lecture directe par l'outil, puis flux Annex B.
 
     La décision de lecture directe est celle de l'inspection HDR (``direct_tool_input``).
@@ -228,6 +240,8 @@ def layer_commands(layer: str, tools: ExtractTools, path: Path, stream_index: in
     from core.hdr_inspection.inspector import direct_tool_input
 
     if layer in ("el", "bl"):
+        if physical_layer_index is not None:
+            return [_annexb(tools.ffmpeg, path, physical_layer_index, str(output))]
         args = ["--el-only", "-e", str(output)] if layer == "el" else ["-b", str(output), "-e", str(scratch)]
         return [PipelineCommand([tools.dovi_tool, "demux", "-", *args], [_annexb(tools.ffmpeg, path, stream_index)])]
     if layer == "rpu":
@@ -236,8 +250,9 @@ def layer_commands(layer: str, tools: ExtractTools, path: Path, stream_index: in
     else:
         direct = [tools.hdr10plus_tool, "extract", str(path), "-o", str(output)]
         piped = [tools.hdr10plus_tool, "extract", "-o", str(output), "-"]
-    pipe = PipelineCommand(piped, [_annexb(tools.ffmpeg, path, stream_index)])
-    if not direct_tool_input(path, stream_index):
+    input_index = stream_index if physical_layer_index is None else physical_layer_index
+    pipe = PipelineCommand(piped, [_annexb(tools.ffmpeg, path, input_index)])
+    if physical_layer_index is not None or not direct_tool_input(path, stream_index):
         return [pipe]
     # MKV : le lecteur Matroska des outils peut encore refuser le fichier → repli en pipe.
     return [direct, pipe] if path.suffix.lower() == ".mkv" else [direct]
@@ -259,7 +274,7 @@ def required_tools(plans: Sequence[ExtractionPlan], tools: ExtractTools) -> None
     """Refus avant toute extraction si un outil nécessaire est introuvable."""
     needed = {tools.ffmpeg}
     for plan in plans:
-        if plan.layer in ("el", "bl", "rpu"):
+        if plan.layer == "rpu" or (plan.layer in ("el", "bl") and plan.physical_layer_index is None):
             needed.add(tools.dovi_tool)
         elif plan.layer == "hdr10plus":
             needed.add(tools.hdr10plus_tool)
@@ -383,14 +398,15 @@ def extract(
     try:
         candidate = reserve_candidate(output)
         # BL : dovi_tool demux écrit aussi l'EL (``-e`` obligatoire), dans un candidat jeté à la fin.
-        scratch = reserve_candidate(output.with_name(output.name + ".el")) if plan.layer == "bl" else None
+        if plan.layer == "bl" and plan.physical_layer_index is None:
+            scratch = reserve_candidate(output.with_name(output.name + ".el"))
         if plan.kind == "attachment" and not plan.attached_pic:
             if plan.attachment is None:
                 raise ValueError("Pièce jointe à extraire non désignée.")
             candidate.write_bytes(attachment_reader(Path(info.path), plan.attachment))
         elif plan.layer != "stream":
             commands = layer_commands(plan.layer, tools, Path(info.path), plan.stream_index, candidate,
-                                      scratch or candidate)
+                                      scratch or candidate, physical_layer_index=plan.physical_layer_index)
             for position, cmd in enumerate(commands):
                 try:
                     run(cmd, f"extract-{plan.layer}")

@@ -7,6 +7,7 @@ from typing import Callable
 
 from core.bluray import append_ffmpeg_input_args
 from core.runner import TaskSignals
+from core.workflows.common.audio_timestamps import adjust_input_timestamp
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 from core.workflows.common.timeline_sync import sync_cleanup_paths as _common_sync_cleanup_paths
 from core.workflows.encode.domain import (
@@ -335,9 +336,9 @@ def build_runtime_single_pass_with_sync(
         sync_rewrite_work_dir=work_dir,
         signals=signals,
     )
-    cmd.extend(_video_output_args(
-        callbacks, video, video_input=_video_input(track_assembly.video_map, offset_remap, plan.video_key),
-    ))
+    video_input = _video_input(track_assembly.video_map, offset_remap, plan.video_key)
+    adjust_input_timestamp(cmd, video_input, video.bluray_dovi_start_offset_s or 0.0)
+    cmd.extend(_video_output_args(callbacks, video, video_input=video_input))
     callbacks.append_primary_video_map_and_codec(
         cmd,
         plan=plan,
@@ -412,9 +413,9 @@ def build_runtime_two_pass_with_sync(
         start_input_index=len(all_sources),
     )
     _ = _next1
-    pass1.extend(_video_output_args(
-        callbacks, video, video_input=_video_input(video_default_map, pass1_offset_remap, video_key),
-    ))
+    video_input = _video_input(video_default_map, pass1_offset_remap, video_key)
+    adjust_input_timestamp(pass1, video_input, video.bluray_dovi_start_offset_s or 0.0)
+    pass1.extend(_video_output_args(callbacks, video, video_input=video_input))
     callbacks.append_primary_video_map_and_codec(
         pass1,
         plan=plan,
@@ -459,9 +460,9 @@ def build_runtime_two_pass_with_sync(
         sync_rewrite_work_dir=work_dir,
         signals=signals,
     )
-    pass2.extend(_video_output_args(
-        callbacks, video, video_input=_video_input(track_assembly.video_map, pass2_offset_remap, video_key),
-    ))
+    video_input = _video_input(track_assembly.video_map, pass2_offset_remap, video_key)
+    adjust_input_timestamp(pass2, video_input, video.bluray_dovi_start_offset_s or 0.0)
+    pass2.extend(_video_output_args(callbacks, video, video_input=video_input))
     callbacks.append_primary_video_map_and_codec(
         pass2,
         plan=plan,

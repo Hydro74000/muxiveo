@@ -417,6 +417,8 @@ def resolve_encode(
         raw = (source_video.raw or {}) if source_video is not None else {}
         master_display, max_cll = extract_hdr_meta_fields(raw, mediainfo_json=info.mediainfo_json or {})
         ctx = SourceVideoContext.from_file_info(info, track.mkv_tid, master_display=master_display, max_cll=max_cll)
+        if track.bluray_base_only:
+            ctx = ctx.bluray_base_layer()
         state = default_video_state(ctx, env)
         layers: list[VideoEncodeSpec] = [video_block.default] if video_block is not None and video_block.default else []
         layers += per_track.get(track.entry_id, [])
@@ -436,12 +438,18 @@ def resolve_encode(
         # Tone mapping : choix explicite des couches, sinon défaut du codec final (règle du panneau).
         state = normalize_video_state(state, ctx, env)
         label = f"vidéo {source.file_index}:{track.mkv_tid}"
+        if track.bluray_base_only and (
+            "dv_copy" in intents or state.get("bake_dovi_fel") is True
+            or state.get("generate_hdr10plus") or str(state.get("dovi_profile") or "0") != "0"
+        ):
+            raise _fail(f"{label} : les options Dolby Vision exigent la piste P7 complète, base et couche d’amélioration")
         _check_intents(state, ctx, intents, label, warnings)
         crop = VideoCropSettings.from_value(state.get("crop"))
         if crop.enabled and crop.auto:
             state["crop"] = _detect_crop(crop, info, track, state, detect_crop, logger, label)
         settings = video_settings_from_state(state, ctx, stream_index=track.mkv_tid, source_path=source.path,
-                                             track_entry_id=track.entry_id, env=env)
+                                             track_entry_id=track.entry_id,
+                                             bluray_base_only=bool(track.bluray_base_only), env=env)
         if block.target_size_mb is not None and settings.quality_mode == QualityMode.SIZE:
             settings = dataclasses.replace(settings, target_size_mb=block.target_size_mb)
         video_tracks.append(settings)

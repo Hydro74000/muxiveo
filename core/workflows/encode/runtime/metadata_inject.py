@@ -974,9 +974,12 @@ class MetadataInjectRunner:
                 encode_plan = plan or cb.build_encode_plan(config)
                 video_source = cb.video_source_path(config)
                 video_stream = cb.video_stream_index(config)
-                intended_video_ms = round(1000 * stream_start_offset(
-                    (cb.bins.get("ffprobe") or ffprobe_beside(cb.ffmpeg_bin)), video_source, video_stream,
-                )) + max(0, track_offset_ms(
+                start_offset_s = video.bluray_dovi_start_offset_s
+                if start_offset_s is None:
+                    start_offset_s = stream_start_offset(
+                        (cb.bins.get("ffprobe") or ffprobe_beside(cb.ffmpeg_bin)), video_source, video_stream,
+                    )
+                intended_video_ms = round(1000 * start_offset_s) + max(0, track_offset_ms(
                     dict(encode_plan.offset_lookup),
                     track_type="video", source_path=video_source, stream_index=video_stream,
                 ))

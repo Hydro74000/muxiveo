@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import zip_longest
 import json
+import math
 from pathlib import Path
 from shutil import disk_usage
 from subprocess import TimeoutExpired
@@ -22,7 +23,7 @@ class BluRayDolbyVision:
     enhancement_index: int
     base_pid: int
     enhancement_pid: int
-    el_type: str
+    el_type: str | None
     width: int
     height: int
     frame_rate: str
@@ -68,21 +69,30 @@ def detect_bluray_dolby_vision(
         return None
     if not signalled and base.get("color_transfer") != "smpte2084":
         return None
-    for field in ("time_base", "start_pts", "r_frame_rate"):
-        if base.get(field) is None or base[field] != enhancement.get(field):
-            return None
+    if not signalled and any(
+        base.get(field) is None or base[field] != enhancement.get(field)
+        for field in ("time_base", "r_frame_rate")
+    ):
+        return None
     base_index, enhancement_index = base.get("index"), enhancement.get("index")
     base_pid, enhancement_pid = _pid(base), _pid(enhancement)
     if not all(isinstance(value, int) for value in (base_index, enhancement_index, base_pid, enhancement_pid)):
         return None
     found = detector.detect_from_dovi_tool(source, stream_index=enhancement_index, cancel_event=cancel_event)
-    if found.profile != 7 or found.el_type not in {"FEL", "MEL"}:
+    el_type = found.el_type if found.profile == 7 and found.el_type in {"FEL", "MEL"} else None
+    if el_type is None and not signalled and found.raw_source != "none":
         return None
     if not all(isinstance(base.get(key), int) and base[key] > 0 for key in ("width", "height")):
         return None
+    rate = str(base.get("r_frame_rate") or "")
+    try:
+        if Fraction(rate) <= 0:
+            return None
+    except (ValueError, ZeroDivisionError):
+        return None
     return BluRayDolbyVision(
-        base_index, enhancement_index, base_pid, enhancement_pid, found.el_type,
-        base["width"], base["height"], base["r_frame_rate"],
+        base_index, enhancement_index, base_pid, enhancement_pid, el_type,
+        base["width"], base["height"], rate,
     )
 
 
@@ -116,6 +126,7 @@ def prepare_bluray_dolby_vision(
     source: Path, pair: BluRayDolbyVision, work_dir: Path, *,
     ffmpeg: str, dovi_tool: str, run: Callable[[list[str], str], object],
     cancelled: Callable[[], bool] | None,
+    ffprobe: str = "ffprobe",
 ) -> Path:
     """Create one timestamped video track for remux and reconstruction."""
     from core.matroska.editors.dovi import DolbyVisionConfigRecord, minimum_dovi_level
@@ -124,28 +135,44 @@ def prepare_bluray_dolby_vision(
     from core.matroska.hevc.poc import iter_pictures
     from core.matroska.reader import MatroskaReader
     from core.runner import TaskCancelledError
+    from core.workflows.common.audio_timestamps import probe_timestamp_payload
 
     title = title_for_playlist(source)
     if title is None:
         raise RuntimeError(f"Playlist Blu-ray illisible : {source}")
+    if pair.el_type is None:
+        raise RuntimeError(
+            f"Dolby Vision Blu-ray : identification FEL/MEL impossible pour {source.name}. "
+            "Vérifiez que dovi_tool est disponible et que la couche d’amélioration est lisible."
+        )
     work_dir.mkdir()
 
     def require_space(bytes_needed: int) -> None:
         if disk_usage(work_dir).free < bytes_needed:
             raise RuntimeError(f"Espace de travail insuffisant pour préparer la vidéo Dolby Vision : {source.name}")
 
-    require_space(title.size_bytes)
     timed = work_dir / "base.mkv"
     timed_enhancement = work_dir / "enhancement.mkv"
     base = work_dir / "base.hevc"
     enhancement = work_dir / "enhancement.hevc"
     combined = work_dir / "combined.hevc"
     output = work_dir / "p7.mkv"
+    # FFmpeg's automatic start-at-zero can select the first mapped video PTS.
+    # Rebase from the entire original playlist so omitted audio still anchors video.
+    payload = probe_timestamp_payload(source, ffprobe, cancel_cb=cancelled)
+    try:
+        origin = float(str((payload.get("format") or {}).get("start_time")))
+    except (TypeError, ValueError):
+        origin = math.nan
+    if not math.isfinite(origin):
+        raise RuntimeError(f"Origine temporelle de la playlist Blu-ray introuvable : {source.name}")
     run([
-        ffmpeg, "-nostdin", "-v", "error", *ffmpeg_input_args(source),
-        "-map", f"0:i:0x{pair.base_pid:x}", "-c:v", "copy", "-map_chapters", "-1", str(timed),
+        ffmpeg, "-nostdin", "-v", "error", "-copyts", "-itsoffset", f"{-origin:.9f}",
+        *ffmpeg_input_args(source),
+        "-map", f"0:i:0x{pair.base_pid:x}", "-c:v", "copy", "-map_chapters", "-1",
+        "-avoid_negative_ts", "disabled", str(timed),
         "-map", f"0:i:0x{pair.enhancement_pid:x}", "-c:v", "copy", "-map_chapters", "-1",
-        str(timed_enhancement),
+        "-avoid_negative_ts", "disabled", str(timed_enhancement),
     ], "Blu-ray BL/EL")
     require_space(timed.stat().st_size + timed_enhancement.stat().st_size)
     run([

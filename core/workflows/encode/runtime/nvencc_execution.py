@@ -648,11 +648,16 @@ class NvenccDirectOutputRunner:
                 )
                 # L'assemblage ramène l'intermédiaire à zéro, avec ou sans pipe
                 # RIFE : rétablir le départ du flux dans la source d'origine.
-                video_offset_ms += round(1000 * _stream_start_offset(
-                    (cb.bins.get("ffprobe") or _ffprobe_beside(cb.ffmpeg_bin)),
-                    cb.video_source_path(config),
-                    cb.video_stream_index(config),
-                ))
+                start_offset_s = runtime_video.bluray_dovi_start_offset_s
+                if start_offset_s is not None and video_offset_ms < 0:
+                    raise EncodeError("Décalage vidéo négatif interdit pour l’encodage Dolby Vision Blu-ray avec NVEncC.")
+                if start_offset_s is None:
+                    start_offset_s = _stream_start_offset(
+                        (cb.bins.get("ffprobe") or _ffprobe_beside(cb.ffmpeg_bin)),
+                        cb.video_source_path(config),
+                        cb.video_stream_index(config),
+                    )
+                video_offset_ms += round(1000 * start_offset_s)
                 # Source P5 : conversion native NVEncC (routage) sinon pipe FFmpeg libplacebo.
                 needs_ffmpeg_pipe = nvencc_needs_ffmpeg_pipe(routing, runtime_video)
                 if runtime_video.p5_to_hdr10:

@@ -146,7 +146,7 @@ def schedule_el_detection(panel: "RemuxPanel", sf: SourceFile) -> None:
     libellé est complété quand le résultat arrive, sans retarder l'ajout ni l'inspection d'autres sources.
     """
     info = sf.info
-    if info is None:
+    if info is None or info.bluray_dolby_vision is not None:
         return
     targets = [(position, video.index) for position, video in enumerate(info.video_tracks)
                if video.dovi_profile == 7 and not video.dovi_el_type]
