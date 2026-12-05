@@ -41,6 +41,12 @@ def _source(path: Path, file_index: int, tracks: list[TrackEntry]) -> SourceInpu
     return SourceInput(path=path, file_index=file_index, tracks=tracks)
 
 
+@pytest.fixture(autouse=True)
+def _no_origin_probe(monkeypatch):
+    """Origine des sous-titres extraits : aucune sonde ffprobe réelle dans ces tests."""
+    monkeypatch.setattr(FfmpegTimelineSync, "_removed_origin", lambda _self, _path: 0.0)
+
+
 def test_prepare_from_mapped_tracks_extracts_only_foreign_audio_subtitle(tmp_path, monkeypatch):
     src0 = tmp_path / "src0.mkv"
     src1 = tmp_path / "src1.mkv"
@@ -67,6 +73,8 @@ def test_prepare_from_mapped_tracks_extracts_only_foreign_audio_subtitle(tmp_pat
 
     syncer = FfmpegTimelineSync(ffmpeg_bin="ffmpeg")
     monkeypatch.setattr(syncer, "_extract_stream", _fake_extract)
+    # PGS dont le premier événement arrive 25,943 s après l'origine : FFmpeg le retirerait à la relecture.
+    monkeypatch.setattr(syncer, "_removed_origin", lambda path: 25.943 if Path(path).suffix == ".mks" else 9.0)
 
     prepared = syncer.prepare_from_mapped_tracks(
         mapped_tracks=mapped,
@@ -80,6 +88,8 @@ def test_prepare_from_mapped_tracks_extracts_only_foreign_audio_subtitle(tmp_pat
     assert Path(prepared[0].path).suffix == ".mka"
     assert Path(prepared[1].path).suffix == ".mks"
     assert len(calls) == 2
+    # Audio ramené à zéro à l'extraction (aucune origine à rétablir) ; sous-titre : origine rétablie.
+    assert [p.input_offset_s for p in prepared] == [0.0, 25.943]
 
 
 def test_prepare_from_mapped_tracks_honors_cancel_callback(tmp_path, monkeypatch):
@@ -173,6 +183,10 @@ def test_start_live_demux_session_uses_fifos_and_no_extract(tmp_path, monkeypatc
     assert "-avoid_negative_ts" in popen_cmds[0]
     assert "-start_at_zero" not in popen_cmds[1]
     assert "-avoid_negative_ts" not in popen_cmds[1]
+    # Matroska sur la FIFO : NUT refuse les codecs absents de ses tables (TrueHD sous FFmpeg 9).
+    for cmd in popen_cmds:
+        assert cmd[cmd.index("-f") + 1] == "matroska" and "nut" not in cmd
+    assert {item.container_format for item in session.inputs} == {"matroska"}
     session.close()
 
 
@@ -222,6 +236,8 @@ def test_extract_stream_preserves_subtitle_timestamps(tmp_path, monkeypatch):
 
     assert "-start_at_zero" not in captured_cmd
     assert "-avoid_negative_ts" not in captured_cmd
+    # Aucun muxeur FFmpeg n'est associé à l'extension .mks : conteneur explicite.
+    assert captured_cmd[-3:] == ["-f", "matroska", str(destination)]
 
 
 def test_start_live_demux_session_routes_to_windows_backend(tmp_path, monkeypatch):
@@ -349,3 +365,22 @@ def test_fallback_helper_uses_workspace_even_when_ram_is_available(tmp_path):
     assert calls == [work_dir]
     assert result.live_session is None
     assert len(result.prepared_inputs) == 1
+
+
+def test_removed_origin_reads_the_start_ffmpeg_would_remove(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.undo()  # sonde simulée ci-dessous, pas la fixture
+    syncer = FfmpegTimelineSync(ffmpeg_bin="/opt/tools/ffmpeg")
+    answers = iter(["25.943000\n", "N/A\n", ""])
+    commands = []
+
+    def probe(command, *, timeout):
+        commands.append(command)
+        return SimpleNamespace(stdout=next(answers))
+
+    monkeypatch.setattr("core.workflows.remux_timeline_sync.run_probe", probe)
+    assert syncer._removed_origin(tmp_path / "pgs.mks") == pytest.approx(25.943)
+    assert syncer._removed_origin(tmp_path / "srt.mks") == 0.0  # SRT : FFmpeg ne retire rien
+    assert syncer._removed_origin(tmp_path / "vide.mks") == 0.0
+    assert commands[0][0] == "/opt/tools/ffprobe"

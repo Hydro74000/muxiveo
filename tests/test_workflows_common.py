@@ -496,3 +496,16 @@ def test_matroska_video_tag_args_neutralizes_mp4_dolby_vision_tags():
 
     assert matroska_video_tag_args(["HEVC", "MJPEG", "H264"]) == ["-tag:v:0", "hvc1", "-tag:v:2", "avc1"]
     assert matroska_video_tag_args([]) == []
+
+
+def test_prepared_sync_input_restores_the_origin_ffmpeg_removes(tmp_path):
+    from core.workflows.common.timeline_sync import append_sync_inputs as append
+    from core.workflows.remux_timeline_sync import SyncPreparedInput
+
+    subtitle = tmp_path / "pgs.mks"
+    prepared = [SyncPreparedInput((1, 11, "subtitle"), subtitle, 2, input_offset_s=25.943),
+                SyncPreparedInput((1, 2, "audio"), "pipe:sync", 3)]
+    cmd: list[str] = []
+    append(cmd, prepared)
+    assert cmd == ["-itsoffset", "25.943000000", "-f", "matroska", "-i", str(subtitle),
+                   "-f", "matroska", "-i", "pipe:sync"]

@@ -10,6 +10,7 @@ But:
 
 from __future__ import annotations
 
+import math
 import os
 import mmap
 import subprocess
@@ -21,7 +22,7 @@ from typing import Callable, Protocol, Sequence
 
 from core.runner import TaskCancelledError
 from core.subprocess_utils import (
-    kill_process_tree, subprocess_text_kwargs, subprocess_windows_no_window_kwargs,
+    kill_process_tree, run_probe, subprocess_text_kwargs, subprocess_windows_no_window_kwargs,
     watch_process_cancellation,
 )
 from core.bluray import append_ffmpeg_input_args
@@ -79,7 +80,10 @@ class SyncPreparedInput:
     key: tuple[int, int, str]  # (source_file_index, stream_index, track_type)
     path: Path | str
     input_idx: int
-    container_format: str = "matroska"  # "nut" pour les FIFOs POSIX live, "matroska" pour fichiers
+    container_format: str = "matroska"  # FIFO POSIX, pipe nommé Windows ou fichier
+    #: Origine que FFmpeg retirera du fichier au muxage final (sous-titre extrait seul : premier événement
+    #: tardif d'un PGS), rétablie par ``-itsoffset`` ; 0 si FFmpeg n'en retire aucune.
+    input_offset_s: float = 0.0
 
 
 @dataclass
@@ -167,8 +171,8 @@ class TimelineSyncFallbackHelper:
     ) -> TimelineSyncPrepareResult:
         """
         Stratégie hybride :
-        - Audio étranger  → live FIFO NUT (streamable, pas de seek arrière).
-        - Subtitle étranger → toujours fallback fichier (NUT ne supporte pas SRT/ASS).
+        - Audio étranger  → live FIFO Matroska (écrit sans retour en arrière).
+        - Subtitle étranger → toujours fallback fichier.
         Les deux groupes sont combinés en respectant l'ordre d'apparition dans mapped_tracks.
         """
         # Identifier les pistes étrangères (hors source vidéo primaire)
@@ -206,7 +210,7 @@ class TimelineSyncFallbackHelper:
         live_session: LiveSyncSession | None = None
         live_prepared: list[SyncPreparedInput] = []
 
-        # Audio étranger : live FIFO NUT si autorisé
+        # Audio étranger : live FIFO Matroska si autorisé
         if allow_live:
             try:
                 live_session = self._syncer.start_live_demux_session(
@@ -222,7 +226,7 @@ class TimelineSyncFallbackHelper:
             except Exception as exc:
                 self._log(f"Sync live audio indisponible ({exc}); fallback fichier dans le dossier de travail.")
 
-        # Subtitle étranger : toujours fallback fichier (NUT ne supporte pas SRT/ASS)
+        # Subtitle étranger : toujours fallback fichier
         # Audio étranger aussi en fallback si le live a échoué
         fallback_tracks: list[MappedTrackLike] = (
             ([] if live_prepared else list(audio_tracks)) + list(subtitle_tracks)
@@ -310,6 +314,23 @@ class FfmpegTimelineSync:
         self._ffmpeg = ffmpeg_bin
         self._thread_args = list(ffmpeg_thread_args or [])
         self._log = log_cb or (lambda _: None)
+        ffmpeg_path = Path(ffmpeg_bin)
+        self._ffprobe = (str(ffmpeg_path.with_name("ffprobe" + ffmpeg_path.suffix))
+                         if ffmpeg_path.parent != Path(".") else "ffprobe")
+
+    def _removed_origin(self, path: Path | str) -> float:
+        """``start_time`` que FFmpeg retirera de ce fichier en entrée (0 si aucun ou illisible).
+
+        Un sous-titre extrait seul garde sa place dans le fichier ; selon le codec, FFmpeg le ramène pourtant
+        à zéro à la relecture (PGS : premier événement tardif retiré).
+        """
+        try:
+            result = run_probe([self._ffprobe, "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0",
+                                _cli_path(Path(path))], timeout=30)
+            value = float(str(result.stdout or "").strip())
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return 0.0
+        return value if math.isfinite(value) and value > 0 else 0.0
 
     def prepare_from_mapped_tracks(
         self,
@@ -344,6 +365,7 @@ class FfmpegTimelineSync:
                     key=key,
                     path=dedup[key],
                     input_idx=base_input_idx + i,
+                    input_offset_s=self._removed_origin(dedup[key]) if key[2] == "subtitle" else 0.0,
                 )
             )
 
@@ -399,6 +421,7 @@ class FfmpegTimelineSync:
                     key=key,
                     path=outputs[key],
                     input_idx=base_input_idx + i,
+                    input_offset_s=self._removed_origin(outputs[key]) if key[2] == "subtitle" else 0.0,
                 )
             )
 
@@ -506,7 +529,10 @@ class FfmpegTimelineSync:
                     *self._thread_args,
                     "-c", "copy",
                     *self._timeline_rebase_args(track_type),
-                    "-f", "nut",  # NUT est streamable (pas de seek arrière), requis pour FIFO
+                    # Matroska écrit sans retour en arrière sur une FIFO, comme pour les pipes nommés Windows ;
+                    # NUT refuse les codecs absents de ses tables (TrueHD : « No codec tag » depuis FFmpeg 9).
+                    *matroska_output_args(self._ffmpeg),
+                    "-f", "matroska",
                     _cli_path(fifo_path),
                 ]
                 self._log("$ " + " ".join(str(c) for c in cmd))
@@ -523,7 +549,6 @@ class FfmpegTimelineSync:
                     key=key,
                     path=fifo_path,
                     input_idx=base_input_idx + i,
-                    container_format="nut",
                 ))
         except BaseException:
             LiveSyncSession(
@@ -732,7 +757,9 @@ class FfmpegTimelineSync:
             *self._thread_args,
             "-c", "copy",
             *self._timeline_rebase_args(track_type),
-            *matroska_output_args(self._ffmpeg, destination),
+            *matroska_output_args(self._ffmpeg),
+            # Aucun muxeur FFmpeg n'est associé à l'extension .mks : conteneur explicite.
+            "-f", "matroska",
             _cli_path(destination),
         ]
         self._log("$ " + " ".join(str(c) for c in cmd))

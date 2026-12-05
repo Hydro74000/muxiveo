@@ -55,7 +55,7 @@ class PreparedSyncInput(Protocol):
 
 
 #: Entrée de synchro : chemin seul (conteneur ``default_format``) ou entrée préparée
-#: portant son conteneur (FIFO live POSIX : NUT ; fichier ou pipe nommé : Matroska).
+#: portant son conteneur (Matroska : FIFO live POSIX, pipe nommé ou fichier) et l'origine à rétablir.
 SyncInput = Path | str | PreparedSyncInput
 
 
@@ -76,6 +76,10 @@ def append_sync_inputs(
         path, fmt = _sync_input_parts(sync_input, default_format)
         if input_formats is not None and index < len(input_formats):
             fmt = str(input_formats[index] or fmt)
+        # Origine retirée par FFmpeg à la relecture (sous-titre extrait seul) : rétablie.
+        offset = float(getattr(sync_input, "input_offset_s", 0.0) or 0.0)
+        if offset:
+            cmd.extend(["-itsoffset", f"{offset:.9f}"])
         cmd.extend(["-f", fmt, "-i", str(path)])
 
 

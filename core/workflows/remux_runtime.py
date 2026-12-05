@@ -313,6 +313,14 @@ class RemuxRuntimeRunner:
                 ]
                 # Ordre des entrées FFmpeg : réécritures, puis synchro timeline.
                 sync_prepared = [*rewritten_inputs, *timeline_prepared]
+                restored = {Path(item.path): item.input_offset_s for item in timeline_prepared
+                            if getattr(item, "input_offset_s", 0.0)}
+                if restored:
+                    # Sous-titres extraits seuls : origine retirée par FFmpeg rétablie (-itsoffset).
+                    offsets = dict(run_config.input_timestamp_offsets)
+                    for path, value in restored.items():
+                        offsets[path] = offsets.get(path, 0.0) + value
+                    run_config = replace(run_config, input_timestamp_offsets=offsets)
 
                 sync_cleanup_paths = [p for p in (item.path for item in sync_prepared) if isinstance(p, Path)]
                 sync_inputs: list[Path | str] = [item.path for item in sync_prepared]

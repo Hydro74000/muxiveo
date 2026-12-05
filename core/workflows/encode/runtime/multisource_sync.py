@@ -152,7 +152,7 @@ class EncodeMultisourceSyncService:
         prepared = prepared_result.prepared_inputs
         live_session = prepared_result.live_session
 
-        # Entrées préparées complètes : leur conteneur (NUT des FIFO live POSIX) suit jusqu'à la commande.
+        # Entrées préparées complètes : conteneur et origine à rétablir suivent jusqu'à la commande.
         sync_inputs: list[SyncInput] = list(prepared)
         remap: dict[tuple[Path, int, str], tuple[int, int]] = {}
         path_by_source_idx = {idx: path for path, idx in source_idx_local.items()}
