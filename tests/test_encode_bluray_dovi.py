@@ -205,10 +205,6 @@ def test_p7_and_base_only_clones_keep_the_video_delay(bluray_encode):
     workflow, config, _, prepare = bluray_encode
     base_only = replace(config.video, bluray_base_only=True)
     config = replace(config, video_tracks=[config.video, base_only])
-    # Copies multi-pistes d'une playlist : muxage FFmpeg en Auto, P7 refusée (voir le test suivant).
-    with pytest.raises(EncodeError, match="muxage natif requis"):
-        workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
-    config = replace(config, mux_backend="native")
     actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
     assert actual.video_tracks[1] is base_only
     assert actual.track_time_offsets == [
@@ -254,28 +250,29 @@ def test_p7_encode_checks_the_origin_of_every_playlist_track_it_reads(bluray_enc
     prepare.assert_not_called()
 
 
-def test_p7_encode_is_refused_before_demuxing_without_native_muxing(bluray_encode):
+def test_p7_encode_also_runs_with_ffmpeg_muxing(bluray_encode):
+    # Pistes de la playlist lues directement par FFmpeg, à l'origine commune exigée : muxage FFmpeg admis.
     workflow, config, _, prepare = bluray_encode
-    for refused in (replace(config, mux_backend="ffmpeg"), replace(config, output=config.output.with_suffix(".mp4"))):
-        with pytest.raises(EncodeError, match="muxage natif requis"):
-            workflow._prepare_bluray_dolby_vision(refused, config.work_dir, None)
-    prepare.assert_not_called()
-    workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)  # Auto, sortie .mkv : natif
-    prepare.assert_called_once()
+    for variant in (replace(config, mux_backend="ffmpeg"), replace(config, output=config.output.with_suffix(".mp4"))):
+        prepare.reset_mock()
+        actual = workflow._prepare_bluray_dolby_vision(variant, config.work_dir, None)
+        assert actual.video.source_path == prepare.return_value
 
 
-def test_native_decision_counts_only_the_videos_really_rebuilt(bluray_encode, monkeypatch, tmp_path):
+@pytest.mark.parametrize("inspected_pair", [True, False])
+def test_pair_lost_between_inspection_and_preparation_is_refused(bluray_encode, inspected_pair):
     workflow, config, detect, prepare = bluray_encode
-    other = tmp_path / "OTHER" / "BDMV" / "PLAYLIST" / "00001.mpls"
-    other.parent.mkdir(parents=True)
-    other.touch()
-    pair = detect.return_value
-    detect.side_effect = lambda source, *_a, **_k: pair if source == config.source else None
-    # Seconde playlist sans Dolby Vision, copiée telle quelle : elle reste une source non Matroska.
-    second = replace(config.video, source_path=other, stream_index=0)
-    multi = replace(config, video_tracks=[config.video, second])
-    with pytest.raises(EncodeError, match="muxage natif requis"):
-        workflow._prepare_bluray_dolby_vision(multi, config.work_dir, None)
+    detect.return_value = None  # dovi_tool en échec à la préparation, aucun groupe Dolby Vision signalé
+    video = replace(config.video, bluray_dolby_vision_pair=inspected_pair)
+    config = replace(config, video=video, video_tracks=[video])
+    if inspected_pair:
+        with pytest.raises(EncodeError, match="reconnu à l'inspection mais introuvable"):
+            workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+        with pytest.raises(EncodeError, match="reconnu à l'inspection mais introuvable"):
+            workflow._preview_bluray_layers(config.source, 3, video, None)  # type: ignore[arg-type]
+    else:
+        assert workflow._prepare_bluray_dolby_vision(config, config.work_dir, None) is config
+        assert workflow._preview_bluray_layers(config.source, 3, video, None) is None  # type: ignore[arg-type]
     prepare.assert_not_called()
 
 

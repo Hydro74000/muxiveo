@@ -31,6 +31,17 @@ from core.workflows.common.ffmpeg_runtime import matroska_output_args
 from core.workflows.remux_models import RemuxError, SourceInput
 
 
+#: Codecs absents des tables NUT : FFmpeg 9 refuse leur en-tête (« No codec tag »), Matroska les porte.
+_NUT_UNSUPPORTED_CODECS = frozenset({"truehd", "mlp"})
+
+
+def _live_container(mapped: object) -> str:
+    """Conteneur du tuyau temps réel : NUT (historique, PCM gros-boutiste compris), Matroska pour TrueHD / MLP."""
+    track = getattr(mapped, "track", None)
+    codec = str(getattr(track, "orig_codec", "") or getattr(track, "codec", "") or "").strip().lower()
+    return "matroska" if codec in _NUT_UNSUPPORTED_CODECS else "nut"
+
+
 def _input_args(path: Path | str) -> list[str]:
     """Entrée FFmpeg d'une source : playlist Blu-ray par ``-playlist N -i bluray:``, sinon ``-i``."""
     args: list[str] = []
@@ -80,7 +91,7 @@ class SyncPreparedInput:
     key: tuple[int, int, str]  # (source_file_index, stream_index, track_type)
     path: Path | str
     input_idx: int
-    container_format: str = "matroska"  # FIFO POSIX, pipe nommé Windows ou fichier
+    container_format: str = "matroska"  # "nut" (FIFO POSIX, sauf TrueHD/MLP) ; pipe nommé, fichier : Matroska
     #: Origine que FFmpeg retirera du fichier au muxage final (sous-titre extrait seul : premier événement
     #: tardif d'un PGS), rétablie par ``-itsoffset`` ; 0 si FFmpeg n'en retire aucune.
     input_offset_s: float = 0.0
@@ -171,7 +182,7 @@ class TimelineSyncFallbackHelper:
     ) -> TimelineSyncPrepareResult:
         """
         Stratégie hybride :
-        - Audio étranger  → live FIFO Matroska (écrit sans retour en arrière).
+        - Audio étranger  → live FIFO (NUT, Matroska pour TrueHD/MLP).
         - Subtitle étranger → toujours fallback fichier.
         Les deux groupes sont combinés en respectant l'ordre d'apparition dans mapped_tracks.
         """
@@ -210,7 +221,7 @@ class TimelineSyncFallbackHelper:
         live_session: LiveSyncSession | None = None
         live_prepared: list[SyncPreparedInput] = []
 
-        # Audio étranger : live FIFO Matroska si autorisé
+        # Audio étranger : live FIFO si autorisé
         if allow_live:
             try:
                 live_session = self._syncer.start_live_demux_session(
@@ -316,7 +327,10 @@ class FfmpegTimelineSync:
         self._thread_args = list(ffmpeg_thread_args or [])
         self._log = log_cb or (lambda _: None)
         ffmpeg_path = Path(ffmpeg_bin)
-        self._ffprobe = ffprobe_bin or (str(ffmpeg_path.with_name("ffprobe" + ffmpeg_path.suffix))
+        # Voisin de FFmpeg, nommé ffprobe (ffprobe.exe sous Windows) ; un suffixe de version (ffmpeg-7.1) n'en
+        # est pas une extension.
+        extension = ".exe" if ffmpeg_path.suffix.lower() == ".exe" else ""
+        self._ffprobe = ffprobe_bin or (str(ffmpeg_path.with_name("ffprobe" + extension))
                                         if ffmpeg_path.parent != Path(".") else "ffprobe")
 
     def _removed_origin(self, path: Path | str) -> float:
@@ -481,6 +495,7 @@ class FfmpegTimelineSync:
         )
         if not ordered_keys:
             return LiveSyncSession(inputs=[], processes=[], fifo_paths=[])
+        mapped_by_key = {(mt.source_file_index, mt.stream_index, mt.track.track_type): mt for mt in mapped_tracks}
 
         inputs: list[SyncPreparedInput] = []
         processes: list[subprocess.Popen] = []
@@ -519,6 +534,7 @@ class FfmpegTimelineSync:
                     ) from exc
                 keepalive_fds.append(keepalive_fd)
 
+                container = _live_container(mapped_by_key.get(key))
                 cmd = [
                     self._ffmpeg,
                     "-hide_banner",
@@ -530,10 +546,8 @@ class FfmpegTimelineSync:
                     *self._thread_args,
                     "-c", "copy",
                     *self._timeline_rebase_args(track_type),
-                    # Matroska écrit sans retour en arrière sur une FIFO, comme pour les pipes nommés Windows ;
-                    # NUT refuse les codecs absents de ses tables (TrueHD : « No codec tag » depuis FFmpeg 9).
-                    *matroska_output_args(self._ffmpeg),
-                    "-f", "matroska",
+                    *(matroska_output_args(self._ffmpeg) if container == "matroska" else []),
+                    "-f", container,  # écrit sans retour en arrière, requis pour une FIFO
                     _cli_path(fifo_path),
                 ]
                 self._log("$ " + " ".join(str(c) for c in cmd))
@@ -550,6 +564,7 @@ class FfmpegTimelineSync:
                     key=key,
                     path=fifo_path,
                     input_idx=base_input_idx + i,
+                    container_format=container,
                 ))
         except BaseException:
             LiveSyncSession(

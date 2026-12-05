@@ -183,11 +183,29 @@ def test_start_live_demux_session_uses_fifos_and_no_extract(tmp_path, monkeypatc
     assert "-avoid_negative_ts" in popen_cmds[0]
     assert "-start_at_zero" not in popen_cmds[1]
     assert "-avoid_negative_ts" not in popen_cmds[1]
-    # Matroska sur la FIFO : NUT refuse les codecs absents de ses tables (TrueHD sous FFmpeg 9).
+    # NUT sur la FIFO (historique), Matroska seulement pour les codecs absents de ses tables.
     for cmd in popen_cmds:
-        assert cmd[cmd.index("-f") + 1] == "matroska" and "nut" not in cmd
-    assert {item.container_format for item in session.inputs} == {"matroska"}
+        assert cmd[cmd.index("-f") + 1] == "nut"
+    assert {item.container_format for item in session.inputs} == {"nut"}
     session.close()
+
+
+@pytest.mark.parametrize("codec,container", [("TRUEHD", "matroska"), ("MLP", "matroska"), ("DTS", "nut"),
+                                             ("PCM_F32BE", "nut"), ("AC3", "nut")])
+def test_live_pipe_container_follows_the_codec(codec, container):
+    from core.workflows.remux_timeline_sync import _live_container
+
+    track = TrackEntry(2, "audio", codec, "", "", "")
+    assert _live_container(_MappedTrackFake(1, 2, track)) == container
+
+
+@pytest.mark.parametrize("ffmpeg,ffprobe", [("/opt/video/ffmpeg-7.1", "/opt/video/ffprobe"),
+                                            ("/opt/video/ffmpeg-custom", "/opt/video/ffprobe"),
+                                            ("C:/ffmpeg/bin/ffmpeg.exe", "C:/ffmpeg/bin/ffprobe.exe"),
+                                            ("ffmpeg", "ffprobe")])
+def test_fallback_ffprobe_sits_beside_ffmpeg(ffmpeg, ffprobe):
+    assert FfmpegTimelineSync(ffmpeg_bin=ffmpeg)._ffprobe == ffprobe
+    assert FfmpegTimelineSync(ffmpeg_bin=ffmpeg, ffprobe_bin="/conf/ffprobe")._ffprobe == "/conf/ffprobe"
 
 
 def test_extract_stream_keeps_audio_rebase_flags(tmp_path, monkeypatch):

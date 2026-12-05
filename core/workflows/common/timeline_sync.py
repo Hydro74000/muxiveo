@@ -55,7 +55,8 @@ class PreparedSyncInput(Protocol):
 
 
 #: Entrée de synchro : chemin seul (conteneur ``default_format``) ou entrée préparée
-#: portant son conteneur (Matroska : FIFO live POSIX, pipe nommé ou fichier) et l'origine à rétablir.
+#: portant son conteneur (FIFO live POSIX : NUT, Matroska pour TrueHD ; pipe nommé, fichier : Matroska)
+#: et l'origine à rétablir.
 SyncInput = Path | str | PreparedSyncInput
 
 

@@ -2858,7 +2858,12 @@ class EncodeWorkflow(QObject):
         if not is_bluray_playlist(source) or not self._needs_bluray_layers(video):
             return None
         pair, _start = self._bluray_dolby_vision_pair(source, signals)
-        return pair if pair is not None and pair.base_index == stream_index else None
+        if pair is None or pair.base_index != stream_index:
+            if video.bluray_dolby_vision_pair:
+                raise EncodeError("Aperçu : couple Dolby Vision Blu-ray reconnu à l'inspection mais introuvable "
+                                  "(dovi_tool indisponible ou en échec ?).")
+            return None
+        return pair
 
     @classmethod
     def _with_bluray_el_type(cls, config: EncodeConfig, layers: BluRayDolbyVision | None) -> EncodeConfig:
@@ -3567,14 +3572,13 @@ class EncodeWorkflow(QObject):
     ) -> EncodeConfig:
         """Vidéos Blu-ray Dolby Vision lues en P7 : couches réunies une fois par playlist, sources remplacées.
 
-        Couples détectés d'abord ; muxage final natif exigé pour la configuration où ces seules vidéos sont
-        lues dans leur P7 (refus avant tout démuxage), puis préparation.
+        Couples détectés d'abord (tous, avant tout démuxage), puis préparation. Couple annoncé par l'inspection
+        mais introuvable ici (dovi_tool en échec…) : refus, jamais une sortie HDR10 seule à la place.
         """
         from core.bluray_dovi import prepare_bluray_dolby_vision, require_common_origin
         from core.matroska.hevc.access_units import HevcStreamCancelled
         from core.matroska.writer import MatroskaWriteCancelled
         from core.subprocess_utils import ProbeCancelledError
-        from core.workflows.remux_bluray_dovi import P7_NATIVE_MUX_REQUIRED
 
         cancel_event = signals._cancel_event if signals is not None else None
         dovi_tool = self._bins.get("dovi_tool") or "dovi_tool"
@@ -3597,13 +3601,15 @@ class EncodeWorkflow(QObject):
                 pair, start_offset_s = pairs[source]
                 if pair is not None and pair.base_index != stream_index:
                     pair = None
+                if pair is None and video.bluray_dolby_vision_pair:
+                    raise EncodeError(
+                        f"{source.name} : couple Dolby Vision Blu-ray reconnu à l'inspection mais introuvable à la "
+                        "préparation (dovi_tool indisponible ou en échec ?) ; P7 non reconstituée. Vérifiez dovi_tool "
+                        "ou choisissez « Remux HDR10, base seule »."
+                    )
             planned.append((video, source, stream_index, pair, start_offset_s))
-        converted = {id(video) for video, _source, _index, pair, _start in planned if pair is not None}
-        if not converted:
+        if not any(pair is not None for _video, _source, _index, pair, _start in planned):
             return config
-        if self.select_mux_backend(self._with_planned_p7(config, lambda video: id(video) in converted)).selected \
-                != "native":
-            raise EncodeError(P7_NATIVE_MUX_REQUIRED)
 
         def run(command, label):
             self._check_cancelled(signals)
