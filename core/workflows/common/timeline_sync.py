@@ -7,12 +7,18 @@ from typing import Protocol
 from core.workflows.common.track_types import TimelineMappedTrack
 
 
+def timeline_group(mapped_track: TimelineMappedTrack) -> int:
+    """Source dont la piste suit la chronologie : la sienne, ou celle dont elle dérive (vidéo P7 Blu-ray)."""
+    group = getattr(mapped_track, "timeline_index", None)
+    return int(group) if group is not None else int(mapped_track.source_file_index)
+
+
 def needs_strict_interleave(
     mapped_tracks: Sequence[TimelineMappedTrack],
     *,
     foreign_track_types: tuple[str, ...] = ("audio", "subtitle"),
 ) -> bool:
-    if len({int(mapped_track.source_file_index) for mapped_track in mapped_tracks}) < 2:
+    if len({timeline_group(mapped_track) for mapped_track in mapped_tracks}) < 2:
         return False
 
     has_subtitle_output = any(
@@ -29,10 +35,10 @@ def needs_strict_interleave(
     if primary_video is None:
         return False
 
-    primary_source = int(primary_video.source_file_index)
+    primary_source = timeline_group(primary_video)
     return any(
         str(mapped_track.track.track_type) in foreign_track_types
-        and int(mapped_track.source_file_index) != primary_source
+        and timeline_group(mapped_track) != primary_source
         for mapped_track in mapped_tracks
     )
 

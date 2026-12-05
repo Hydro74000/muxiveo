@@ -28,6 +28,13 @@ def _track_type_of(mapped_track) -> str:
     return str(getattr(getattr(mapped_track, "track", None), "track_type", ""))
 
 
+def _video_timeline_index(config: EncodeConfig, source_idx_local: dict[Path, int]) -> int:
+    """Source dont la vidéo principale suit la chronologie : la sienne (rang 0) ou sa playlist Blu-ray."""
+    videos = config.video_tracks or ([config.video] if config.video is not None else [])
+    playlist = getattr(videos[0], "bluray_dovi_source", None) if videos else None
+    return source_idx_local.get(Path(playlist), 0) if playlist is not None else 0
+
+
 def build_probe_remux_config(
     config: EncodeConfig,
     all_sources: list[Path],
@@ -52,6 +59,7 @@ def build_probe_remux_config(
         )
 
     _push_track(0, 0, "video")
+    timeline = _video_timeline_index(config, source_idx_local)
     for audio in config.audio_tracks:
         source = Path(audio.source_path or config.source)
         audio_src_idx = source_idx_local.get(source, 0)
@@ -66,7 +74,8 @@ def build_probe_remux_config(
     track_order: list[tuple[int, int] | tuple[int, int, str]] = []
     for index, source in enumerate(all_sources):
         source_tracks = tracks_by_source.get(index, [])
-        sources.append(SourceInput(path=source, file_index=index, tracks=source_tracks))
+        sources.append(SourceInput(path=source, file_index=index, tracks=source_tracks,
+                                   timeline_of=timeline if index == 0 and timeline else None))
         for track in source_tracks:
             track_order.append((index, int(track.mkv_tid)))
 
@@ -85,7 +94,8 @@ def build_sync_mapped_tracks(
 ) -> list[SyncMappedTrackPlan]:
     mapped: list[SyncMappedTrackPlan] = [
         SyncMappedTrackPlan(
-            source_file_index=0,
+            # Vidéo P7 d'une playlist Blu-ray : chronologie de la playlist (pistes non « étrangères »).
+            source_file_index=_video_timeline_index(config, source_idx_local),
             stream_index=0,
             track_type="video",
         )

@@ -42,11 +42,30 @@ def _pid(stream: dict) -> int | None:
         return None
 
 
+#: Couple écarté, playlist de plusieurs clips : chaque lecture de la playlist y corrige les jonctions
+#: d'après ses propres flux, la vidéo P7 lue à part pourrait se décaler de l'audio.
+MULTI_CLIP_REASON = ("Dolby Vision Blu-ray : playlist de plusieurs clips (ou clip rejoué), reconstitution P7 non "
+                     "prise en charge ; BL et EL laissées en pistes séparées.")
+
+
+def single_clip_timeline(title: BluRayTitle) -> bool:
+    """Playlist lue d'un seul tenant : un clip, segments contigus (aucune jonction que FFmpeg corrigerait)."""
+    segments = title.segments
+    return bool(segments) and all(
+        current.clip_id == previous.clip_id and abs(current.in_time_s - previous.out_time_s) < 0.001
+        for previous, current in zip(segments, segments[1:])
+    )
+
+
 def detect_bluray_dolby_vision(
     source: Path, streams: list[dict], detector: DoviProfileDetector,
     *, ffprobe: str = "ffprobe", cancel_event: Event | None = None,
+    rejected: Callable[[str], None] | None = None,
 ) -> BluRayDolbyVision | None:
-    """Couple BL / EL d'une playlist Blu-ray Dolby Vision, ``None`` si la playlist n'en porte pas."""
+    """Couple BL / EL d'une playlist Blu-ray Dolby Vision, ``None`` si la playlist n'en porte pas.
+
+    Playlist de plusieurs clips : couple écarté (``rejected`` reçoit la raison), comme avant sa prise en charge.
+    """
     title = title_for_playlist(source)
     if title is None:
         return None
@@ -100,6 +119,10 @@ def detect_bluray_dolby_vision(
         if Fraction(rate) <= 0:
             return None
     except (ValueError, ZeroDivisionError):
+        return None
+    if not single_clip_timeline(title):
+        if rejected is not None:
+            rejected(MULTI_CLIP_REASON)
         return None
     return BluRayDolbyVision(
         base_index, enhancement_index, base_pid, enhancement_pid, el_type, width, height, rate,
@@ -173,11 +196,30 @@ def _entry_points(data: bytes, table: int, coarse_count: int, fine_count: int) -
     return points
 
 
+def _stc_sequences(data: bytes) -> int:
+    """Séquences STC du clip (SequenceInfo), 0 si illisible."""
+    position = int.from_bytes(data[8:12], "big") + 5  # length (4) + réservé (1)
+    atc_count = data[position]
+    position += 1
+    total = 0
+    for _ in range(atc_count):
+        stc_count = data[position + 4]  # SPN_ATC_start (4), number_of_STC_sequences, offset_STC_id
+        total += stc_count
+        position += 6 + 14 * stc_count
+    return total
+
+
 def _played_range(segment: Any, pid: int, size: int) -> tuple[int, int]:
     """Octets du clip lus pour le segment : du point d'entrée précédant son début à celui qui suit sa fin."""
-    points = clip_entry_points(segment.path.parent.parent / "CLIPINF" / f"{segment.clip_id}.clpi", pid)
+    clpi = segment.path.parent.parent / "CLIPINF" / f"{segment.clip_id}.clpi"
+    try:
+        # Plusieurs séquences STC : un même instant peut revenir ; sans le STC du segment, clip entier.
+        single_stc = _stc_sequences(clpi.read_bytes()) == 1
+    except (OSError, IndexError):
+        single_stc = False
+    points = clip_entry_points(clpi, pid) if single_stc else []
     if not points:
-        return 0, size  # sans EP_map : clip entier (majorant)
+        return 0, size  # sans EP_map exploitable : clip entier (majorant)
     first = max((spn for instant, spn in points if instant <= segment.in_time_s + 1e-3), default=0)
     last = min((spn for instant, spn in points if instant >= segment.out_time_s - 1e-3), default=size // _M2TS_PACKET)
     return min(size, first * _M2TS_PACKET), min(size, max(first, last) * _M2TS_PACKET)
@@ -229,40 +271,65 @@ def _require_space(work_dir: Path, bytes_needed: int, name: str) -> None:
         raise RuntimeError(f"Espace de travail insuffisant pour préparer la vidéo Dolby Vision : {name}")
 
 
-def layers_timeline(
-    source: Path, pair: BluRayDolbyVision, ffprobe: str, *, retained_streams: Sequence[int] | None,
-    cancelled: Callable[[], bool] | None,
-) -> tuple[float, float]:
-    """Place de la vidéo P7 sur la chronologie que FFmpeg donne à la playlist (sauts de jonction corrigés).
-
-    Rend (départ de la vidéo, retard des autres pistes de la playlist), en s, tous deux ≥ 0.
-    ``retained_streams`` : flux de la playlist lus avec la vidéo P7 (FFmpeg retire de leur entrée la
-    plus ancienne de leurs origines, ``correct_input_start_times``) ; vidéo antérieure à toutes : elle part
-    de zéro et ces flux sont retardés d'autant, comme quand la BL était lue avec eux. ``None`` : origine du
-    conteneur (convention de l'encodage), sans retard.
-    """
-    from core.workflows.common.audio_timestamps import timestamp_seconds
-    from core.workflows.remux_sync_rewrite import ffmpeg_input_origin, probe_origin_payload
+def _origin_payload(source: Path, ffprobe: str, cancelled: Callable[[], bool] | None) -> dict[str, object]:
+    from core.workflows.remux_sync_rewrite import probe_origin_payload
 
     try:
-        payload = probe_origin_payload(source, ffprobe, cancel_cb=cancelled)
+        return probe_origin_payload(source, ffprobe, cancel_cb=cancelled)
     except Exception as exc:  # noqa: BLE001 — sonde illisible : refus explicite
         raise RuntimeError(f"Origine temporelle de la playlist Blu-ray introuvable : {source.name}") from exc
+
+
+def _stream_starts(payload: dict[str, object], indexes: Sequence[int]) -> list[float]:
+    from core.workflows.common.audio_timestamps import timestamp_seconds
+
     streams = payload.get("streams")
-    starts = [
+    return [
         timestamp_seconds(stream.get("start_time")) for stream in (streams if isinstance(streams, list) else [])
-        if isinstance(stream, dict) and stream.get("index") in (pair.base_index, pair.enhancement_index)
+        if isinstance(stream, dict) and stream.get("index") in indexes
         and stream.get("start_time") not in (None, "", "N/A")
     ]
+
+
+def require_common_origin(
+    source: Path, pair: BluRayDolbyVision, ffprobe: str, *, retained_streams: Sequence[int],
+    cancelled: Callable[[], bool] | None,
+) -> None:
+    """Refus avant tout démuxage si la vidéo P7 ne partage pas l'origine des autres pistes lues dans la playlist.
+
+    Vidéo P7 lue à part : sa place n'est sûre que si la playlist (conteneur), les couches et le premier des
+    flux retenus démarrent au même instant (1 ms près), origine que retiennent alors toutes les lectures.
+    """
+    from core.workflows.common.audio_timestamps import timestamp_seconds
+
+    payload = _origin_payload(source, ffprobe, cancelled)
     container = payload.get("format")
-    if not starts or not isinstance(container, dict) or container.get("start_time") in (None, "", "N/A"):
+    layers = _stream_starts(payload, (pair.base_index, pair.enhancement_index))
+    if not layers or not isinstance(container, dict) or container.get("start_time") in (None, "", "N/A"):
         raise RuntimeError(f"Origine temporelle de la playlist Blu-ray introuvable : {source.name}")
-    layers = min(starts)
-    if retained_streams is None:
-        return max(0.0, layers - timestamp_seconds(container.get("start_time"))), 0.0
-    others = ffmpeg_input_origin(payload, retained_streams) if retained_streams else layers
-    origin = min(layers, others)
-    return layers - origin, others - origin
+    origins = [min(layers), timestamp_seconds(container.get("start_time"))]
+    others = _stream_starts(payload, retained_streams)
+    if others:
+        origins.append(min(others))
+    spread_ms = (max(origins) - min(origins)) * 1000
+    if spread_ms > 1:
+        raise RuntimeError(
+            f"Dolby Vision Blu-ray : pistes de la playlist décalées de {spread_ms:.0f} ms par rapport à la vidéo "
+            f"({source.name}) ; reconstitution P7 non prise en charge, choisissez « Remux HDR10, base seule »."
+        )
+
+
+def _layers_offset_s(source: Path, pair: BluRayDolbyVision, ffprobe: str,
+                     cancelled: Callable[[], bool] | None) -> float:
+    """Départ des couches après l'origine du conteneur (s), comme ``bluray_dovi_start_offset_s``."""
+    from core.workflows.common.audio_timestamps import timestamp_seconds
+
+    payload = _origin_payload(source, ffprobe, cancelled)
+    container = payload.get("format")
+    layers = _stream_starts(payload, (pair.base_index, pair.enhancement_index))
+    if not layers or not isinstance(container, dict) or container.get("start_time") in (None, "", "N/A"):
+        raise RuntimeError(f"Origine temporelle de la playlist Blu-ray introuvable : {source.name}")
+    return max(0.0, min(layers) - timestamp_seconds(container.get("start_time")))
 
 
 def prepare_bluray_dolby_vision(
@@ -270,14 +337,11 @@ def prepare_bluray_dolby_vision(
     ffmpeg: str, dovi_tool: str, run: Callable[[list[str], str], object],
     cancelled: Callable[[], bool] | None,
     ffprobe: str = "ffprobe",
-    start_s: float | None = None,
 ) -> Path:
-    """Piste vidéo P7 (BL + EL + RPU) sur la chronologie que FFmpeg donne à la playlist, pour le remux et
-    l'encodage.
+    """Piste vidéo P7 (BL + EL + RPU) placée sur la chronologie de la playlist, pour le remux et l'encodage.
 
-    Sauts de jonction des clips corrigés par FFmpeg (lecture sans ``-copyts``), comme toute autre lecture de
-    la playlist ; ``start_s`` : départ de la vidéo dans ses horodatages (défaut : écart à l'origine du
-    conteneur, :func:`layers_timeline`).
+    Lecture sans ``-copyts`` (chronologie de FFmpeg, comme toute autre lecture de la playlist) ; départ des
+    couches rapporté à l'origine du conteneur (:func:`require_common_origin` : nul dans les cas pris en charge).
     """
     from core.workflows.common.ffmpeg_runtime import matroska_output_args
 
@@ -289,8 +353,7 @@ def prepare_bluray_dolby_vision(
     _require_space(work_dir, estimated_layer_bytes(title, pair), source.name)
     timed = work_dir / "base.mkv"
     timed_enhancement = work_dir / "enhancement.mkv"
-    if start_s is None:
-        start_s, _shift = layers_timeline(source, pair, ffprobe, retained_streams=None, cancelled=cancelled)
+    start_s = _layers_offset_s(source, pair, ffprobe, cancelled)
     # FFmpeg ramène l'entrée au départ des seules couches lues : leur place est rétablie.
     run([
         ffmpeg, "-nostdin", "-v", "error", "-itsoffset", f"{start_s:.9f}",

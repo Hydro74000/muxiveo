@@ -24,9 +24,18 @@ from core.subprocess_utils import (
     kill_process_tree, subprocess_text_kwargs, subprocess_windows_no_window_kwargs,
     watch_process_cancellation,
 )
+from core.bluray import append_ffmpeg_input_args
 from core.workflows.common.ffmpeg_runtime import cli_path as _cli_path
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
+from core.workflows.common.timeline_sync import timeline_group
 from core.workflows.remux_models import RemuxError, SourceInput
+
+
+def _input_args(path: Path | str) -> list[str]:
+    """Entrée FFmpeg d'une source : playlist Blu-ray par ``-playlist N -i bluray:``, sinon ``-i``."""
+    args: list[str] = []
+    append_ffmpeg_input_args(args, path, cli_path=_cli_path)
+    return args
 
 
 #: Constante isolée pour aiguillage Windows. Les tests doivent monkeypatcher
@@ -493,7 +502,7 @@ class FfmpegTimelineSync:
                     "-y",
                     "-loglevel", "error",
                     "-nostdin",
-                    "-i", _cli_path(src.path),
+                    *_input_args(src.path),
                     "-map", f"0:{stream_index}",
                     *self._thread_args,
                     "-c", "copy",
@@ -586,7 +595,7 @@ class FfmpegTimelineSync:
                     self._ffmpeg,
                     "-hide_banner",
                     "-loglevel", "error",
-                    "-i", _cli_path(src.path),
+                    *_input_args(src.path),
                     "-map", f"0:{stream_index}",
                     *self._thread_args,
                     "-c", "copy",
@@ -664,7 +673,7 @@ class FfmpegTimelineSync:
         for mt in mapped_tracks:
             if mt.track.track_type not in {"audio", "subtitle"}:
                 continue
-            if mt.source_file_index == primary_video.source_file_index:
+            if timeline_group(mt) == timeline_group(primary_video):
                 continue
 
             if cancel_cb is not None and cancel_cb():
@@ -719,7 +728,7 @@ class FfmpegTimelineSync:
         cmd = [
             self._ffmpeg,
             "-hide_banner", "-y",
-            "-i", _cli_path(source),
+            *_input_args(source),
             "-map", f"0:{stream_index}",
             *self._thread_args,
             "-c", "copy",
@@ -757,7 +766,7 @@ class FfmpegTimelineSync:
         cmd = [
             self._ffmpeg,
             "-hide_banner", "-loglevel", "error",
-            "-i", _cli_path(source),
+            *_input_args(source),
             "-map", f"0:{stream_index}",
             *self._thread_args,
             "-c", "copy",

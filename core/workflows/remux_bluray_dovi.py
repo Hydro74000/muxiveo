@@ -3,7 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
-from core.bluray_dovi import BluRayDolbyVision, layers_timeline, prepare_bluray_dolby_vision
+from core.bluray_dovi import BluRayDolbyVision, prepare_bluray_dolby_vision, require_common_origin
 from core.matroska.mux_plan import deterministic_source_identity
 from core.matroska.reader import MatroskaReader
 from core.workflows.remux_mapping import resolve_mapped_tracks
@@ -61,8 +61,10 @@ def _with_prepared_videos(
             prepared[key] = artifact(source_path, pair, len(prepared))
         index = max(entry.file_index for entry in sources) + 1
         origin = f"{deterministic_source_identity(source_path)}:p7:{pair.base_pid}"
+        # Même chronologie que la playlist : ses autres pistes ne sont pas « étrangères » à cette vidéo.
         sources.append(SourceInput(
             prepared[key], index, [replace(track, mkv_tid=0, bluray_dolby_vision=None)], origin_identity=origin,
+            timeline_of=mapped.source_file_index,
         ))
         order[position] = (index, 0, track.entry_id)
     if not prepared:
@@ -84,35 +86,20 @@ def prepare_remux_bluray_dovi(
 ) -> RemuxConfig:
     """Configuration dont chaque vidéo P7 retenue lit sa piste reconstituée (une préparation par couple).
 
-    Vidéo placée sur la chronologie que FFmpeg donne aux autres pistes de la playlist (même origine :
-    celle de ces pistes, :func:`layers_timeline`). Vidéo antérieure à toutes : ces pistes sont retardées
-    d'autant, par ``-itsoffset`` sur la playlist (muxage FFmpeg) ou à sa canonicalisation (muxage natif).
-    Muxage FFmpeg : départ de la vidéo rétabli par ``-itsoffset`` sur la P7, que FFmpeg ramène à zéro.
+    Refus avant tout démuxage si les autres pistes lues dans la playlist ne partagent pas l'origine de la
+    vidéo (:func:`require_common_origin`) : vidéo et pistes sont alors placées à l'identique par les deux
+    muxages (``native`` : sans effet sur la préparation).
     """
     retained: dict[Path, list[int]] = {}
     for mapped in resolve_mapped_tracks(planned_remux_bluray_dovi(config)):
         retained.setdefault(Path(mapped.source_path), []).append(int(mapped.stream_index))
-    offsets = dict(config.input_timestamp_offsets)
-    canonical = dict(config.canonical_input_offsets)
-    starts: dict[Path, float] = {}
 
     def artifact(source: Path, pair: BluRayDolbyVision, rank: int) -> Path:
-        start, shift = layers_timeline(
-            source, pair, ffprobe, retained_streams=retained.get(source, []), cancelled=cancelled,
-        )
-        path = prepare_bluray_dolby_vision(
+        require_common_origin(source, pair, ffprobe, retained_streams=retained.get(source, []), cancelled=cancelled)
+        return prepare_bluray_dolby_vision(
             source, pair, work_dir / f"bluray-dovi-{rank}",
-            ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run, cancelled=cancelled, start_s=start,
+            ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run, cancelled=cancelled,
         )
-        starts[path] = start
-        if shift:
-            target = canonical if native else offsets
-            target[source] = target.get(source, 0.0) + shift
-        return path
 
-    prepared_config, prepared = _with_prepared_videos(config, artifact)
-    if not prepared:
-        return config
-    if not native:
-        offsets.update(starts)
-    return replace(prepared_config, input_timestamp_offsets=offsets, canonical_input_offsets=canonical)
+    prepared_config, _prepared = _with_prepared_videos(config, artifact)
+    return prepared_config

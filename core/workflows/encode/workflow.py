@@ -3493,6 +3493,7 @@ class EncodeWorkflow(QObject):
             streams = self._ffprobe_stream_dicts(payload)
             pair = detect_bluray_dolby_vision(
                 source, streams, detector, ffprobe=self._ffprobe_path(), cancel_event=cancel_event,
+                rejected=lambda reason: self.log_message.emit("WARN", reason),
             )
         except ProbeCancelledError as exc:
             raise TaskCancelledError() from exc
@@ -3524,12 +3525,23 @@ class EncodeWorkflow(QObject):
             return found.el_type
         raise EncodeError(f"Dolby Vision P7 Blu-ray : type FEL/MEL illisible sur la vidéo reconstituée ({artifact.name}).")
 
+    def _playlist_streams(self, config: EncodeConfig, playlist: Path) -> list[int]:
+        """Flux audio et sous-titres que l'encodage lit dans ``playlist`` (copie générique des sous-titres comprise)."""
+        streams = [int(audio.stream_index) for audio in config.audio_tracks
+                   if Path(audio.source_path or config.source) == playlist]
+        streams += [int(index) for path, index in config.subtitle_tracks if Path(path) == playlist]
+        if config.copy_subtitles and not config.subtitle_tracks and Path(config.source) == playlist:
+            payload = self._hdr_metadata_service.ffprobe_streams_payload(playlist) or {}
+            streams += [index for stream in self._ffprobe_stream_dicts(payload)
+                        if stream.get("codec_type") == "subtitle" and isinstance(index := stream.get("index"), int)]
+        return streams
+
     def _prepare_bluray_dolby_vision(
         self, config: EncodeConfig, work_dir: Path, signals: TaskSignals | None,
     ) -> EncodeConfig:
         """Vidéos Blu-ray Dolby Vision lues en P7 : couches réunies une fois par playlist, sources remplacées."""
         from core.bluray import is_bluray_playlist
-        from core.bluray_dovi import prepare_bluray_dolby_vision
+        from core.bluray_dovi import prepare_bluray_dolby_vision, require_common_origin
         from core.matroska.hevc.access_units import HevcStreamCancelled
         from core.matroska.writer import MatroskaWriteCancelled
         from core.subprocess_utils import ProbeCancelledError
@@ -3570,15 +3582,25 @@ class EncodeWorkflow(QObject):
             if source not in artifacts:
                 kind = f"P7 {pair.el_type}" if pair.el_type else "P7"
                 self.log_message.emit("INFO", f"Préparation Dolby Vision {kind} : {source.name}")
+                cancelled = cancel_event.is_set if cancel_event is not None else None
                 try:
+                    # Pistes de la playlist relues à part : même origine exigée avant tout démuxage.
+                    require_common_origin(
+                        source, pair, self._ffprobe_path(),
+                        retained_streams=self._playlist_streams(config, source), cancelled=cancelled,
+                    )
                     # Départ rapporté à l'origine du conteneur, comme bluray_dovi_start_offset_s.
                     artifact = prepare_bluray_dolby_vision(
                         source, pair, work_dir / f"bluray-dovi-{len(artifacts)}",
                         ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), dovi_tool=dovi_tool, run=run,
-                        cancelled=cancel_event.is_set if cancel_event is not None else None,
+                        cancelled=cancelled,
                     )
                 except (ProbeCancelledError, HevcStreamCancelled, MatroskaWriteCancelled) as exc:
                     raise TaskCancelledError() from exc
+                except RuntimeError as exc:
+                    if isinstance(exc, EncodeError):
+                        raise
+                    raise EncodeError(str(exc)) from exc
                 self._check_cancelled(signals)
                 artifacts[source] = artifact, self._prepared_p7_el_type(artifact, pair, signals)
             artifact, el_type = artifacts[source]
@@ -3588,6 +3610,7 @@ class EncodeWorkflow(QObject):
                 dovi_source_profile=f"p7_{el_type.lower()}",
                 bluray_dovi_el_type=el_type,
                 bluray_dovi_start_offset_s=start_offset_s,
+                bluray_dovi_source=source,
             ))
         if not artifacts:
             return config

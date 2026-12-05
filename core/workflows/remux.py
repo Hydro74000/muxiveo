@@ -326,7 +326,8 @@ class RemuxWorkflow(QObject):
         if positions := bluray_dovi_video_positions(config):
             # Backend décidé sur le job ; préparations (canonicalisation…) sans la BL, lue dans la P7.
             planned = self.backend_report(planned_remux_bluray_dovi(config))
-            report["preparation_commands"] = planned.get("preparation_commands") or []
+            for key in ("preparation_commands", "preparation_actions"):
+                report[key] = planned.get(key) or []
             report["bluray_dovi_video_positions"] = list(positions)
         if report["selected_backend"] == "ffmpeg":
             return {

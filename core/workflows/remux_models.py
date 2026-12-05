@@ -274,6 +274,8 @@ class SourceInput:
     has_chapters:            bool                   = False
     #: Identité stable de la source d'origine, conservée lors des matérialisations temporaires.
     origin_identity:         str                    = field(default="", repr=False)
+    #: ``file_index`` de la source dont cette entrée partage la chronologie (vidéo P7 d'une playlist Blu-ray).
+    timeline_of:             int | None             = field(default=None, repr=False)
 
 
 # =============================================================================
@@ -328,9 +330,6 @@ class RemuxConfig:
     sync_calibrations: dict[str, dict] = field(default_factory=dict)
     #: Compensation des seules entrées matérialisées (état runtime, absent du contrat JSON).
     input_timestamp_offsets: dict[Path, float] = field(default_factory=dict, repr=False)
-    #: Retard (s) donné à une source non Matroska à sa canonicalisation (muxage natif) : pistes d'une playlist
-    #: Blu-ray dont la vidéo P7, lue à part, commence avant elles.
-    canonical_input_offsets: dict[Path, float] = field(default_factory=dict, repr=False)
     crossfade_ms: int = 80
     clean_nfo: bool = True
 

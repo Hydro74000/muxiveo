@@ -645,6 +645,7 @@ class FileInspector:
                     path, [video.raw for video in info.video_tracks], detector,
                     ffprobe=str(self._ffprobe),
                     cancel_event=self._cancel_event,
+                    rejected=self._emit_verbose,
                 )
             except ProbeCancelledError as exc:
                 raise InspectionCancelled(path, "inspection annulée") from exc

@@ -15,6 +15,9 @@ from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 PAIR = BluRayDolbyVision(0, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
 
 
+_ONE_CLIP = (SimpleNamespace(clip_id="00070", in_time_s=4199.0, out_time_s=12062.856),)
+
+
 def _video(index, pid, *, width=3840, height=2160):
     return {
         "index": index, "id": hex(pid), "codec_type": "video", "codec_name": "hevc",
@@ -32,7 +35,8 @@ def test_identifies_blu_ray_pair_with_rpu_and_stream_evidence(monkeypatch, secon
     declared = [SimpleNamespace(kind="video", pid=PAIR.base_pid)]
     if secondary_declared:
         declared.append(SimpleNamespace(kind="secondary_video", pid=PAIR.enhancement_pid))
-    monkeypatch.setattr(bluray_dovi, "title_for_playlist", lambda _path: SimpleNamespace(streams=declared))
+    monkeypatch.setattr(bluray_dovi, "title_for_playlist",
+                        lambda _path: SimpleNamespace(streams=declared, segments=_ONE_CLIP))
     monkeypatch.setattr(bluray_dovi, "_dolby_vision_groups", lambda *_args: group)
     detector = Mock(spec=DoviProfileDetector)
     detector.detect_from_dovi_tool.return_value = SimpleNamespace(profile=7, el_type="FEL")
@@ -57,7 +61,7 @@ def test_remux_routes_a_shared_p7_artifact_only_for_selected_logical_video(tmp_p
     artifact = tmp_path / "p7.mkv"
     prepare = Mock(return_value=artifact)
     monkeypatch.setattr(remux_bluray_dovi, "prepare_bluray_dolby_vision", prepare)
-    monkeypatch.setattr(remux_bluray_dovi, "layers_timeline", lambda *_a, **_k: (0.0, 0.0))
+    monkeypatch.setattr(remux_bluray_dovi, "require_common_origin", lambda *_a, **_k: None)
     kwargs = {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "dovi_tool": "dovi_tool",
               "run": Mock(), "cancelled": lambda: False, "native": True}
     assert remux_bluray_dovi.bluray_dovi_video_positions(config) == (0, 1)
@@ -73,7 +77,8 @@ def test_remux_routes_a_shared_p7_artifact_only_for_selected_logical_video(tmp_p
 @pytest.mark.parametrize("has_stream_group", [False, True])
 def test_unsignalled_pair_needs_an_rpu_read_in_the_el(monkeypatch, has_stream_group):
     declared = [SimpleNamespace(kind="video", pid=PAIR.base_pid)]
-    monkeypatch.setattr(bluray_dovi, "title_for_playlist", lambda _path: SimpleNamespace(streams=declared))
+    monkeypatch.setattr(bluray_dovi, "title_for_playlist",
+                        lambda _path: SimpleNamespace(streams=declared, segments=_ONE_CLIP))
     monkeypatch.setattr(bluray_dovi, "_dolby_vision_groups",
                         lambda *_args: [(PAIR.base_pid, PAIR.enhancement_pid)] if has_stream_group else [])
     detector = Mock(spec=DoviProfileDetector)
@@ -84,75 +89,136 @@ def test_unsignalled_pair_needs_an_rpu_read_in_the_el(monkeypatch, has_stream_gr
     assert pair == (replace(PAIR, el_type=None) if has_stream_group else None)
 
 
-@pytest.mark.parametrize("starts,retained,expected", [
-    ((4200.5, 4199.0), [2], (1.5, 0.0)),    # audio retenu le plus ancien : son origine, vidéo à 1,5 s
-    ((4199.0, 4199.6), [2], (0.0, 0.6)),    # vidéo la plus ancienne : elle part de zéro, audio retardé
-    ((4199.0, 4199.6), [], (0.0, 0.0)),     # vidéo seule de la playlist
-    ((4200.5, 4199.0), None, (1.5, 0.0)),   # encodage : origine du conteneur
+@pytest.mark.parametrize("segments,accepted", [
+    (_ONE_CLIP, True),
+    # Segments contigus d'un même clip : lecture d'un seul tenant.
+    ((SimpleNamespace(clip_id="00070", in_time_s=4199.0, out_time_s=5000.0),
+      SimpleNamespace(clip_id="00070", in_time_s=5000.0, out_time_s=12062.856)), True),
+    # Seamless branching : clips qui se chevauchent (jonctions corrigées par FFmpeg).
+    ((SimpleNamespace(clip_id="00055", in_time_s=4198.333, out_time_s=4606.283),
+      SimpleNamespace(clip_id="00041", in_time_s=4605.875, out_time_s=4689.25)), False),
+    # Boucle de menu : même clip rejoué, horodatages qui repartent.
+    ((SimpleNamespace(clip_id="00038", in_time_s=4199.0, out_time_s=4214.015),) * 2, False),
 ])
-def test_layers_timeline_shares_the_origin_of_the_retained_streams(monkeypatch, starts, retained, expected):
+def test_only_single_clip_playlists_get_a_p7_pair(monkeypatch, segments, accepted):
+    declared = [SimpleNamespace(kind="video", pid=PAIR.base_pid)]
+    monkeypatch.setattr(bluray_dovi, "title_for_playlist",
+                        lambda _path: SimpleNamespace(streams=declared, segments=segments))
+    monkeypatch.setattr(bluray_dovi, "_dolby_vision_groups", lambda *_args: [])
+    detector = Mock(spec=DoviProfileDetector)
+    detector.detect_from_dovi_tool.return_value = SimpleNamespace(profile=7, el_type="FEL")
+    reasons = []
+    pair = bluray_dovi.detect_bluray_dolby_vision(
+        Path("00800.mpls"), [_video(0, PAIR.base_pid), _video(4, PAIR.enhancement_pid)], detector,
+        rejected=reasons.append,
+    )
+    assert (pair is not None) == accepted
+    assert reasons == ([] if accepted else [bluray_dovi.MULTI_CLIP_REASON])
+
+
+def _origin(monkeypatch, *, container, layers, audio, subtitle=None):
     from core.workflows import remux_sync_rewrite
 
-    video, audio = starts
+    streams = [{"index": 0, "start_time": str(layers)}, {"index": 4, "start_time": str(layers)},
+               {"index": 2, "start_time": str(audio)}]
+    if subtitle is not None:
+        streams.append({"index": 6, "start_time": str(subtitle)})
     monkeypatch.setattr(remux_sync_rewrite, "probe_origin_payload", lambda *_a, **_k: {
-        "format": {"start_time": str(min(video, audio)), "format_name": "mpegts"},
-        "streams": [{"index": 0, "start_time": str(video)}, {"index": 4, "start_time": str(video)},
-                    {"index": 2, "start_time": str(audio)}],
-    })
-    timeline = bluray_dovi.layers_timeline(Path("00800.mpls"), PAIR, "ffprobe", retained_streams=retained,
-                                           cancelled=None)
-    assert timeline == pytest.approx(expected)
+        "format": {"start_time": str(container), "format_name": "mpegts"}, "streams": streams})
 
 
-def test_layers_are_demuxed_on_the_ffmpeg_timeline_at_their_start(tmp_path, monkeypatch):
+@pytest.mark.parametrize("container,layers,audio,retained,accepted", [
+    (4199.0, 4199.0, 4199.0, [2], True),       # disque réel : tout à 4199,000 s
+    (4199.0, 4199.0, 4199.0005, [2], True),    # écart sous la milliseconde
+    (4199.0, 4199.0, 4200.0, [2], False),      # audio retenu en retard sur la vidéo
+    (4199.0, 4199.5, 4199.0, [2], False),      # vidéo en retard sur le conteneur
+    (4199.0, 4199.0, 4200.0, [], True),        # vidéo seule de la playlist
+])
+def test_p7_requires_the_origin_of_the_retained_playlist_tracks(monkeypatch, container, layers, audio, retained,
+                                                                accepted):
+    _origin(monkeypatch, container=container, layers=layers, audio=audio)
+
+    def check():
+        bluray_dovi.require_common_origin(Path("00800.mpls"), PAIR, "ffprobe", retained_streams=retained,
+                                          cancelled=None)
+
+    if accepted:
+        check()
+    else:
+        with pytest.raises(RuntimeError, match="base seule"):
+            check()
+
+
+def test_layers_are_demuxed_on_the_ffmpeg_timeline(tmp_path, monkeypatch):
     monkeypatch.setattr(bluray_dovi, "title_for_playlist", lambda _path: SimpleNamespace(segments=()))
+    _origin(monkeypatch, container=4199.0, layers=4199.0, audio=4199.0)
 
     class StopAfterCommand(Exception):
         pass
 
     def run(command, label):
-        # Sans -copyts : sauts de jonction des clips corrigés par FFmpeg, comme pour les autres pistes.
+        # Sans -copyts : sauts de jonction corrigés par FFmpeg, comme pour toute autre lecture de la playlist.
         assert "-copyts" not in command
-        assert command[command.index("-itsoffset") + 1] == "1.500000000"
+        assert command[command.index("-itsoffset") + 1] == "0.000000000"
         assert command.index("-itsoffset") < command.index("-i") < command.index("-map")
         raise StopAfterCommand
 
     with pytest.raises(StopAfterCommand):
         bluray_dovi.prepare_bluray_dolby_vision(
             tmp_path / "00800.mpls", PAIR, tmp_path / "work", ffmpeg="ffmpeg", dovi_tool="dovi_tool", run=run,
-            cancelled=None, start_s=1.5,
+            cancelled=None,
         )
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_remux_delays_playlist_tracks_when_the_p7_video_starts_first(tmp_path, monkeypatch, native):
+def test_remux_checks_the_origin_of_the_tracks_read_with_the_p7(tmp_path, monkeypatch):
+    from core.workflows.common.timeline_sync import needs_strict_interleave
+    from core.workflows.remux_mapping import requires_file_sync_fallback_for_offsets, resolve_mapped_tracks
+    from core.workflows.remux_timeline_sync import FfmpegTimelineSync
+
     source = tmp_path / "00800.mpls"
     source.touch()
     base = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
-    audio = TrackEntry(2, "audio", "DTS", "", "", "")
-    config = RemuxConfig([SourceInput(source, 0, [base, audio])], tmp_path / "out.mkv",
-                         [(0, 0, base.entry_id), (0, 2, audio.entry_id)])
+    audio = TrackEntry(2, "audio", "DTS", "", "", "", time_shift_ms=40)
+    subtitle = TrackEntry(6, "subtitle", "PGS", "", "", "")
+    config = RemuxConfig([SourceInput(source, 0, [base, audio, subtitle])], tmp_path / "out.mkv",
+                         [(0, 0, base.entry_id), (0, 2, audio.entry_id), (0, 6, subtitle.entry_id)])
+    checked = []
+    monkeypatch.setattr(remux_bluray_dovi, "require_common_origin",
+                        lambda _s, _p, _f, *, retained_streams, cancelled: checked.append(retained_streams))
     artifact = tmp_path / "p7.mkv"
-    retained = []
-
-    def timeline(_source, _pair, _ffprobe, *, retained_streams, cancelled):
-        retained.append(retained_streams)
-        return 0.0, 0.6
-
-    monkeypatch.setattr(remux_bluray_dovi, "layers_timeline", timeline)
-    prepare = Mock(return_value=artifact)
-    monkeypatch.setattr(remux_bluray_dovi, "prepare_bluray_dolby_vision", prepare)
+    monkeypatch.setattr(remux_bluray_dovi, "prepare_bluray_dolby_vision", Mock(return_value=artifact))
     result = remux_bluray_dovi.prepare_remux_bluray_dovi(
         config, tmp_path, ffmpeg="ffmpeg", ffprobe="ffprobe", dovi_tool="dovi_tool", run=Mock(),
-        cancelled=lambda: False, native=native,
+        cancelled=lambda: False,
     )
-    assert retained == [[2]]  # origine prise sur les seules pistes lues avec la P7
-    assert prepare.call_args.kwargs["start_s"] == 0.0
-    if native:
-        assert result.canonical_input_offsets == {source: 0.6} and result.input_timestamp_offsets == {}
-    else:
-        assert result.input_timestamp_offsets == {source: 0.6, artifact: 0.0}
-        assert result.canonical_input_offsets == {}
+    assert checked == [[2, 6]]
+    assert result.input_timestamp_offsets == config.input_timestamp_offsets
+    mapped = resolve_mapped_tracks(result)
+    # Pistes de la playlist sur la chronologie de la P7 : ni « étrangères », ni normalisées à part.
+    assert not needs_strict_interleave(mapped)
+    assert not requires_file_sync_fallback_for_offsets(mapped)
+    assert FfmpegTimelineSync._collect_foreign_targets(
+        mapped_tracks=mapped, source_by_index={s.file_index: s for s in result.sources}) == []
+
+    monkeypatch.setattr(remux_bluray_dovi, "require_common_origin", Mock(side_effect=RuntimeError("base seule")))
+    prepare = Mock()
+    monkeypatch.setattr(remux_bluray_dovi, "prepare_bluray_dolby_vision", prepare)
+    with pytest.raises(RuntimeError, match="base seule"):
+        remux_bluray_dovi.prepare_remux_bluray_dovi(
+            config, tmp_path, ffmpeg="ffmpeg", ffprobe="ffprobe", dovi_tool="dovi_tool", run=Mock(),
+            cancelled=lambda: False,
+        )
+    prepare.assert_not_called()  # refus avant tout démuxage
+
+
+def test_timeline_sync_opens_a_bluray_playlist_through_libbluray(tmp_path, monkeypatch):
+    from core.workflows import remux_timeline_sync
+
+    playlist = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
+    monkeypatch.setattr("core.bluray.title_for_playlist",
+                        lambda _path: SimpleNamespace(playlist_id=800, disc_root=tmp_path))
+    assert remux_timeline_sync._input_args(playlist) == ["-playlist", "800", "-i", f"bluray:{tmp_path}"]
+    assert remux_timeline_sync._input_args(tmp_path / "audio.mka")[0] == "-i"
 
 
 def _m2ts(path, pids):
@@ -165,8 +231,9 @@ def _m2ts(path, pids):
     return path
 
 
-def _clpi(path, pid, points):
-    """CLPI réduit à son EP_map : (rang k → instant k × 2²⁰ / 90 kHz, numéro de paquet)."""
+def _clpi(path, pid, points, *, stc_sequences=1):
+    """CLPI réduit : SequenceInfo (une ATC, ``stc_sequences`` STC) puis EP_map (rang k → k × 2²⁰ / 90 kHz)."""
+    sequence = bytes(4) + bytes([0, 1]) + bytes(4) + bytes([stc_sequences, 0]) + bytes(14) * stc_sequences
     coarse = bytearray()
     fine = bytearray()
     for rank, (k, spn) in enumerate(points):
@@ -177,7 +244,9 @@ def _clpi(path, pid, points):
     ep_map = bytes([0, 1]) + pid.to_bytes(2, "big") + ((len(points) << 18) | len(points)).to_bytes(6, "big") + \
         (14).to_bytes(4, "big") + table
     cpi = (len(ep_map) + 2).to_bytes(4, "big") + bytes([0, 1]) + ep_map
-    path.write_bytes(b"HDMV0300" + bytes(8) + (40).to_bytes(4, "big") + bytes(20) + cpi)
+    cpi_address = 40 + len(sequence)
+    path.write_bytes(b"HDMV0300" + (40).to_bytes(4, "big") + bytes(4) + cpi_address.to_bytes(4, "big")
+                     + bytes(20) + sequence + cpi)
     return path
 
 
@@ -200,6 +269,10 @@ def test_layer_size_counts_every_played_segment_from_the_ep_map(tmp_path):
         (0.0, 0), pytest.approx((2**20 / 90000, 4096)), pytest.approx((2**21 / 90000, 8192))]
     title = SimpleNamespace(segments=(_segment(clip, 0, 2**20 / 90000),))
     assert bluray_dovi.estimated_layer_bytes(title, PAIR) == clip.stat().st_size // 2
+    # Deux séquences STC : un même instant peut revenir, EP_map écartée (clip entier).
+    _clpi(tmp_path / "CLIPINF" / "00002.clpi", PAIR.base_pid, [(0, 0), (1, 4096), (2, 8192)], stc_sequences=2)
+    size = clip.stat().st_size
+    assert bluray_dovi._played_range(title.segments[0], PAIR.base_pid, size) == (0, size)
 
 
 def test_insufficient_space_stops_before_demuxing_the_layers(tmp_path, monkeypatch):
