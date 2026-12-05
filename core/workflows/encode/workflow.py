@@ -3201,7 +3201,9 @@ class EncodeWorkflow(QObject):
         errors.extend(self._restoration_validation_errors(config))
         # Backend natif strict : toute incompatibilité est signalée avant
         # l'encodage lourd, aucun repli FFmpeg n'est autorisé.
-        mux_decision = self.select_mux_backend(config)
+        # Vidéos Blu-ray à reconstituer : lues dans leur P7 Matroska au muxage (prévision).
+        mux_decision = self.select_mux_backend(
+            self._with_planned_p7(config, lambda video: self._requests_bluray_layers(config, video)))
         if mux_decision.requested == "native" and mux_decision.diagnostics:
             errors.extend(
                 f"Backend natif indisponible : {reason}."
@@ -3536,46 +3538,44 @@ class EncodeWorkflow(QObject):
                         if stream.get("codec_type") == "subtitle" and isinstance(index := stream.get("index"), int)]
         return streams
 
-    def _require_native_mux_for_p7(self, config: EncodeConfig, work_dir: Path) -> None:
-        """Refus avant tout démuxage si le muxage final d'une vidéo P7 Blu-ray ne serait pas natif.
-
-        Décision prise sur la configuration prévue : vidéos des playlists lues dans une P7 Matroska.
-        """
-        from core.bluray import is_bluray_playlist
-        from core.workflows.remux_bluray_dovi import P7_NATIVE_MUX_REQUIRED
-
+    def _with_planned_p7(self, config: EncodeConfig, converted: Callable[[VideoEncodeSettings], bool]) -> EncodeConfig:
+        """Configuration prévue : vidéos ``converted`` lues dans leur P7 Matroska (une par vidéo, rien n'est lu)."""
+        videos = self._video_tracks(config)
         planned = [
-            dataclasses.replace(video, source_path=work_dir / "bluray-dovi" / "p7.mkv", stream_index=0)
-            if self._needs_bluray_layers(video) and is_bluray_playlist(self._video_source_from_settings(config, video))
-            else video
-            for video in self._video_tracks(config)
+            dataclasses.replace(video, source_path=Path("<P7>") / f"bluray-dovi-{rank}" / "p7.mkv", stream_index=0)
+            if converted(video) else video
+            for rank, video in enumerate(videos)
         ]
-        planned_config = dataclasses.replace(config, video=planned[0], video_tracks=planned) if planned else config
-        if self.select_mux_backend(planned_config).selected != "native":
-            raise EncodeError(P7_NATIVE_MUX_REQUIRED)
+        if not videos or planned == videos:
+            return config
+        if not config.video_tracks:
+            return dataclasses.replace(config, video=planned[0])
+        return dataclasses.replace(config, video=planned[0], video_tracks=planned)
+
+    def _requests_bluray_layers(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
+        """Vidéo d'une playlist Blu-ray à lire en P7 si la playlist porte un couple (prévision de la validation)."""
+        from core.bluray import is_bluray_playlist
+
+        return self._needs_bluray_layers(video) and is_bluray_playlist(self._video_source_from_settings(config, video))
 
     def _prepare_bluray_dolby_vision(
         self, config: EncodeConfig, work_dir: Path, signals: TaskSignals | None,
     ) -> EncodeConfig:
-        """Vidéos Blu-ray Dolby Vision lues en P7 : couches réunies une fois par playlist, sources remplacées."""
-        from core.bluray import is_bluray_playlist
+        """Vidéos Blu-ray Dolby Vision lues en P7 : couches réunies une fois par playlist, sources remplacées.
+
+        Couples détectés d'abord ; muxage final natif exigé pour la configuration où ces seules vidéos sont
+        lues dans leur P7 (refus avant tout démuxage), puis préparation.
+        """
         from core.bluray_dovi import prepare_bluray_dolby_vision, require_common_origin
         from core.matroska.hevc.access_units import HevcStreamCancelled
         from core.matroska.writer import MatroskaWriteCancelled
         from core.subprocess_utils import ProbeCancelledError
+        from core.workflows.remux_bluray_dovi import P7_NATIVE_MUX_REQUIRED
 
-        resolved: list[VideoEncodeSettings] = []
-        pairs: dict[Path, tuple[BluRayDolbyVision | None, float]] = {}
-        artifacts: dict[Path, tuple[Path, str]] = {}
-        source_remap: dict[tuple[Path, int], Path] = {}
-        unchanged_inputs: set[tuple[Path, int]] = set()
         cancel_event = signals._cancel_event if signals is not None else None
         dovi_tool = self._bins.get("dovi_tool") or "dovi_tool"
-
-        def run(command, label):
-            self._check_cancelled(signals)
-            self._runner._run_cmd(command, cwd=work_dir, label=label, signals=signals)
-
+        pairs: dict[Path, tuple[BluRayDolbyVision | None, float]] = {}
+        planned: list[tuple[VideoEncodeSettings, Path, int, BluRayDolbyVision | None, float]] = []
         for video in self._video_tracks(config):
             source = self._video_source_from_settings(config, video)
             stream_index = self._video_stream_from_settings(video)
@@ -3585,20 +3585,35 @@ class EncodeWorkflow(QObject):
                     f"{source.name} : les options Dolby Vision exigent la piste P7 complète, "
                     "base et couche d’amélioration."
                 )
-            if not self._needs_bluray_layers(video) or not is_bluray_playlist(source):
-                unchanged_inputs.add((source, stream_index))
-                resolved.append(video)
-                continue
+            pair, start_offset_s = None, 0.0
+            if self._requests_bluray_layers(config, video):
+                self._check_cancelled(signals)
+                if source not in pairs:
+                    pairs[source] = self._bluray_dolby_vision_pair(source, signals)
+                pair, start_offset_s = pairs[source]
+                if pair is not None and pair.base_index != stream_index:
+                    pair = None
+            planned.append((video, source, stream_index, pair, start_offset_s))
+        converted = {id(video) for video, _source, _index, pair, _start in planned if pair is not None}
+        if not converted:
+            return config
+        if self.select_mux_backend(self._with_planned_p7(config, lambda video: id(video) in converted)).selected \
+                != "native":
+            raise EncodeError(P7_NATIVE_MUX_REQUIRED)
+
+        def run(command, label):
             self._check_cancelled(signals)
-            if source not in pairs:
-                pairs[source] = self._bluray_dolby_vision_pair(source, signals)
-            pair, start_offset_s = pairs[source]
-            if pair is None or pair.base_index != stream_index:
+            self._runner._run_cmd(command, cwd=work_dir, label=label, signals=signals)
+
+        resolved: list[VideoEncodeSettings] = []
+        artifacts: dict[Path, tuple[Path, str]] = {}
+        source_remap: dict[tuple[Path, int], Path] = {}
+        unchanged_inputs: set[tuple[Path, int]] = set()
+        for video, source, stream_index, pair, start_offset_s in planned:
+            if pair is None:
                 unchanged_inputs.add((source, stream_index))
                 resolved.append(video)
                 continue
-            if not artifacts:
-                self._require_native_mux_for_p7(config, work_dir)
             if source not in artifacts:
                 kind = f"P7 {pair.el_type}" if pair.el_type else "P7"
                 self.log_message.emit("INFO", f"Préparation Dolby Vision {kind} : {source.name}")
@@ -3631,8 +3646,6 @@ class EncodeWorkflow(QObject):
                 bluray_dovi_el_type=el_type,
                 bluray_dovi_start_offset_s=start_offset_s,
             ))
-        if not artifacts:
-            return config
         offsets = []
         for offset in config.track_time_offsets:
             key = (Path(offset.source_path), offset.stream_index)

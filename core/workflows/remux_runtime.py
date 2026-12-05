@@ -302,6 +302,7 @@ class RemuxRuntimeRunner:
                         syncer_factory=FfmpegTimelineSync,
                         fallback_helper_factory=TimelineSyncFallbackHelper,
                         base_input_idx=len(run_config.sources) + len(rewritten_inputs),
+                        ffprobe_bin=cb.ffprobe_bin,
                     )
                 else:
                     cb.log_step(5, "Synchronisation timeline multi-source (non requise)")

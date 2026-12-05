@@ -262,3 +262,29 @@ def test_p7_encode_is_refused_before_demuxing_without_native_muxing(bluray_encod
     prepare.assert_not_called()
     workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)  # Auto, sortie .mkv : natif
     prepare.assert_called_once()
+
+
+def test_native_decision_counts_only_the_videos_really_rebuilt(bluray_encode, monkeypatch, tmp_path):
+    workflow, config, detect, prepare = bluray_encode
+    other = tmp_path / "OTHER" / "BDMV" / "PLAYLIST" / "00001.mpls"
+    other.parent.mkdir(parents=True)
+    other.touch()
+    pair = detect.return_value
+    detect.side_effect = lambda source, *_a, **_k: pair if source == config.source else None
+    # Seconde playlist sans Dolby Vision, copiée telle quelle : elle reste une source non Matroska.
+    second = replace(config.video, source_path=other, stream_index=0)
+    multi = replace(config, video_tracks=[config.video, second])
+    with pytest.raises(EncodeError, match="muxage natif requis"):
+        workflow._prepare_bluray_dolby_vision(multi, config.work_dir, None)
+    prepare.assert_not_called()
+
+
+def test_strict_native_validation_plans_the_rebuilt_p7_inputs(bluray_encode):
+    workflow, config, _, _ = bluray_encode
+    # Deux vidéos P7 en Copy, sans piste annexe copiée de la playlist (scénario de la relecture).
+    strict = replace(config, mux_backend="native", video_tracks=[config.video, replace(config.video)],
+                     audio_tracks=[], track_time_offsets=[])
+    assert workflow.select_mux_backend(strict).diagnostics  # playlists copiées : non Matroska avant préparation
+    planned = workflow._with_planned_p7(strict, lambda video: workflow._requests_bluray_layers(strict, video))
+    assert not workflow.select_mux_backend(planned).diagnostics
+    assert not any("Backend natif indisponible" in error for error in workflow.validate(strict))

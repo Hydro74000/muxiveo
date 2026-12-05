@@ -51,11 +51,14 @@ def prepare_timeline_sync_inputs(
     syncer_factory,
     fallback_helper_factory,
     base_input_idx: int | None = None,
+    ffprobe_bin: str | None = None,
 ) -> tuple[list[MappedTrack], list[SyncPreparedInput], LiveSyncSession | None]:
+    # ffprobe configuré : origine des sous-titres extraits (sinon celui voisin de ffmpeg).
     syncer = syncer_factory(
         ffmpeg_bin=ffmpeg_bin,
         ffmpeg_thread_args=ffmpeg_thread_args,
         log_cb=lambda msg: log_cb("INFO", msg),
+        **({"ffprobe_bin": ffprobe_bin} if ffprobe_bin else {}),
     )
     prepared_result = fallback_helper_factory(
         syncer=syncer,

@@ -280,6 +280,13 @@ class EncodePreparationRunner:
             else None
         )
         native_mux = mux_decision is not None and mux_decision.selected == "native"
+        if mux_decision is not None and not native_mux and any(
+                getattr(video, "bluray_dovi_el_type", None) for video in [prepared_config.video,
+                                                                          *prepared_config.video_tracks]):
+            # Vidéo P7 Blu-ray préparée : jamais muxée par FFmpeg (pistes de la playlist relues à part).
+            from core.workflows.remux_bluray_dovi import P7_NATIVE_MUX_REQUIRED
+
+            raise EncodeError(P7_NATIVE_MUX_REQUIRED)
         if mux_decision is not None:
             cb.log(
                 "INFO",

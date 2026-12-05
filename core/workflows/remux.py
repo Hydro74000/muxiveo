@@ -243,8 +243,13 @@ class RemuxWorkflow(QObject):
             plan=plan,
             tool_paths={"ffmpeg": self._ffmpeg, "ffprobe": self._ffprobe, "dovi_tool": self._dovi_tool},
         )
-        if plan.selected_backend != "native" and bluray_dovi_video_positions(config):
-            errors.append(P7_NATIVE_MUX_REQUIRED)
+        if plan.selected_backend != "native":
+            try:
+                positions = bluray_dovi_video_positions(config)
+            except RemuxError:
+                positions = ()  # mapping invalide : déjà signalé par les diagnostics du plan
+            if positions:
+                errors.append(P7_NATIVE_MUX_REQUIRED)
         return errors
 
     @staticmethod

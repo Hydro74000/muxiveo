@@ -310,13 +310,14 @@ class FfmpegTimelineSync:
         ffmpeg_bin: str,
         ffmpeg_thread_args: Sequence[str] | None = None,
         log_cb: Callable[[str], None] | None = None,
+        ffprobe_bin: str | None = None,
     ) -> None:
         self._ffmpeg = ffmpeg_bin
         self._thread_args = list(ffmpeg_thread_args or [])
         self._log = log_cb or (lambda _: None)
         ffmpeg_path = Path(ffmpeg_bin)
-        self._ffprobe = (str(ffmpeg_path.with_name("ffprobe" + ffmpeg_path.suffix))
-                         if ffmpeg_path.parent != Path(".") else "ffprobe")
+        self._ffprobe = ffprobe_bin or (str(ffmpeg_path.with_name("ffprobe" + ffmpeg_path.suffix))
+                                        if ffmpeg_path.parent != Path(".") else "ffprobe")
 
     def _removed_origin(self, path: Path | str) -> float:
         """``start_time`` que FFmpeg retirera de ce fichier en entrée (0 si aucun ou illisible).

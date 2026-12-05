@@ -436,3 +436,16 @@ def test_p7_remux_requires_native_muxing(tmp_path, backend, refused):
     base.bluray_base_only = True  # base seule : aucun couple à réunir, tout backend admis
     assert remux_bluray_dovi.P7_NATIVE_MUX_REQUIRED not in RemuxWorkflow(
         ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(config)
+
+
+def test_remux_validation_reports_an_invalid_mapping_without_raising(tmp_path):
+    from core.workflows.remux import RemuxWorkflow
+
+    source = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
+    source.parent.mkdir(parents=True)
+    source.touch()
+    base = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
+    config = RemuxConfig([SourceInput(source, 0, [base])], tmp_path / "out.mkv",
+                         [(0, 0, base.entry_id), (0, 9, "missing")], mux_backend="ffmpeg")
+    errors = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(config)
+    assert errors and remux_bluray_dovi.P7_NATIVE_MUX_REQUIRED not in errors
