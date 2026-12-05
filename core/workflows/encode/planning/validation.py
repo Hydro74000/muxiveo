@@ -19,6 +19,7 @@ from core.workflows.encode.domain.codecs import bit_depth_error, extra_params_sy
 from core.hdr_formats import MASTER_DISPLAY_BODY, MAX_CLL_BODY, optional_text_pattern
 from core.workflows.encode.models import EncodeConfig, QualityMode, VideoEncodeSettings
 from core.workflows.encode.planning.plan_models import PlannedVideoTrack
+from core.workflows.encode.runtime.nvencc import nvencc_temporal_filter_error
 
 # Motif complet partagé avec la lecture des requêtes (vide accepté, espaces ASCII autour) : même règle partout.
 _MASTER_DISPLAY_RE = re.compile(optional_text_pattern(MASTER_DISPLAY_BODY))
@@ -208,6 +209,8 @@ def video_settings_errors(videos: list[VideoEncodeSettings]) -> list[str]:
         problem = extra_params_syntax_error(video.codec, video.extra_params)
         if problem:
             errors.append(f"Piste vidéo #{index} — paramètres avancés invalides : {problem}.")
+        elif problem := nvencc_temporal_filter_error(video):
+            errors.append(f"Piste vidéo #{index} — {problem}")
     return errors
 
 

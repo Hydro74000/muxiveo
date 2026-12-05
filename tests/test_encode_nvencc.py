@@ -1471,3 +1471,32 @@ def test_nvencc_dovi_rpu_prm_handles_both_extra_params_and_ui_crop():
     v_none = VideoEncodeSettings(codec="nvencc_hevc", copy_dv=True)
     assert nvencc_dovi_rpu_prm(v_none) is None
 
+
+
+@pytest.mark.parametrize(
+    ("codec", "extra", "expected"),
+    [
+        # Cas réel : --tune uhq active le filtrage temporel, NVENC refuse 3 B-frames (erreur 8).
+        ("nvencc_hevc", "--bframes 3 --ref 3 --tune uhq", "--tune uhq"),
+        ("nvencc_av1", "-b 2 --tune uhq", "--tune uhq"),
+        ("nvencc_hevc", "--bframes 3 --tf-level 4", "--tf-level"),
+        ("nvencc_hevc", "--bframes 3 --tune uhq --tf-level 0", ""),
+        ("nvencc_hevc", "--bframes 4 --tune uhq", ""),
+        ("nvencc_hevc", "--tune uhq", ""),
+        ("nvencc_hevc", "--bframes 3 --tune hq", ""),
+        ("nvencc_h264", "--bframes 3 --tune uhq", ""),
+    ],
+)
+def test_nvencc_temporal_filter_requires_four_bframes(codec: str, extra: str, expected: str) -> None:
+    from core.workflows.encode.planning.validation import video_settings_errors
+    from core.workflows.encode.runtime.nvencc import nvencc_temporal_filter_error
+
+    video = VideoEncodeSettings(codec=codec, extra_params=extra)
+    problem = nvencc_temporal_filter_error(video)
+    errors = video_settings_errors([video])
+    if expected:
+        assert expected in problem and "--tf-level 0" in problem
+        assert errors == [f"Piste vidéo #1 — {problem}"]
+    else:
+        assert problem == ""
+        assert not any("filtrage temporel" in error for error in errors)

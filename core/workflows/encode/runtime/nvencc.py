@@ -1106,6 +1106,40 @@ def _nvencc_locked_options(video: VideoEncodeSettings, *, p5_native: bool = Fals
     return frozenset(locked)
 
 
+#: Nombre minimal de B-frames du filtrage temporel NVENC (``--tf-level 4``, activé par ``--tune uhq``).
+NVENCC_TEMPORAL_FILTER_MIN_BFRAMES = 4
+
+
+def nvencc_temporal_filter_error(video: VideoEncodeSettings) -> str:
+    """Filtrage temporel actif avec moins de 4 B-frames ("" sinon).
+
+    NVENC (HEVC, AV1) refuse alors l'initialisation (``nvEncInitializeEncoder: 8``).
+    ``--tune uhq`` active le filtrage sauf ``--tf-level 0`` explicite ; sans ``--bframes``,
+    le préréglage choisit un nombre compatible.
+    """
+    if video.codec not in {"nvencc_hevc", "nvencc_av1"} or not (video.extra_params or "").strip():
+        return ""
+    try:
+        tokens = shlex.split(video.extra_params)
+    except ValueError:
+        return ""
+    values = option_values(tokens, lambda token: "bframes" if token == "-b" else nvencc_option_name(token))
+    try:
+        bframes = int(values["bframes"])
+    except (KeyError, ValueError):
+        return ""
+    tf_level = values.get("tf-level")
+    active = values.get("tune", "").lower() == "uhq" if tf_level is None else tf_level.strip() not in {"", "0"}
+    if not active or bframes >= NVENCC_TEMPORAL_FILTER_MIN_BFRAMES:
+        return ""
+    cause = "--tf-level" if tf_level is not None else "--tune uhq"
+    return (
+        f"NVEncC : le filtrage temporel ({cause}) exige au moins "
+        f"{NVENCC_TEMPORAL_FILTER_MIN_BFRAMES} B-frames (--bframes {bframes} reçu). "
+        f"Suggestion : --bframes {NVENCC_TEMPORAL_FILTER_MIN_BFRAMES} ou --tf-level 0."
+    )
+
+
 def nvencc_extra_params_report(video: VideoEncodeSettings) -> ExtraParamsReport:
     """Tri des paramètres avancés NVEncC (retirés, remplaçant l'onglet Video)."""
     if not is_nvencc_codec(video.codec) or not (video.extra_params or "").strip():
@@ -1259,6 +1293,7 @@ __all__ = [
     "sanitize_nvencc_extra_params",
     "split_nvencc_extra_params",
     "nvencc_extra_params_report",
+    "nvencc_temporal_filter_error",
     "nvencc_workflow_option_values",
     "nvencc_option_name",
     "nvencc_intermediate_path",
