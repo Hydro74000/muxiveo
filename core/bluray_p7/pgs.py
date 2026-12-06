@@ -89,6 +89,8 @@ class PgsDecoder:
         width, height = int.from_bytes(pcs[0:2], "big"), int.from_bytes(pcs[2:4], "big")
         if not (0 < width <= MAX_PLANE[0] and 0 < height <= MAX_PLANE[1]):
             raise PgsDecodeError(f"plan graphique PGS hors bornes ({width} × {height})")
+        if segments[-1][3:]:
+            raise PgsDecodeError("segment END PGS non vide")
         state, palette_update, palette_id, count = pcs[7], bool(pcs[8] & 0x80), pcs[9], pcs[10]
         if count > MAX_OBJECTS:
             raise PgsDecodeError("composition PGS de trop nombreux objets")
@@ -114,6 +116,8 @@ class PgsDecoder:
                 crop = tuple(int.from_bytes(pcs[position + 2 * k:position + 2 * k + 2], "big") for k in range(4))
                 position += 8
             objects.append((object_id, window_id, bool(flags & 0x40), x, y, crop))  # type: ignore[arg-type]
+        if position != len(pcs):
+            raise PgsDecodeError("PCS PGS de longueur incohérente avec ses objets")
         for segment in segments[1:-1]:
             kind, data = segment[0], segment[3:]
             if kind == WDS:

@@ -9,12 +9,12 @@ métadonnées conservées hors liste explicite, invariant de chronologie.
 """
 from __future__ import annotations
 
-from array import array
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 import hashlib
 from pathlib import Path
-from typing import BinaryIO, Callable
+from typing import BinaryIO, Callable, Iterator
 
 from core.bluray_dovi import _hvcc_parameter_sets, _length_size
 from core.bluray_p7.confirm import PassCheckError, WrittenTrack
@@ -37,6 +37,17 @@ def _block_ns(block: MatroskaBlock) -> int:
     return block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
 
 
+@contextmanager
+def _closed(blocks: Iterator[MatroskaBlock]) -> Iterator[Iterator[MatroskaBlock]]:
+    """Itérateur de blocs fermé à la sortie (générateur : fichier relâché même après une erreur)."""
+    try:
+        yield blocks
+    finally:
+        close = getattr(blocks, "close", None)
+        if close is not None:
+            close()
+
+
 def length_prefixed_nals(payload: bytes, length_size: int) -> list[bytes]:
     nals: list[bytes] = []
     offset = 0
@@ -56,29 +67,28 @@ def _nal_type(nal: bytes) -> int:
     return (nal[0] >> 1) & 0x3F
 
 
-def _deduplicated(nals: list[bytes]) -> list[bytes]:
-    """NAL normalisées (zéros de fin retirés), doublons exacts de jeux de paramètres et SEI préfixes retirés (le
-    réécrivain retire les mêmes) ; un jeu différent reste une NAL en plus, détectée."""
+def written_sequence(base: list[bytes], enhancement: list[bytes]) -> list[bytes]:
+    """NAL attendues d'une image P7 écrite, d'après les couches du même rang.
+
+    ``dovi_tool mux`` : NAL de la BL telles quelles, puis chaque NAL de l'EL (AUD et jeux de paramètres compris)
+    enveloppée dans une NAL 63 (en-tête ``7E 01``), puis le RPU (62). Le réécrivain retire ensuite les doublons
+    exacts de jeux de paramètres et de SEI préfixes et trie les NAL dans l'ordre H.265 (tri stable). Zéros de fin
+    retirés (frontière du code de début suivant).
+    """
+    from core.matroska.hevc.payload_rewriter import _DEDUPLICATED_TYPES, _canonical_nal_rank
+
+    composed = [*base, *(b"\x7e\x01" + nal for nal in enhancement if _nal_type(nal) != _RPU),
+                *(nal for nal in enhancement if _nal_type(nal) == _RPU)]
     seen: set[bytes] = set()
     kept: list[bytes] = []
-    for nal in nals:
+    for nal in composed:
         nal = nal.rstrip(b"\0")
-        if _nal_type(nal) in (32, 33, 34, 39):
+        if _nal_type(nal) in _DEDUPLICATED_TYPES:
             if nal in seen:
                 continue
             seen.add(nal)
         kept.append(nal)
-    return kept
-
-
-def _canonical(nals: list[bytes], *, rpu_last: bool = False) -> list[bytes]:
-    """Ordre normalisé d'une unité d'accès (ordre H.265 des types, stable) : comparaison au rang indépendante du
-    tri appliqué par le réécrivain ; EL : RPU en dernier."""
-    from core.matroska.hevc.payload_rewriter import _canonical_nal_rank
-
-    if rpu_last:
-        return sorted(nals, key=lambda nal: _nal_type(nal) == _RPU)
-    return sorted(nals, key=lambda nal: _canonical_nal_rank(_nal_type(nal)))
+    return sorted(kept, key=lambda nal: _canonical_nal_rank(_nal_type(nal)))
 
 
 def _rank_digest(nals: list[bytes]) -> bytes:
@@ -89,19 +99,29 @@ def _rank_digest(nals: list[bytes]) -> bytes:
     return digest.digest()
 
 
+def _frame_key(block: MatroskaBlock) -> bytes:
+    """Propriétés d'un bloc hors charge (instant, durée, drapeaux, références, annexes) : identiques entre la BL de
+    ``playlist.mkv`` et l'image P7 du même rang."""
+    digest = hashlib.blake2b(digest_size=16)
+    for value in (_block_ns(block), -1 if block.duration_ns is None else block.duration_ns, block.flags & 0xFF,
+                  int(bool(block.is_keyframe)), block.discard_padding_ns, block.lace_count, block.lacing_mode,
+                  int(block.unrepresented_group_elements), len(block.references_ns), *block.references_ns):
+        digest.update(int(value).to_bytes(9, "big", signed=True))
+    for data in (block.codec_state, block.block_additions):
+        digest.update(len(data).to_bytes(4, "big") + data)
+    return digest.digest()
+
+
 @dataclass
 class RankExpectation:
-    """Attente de chaque rang de la piste P7, tirée de ``playlist.mkv`` et ``enhancement.mkv`` : instant, durée,
-    drapeaux du bloc BL, empreintes des NAL de la BL et de l'EL (RPU compris), mémoire compacte."""
+    """Attente de chaque rang de la piste P7, tirée de ``playlist.mkv`` et ``enhancement.mkv`` : propriétés du bloc
+    BL (instant, durée, drapeaux, références, annexes) et suite exacte des NAL écrites, 32 octets par rang."""
 
-    timestamps: array = field(default_factory=lambda: array("q"))
-    durations: array = field(default_factory=lambda: array("q"))
-    flags: bytearray = field(default_factory=bytearray)
-    base: bytearray = field(default_factory=bytearray)
-    enhancement: bytearray = field(default_factory=bytearray)
+    frames: bytearray = field(default_factory=bytearray)
+    nals: bytearray = field(default_factory=bytearray)
 
     def __len__(self) -> int:
-        return len(self.timestamps)
+        return len(self.frames) // 16
 
 
 def _annexb_access_unit(handle: BinaryIO, nals: list[bytes], parameter_sets: list[bytes]) -> list[bytes]:
@@ -123,10 +143,16 @@ def scan_layers(
     base_out: Path, enhancement_out: Path, observers: dict[int, Callable[[MatroskaBlock], None]] | None = None,
 ) -> RankExpectation:
     """Lecture unique des deux MKV : couches au rang (même instant, RPU présent), flux annexe B écrits, attente
-    de chaque rang de la piste P7, écriture confirmée de chaque piste (blocs passés à ``written``)."""
+    de chaque rang de la piste P7, écriture confirmée de chaque piste (blocs passés à ``written``).
+
+    Les Clusters étant entrelacés, ne lire que la BL lirait tout autant le fichier : les autres pistes sont
+    confirmées au passage, sans lecture supplémentaire ; la réécriture relit ensuite ``playlist.mkv`` une fois."""
     from core.runner import TaskCancelledError
 
     reader = MatroskaReader(playlist)
+    for opened in (reader, MatroskaReader(enhancement)):
+        if opened.timestamp_scale_ns() != 1_000_000:
+            raise PassCheckError(f"Échelle de temps de {opened.path.name} différente de 1 ms ({name}).")
     tracks = reader.tracks()
     base_number = tracks[base_track].number
     base_private = tracks[base_track].codec_private
@@ -144,10 +170,11 @@ def scan_layers(
         if track.video:
             track.length_size = _length_size(next(t for t in tracks if t.number == number).codec_private)
     expectation = RankExpectation()
-    enhancement_blocks = enhancement_reader.blocks()
     rank = 0
-    with base_out.open("wb") as base_handle, enhancement_out.open("wb") as enhancement_handle:
-        for count, block in enumerate(reader.blocks()):
+    # Itérateurs fermés explicitement (fichiers relâchés même après une erreur : dossier supprimable sous Windows).
+    with base_out.open("wb") as base_handle, enhancement_out.open("wb") as enhancement_handle, \
+            _closed(reader.blocks()) as source_blocks, _closed(enhancement_reader.blocks()) as enhancement_blocks:
+        for count, block in enumerate(source_blocks):
             if cancelled is not None and count % 1024 == 0 and cancelled():
                 raise TaskCancelledError()
             if block.lace_count > 1 or block.lacing_mode:
@@ -170,17 +197,12 @@ def scan_layers(
             el_nals = _annexb_access_unit(enhancement_handle,
                                           length_prefixed_nals(enhancement_block.payload, enhancement_length),
                                           enhancement_sets)
-            el_kept = [nal for nal in el_nals if _nal_type(nal) != _AUD]
-            if _RPU not in {_nal_type(nal) for nal in el_kept}:
-                raise PassCheckError(f"Couche d'amélioration sans RPU Dolby Vision à l'image {rank} ({name}).")
-            expectation.timestamps.append(_block_ns(block))
-            expectation.durations.append(-1 if block.duration_ns is None else block.duration_ns)
-            expectation.flags.append(block.flags & 0xFF)
-            expectation.base += _rank_digest(_canonical(_deduplicated(
-                [nal for nal in base_nals if _nal_type(nal) != _AUD])))
-            expectation.enhancement += _rank_digest(_canonical(_deduplicated(el_kept), rpu_last=True))
-    if next(enhancement_blocks, None) is not None:
-        raise PassCheckError(f"Couche d'amélioration plus longue que la couche de base ({name}).")
+            if sum(_nal_type(nal) == _RPU for nal in el_nals) != 1:
+                raise PassCheckError(f"Couche d'amélioration sans RPU Dolby Vision unique à l'image {rank} ({name}).")
+            expectation.frames += _frame_key(block)
+            expectation.nals += _rank_digest(written_sequence(base_nals, el_nals))
+        if next(enhancement_blocks, None) is not None:
+            raise PassCheckError(f"Couche d'amélioration plus longue que la couche de base ({name}).")
     return expectation
 
 
@@ -190,10 +212,9 @@ def _block_key(block: MatroskaBlock) -> bytes:
     digest = hashlib.blake2b(digest_size=20)
     for value in (block.track_number, _block_ns(block), -1 if block.duration_ns is None else block.duration_ns,
                   int(bool(block.is_keyframe)), block.flags & 0xFF, block.discard_padding_ns, block.lace_count,
-                  block.lacing_mode, int(block.unrepresented_group_elements)):
+                  block.lacing_mode, int(block.unrepresented_group_elements), len(block.references_ns),
+                  *block.references_ns):
         digest.update(int(value).to_bytes(9, "big", signed=True))
-    for reference in block.references_ns:
-        digest.update(int(reference).to_bytes(9, "big", signed=True))
     digest.update(len(block.codec_state).to_bytes(4, "big") + block.codec_state)
     digest.update(len(block.block_additions).to_bytes(4, "big") + block.block_additions)
     digest.update(block.payload)
@@ -337,7 +358,6 @@ def verify_p7(output: Path, playlist: Path, trace: StrictTrace, expectation: Ran
     NAL de la BL puis EL et RPU), ``hvcC`` identique à sa reconstruction depuis les jeux en bande de la première
     image, record P7, blocs non vidéo identiques à la suite attendue, pistes et métadonnées inchangées, invariant de
     chronologie."""
-    from core.runner import TaskCancelledError
 
     reader = MatroskaReader(output)
     tracks = reader.tracks()
@@ -355,9 +375,28 @@ def verify_p7(output: Path, playlist: Path, trace: StrictTrace, expectation: Ran
     _check_metadata(output, playlist, name)
     length_size = _length_size(video.codec_private)
     found = StrictTrace()
+    state: dict = {"rank": 0, "minimum": None}
+    with _closed(reader.blocks()) as written_blocks:
+        _verify_blocks(written_blocks, video, length_size, expectation, source_tracks, found, collect, cancelled, name,
+                       state)
+    rank, minimum = state["rank"], state["minimum"]
+    if rank != len(expectation):
+        raise PassCheckError(f"p7.mkv : {rank} images P7 pour {len(expectation)} attendues ({name}).")
+    if found.count != trace.count or found.keys.digest() != trace.keys.digest():
+        raise PassCheckError(f"p7.mkv : blocs écrits différents de ceux attendus ({name}).")
+    if minimum is None or minimum != 0:
+        raise PassCheckError(f"p7.mkv : plus petit horodatage {minimum} ns au lieu de 0 ({name}).")
+
+
+def _verify_blocks(blocks, video, length_size: int, expectation: RankExpectation, source_tracks, found: StrictTrace,
+                   collect: dict[int, list[MatroskaBlock]] | None, cancelled: Callable[[], bool] | None, name: str,
+                   state: dict) -> None:
+    """Parcours de ``p7.mkv`` : blocs non vidéo dans la trace stricte, images P7 confrontées au rang."""
+    from core.runner import TaskCancelledError
+
     rank = 0
     minimum: int | None = None
-    for count, block in enumerate(reader.blocks()):
+    for count, block in enumerate(blocks):
         if cancelled is not None and count % 1024 == 0 and cancelled():
             raise TaskCancelledError()
         stamp = _block_ns(block)
@@ -371,19 +410,9 @@ def verify_p7(output: Path, playlist: Path, trace: StrictTrace, expectation: Ran
             raise PassCheckError(f"p7.mkv : plus d'images P7 que de rangs lus ({name}).")
         nals = length_prefixed_nals(block.payload, length_size)
         layers = [nal for nal in nals if _nal_type(nal) not in (_EL, _RPU)]
-        added = [nal[2:] if _nal_type(nal) == _EL else nal for nal in nals if _nal_type(nal) in (_EL, _RPU)]
-        if _EL not in {_nal_type(nal) for nal in nals} or _RPU not in {_nal_type(nal) for nal in nals}:
-            raise PassCheckError(f"p7.mkv : image {rank + 1} sans EL ou sans RPU ({name}).")
-        if nals.index(next(nal for nal in nals if _nal_type(nal) in (_EL, _RPU))) < len(layers):
-            raise PassCheckError(f"p7.mkv : image {rank + 1} : NAL de la BL après celles de l'EL ({name}).")
-        base_digest = _rank_digest(_canonical(_deduplicated([nal for nal in layers if _nal_type(nal) != _AUD])))
-        el_digest = _rank_digest(_canonical(_deduplicated([nal for nal in added if _nal_type(nal) != _AUD]),
-                                            rpu_last=True))
-        if (stamp != expectation.timestamps[rank]
-                or (-1 if block.duration_ns is None else block.duration_ns) != expectation.durations[rank]
-                or (block.flags & 0xFF) != expectation.flags[rank]
-                or base_digest != bytes(expectation.base[16 * rank:16 * rank + 16])
-                or el_digest != bytes(expectation.enhancement[16 * rank:16 * rank + 16])):
+        if (_frame_key(block) != bytes(expectation.frames[16 * rank:16 * rank + 16])
+                or _rank_digest([nal.rstrip(b"\0") for nal in nals])
+                != bytes(expectation.nals[16 * rank:16 * rank + 16])):
             raise PassCheckError(f"p7.mkv : image P7 {rank + 1} différente des couches du même rang ({name}).")
         if rank == 0:
             in_band: list[bytes] = []
@@ -393,12 +422,7 @@ def verify_p7(output: Path, playlist: Path, trace: StrictTrace, expectation: Ran
             if video.codec_private != _expected_hvcc(source_tracks[0].codec_private, in_band):
                 raise PassCheckError(f"p7.mkv : hvcC différent de sa reconstruction depuis le flux ({name}).")
         rank += 1
-    if rank != len(expectation):
-        raise PassCheckError(f"p7.mkv : {rank} images P7 pour {len(expectation)} attendues ({name}).")
-    if found.count != trace.count or found.keys.digest() != trace.keys.digest():
-        raise PassCheckError(f"p7.mkv : blocs écrits différents de ceux attendus ({name}).")
-    if minimum is None or minimum != 0:
-        raise PassCheckError(f"p7.mkv : plus petit horodatage {minimum} ns au lieu de 0 ({name}).")
+    state["rank"], state["minimum"] = rank, minimum
 
 
 def dovi_record_of(raw_entry: bytes) -> bytes | None:
@@ -436,6 +460,7 @@ def pgs_transform(edits: list[PgsEdit]) -> Callable[[MatroskaBlock], list[Matros
     by_track = {edit.track_number: edit for edit in edits}
     ranks = {edit.track_number: -1 for edit in edits}
     pending = {edit.track_number: edit.insert for edit in edits if edit.insert is not None}
+    previous: dict[int, int] = {}  # dernier bloc écrit de chaque piste (référence d'un jeu non clé)
 
     def apply(block: MatroskaBlock) -> list[MatroskaBlock]:
         out: list[MatroskaBlock] = []
@@ -444,6 +469,7 @@ def pgs_transform(edits: list[PgsEdit]) -> Callable[[MatroskaBlock], list[Matros
             if stamp >= at_ns:
                 out.append(MatroskaBlock(track_number=track_number, timestamp_ms=at_ns // 1_000_000, flags=0x80,
                                          payload=payload, timestamp_ns=at_ns, is_keyframe=True))
+                previous[track_number] = at_ns
                 del pending[track_number]
         edit = by_track.get(block.track_number)
         if edit is None:
@@ -456,7 +482,16 @@ def pgs_transform(edits: list[PgsEdit]) -> Callable[[MatroskaBlock], list[Matros
             duration = edit.end[1] - stamp
             if duration <= 0:
                 raise PassCheckError("dernier sous-titre PGS actif après OUT")
-            block = replace(block, duration_ns=duration, duration_ms=duration // 1_000_000)
+            # Bloc à durée = BlockGroup : pas de bit « clé » ; un jeu non clé le reste par sa référence au précédent.
+            key = bool(block.flags & 0x80) if block.is_keyframe is None else block.is_keyframe
+            earlier = previous.get(block.track_number)
+            if not key and earlier is None:
+                raise PassCheckError("dernier sous-titre PGS dépendant d'un jeu absent")
+            references = () if key or earlier is None else (earlier - stamp,)
+            block = replace(block, flags=block.flags & 0x0E, is_keyframe=key, duration_ns=duration,
+                            duration_ms=duration // 1_000_000, references_ns=references,
+                            references=tuple(value // 1_000_000 for value in references))
+        previous[block.track_number] = stamp
         return [*out, block]
 
     return apply

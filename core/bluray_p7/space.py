@@ -64,6 +64,9 @@ def sample_clip(clip: EligibleClip, pids: set[int], cancelled: Callable[[], bool
             first = (total - _SAMPLE_PACKETS) * rank // max(1, _SAMPLES - 1) if total > _SAMPLE_PACKETS else 0
             handle.seek(max(0, first) * M2TS_PACKET)
             data = handle.read(_SAMPLE_PACKETS * M2TS_PACKET)
+            expected = min(_SAMPLE_PACKETS, total - max(0, first)) * M2TS_PACKET
+            if len(data) != expected:
+                raise OSError(f"lecture courte du clip ({len(data)} octets pour {expected})")
             rows = np.frombuffer(data[:len(data) - len(data) % M2TS_PACKET], dtype=np.uint8).reshape(-1, M2TS_PACKET)
             if not rows.size:
                 break

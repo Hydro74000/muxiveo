@@ -115,21 +115,24 @@ def pid_groups(groups: dict[int, tuple[int, frozenset[int] | None]], pids: dict[
 
 def probe_head(
     clip: EligibleClip, work_dir: Path, *, ffmpeg: str, ffprobe: str, needed: dict[int, dict],
-    cancelled: Callable[[], bool] | None = None,
+    program: dict[int, dict] | None = None, cancelled: Callable[[], bool] | None = None,
 ) -> HeadProbe:
     """Tête livrée jusqu'au premier contenu utile de chaque flux de ``needed`` (index démultiplexé → flux de
     l'inventaire ``bluray:`` : ``id``, ``codec_type``, ``codec_name``), puis une marge, sondée par FFprobe.
 
-    Un flux sans contenu utile dans la borne reste non caractérisé (``late``) : sa décision revient à l'appelant
-    (inventaire : marqué ; préparation : refus « retirer la piste »).
+    Un flux sans contenu utile dans la borne (octets, et 120 s après le plus précoce des premiers contenus) reste
+    non caractérisé (``late``) : sa décision revient à l'appelant (inventaire : marqué ; préparation : refus
+    « retirer la piste »). ``program`` : tous les flux de la playlist (carte des extensions d'un PID partagé, même
+    quand un seul de ses flux est demandé).
     """
     from core.runner import TaskCancelledError
 
     head = work_dir / "head.m2ts"
     survey_dir = work_dir / "head-survey"
     survey_dir.mkdir(exist_ok=True)
-    groups = stream_groups(needed)
-    pids = {index: _pid(stream) for index, stream in needed.items()}
+    everything = program or needed
+    groups = stream_groups(everything)
+    pids = {index: _pid(stream) for index, stream in everything.items()}
     kinds: dict[int, str] = {}
     for index, stream in needed.items():
         kind = "video" if stream.get("codec_type") == "video" else (
@@ -137,6 +140,7 @@ def probe_head(
             "audio" if stream.get("codec_type") == "audio" else "other")
         kinds[pids[index]] = kind
     survey = StreamSurvey(survey_dir, kinds, groups=pid_groups(groups, pids))
+    pids = {index: pids[index] for index in needed}
     wanted = {index: (pids[index], groups[index][0]) for index in needed}
     reader = start_process(reader_command(ffmpeg, clip), stdout=subprocess.PIPE)
     diagnostics = Diagnostics()
@@ -198,6 +202,10 @@ def probe_head(
     if cancelled is not None and cancelled():
         head.unlink(missing_ok=True)
         raise TaskCancelledError()
+    if found:
+        # Borne en temps sur le premier contenu de chaque flux (une fenêtre peut la franchir).
+        earliest = min(pts for _spn, pts in found.values())
+        found = {index: first for index, first in found.items() if first[1] - earliest <= MAX_PROBE_SECONDS * 90000}
     try:
         starts = [pts for _spn, pts in found.values()]
         seconds = min(MAX_PROBE_SECONDS, (max(starts) - min(starts)) / 90000 + 2.0) if starts else 5.0

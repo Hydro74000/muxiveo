@@ -24,8 +24,12 @@ WINDOW = ALIGNED_UNIT * 1365
 NULL_PID = 0x1FFF
 #: Paquets livrés en 0x1FFF au-delà desquels la relecture ponctuelle est jugée indéterminée (refus pendant la passe).
 MAX_NULL_PACKETS = 2_000_000
+#: Unités alignées à relire (paquets livrés en 0x1FFF) au-delà desquelles la relecture est refusée (≈ 400 Mio).
+MAX_NULL_UNITS = 65_536
 #: Ruptures de continuité consignées par PID au-delà desquelles le relevé se déclare saturé (refus).
 MAX_BREAKS = 100_000
+#: Taille d'un PES au-delà de laquelle il est déclaré malformé (début suivant absent) : mémoire bornée.
+MAX_PES_BYTES = 64 * 1024 * 1024
 
 RECORD = np.dtype([
     ("spn", "<u8"), ("pts", "<i8"), ("dts", "<i8"), ("size", "<u4"), ("adler", "<u4"), ("flags", "<u2"),
@@ -97,6 +101,7 @@ def parse_pes_header(raw: bytes) -> tuple[int, int, int, int, str]:
     if flags & 0x01:
         if position >= end:
             return -1, -1, end, -1, "extension hors de l'en-tête"
+        # Bits réservés de l'extension non contrôlés : les disques réels les écrivent à 0 (norme : « 111 »).
         extension_flags = raw[position]
         position += 1
         position += (16 if extension_flags & 0x80 else 0)
@@ -108,7 +113,11 @@ def parse_pes_header(raw: bytes) -> tuple[int, int, int, int, str]:
         if extension_flags & 0x01:
             if position + 2 > end:
                 return -1, -1, end, -1, "extension hors de l'en-tête"
+            if not raw[position] & 0x80:
+                return -1, -1, end, -1, "marquage de l'extension PES 2 invalide"
             length = raw[position] & 0x7F
+            if position + 1 + length > end:
+                return -1, -1, end, -1, "extension hors de l'en-tête"
             if length and raw[position + 1] & 0x80 == 0:
                 extension = raw[position + 1] & 0x7F
             position += 1 + length
@@ -164,6 +173,58 @@ def update_nal_digest(digest: "hashlib.blake2b", nal: bytes) -> None:
     digest.update(nal)
 
 
+class DiskArray:
+    """Tableau structuré lu sur disque par fenêtres (``np.fromfile``, fichier rouvert à chaque lecture) : aucune
+    projection ni descripteur gardé, mémoire bornée, fichiers supprimables à tout moment (Windows compris).
+
+    Tranches contiguës et rangs rendent des tableaux en mémoire ; un nom de champ rend la colonne entière (réservé
+    aux petits relevés : couches vidéo, PGS) ; :meth:`windows` parcourt le reste."""
+
+    def __init__(self, path: Path, dtype: np.dtype) -> None:
+        self.path = path
+        self.dtype = np.dtype(dtype)
+        self._length = path.stat().st_size // self.dtype.itemsize if path.exists() else 0
+
+    def __len__(self) -> int:
+        return self._length
+
+    @property
+    def size(self) -> int:
+        return self._length
+
+    def _read(self, start: int, stop: int) -> np.ndarray:
+        count = max(0, min(stop, self._length) - start)
+        if not count:
+            return np.zeros(0, dtype=self.dtype)
+        return np.fromfile(self.path, dtype=self.dtype, count=count, offset=start * self.dtype.itemsize)
+
+    def __getitem__(self, key: object) -> np.ndarray:
+        if isinstance(key, str):
+            return self.column(key)
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self._length)
+            if step != 1:
+                raise ValueError("pas de tranche non contigu")
+            return self._read(start, stop)
+        if isinstance(key, (int, np.integer)):
+            index = int(key) + (self._length if int(key) < 0 else 0)
+            if not 0 <= index < self._length:
+                raise IndexError(index)
+            return self._read(index, index + 1)[0]
+        raise TypeError(f"indice non pris en charge : {type(key).__name__}")
+
+    def windows(self, size: int = 1 << 20) -> Iterator[tuple[int, np.ndarray]]:
+        for start in range(0, self._length, size):
+            yield start, self._read(start, start + size)
+
+    def column(self, name: str) -> np.ndarray:
+        parts = [window[name].copy() for _start, window in self.windows()]
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=self.dtype[name])
+
+    def column_sum(self, name: str) -> int:
+        return sum(int(window[name].astype(np.int64).sum()) for _start, window in self.windows())
+
+
 @dataclass
 class PidSurvey:
     """Relevé d'un PID : enregistrements PES sur disque, empreintes, défauts de transport."""
@@ -201,11 +262,9 @@ class PidSurvey:
     def first(self) -> tuple[int, int] | None:
         return min(self.firsts.values()) if self.firsts else None
 
-    def records(self) -> np.ndarray:
-        """Enregistrements PES (ordre du fichier), projetés depuis le disque sans les charger en mémoire."""
-        if not self.records_path.exists() or not self.count:
-            return np.zeros(0, dtype=RECORD)
-        return np.memmap(self.records_path, dtype=RECORD, mode="r")
+    def records(self) -> DiskArray:
+        """Enregistrements PES (ordre du fichier), lus depuis le disque par fenêtres."""
+        return DiskArray(self.records_path, RECORD)
 
     def digest(self, group: int = 0) -> str:
         found = self.digests.get(group)
@@ -251,6 +310,9 @@ class StreamSurvey:
         self.sync_losses: list[int] = []
         self.null_packets: list[np.ndarray] = []
         self.null_count = 0
+        #: Unités alignées contenant au moins un paquet livré en 0x1FFF (coût de la relecture ponctuelle).
+        self.null_units = 0
+        self._last_null_unit = -1
         self.head = b""
         self._tail: list[bytes] = []
         self._closed = False
@@ -279,6 +341,9 @@ class StreamSurvey:
         pid = ((array[:, 5].astype(np.int32) & 0x1F) << 8) | array[:, 6]
         nulls = np.flatnonzero(pid == NULL_PID)
         if nulls.size:
+            units = np.unique((base + nulls) // 32)
+            self.null_units += int(units.size) - int(units[0] == self._last_null_unit)
+            self._last_null_unit = int(units[-1])
             self.null_count += int(nulls.size)
             if self.null_count <= MAX_NULL_PACKETS:
                 self.null_packets.append((base + nulls).astype(np.uint64))
@@ -339,12 +404,25 @@ class StreamSurvey:
         previous = 0
         for position, row in zip(starts[unit_start].tolist(), rows[unit_start].tolist()):
             if survey._spn >= 0:
-                survey._buffer += payload[previous:position]
+                self._append(survey, payload[previous:position])
             self._finish(survey)
             survey._spn = base + row
             previous = position
         if survey._spn >= 0:
-            survey._buffer += payload[previous:]
+            self._append(survey, payload[previous:])
+
+    @staticmethod
+    def _append(survey: PidSurvey, data: bytes) -> None:
+        """Charge ajoutée au PES en cours ; au-delà de ``MAX_PES_BYTES`` (début suivant absent), PES déclaré
+        malformé et abandonné : la mémoire du relevé reste bornée."""
+        if survey._spn < 0:
+            return
+        if len(survey._buffer) + len(data) > MAX_PES_BYTES:
+            survey.malformed.append((survey._spn, f"PES de plus de {MAX_PES_BYTES} octets (début suivant absent)"))
+            survey._buffer = bytearray()
+            survey._spn = -1
+            return
+        survey._buffer += data
 
     def _finish(self, survey: PidSurvey) -> None:
         if survey._spn < 0:
@@ -366,7 +444,9 @@ class StreamSurvey:
             flags |= MALFORMED
             if len(survey.malformed) < 64:
                 survey.malformed.append((spn, defect))
-        group = self.groups.get(survey.pid, {}).get(extension, 0)
+        # PID partagé (TrueHD + AC-3) : extension hors de la carte du programme → flux écarté (-1), jamais mêlé.
+        mapping = self.groups.get(survey.pid)
+        group = mapping.get(extension, -1) if mapping else 0
         digest = survey.digests.setdefault(group, hashlib.blake2b(digest_size=32))
         csize = len(payload)
         if survey.video:
@@ -422,14 +502,21 @@ class StreamSurvey:
         if self._closed:
             return
         self._closed = True
+        failure: BaseException | None = None
         for survey in self.pids.values():
-            self._finish(survey)
-            self._flush(survey)
-            for handle in (survey._handle, survey._payloads, survey._units):
-                if handle is not None:
-                    handle.close()
+            try:
+                self._finish(survey)
+                self._flush(survey)
+            except BaseException as exc:  # noqa: BLE001 — fichiers fermés quoi qu'il arrive, erreur rendue ensuite
+                failure = failure or exc
+            finally:
+                for handle in (survey._handle, survey._payloads, survey._units):
+                    if handle is not None:
+                        handle.close()
         if self._pusi is not None:
             self._pusi.close()
+        if failure is not None:
+            raise failure
 
     # -- résultats ----------------------------------------------------------------------------------------
     @property
@@ -447,11 +534,9 @@ class StreamSurvey:
             return np.zeros(0, dtype=np.uint64)
         return np.concatenate(self.null_packets)
 
-    def pusi_log(self) -> np.ndarray:
-        """Débuts de PES livrés des PID du filtre (ordre du clip), projetés depuis le disque."""
-        if not self.pusi_count or not self.pusi_path.exists():
-            return np.zeros(0, dtype=PUSI)
-        return np.memmap(self.pusi_path, dtype=PUSI, mode="r")
+    def pusi_log(self) -> DiskArray:
+        """Débuts de PES livrés des PID du filtre (ordre du clip), lus depuis le disque par fenêtres."""
+        return DiskArray(self.pusi_path, PUSI)
 
 
 def iter_units(path: Path) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:

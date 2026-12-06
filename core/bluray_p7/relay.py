@@ -36,7 +36,7 @@ _SIZE_MISMATCH = re.compile(r"PES packet size mismatch", re.IGNORECASE)
 _CORRUPT = re.compile(r"Packet corrupt \(stream = (\d+)", re.IGNORECASE)
 _MUXER = re.compile(r"(Non-monotonic DTS|non monotonically increasing dts|Application provided invalid|"
                     r"dropping|Discarding|Too many packets buffered|Timestamps are unset|"
-                    r"did not produce proper pts)", re.IGNORECASE)
+                    r"did not produce proper pts|Failed to parse PGS)", re.IGNORECASE)
 _UNSET = re.compile(r"Timestamps are unset in a packet for stream (\d+)", re.IGNORECASE)
 _OUTPUT_STREAM = re.compile(r"(?:output stream|stream) #?(\d+):(\d+)", re.IGNORECASE)
 #: Contexte d'un flux de sortie de fftools (``vost#0:1/copy``, ``aost#…``, ``sost#…``) : sortie et flux nommés.
@@ -119,8 +119,8 @@ class Diagnostics:
         return found[0][2][0] if found else None
 
 
-def start_process(command: list[str], *, stdin: Any = subprocess.DEVNULL, stdout: Any = subprocess.DEVNULL
-                  ) -> subprocess.Popen:
+def start_process(command: list[str], *, stdin: Any = subprocess.DEVNULL, stdout: Any = subprocess.DEVNULL,
+                  bufsize: int = -1) -> subprocess.Popen:
     """Processus dans son propre groupe (POSIX) ou job (Windows) : arbre tué d'un coup."""
     kwargs: dict[str, Any] = dict(subprocess_windows_no_window_kwargs(include_stdin=False))
     job = None
@@ -134,7 +134,8 @@ def start_process(command: list[str], *, stdin: Any = subprocess.DEVNULL, stdout
     try:
         # Commande construite par Muxiveo (argv), sans interprétation shell.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-        proc = subprocess.Popen(command, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, **kwargs)  # nosec B603
+        proc = subprocess.Popen(command, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, bufsize=bufsize,
+                                **kwargs)  # nosec B603
     except BaseException:
         if job is not None:
             job.close()
@@ -230,6 +231,16 @@ class RelayResult:
     pass_left_early: bool = False
 
 
+def _write_all(stream: Any, data: bytes) -> None:
+    """Écriture complète sur un pipe non tamponné (une écriture brute peut être partielle)."""
+    view = memoryview(data)
+    while view:
+        written = stream.write(view)
+        if written is None:
+            raise BrokenPipeError("pipe de la passe fermé")
+        view = view[written:]
+
+
 def _read(stream: Any, size: int) -> bytes:
     read1 = getattr(stream, "read1", None)
     return read1(size) if read1 is not None else stream.read(size)
@@ -249,7 +260,8 @@ def relay(
     reader_diag, pass_diag = Diagnostics(), Diagnostics()
     reader = start_process(reader_cmd, stdout=subprocess.PIPE)
     try:
-        passe = start_process(pass_cmd, stdin=subprocess.PIPE)
+        # Entrée non tamponnée : un octet compté comme livré a été reçu par le pipe de la passe.
+        passe = start_process(pass_cmd, stdin=subprocess.PIPE, bufsize=0)
     except BaseException:
         kill_process_tree(reader)
         reader.wait()
@@ -281,16 +293,22 @@ def relay(
     scanner = threading.Thread(target=consume, name="bluray-survey", daemon=True)
     scanner.start()
     finished = threading.Event()
+    feeding = threading.Event()
+    feeding.set()
+    early = threading.Event()
 
     def watch() -> None:
         # Un lecteur bloqué (disque lent, libbluray muet), une passe bloquée ou une attente de fin n'empêchent
-        # jamais l'annulation ni un refus anticipé.
+        # jamais l'annulation ni un refus anticipé ; une passe sortie pendant qu'on l'alimente arrête le lecteur.
         while not finished.wait(0.1):
             if cancelled is not None and cancelled():
                 halt()
             elif abort is not None and not reason and (found := abort()):
                 reason.append(found)
                 halt()
+            elif feeding.is_set() and passe.poll() is not None and not early.is_set():
+                early.set()
+                kill_process_tree(reader, timeout=0.2)
 
     watcher = threading.Thread(target=watch, name="bluray-relay-watch", daemon=True)
     watcher.start()
@@ -306,7 +324,7 @@ def relay(
             while len(pending) >= WINDOW and not stop.is_set():
                 window = bytes(pending[:WINDOW])
                 del pending[:WINDOW]
-                passe.stdin.write(window)
+                _write_all(passe.stdin, window)
                 windows.put(window)
                 delivered += len(window)
                 if on_progress is not None:
@@ -314,7 +332,7 @@ def relay(
         if pending and not stop.is_set():
             # Fin du clip : une queue hors paquet entier est transmise telle quelle (le compte d'octets la refuse).
             window = bytes(pending)
-            passe.stdin.write(window)
+            _write_all(passe.stdin, window)
             windows.put(window[:len(window) - len(window) % 192])
             delivered += len(window)
     except BrokenPipeError:
@@ -325,11 +343,12 @@ def relay(
         halt()
         raise
     finally:
+        feeding.clear()
         windows.put(None)
         try:
             passe.stdin.close()
         except OSError:
-            pass
+            left_early = True
         reader_code = reader.wait()
         pass_code = passe.wait()
         finished.set()
@@ -348,7 +367,7 @@ def relay(
         raise RelayCancelled()
     if reason:
         raise RelayAborted(reason[0])
-    return RelayResult(delivered, reader_code, pass_code, reader_diag, pass_diag, left_early)
+    return RelayResult(delivered, reader_code, pass_code, reader_diag, pass_diag, left_early or early.is_set())
 
 
 class RelayAborted(RuntimeError):

@@ -35,10 +35,13 @@ from core.bluray_p7.passe import PassPlan, pass_command
 from core.bluray_p7.relay import Diagnostics, RelayAborted, RelayCancelled, cancel_event, reader_command, relay
 from core.bluray_p7.space import MARGIN_BYTES, estimate, require_space
 from core.bluray_p7.survey import (
-    COMPOSITION, MAX_NULL_PACKETS, NULL_PID, WINDOW, StreamSurvey, iter_pes_payloads, parse_pes_header,
+    COMPOSITION, MAX_NULL_PACKETS, MAX_NULL_UNITS, NULL_PID, WINDOW, StreamSurvey, iter_pes_payloads, parse_pes_header,
     write_pes_payloads,
 )
+from core.matroska.hevc.access_units import HevcStreamCancelled
+from core.matroska.hevc.payload_rewriter import HevcPayloadAlignmentError
 from core.matroska.reader import MatroskaBlock, MatroskaReader
+from core.matroska.writer import MatroskaWriteCancelled
 from core.subprocess_utils import ProbeCancelledError, run_probe
 
 
@@ -130,22 +133,28 @@ def _eligible(source: Path, ffprobe: str, cancelled: Callable[[], bool] | None) 
 
 
 def inspect_playlist(source: Path, work_dir: Path, *, ffmpeg: str, ffprobe: str,
-                     cancelled: Callable[[], bool] | None = None) -> dict[int, InventoryStream]:
+                     cancelled: Callable[[], bool] | None = None,
+                     warn: Callable[[str], None] | None = None) -> dict[int, InventoryStream]:
     """Inventaire E2 : tous les flux de la playlist sondés sur la tête livrée par libbluray (signatures exigées
-    ensuite par :func:`prepare_bluray_playlist`) ; ``work_dir`` créé ici et supprimé à la fin."""
+    ensuite par :func:`prepare_bluray_playlist`) ; un flux absent du sondage reste listé, non caractérisé.
+    ``work_dir`` créé ici et supprimé à la fin (échec de suppression signalé)."""
     clip = _eligible(Path(source), ffprobe, cancelled)
     streams = _index_map(clip, ffprobe, cancelled)
     needed = {index: stream for index, stream in streams.items() if _kind(stream) != "other"}
     work_dir.mkdir()
     try:
         require_space(work_dir, min(clip.size_bytes, MAX_PROBE_BYTES) + MARGIN_BYTES, "sondage")
-        probe = probe_head(clip, work_dir, ffmpeg=ffmpeg, ffprobe=ffprobe, needed=needed, cancelled=cancelled)
+        probe = probe_head(clip, work_dir, ffmpeg=ffmpeg, ffprobe=ffprobe, needed=needed, program=streams,
+                           cancelled=cancelled)
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        failures = _remove_tree(work_dir)
+        if failures and warn is not None:
+            warn(f"Dossier de sondage non supprimé entièrement ({len(failures)} élément(s)) : {failures[0]}")
     found: dict[int, InventoryStream] = {}
     for index in needed:
         probed = probe.streams.get(index)
         if probed is None:
+            found[index] = InventoryStream(index, (), False, True)
             continue
         found[index] = InventoryStream(index, probed.signature, probed.characterized() and index not in probe.late,
                                        index in probe.late)
@@ -248,7 +257,8 @@ def _prepare(
                                  f"unique ({name}) ; retirez la piste ou {BASE_ONLY}.")
     require_space(work_dir, min(clip.size_bytes, MAX_PROBE_BYTES) + MARGIN_BYTES, "sondage")
     probe = probe_head(clip, work_dir, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                       needed={index: streams[index] for index in (*layers, *retained)}, cancelled=cancelled)
+                       needed={index: streams[index] for index in (*layers, *retained)}, program=streams,
+                       cancelled=cancelled)
     groups = stream_groups(probe.streams)
     signatures: dict[int, tuple] = {}
     flac: set[int] = set()
@@ -290,18 +300,18 @@ def _prepare(
 
     # -- passe unique ---------------------------------------------------------------------------------------
     plan = PassPlan(pair.base_index, pair.enhancement_index, retained, raw_base, frozenset(flac),
-                    probe.probesize, probe.analyzeduration_us)
+                    probe.probesize, probe.analyzeduration_us, frozenset(pgs_indexes))
     codecs: dict[int, dict[int, str]] = {}
     for index in retained:
         codecs.setdefault(pids[index], {})[groups[index][0]] = probe.streams[index].codec_name
     survey = StreamSurvey(
         work_dir, {pids[index]: kinds[index] for index in plan.survey_streams}, payload_pids=pgs_pids,
-        groups=pid_groups(groups, pids), lpcm_pids={pids[index] for index in flac}, codecs=codecs,
+        groups=pid_groups(groups, {index: stream.pid for index, stream in probe.streams.items()}), lpcm_pids={pids[index] for index in flac}, codecs=codecs,
         filter_pids=frozenset(filtered))
     command = pass_command(ffmpeg, plan, work_dir, timestamp_args=matroska_output_args(ffmpeg, work_dir / "x.mkv"))
 
     def abort() -> str | None:
-        if survey.null_count > MAX_NULL_PACKETS:
+        if survey.null_count > MAX_NULL_PACKETS or survey.null_units > MAX_NULL_UNITS:
             return (f"Clip {clip.m2ts.name} riche en bourrage : neutralisations non vérifiables ({name}) ; "
                     f"{BASE_ONLY}.")
         return None
@@ -331,7 +341,10 @@ def _prepare(
     if survey.encrypted_units or survey.sync_losses:
         raise PassCheckError(f"Clip {clip.m2ts.name} chiffré ou désynchronisé pendant la lecture ; {BASE_ONLY}.")
     check_cancel()
-    crc_paths = convert_framecrc(work_dir / "releve.crc", work_dir)
+    # Conversion : le relevé binaire (≈ 40 % du texte) coexiste avec le texte jusqu'à sa suppression.
+    require_space(work_dir, (work_dir / "releve.crc").stat().st_size // 2 + MARGIN_BYTES, "relevé de la passe")
+    headers: dict[int, dict[str, str]] = {}
+    crc_paths = convert_framecrc(work_dir / "releve.crc", work_dir, headers=headers, cancelled=cancelled)
     (work_dir / "releve.crc").unlink()
     crc = {index: load_crc(path) for index, path in crc_paths.items()}
     records = {pid: survey.pids[pid].records() for pid in survey.pids}
@@ -345,6 +358,7 @@ def _prepare(
     except NeutralizationError as exc:
         raise PassCheckError(f"Lecture de la playlist ({name}) : {exc} ; {BASE_ONLY}.") from exc
     _check_fingerprints(clip, survey, survey.null_positions())
+    _check_pass_map(headers, plan, probe.streams, name)
     specs = [StreamSpec(rank, pids[index], groups[index][0], kinds[index], groups[index][1],
                         label=f"piste {index} ({probe.streams[index].codec_name})",
                         codec=probe.streams[index].codec_name)
@@ -352,9 +366,21 @@ def _prepare(
     by_index = dict(zip(plan.survey_streams, specs))
     admitted = _admitted_breaks(survey, neutralized, pgs_pids, name)
     playlist_ranks = {index: rank for rank, index in enumerate(plan.playlist_streams)}
+    # Groupes PGS orphelins attribués (rangs exacts des PES et des blocs) avant diagnostics et couverture.
+    pgs_units_by_index: dict[int, tuple[list[tuple[int, int]], set[int]]] = {}
+    pgs_delivered: dict[int, list[tuple[int, int, int, bytes]]] = {}
+    untimed_records: dict[int, set[int]] = {}
+    for index in pgs_indexes:
+        check_cancel()
+        spec = by_index[index]
+        delivered = list(iter_pes_payloads(work_dir / f"pes-{spec.pid:04x}.bin"))
+        types = np.array([payload[0] if payload else -1 for _spn, _pts, _dts, payload in delivered], dtype=np.int16)
+        units, orphans = pgs_units(types)
+        _require_attributed_orphans(units, orphans, delivered, neutralized.by_pid(spec.pid), spec.name)
+        pgs_units_by_index[index], pgs_delivered[index] = (units, orphans), delivered
+        untimed_records[index] = {rank for unit in orphans for rank in range(units[unit][0], units[unit][1] + 1)}
     _check_diagnostics(result.passe, result.reader, plan, admitted=admitted,
-                       pgs_with_orphans={index for index in pgs_indexes
-                                         if any(pid == pids[index] for pid, _expected, _got in admitted)},
+                       pgs_with_orphans={index for index in pgs_indexes if pgs_units_by_index[index][1]},
                        playlist_ranks=playlist_ranks, survey_ranks={index: spec.crc_index for index, spec in
                                                                     by_index.items()},
                        pass_pids=set(pids.values()), name=name, note=note)
@@ -363,21 +389,25 @@ def _prepare(
     base_spec, enhancement_spec = by_index[pair.base_index], by_index[pair.enhancement_index]
     frame_90k = 90000 / eval_rate(pair.frame_rate)
     stream_recs: dict[int, np.ndarray] = {}
+    stream_ranks: dict[int, np.ndarray] = {}
     for spec in specs:
         check_cancel()
         packets = crc.get(spec.crc_index)
         if packets is None:
             raise PassCheckError(f"{spec.name} absente du relevé de la passe ({name}).")
         stream_recs[spec.crc_index], ranks = stream_records(records[spec.pid], spec)
+        stream_ranks[spec.crc_index] = ranks
+        index = plan.survey_streams[spec.crc_index]
         check_coverage(spec, stream_recs[spec.crc_index], packets, origin, ranks=ranks,
-                       units_path=survey.pids[spec.pid].units_path)
+                       units_path=survey.pids[spec.pid].units_path, untimed=untimed_records.get(index))
     check_layer_pairing(stream_recs[base_spec.crc_index], stream_recs[enhancement_spec.crc_index],
                         crc[base_spec.crc_index], crc[enhancement_spec.crc_index])
     check_entry_points(records[pair.base_pid], clip.entry_points, in_90k=clip.in_90k, frame_90k=frame_90k)
     check_end(records[pair.base_pid], out_90k=clip.out_90k, frame_90k=frame_90k)
     for index in plan.survey_streams:
         spec = by_index[index]
-        check_bounds(spec, stream_recs[spec.crc_index], in_90k=clip.in_90k, out_90k=clip.out_90k, frame_90k=frame_90k)
+        check_bounds(spec, stream_recs[spec.crc_index], in_90k=clip.in_90k, out_90k=clip.out_90k, frame_90k=frame_90k,
+                     ranks=stream_ranks[spec.crc_index], units_path=survey.pids[spec.pid].units_path)
         if spec.kind == "audio":
             gaps, total = audio_gaps(crc[spec.crc_index], origin)
             if total and index in flac:
@@ -393,19 +423,15 @@ def _prepare(
     # -- références et transformations PGS ----------------------------------------------------------------
     edits: list[PgsEdit] = []
     expected_pgs: dict[int, list[pgs.Change]] = {}
-    pgs_units_by_index: dict[int, tuple[list[tuple[int, int]], set[int]]] = {}
     inserted_payloads: dict[int, bytes] = {}
     references: dict[int, Path] = {}
     for index in pgs_indexes:
         check_cancel()
         spec = by_index[index]
         track = playlist_ranks[index] + 1
-        delivered = list(iter_pes_payloads(work_dir / f"pes-{spec.pid:04x}.bin"))
-        types = np.array([payload[0] if payload else -1 for _spn, _pts, _dts, payload in delivered], dtype=np.int16)
-        units, orphans = pgs_units(types)
-        pgs_units_by_index[index] = (units, orphans)
+        delivered = pgs_delivered[index]
+        units, orphans = pgs_units_by_index[index]
         cut = neutralized.by_pid(spec.pid)
-        _require_attributed_orphans(units, orphans, delivered, cut, spec.name)
         reference_path = work_dir / f"pgs-{spec.pid:04x}.ref"
         reference_entries = _reference_entries(delivered, cut)
         write_pes_payloads(reference_path, reference_entries)
@@ -473,11 +499,12 @@ def _prepare(
             spec = by_index[index]
             reference = survey.lpcm[spec.pid]
             track = playlist_ranks[index] + 1
-            first = int(stream_recs[spec.crc_index]["pts"][0]) - origin
+            first = int(stream_recs[spec.crc_index][0]["pts"]) - origin
             codec_private = next(entry for entry in MatroskaReader(work_dir / "playlist.mkv").tracks()
                                  if entry.number == track).codec_private
             verifiers[track] = FlacVerifier(ffmpeg, codec_private, channels=reference.channels, rate=reference.rate,
-                                            bits=reference.bits, first_90k=first, label=spec.name)
+                                            bits=reference.bits, first_90k=first, label=spec.name,
+                                            cancelled=cancelled)
         p7 = assemble_p7(
             work_dir, playlist=work_dir / "playlist.mkv", enhancement=work_dir / "enhancement.mkv",
             width=pair.width, height=pair.height, frame_rate=pair.frame_rate, dovi_tool=dovi_tool,
@@ -490,6 +517,10 @@ def _prepare(
             compare_lpcm(survey.lpcm[spec.pid], decoded, label=spec.name)
     except LpcmCheckError as exc:
         raise PassCheckError(f"Conversion LPCM → FLAC ({name}) : {exc} ; retirez la piste ou {BASE_ONLY}.") from exc
+    except (MatroskaWriteCancelled, HevcStreamCancelled) as exc:
+        raise TaskCancelledError() from exc
+    except HevcPayloadAlignmentError as exc:
+        raise PassCheckError(f"Flux P7 non aligné sur la couche de base ({name}) : {exc} ; {BASE_ONLY}.") from exc
     finally:
         for verifier in verifiers.values():
             verifier.abort()
@@ -526,6 +557,23 @@ def eval_rate(rate: str) -> float:
     from fractions import Fraction
 
     return float(Fraction(rate))
+
+
+def _check_pass_map(headers: dict[int, dict[str, str]], plan: PassPlan, streams: dict[int, ProbedStream],
+                    name: str) -> None:
+    """Carte effective de la passe (en-tête du relevé ``framecrc``, mêmes ``-map`` que les MKV) : chaque flux lu
+    sur l'entrée de la passe porte le codec et les paramètres de la signature sondée."""
+    for rank, index in enumerate(plan.survey_streams):
+        found, raw = headers.get(rank, {}), streams[index].raw
+        wanted = {"codec_id": streams[index].codec_name}
+        if streams[index].codec_type == "audio":
+            wanted.update(sample_rate=str(raw.get("sample_rate")), channel_layout_name=str(raw.get("channel_layout")))
+        elif streams[index].codec_type == "video":
+            wanted["dimensions"] = f"{raw.get('width')}x{raw.get('height')}"
+        for key, value in wanted.items():
+            if found.get(key) != value:
+                raise PassCheckError(f"Index {index} : {key} {found.get(key)} dans la passe pour {value} au sondage "
+                                     f"({name}) ; {BASE_ONLY}.")
 
 
 def _in_artifact_frame(changes: list[pgs.Change], origin: int) -> list[pgs.Change]:
@@ -575,6 +623,9 @@ def _reference_entries(delivered: list[tuple[int, int, int, bytes]], neutralized
     for entry in neutralized:
         data = bytes(entry.data)
         pts, dts, length, _extension, defect = parse_pes_header(data)
+        declared = int.from_bytes(data[4:6], "big") if len(data) >= 6 else 0
+        if not defect and declared and declared + 6 != len(data):
+            defect = f"longueur annoncée {declared + 6} ≠ {len(data)}"
         if defect:
             raise PassCheckError(f"PES PGS neutralisé illisible (paquet {entry.spn}) : {defect}")
         entries.append((entry.spn, pts, dts, data[length:]))
@@ -695,7 +746,7 @@ def _check_diagnostics(passe: Diagnostics, reader: Diagnostics, plan: PassPlan, 
             unset_allowed.add(f"{muxer}@{address}")
             note(f"Muxeur ({name}) : {line} (jeu PGS coupé à OUT, segments retirés)")
             continue
-        if "did not produce proper pts" in line and unset_allowed:
+        if "did not produce proper pts" in line and f"{muxer}@{address}" in unset_allowed:
             continue
         raise PassCheckError(f"Avertissement du muxeur non attribuable ({name}) : {line} ; {BASE_ONLY}.")
 

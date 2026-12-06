@@ -21,6 +21,8 @@ class PassPlan:
     flac: frozenset[int] = field(default_factory=frozenset)
     probesize: int = 5_000_000
     analyzeduration_us: int = 5_000_000
+    #: Pistes PGS retenues : regroupement par jeu appliqué explicitement (voir :func:`pass_command`).
+    pgs: frozenset[int] = field(default_factory=frozenset)
 
     @property
     def playlist_streams(self) -> tuple[int, ...]:
@@ -34,6 +36,13 @@ class PassPlan:
 
 
 def pass_command(ffmpeg: str, plan: PassPlan, work_dir: Path, *, timestamp_args: list[str] | None = None) -> list[str]:
+    """Commande de la passe.
+
+    ``pgs_frame_merge`` est posé explicitement sur chaque piste PGS : inséré par le seul muxeur Matroska, il prend le
+    numéro de flux du PCS, et un groupe privé de son PCS (jeu coupé à ``OUT`` par libbluray) partirait sur le flux 0,
+    c'est-à-dire au milieu de la couche de base. Posé ici, fftools repose le flux de la piste avant le muxeur, dont
+    l'instance laisse ensuite passer les jeux déjà regroupés.
+    """
     command = [
         ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "level+debug", "-y",
         "-probesize", str(plan.probesize), "-analyzeduration", str(plan.analyzeduration_us),
@@ -47,6 +56,8 @@ def pass_command(ffmpeg: str, plan: PassPlan, work_dir: Path, *, timestamp_args:
     for output_index, index in enumerate(plan.playlist_streams):
         if index in plan.flac:
             command += [f"-c:{output_index}", "flac", f"-compression_level:{output_index}", "5"]
+        elif index in plan.pgs:
+            command += [f"-bsf:{output_index}", "pgs_frame_merge"]
     command += [*common, *(timestamp_args or []), str(work_dir / "playlist.mkv")]
     command += ["-map", f"0:{plan.enhancement_index}", "-c", "copy", *common, *(timestamp_args or []),
                 str(work_dir / "enhancement.mkv")]

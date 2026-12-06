@@ -116,17 +116,21 @@ def parse_clpi(data: bytes) -> ClipInfo:
     for start, following in zip(present, [*present[1:], len(data)]):
         if start + 4 > len(data) or start + 4 + _u32(data, start) > following:
             raise ValueError("bloc CLPI hors du fichier")
-    if 40 + 4 + _u32(data, 40) > sequence:
-        raise ValueError("ClipInfo hors de son bloc")
+    if 40 + 4 + _u32(data, 40) > sequence or _u32(data, 40) < 16:
+        raise ValueError("ClipInfo hors de son bloc ou trop courte")
     del clip_mark, extension
     packets = _u32(data, 56)
     end = sequence + 4 + _u32(data, sequence)
     position = sequence + 5
+    if position + 1 > end:
+        raise ValueError("SequenceInfo tronquée")
     atc_count = _u8(data, position)
     position += 1
     stc: list[StcSequence] = []
     offset_stc_id = 0
     for atc in range(atc_count):
+        if position + 6 > end:
+            raise ValueError("SequenceInfo tronquée")
         stc_count = _u8(data, position + 4)
         if atc == 0:
             offset_stc_id = _u8(data, position + 5)

@@ -11,8 +11,8 @@ import pytest
 
 from core.bluray_p7 import clip as clip_module
 from core.bluray_p7 import confirm, pgs
-from core.bluray_p7.assemble import PgsEdit, _annexb_access_unit, _canonical, _deduplicated, _expected_hvcc, \
-    pgs_transform
+from core.bluray_p7.assemble import PgsEdit, _annexb_access_unit, _block_key, _expected_hvcc, pgs_transform, \
+    written_sequence
 from core.bluray_p7.audio_frames import SplitState, split_units
 from core.bluray_p7.clip import IneligiblePlaylist, check_eligibility, parse_clpi, parse_entry_points, \
     parse_single_play_item
@@ -362,7 +362,9 @@ def test_entry_points_end_and_bounds():
     late = _records([(2 * IN + 90, b"a"), (2 * IN - 90, b"b")])  # PES ultérieur présenté avant IN
     with pytest.raises(confirm.PassCheckError, match="avant IN"):
         confirm.check_bounds(audio, late, in_90k=2 * IN, out_90k=2 * OUT, frame_90k=3754)
-    confirm.check_bounds(audio, _records([(2 * OUT, b"a")]), in_90k=2 * IN, out_90k=2 * OUT, frame_90k=3754)
+    with pytest.raises(confirm.PassCheckError, match="à OUT"):  # convention du plan : unité < OUT
+        confirm.check_bounds(audio, _records([(2 * OUT, b"a")]), in_90k=2 * IN, out_90k=2 * OUT, frame_90k=3754)
+    confirm.check_bounds(audio, _records([(2 * OUT - 1, b"a")]), in_90k=2 * IN, out_90k=2 * OUT, frame_90k=3754)
     video = confirm.StreamSpec(1, 0x1015, 0, "video")
     with pytest.raises(confirm.PassCheckError, match="avant IN"):  # image EL ultérieure présentée avant IN
         confirm.check_bounds(video, _records([(2 * IN, b"a"), (2 * IN - 3754, b"b")]), in_90k=2 * IN,
@@ -370,7 +372,7 @@ def test_entry_points_end_and_bounds():
     graphics = confirm.StreamSpec(0, 0x1200, 0, "pgs")
     segments = _records([(2 * IN - 900, b"p"), (2 * IN + 9, b"c")], flags=[0, COMPOSITION])
     confirm.check_bounds(graphics, segments, in_90k=2 * IN, out_90k=2 * OUT, frame_90k=3754)  # préparation libre
-    with pytest.raises(confirm.PassCheckError, match="après OUT"):
+    with pytest.raises(confirm.PassCheckError, match="à OUT ou après"):
         confirm.check_bounds(graphics, _records([(2 * OUT, b"c")], flags=[COMPOSITION]), in_90k=2 * IN,
                              out_90k=2 * OUT, frame_90k=3754)
 
@@ -590,19 +592,35 @@ def test_pgs_transform_indexes_edits_on_original_blocks():
                                                                                 (2, 4500)]
     assert produced[0].payload == b"".join(ts.subtitle())
     assert produced[3].duration_ns == 1_000_000_000  # rang d'origine 2, malgré le bloc réinséré
+    assert produced[3].flags == 0 and produced[3].is_keyframe and not produced[3].references_ns
+    dependent = pgs_transform([PgsEdit(3, end=(1, 5_000_000_000))])
+    dependent(_block(3, 1000))
+    last = dependent(MatroskaBlock(track_number=3, timestamp_ms=4000, flags=0, payload=b"x",
+                                   timestamp_ns=4_000_000_000))[0]
+    assert not last.is_keyframe and last.references_ns == (-3_000_000_000,)  # jeu non clé : reste non clé
     with pytest.raises(confirm.PassCheckError, match="après OUT"):
         pgs_transform([PgsEdit(3, end=(0, 1_000_000))])(_block(3, 2000))
 
 
-def test_access_units_are_compared_in_a_normalized_order():
-    vps, sps = bytes([0x40, 0x01, 1]), bytes([0x42, 0x01, 2])
-    assert _deduplicated([vps, sps + b"\0", vps, sps, bytes([0x26, 1, 3])]) == [vps, sps, bytes([0x26, 1, 3])]
-    altered = bytes([0x42, 0x01, 9])
-    assert len(_deduplicated([vps, altered, vps, sps])) == 3  # hvcC différent du flux : NAL en plus, détecté
+def test_written_p7_sequence_follows_dovi_tool_and_the_rewriter():
+    aud, vps, sps = bytes([35 << 1, 1, 0x50]), bytes([0x40, 0x01, 1]), bytes([0x42, 0x01, 2])
     sei, slice_ = bytes([39 << 1, 1, 5]), bytes([19 << 1, 1, 7])
-    assert _canonical([sei, sps, slice_]) == [sps, sei, slice_]
-    rpu, el = bytes([62 << 1, 1, 1]), bytes([1 << 1, 1, 2])
-    assert _canonical([rpu, el], rpu_last=True) == [el, rpu]
+    el_aud, el_slice, rpu = bytes([35 << 1, 1, 0x50]), bytes([1 << 1, 1, 2]), bytes([62 << 1, 1, 1])
+    assert written_sequence([aud, sei, vps, sps, slice_], [el_aud, el_slice, rpu]) == [
+        aud, vps, sps, sei, slice_, b"\x7e\x01" + el_aud, b"\x7e\x01" + el_slice, rpu]
+    # Doublon exact de jeu de paramètres : retiré une fois, comme le réécrivain ; jeu différent : NAL en plus.
+    assert written_sequence([vps, vps, slice_], [rpu]).count(vps) == 1
+    assert len(written_sequence([vps, bytes([0x40, 0x01, 9]), slice_], [rpu])) == 4
+
+
+def test_strict_block_key_separates_references_from_payload():
+    without = MatroskaBlock(track_number=2, timestamp_ms=0, flags=0x80, payload=bytes(9) + b"x", timestamp_ns=0)
+    referenced = MatroskaBlock(track_number=2, timestamp_ms=0, flags=0x80, payload=b"x", timestamp_ns=0,
+                               references_ns=(0,))
+    assert _block_key(without) != _block_key(referenced)
+    invisible = MatroskaBlock(track_number=2, timestamp_ms=0, flags=0x88, payload=b"x", timestamp_ns=0)
+    assert _block_key(invisible) != _block_key(MatroskaBlock(track_number=2, timestamp_ms=0, flags=0x80,
+                                                             payload=b"x", timestamp_ns=0))
 
 
 def test_irap_without_parameter_sets_gets_those_of_the_hvcc(tmp_path):
@@ -1058,7 +1076,7 @@ def test_p7_assembly_checks_each_rank_against_the_layers(tmp_path, permute):
             el_units[1], el_units[2] = el_units[2], el_units[1]
         out = bytearray()
         for bl, el in zip(base_units, el_units):
-            added = [bytes([0x7E, 0x01]) + nal for nal in el if (nal[0] >> 1) & 0x3F not in (35, 62)]
+            added = [bytes([0x7E, 0x01]) + nal for nal in el if (nal[0] >> 1) & 0x3F != 62]  # comme dovi_tool
             added += [nal for nal in el if (nal[0] >> 1) & 0x3F == 62]
             for nal in bl + added:
                 out += b"\0\0\0\1" + nal
@@ -1089,3 +1107,131 @@ def test_pgs_payloads_survive_survey_windows_cutting_a_pes(tmp_path):
     survey.close()
     assert [payload for _spn, _pts, _dts, payload in iter_pes_payloads(tmp_path / "pes-1200.bin")] == \
         [segment * 3 for segment in sets]
+
+
+def test_split_audio_units_are_bounded_one_by_one(tmp_path):
+    """PES de deux trames AC-3 commencé juste avant OUT : sa seconde trame commence après OUT, refusée."""
+    two = _ac3_frame() + _ac3_frame()
+    late = 2 * OUT - 1
+    data = ts.join(ts.stream(0x1100, [ts.pes(two, pts=2 * OUT - 6000), ts.pes(two, pts=late)]))
+    survey = _survey(tmp_path, data, {0x1100: "audio"}, codecs={0x1100: {0: "ac3"}})
+    spec = confirm.StreamSpec(0, 0x1100, 0, "audio", codec="ac3")
+    with pytest.raises(confirm.PassCheckError, match=f"PTS {late + 2880}"):
+        confirm.check_bounds(spec, survey.pids[0x1100].records(), in_90k=2 * IN, out_90k=2 * OUT, frame_90k=3754,
+                             units_path=survey.pids[0x1100].units_path)
+
+
+# -- défauts de la seconde relecture ---------------------------------------------------------------------------------
+def test_truehd_kept_alone_on_a_shared_pid_never_mixes_its_ac3_companion(tmp_path):
+    from core.bluray_p7.head import pid_groups
+
+    program = {1: ProbedStream(1, 0x1100, "audio", "truehd", {}), 2: ProbedStream(2, 0x1100, "audio", "ac3", {})}
+    groups = stream_groups(program)
+    truehd, ac3 = b"T" * 300, b"A" * 200
+    data = ts.join(ts.stream(0x1100, [ts.pes(truehd, pts=0, extension=0x72), ts.pes(ac3, pts=0, extension=0x76)]))
+    for label, pids in (("program", {1: 0x1100, 2: 0x1100}), ("alone", {1: 0x1100})):
+        folder = tmp_path / label
+        folder.mkdir()
+        survey = _survey(folder, data, {0x1100: "audio"}, groups=pid_groups(groups, pids))
+        assert survey.pids[0x1100].digest(0) == hashlib.blake2b(truehd, digest_size=32).hexdigest(), label
+
+
+def test_ig_pes_exactly_at_out_unmasks_the_pg_behind_it(tmp_path):
+    """IG à OUT : lue puis réinsérée derrière le PG dans le même appel ; le PG devient neutralisable."""
+    ig = ts.stream(0x1400, [ts.pes(bytes(20), pts=2 * OUT)])
+    kwargs = dict(audio_pts=[2 * IN, 2 * IN + 90, 2 * OUT + 90], pid=0x1200, counts=(1, 0, 1, 1))
+    original = ts.join(ig, ts.stream(0x1011, [ts.pes(bytes(100), pts=2 * IN)]),
+                       ts.stream(0x1200, [ts.pes(bytes(100), pts=pts) for pts in kwargs["audio_pts"]]))
+    pid_of = [((original[r * 192 + 5] & 0x1F) << 8) | original[r * 192 + 6] for r in range(len(original) // 192)]
+    ranks = [rank for rank, pid in enumerate(pid_of) if pid == 0x1200]
+    ig_rank = pid_of.index(0x1400)
+    m2ts = tmp_path / "clip.m2ts"
+    m2ts.write_bytes(original)
+    filtered = filter_list(1, 0, 1, 1)
+    assert ig_rank < ranks[0]
+
+    def check(folder: str, wiped: list[int]):
+        (tmp_path / folder).mkdir()
+        survey = _survey(tmp_path / folder, ts.neutralize(original, wiped), {0x1011: "video"},
+                         filter_pids=frozenset(filtered))
+        return check_neutralized(m2ts, survey.null_positions(), layers={0x1011}, filtered=filtered,
+                                 delivered=survey.pusi_log(), in_90k=2 * IN, out_90k=2 * OUT)
+
+    report = check("exact", [ig_rank, ranks[2]])
+    assert [(entry.pid, entry.side) for entry in report.pes] == [(0x1400, "after"), (0x1200, "after")]
+    with pytest.raises(NeutralizationError, match="livré alors que"):
+        check("delivered", [ig_rank])  # PG après OUT livré alors que le filtre, démasqué, le neutralise
+
+
+def test_pass_leaving_while_the_reader_waits_is_reported_at_once(tmp_path):
+    import time
+
+    from core.bluray_p7.relay import relay
+
+    waiting = _python("import sys, time\nsys.stdout.buffer.write(bytes(192)); sys.stdout.flush(); time.sleep(60)")
+    started = time.monotonic()
+    result = relay(waiting, _python("import sys; sys.exit(0)"), StreamSurvey(tmp_path, {0x1100: "audio"}))
+    assert result.pass_left_early and time.monotonic() - started < 20
+
+
+def test_oversized_pes_is_abandoned_instead_of_growing_without_bound(tmp_path, monkeypatch):
+    from core.bluray_p7 import survey as survey_module
+
+    monkeypatch.setattr(survey_module, "MAX_PES_BYTES", 1000)
+    data = ts.join(ts.stream(0x1011, [ts.pes(bytes(5000), pts=0, declared_length=False)]))
+    survey = _survey(tmp_path, data, {0x1011: "video"})
+    assert "début suivant absent" in survey.pids[0x1011].malformed[0][1]
+
+
+def test_short_clip_info_extension_marker_and_trailing_pgs_bytes_are_refused():
+    data = bytearray(ts.clpi(packets_count=64, start=IN, end_=OUT))
+    data[40:44] = bytes(4)  # ClipInfo de longueur nulle : compteur lu au-delà du bloc
+    with pytest.raises(ValueError, match="ClipInfo"):
+        parse_clpi(bytes(data))
+    header = bytearray(ts.pes(b"x", pts=5, extension=0x76))
+    header[15] &= 0x7F  # bit marqueur de PES_extension_field_length
+    assert "extension PES 2" in parse_pes_header(bytes(header))[4]
+    for rank in (0, -1):  # octets surnuméraires dans le PCS, puis dans le END
+        sets = ts.subtitle()
+        sets[rank] = ts.segment(sets[rank][0], sets[rank][3:] + b"\0")
+        with pytest.raises(pgs.PgsDecodeError):
+            pgs.chronology(_sets((0, sets)))
+
+
+def test_written_durations_are_compared_exactly():
+    packets = _crc([(0, 2880, 0, b"a")])
+    for duration_ns, refused in ((None, False), (32_000_000, False), (32_900_000, True)):
+        written = confirm.WrittenTrack(False, expected=confirm.ExpectedUnits.from_packets(packets))
+        written.add(0, duration_ns, b"a")
+        assert (written.error is not None) is refused
+
+
+def test_disk_records_leave_no_open_file_behind(tmp_path):
+    from core.bluray_p7.survey import RECORD, DiskArray
+
+    path = tmp_path / "records.bin"
+    _records([(k, b"x") for k in range(5)]).tofile(path)
+    records = DiskArray(path, RECORD)
+    assert len(records) == 5 and records[1:3]["pts"].tolist() == [1, 2] and int(records[-1]["pts"]) == 4
+    assert records["pts"].tolist() == list(range(5))
+    if sys.platform.startswith("linux"):
+        import os
+
+        opened = {os.readlink(f"/proc/self/fd/{fd}") for fd in os.listdir("/proc/self/fd")
+                  if os.path.islink(f"/proc/self/fd/{fd}")}
+        assert str(path) not in opened and str(path) not in Path("/proc/self/maps").read_text()
+
+
+def test_pass_map_must_match_the_probed_signature():
+    from core.bluray_p7.prepare import _check_pass_map
+
+    plan = PassPlan(0, 1, (2,))
+    video = {"width": 3840, "height": 2160}
+    streams = {0: ProbedStream(0, 0x1011, "video", "hevc", video), 1: ProbedStream(1, 0x1015, "video", "hevc", video),
+               2: ProbedStream(2, 0x1100, "audio", "dts", {"sample_rate": "48000", "channel_layout": "5.1(side)"})}
+    headers = {0: {"codec_id": "hevc", "dimensions": "3840x2160"}, 1: {"codec_id": "hevc", "dimensions": "3840x2160"},
+               2: {"codec_id": "dts", "sample_rate": "48000", "channel_layout_name": "5.1(side)"}}
+    _check_pass_map(headers, plan, streams, "essai")
+    headers[2]["codec_id"] = "ac3"
+    with pytest.raises(confirm.PassCheckError, match="codec_id"):
+        _check_pass_map(headers, plan, streams, "essai")

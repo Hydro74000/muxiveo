@@ -1,16 +1,20 @@
 """Paquets livrés en 0x1FFF relus dans le ``.m2ts`` : chaque neutralisation est confrontée à l'état exact du filtre.
 
 libbluray (``m2ts_filter.c``) remplace le PID d'un paquet par 0x1FFF sans le déplacer. Son état se reconstitue
-entièrement depuis les débuts de PES (livrés : relevé ; neutralisés : relecture) : liste initiale des PID filtrés
-d'après les comptes STN du PlayItem (vidéo, audio, IG puis PG, dans cet ordre), passage d'un PID en lecture quand
-un début porte ``IN ≤ PTS ≤ OUT``, retour en neutralisation quand il porte ``PTS > OUT`` (``≥ OUT`` pour PG / IG),
-début sans PTS ou non examiné sans effet. Particularité reproduite : la recherche dans la liste s'arrête à la
-première valeur supérieure, donc un PID PG placé derrière une IG n'est ni neutralisé ni contrôlé tant que chaque
-IG de la liste initiale n'est pas passée en lecture. La règle sert de contrôle, jamais de filtre : chaque paquet
-neutralisé doit l'être d'après cet état, chaque début de PES livré doit être en lecture ; sinon refus.
+entièrement depuis les débuts de PES (livrés : relevé ; neutralisés : relecture) et la liste initiale des PID filtrés
+d'après les comptes STN du PlayItem (vidéo, audio, IG puis PG, dans cet ordre). À chaque début examiné : PID trouvé
+dans la liste de neutralisation et ``IN ≤ PTS ≤ OUT`` → liste de lecture ; puis PID trouvé dans la liste de lecture
+et ``PTS > OUT`` (``≥ OUT`` pour PG / IG) → réinséré, trié, dans la liste de neutralisation ; un paquet est neutralisé
+tant que son PID est **trouvé** dans la liste de neutralisation. La recherche s'arrête à la première valeur
+supérieure : un PG placé derrière une IG n'est ni neutralisé ni contrôlé tant que cette IG n'a pas quitté sa place
+(y compris par l'aller-retour d'un même début exactement à ``OUT``). Vidéo et audio, toujours placés avant les IG /
+PG, sont modélisés PID par PID (vectorisé, par fenêtres) ; PG et IG, dont l'état dépend de l'ordre de la liste, par
+le rejeu exact des mutations de libbluray. La règle sert de contrôle, jamais de filtre : chaque paquet neutralisé
+doit l'être d'après cet état, chaque début de PES livré doit être lu ; sinon refus.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
@@ -18,12 +22,13 @@ from typing import Callable, Sequence
 import numpy as np
 
 from core.bluray_p7.clip import ALIGNED_UNIT, M2TS_PACKET
-from core.bluray_p7.survey import NULL_PID, PUSI_INDETERMINATE, PUSI_SKIPPED, libbluray_pts
+from core.bluray_p7.survey import NULL_PID, PUSI, PUSI_INDETERMINATE, PUSI_SKIPPED, libbluray_pts
 
 _PG_FIRST, _PG_LAST = 0x1200, 0x121F
 _IG_FIRST, _IG_LAST = 0x1400, 0x141F
-_WIPE, _PASS, _UNFILTERED = 0, 1, 2
+_WIPE, _PASS = 0, 1
 _KEEP = -1
+_WINDOW = 1 << 20
 
 
 def is_graphics_pid(pid: int) -> bool:
@@ -131,15 +136,85 @@ def _reread(m2ts: Path, positions: np.ndarray, cancelled: Callable[[], bool] | N
     return padding, found
 
 
+@dataclass
+class _Timeline:
+    """État du filtre d'un PID par changements : (paquet, neutralisé, déjà lu) valables à partir de ce paquet."""
+
+    spns: list[int] = field(default_factory=list)
+    wiped: list[bool] = field(default_factory=list)
+    passed: list[bool] = field(default_factory=list)
+    initial_wiped: bool = True
+
+    def record(self, spn: int, wiped: bool, passed: bool) -> None:
+        if (wiped, passed) != self.at(spn):
+            self.spns.append(spn)
+            self.wiped.append(wiped)
+            self.passed.append(passed)
+
+    def at(self, spn: int) -> tuple[bool, bool]:
+        index = bisect_right(self.spns, spn) - 1
+        if index < 0:
+            return self.initial_wiped, False
+        return self.wiped[index], self.passed[index]
+
+
+class _GraphicsFilter:
+    """Rejeu exact des listes de libbluray restreintes aux PID PG / IG (``_add_pid``, ``_remove_pid``,
+    ``_pid_in_list``) : vidéo et audio, toujours placés avant eux, n'y changent rien."""
+
+    def __init__(self, filtered: Sequence[int]) -> None:
+        self.wipe = [pid for pid in filtered if is_graphics_pid(pid)]
+        self.passing: list[int] = []
+        self.pids = list(self.wipe)
+        self.passed: set[int] = set()
+        self.timelines = {pid: _Timeline(initial_wiped=self.found(self.wipe, pid)) for pid in self.pids}
+
+    @staticmethod
+    def found(items: list[int], pid: int) -> bool:
+        for value in items:
+            if value > pid:
+                return False
+            if value == pid:
+                return True
+        return False
+
+    @staticmethod
+    def add(items: list[int], pid: int) -> None:
+        index = next((rank for rank, value in enumerate(items) if value >= pid), len(items))
+        items.insert(index, pid)
+
+    def event(self, spn: int, pid: int, pts: int, flags: int, in_90k: int, out_90k: int) -> None:
+        if not flags & PUSI_SKIPPED:
+            if self.found(self.wipe, pid) and in_90k <= pts <= out_90k:
+                self.wipe.remove(pid)
+                self.add(self.passing, pid)
+                self.passed.add(pid)
+            if self.found(self.passing, pid) and pts >= out_90k:
+                self.passing.remove(pid)
+                self.add(self.wipe, pid)
+        for other in self.pids:
+            self.timelines[other].record(spn, self.found(self.wipe, other), other in self.passed)
+
+
+def _check_continuations(pid: int, queries: list[tuple[int, int]], spns: np.ndarray) -> None:
+    """Paquet de continuation neutralisé : aucun début livré du même PID entre son début neutralisé et lui."""
+    for first, last in queries:
+        index = int(np.searchsorted(spns, first, side="right"))
+        if index < spns.size and int(spns[index]) < last:
+            raise NeutralizationError(
+                f"paquet {last} du PID 0x{pid:04x} neutralisé au milieu d'un PES livré : perte inexpliquée")
+
+
 def check_neutralized(
-    m2ts: Path, positions: np.ndarray, *, layers: set[int], filtered: Sequence[int], delivered: np.ndarray,
+    m2ts: Path, positions: np.ndarray, *, layers: set[int], filtered: Sequence[int], delivered: object,
     in_90k: int, out_90k: int, keep_payload: set[int] | None = None, cancelled: Callable[[], bool] | None = None,
 ) -> NeutralizationReport:
     """Relit chaque paquet livré en 0x1FFF (``positions`` : rangs triés) et le confronte à l'état du filtre.
 
     ``filtered`` : liste initiale de libbluray (:func:`filter_list`) ; ``delivered`` : débuts de PES livrés des PID
-    du filtre (relevé, dtype ``PUSI``) ; ``keep_payload`` : PID dont les PES neutralisés sont gardés en entier
-    (état PGS antérieur à ``IN``, jeu incomplet à ``OUT``).
+    du filtre (relevé, dtype ``PUSI``, tableau ou :class:`core.bluray_p7.survey.DiskArray`, parcouru par fenêtres) ;
+    ``keep_payload`` : PID dont les PES neutralisés sont gardés en entier (état PGS antérieur à ``IN``, jeu coupé à
+    ``OUT``).
     """
     from core.bluray_p7.survey import parse_pes_header
 
@@ -154,129 +229,131 @@ def check_neutralized(
         if read.pid not in filtered_set:
             raise NeutralizationError(
                 f"paquet {read.spn} du PID 0x{read.pid:04x}, hors du filtre de libbluray, neutralisé")
-    by_pid: dict[int, list[_Read]] = {}
+        if read.pusi and read.flags & PUSI_INDETERMINATE:
+            raise NeutralizationError(f"début de PES du PID 0x{read.pid:04x} (paquet {read.spn}) dont libbluray lit "
+                                      "l'instant hors du paquet : neutralisation non vérifiable")
+    neutral_starts: dict[int, list[_Read]] = {}
+    queries: dict[int, list[tuple[int, int]]] = {}
     for read in reads:
-        by_pid.setdefault(read.pid, []).append(read)
-    states = _filter_states(filtered, delivered, by_pid, in_90k=in_90k, out_90k=out_90k)
-    for pid, items in by_pid.items():
-        timeline = states[pid]
-        current: NeutralizedPes | None = None
-        for read in items:
-            state, passed = timeline.at(read.spn)
-            if state != _WIPE:
-                raise NeutralizationError(
-                    f"paquet {read.spn} du PID 0x{pid:04x} neutralisé alors que libbluray le lit (PTS du PES "
-                    f"{read.pts}) : perte inexpliquée")
-            if read.pusi:
-                pts = dts = -1
-                if read.payload:
-                    pts, dts, _length, _extension, _defect = parse_pes_header(read.payload)
-                current = NeutralizedPes(pid, read.spn, pts, dts, "after" if passed else "before")
-                report.pes.append(current)
-            elif current is None or timeline.last_event(read.spn) > current.spn:
-                raise NeutralizationError(
-                    f"paquet {read.spn} du PID 0x{pid:04x} neutralisé au milieu d'un PES livré : perte inexpliquée")
-            current.packets.append(read.spn)
-            if read.has_payload:
-                current.payload_packets.append(read.spn)
-            if pid in keep:
-                current.data += read.payload
+        if read.pusi:
+            neutral_starts.setdefault(read.pid, []).append(read)
+            continue
+        opened = neutral_starts.get(read.pid)
+        if not opened:
+            raise NeutralizationError(
+                f"paquet {read.spn} du PID 0x{read.pid:04x} neutralisé au milieu d'un PES livré : perte inexpliquée")
+        queries.setdefault(read.pid, []).append((opened[-1].spn, read.spn))
+    timelines = _filter_timelines(filtered, delivered, neutral_starts, queries, in_90k=in_90k, out_90k=out_90k,
+                                  cancelled=cancelled)
+    current: dict[int, NeutralizedPes] = {}
+    for read in reads:
+        wiped, passed = timelines[read.pid].at(read.spn)
+        if not wiped:
+            raise NeutralizationError(
+                f"paquet {read.spn} du PID 0x{read.pid:04x} neutralisé alors que libbluray le lit (PTS du PES "
+                f"{read.pts}) : perte inexpliquée")
+        if read.pusi:
+            pts = dts = -1
+            if read.payload:
+                pts, dts, _length, _extension, _defect = parse_pes_header(read.payload)
+            current[read.pid] = NeutralizedPes(read.pid, read.spn, pts, dts, "after" if passed else "before")
+            report.pes.append(current[read.pid])
+        entry = current[read.pid]
+        entry.packets.append(read.spn)
+        if read.has_payload:
+            entry.payload_packets.append(read.spn)
+        if read.pid in keep:
+            entry.data += read.payload
     return report
 
 
-@dataclass
-class _Timeline:
-    """État du filtre d'un PID : débuts de PES (livrés et neutralisés), état et « déjà lu » après chacun.
+def _filter_timelines(filtered: Sequence[int], delivered: object, neutral_starts: dict[int, list[_Read]],
+                      queries: dict[int, list[tuple[int, int]]], *, in_90k: int, out_90k: int,
+                      cancelled: Callable[[], bool] | None) -> dict[int, _Timeline]:
+    """État du filtre de chaque PID de la liste, d'après tous ses débuts de PES (livrés et neutralisés), en un
+    parcours fenêtré des débuts livrés ; refus si un début livré tombe dans un état de neutralisation."""
+    from core.runner import TaskCancelledError
 
-    ``blocked_until`` : PG masqué derrière une IG — ``None`` (jamais masqué), -1 (masqué jusqu'à la fin) ou rang du
-    paquet IG qui le démasque ; tant qu'il est masqué, libbluray ne le neutralise ni ne le contrôle.
-    """
-
-    spns: np.ndarray
-    states: np.ndarray
-    passed: np.ndarray
-    blocked_until: int | None = None
-
-    def at(self, spn: int) -> tuple[int, bool]:
-        if self.blocked_until is not None and (self.blocked_until < 0 or spn <= self.blocked_until):
-            return _UNFILTERED, False
-        index = int(np.searchsorted(self.spns, spn, side="right")) - 1
-        if index < 0:
-            return _WIPE, False
-        return int(self.states[index]), bool(self.passed[index])
-
-    def last_event(self, spn: int) -> int:
-        index = int(np.searchsorted(self.spns, spn, side="right")) - 1
-        return int(self.spns[index]) if index >= 0 else -1
-
-
-def _decisions(pts: np.ndarray, flags: np.ndarray, graphics: bool, in_90k: int, out_90k: int) -> np.ndarray:
-    """Effet de chaque début de PES : lecture, neutralisation ou état conservé (``_filter_es_pts``)."""
-    stamped = (pts >= 0) & ((flags & PUSI_SKIPPED) == 0)
-    if graphics:
-        wipe = stamped & (pts >= out_90k)
-        read = stamped & (pts >= in_90k) & (pts < out_90k)
-    else:
-        wipe = stamped & (pts > out_90k)
-        read = stamped & (pts >= in_90k) & (pts <= out_90k)
-    return np.where(read, _PASS, np.where(wipe, _WIPE, _KEEP))
-
-
-def _filter_states(filtered: Sequence[int], delivered: np.ndarray, neutralized: dict[int, list[_Read]], *,
-                   in_90k: int, out_90k: int) -> dict[int, _Timeline]:
-    """État du filtre de chaque PID de la liste, d'après tous ses débuts de PES (livrés et neutralisés)."""
-    events: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-    pids = delivered["pid"] if delivered.size else np.zeros(0, dtype=np.uint16)
-    for pid in filtered:
-        mask = pids == pid
-        spns = delivered["spn"][mask].astype(np.int64)
-        pts = delivered["pts"][mask].astype(np.int64)
-        flags = delivered["flags"][mask].astype(np.uint8)
-        livre = np.ones(spns.size, dtype=bool)
-        extra = [read for read in neutralized.get(pid, []) if read.pusi]
-        if extra:
-            spns = np.concatenate([spns, np.array([read.spn for read in extra], dtype=np.int64)])
-            pts = np.concatenate([pts, np.array([read.pts for read in extra], dtype=np.int64)])
-            flags = np.concatenate([flags, np.array([read.flags for read in extra], dtype=np.uint8)])
-            livre = np.concatenate([livre, np.zeros(len(extra), dtype=bool)])
-            order = np.argsort(spns, kind="stable")
-            spns, pts, flags, livre = spns[order], pts[order], flags[order], livre[order]
-        if np.any(flags & PUSI_INDETERMINATE):
-            spn = int(spns[np.flatnonzero(flags & PUSI_INDETERMINATE)[0]])
+    plain = [pid for pid in filtered if not is_graphics_pid(pid)]
+    graphics_pids = [pid for pid in filtered if is_graphics_pid(pid)]
+    timelines = {pid: _Timeline() for pid in plain}
+    state = {pid: (_WIPE, False) for pid in plain}
+    pending = {pid: sorted(neutral_starts.get(pid, []), key=lambda read: read.spn) for pid in plain}
+    graphic_events: list[tuple[int, int, int, int, bool]] = []
+    for pid in graphics_pids:
+        graphic_events.extend((read.spn, pid, read.pts, read.flags, False) for read in neutral_starts.get(pid, []))
+    graphics_array = np.array(graphics_pids, dtype=np.int32)
+    length = len(delivered)  # type: ignore[arg-type]
+    empty = np.zeros(0, dtype=PUSI)
+    for start in range(0, length, _WINDOW):
+        if cancelled is not None and cancelled():
+            raise TaskCancelledError()
+        window = np.asarray(delivered[start:start + _WINDOW])  # type: ignore[index]
+        if np.any(window["flags"] & PUSI_INDETERMINATE):
+            row = window[np.flatnonzero(window["flags"] & PUSI_INDETERMINATE)[0]]
+            raise NeutralizationError(f"début de PES du PID 0x{int(row['pid']):04x} (paquet {int(row['spn'])}) dont "
+                                      "libbluray lit l'instant hors du paquet : neutralisation non vérifiable")
+        last_spn = int(window["spn"][-1]) if start + _WINDOW < length else None
+        pids = window["pid"].astype(np.int32)
+        for pid in plain:
+            rows = window[pids == pid]
+            count = len([read for read in pending[pid] if last_spn is None or read.spn <= last_spn])
+            extra, pending[pid] = pending[pid][:count], pending[pid][count:]
+            if rows.size or extra:
+                _advance(pid, rows, extra, state, timelines[pid], in_90k, out_90k)
+                _check_continuations(pid, queries.get(pid, []), rows["spn"].astype(np.int64))
+        graphic_rows = window[np.isin(pids, graphics_array)]
+        graphic_events.extend((int(row["spn"]), int(row["pid"]), int(row["pts"]), int(row["flags"]), True)
+                              for row in graphic_rows)
+        for pid in graphics_pids:
+            _check_continuations(pid, queries.get(pid, []), window["spn"][pids == pid].astype(np.int64))
+    for pid in plain:
+        if pending[pid]:
+            _advance(pid, empty, pending[pid], state, timelines[pid], in_90k, out_90k)
+    simulation = _GraphicsFilter(filtered)
+    for spn, pid, pts, flags, livre in sorted(graphic_events):
+        simulation.event(spn, pid, pts, flags, in_90k, out_90k)
+        if livre and simulation.timelines[pid].at(spn)[0]:
             raise NeutralizationError(
-                f"début de PES du PID 0x{pid:04x} (paquet {spn}) dont libbluray lit l'instant hors du paquet : "
-                "neutralisation non vérifiable")
-        events[pid] = (spns, pts, flags, livre)
-    ig_pids = [pid for pid in filtered if _IG_FIRST <= pid <= _IG_LAST]
-    unblock: int | None = None
-    if ig_pids:
-        firsts: list[int | None] = []
-        for pid in ig_pids:
-            spns, pts, flags, _livre = events[pid]
-            reads = np.flatnonzero(_decisions(pts, flags, True, in_90k, out_90k) == _PASS)
-            firsts.append(int(spns[reads[0]]) if reads.size else None)
-        unblock = -1 if None in firsts else max(first for first in firsts if first is not None)
-    timelines: dict[int, _Timeline] = {}
-    for pid in filtered:
-        spns, pts, flags, livre = events[pid]
-        decisions = _decisions(pts, flags, is_graphics_pid(pid), in_90k, out_90k)
-        blocked = unblock if ig_pids and _PG_FIRST <= pid <= _PG_LAST else None
-        if blocked is not None:
-            # Masqué : aucun début de PES n'agit avant le paquet qui le démasque (jamais s'il ne l'est pas).
-            decisions = np.where(spns > blocked, decisions, _KEEP) if blocked >= 0 else np.full(spns.size, _KEEP)
-        acting = np.where(decisions != _KEEP, np.arange(spns.size), -1)
-        last = np.maximum.accumulate(acting) if spns.size else acting
-        states = np.where(last >= 0, decisions[np.maximum(last, 0)], _WIPE).astype(np.int8)
-        passed = np.logical_or.accumulate(decisions == _PASS) if spns.size else np.zeros(0, dtype=bool)
-        timelines[pid] = _Timeline(spns, states, passed, blocked)
-        masked = (spns <= blocked) if blocked is not None and blocked >= 0 else np.full(spns.size, blocked is not None)
-        wrong = np.flatnonzero(livre & (states == _WIPE) & ~masked)
-        if wrong.size:
-            spn = int(spns[wrong[0]])
-            raise NeutralizationError(
-                f"PES du PID 0x{pid:04x} (paquet {spn}, PTS {int(pts[wrong[0]])}) livré alors que le filtre de "
-                "libbluray le neutralise : lecture non conforme")
+                f"PES du PID 0x{pid:04x} (paquet {spn}, PTS {pts}) livré alors que le filtre de libbluray le "
+                "neutralise : lecture non conforme")
+    timelines.update(simulation.timelines)
     return timelines
+
+
+def _advance(pid: int, rows: np.ndarray, extra: list[_Read], state: dict[int, tuple[int, bool]], timeline: _Timeline,
+             in_90k: int, out_90k: int) -> None:
+    """Fenêtre d'un PID vidéo / audio (jamais masqué) : débuts livrés et neutralisés fusionnés, état propagé depuis
+    la fenêtre précédente, changements consignés, débuts livrés en état de neutralisation refusés."""
+    spns = rows["spn"].astype(np.int64)
+    pts = rows["pts"].astype(np.int64)
+    flags = rows["flags"].astype(np.uint8)
+    livre = np.ones(spns.size, dtype=bool)
+    if extra:
+        spns = np.concatenate([spns, np.array([read.spn for read in extra], dtype=np.int64)])
+        pts = np.concatenate([pts, np.array([read.pts for read in extra], dtype=np.int64)])
+        flags = np.concatenate([flags, np.array([read.flags for read in extra], dtype=np.uint8)])
+        livre = np.concatenate([livre, np.zeros(len(extra), dtype=bool)])
+        order = np.argsort(spns, kind="stable")
+        spns, pts, flags, livre = spns[order], pts[order], flags[order], livre[order]
+    stamped = (pts >= 0) & ((flags & PUSI_SKIPPED) == 0)
+    decisions = np.where(stamped & (pts >= in_90k) & (pts <= out_90k), _PASS,
+                         np.where(stamped & (pts > out_90k), _WIPE, _KEEP))
+    carried, ever = state[pid]
+    acting = np.where(decisions != _KEEP, np.arange(spns.size), -1)
+    last = np.maximum.accumulate(acting)
+    states = np.where(last >= 0, decisions[np.maximum(last, 0)], carried)
+    passed = np.logical_or.accumulate(decisions == _PASS) | ever
+    wrong = np.flatnonzero(livre & (states == _WIPE))
+    if wrong.size:
+        raise NeutralizationError(
+            f"PES du PID 0x{pid:04x} (paquet {int(spns[wrong[0]])}, PTS {int(pts[wrong[0]])}) livré alors que le "
+            "filtre de libbluray le neutralise : lecture non conforme")
+    before_states = np.concatenate(([carried], states[:-1]))
+    before_passed = np.concatenate(([ever], passed[:-1]))
+    for index in np.flatnonzero((states != before_states) | (passed != before_passed)).tolist():
+        timeline.record(int(spns[index]), int(states[index]) == _WIPE, bool(passed[index]))
+    state[pid] = (int(states[-1]), bool(passed[-1]))
 
 
 def explained_break(neutralized_payload: np.ndarray, previous_spn: int, spn: int, expected: int, got: int) -> bool:

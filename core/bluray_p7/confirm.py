@@ -12,12 +12,12 @@ from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
 import re
-from typing import BinaryIO, Iterable, Iterator
+from typing import BinaryIO, Callable, Iterable, Iterator
 
 import numpy as np
 
 from core.bluray_p7.audio_frames import rescale
-from core.bluray_p7.survey import MALFORMED, RECORD, iter_units, update_nal_digest
+from core.bluray_p7.survey import MALFORMED, RECORD, DiskArray, iter_units, update_nal_digest
 
 CRC = np.dtype([("dts", "<i8"), ("pts", "<i8"), ("duration", "<i8"), ("size", "<u4"), ("adler", "<u4"),
                 ("flags", "<u2")])
@@ -56,12 +56,16 @@ class StreamSpec:
         return self.label or f"PID 0x{self.pid:04x}"
 
 
-def convert_framecrc(path: Path, out_dir: Path) -> dict[int, Path]:
+def convert_framecrc(path: Path, out_dir: Path, *, headers: dict[int, dict[str, str]] | None = None,
+                     cancelled: Callable[[], bool] | None = None) -> dict[int, Path]:
     """Relevé ``framecrc`` (texte) → un fichier binaire ``CRC`` par flux, lu en flux (mémoire bornée).
 
-    Base de temps exigée : 1/90000. ``flags`` : 1 (image clé) sauf ``F=0x…`` explicite.
+    Base de temps exigée : 1/90000. ``flags`` : 1 (image clé) sauf ``F=0x…`` explicite. ``headers`` reçoit les
+    lignes d'en-tête par flux (``codec_id``, ``sample_rate``, ``channel_layout_name``, ``dimensions``…) : carte
+    effective de la passe.
     """
     timebase = re.compile(r"#tb (\d+): (\d+)/(\d+)")
+    header = re.compile(r"#(\w+) (\d+): (.*)")
     handles: dict[int, BinaryIO] = {}
     buffers: dict[int, list[tuple[int, int, int, int, int, int]]] = {}
     paths: dict[int, Path] = {}
@@ -74,11 +78,19 @@ def convert_framecrc(path: Path, out_dir: Path) -> dict[int, Path]:
 
     try:
         with path.open("r", encoding="ascii", errors="replace") as handle:
-            for line in handle:
+            for number, line in enumerate(handle):
+                if cancelled is not None and number % 65536 == 0 and cancelled():
+                    from core.runner import TaskCancelledError
+
+                    raise TaskCancelledError()
                 if line.startswith("#"):
                     match = timebase.match(line)
                     if match and (int(match.group(2)), int(match.group(3))) != (1, 90000):
                         raise PassCheckError(f"base de temps inattendue du relevé de la passe : {line.strip()}")
+                    field_match = header.match(line)
+                    if field_match and headers is not None:
+                        headers.setdefault(int(field_match.group(2)), {})[field_match.group(1)] = \
+                            field_match.group(3).strip()
                     continue
                 fields = line.split(",", 6)
                 if len(fields) < 6:
@@ -104,10 +116,10 @@ def convert_framecrc(path: Path, out_dir: Path) -> dict[int, Path]:
     return paths
 
 
-def load_crc(path: Path | None) -> np.ndarray:
+def load_crc(path: Path | None) -> "DiskArray | np.ndarray":
     if path is None or not path.exists() or not path.stat().st_size:
         return np.zeros(0, dtype=CRC)
-    return np.memmap(path, dtype=CRC, mode="r")
+    return DiskArray(path, CRC)
 
 
 def parse_framecrc(path: Path) -> dict[int, np.ndarray]:
@@ -115,7 +127,7 @@ def parse_framecrc(path: Path) -> dict[int, np.ndarray]:
     out_dir = path.parent / f".{path.name}.bin"
     out_dir.mkdir(exist_ok=True)
     try:
-        return {index: np.array(load_crc(target)) for index, target in convert_framecrc(path, out_dir).items()}
+        return {index: np.asarray(load_crc(target)[:]) for index, target in convert_framecrc(path, out_dir).items()}
     finally:
         for item in out_dir.iterdir():
             item.unlink()
@@ -148,45 +160,70 @@ def _adler_runs(adlers: np.ndarray, sizes: np.ndarray, starts: np.ndarray) -> np
     return (run_s1 | (run_s2 << 16)).astype(np.int64)
 
 
-def stream_records(records: np.ndarray, spec: StreamSpec) -> tuple[np.ndarray, np.ndarray]:
-    """PES du flux (extension) et leur rang dans le relevé du PID (renvois des unités audio)."""
+def stream_records(records: "DiskArray | np.ndarray", spec: StreamSpec) -> tuple["DiskArray | np.ndarray", np.ndarray]:
+    """PES du flux (extension) et leur rang dans le relevé du PID (renvois des unités audio) ; un PID partagé est
+    filtré par fenêtres (seuls les PES du flux sont gardés en mémoire)."""
     if spec.extensions is None:
         return records, np.arange(len(records), dtype=np.int64)
-    mask = np.isin(records["ext"], np.array(sorted(spec.extensions), dtype=np.int16))
-    ranks = np.flatnonzero(mask)
-    return records[ranks], ranks
+    wanted = np.array(sorted(spec.extensions), dtype=np.int16)
+    parts, ranks = [], []
+    for start in range(0, len(records), CHUNK):
+        window = np.asarray(records[start:start + CHUNK])
+        mask = np.flatnonzero(np.isin(window["ext"], wanted))
+        parts.append(window[mask])
+        ranks.append(start + mask)
+    if not parts:
+        return np.zeros(0, dtype=RECORD), np.zeros(0, dtype=np.int64)
+    return np.concatenate(parts), np.concatenate(ranks).astype(np.int64)
 
 
 def pass_origin(base_records: np.ndarray, base_packets: np.ndarray) -> int:
     """Origine de la passe (90 kHz) : départ absolu de la BL au relevé indépendant − PTS relatif au relevé FFmpeg."""
-    if not base_records.size or not base_packets.size or base_records["pts"][0] < 0:
+    if not len(base_records) or not len(base_packets) or int(base_records[0]["pts"]) < 0:
         raise PassCheckError("couche de base absente du relevé de la passe")
-    return int(base_records["pts"][0]) - int(base_packets["pts"][0])
+    return int(base_records[0]["pts"]) - int(base_packets[0]["pts"])
 
 
-def check_coverage(spec: StreamSpec, records: np.ndarray, packets: np.ndarray, origin: int, *,
-                   ranks: np.ndarray | None = None, units_path: Path | None = None, chunk: int = CHUNK) -> None:
+def check_coverage(spec: StreamSpec, records: "DiskArray | np.ndarray", packets: "DiskArray | np.ndarray",
+                   origin: int, *, ranks: np.ndarray | None = None, units_path: Path | None = None,
+                   untimed: set[int] | None = None, chunk: int = CHUNK) -> None:
     """Couverture ordonnée : chaque octet de chaque PES du flux dans un paquet FFmpeg, dans l'ordre, au bon instant.
 
     Paquet = un PES entier ; ou plusieurs PES consécutifs au même instant (codecs qui regroupent : DTS-HD) ; ou une
     partie d'un PES coupée aux frontières de ses unités relevées (AC-3, E-AC-3, TrueHD, DTS), datée du PTS du PES
     plus la durée des unités qui la précèdent. Paquet marqué corrompu, PES malformé, chevauchement : refus.
+    Tout paquet porte un PTS, sauf ceux des PES de ``untimed`` (rangs du flux : groupes PGS orphelins attribués).
     """
     name = spec.name
-    if records.size and np.any(records["flags"] & MALFORMED):
-        bad = int(records["spn"][np.flatnonzero(records["flags"] & MALFORMED)[0]])
-        raise PassCheckError(f"{name} : PES malformé au paquet {bad} du clip")
-    if packets.size and np.any(packets["flags"] & _CORRUPT):
-        raise PassCheckError(f"{name} : paquet {int(np.flatnonzero(packets['flags'] & _CORRUPT)[0])} de la passe "
-                             "marqué corrompu")
-    total_records = int(records["size"].astype(np.int64).sum()) if records.size else 0
-    total_packets = int(packets["size"].astype(np.int64).sum()) if packets.size else 0
+    total_records = total_packets = 0
+    for start in range(0, len(records), chunk):
+        window = np.asarray(records[start:start + chunk])
+        bad = np.flatnonzero(window["flags"] & MALFORMED)
+        if bad.size:
+            raise PassCheckError(f"{name} : PES malformé au paquet {int(window['spn'][bad[0]])} du clip")
+        total_records += int(window["size"].astype(np.int64).sum())
+    for start in range(0, len(packets), chunk):
+        window = np.asarray(packets[start:start + chunk])
+        corrupt = np.flatnonzero(window["flags"] & _CORRUPT)
+        if corrupt.size:
+            raise PassCheckError(f"{name} : paquet {start + int(corrupt[0])} de la passe marqué corrompu")
+        if np.any(window["size"] == 0):
+            raise PassCheckError(f"{name} : paquet vide dans la passe")
+        total_packets += int(window["size"].astype(np.int64).sum())
     if total_records != total_packets:
         raise PassCheckError(f"{name} : {total_records} octets relevés dans la source, {total_packets} lus par la passe")
-    if not packets.size:
+    if not len(packets):
         return
-    ranks = np.arange(len(records), dtype=np.int64) if ranks is None else ranks
+    record_ranks: np.ndarray = np.arange(len(records), dtype=np.int64) if ranks is None else ranks
     units = _UnitCursor(units_path)
+    try:
+        _cover(name, spec, records, packets, origin, record_ranks, units, untimed, chunk)
+    finally:
+        units.close()
+
+
+def _cover(name: str, spec: StreamSpec, records: "DiskArray | np.ndarray", packets: "DiskArray | np.ndarray",
+           origin: int, record_ranks: np.ndarray, units: "_UnitCursor", untimed: set[int] | None, chunk: int) -> None:
     record_offset = 0  # rang du premier PES de la fenêtre
     record_start = 0  # octet de début de ce PES dans la suite des charges
     byte = 0  # octet de début du paquet courant
@@ -231,7 +268,8 @@ def check_coverage(spec: StreamSpec, records: np.ndarray, packets: np.ndarray, o
                 rank = int(whole_rows[wrong[0]])
                 raise PassCheckError(f"{name} : paquet {first + rank} de la passe à {int(absolute[rank])} (90 kHz), "
                                      f"PES source à {int(expected[wrong[0]])}")
-            missing = np.flatnonzero(~stamped[whole_rows] & (spec.kind in ("video", "audio")))
+            exempt = np.isin(record_offset + begin, np.array(sorted(untimed or ()), dtype=np.int64))
+            missing = np.flatnonzero(~stamped[whole_rows] & ~exempt & (spec.kind != "text"))
             if missing.size:
                 raise PassCheckError(f"{name} : paquet {first + int(whole_rows[missing[0]])} de la passe sans PTS")
             combined = window["adler"].astype(np.int64)[begin]
@@ -256,7 +294,7 @@ def check_coverage(spec: StreamSpec, records: np.ndarray, packets: np.ndarray, o
                 raise PassCheckError(f"{name} : paquet {first + int(split_rows[0])} de la passe coupe un PES "
                                      f"({spec.codec or spec.kind} ne se découpe pas)")
             _check_split(name, first, part, starts, ends, holder, split_rows, window, record_starts,
-                         ranks[record_offset:record_offset + len(window)], units, origin, stamped)
+                         record_ranks[record_offset:record_offset + len(window)], units, origin, stamped)
         byte = int(ends[-1])
         # Fenêtre suivante : à partir du PES qui contient le prochain octet.
         consumed = int(np.searchsorted(record_ends, byte, side="right"))
@@ -265,11 +303,17 @@ def check_coverage(spec: StreamSpec, records: np.ndarray, packets: np.ndarray, o
 
 
 class _UnitCursor:
-    """Unités relevées des PES découpés, lues dans l'ordre du fichier (une seule lecture)."""
+    """Unités relevées des PES découpés, lues dans l'ordre du fichier (une seule lecture) ; fermé explicitement
+    (aucun descripteur laissé ouvert : dossier supprimable sous Windows, y compris après une erreur)."""
 
     def __init__(self, path: Path | None) -> None:
         self._iter: Iterator[tuple[int, np.ndarray, np.ndarray]] = iter_units(path) if path is not None else iter(())
         self._current: tuple[int, np.ndarray, np.ndarray] | None = None
+
+    def close(self) -> None:
+        close = getattr(self._iter, "close", None)
+        if close is not None:
+            close()
 
     def get(self, rank: int) -> tuple[np.ndarray, np.ndarray] | None:
         while self._current is None or self._current[0] < rank:
@@ -372,17 +416,31 @@ def check_end(base: np.ndarray, *, out_90k: int, frame_90k: float) -> None:
             f"lecture incomplète : dernière image BL finissant à {end:.0f} (90 kHz), OUT à {out_90k}")
 
 
-def check_bounds(spec: StreamSpec, records: np.ndarray, *, in_90k: int, out_90k: int, frame_90k: float) -> None:
-    """Bornes de présentation (conventions E1) sur **chaque** PTS du relevé source, avant toute quantification.
+def check_bounds(spec: StreamSpec, records: "DiskArray | np.ndarray", *, in_90k: int, out_90k: int,
+                 frame_90k: float, ranks: np.ndarray | None = None, units_path: Path | None = None) -> None:
+    """Bornes de présentation (conventions E1 du plan) sur **chaque** PTS du relevé source, avant quantification.
 
-    Vidéo (BL et EL) : image ≥ ``IN`` (demi-image près) et < ``OUT`` ; audio : unité ≥ ``IN`` et ≤ ``OUT``
-    (libbluray lit l'unité à ``OUT``) ; PG : ``IN`` ≤ PTS de composition (PCS) < ``OUT``, autres segments libres
-    (instants de décodage) ; sous-titres texte : hors du filtre de libbluray, non bornés.
+    Vidéo (BL et EL) : image ≥ ``IN`` (demi-image près) et < ``OUT`` ; audio : chaque unité ≥ ``IN`` et < ``OUT``
+    — PES, et unités d'un PES découpé, datées du PTS du PES plus la durée des unités qui les précèdent (une unité
+    commencée avant ``OUT`` peut finir après) ; PG : ``IN`` ≤ PTS de composition (PCS) < ``OUT``, autres segments
+    libres (instants de décodage) ; sous-titres texte : hors du filtre de libbluray, non bornés.
     """
-    from core.bluray_p7.survey import COMPOSITION
 
     if spec.kind == "text":
         return
+    units = _UnitCursor(units_path) if spec.kind == "audio" else None
+    try:
+        _bound(spec, records, in_90k, out_90k, frame_90k,
+               np.arange(len(records), dtype=np.int64) if ranks is None else ranks, units)
+    finally:
+        if units is not None:
+            units.close()
+
+
+def _bound(spec: StreamSpec, records: "DiskArray | np.ndarray", in_90k: int, out_90k: int, frame_90k: float,
+           record_ranks: np.ndarray, units: "_UnitCursor | None") -> None:
+    from core.bluray_p7.survey import COMPOSITION
+
     for offset in range(0, len(records), CHUNK):
         window = np.asarray(records[offset:offset + CHUNK])
         pts = window["pts"]
@@ -392,11 +450,20 @@ def check_bounds(spec: StreamSpec, records: np.ndarray, *, in_90k: int, out_90k:
         elif spec.kind == "video":
             low, high_ok = pts >= in_90k - frame_90k / 2, pts < out_90k
         else:
-            low, high_ok = pts >= in_90k, pts <= out_90k
+            starts = [pts]
+            for local in np.flatnonzero(window["units"] > 1).tolist():
+                found = units.get(int(record_ranks[offset + local])) if units is not None else None
+                rate = int(window["rate"][local])
+                if found is None or rate <= 0:
+                    raise PassCheckError(f"{spec.name} : unités du PES {int(window['spn'][local])} introuvables")
+                elapsed = np.cumsum([rescale(int(value), rate) for value in found[1][:-1]], dtype=np.int64)
+                starts.append(int(pts[local]) + elapsed)
+            pts = np.concatenate(starts)
+            low, high_ok = pts >= in_90k, pts < out_90k
         bad = np.flatnonzero((pts >= 0) & ~(low & high_ok))
         if bad.size:
             value = int(pts[bad[0]])
-            where = "avant IN" if value < in_90k else "après OUT"
+            where = "avant IN" if value < in_90k else "à OUT ou après"
             raise PassCheckError(
                 f"{spec.name} : présentation {where} livrée par libbluray (PTS {value}, IN {in_90k}, OUT {out_90k}) ; "
                 "retirez la piste ou choisissez « Remux HDR10, base seule »")
@@ -556,10 +623,12 @@ class WrittenTrack:
         stamp_ms, unit_size, unit_duration = expected.at(rank)
         if unit_size != size:
             self.error = f"{name} : bloc {rank} de {size} octets pour une unité de {unit_size}"
-        elif rank not in expected.untimed and timestamp_ns // 1_000_000 != stamp_ms:
-            self.error = f"{name} : bloc {rank} écrit à {timestamp_ns // 1_000_000} ms au lieu de {stamp_ms} ms"
-        elif duration_ns is not None and unit_duration >= 0 and duration_ns // 1_000_000 != unit_duration:
-            self.error = f"{name} : bloc {rank} d'une durée différente de son unité"
+        elif rank not in expected.untimed and timestamp_ns != stamp_ms * 1_000_000:
+            self.error = f"{name} : bloc {rank} écrit à {timestamp_ns / 1e6:g} ms au lieu de {stamp_ms} ms"
+        elif duration_ns is not None and (unit_duration < 0 or duration_ns != unit_duration * 1_000_000):
+            # Durée explicite : celle de l'unité, arrondie à la milliseconde comme le muxeur ; durées implicites :
+            # différences d'instants déjà confrontés un à un.
+            self.error = f"{name} : bloc {rank} d'une durée de {duration_ns / 1e6:g} ms différente de son unité"
 
 
 def check_written(spec: StreamSpec, written: WrittenTrack, source_digest: str) -> None:
@@ -574,6 +643,5 @@ def check_written(spec: StreamSpec, written: WrittenTrack, source_digest: str) -
         raise PassCheckError(f"{name} : contenu écrit différent de la source (empreinte forte)")
 
 
-def survey_records(path: Path) -> np.ndarray:
-    return np.memmap(path, dtype=RECORD, mode="r") if path.exists() and path.stat().st_size else \
-        np.zeros(0, dtype=RECORD)
+def survey_records(path: Path) -> DiskArray:
+    return DiskArray(path, RECORD)

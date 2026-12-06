@@ -19,6 +19,7 @@ from core.bluray_p7.confirm import pgs_units
 from core.bluray_p7.lpcm import FlacVerifier, LpcmCheckError, compare, stream_bits
 from core.bluray_p7.survey import WINDOW, StreamSurvey, iter_pes_payloads
 from core.matroska.reader import MatroskaReader
+from core.workflows.common.ffmpeg_runtime import matroska_output_args
 from tests import _bluray_ts as ts
 
 PLAYLIST = os.environ.get("MUXIVEO_TEST_BLURAY_P7_PLAYLIST")
@@ -80,25 +81,35 @@ def test_lpcm_flac_conversion_is_bit_exact_against_the_independent_reference(tmp
         moved.finish()
 
 
-def test_muxer_writes_pgs_orphan_segments_as_their_own_block(tmp_path):
-    """Contrat de ``pgs_frame_merge`` (inséré d'office pour le Matroska) : un jeu dont le PCS a disparu (neutralisé à
-    OUT) devient un bloc à part, que :func:`pgs_units` compte comme groupe orphelin à retirer."""
-    sets = [ts.subtitle(1), ts.erase(), ts.subtitle(2)[1:]]  # dernier jeu privé de son PCS
-    segments = [segment for group in sets for segment in group]
-    times = [90_000] * len(sets[0]) + [180_000] * len(sets[1]) + [270_000] * len(sets[2])
-    pes_list = [ts.pes(segment, pts=pts) for segment, pts in zip(segments, times)]
+def test_muxer_writes_pgs_orphan_segments_as_their_own_block_on_their_track(tmp_path):
+    """Contrat de ``pgs_frame_merge`` posé par la passe : un jeu dont le PCS a disparu (neutralisé à OUT) devient un
+    bloc à part **de sa piste**, que :func:`pgs_units` compte comme groupe orphelin à retirer ; les autres flux ne
+    reçoivent rien (inséré par le seul muxeur, ce bloc partirait sur le flux 0) et aucun paquet n'est dit corrompu."""
+    complete = [ts.subtitle(1), ts.erase(), ts.subtitle(2)]
+    cut = [ts.subtitle(1), ts.erase(), ts.subtitle(2)[1:]]  # dernier jeu privé de son PCS
+
+    def stream(pid: int, sets: list) -> list:
+        return ts.stream(pid, [ts.pes(segment, pts=90_000 * (rank + 1)) for rank, group in enumerate(sets)
+                               for segment in group])
+
     source = tmp_path / "pgs.m2ts"
-    source.write_bytes(ts.join(ts.program_tables([(0x1200, 0x90)]) + ts.stream(0x1200, pes_list)))
-    survey = StreamSurvey(tmp_path, {0x1200: "pgs"}, payload_pids={0x1200})
+    source.write_bytes(ts.join(ts.program_tables([(0x1200, 0x90), (0x1201, 0x90)])
+                               + stream(0x1200, complete) + stream(0x1201, cut)))
+    survey = StreamSurvey(tmp_path, {0x1201: "pgs"}, payload_pids={0x1201})
     _feed(survey, source.read_bytes())
-    kinds = np.array([payload[0] for _spn, _pts, _dts, payload in iter_pes_payloads(tmp_path / "pes-1200.bin")])
+    kinds = np.array([payload[0] for _spn, _pts, _dts, payload in iter_pes_payloads(tmp_path / "pes-1201.bin")])
     units, orphans = pgs_units(kinds)
-    output = tmp_path / "pgs.mkv"
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "mpegts", "-i", str(source), "-map", "0:s:0", "-c", "copy",
-                    str(output)], check=True, timeout=120)
-    blocks = [block for block in MatroskaReader(output).blocks()]
-    assert len(blocks) == len(units) == 3 and orphans == {2}
-    assert blocks[2].payload[0] == ts.wds([])[0]
+    output, crc = tmp_path / "pgs.mkv", tmp_path / "pgs.crc"
+    log = subprocess.run(["ffmpeg", "-loglevel", "level+debug", "-y", "-f", "mpegts", "-i", str(source), "-map", "0:0",
+                          "-map", "0:1", "-c", "copy", "-bsf:0", "pgs_frame_merge", "-bsf:1", "pgs_frame_merge",
+                          str(output), "-map", "0:0", "-map", "0:1", "-c", "copy", "-f", "framecrc", str(crc)],
+                         check=True, capture_output=True, text=True, timeout=120).stderr
+    blocks: dict[int, list] = {1: [], 2: []}
+    for block in MatroskaReader(output).blocks():
+        blocks[block.track_number].append(block)
+    assert len(blocks[1]) == 3 and len(blocks[2]) == len(units) == 3 and orphans == {2}
+    assert all(block.payload[0] == 0x16 for block in blocks[1]) and blocks[2][2].payload[0] == 0x17
+    assert "Packet corrupt" not in log and "F=0x2" not in crc.read_text()
 
 
 @pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
@@ -114,9 +125,12 @@ def test_real_playlist_prepares_a_verified_p7_artifact(tmp_path):
         check=True, capture_output=True, text=True, timeout=300).stdout)["streams"]
     pair = detect_bluray_dolby_vision(playlist, probe, DoviProfileDetector(), ffprobe="ffprobe")
     assert pair is not None
-    retained = [stream["index"] for stream in probe
-                if stream.get("codec_type") in ("audio", "subtitle") and stream["index"] not in
-                (pair.base_index, pair.enhancement_index)][:4]
+    # Une piste de chaque codec audio du disque et un PGS ; BL brute en seconde piste (D6).
+    first_of: dict[str, int] = {}
+    for stream in probe:
+        if stream.get("codec_type") in ("audio", "subtitle"):
+            first_of.setdefault(str(stream.get("codec_name")), stream["index"])
+    retained = list(first_of.values())
 
     def run(command: list[str], _label: str) -> None:
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL, timeout=3600)
@@ -125,12 +139,14 @@ def test_real_playlist_prepares_a_verified_p7_artifact(tmp_path):
     signatures = {index: entry.signature for index, entry in inventory.items()}
     prepared = prepare_bluray_playlist(playlist, pair, tmp_path / "p7", retained=retained, ffmpeg="ffmpeg",
                                        ffprobe="ffprobe", dovi_tool="dovi_tool", run=run,
-                                       expected_signatures=signatures)
+                                       expected_signatures=signatures, raw_base=True)
     streams = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=index,start_time:stream_side_data=dv_profile,"
          "el_present_flag", "-of", "json", str(prepared.path)],
         check=True, capture_output=True, text=True, timeout=120).stdout)["streams"]
-    assert len(streams) == 1 + len(retained)
+    assert len(streams) == 2 + len(retained) and prepared.raw_base_track == 1
+    assert "side_data_list" not in streams[1] or not any(
+        "dv_profile" in item for item in streams[1]["side_data_list"])  # BL brute : aucun record Dolby Vision
     record = streams[0]["side_data_list"][0]
     assert (record["dv_profile"], record["el_present_flag"]) == (7, 1)
     assert sorted(prepared.tracks) == sorted(retained)
@@ -219,3 +235,129 @@ def test_real_playlist_defects_are_refused_by_the_production_path(tmp_path, monk
             dovi_tool="dovi_tool", run=lambda command, _label: subprocess.run(command, check=True, timeout=3600),
             expected_signatures={index: entry.signature for index, entry in inventory.items()})
     assert not (tmp_path / "p7").exists()
+
+
+@pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
+def test_real_pgs_sets_cut_by_libbluray_at_both_bounds(tmp_path, monkeypatch):
+    """Vrai libbluray, passe complète : jeu d'effacement à OUT au PCS neutralisé (WDS / END livrés) → segments
+    retirés, fin à OUT ; jeu entier avant IN encore affiché → réinséré à l'origine, octets inchangés. Contre-épreuve :
+    même rupture sur un autre jeu du même PID → refus."""
+    import sys
+
+    from core.bluray_dovi import detect_bluray_dolby_vision
+    from core.bluray_p7 import pgs
+    from core.bluray_p7 import prepare as prepare_module
+    from core.bluray_p7.clip import parse_single_play_item
+    from core.bluray_p7.confirm import PassCheckError
+    from core.dovi_profile_detector import DoviProfileDetector
+    from tests.integration._bluray_edit import edited_title
+
+    item = parse_single_play_item(Path(str(PLAYLIST)).read_bytes())
+    playlist = edited_title(Path(str(PLAYLIST)), tmp_path / "disc", cut_at_out=(0x12A0, 0x1200),
+                            before_in=(0x12A2, 0x1202), in_90k=item.in_ticks * 2, out_90k=item.out_ticks * 2)
+    probe = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}",
+         "-show_streams", "-of", "json"], check=True, capture_output=True, text=True, timeout=300).stdout)["streams"]
+    pair = detect_bluray_dolby_vision(playlist, probe, DoviProfileDetector(), ffprobe="ffprobe")
+    assert pair is not None
+    by_pid = {int(str(stream.get("id")), 0): stream["index"] for stream in probe}
+    cut, inherited = by_pid[0x1200], by_pid[0x1202]
+    inventory = prepare_module.inspect_playlist(playlist, tmp_path / "inventory", ffmpeg="ffmpeg", ffprobe="ffprobe")
+    warnings: list[str] = []
+
+    def prepare(folder: str):
+        return prepare_module.prepare_bluray_playlist(
+            playlist, pair, tmp_path / folder, retained=[by_pid[0x1100], cut, inherited], ffmpeg="ffmpeg",
+            ffprobe="ffprobe", dovi_tool="dovi_tool", warn=warnings.append,
+            run=lambda command, _label: subprocess.run(command, check=True, stdout=subprocess.DEVNULL, timeout=3600),
+            expected_signatures={index: entry.signature for index, entry in inventory.items()})
+
+    prepared = prepare("p7")
+    out_ms = int((prepared.out_90k - prepared.origin_90k) / 90 + 0.5)
+    blocks: dict[int, list] = {prepared.tracks[cut] + 1: [], prepared.tracks[inherited] + 1: []}
+    for block in MatroskaReader(prepared.path).blocks():
+        if block.track_number in blocks:
+            blocks[block.track_number].append(block)
+    at_out, at_in = blocks[prepared.tracks[cut] + 1], blocks[prepared.tracks[inherited] + 1]
+    assert all(block.payload[0] == 0x16 for block in at_out + at_in)  # aucun groupe orphelin
+    assert at_out[-1].timestamp_ms + at_out[-1].duration_ms == out_ms
+    source = [payload for _spn, _pts, _dts, payload in iter_pes_payloads(prepared.pgs_references[inherited])]
+    first_set = source[:[payload[0] for payload in source].index(0x80) + 1]
+    assert at_in[0].timestamp_ms == 0 and at_in[0].payload == b"".join(first_set)
+    shown = pgs.chronology([(block.timestamp_ms, pgs.split_segments(block.payload)) for block in at_in])
+    assert not shown[0].empty and shown[0].time == 0 and shown[1].empty
+    assert any("jeu PGS coupé à OUT" in message for message in warnings)
+
+    script = tmp_path / "filter.py"
+    script.write_text(_FILTER.replace("0x12A0", "0x1200"))
+    original = prepare_module.reader_command
+    monkeypatch.setattr(prepare_module, "reader_command",
+                        lambda ffmpeg, clip: [sys.executable, str(script), "pgs_pes", *original(ffmpeg, clip)])
+    with pytest.raises(PassCheckError, match="libbluray le lit"):
+        prepare("refused")
+
+
+@pytest.mark.skipif(not os.environ.get("MUXIVEO_TEST_BLURAY_TRUEHD_PLAYLIST"),
+                    reason="MUXIVEO_TEST_BLURAY_TRUEHD_PLAYLIST absent")
+def test_real_shared_truehd_and_dts_hd_streams_are_covered_and_confirmed(tmp_path):
+    """Tête d'un clip réel (TrueHD + AC-3 sur un PID, DTS-HD) : chaque flux retenu seul ou avec son compagnon est
+    couvert par le relevé (PES TrueHD découpés en unités d'accès, cœur et extension DTS-HD regroupés) et écrit à
+    l'identique."""
+    from core.bluray_p7.confirm import ExpectedUnits, StreamSpec, WrittenTrack, check_coverage, check_written, \
+        parse_framecrc, stream_records
+    from core.bluray_p7.head import ProbedStream, pid_groups, stream_groups
+
+    playlist = Path(os.environ["MUXIVEO_TEST_BLURAY_TRUEHD_PLAYLIST"])
+    from core.bluray_p7.clip import parse_single_play_item
+
+    clip = playlist.parents[1] / "STREAM" / f"{parse_single_play_item(playlist.read_bytes()).clip_id}.m2ts"
+    with clip.open("rb") as handle:
+        rows = np.frombuffer(bytearray(handle.read(192 * 32 * 12000)), dtype=np.uint8).reshape(-1, 192)
+    pid = ((rows[:, 5].astype(np.int32) & 0x1F) << 8) | rows[:, 6]
+    for value in np.unique(pid[(pid >= 0x1011) & (pid < 0x1FFF)]).tolist():
+        # Dernier PES de chaque PID, coupé par la lecture partielle : bourrage.
+        last = np.flatnonzero((pid == value) & ((rows[:, 5] & 0x40) != 0))[-1]
+        tail = np.flatnonzero((pid == value) & (np.arange(len(rows)) >= last))
+        rows[tail, 5] |= 0x1F
+        rows[tail, 6] = 0xFF
+    source = tmp_path / "head.m2ts"
+    source.write_bytes(rows.tobytes())
+    listed = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(source)],
+                                       check=True, capture_output=True, text=True, timeout=120).stdout)["streams"]
+    streams = {raw["index"]: ProbedStream(raw["index"], int(raw["id"], 0), raw["codec_type"], raw["codec_name"], raw)
+               for raw in listed if raw["codec_type"] == "audio"}
+    by_codec = {name: next(index for index, stream in streams.items() if stream.codec_name == name)
+                for name in ("truehd", "ac3", "dts")}
+    assert streams[by_codec["truehd"]].pid == streams[by_codec["ac3"]].pid
+    groups = stream_groups(streams)
+    for rank, selection in enumerate((["truehd"], ["ac3"], ["truehd", "ac3", "dts"])):
+        folder = tmp_path / str(rank)
+        folder.mkdir()
+        indexes = [by_codec[name] for name in selection]
+        survey = StreamSurvey(
+            folder, {streams[index].pid: "audio" for index in indexes},
+            groups=pid_groups(groups, {index: stream.pid for index, stream in streams.items()}),
+            codecs={streams[index].pid: {groups[other][0]: streams[other].codec_name for other in indexes
+                                         if streams[other].pid == streams[index].pid} for index in indexes})
+        _feed(survey, source.read_bytes())
+        maps = [part for index in indexes for part in ("-map", f"0:{index}")]
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "mpegts", "-i", str(source), *maps, "-c", "copy",
+                        "-avoid_negative_ts", "disabled", *matroska_output_args("ffmpeg", folder / "x.mkv"),
+                        str(folder / "x.mkv"), *maps, "-c", "copy", "-f", "framecrc", str(folder / "x.crc")],
+                       check=True, timeout=300)
+        crc = parse_framecrc(folder / "x.crc")
+        written: dict[int, WrittenTrack] = {}
+        specs: list[StreamSpec] = []
+        for position, index in enumerate(indexes):
+            spec = StreamSpec(position, streams[index].pid, groups[index][0], "audio", groups[index][1],
+                              codec=streams[index].codec_name)
+            records, ranks = stream_records(survey.pids[spec.pid].records(), spec)
+            origin = int(records[0]["pts"]) - int(crc[position][0]["pts"])
+            check_coverage(spec, records, crc[position], origin, ranks=ranks,
+                           units_path=survey.pids[spec.pid].units_path)
+            written[position + 1] = WrittenTrack(False, expected=ExpectedUnits.from_packets(crc[position]))
+            specs.append(spec)
+        for block in MatroskaReader(folder / "x.mkv").blocks():
+            written[block.track_number].add(block.timestamp_ns, block.duration_ns, block.payload)
+        for spec in specs:
+            check_written(spec, written[spec.crc_index + 1], survey.pids[spec.pid].digest(spec.group))

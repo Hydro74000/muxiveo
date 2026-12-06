@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import hashlib
 import subprocess
 import threading
+from typing import Callable
 
 import numpy as np
 
@@ -139,12 +140,24 @@ def flac_block_samples(frame: bytes) -> int:
     return _FLAC_BLOCK[code]
 
 
+def _rescale(value: int, numerator: int, denominator: int) -> int:
+    """``av_rescale_rnd(value, numerator, denominator, AV_ROUND_NEAR_INF)`` (arrondi au plus proche, milieu
+    éloigné de zéro)."""
+    product = value * numerator
+    half = denominator // 2
+    return (product + half) // denominator if product >= 0 else -((-product + half) // denominator)
+
+
 class FlacVerifier:
     """Décode les blocs FLAC d'une piste par FFmpeg (``-f flac`` sur l'entrée standard) et en prend l'empreinte ;
-    vérifie l'en-tête natif (fréquence, canaux, profondeur) et la position de chaque bloc écrit."""
+    vérifie l'en-tête natif (fréquence, canaux, profondeur) et la position exacte de chaque bloc écrit.
+
+    Position attendue d'un bloc : instant de la première trame LPCM (90 kHz, repère de la passe) ramené à la
+    base 1/fréquence de l'encodeur, plus les échantillons qui le précèdent, ramené à la milliseconde du Matroska —
+    les deux arrondis au plus proche de FFmpeg. ``cancelled`` : interrogé par un fil qui arrête le décodeur."""
 
     def __init__(self, ffmpeg: str, codec_private: bytes, *, channels: int, rate: int, bits: int,
-                 first_90k: int, label: str = "") -> None:
+                 first_90k: int, label: str = "", cancelled: Callable[[], bool] | None = None) -> None:
         found = flac_streaminfo(codec_private)
         if found != (rate, channels, bits):
             raise LpcmCheckError(f"{label} : FLAC {found[0]} Hz, {found[1]} canaux, {found[2]} bits pour un LPCM "
@@ -152,25 +165,46 @@ class FlacVerifier:
         self.result = ChannelDigest()
         self._channels = channels
         self._rate = rate
-        self._first_90k = first_90k
+        self._start = _rescale(first_90k, rate, 90000)
         self._samples = 0
         self._label = label
+        self._cancelled = cancelled
         self.position_error: str | None = None
         self._stderr: list[bytes] = []
         self._failure: list[BaseException] = []
+        self._done = threading.Event()
         self._proc = start_process(
             [ffmpeg, "-nostdin", "-v", "error", "-f", "flac", "-i", "pipe:0", "-f", "s32le", "pipe:1"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self._threads = [threading.Thread(target=self._read, daemon=True),
-                         threading.Thread(target=self._drain, daemon=True)]
+                         threading.Thread(target=self._drain, daemon=True),
+                         threading.Thread(target=self._watch, daemon=True)]
         for thread in self._threads:
             thread.start()
         try:
-            assert self._proc.stdin is not None
-            self._proc.stdin.write(codec_private)
+            self._write(codec_private)
         except BaseException:
             self.abort()
             raise
+
+    def _watch(self) -> None:
+        while not self._done.wait(0.1):
+            if (self._cancelled is not None and self._cancelled()) or self._failure:
+                kill_process_tree(self._proc, timeout=0.2)
+                return
+
+    def _write(self, data: bytes) -> None:
+        from core.runner import TaskCancelledError
+
+        assert self._proc.stdin is not None
+        try:
+            self._proc.stdin.write(data)
+        except (BrokenPipeError, OSError) as exc:
+            if self._cancelled is not None and self._cancelled():
+                raise TaskCancelledError() from exc
+            if self._failure:
+                raise self._failure[0] from exc
+            raise LpcmCheckError(f"{self._label} : décodeur FLAC arrêté ({exc})") from exc
 
     def _drain(self) -> None:
         assert self._proc.stderr is not None
@@ -195,20 +229,20 @@ class FlacVerifier:
             self._failure.append(exc)
 
     def feed(self, payload: bytes, timestamp_ns: int | None = None) -> None:
-        """Bloc FLAC écrit : décodé, et sa position confrontée au compte d'échantillons (± 1 ms d'arrondi)."""
+        """Bloc FLAC écrit : décodé, et sa position confrontée exactement au compte d'échantillons."""
         if timestamp_ns is not None and self.position_error is None:
             try:
-                expected = (self._first_90k + self._samples * 90000 / self._rate) / 90
-                if abs(timestamp_ns / 1_000_000 - expected) > 1.0:
+                expected_ms = _rescale(self._start + self._samples, 1000, self._rate)
+                if timestamp_ns != expected_ms * 1_000_000:
                     self.position_error = (f"{self._label} : bloc FLAC à {timestamp_ns / 1e6:.3f} ms, attendu à "
-                                           f"{expected:.3f} ms d'après les échantillons qui le précèdent")
+                                           f"{expected_ms} ms d'après les échantillons qui le précèdent")
                 self._samples += flac_block_samples(payload)
             except LpcmCheckError as exc:
                 self.position_error = f"{self._label} : {exc}"
-        assert self._proc.stdin is not None
-        self._proc.stdin.write(payload)
+        self._write(payload)
 
     def abort(self) -> None:
+        self._done.set()
         kill_process_tree(self._proc)
         self._proc.wait()
         for thread in self._threads:
@@ -216,15 +250,20 @@ class FlacVerifier:
         close_process(self._proc)
 
     def finish(self) -> ChannelDigest:
+        from core.runner import TaskCancelledError
+
         assert self._proc.stdin is not None
         try:
             self._proc.stdin.close()
         except OSError:
             pass
         code = self._proc.wait()
+        self._done.set()
         for thread in self._threads:
             thread.join()
         close_process(self._proc)
+        if self._cancelled is not None and self._cancelled():
+            raise TaskCancelledError()
         stderr = b"".join(self._stderr).decode("utf-8", "replace").strip()
         if code or stderr:
             raise LpcmCheckError(f"décodage FLAC en échec : {stderr[-200:] or code}")
