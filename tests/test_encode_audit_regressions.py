@@ -1075,12 +1075,15 @@ def test_source_hdr_transfer_reads_first_csv_field(monkeypatch, stdout, expected
     assert service.source_hdr_transfer(Path("/x.mkv"), 0) == expected
 
 
-def test_detect_stream_kind_reads_first_csv_field(monkeypatch):
+def test_detect_stream_kind_reads_the_json_codec_type(monkeypatch):
+    import json
     import subprocess
 
     import cli.hybrid as hybrid
     import core.service.ops.sync as sync_ops
 
+    # JSON : les side data de flux (Dolby Vision) n'ajoutent plus de champ vide comme le CSV (« video, »).
+    payload = json.dumps({"streams": [{"codec_type": "video", "side_data_list": [{"side_data_type": "DOVI"}]}]})
     monkeypatch.setattr(sync_ops, "run_probe",  # sonde annulable (jeton de l'opération)
-                        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="video,\n", stderr=""))
+                        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr=""))
     assert hybrid.detect_stream_kind("ffprobe", Path("/x.mkv"), "0", default="audio") == "video"

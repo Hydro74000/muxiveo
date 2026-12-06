@@ -18,7 +18,7 @@ from core.subprocess_utils import ProbeCancelledError, run_probe
 from core.service.errors import ErrorCode, error_code
 from core.service.models import Model, field
 from core.service.operations import operation
-from core.workflows.audio_sync import AudioSyncTrack
+from core.workflows.audio_sync import AudioSyncError, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
 from core.workflows.subtitle_sync import shift_text
 from core.workflows.sync_calibration import SyncCalibration
@@ -39,11 +39,13 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
         return "audio"
     if ":v" in spec_str or spec_str == "v":
         return "video"
+    # Playlist Blu-ray : son clip (``bluray:`` lu en chemin brut échoue) ; playlist non analysable : ValueError
+    # remontée (motif du refus), jamais réduite au type par défaut.
+    source = analysis_source(path)
     try:
-        # Playlist Blu-ray : son clip (``bluray:`` lu en chemin brut échoue) ; `-select_streams` attend « 11 » ou
-        # « a:1 », pas le « 0:11 » de `-map`.
-        source = analysis_source(path)
-        selector = spec_str[2:] if spec_str.startswith("0:") else spec_str
+        # `-select_streams` attend « 11 » ou « a:1 », pas le « 0:11 » de `-map` ; casse conservée (m:title:…).
+        raw_spec = str(stream_spec).strip()
+        selector = raw_spec[2:] if raw_spec.startswith("0:") else raw_spec
         cmd = [str(ffprobe), "-v", "error", "-select_streams", selector,
                "-show_entries", "stream=codec_type", "-of", "json", str(source)]
         res = run_probe(cmd, timeout=10, cancel_event=cancel_event)
@@ -109,6 +111,12 @@ def _audio_scanner(request: SyncScanRequest, ctx: ExecutionContext) -> Any:
            long_running=True, mutating=True,
            errors=(ErrorCode.TOOL_MISSING, ErrorCode.WORKFLOW_FAILED, ErrorCode.CANCELLED))
 def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult:
+    # Playlist Blu-ray non analysable : refus explicite avant toute sonde (motif transmis tel quel).
+    for source in (request.ref, request.target):
+        try:
+            analysis_source(source)
+        except ValueError as exc:
+            raise AudioSyncError(str(exc)) from exc
     # Calibration réservée avant l'analyse : jamais sur la référence, la cible ni le document de la requête.
     guard = guard_for(ctx, sources=(request.ref, request.target))
     if request.output_json is not None:

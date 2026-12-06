@@ -687,19 +687,39 @@ def test_main_window_global_drop_collects_bluray_playlist_not_raw_segments(tmp_p
     assert sources == [playlist]
 
 
+def _pes_packet(pid: int, pts: int | None, *, ats: int = 0) -> bytes:
+    """Paquet M2TS de début de PES (PTS 90 kHz, charge de bourrage)."""
+    header = bytearray(b"\0\0\1\xe0\0\0\x80")
+    if pts is None:
+        header += b"\0\0"
+    else:
+        header += b"\x80\x05" + bytes([0x21 | ((pts >> 29) & 0x0E), (pts >> 22) & 0xFF, 0x01 | ((pts >> 14) & 0xFE),
+                                         (pts >> 7) & 0xFF, 0x01 | ((pts << 1) & 0xFE)])
+    ts = bytes([0x47, 0x40 | (pid >> 8), pid & 0xFF, 0x10]) + bytes(header)
+    return ats.to_bytes(4, "big") + ts + b"\xff" * (188 - len(ts))
+
+
 def _covering_disc(tmp_path: Path, *, angle: bool = False, ref_stc: int = 0, stc_count: int = 1,
-                   out_shift: int = 0, extra_bytes: int = 0, items: int = 1, truncate_clpi: bool = False) -> Path:
-    """Playlist d'un PlayItem couvrant son clip (CLPI : une STC, taille = paquets × 192), variantes à refuser."""
+                   out_shift: int = 0, extra_bytes: int = 0, items: int = 1, truncate_clpi: bool = False,
+                   packets: list[tuple[int, int | None]] | None = None) -> Path:
+    """Playlist d'un PlayItem couvrant son clip (CLPI : une STC, taille = paquets × 192), variantes à refuser.
+
+    STN : une vidéo (0x1011), un audio (0x1100), un PG (0x1200) ; ``packets`` : débuts de PES (PID, PTS) du clip.
+    """
     root = tmp_path / "disc"
     for sub in ("PLAYLIST", "CLIPINF", "STREAM"):
         (root / "BDMV" / sub).mkdir(parents=True, exist_ok=True)
     (root / "BDMV" / "index.bdmv").write_bytes(b"INDX0200")
-    in45, out45, packets = 90_000, 540_000, 64
-    (root / "BDMV" / "STREAM" / "00001.m2ts").write_bytes(bytes(packets * 192 + extra_bytes))
+    in45, out45 = 90_000, 540_000
+    content = b"".join(_pes_packet(pid, pts) for pid, pts in (packets if packets is not None else
+                                                                [(0x1011, 2 * in45), (0x1100, 2 * in45)]))
+    count = max(64, len(content) // 192)
+    content += bytes(count * 192 - len(content))
+    (root / "BDMV" / "STREAM" / "00001.m2ts").write_bytes(content + bytes(extra_bytes))
     clpi = bytearray(240)
     clpi[:8] = b"HDMV0200"
     clpi[8:12], clpi[12:16], clpi[16:20] = (100).to_bytes(4, "big"), (200).to_bytes(4, "big"), (220).to_bytes(4, "big")
-    clpi[56:60] = packets.to_bytes(4, "big")
+    clpi[56:60] = count.to_bytes(4, "big")
     sequence = bytearray(b"\0\0\0\0\0\1") + (0).to_bytes(4, "big") + bytes([stc_count, 0])
     for _ in range(stc_count):
         sequence += (0x1001).to_bytes(2, "big") + (0).to_bytes(4, "big") + in45.to_bytes(4, "big") + out45.to_bytes(4, "big")
@@ -710,10 +730,11 @@ def _covering_disc(tmp_path: Path, *, angle: bool = False, ref_stc: int = 0, stc
     header[:8], header[8:12] = b"MPLS0200", (58).to_bytes(4, "big")
     section = bytearray(b"\0\0\0\0\0\0" + items.to_bytes(2, "big") + b"\0\0")
     for _ in range(items):
-        item = bytearray(22)
+        item = bytearray(34)
         item[2:7], item[7:11] = b"00001", b"M2TS"
         item[12], item[13] = 0x10 if angle else 0x01, ref_stc
         item[14:18], item[18:22] = in45.to_bytes(4, "big"), (out45 + out_shift).to_bytes(4, "big")
+        item += _stn_table([("video", 0x1011, "", 36), ("audio", 0x1100, "fra", 134), ("subtitle", 0x1200, "fra", 144)])
         item[0:2] = (len(item) - 2).to_bytes(2, "big")
         section += item
     playlist = root / "BDMV" / "PLAYLIST" / "00001.mpls"
@@ -804,3 +825,37 @@ def test_sync_analyses_read_the_clip_of_a_covering_playlist(tmp_path: Path, monk
     for command in commands:
         assert str(playlist) not in command and not any("bluray:" in part for part in command), command
         assert clip in command, command
+
+
+@pytest.mark.parametrize(("packets", "eligible"), [
+    ([(0x1011, 180_000), (0x1100, 180_000), (0x1200, 500_000), (0x1100, 1_079_000)], True),
+    ([(0x1100, 179_000), (0x1011, 180_000)], False),           # préambule audio avant IN : écarté par libbluray
+    ([(0x1011, 180_000), (0x1100, 180_000), (0x1100, 1_081_000)], False),  # audio après OUT
+    ([(0x1011, 180_000), (0x1100, 180_000), (0x1200, 1_080_000)], False),  # PG à OUT (écarté par libbluray)
+    ([(0x1011, 180_000), (0x1100, 180_000), (0x1100, 1_080_000)], True),   # audio à OUT : livré
+    ([(0x1011, 180_000), (0x1100, 180_000), (0x1015, 1_200_000)], True),   # EL : hors filtre de libbluray
+])
+def test_whole_clip_requires_every_filtered_pes_within_in_out(tmp_path: Path, packets, eligible) -> None:
+    from core.bluray import whole_clip_of_playlist
+
+    playlist = _covering_disc(tmp_path, packets=packets)
+    assert (whole_clip_of_playlist(playlist) is not None) is eligible
+
+
+def test_detect_stream_kind_keeps_the_selector_case_and_reports_an_unsupported_playlist(tmp_path, monkeypatch):
+    from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST
+    from core.service.ops import sync as sync_ops
+
+    seen: list[list[str]] = []
+
+    def fake_probe(command, **_kwargs):
+        seen.append(list(command))
+        return SimpleNamespace(stdout=json.dumps({"streams": [{"codec_type": "video"}]}))
+
+    monkeypatch.setattr(sync_ops, "run_probe", fake_probe)
+    movie = tmp_path / "film.mkv"
+    assert sync_ops.detect_stream_kind("ffprobe", movie, "m:title:ReferenceTrack", default="audio") == "video"
+    assert seen[-1][seen[-1].index("-select_streams") + 1] == "m:title:ReferenceTrack"
+    partial = _covering_disc(tmp_path, out_shift=-1)
+    with pytest.raises(ValueError, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
+        sync_ops.detect_stream_kind("ffprobe", partial, "0:1", default="audio")

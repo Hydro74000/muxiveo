@@ -138,6 +138,21 @@ def test_sync_scan_uses_ports_and_writes_calibration(tmp_path):
     assert any(e.type is EventType.ARTIFACT for e in sink.events)
 
 
+def test_sync_scan_refuses_an_unsupported_bluray_playlist_before_any_probe(tmp_path):
+    from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST
+
+    disc = tmp_path / "disc" / "BDMV"
+    (disc / "PLAYLIST").mkdir(parents=True)
+    (disc / "index.bdmv").write_bytes(b"INDX0200")
+    playlist = disc / "PLAYLIST" / "00001.mpls"
+    playlist.write_bytes(b"MPLS0200" + bytes(64))  # illisible : jamais analysée en direct
+    ctx, _sink = _ctx(SimpleNamespace(sync_cadence_auto_apply=False),
+                      ports={"audio_scanner": lambda: pytest.fail("aucune analyse attendue"),
+                             "detect_stream_kind": lambda *_a, **_k: pytest.fail("aucune sonde attendue")})
+    with pytest.raises(Exception, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
+        call(CATALOG, "sync.scan", {"ref": str(playlist), "target": str(tmp_path / "t.mkv")}, ctx)
+
+
 # --- HDR ---------------------------------------------------------------------------------
 
 def test_hdr_inspect_validates_compare_arity(tmp_path):
