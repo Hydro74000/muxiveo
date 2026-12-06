@@ -46,7 +46,7 @@ from ..native_muxer import (
     _extract_hvcc_components,
     _HvccComponents,
 )
-from ..reader import MatroskaReader, payload_children
+from ..reader import MatroskaBlock, MatroskaReader, payload_children
 from ..writer import MatroskaWriteProgress, MatroskaWriter
 from .static_hdr import MasteringColour, static_hdr_from_nals
 from .static_hdr import with_colour_static_hdr as _with_light_levels
@@ -373,6 +373,9 @@ def rewrite_file_video_payloads(
     cancel_cb: Callable[[], bool] | None = None,
     progress_cb: Callable[[MatroskaWriteProgress], None] | None = None,
     chunk_size: int = DEFAULT_HEVC_CHUNK_SIZE,
+    dovi_record: DolbyVisionConfigRecord | None = None,
+    transform: Callable[[MatroskaBlock], list[MatroskaBlock]] | None = None,
+    observe: Callable[[MatroskaBlock, MatroskaBlock | None], None] | None = None,
 ) -> HevcPayloadRewriteResult:
     """Fichier complet : payloads de la piste vidéo ``track_index`` (rang dans Tracks) remplacés.
 
@@ -380,6 +383,9 @@ def rewrite_file_video_payloads(
     PTS, durées, keyframes conservés) ; autres pistes, chapitres, pièces jointes et tags recopiés.
     Correction de métadonnées sans réencodage (RPU, HDR10+, SEI statiques). ``light_levels`` :
     MaxCLL/MaxFALL, ``mastering`` : MasteringMetadata, posés dans l'élément Colour de la piste.
+    ``dovi_record`` : record Dolby Vision (dvcC) posé sur la seule piste réécrite. ``transform`` : blocs des
+    autres pistes remplacés par ceux qu'il rend (liste vide : bloc retiré ; réservé aux corrections d'appelant
+    contrôlées ensuite). ``observe`` : chaque bloc lu (avant transformation) et le bloc vidéo écrit en regard.
     """
     reader = MatroskaReader(source)
     reader.segment()
@@ -400,8 +406,10 @@ def rewrite_file_video_payloads(
             codec_private = None
     rewritten_video = replace(
         video,
-        raw_entry=_patched_raw_entry(video.raw_entry, codec_private=codec_private, dovi_mapping=None,
-                                     light_levels=light_levels, mastering=mastering),
+        raw_entry=_patched_raw_entry(
+            video.raw_entry, codec_private=codec_private,
+            dovi_mapping=_build_dovi_block_addition_mapping(dovi_record) if dovi_record is not None else None,
+            light_levels=light_levels, mastering=mastering),
         codec_private=codec_private or video.codec_private,
     )
     mux_tracks = tuple(
@@ -413,7 +421,16 @@ def rewrite_file_video_payloads(
 
     def _packets() -> Iterator[MatroskaMuxPacket]:
         au_iter = iter_hevc_access_units(injected_hevc, max(64 * 1024, int(chunk_size)), cancel_cb=cancel_cb)
-        for index, block in enumerate(reader.blocks(first_lace_only=True)):
+        index = 0
+        for block in reader.blocks(first_lace_only=True):
+            if block.track_number != video.number and (transform is not None or observe is not None):
+                if observe is not None:
+                    observe(block, None)
+                for replaced in (transform(block) if transform is not None else [block]):
+                    yield MatroskaMuxPacket(replaced.track_number, replaced, index)
+                    index += 1
+                continue
+            source_block = block
             if block.track_number == video.number:
                 if block.lace_count > 1 or block.lacing_mode:
                     raise HevcPayloadAlignmentError(f"Bloc vidéo lacé non pris en charge (bloc #{frames['count'] + 1}).")
@@ -428,7 +445,12 @@ def rewrite_file_video_payloads(
                         f"Access unit injecté sans payload utilisable (bloc #{frames['count'] + 1}).")
                 block = replace(block, payload=payload)
                 frames["count"] += 1
+                if observe is not None:
+                    observe(source_block, block)
+            elif observe is not None:
+                observe(block, None)
             yield MatroskaMuxPacket(block.track_number, block, index)
+            index += 1
         if next(au_iter, None) is not None:
             raise HevcPayloadAlignmentError(
                 f"Désalignement : plus d'access units injectés que de blocs vidéo ({frames['count']} bloc(s)).")
@@ -447,7 +469,7 @@ def rewrite_file_video_payloads(
         output=output,
         frames_rewritten=frames["count"],
         codec_private_updated=codec_private is not None,
-        dovi_mapping_written=False,
+        dovi_mapping_written=dovi_record is not None,
         discarded_nal_units=frames["discarded"],
     )
 
