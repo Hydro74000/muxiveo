@@ -7,6 +7,7 @@ to the libbluray protocol form: ``-playlist N -i bluray:/disc/root``.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -286,20 +287,60 @@ UNSUPPORTED_ANALYSIS_PLAYLIST = ("Playlist Blu-ray de plusieurs segments : analy
 #: Protocole ``bluray:`` de FFmpeg : au moins un titre de 180 s sur le disque, même avec ``-playlist N``.
 SHORT_TITLES_DISC = ("Disque Blu-ray sans aucun titre d'au moins 3 minutes : FFmpeg ne l'ouvre pas (« 0 usable "
                      "playlists ») ; remuxer d'abord la playlist.")
-_LONG_TITLES: dict[tuple[str, int], bool] = {}
+_OPENS: dict[tuple, str | None] = {}
 
 
-def _has_long_title(disc_root: Path) -> bool:
-    """Le disque porte au moins une playlist de 180 s ou plus (seuil ``MIN_PLAYLIST_LENGTH`` du protocole
-    ``bluray:``, figé dans FFmpeg 8.1) ; mémorisé par dossier ``PLAYLIST`` (chemin, date)."""
-    folder = disc_root / "BDMV" / "PLAYLIST"
-    try:
-        key = (str(folder), folder.stat().st_mtime_ns)
-    except OSError:
-        key = (str(folder), 0)
-    if key not in _LONG_TITLES:
-        _LONG_TITLES[key] = bool(discover_titles(disc_root, min_duration_s=180.0))
-    return _LONG_TITLES[key]
+def _playlist_files_state(disc_root: Path) -> tuple:
+    """État (nom, taille, date) des MPLS principales et de sauvegarde : une réécriture sur place l'invalide."""
+    state = []
+    for folder in (disc_root / "BDMV" / "PLAYLIST", disc_root / "BDMV" / "BACKUP" / "PLAYLIST"):
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                info = entry.stat()
+            except OSError:
+                continue
+            state.append((str(entry), info.st_size, info.st_mtime_ns))
+    return tuple(state)
+
+
+def require_bluray_opens(ffprobe: str, path: Path | str, *, cancel_event=None) -> None:
+    """La playlist s'ouvre par ``bluray:`` avec le FFprobe configuré (libbluray tranche, pas un parseur réécrit) :
+    sinon ``ValueError`` — disque sans titre de 180 s (``SHORT_TITLES_DISC``) ou motif de FFprobe. Fichier ordinaire :
+    rien. Verdict mémorisé par (FFprobe, playlist, état des MPLS du disque)."""
+    from core.subprocess_utils import ProbeCancelledError, run_probe
+
+    path = Path(path)
+    if not is_bluray_playlist(path):
+        return
+    root = find_disc_root(path)
+    playlist_id = playlist_id_from_path(path)
+    if root is None or playlist_id is None:
+        raise ValueError(f"Playlist Blu-ray invalide : {path}")
+    key = (str(ffprobe), str(root), playlist_id, _playlist_files_state(root))
+    if key not in _OPENS:
+        command = [str(ffprobe), "-v", "info", "-playlist", str(playlist_id), "-i", f"bluray:{root}",
+                   "-show_entries", "format=nb_streams", "-of", "json"]
+        try:
+            result = run_probe(command, timeout=120, cancel_event=cancel_event)
+        except ProbeCancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — sonde impossible : motif transmis
+            raise ValueError(f"FFprobe n'ouvre pas la playlist Blu-ray : {exc}") from exc
+        stderr = result.stderr or ""
+        if result.returncode == 0:
+            _OPENS[key] = None
+        elif "0 usable playlists" in stderr:
+            _OPENS[key] = SHORT_TITLES_DISC
+        else:
+            last = next((line for line in reversed(stderr.splitlines()) if line.strip()), "")
+            _OPENS[key] = f"FFprobe n'ouvre pas la playlist Blu-ray : {last}"
+    reason = _OPENS[key]
+    if reason is not None:
+        raise ValueError(reason)
 
 
 def analysis_title(path: Path | str) -> BluRayTitle | None:
@@ -316,8 +357,6 @@ def analysis_title(path: Path | str) -> BluRayTitle | None:
     title = title_for_playlist(path)
     if title is None or not title.segments:
         raise ValueError(f"Playlist Blu-ray invalide : {path}")
-    if not _has_long_title(title.disc_root):
-        raise ValueError(SHORT_TITLES_DISC)
     if len(title.segments) != 1 or _declared_play_items(path) != 1:
         raise ValueError(UNSUPPORTED_ANALYSIS_PLAYLIST)
     segment = title.segments[0]
@@ -352,8 +391,9 @@ def _mpls_parses_like_libbluray(path: Path) -> bool:
     """La MPLS franchit les contrôles de structure de libbluray (``mpls_parse.c``, versions 0100, 0200, 0240, 0300) :
     en-tête, sections PlayList et PlayListMark entières dans le fichier, chaque PlayItem, SubPath et SubPlayItem dans
     sa section, marques comprises dans la leur. Un échec fait passer libbluray à la copie ``BACKUP`` : la validation
-    doit suivre le même choix. Contrôle de structure seulement : une MPLS que libbluray rejetterait pour un défaut
-    de contenu plus fin reste une limite connue (l'analyse échouerait alors à la lecture, jamais en silence)."""
+    doit suivre le même choix. Contrôle de structure minimal, volontairement non étendu (réécrire le parseur de
+    libbluray l'imiterait sans l'égaler) : une principale malformée plus finement, divergente de sa ``BACKUP``,
+    reste une limite connue, à lever par une interrogation directe de libbluray si une liaison est livrée."""
     try:
         data = path.read_bytes()
         if len(data) < 40 or data[:4] != b"MPLS" or data[4:8] not in (b"0100", b"0200", b"0240", b"0300"):
@@ -390,10 +430,21 @@ def _mpls_parses_like_libbluray(path: Path) -> bool:
 
 def disc_tree_of(path: Path | str) -> list[Path]:
     """Répertoires du disque d'une playlist, jamais destinations d'une écriture : ``BDMV`` (toutes les MPLS, CLPI,
-    clips et sauvegardes que libbluray inventorie ou ouvre) et ``CERTIFICATE``. ``[]`` pour un fichier ordinaire."""
+    clips et sauvegardes que libbluray inventorie ou ouvre), ``CERTIFICATE``, et la cible de tout sous-dossier lié
+    qu'ils contiennent (``BDMV/PLAYLIST`` posé ailleurs reste protégé). ``[]`` pour un fichier ordinaire."""
     path = Path(path)
     root = find_disc_root(path) if is_bluray_playlist(path) else None
-    return [] if root is None else [root / "BDMV", root / "CERTIFICATE"]
+    if root is None:
+        return []
+    trees = [root / "BDMV", root / "CERTIFICATE"]
+    linked: list[Path] = []
+    for tree in trees:
+        for folder, directories, _files in os.walk(tree):
+            for name in directories:
+                entry = Path(folder) / name
+                if entry.is_symlink():
+                    linked.append(entry.resolve())
+    return trees + linked
 
 
 def _declared_play_items(path: Path) -> int:

@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from core.bluray import analysis_probe_args, analysis_title, disc_tree_of, playlist_disc_files
+from core.bluray import (
+    analysis_probe_args, analysis_title, disc_tree_of, playlist_disc_files, require_bluray_opens,
+)
 from core.jobs.constants import EXIT_EXISTS
 from core.jobs.errors import JobError
 from core.jobs.options import call_supported
@@ -111,6 +113,7 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     for source in (request.ref, request.target):
         try:
             analysis_title(source)
+            require_bluray_opens(ctx.tool("ffprobe"), source, cancel_event=ctx.cancel.event)
         except ValueError as exc:
             raise AudioSyncError(str(exc)) from exc
     # Calibration réservée avant l'analyse : jamais sur la référence, la cible (fichiers du disque d'une playlist

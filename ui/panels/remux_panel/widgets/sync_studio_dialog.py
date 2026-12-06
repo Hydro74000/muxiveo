@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.bluray import analysis_input_args, analysis_title
+from core.bluray import analysis_input_args, analysis_title, require_bluray_opens
 from core.i18n import translate_text
 from core.subprocess_utils import subprocess_text_kwargs, subprocess_windows_no_window_kwargs
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
@@ -131,8 +131,9 @@ def _listen_excerpt(calibration: SyncCalibration, start_s: float,
     calibration : segment ``k`` à 0, suivants à ``s_j − S · r_eff / r``, décalages relatifs à celui de ``k`` ; à une
     jonction, le premier segment rogne la fraction lue avant le début joué (décalage ``−trim``) et garde son fondu
     d'entrée. Sortie de l'extrait = sortie d'origine − ``T0``. Recherche à moins d'une seconde du début : ``None``.
-    Limites de l'aperçu : ``atempo`` (fenêtres glissantes) dépend de son point de départ, écart local < 10 ms sans
-    convergence par un préroulage plus long ; source Matroska à 44,1 kHz : trames datées à la ms, ±0,5 ms.
+    Limites de l'aperçu : ``atempo`` (fenêtres glissantes) dépend de son point de départ, sans convergence par un
+    préroulage plus long — écart local mesuré ≈ 4 ms sur bruit modulé, ≈ 13 ms sur salves brèves (borne testée
+    20 ms, sous les seuils de perception d'un décalage) ; source Matroska à 44,1 kHz : trames datées à la ms, ±0,5 ms.
     """
     from dataclasses import replace as replace_calibration
 
@@ -1489,11 +1490,14 @@ class SyncStudioDialog(QDialog):
                 for source in (self.target_source_path, self.reference_source_path):
                     if source is not None:
                         analysis_title(source)
+                        require_bluray_opens(self.ffprobe_bin, source, cancel_event=self._cancel_event)
                 is_tgt_sub = self.target_entry.is_subtitle
                 is_ref_sub = self.reference_entry is not None and self.reference_entry.is_subtitle
 
                 # Extraction des sous-titres si applicable
-                if (is_tgt_sub or is_ref_sub) and (not self._tgt_cues and not self._ref_cues):
+                # Chaque rôle sans répliques est (re)tenté, même si l'autre en a déjà : un échec transitoire
+                # n'immobilise pas la piste, et le statut suit la dernière tentative.
+                if (is_ref_sub and not self._ref_cues) or (is_tgt_sub and not self._tgt_cues):
                     from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
                     sub_scanner = SubtitleSyncScanner(
                         self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event,
@@ -1502,7 +1506,8 @@ class SyncStudioDialog(QDialog):
                     new_ref_cues = []
                     new_tgt_cues = []
                     cue_errors: list[str] = []
-                    if is_ref_sub and self.reference_source_path is not None and self.reference_stream_index is not None:
+                    if (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
+                            and self.reference_stream_index is not None):
                         try:
                             new_ref_cues = sub_scanner.extract_cues(self.reference_source_path, self.reference_stream_index)
                         except SubtitleSyncError as exc:
@@ -1512,7 +1517,7 @@ class SyncStudioDialog(QDialog):
                                 "une piste de sous-titres texte.", error=translate_text(str(exc))))
                         except Exception:
                             new_ref_cues = []
-                    if is_tgt_sub:
+                    if is_tgt_sub and not self._tgt_cues:
                         try:
                             new_tgt_cues = sub_scanner.extract_cues(self.target_source_path, self.target_stream_index)
                         except SubtitleSyncError as exc:

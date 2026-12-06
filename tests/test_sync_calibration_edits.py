@@ -581,3 +581,50 @@ def test_studio_keeps_the_cue_refusal_visible_after_the_window_loads(qt_app, tmp
         assert not dialog.cue_status.isVisibleTo(dialog)
     finally:
         dialog.close()
+
+
+def test_studio_retries_the_failed_cue_role_only(qt_app, tmp_path, monkeypatch):
+    import time
+    from pathlib import Path
+
+    from core.workflows.remux_models import TrackEntry
+    from core.workflows.subtitle_sync_scan import SubtitleCue, SubtitleSyncError, SubtitleSyncScanner
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as mod
+
+    attempts: list[str] = []
+
+    def fake_cues(_self, path, _stream):
+        role = "ref" if Path(path).name == "r.mkv" else "tgt"
+        attempts.append(role)
+        if role == "ref" and attempts.count("ref") == 1:
+            raise SubtitleSyncError("Échec transitoire.")
+        return [SubtitleCue(1000, 2000, "Bonjour")]
+
+    monkeypatch.setattr(SubtitleSyncScanner, "extract_cues", fake_cues)
+    target = TrackEntry(2, "subtitle", "SRT", "", "fre", "")
+    reference = TrackEntry(3, "subtitle", "SRT", "", "eng", "")
+    dialog = mod.SyncStudioDialog(target_entry=target, target_source_path=tmp_path / "t.mkv", target_stream_index=2,
+                                  reference_entry=reference, reference_source_path=tmp_path / "r.mkv",
+                                  reference_stream_index=3)
+
+    def wait(condition):
+        deadline = time.monotonic() + 10
+        while not condition() and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)
+
+    try:
+        wait(lambda: attempts.count("ref") >= 1 and dialog.cue_status.isVisibleTo(dialog))
+        assert "Échec transitoire" in dialog.cue_status.text() and dialog._tgt_cues and not dialog._ref_cues
+        dialog._audio_cache.clear()
+        dialog._load_segment_audio_async(0, 30.0, None)  # nouvelle fenêtre : seule la référence est retentée
+        wait(lambda: bool(dialog._ref_cues))
+        assert attempts == ["ref", "tgt", "ref"]
+        wait(lambda: not dialog.cue_status.isVisibleTo(dialog))
+        assert not dialog.cue_status.isVisibleTo(dialog)
+    finally:
+        dialog.close()
+        deadline = time.monotonic() + 5
+        while not dialog._shutdown.done.is_set() and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)

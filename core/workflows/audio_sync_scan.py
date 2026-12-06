@@ -9,7 +9,7 @@ import re
 import threading
 from typing import TYPE_CHECKING, Any
 
-from core.bluray import analysis_input_args, analysis_probe_args, analysis_title
+from core.bluray import analysis_input_args, analysis_probe_args, analysis_title, require_bluray_opens
 from core.subprocess_utils import run_interruptible, subprocess_text_kwargs, subprocess_windows_no_window_kwargs
 from core.workflows.audio_sync import (
     SYNC_AUDIO_ORIGIN_FILTER, AudioSyncError, AudioSyncReviewRequired, AudioSyncTrack, format_sync_ranges,
@@ -216,6 +216,8 @@ class AudioSyncScanner:
     def _probe_duration(self, track) -> float:
         try:
             title = analysis_title(track.source_path)
+            # libbluray (par le FFprobe configuré) tranche l'ouverture : disque sans titre de 180 s, etc.
+            require_bluray_opens(self.ffprobe, track.source_path, cancel_event=self.cancel_event)
         except ValueError as exc:
             raise AudioSyncError(str(exc)) from exc
         if title is not None:

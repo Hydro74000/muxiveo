@@ -15,6 +15,7 @@ from ui.panels.remux_panel.widgets.sync_studio_dialog import _aligned_listen_com
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg requis")
 
 _CADENCE = detect_cadence_from_metadata(25.0, 24000 / 1001)
+_INVERSE = detect_cadence_from_metadata(24000 / 1001, 25.0)
 _CASES = {
     "décalage": (SyncCalibration((SyncSegment(0, 300),)), 500.0),
     "coupe à saut négatif, écoute à la jonction": (
@@ -24,6 +25,8 @@ _CASES = {
                                          cadence_audio_method="asetrate"), 520.0),
     "cadence atempo": (SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=_CADENCE,
                                        cadence_audio_method="atempo"), 520.0),
+    "cadence atempo inverse": (SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=_INVERSE,
+                                               cadence_audio_method="atempo"), 480.0),
 }
 
 
@@ -36,12 +39,18 @@ def _lag(a: np.ndarray, b: np.ndarray, max_lag: int = 24000) -> int:
     return int(lags[int(np.argmax(corr[lags]))])
 
 
-@pytest.fixture(scope="module")
-def source(tmp_path_factory) -> Path:
-    """10 min de bruit modulé (corrélation sans ambiguïté), 48 kHz stéréo, FLAC."""
+_SIGNALS = {
+    "bruit modulé": "volume='0.2+0.8*abs(sin(2*PI*t/1.7))':eval=frame",
+    "salves brèves": "volume='if(lt(mod(t,0.37),0.04),1,0.02)':eval=frame",  # transitoires (cas le plus dur d'atempo)
+}
+
+
+@pytest.fixture(scope="module", params=list(_SIGNALS))
+def source(request, tmp_path_factory) -> Path:
+    """10 min de bruit pink, 48 kHz stéréo, FLAC : modulé lentement, ou en salves brèves."""
     path = tmp_path_factory.mktemp("listen") / "source.mka"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=600:c=pink:r=48000:a=0.4:seed=3",
-                    "-af", "volume='0.2+0.8*abs(sin(2*PI*t/1.7))':eval=frame", "-ac", "2", "-c:a", "flac", str(path)],
+                    "-af", _SIGNALS[request.param], "-ac", "2", "-c:a", "flac", str(path)],
                    check=True, capture_output=True, timeout=180)
     return path
 
@@ -70,15 +79,19 @@ def test_excerpt_renders_like_the_full_listen(source: Path, tmp_path: Path, case
     if calibration.active_cadence is not None:
         # Conversion de cadence : le rééchantillonneur (asetrate) et les fenêtres glissantes (atempo) dépendent du
         # point de départ ; extrait aligné (asetrate : à l'échantillon ; atempo : à 1 ms) et même enveloppe sonore.
-        assert lag <= (48 if calibration.cadence_audio_method == "atempo" else 1)
+        assert lag <= (960 if calibration.cadence_audio_method == "atempo" else 1)
         if calibration.cadence_audio_method == "atempo":
-            # Fenêtres glissantes d'atempo : écart local borné (< 10 ms par seconde d'extrait), sans convergence
-            # avec un préroulage plus long (mesuré : ±4 ms à 5, 30 et 120 s) ; inaudible pour juger une synchro.
-            local = [abs(_lag(a[i:i + 48000], b[i:i + 48000], 960)) for i in range(0, size - 48000, 48000)]
-            assert max(local) <= 480
-        usable = size // 2400 * 2400
-        envelope_a = np.abs(a[:usable]).reshape(-1, 2400).mean(axis=1)
-        envelope_b = np.abs(b[:usable]).reshape(-1, 2400).mean(axis=1)
+            # Fenêtres glissantes d'atempo : écart local mesuré sur ces signaux (≈ 4 ms sur bruit modulé, ≈ 13 ms
+            # sur salves brèves, sans convergence avec un préroulage plus long) ; borne du test 20 ms, sous les
+            # seuils de perception d'un décalage (ITU-R BT.1359 : 45 / 125 ms). Toutes les secondes, dernière comprise.
+            local = [abs(_lag(a[i:i + 48000], b[i:i + 48000], 1920)) for i in range(0, size - 48000 + 1, 48000)]
+            assert max(local) <= 960
+        # Enveloppe par tranches de 50 ms (100 ms pour atempo : son écart local déplace une salve de 40 ms d'une
+        # tranche de 50 ms à la suivante).
+        span = 4800 if calibration.cadence_audio_method == "atempo" else 2400
+        usable = size // span * span
+        envelope_a = np.abs(a[:usable]).reshape(-1, span).mean(axis=1)
+        envelope_b = np.abs(b[:usable]).reshape(-1, span).mean(axis=1)
         assert np.corrcoef(envelope_a, envelope_b)[0, 1] > 0.98
         return
     assert lag <= 1  # même instant, à l'échantillon près

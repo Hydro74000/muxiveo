@@ -740,10 +740,15 @@ def test_sync_analyses_open_the_playlist_through_libbluray(tmp_path: Path, monke
             return subprocess.CompletedProcess(command, 0, "", "")
         return subprocess.CompletedProcess(command, 0, np.zeros(4, dtype="<f4").tobytes(), b"")
 
+    from core.workflows import audio_sync_scan
+
     scanner = AudioSyncScanner("ffmpeg", "ffprobe")
     monkeypatch.setattr(scanner, "_run", fake_run)
+    opened: list[Path] = []
+    monkeypatch.setattr(audio_sync_scan, "require_bluray_opens", lambda _ffprobe, path, **_kw: opened.append(path))
     track = AudioSyncTrack(playlist, 1)
-    assert scanner.duration(track) == pytest.approx(4199.5)  # MPLS, sans sonde
+    assert scanner.duration(track) == pytest.approx(4199.5)  # MPLS, sans sonde de durée
+    assert opened == [playlist]  # ouverture tranchée par libbluray (FFprobe)
     assert scanner.channel_layout(track) == (2, "stereo")
     scanner.samples(track, 3000.0, 2.0)
     scanner.envelope(track)
@@ -960,15 +965,31 @@ def test_listen_excerpt_handles_fractional_junctions_and_the_track_rate() -> Non
     assert effective != filter_time_stretch(cadence_chain(asetrate))  # 48 kHz : autre arrondi
 
 
-def test_analysis_refuses_a_disc_without_any_long_title(tmp_path: Path) -> None:
-    from core.bluray import SHORT_TITLES_DISC, analysis_title
+def test_bluray_opening_is_decided_by_ffprobe_and_cached_on_the_playlists_state(tmp_path: Path, monkeypatch) -> None:
+    import core.subprocess_utils as subprocess_utils
+    from core.bluray import SHORT_TITLES_DISC, require_bluray_opens
 
-    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 62.9)])
+    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 62.9)])
+    calls: list[list[str]] = []
+    verdict = {"code": 1, "stderr": "[bluray @ 0x1] 0 usable playlists:\nbluray:/d: Input/output error\n"}
+
+    def fake_probe(command, **_kwargs):
+        calls.append(list(command))
+        return subprocess.CompletedProcess(command, verdict["code"], "{}", verdict["stderr"])
+
+    monkeypatch.setattr(subprocess_utils, "run_probe", fake_probe)
     with pytest.raises(ValueError, match="sans aucun titre"):
-        analysis_title(playlist)  # FFmpeg annoncerait « 0 usable playlists »
-    _write_playlist(root, playlist_id=900, items=[("00001", 3600.0)])
-    assert analysis_title(playlist) is not None  # un autre titre franchit le seuil : la playlist courte s'ouvre
-    assert SHORT_TITLES_DISC
+        require_bluray_opens("ffprobe", playlist)  # FFmpeg annonce « 0 usable playlists »
+    assert calls[-1][calls[-1].index("-playlist"):calls[-1].index("-playlist") + 2] == ["-playlist", "12"]
+    with pytest.raises(ValueError, match="sans aucun titre"):
+        require_bluray_opens("ffprobe", playlist)
+    assert len(calls) == 1  # mémorisé
+    verdict.update(code=0, stderr="")
+    _write_playlist(playlist.parents[2], playlist_id=900, items=[("00001", 3600.0)])  # état des MPLS changé
+    require_bluray_opens("ffprobe", playlist)
+    assert len(calls) == 2
+    require_bluray_opens("ffprobe", tmp_path / "film.mkv")  # fichier ordinaire : aucune sonde
+    assert len(calls) == 2 and SHORT_TITLES_DISC
 
 
 def test_mpls_structure_checks_follow_libbluray(tmp_path: Path) -> None:

@@ -154,7 +154,7 @@ def test_sync_scan_refuses_an_unsupported_bluray_playlist_before_any_probe(tmp_p
 @pytest.mark.parametrize("target", ["BDMV/STREAM/00001.m2ts", "BDMV/CLIPINF/00001.clpi", "BDMV/index.bdmv",
                                     "BDMV/PLAYLIST/00012.mpls", "BDMV/PLAYLIST/00099.mpls",
                                     "BDMV/CLIPINF/00077.clpi", "BDMV/calibration.json"])
-def test_sync_scan_never_writes_its_calibration_over_a_disc_file(tmp_path, target):
+def test_sync_scan_never_writes_its_calibration_over_a_disc_file(tmp_path, monkeypatch, target):
     from tests.test_bluray import _add_long_title, _make_bluray_tree
 
     root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
@@ -166,6 +166,8 @@ def test_sync_scan_never_writes_its_calibration_over_a_disc_file(tmp_path, targe
     backup.write_bytes(playlist.read_bytes())
     destination = root / target
     before = destination.read_bytes() if destination.exists() else None
+    from core.service.ops import sync as sync_ops
+    monkeypatch.setattr(sync_ops, "require_bluray_opens", lambda *_a, **_k: None)  # faux disque : ouverture admise
     ctx, _sink = _ctx(SimpleNamespace(sync_cadence_auto_apply=False),
                       ports={"audio_scanner": lambda: pytest.fail("aucune analyse attendue"),
                              "detect_stream_kind": lambda *_a, **_k: "audio"})
@@ -237,9 +239,12 @@ def test_hybrid_run_refuses_ambiguous_sources(tmp_path):
     assert caught.value.exit_code == 2
 
 
-def test_sync_scan_refuses_a_calibration_through_a_linked_disc_folder(tmp_path):
+@pytest.mark.parametrize("via_link", [True, False])
+def test_sync_scan_refuses_a_calibration_through_a_linked_disc_folder(tmp_path, monkeypatch, via_link):
+    from core.service.ops import sync as sync_ops
     from tests.test_bluray import _add_long_title, _make_bluray_tree
 
+    monkeypatch.setattr(sync_ops, "require_bluray_opens", lambda *_a, **_k: None)
     root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
     _add_long_title(root)
     outside = tmp_path / "ailleurs"
@@ -248,7 +253,9 @@ def test_sync_scan_refuses_a_calibration_through_a_linked_disc_folder(tmp_path):
     ctx, _sink = _ctx(SimpleNamespace(sync_cadence_auto_apply=False),
                       ports={"audio_scanner": lambda: pytest.fail("aucune analyse attendue"),
                              "detect_stream_kind": lambda *_a, **_k: "audio"})
+    # Par le lien, ou par le chemin direct vers le dossier extérieur que le disque utilise.
+    destination = (root / "BDMV" / "AUXDATA" if via_link else outside) / "calibration.json"
     with pytest.raises(Exception, match="désigne un fichier du disque"):
         call(CATALOG, "sync.scan", {"ref": str(playlist), "target": str(tmp_path / "t.mkv"),
-                                    "output_json": str(root / "BDMV" / "AUXDATA" / "calibration.json")}, ctx)
+                                    "output_json": str(destination)}, ctx)
     assert not (outside / "calibration.json").exists()
