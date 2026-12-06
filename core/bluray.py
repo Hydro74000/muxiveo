@@ -278,168 +278,50 @@ def ffprobe_input_args(path: Path | str) -> list[str]:
     return ["-playlist", str(title.playlist_id), "-i", f"bluray:{title.disc_root}"]
 
 
-_M2TS_PACKET = 192
-
-#: Analyse refusée sur une playlist dont le clip ne peut pas être lu directement.
-UNSUPPORTED_ANALYSIS_PLAYLIST = ("Playlist Blu-ray de plusieurs segments ou ne couvrant qu'une partie de son clip : "
-                                 "analyse non prise en charge ; remuxer d'abord la playlist.")
+#: Analyse refusée sur une playlist de plusieurs segments (horodatages discontinus : recherche et origine incertaines).
+UNSUPPORTED_ANALYSIS_PLAYLIST = ("Playlist Blu-ray de plusieurs segments : analyse non prise en charge ; remuxer "
+                                 "d'abord la playlist.")
 
 
-def _u32(data: bytes, offset: int) -> int:
-    if offset < 0 or offset + 4 > len(data):
-        raise ValueError("lecture hors du fichier")
-    return int.from_bytes(data[offset:offset + 4], "big")
+def analysis_title(path: Path | str) -> BluRayTitle | None:
+    """Titre d'une playlist analysable (synchro, forme d'onde, écoute) : un seul PlayItem, lu par ``bluray:``.
 
-
-def whole_clip_of_playlist(path: Path | str) -> Path | None:
-    """`.m2ts` d'une playlist dont l'unique PlayItem couvre son clip entier, ``None`` sinon.
-
-    Conditions, lues dans la MPLS et la CLPI complètes : un seul PlayItem, sans angles multiples ; une seule
-    séquence STC dans le clip, désignée par le PlayItem ; ``IN`` / ``OUT`` égaux aux bornes de présentation de
-    cette séquence ; fichier de taille exactement ``number_of_source_packets`` × 192 ; aucun PES des flux que
-    libbluray filtre aux bornes hors de ``IN``–``OUT`` (tête et queue relues, `_within_playitem_bounds`). Le
-    clip présente alors exactement ce que présente la playlist : il se lit comme un fichier ordinaire (seek,
-    durée). Résultat mémorisé par fichier (chemin, taille, date).
-    """
-    playlist = Path(path)
-    if not is_bluray_playlist(playlist):
-        return None
-    disc_root = find_disc_root(playlist)
-    if disc_root is None:
-        return None
-    try:
-        mpls = playlist.read_bytes()
-        if mpls[:4] != b"MPLS":
-            return None
-        start = _u32(mpls, 8)
-        if start + 10 > len(mpls) or int.from_bytes(mpls[start + 6:start + 8], "big") != 1:
-            return None
-        item_len = int.from_bytes(mpls[start + 10:start + 12], "big")
-        item = mpls[start + 10:start + 12 + item_len]
-        if len(item) < 22 or len(item) != 2 + item_len:
-            return None
-        clip_id, codec_id = _decode_ascii(item[2:7]), _decode_ascii(item[7:11])
-        if not re.fullmatch(r"\d{5}", clip_id) or codec_id != "M2TS" or item[12] & 0x10:
-            return None
-        ref_stc, in_ticks, out_ticks = item[13], _u32(item, 14), _u32(item, 18)
-        clpi = (disc_root / "BDMV" / "CLIPINF" / f"{clip_id}.clpi").read_bytes()
-        if clpi[:4] != b"HDMV":
-            return None
-        packets = _u32(clpi, 56)
-        sequence = _u32(clpi, 8)
-        sequence_end = sequence + 4 + _u32(clpi, sequence)
-        if sequence_end > len(clpi) or sequence + 6 > len(clpi) or clpi[sequence + 5] != 1:
-            return None
-        atc = sequence + 6
-        if atc + 6 + 14 > sequence_end or clpi[atc + 4] != 1 or clpi[atc + 5] != ref_stc:
-            return None
-        stc = atc + 6
-        if (_u32(clpi, stc + 6), _u32(clpi, stc + 10)) != (in_ticks, out_ticks):
-            return None
-        clip = disc_root / "BDMV" / "STREAM" / f"{clip_id}.m2ts"
-        stat = clip.stat()
-        if packets <= 0 or stat.st_size != packets * _M2TS_PACKET:
-            return None
-        key = (str(clip), stat.st_size, stat.st_mtime_ns, in_ticks, out_ticks, tuple(sorted(_filtered_pids(item).items())))
-        if key not in _BOUNDS_CACHE:
-            _BOUNDS_CACHE[key] = _within_playitem_bounds(clip, _filtered_pids(item), in_ticks * 2, out_ticks * 2)
-        if not _BOUNDS_CACHE[key]:
-            return None
-    except (OSError, ValueError):
-        return None
-    return clip
-
-
-#: Contrôle des bornes mémorisé par (clip, taille, date, IN, OUT, PID filtrés).
-_BOUNDS_CACHE: dict[tuple, bool] = {}
-_BOUNDS_HEAD_BYTES = 256 * 1024 * 1024
-_BOUNDS_TAIL_BYTES = 64 * 1024 * 1024
-#: Tête relue jusqu'à ce que la vidéo dépasse IN de 5 s (90 kHz) : au-delà, un PES ne précède plus IN.
-_BOUNDS_HEAD_MARGIN = 5 * 90_000
-
-
-def _filtered_pids(item: bytes) -> dict[int, str]:
-    """PID filtrés par libbluray aux bornes du PlayItem (``m2ts_filter``) : numérotation HDMV positionnelle
-    d'après les nombres de flux de la STN (vidéo 0x1011…, audio 0x1100…, PG 0x1200…, IG 0x1400…) ; l'EL
-    Dolby Vision n'en fait pas partie."""
-    counts = item[38:42] if len(item) >= 42 else b"\0\0\0\0"
-    pids: dict[int, str] = {}
-    for base, count, kind in ((0x1011, counts[0], "video"), (0x1100, counts[1], "audio"),
-                              (0x1200, counts[2], "pg"), (0x1400, counts[3], "ig")):
-        pids.update({base + index: kind for index in range(count)})
-    return pids
-
-
-def _pes_pts(packet: bytes) -> int | None:
-    """PTS (90 kHz) de l'en-tête PES d'un paquet M2TS de début de PES, ``None`` s'il n'en porte pas."""
-    flags = packet[7]
-    offset = 8 + (1 + packet[8] if flags & 0x20 else 0)
-    header = packet[offset:]
-    if len(header) < 14 or header[:3] != b"\0\0\1" or header[3] in (0xBE, 0xBF) or not header[7] & 0x80:
-        return None
-    b = header[9:14]
-    return ((b[0] >> 1) & 0x07) << 30 | b[1] << 22 | (b[2] >> 1) << 15 | b[3] << 7 | b[4] >> 1
-
-
-def _pes_starts(handle, start: int, end: int, pids: dict[int, str]):
-    """(PID, PTS) des débuts de PES des ``pids`` entre ``start`` et ``end``, dans l'ordre du fichier."""
-    handle.seek(start)
-    position = start
-    while position < end:
-        data = handle.read(min(8 * 1024 * 1024, end - position) // _M2TS_PACKET * _M2TS_PACKET)
-        if not data:
-            return
-        for offset in range(0, len(data), _M2TS_PACKET):
-            packet = data[offset:offset + _M2TS_PACKET]
-            if packet[4] != 0x47 or not packet[5] & 0x40:
-                continue
-            pid = (packet[5] & 0x1F) << 8 | packet[6]
-            if pid in pids and packet[7] & 0x10:
-                yield pid, _pes_pts(packet)
-        position += len(data)
-
-
-def _within_playitem_bounds(clip: Path, pids: dict[int, str], in_pts: int, out_pts: int) -> bool:
-    """Aucun PES des flux filtrés par libbluray hors de [IN, OUT] : libbluray n'écarterait rien du clip.
-
-    Tête : premier PES daté de chaque flux ≥ IN (libbluray écarte ce qui précède le premier PES dans la plage),
-    relue jusqu'à 5 s de vidéo au-delà de IN. Queue (64 Mio) : aucun PES audio / vidéo après OUT, aucun PES PG /
-    IG à OUT ou après.
-    """
-    size = clip.stat().st_size
-    with clip.open("rb") as handle:
-        seen: set[int] = set()
-        for pid, pts in _pes_starts(handle, 0, min(size, _BOUNDS_HEAD_BYTES), pids):
-            if pts is None or pid in seen:
-                continue
-            if pts < in_pts:
-                return False
-            seen.add(pid)
-            if pids[pid] == "video" and pts >= in_pts + _BOUNDS_HEAD_MARGIN and len(seen) == len(pids):
-                break
-        tail = max(0, size - _BOUNDS_TAIL_BYTES) // _M2TS_PACKET * _M2TS_PACKET
-        for pid, pts in _pes_starts(handle, tail, size, pids):
-            if pts is None:
-                continue
-            if pts > out_pts or (pids[pid] in {"pg", "ig"} and pts >= out_pts):
-                return False
-    return True
-
-
-def analysis_source(path: Path | str) -> Path:
-    """Fichier lu par une analyse (synchro, forme d'onde, écoute) : le clip d'une playlist qui le couvre entier.
-
-    Lecture directe du `.m2ts` : mêmes octets que la playlist, seek et durée fiables (``bluray:`` ne donne ni
-    durée ni seek temporel sûr). Autre playlist : ``ValueError`` (analyse non prise en charge). Autre fichier :
-    inchangé.
+    Fichier ordinaire : ``None``. Playlist illisible ou de plusieurs segments : ``ValueError`` (motif du refus).
+    Un seul PlayItem : horodatages continus, recherche ``-ss`` exacte (mesurée sur un disque UHD réel :
+    échantillons identiques à ceux du clip lu directement, à 7, 1500, 3000 et 3900 s).
     """
     path = Path(path)
     if not is_bluray_playlist(path):
-        return path
-    clip = whole_clip_of_playlist(path)
-    if clip is None:
+        return None
+    title = title_for_playlist(path)
+    if title is None or not title.segments:
+        raise ValueError(f"Playlist Blu-ray invalide : {path}")
+    if len(title.segments) != 1:
         raise ValueError(UNSUPPORTED_ANALYSIS_PLAYLIST)
-    return clip
+    return title
+
+
+def analysis_input_args(path: Path | str) -> list[str]:
+    """Entrée FFmpeg d'une analyse : ``-i fichier``, ou la playlist par ``bluray:`` (``analysis_title``)."""
+    title = analysis_title(path)
+    if title is None:
+        return ["-i", str(path)]
+    return ["-playlist", str(title.playlist_id), "-i", f"bluray:{title.disc_root}"]
+
+
+def analysis_probe_args(path: Path | str) -> list[str]:
+    """Entrée FFprobe d'une analyse (mêmes règles que ``analysis_input_args``)."""
+    title = analysis_title(path)
+    if title is None:
+        return [str(path)]
+    return ["-playlist", str(title.playlist_id), "-i", f"bluray:{title.disc_root}"]
+
+
+def playlist_clips(path: Path | str) -> list[Path]:
+    """Clips (``.m2ts``) lus par une playlist, à protéger comme sources ; ``[]`` pour un fichier ordinaire."""
+    path = Path(path)
+    title = title_for_playlist(path) if is_bluray_playlist(path) else None
+    return [segment.path for segment in title.segments] if title is not None else []
 
 
 def validate_bluray_source(path: Path | str) -> list[str]:

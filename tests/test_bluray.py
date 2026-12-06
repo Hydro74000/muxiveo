@@ -687,83 +687,28 @@ def test_main_window_global_drop_collects_bluray_playlist_not_raw_segments(tmp_p
     assert sources == [playlist]
 
 
-def _pes_packet(pid: int, pts: int | None, *, ats: int = 0) -> bytes:
-    """Paquet M2TS de début de PES (PTS 90 kHz, charge de bourrage)."""
-    header = bytearray(b"\0\0\1\xe0\0\0\x80")
-    if pts is None:
-        header += b"\0\0"
-    else:
-        header += b"\x80\x05" + bytes([0x21 | ((pts >> 29) & 0x0E), (pts >> 22) & 0xFF, 0x01 | ((pts >> 14) & 0xFE),
-                                         (pts >> 7) & 0xFF, 0x01 | ((pts << 1) & 0xFE)])
-    ts = bytes([0x47, 0x40 | (pid >> 8), pid & 0xFF, 0x10]) + bytes(header)
-    return ats.to_bytes(4, "big") + ts + b"\xff" * (188 - len(ts))
+def test_analysis_inputs_open_a_single_playitem_playlist_through_libbluray(tmp_path: Path) -> None:
+    from core.bluray import (
+        UNSUPPORTED_ANALYSIS_PLAYLIST, analysis_input_args, analysis_probe_args, analysis_title, playlist_clips,
+    )
 
-
-def _covering_disc(tmp_path: Path, *, angle: bool = False, ref_stc: int = 0, stc_count: int = 1,
-                   out_shift: int = 0, extra_bytes: int = 0, items: int = 1, truncate_clpi: bool = False,
-                   packets: list[tuple[int, int | None]] | None = None) -> Path:
-    """Playlist d'un PlayItem couvrant son clip (CLPI : une STC, taille = paquets × 192), variantes à refuser.
-
-    STN : une vidéo (0x1011), un audio (0x1100), un PG (0x1200) ; ``packets`` : débuts de PES (PID, PTS) du clip.
-    """
-    root = tmp_path / "disc"
-    for sub in ("PLAYLIST", "CLIPINF", "STREAM"):
-        (root / "BDMV" / sub).mkdir(parents=True, exist_ok=True)
-    (root / "BDMV" / "index.bdmv").write_bytes(b"INDX0200")
-    in45, out45 = 90_000, 540_000
-    content = b"".join(_pes_packet(pid, pts) for pid, pts in (packets if packets is not None else
-                                                                [(0x1011, 2 * in45), (0x1100, 2 * in45)]))
-    count = max(64, len(content) // 192)
-    content += bytes(count * 192 - len(content))
-    (root / "BDMV" / "STREAM" / "00001.m2ts").write_bytes(content + bytes(extra_bytes))
-    clpi = bytearray(240)
-    clpi[:8] = b"HDMV0200"
-    clpi[8:12], clpi[12:16], clpi[16:20] = (100).to_bytes(4, "big"), (200).to_bytes(4, "big"), (220).to_bytes(4, "big")
-    clpi[56:60] = count.to_bytes(4, "big")
-    sequence = bytearray(b"\0\0\0\0\0\1") + (0).to_bytes(4, "big") + bytes([stc_count, 0])
-    for _ in range(stc_count):
-        sequence += (0x1001).to_bytes(2, "big") + (0).to_bytes(4, "big") + in45.to_bytes(4, "big") + out45.to_bytes(4, "big")
-    sequence[0:4] = (len(sequence) - 4).to_bytes(4, "big")
-    clpi[100:100 + len(sequence)] = sequence
-    (root / "BDMV" / "CLIPINF" / "00001.clpi").write_bytes(bytes(clpi[:110] if truncate_clpi else clpi))
-    header = bytearray(58)
-    header[:8], header[8:12] = b"MPLS0200", (58).to_bytes(4, "big")
-    section = bytearray(b"\0\0\0\0\0\0" + items.to_bytes(2, "big") + b"\0\0")
-    for _ in range(items):
-        item = bytearray(34)
-        item[2:7], item[7:11] = b"00001", b"M2TS"
-        item[12], item[13] = 0x10 if angle else 0x01, ref_stc
-        item[14:18], item[18:22] = in45.to_bytes(4, "big"), (out45 + out_shift).to_bytes(4, "big")
-        item += _stn_table([("video", 0x1011, "", 36), ("audio", 0x1100, "fra", 134), ("subtitle", 0x1200, "fra", 144)])
-        item[0:2] = (len(item) - 2).to_bytes(2, "big")
-        section += item
-    playlist = root / "BDMV" / "PLAYLIST" / "00001.mpls"
-    playlist.write_bytes(bytes(header + section))
-    return playlist
-
-
-@pytest.mark.parametrize("variant", [
-    {}, {"angle": True}, {"ref_stc": 1}, {"stc_count": 2}, {"out_shift": -1}, {"extra_bytes": 192}, {"items": 2},
-    {"truncate_clpi": True},
-])
-def test_whole_clip_of_playlist_requires_a_playitem_covering_its_clip(tmp_path: Path, variant: dict) -> None:
-    from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST, analysis_source, whole_clip_of_playlist
-
-    playlist = _covering_disc(tmp_path, **variant)
-    clip = playlist.parents[1] / "STREAM" / "00001.m2ts"
-    if not variant:
-        assert whole_clip_of_playlist(playlist) == clip
-        assert analysis_source(playlist) == clip
-    else:
-        assert whole_clip_of_playlist(playlist) is None
-        with pytest.raises(ValueError, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
-            analysis_source(playlist)
+    root, single = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    expected = ["-playlist", "12", "-i", f"bluray:{root}"]
+    assert analysis_title(single).duration_s == pytest.approx(10.0)
+    assert analysis_input_args(single) == expected and analysis_probe_args(single) == expected
+    assert playlist_clips(single) == [root / "BDMV" / "STREAM" / "00001.m2ts"]
+    multi = _write_playlist(root, playlist_id=13, items=[("00001", 10.0), ("00001", 5.0)])
+    with pytest.raises(ValueError, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
+        analysis_input_args(multi)
     ordinary = tmp_path / "film.mkv"
-    assert analysis_source(ordinary) == ordinary
+    assert analysis_title(ordinary) is None
+    assert analysis_input_args(ordinary) == ["-i", str(ordinary)] and analysis_probe_args(ordinary) == [str(ordinary)]
+    assert playlist_clips(ordinary) == []
 
 
-def test_sync_analyses_read_the_clip_of_a_covering_playlist(tmp_path: Path, monkeypatch) -> None:
-    """Analyse audio, forme d'onde, répliques, détection et écoute : le clip est lu, jamais la playlist brute."""
+def test_sync_analyses_open_the_playlist_through_libbluray(tmp_path: Path, monkeypatch) -> None:
+    """Analyse audio, forme d'onde, répliques et détection : la playlist par ``bluray:``, jamais en chemin brut ;
+    durée lue dans la MPLS (``bluray:`` n'en donne pas)."""
     import numpy as np
 
     from core.service.ops import sync as sync_ops
@@ -772,14 +717,12 @@ def test_sync_analyses_read_the_clip_of_a_covering_playlist(tmp_path: Path, monk
     from core.workflows.audio_sync_scan import AudioSyncScanner
     from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
 
-    playlist = _covering_disc(tmp_path)
-    clip = str(playlist.parents[1] / "STREAM" / "00001.m2ts")
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 4199.5)])
+    expected = ["-playlist", "12", "-i", f"bluray:{root}"]
     commands: list[list[str]] = []
 
     def fake_run(command, **_kwargs):
         commands.append(list(command))
-        if "format=duration" in command:
-            return subprocess.CompletedProcess(command, 0, json.dumps({"format": {"duration": "10"}}), "")
         if command[0] == "ffprobe":
             payload = {"streams": [{"codec_name": "ac3", "channels": 2, "channel_layout": "stereo",
                                     "sample_rate": "48000"}],
@@ -792,13 +735,13 @@ def test_sync_analyses_read_the_clip_of_a_covering_playlist(tmp_path: Path, monk
     scanner = AudioSyncScanner("ffmpeg", "ffprobe")
     monkeypatch.setattr(scanner, "_run", fake_run)
     track = AudioSyncTrack(playlist, 1)
-    assert scanner.duration(track) == 10.0
+    assert scanner.duration(track) == pytest.approx(4199.5)  # MPLS, sans sonde
     assert scanner.channel_layout(track) == (2, "stereo")
-    scanner.samples(track, 8.0, 2.0)
+    scanner.samples(track, 3000.0, 2.0)
     scanner.envelope(track)
     scanner.envelope_mixes(track, None, (None, None))
-    scanner.pitch_samples(track, 8.0, 2.0)
-    scanner.black_transitions(track, 8.0, 2.0)
+    scanner.pitch_samples(track, 3000.0, 2.0)
+    scanner.black_transitions(track, 3000.0, 2.0)
 
     subtitles = SubtitleSyncScanner("ffmpeg")
     monkeypatch.setattr(subtitles, "_run", lambda command, **_kw: (
@@ -821,41 +764,48 @@ def test_sync_analyses_read_the_clip_of_a_covering_playlist(tmp_path: Path, monk
     assert sync_ops.detect_stream_kind("ffprobe", playlist, "0:11", default="audio") == "subtitle"
     assert commands[-1][commands[-1].index("-select_streams") + 1] == "11"
 
-    assert len(commands) == 10
+    assert len(commands) == 9
     for command in commands:
-        assert str(playlist) not in command and not any("bluray:" in part for part in command), command
-        assert clip in command, command
+        assert str(playlist) not in command, command
+        position = command.index("-playlist")
+        assert command[position:position + 4] == expected, command
 
 
-@pytest.mark.parametrize(("packets", "eligible"), [
-    ([(0x1011, 180_000), (0x1100, 180_000), (0x1200, 500_000), (0x1100, 1_079_000)], True),
-    ([(0x1100, 179_000), (0x1011, 180_000)], False),           # préambule audio avant IN : écarté par libbluray
-    ([(0x1011, 180_000), (0x1100, 180_000), (0x1100, 1_081_000)], False),  # audio après OUT
-    ([(0x1011, 180_000), (0x1100, 180_000), (0x1200, 1_080_000)], False),  # PG à OUT (écarté par libbluray)
-    ([(0x1011, 180_000), (0x1100, 180_000), (0x1100, 1_080_000)], True),   # audio à OUT : livré
-    ([(0x1011, 180_000), (0x1100, 180_000), (0x1015, 1_200_000)], True),   # EL : hors filtre de libbluray
-])
-def test_whole_clip_requires_every_filtered_pes_within_in_out(tmp_path: Path, packets, eligible) -> None:
-    from core.bluray import whole_clip_of_playlist
-
-    playlist = _covering_disc(tmp_path, packets=packets)
-    assert (whole_clip_of_playlist(playlist) is not None) is eligible
-
-
-def test_detect_stream_kind_keeps_the_selector_case_and_reports_an_unsupported_playlist(tmp_path, monkeypatch):
+def test_sync_analyses_refuse_a_multi_segment_playlist_explicitly(tmp_path: Path) -> None:
     from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST
+    from core.service.ops.sync import detect_stream_kind
+    from core.workflows.audio_sync import AudioSyncError, AudioSyncTrack
+    from core.workflows.audio_sync_scan import AudioSyncScanner
+    from core.workflows.subtitle_sync_scan import SubtitleSyncError, SubtitleSyncScanner
+    from core.workflows.sync_waveform import WaveformError, track_peaks
+
+    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=12)  # deux PlayItems
+    message = UNSUPPORTED_ANALYSIS_PLAYLIST[:30]
+    with pytest.raises(AudioSyncError, match=message):
+        AudioSyncScanner().duration(AudioSyncTrack(playlist, 1))
+    with pytest.raises(AudioSyncError, match=message):
+        AudioSyncScanner().samples(AudioSyncTrack(playlist, 1), 10.0, 2.0)
+    with pytest.raises(WaveformError, match=message):
+        track_peaks("ffmpeg", playlist, 1, start_s=0.0, duration_s=1.0)
+    with pytest.raises(SubtitleSyncError, match=message):
+        SubtitleSyncScanner().extract_cues(playlist, 3)
+    with pytest.raises(ValueError, match=message):
+        detect_stream_kind("ffprobe", playlist, "0:a:0", default="audio")  # avant le raccourci de type
+
+
+def test_detect_stream_kind_keeps_the_selector_case_and_only_shortcuts_type_prefixes(tmp_path, monkeypatch) -> None:
     from core.service.ops import sync as sync_ops
 
     seen: list[list[str]] = []
 
     def fake_probe(command, **_kwargs):
         seen.append(list(command))
-        return SimpleNamespace(stdout=json.dumps({"streams": [{"codec_type": "video"}]}))
+        return SimpleNamespace(stdout=json.dumps({"streams": [{"codec_type": "audio"}]}))
 
     monkeypatch.setattr(sync_ops, "run_probe", fake_probe)
     movie = tmp_path / "film.mkv"
-    assert sync_ops.detect_stream_kind("ffprobe", movie, "m:title:ReferenceTrack", default="audio") == "video"
-    assert seen[-1][seen[-1].index("-select_streams") + 1] == "m:title:ReferenceTrack"
-    partial = _covering_disc(tmp_path, out_shift=-1)
-    with pytest.raises(ValueError, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
-        sync_ops.detect_stream_kind("ffprobe", partial, "0:1", default="audio")
+    assert sync_ops.detect_stream_kind("ffprobe", movie, "0:m:title:Stereo", default="video") == "audio"
+    assert seen[-1][seen[-1].index("-select_streams") + 1] == "m:title:Stereo"
+    assert sync_ops.detect_stream_kind("ffprobe", movie, "0:s:1", default="audio") == "subtitle"
+    assert sync_ops.detect_stream_kind("ffprobe", movie, "V:0", default="audio") == "video"
+    assert len(seen) == 1

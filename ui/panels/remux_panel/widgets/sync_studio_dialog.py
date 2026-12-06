@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.bluray import analysis_source
+from core.bluray import analysis_input_args, analysis_title
 from core.i18n import translate_text
 from core.subprocess_utils import subprocess_text_kwargs, subprocess_windows_no_window_kwargs
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
@@ -1388,7 +1388,7 @@ class SyncStudioDialog(QDialog):
                 # Playlist Blu-ray non analysable : motif affiché (« Aperçu non disponible : … »).
                 for source in (self.target_source_path, self.reference_source_path):
                     if source is not None:
-                        analysis_source(source)
+                        analysis_title(source)
                 is_tgt_sub = self.target_entry.is_subtitle
                 is_ref_sub = self.reference_entry is not None and self.reference_entry.is_subtitle
 
@@ -1691,8 +1691,7 @@ class SyncStudioDialog(QDialog):
                         "error",
                         "-ss",
                         str(max(0.0, start_s)),
-                        "-i",
-                        str(analysis_source(audio_source)),
+                        *analysis_input_args(audio_source),
                         "-map",
                         f"0:{audio_stream}?",
                         "-t",
@@ -1717,8 +1716,7 @@ class SyncStudioDialog(QDialog):
                         # Origine du conteneur ramenée à 0 : sinon le filtre d'origine comble de silence tout ce qui
                         # précède le départ de la source (M2TS à 600 s : extrait entièrement muet).
                         "-start_at_zero",
-                        "-i",
-                        str(analysis_source(self.target_source_path)),
+                        *analysis_input_args(self.target_source_path),
                         "-filter_complex",
                         graph,
                         "-map",

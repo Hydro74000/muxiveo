@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from core.bluray import analysis_source
+from core.bluray import analysis_probe_args, analysis_title, playlist_clips
 from core.jobs.constants import EXIT_EXISTS
 from core.jobs.errors import JobError
 from core.jobs.options import call_supported
@@ -30,24 +30,19 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
     """Nature d'un flux (``audio`` / ``subtitle`` / ``video``) : extension, spécificateur, sinon ffprobe (sonde
     annulable par ``cancel_event`` : l'annulation remonte)."""
     path = Path(path)
+    # Playlist Blu-ray de plusieurs segments : ValueError remontée (motif du refus), avant tout raccourci.
+    analysis_title(path)
     if path.suffix.lower() in {".srt", ".vtt", ".ass", ".ssa"}:
         return "subtitle"
-    spec_str = str(stream_spec).lower()
-    if ":s" in spec_str or spec_str == "s":
-        return "subtitle"
-    if ":a" in spec_str or spec_str == "a":
-        return "audio"
-    if ":v" in spec_str or spec_str == "v":
-        return "video"
-    # Playlist Blu-ray : son clip (``bluray:`` lu en chemin brut échoue) ; playlist non analysable : ValueError
-    # remontée (motif du refus), jamais réduite au type par défaut.
-    source = analysis_source(path)
+    raw_spec = str(stream_spec).strip()
+    # `-select_streams` attend « 11 » ou « a:1 », pas le « 0:11 » de `-map` ; casse conservée (m:title:…).
+    selector = raw_spec[2:] if raw_spec.startswith("0:") else raw_spec
+    kind = {"s": "subtitle", "a": "audio", "v": "video", "V": "video"}.get(selector.split(":", 1)[0])
+    if kind is not None:  # préfixe de type seulement (« m:title:Stereo » n'est pas un sous-titre)
+        return kind
     try:
-        # `-select_streams` attend « 11 » ou « a:1 », pas le « 0:11 » de `-map` ; casse conservée (m:title:…).
-        raw_spec = str(stream_spec).strip()
-        selector = raw_spec[2:] if raw_spec.startswith("0:") else raw_spec
         cmd = [str(ffprobe), "-v", "error", "-select_streams", selector,
-               "-show_entries", "stream=codec_type", "-of", "json", str(source)]
+               "-show_entries", "stream=codec_type", "-of", "json", *analysis_probe_args(path)]
         res = run_probe(cmd, timeout=10, cancel_event=cancel_event)
         streams = json.loads(res.stdout or "{}").get("streams") or []
         output = str(streams[0].get("codec_type", "")).lower() if streams and isinstance(streams[0], dict) else ""
@@ -114,11 +109,13 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     # Playlist Blu-ray non analysable : refus explicite avant toute sonde (motif transmis tel quel).
     for source in (request.ref, request.target):
         try:
-            analysis_source(source)
+            analysis_title(source)
         except ValueError as exc:
             raise AudioSyncError(str(exc)) from exc
-    # Calibration réservée avant l'analyse : jamais sur la référence, la cible ni le document de la requête.
-    guard = guard_for(ctx, sources=(request.ref, request.target))
+    # Calibration réservée avant l'analyse : jamais sur la référence, la cible (clips d'une playlist compris) ni le
+    # document de la requête.
+    guard = guard_for(ctx, sources=(request.ref, request.target,
+                                    *playlist_clips(request.ref), *playlist_clips(request.target)))
     if request.output_json is not None:
         guard.claim(request.output_json, "calibration écrite")
     ffprobe, ffmpeg = ctx.tool("ffprobe"), ctx.tool("ffmpeg")
