@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import disk_usage
+import time
 from typing import Callable
 
 import numpy as np
@@ -18,6 +19,8 @@ import numpy as np
 from core.bluray_p7.clip import M2TS_PACKET, EligibleClip
 
 MARGIN_BYTES = 64 * 1024 * 1024
+#: Attente de l'espace rendu par les suppressions avant un refus.
+RELEASE_WAIT_S = 30.0
 #: Fenêtres échantillonnées (paquets chacune) : ≈ 96 Mio lus sur un film.
 _SAMPLES = 96
 _SAMPLE_PACKETS = 5461
@@ -124,8 +127,11 @@ def estimate(clip: EligibleClip, *, base_pid: int, enhancement_pid: int, retaine
 
 
 def require_space(work_dir: Path, needed: int, what: str) -> None:
-    """Contrôle juste-à-temps sur le volume du dossier de travail."""
-    free = disk_usage(work_dir).free
+    """Contrôle juste-à-temps sur le volume du dossier de travail ; l'espace d'un gros fichier tout juste supprimé peut
+    mettre quelques secondes à être rendu (btrfs) : attente bornée avant de refuser."""
+    deadline = time.monotonic() + RELEASE_WAIT_S
+    while (free := disk_usage(work_dir).free) < needed and time.monotonic() < deadline:
+        time.sleep(0.5)
     if free < needed:
         raise InsufficientSpace(
             f"Espace de travail insuffisant pour préparer la vidéo Dolby Vision ({what}) : "

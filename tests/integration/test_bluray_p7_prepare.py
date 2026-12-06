@@ -330,20 +330,20 @@ def test_real_pgs_sets_cut_by_libbluray_at_both_bounds(tmp_path, monkeypatch):
         prepare("refused")
 
 
-@pytest.mark.skipif(not os.environ.get("MUXIVEO_TEST_BLURAY_TRUEHD_PLAYLIST"),
-                    reason="MUXIVEO_TEST_BLURAY_TRUEHD_PLAYLIST absent")
-def test_real_shared_truehd_and_dts_hd_streams_are_covered_and_confirmed(tmp_path):
-    """Tête d'un clip réel (TrueHD + AC-3 sur un PID, DTS-HD) : chaque flux retenu seul ou avec son compagnon est
-    couvert par le relevé (PES TrueHD découpés en unités d'accès, cœur et extension DTS-HD regroupés) et écrit à
-    l'identique."""
+@pytest.mark.parametrize("variable, selections", [
+    ("MUXIVEO_TEST_BLURAY_TRUEHD_CLIP", (["truehd"], ["ac3"], ["truehd", "ac3", "dts"])),
+    ("MUXIVEO_TEST_BLURAY_EAC3_CLIP", (["eac3"],)),
+])
+def test_real_audio_streams_are_covered_and_confirmed(tmp_path, variable, selections):
+    """Tête d'un clip réel (``.m2ts``) : TrueHD découpé en unités d'accès, seul ou avec l'AC-3 du même PID, DTS-HD et
+    Dolby Digital Plus 7.1 (cœur et extension regroupés) : couverts par le relevé et écrits à l'identique."""
     from core.bluray_p7.confirm import ExpectedUnits, StreamSpec, WrittenTrack, check_coverage, check_written, \
         parse_framecrc, stream_records
     from core.bluray_p7.head import ProbedStream, pid_groups, stream_groups
 
-    playlist = Path(os.environ["MUXIVEO_TEST_BLURAY_TRUEHD_PLAYLIST"])
-    from core.bluray_p7.clip import parse_single_play_item
-
-    clip = playlist.parents[1] / "STREAM" / f"{parse_single_play_item(playlist.read_bytes()).clip_id}.m2ts"
+    if not os.environ.get(variable):
+        pytest.skip(f"{variable} absent")
+    clip = Path(os.environ[variable])
     with clip.open("rb") as handle:
         rows = np.frombuffer(bytearray(handle.read(192 * 32 * 12000)), dtype=np.uint8).reshape(-1, 192)
     pid = ((rows[:, 5].astype(np.int32) & 0x1F) << 8) | rows[:, 6]
@@ -360,10 +360,11 @@ def test_real_shared_truehd_and_dts_hd_streams_are_covered_and_confirmed(tmp_pat
     streams = {raw["index"]: ProbedStream(raw["index"], int(raw["id"], 0), raw["codec_type"], raw["codec_name"], raw)
                for raw in listed if raw["codec_type"] == "audio"}
     by_codec = {name: next(index for index, stream in streams.items() if stream.codec_name == name)
-                for name in ("truehd", "ac3", "dts")}
-    assert streams[by_codec["truehd"]].pid == streams[by_codec["ac3"]].pid
+                for name in {name for selection in selections for name in selection}}
+    if "truehd" in by_codec:
+        assert streams[by_codec["truehd"]].pid == streams[by_codec["ac3"]].pid
     groups = stream_groups(streams)
-    for rank, selection in enumerate((["truehd"], ["ac3"], ["truehd", "ac3", "dts"])):
+    for rank, selection in enumerate(selections):
         folder = tmp_path / str(rank)
         folder.mkdir()
         indexes = [by_codec[name] for name in selection]

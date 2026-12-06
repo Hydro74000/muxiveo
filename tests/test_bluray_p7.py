@@ -964,8 +964,13 @@ def test_space_estimate_counts_surveys_from_sampled_pes_and_refuses_early(tmp_pa
     assert estimate.peak == estimate.steps["réécriture"] and estimate.base > estimate.enhancement > 0
     assert estimate.surveys > 120 * 50  # PES relevés, débuts du filtre et lignes du relevé FFmpeg comptés
     monkeypatch.setattr(space, "disk_usage", lambda _path: type("U", (), {"free": estimate.peak - 1})())
+    monkeypatch.setattr(space, "RELEASE_WAIT_S", 0.0)
     with pytest.raises(space.InsufficientSpace, match="insuffisant"):
         space.require_space(tmp_path, estimate.peak, "préparation complète")
+    free = iter([0, 0, estimate.peak])  # espace rendu peu après une suppression
+    monkeypatch.setattr(space, "RELEASE_WAIT_S", 30.0)
+    monkeypatch.setattr(space, "disk_usage", lambda _path: type("U", (), {"free": next(free)})())
+    space.require_space(tmp_path, estimate.peak, "préparation complète")
 
 
 def _python(code: str) -> list[str]:

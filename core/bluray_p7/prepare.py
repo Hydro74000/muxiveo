@@ -496,6 +496,8 @@ def _prepare(
             work_dir, playlist=work_dir / "playlist.mkv", enhancement=work_dir / "enhancement.mkv",
             width=pair.width, height=pair.height, frame_rate=pair.frame_rate, dovi_tool=dovi_tool,
             run=run, cancelled=cancelled, name=name, written=written, enhancement_written=enhancement_written,
+            layer_bytes=sum(int(window["size"].astype(np.int64).sum()) for index in layers
+                            for window in _windows(records[pids[index]])),
             transform=transform, leading=leading, shift_ms=shift_ms, keep_enhancement=keep_enhancement,
             require_space=space, collect={track: oracle.feed for track, oracle in subtitles.items()},
             observers={track: _flac_observer(verifier) for track, verifier in verifiers.items()})

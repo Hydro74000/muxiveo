@@ -31,8 +31,9 @@ _CORRUPT = 0x2
 CHUNK = 1 << 20
 #: Types de segments PGS (HDMV) : composition, fenêtres, palette, objet, fin de jeu.
 PCS, WDS, PDS, ODS, END = 0x16, 0x17, 0x14, 0x15, 0x80
-#: Codecs dont un paquet peut regrouper plusieurs PES au même instant (DTS-HD : cœur et extension).
-_GROUPING = frozenset({"dts"})
+#: Codecs dont un paquet peut regrouper plusieurs PES au même instant (DTS-HD : cœur et extension ; Dolby Digital
+#: Plus 7.1 : cœur AC-3 et extension E-AC-3).
+_GROUPING = frozenset({"dts", "eac3"})
 #: Codecs dont un PES peut être découpé en plusieurs paquets, aux frontières de ses unités.
 _SPLITTING = frozenset({"ac3", "eac3", "truehd", "mlp", "dts"})
 

@@ -246,13 +246,14 @@ def assemble_p7(
     dovi_tool: str, run: Callable[[list[str], str], object], cancelled: Callable[[], bool] | None,
     name: str, written: dict[int, WrittenTrack], enhancement_written: WrittenTrack,
     transform: Callable[[MatroskaBlock], list[MatroskaBlock]] | None = None,
-    leading: Sequence[MatroskaBlock] = (), shift_ms: int = 0,
+    leading: Sequence[MatroskaBlock] = (), shift_ms: int = 0, layer_bytes: int = 0,
     keep_enhancement: bool = False, require_space: Callable[[int, str], None] | None = None,
     collect: dict[int, Callable[[MatroskaBlock], None]] | None = None,
     observers: dict[int, Callable[[MatroskaBlock], None]] | None = None,
 ) -> Path:
     """``work_dir/p7.mkv`` : BL de ``playlist.mkv`` (piste 0) remplacée par la P7, autres pistes recopiées.
 
+    ``layer_bytes`` : volume de la BL et de l'EL relevé dans la source (espace des flux annexe B).
     ``written`` / ``enhancement_written`` reçoivent les blocs lus (écriture confirmée, sans lecture de plus).
     ``shift_ms`` : avance de la passe retirée à tous les blocs ; ``transform`` / ``leading`` : contenu hors de la
     playlist retiré, fins à ``OUT``, jeux PGS repris d'avant ``IN`` (seules transformations admises). ``collect`` :
@@ -266,7 +267,8 @@ def assemble_p7(
     combined = work_dir / "combined.hevc"
     output = work_dir / "p7.mkv"
     if require_space is not None:
-        require_space(playlist.stat().st_size + enhancement.stat().st_size, "flux annexe B")
+        require_space((layer_bytes or playlist.stat().st_size + enhancement.stat().st_size) + 64 * 1024**2,
+                      "flux annexe B")
     expectation = scan_layers(
         playlist, enhancement, base_track=0, written=written, enhancement_written=enhancement_written,
         cancelled=cancelled, name=name, base_out=base, enhancement_out=enhanced, observers=observers,
@@ -276,10 +278,12 @@ def assemble_p7(
     if require_space is not None:
         require_space(base.stat().st_size + enhanced.stat().st_size + 8 * 1024**2, "flux P7")
     run(mux_command(dovi_tool, base, enhanced, combined), "Blu-ray Dolby Vision P7")
+    base_size = base.stat().st_size
     base.unlink()
     enhanced.unlink()
     if require_space is not None:
-        size = combined.stat().st_size + playlist.stat().st_size
+        # La P7 remplace la BL de ``playlist.mkv`` : seules les autres pistes s'y ajoutent.
+        size = combined.stat().st_size + max(0, playlist.stat().st_size - base_size)
         require_space(size + max(size // 100, 8 * 1024**2), "p7.mkv")
     record = DolbyVisionConfigRecord(
         profile=7, level=minimum_dovi_level(width, height, float(Fraction(frame_rate))),
