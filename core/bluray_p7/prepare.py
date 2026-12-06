@@ -1,9 +1,10 @@
 """``prepare_bluray_playlist`` : lecture unique d'une playlist Blu-ray d'un segment → ``p7.mkv`` (P7 + pistes).
 
 Éligibilité, sondage adaptatif sur la tête livrée (E2), passe unique relayée (libbluray → passe + relevé
-indépendant), confrontations (diagnostics, couverture, appariement, table EP, fin de lecture, bornes, neutralisations,
-écriture confirmée), assemblage P7, oracle PGS sur ``p7.mkv``. Aucun appelant n'est basculé dans ce lot : le chemin
-historique (``core/bluray_dovi.py``) reste celui du remux, de l'encodage, des aperçus et de l'extraction.
+indépendant), confrontations (diagnostics, couverture, appariement, table EP, fin de lecture, bornes, neutralisations
+confrontées à l'état exact du filtre de libbluray, écriture confirmée), assemblage P7, oracle PGS sur ``p7.mkv``.
+Aucun appelant n'est basculé dans ce lot : le chemin historique (``core/bluray_dovi.py``) reste celui du remux, de
+l'encodage, des aperçus et de l'extraction.
 """
 from __future__ import annotations
 
@@ -11,27 +12,34 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import shutil
+import sys
 from typing import Callable, Sequence
 
 import numpy as np
 
-from core.bluray_dovi import BluRayDolbyVision, clip_entry_points
+from core.bluray_dovi import BluRayDolbyVision
 from core.bluray_p7 import pgs
-from core.bluray_p7.assemble import assemble_p7, pgs_drop_transform, pgs_end_transform, pgs_insert_transform
-from core.bluray_p7.clip import EligibleClip, IneligiblePlaylist, M2TS_PACKET, BASE_ONLY, check_eligibility
+from core.bluray_p7.assemble import PgsEdit, assemble_p7, pgs_transform
+from core.bluray_p7.clip import BASE_ONLY, EligibleClip, IneligiblePlaylist, M2TS_PACKET, check_eligibility
 from core.bluray_p7.confirm import (
-    PassCheckError, StreamSpec, WrittenTrack, audio_gaps, check_bounds, check_coverage, check_end,
-    check_entry_points, check_layer_pairing, check_written, parse_framecrc, pass_origin, pgs_units, quantized_ms,
-    stream_records,
+    CHUNK, ExpectedUnits, PassCheckError, StreamSpec, WrittenTrack, audio_gaps, check_bounds, check_coverage,
+    check_end, check_entry_points, check_layer_pairing, check_written, convert_framecrc, load_crc, pass_origin,
+    pgs_units, quantized_ms, stream_records,
 )
-from core.bluray_p7.head import ProbedStream, probe_head, stream_groups
-from core.bluray_p7.lpcm import FlacVerifier, LpcmCheckError, compare as compare_lpcm
-from core.bluray_p7.neutralized import NeutralizationError, check_neutralized
+from core.bluray_p7.head import MAX_PROBE_BYTES, ProbedStream, pid_groups, probe_head, stream_groups
+from core.bluray_p7.lpcm import FlacVerifier, LpcmCheckError, compare as compare_lpcm, stream_bits
+from core.bluray_p7.neutralized import (
+    NeutralizationError, NeutralizationReport, check_neutralized, explained_break, filter_list,
+)
 from core.bluray_p7.passe import PassPlan, pass_command
-from core.bluray_p7.relay import Diagnostics, RelayCancelled, reader_command, relay
-from core.bluray_p7.space import estimate, require_space
-from core.bluray_p7.survey import MAX_NULL_PACKETS, NULL_PID, WINDOW, StreamSurvey, iter_pes_payloads
-from core.subprocess_utils import run_probe
+from core.bluray_p7.relay import Diagnostics, RelayAborted, RelayCancelled, cancel_event, reader_command, relay
+from core.bluray_p7.space import MARGIN_BYTES, estimate, require_space
+from core.bluray_p7.survey import (
+    COMPOSITION, MAX_NULL_PACKETS, NULL_PID, WINDOW, StreamSurvey, iter_pes_payloads, parse_pes_header,
+    write_pes_payloads,
+)
+from core.matroska.reader import MatroskaBlock, MatroskaReader
+from core.subprocess_utils import ProbeCancelledError, run_probe
 
 
 @dataclass(frozen=True)
@@ -56,26 +64,48 @@ class PreparedPlaylist:
     origin_90k: int
     in_90k: int
     out_90k: int
+    #: Référence PGS de la passe par index : PES livrés **et** neutralisés relus, dans l'ordre du clip, PTS / DTS
+    #: source (format de :func:`core.bluray_p7.survey.iter_pes_payloads`).
     pgs_references: dict[int, Path]
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
 
-def _kind(stream: ProbedStream) -> str:
-    if stream.codec_type == "video":
+@dataclass(frozen=True)
+class InventoryStream:
+    """Flux de l'inventaire d'une playlist (E2) : signature, caractérisation, départ au-delà de la borne."""
+
+    index: int
+    signature: tuple
+    characterized: bool
+    late: bool
+
+
+def _kind(stream: dict) -> str:
+    codec_type, codec = stream.get("codec_type"), stream.get("codec_name")
+    if codec_type == "video":
         return "video"
-    if stream.codec_name == "hdmv_pgs_subtitle":
+    if codec_type == "audio":
+        return "audio"
+    if codec == "hdmv_pgs_subtitle":
         return "pgs"
-    if stream.codec_type == "subtitle":
-        return "ig"
-    return "audio"
+    if codec == "hdmv_text_subtitle":
+        return "text"
+    return "other"
 
 
-def _index_map(clip: EligibleClip, ffprobe: str) -> dict[int, dict]:
+def _index_map(clip: EligibleClip, ffprobe: str, cancelled: Callable[[], bool] | None) -> dict[int, dict]:
     """Index démultiplexé → flux (PID, nature), d'après la table des programmes lue par ``bluray:``."""
-    result = run_probe([
-        ffprobe, "-v", "error", "-playlist", str(clip.playlist_id), "-probesize", "5000000",
-        "-i", f"bluray:{clip.disc_root}", "-show_entries", "stream=index,id,codec_type,codec_name", "-of", "json",
-    ], timeout=120)
+    from core.runner import TaskCancelledError
+
+    try:
+        with cancel_event(cancelled) as event:
+            result = run_probe([
+                ffprobe, "-v", "error", "-playlist", str(clip.playlist_id), "-probesize", "5000000",
+                "-i", f"bluray:{clip.disc_root}", "-show_entries", "stream=index,id,codec_type,codec_name",
+                "-of", "json",
+            ], timeout=120, cancel_event=event)
+    except ProbeCancelledError as exc:
+        raise TaskCancelledError() from exc
     if result.returncode:
         raise IneligiblePlaylist(f"Playlist Blu-ray illisible par FFprobe ; {BASE_ONLY}.")
     return {stream["index"]: stream for stream in json.loads(result.stdout or "{}").get("streams", [])
@@ -89,26 +119,86 @@ def _pid_of(stream: dict) -> int:
         return -1
 
 
+def _eligible(source: Path, ffprobe: str, cancelled: Callable[[], bool] | None) -> EligibleClip:
+    from core.runner import TaskCancelledError
+
+    try:
+        with cancel_event(cancelled) as event:
+            return check_eligibility(source, ffprobe=ffprobe, cancel_event=event)
+    except ProbeCancelledError as exc:
+        raise TaskCancelledError() from exc
+
+
+def inspect_playlist(source: Path, work_dir: Path, *, ffmpeg: str, ffprobe: str,
+                     cancelled: Callable[[], bool] | None = None) -> dict[int, InventoryStream]:
+    """Inventaire E2 : tous les flux de la playlist sondés sur la tête livrée par libbluray (signatures exigées
+    ensuite par :func:`prepare_bluray_playlist`) ; ``work_dir`` créé ici et supprimé à la fin."""
+    clip = _eligible(Path(source), ffprobe, cancelled)
+    streams = _index_map(clip, ffprobe, cancelled)
+    needed = {index: stream for index, stream in streams.items() if _kind(stream) != "other"}
+    work_dir.mkdir()
+    try:
+        require_space(work_dir, min(clip.size_bytes, MAX_PROBE_BYTES) + MARGIN_BYTES, "sondage")
+        probe = probe_head(clip, work_dir, ffmpeg=ffmpeg, ffprobe=ffprobe, needed=needed, cancelled=cancelled)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    found: dict[int, InventoryStream] = {}
+    for index in needed:
+        probed = probe.streams.get(index)
+        if probed is None:
+            continue
+        found[index] = InventoryStream(index, probed.signature, probed.characterized() and index not in probe.late,
+                                       index in probe.late)
+    return found
+
+
 def prepare_bluray_playlist(
     source: Path, pair: BluRayDolbyVision, work_dir: Path, *, retained: Sequence[int], raw_base: bool = False,
-    expected_signatures: dict[int, tuple] | None = None, ffmpeg: str, ffprobe: str, dovi_tool: str,
+    expected_signatures: dict[int, tuple], ffmpeg: str, ffprobe: str, dovi_tool: str,
     run: Callable[[list[str], str], object], cancelled: Callable[[], bool] | None = None,
     warn: Callable[[str], None] | None = None, keep_enhancement: bool = False,
 ) -> PreparedPlaylist:
     """Prépare ``work_dir/p7.mkv`` (``work_dir`` créé ici, supprimé en cas d'échec).
 
-    ``retained`` : index démultiplexés des pistes retenues (ordre des pistes de l'artefact après la vidéo) ;
-    ``raw_base`` : BL brute gardée en dernière piste (D6) ; ``expected_signatures`` : signatures relevées par
-    l'inspection, confrontées à celles des octets livrés (index ↔ signature).
+    ``retained`` : index démultiplexés des pistes retenues (ordre des pistes de l'artefact après la vidéo, et après
+    la BL brute en seconde piste si ``raw_base``, D6) ; ``expected_signatures`` : signatures de l'inventaire
+    (:func:`inspect_playlist`) pour **chaque** couche et piste retenue, confrontées à celles des octets livrés.
     """
     work_dir.mkdir()
     try:
-        return _prepare(source, pair, work_dir, retained=tuple(retained), raw_base=raw_base,
-                        expected=expected_signatures or {}, ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool,
-                        run=run, cancelled=cancelled, warn=warn, keep_enhancement=keep_enhancement)
-    except BaseException:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        try:
+            return _prepare(Path(source), pair, work_dir, retained=tuple(retained), raw_base=raw_base,
+                            expected=expected_signatures, ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool,
+                            run=run, cancelled=cancelled, warn=warn, keep_enhancement=keep_enhancement)
+        except PassCheckError as exc:
+            # D3 : tout refus de confrontation propose la base seule.
+            if "base seule" in str(exc):
+                raise
+            raise PassCheckError(f"{str(exc).rstrip('.')} ; {BASE_ONLY}.") from exc
+    except BaseException as exc:
+        failures = _remove_tree(work_dir)
+        if failures:
+            message = f"Dossier de préparation non supprimé entièrement ({len(failures)} élément(s)) : {failures[0]}"
+            if warn is not None:
+                warn(message)
+            add_note = getattr(exc, "add_note", None)
+            if add_note is not None:
+                add_note(message)
         raise
+
+
+def _remove_tree(path: Path) -> list[str]:
+    """Supprime ``path`` ; rend les échecs (jamais absorbés en silence)."""
+    failures: list[str] = []
+
+    def record(_function: object, item: str, error: object) -> None:
+        failures.append(f"{item} : {error[1] if isinstance(error, tuple) else error}")
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=record)
+    else:
+        shutil.rmtree(path, onerror=record)
+    return failures
 
 
 def _prepare(
@@ -126,264 +216,310 @@ def _prepare(
         if warn is not None:
             warn(message)
 
+    def check_cancel() -> None:
+        if cancelled is not None and cancelled():
+            raise TaskCancelledError()
+
     name = source.name
-    clip = check_eligibility(source, ffprobe=ffprobe)
-    streams = _index_map(clip, ffprobe)
+    layers = (pair.base_index, pair.enhancement_index)
+    if len(set(retained)) != len(retained):
+        raise PassCheckError(f"Pistes retenues en double ({name}) : une piste ne se retient qu'une fois.")
+    if set(retained) & set(layers):
+        raise PassCheckError(
+            f"Couche Dolby Vision retenue comme piste ({name}) : la P7 contient la BL et l'EL (BL seule : "
+            "option « BL brute en seconde piste »).")
+    clip = _eligible(source, ffprobe, cancelled)
+    if pair.base_pid != 0x1011:
+        raise PassCheckError(f"Dolby Vision Blu-ray : couche de base hors du PID vidéo principal ({name}) ; "
+                             f"{BASE_ONLY}.")
+    streams = _index_map(clip, ffprobe, cancelled)
     if (_pid_of(streams.get(pair.base_index, {})) != pair.base_pid
             or _pid_of(streams.get(pair.enhancement_index, {})) != pair.enhancement_pid):
         raise PassCheckError(f"Dolby Vision Blu-ray : index des couches différents de l'inspection ({name}) ; "
                              f"{BASE_ONLY}.")
-    needed = {pair.base_pid: "video", pair.enhancement_pid: "video"}
-    for index in retained:
+    kinds: dict[int, str] = {}
+    for index in (*layers, *retained):
         listed = streams.get(index)
         if listed is None:
             raise PassCheckError(f"Piste {index} absente de la playlist Blu-ray ({name}).")
-        needed[_pid_of(listed)] = "video" if listed.get("codec_type") == "video" else "other"
-    probe = probe_head(clip, work_dir, ffmpeg=ffmpeg, ffprobe=ffprobe, needed=needed, cancelled=cancelled)
+        kinds[index] = _kind(listed)
+        if kinds[index] == "other" or (index in retained and kinds[index] == "video"):
+            raise PassCheckError(f"Piste {index} ({listed.get('codec_name')}) non prise en charge par la lecture "
+                                 f"unique ({name}) ; retirez la piste ou {BASE_ONLY}.")
+    require_space(work_dir, min(clip.size_bytes, MAX_PROBE_BYTES) + MARGIN_BYTES, "sondage")
+    probe = probe_head(clip, work_dir, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                       needed={index: streams[index] for index in (*layers, *retained)}, cancelled=cancelled)
+    groups = stream_groups(probe.streams)
     signatures: dict[int, tuple] = {}
     flac: set[int] = set()
     readable: dict[int, ReadableCodec] = {}
-    for index in (pair.base_index, pair.enhancement_index, *retained):
+    for index in (*layers, *retained):
         probed = probe.streams.get(index)
-        if probed is None or probed.pid != _pid_of(streams.get(index, {})):
+        if probed is None or probed.pid != _pid_of(streams[index]):
             raise PassCheckError(f"Index {index} : flux différent entre l'inspection et les octets livrés ({name}) ; "
                                  f"{BASE_ONLY}.")
-        stream = probed
-        signatures[index] = stream.signature
-        if index in expected and tuple(expected[index]) != stream.signature:
+        signatures[index] = probed.signature
+        if index not in expected:
+            raise PassCheckError(f"Index {index} : signature d'inventaire absente ({name}) ; {BASE_ONLY}.")
+        if tuple(expected[index]) != probed.signature:
             raise PassCheckError(f"Index {index} : signature différente entre l'inspection et la passe ({name}) ; "
                                  f"{BASE_ONLY}.")
-        if index in retained and (index in probe.late or not stream.characterized()):
+        if index in probe.late or not probed.characterized():
+            if index in layers:
+                raise PassCheckError(f"Couche Dolby Vision non caractérisée par le sondage ({name}) ; {BASE_ONLY}.")
             raise PassCheckError(
-                f"Piste {index} ({stream.codec_name}) non caractérisée : départ trop tardif pour une passe unique "
-                f"({name}) ; retirez la piste ou {BASE_ONLY}.")
-        if stream.codec_name == "pcm_bluray":
-            bits = int(stream.raw.get("bits_per_raw_sample") or 0)
+                f"Piste {index} ({probed.codec_name}) non caractérisée (aucun contenu présenté avant la borne : piste "
+                f"vide ou départ tardif) ({name}) ; retirez la piste ou {BASE_ONLY}.")
+        if probed.codec_name == "pcm_bluray":
+            bits = stream_bits(probed.raw)
             if bits not in (16, 24):
                 raise PassCheckError(f"Piste {index} : LPCM {bits} bits non convertible sans perte ({name}) ; "
-                                     "retirez la piste.")
+                                     f"retirez la piste ou {BASE_ONLY}.")
             flac.add(index)
-            readable[index] = ReadableCodec("flac", bits, int(stream.raw.get("channels") or 0), stream.signature)
-    groups = stream_groups(probe.streams)
-    kinds = {index: _kind(probe.streams[index]) for index in (pair.base_index, pair.enhancement_index, *retained)}
+            readable[index] = ReadableCodec("flac", bits, int(probed.raw.get("channels") or 0), probed.signature)
+    pids = {index: probe.streams[index].pid for index in (*layers, *retained)}
     pgs_indexes = [index for index in retained if kinds[index] == "pgs"]
+    pgs_pids = {pids[index] for index in pgs_indexes}
+    filtered = filter_list(clip.stn_counts[0], clip.stn_counts[1], clip.stn_counts[2], clip.stn_counts[3])
     estimate_ = estimate(
         clip, base_pid=pair.base_pid, enhancement_pid=pair.enhancement_pid,
-        retained_pids={probe.streams[index].pid for index in retained}, raw_base=raw_base,
-        pgs_pids={probe.streams[index].pid for index in pgs_indexes}, keep_enhancement=keep_enhancement,
-        cancelled=cancelled)
+        retained_pids={pids[index] for index in retained}, raw_base=raw_base, pgs_pids=pgs_pids,
+        audio_pids={pids[index] for index in retained if kinds[index] == "audio"}, filter_pids=set(filtered),
+        keep_enhancement=keep_enhancement, cancelled=cancelled)
     require_space(work_dir, estimate_.peak, "préparation complète")
 
     # -- passe unique ---------------------------------------------------------------------------------------
     plan = PassPlan(pair.base_index, pair.enhancement_index, retained, raw_base, frozenset(flac),
                     probe.probesize, probe.analyzeduration_us)
-    pid_groups: dict[int, dict[int, int]] = {}
-    for index, (group, extensions) in groups.items():
-        if extensions is not None and index in kinds:
-            for extension in extensions:
-                pid_groups.setdefault(probe.streams[index].pid, {})[extension] = group
-    survey_pids = {probe.streams[index].pid: ("video" if kinds[index] == "video" else kinds[index])
-                   for index in plan.survey_streams}
-    survey = StreamSurvey(work_dir, survey_pids,
-                          payload_pids={probe.streams[index].pid for index in pgs_indexes}, groups=pid_groups,
-                          lpcm_pids={probe.streams[index].pid for index in flac})
+    codecs: dict[int, dict[int, str]] = {}
+    for index in retained:
+        codecs.setdefault(pids[index], {})[groups[index][0]] = probe.streams[index].codec_name
+    survey = StreamSurvey(
+        work_dir, {pids[index]: kinds[index] for index in plan.survey_streams}, payload_pids=pgs_pids,
+        groups=pid_groups(groups, pids), lpcm_pids={pids[index] for index in flac}, codecs=codecs,
+        filter_pids=frozenset(filtered))
     command = pass_command(ffmpeg, plan, work_dir, timestamp_args=matroska_output_args(ffmpeg, work_dir / "x.mkv"))
+
+    def abort() -> str | None:
+        if survey.null_count > MAX_NULL_PACKETS:
+            return (f"Clip {clip.m2ts.name} riche en bourrage : neutralisations non vérifiables ({name}) ; "
+                    f"{BASE_ONLY}.")
+        return None
+
     try:
-        result = relay(reader_command(ffmpeg, clip), command, survey, cancelled=cancelled)
+        result = relay(reader_command(ffmpeg, clip), command, survey, cancelled=cancelled, abort=abort)
     except RelayCancelled as exc:
         raise TaskCancelledError() from exc
+    except RelayAborted as exc:
+        raise PassCheckError(str(exc)) from exc
+    except LpcmCheckError as exc:
+        raise PassCheckError(f"LPCM de la source illisible ({name}) : {exc} ; retirez la piste ou {BASE_ONLY}.") \
+            from exc
+    if result.pass_left_early:
+        raise PassCheckError(f"Passe arrêtée avant la fin de la lecture ({name}) : "
+                             f"{result.passe.tail[-1] if result.passe.tail else 'code ' + str(result.pass_code)} ; "
+                             f"{BASE_ONLY}.")
     if result.reader_code or result.pass_code:
         tail = (result.passe.tail or result.reader.tail)
         raise PassCheckError(f"Lecture unique de la playlist Blu-ray en échec ({name}) : "
-                             f"{tail[-1] if tail else 'code ' + str(result.pass_code or result.reader_code)}")
+                             f"{tail[-1] if tail else 'code ' + str(result.pass_code or result.reader_code)} ; "
+                             f"{BASE_ONLY}.")
     if result.delivered_bytes != clip.size_bytes:
         raise PassCheckError(
             f"Lecture de la playlist incomplète ({name}) : {result.delivered_bytes} octets livrés pour "
             f"{clip.size_bytes} ; {BASE_ONLY}.")
     if survey.encrypted_units or survey.sync_losses:
         raise PassCheckError(f"Clip {clip.m2ts.name} chiffré ou désynchronisé pendant la lecture ; {BASE_ONLY}.")
-    if survey.null_count > MAX_NULL_PACKETS:
-        raise PassCheckError(f"Clip {clip.m2ts.name} riche en bourrage : neutralisations non vérifiables ; "
-                             f"{BASE_ONLY}.")
-    nulls = survey.null_positions()
-    layers = {pair.base_pid, pair.enhancement_pid}
+    check_cancel()
+    crc_paths = convert_framecrc(work_dir / "releve.crc", work_dir)
+    (work_dir / "releve.crc").unlink()
+    crc = {index: load_crc(path) for index, path in crc_paths.items()}
     records = {pid: survey.pids[pid].records() for pid in survey.pids}
+    base_packets = crc.get(0, np.zeros(0))
+    origin = pass_origin(records[pair.base_pid], base_packets)
     try:
         neutralized = check_neutralized(
-            clip.m2ts, nulls, layers=layers,
-            delivered_starts={pid: found["spn"].astype(np.int64) for pid, found in records.items()},
-            in_90k=clip.in_90k, out_90k=clip.out_90k,
-            keep_payload={probe.streams[index].pid for index in pgs_indexes}, cancelled=cancelled)
+            clip.m2ts, survey.null_positions(), layers={pair.base_pid, pair.enhancement_pid}, filtered=filtered,
+            delivered=survey.pusi_log(), in_90k=clip.in_90k, out_90k=clip.out_90k, keep_payload=pgs_pids,
+            cancelled=cancelled)
     except NeutralizationError as exc:
         raise PassCheckError(f"Lecture de la playlist ({name}) : {exc} ; {BASE_ONLY}.") from exc
-    _check_fingerprints(clip, survey, nulls)
-    incomplete = _incomplete_sets(neutralized, {probe.streams[index].pid for index in pgs_indexes})
-    _check_diagnostics(result.passe, result.reader, probe.streams, plan, incomplete=incomplete, name=name, note=note)
-    for pid, found in survey.pids.items():
-        if found.continuity_errors and pid not in incomplete:
-            raise PassCheckError(f"Perte de transport sur le PID 0x{pid:04x} (paquet {found.continuity_errors[0]}) "
-                                 f"({name}).")
-        if found.transport_errors:
-            raise PassCheckError(f"Erreur de transport sur le PID 0x{pid:04x} ({name}).")
-
-    # -- confrontations ------------------------------------------------------------------------------------
-    crc = parse_framecrc(work_dir / "releve.crc")
-    specs = [StreamSpec(rank, probe.streams[index].pid, groups[index][0], kinds[index], groups[index][1],
-                        label=f"piste {index} ({probe.streams[index].codec_name})")
+    _check_fingerprints(clip, survey, survey.null_positions())
+    specs = [StreamSpec(rank, pids[index], groups[index][0], kinds[index], groups[index][1],
+                        label=f"piste {index} ({probe.streams[index].codec_name})",
+                        codec=probe.streams[index].codec_name)
              for rank, index in enumerate(plan.survey_streams)]
     by_index = dict(zip(plan.survey_streams, specs))
+    admitted = _admitted_breaks(survey, neutralized, pgs_pids, name)
+    playlist_ranks = {index: rank for rank, index in enumerate(plan.playlist_streams)}
+    _check_diagnostics(result.passe, result.reader, plan, admitted=admitted,
+                       pgs_with_orphans={index for index in pgs_indexes
+                                         if any(pid == pids[index] for pid, _expected, _got in admitted)},
+                       playlist_ranks=playlist_ranks, survey_ranks={index: spec.crc_index for index, spec in
+                                                                    by_index.items()},
+                       pass_pids=set(pids.values()), name=name, note=note)
+
+    # -- confrontations ------------------------------------------------------------------------------------
     base_spec, enhancement_spec = by_index[pair.base_index], by_index[pair.enhancement_index]
-    base_records = records[pair.base_pid]
-    origin = pass_origin(base_records, crc.get(0, np.zeros(0)))
-    frame_90k = 90000 / float(eval_rate(pair.frame_rate))
-    stream_recs = {}
+    frame_90k = 90000 / eval_rate(pair.frame_rate)
+    stream_recs: dict[int, np.ndarray] = {}
     for spec in specs:
+        check_cancel()
         packets = crc.get(spec.crc_index)
         if packets is None:
             raise PassCheckError(f"{spec.name} absente du relevé de la passe ({name}).")
-        stream_recs[spec.crc_index] = stream_records(records[spec.pid], spec)
-        check_coverage(spec, stream_recs[spec.crc_index], packets, origin)
+        stream_recs[spec.crc_index], ranks = stream_records(records[spec.pid], spec)
+        check_coverage(spec, stream_recs[spec.crc_index], packets, origin, ranks=ranks,
+                       units_path=survey.pids[spec.pid].units_path)
     check_layer_pairing(stream_recs[base_spec.crc_index], stream_recs[enhancement_spec.crc_index],
                         crc[base_spec.crc_index], crc[enhancement_spec.crc_index])
-    check_entry_points(base_records, ((round(seconds * 90000), spn) for seconds, spn
-                                      in clip_entry_points(clip.clpi, pair.base_pid)),
-                       in_90k=clip.in_90k, frame_90k=frame_90k)
-    check_end(base_records, out_90k=clip.out_90k, frame_90k=frame_90k)
-    segment_types: dict[int, np.ndarray] = {}
-    for index in pgs_indexes:
+    check_entry_points(records[pair.base_pid], clip.entry_points, in_90k=clip.in_90k, frame_90k=frame_90k)
+    check_end(records[pair.base_pid], out_90k=clip.out_90k, frame_90k=frame_90k)
+    for index in plan.survey_streams:
         spec = by_index[index]
-        payloads = [payload for _spn, _pts, _dts, payload in iter_pes_payloads(work_dir / f"pes-{spec.pid:04x}.bin")]
-        segment_types[index] = np.array([payload[0] if payload else -1 for payload in payloads], dtype=np.int16)
-    for index in retained:
-        spec = by_index[index]
-        check_bounds(spec, stream_recs[spec.crc_index], in_90k=clip.in_90k, out_90k=clip.out_90k,
-                     frame_90k=frame_90k, segment_types=segment_types.get(index))
+        check_bounds(spec, stream_recs[spec.crc_index], in_90k=clip.in_90k, out_90k=clip.out_90k, frame_90k=frame_90k)
         if spec.kind == "audio":
-            gaps = audio_gaps(crc[spec.crc_index], origin)
-            if gaps and index in flac:
+            gaps, total = audio_gaps(crc[spec.crc_index], origin)
+            if total and index in flac:
                 # FLAC recollerait les échantillons de part et d'autre du trou : placement perdu.
                 raise PassCheckError(f"{spec.name} : LPCM discontinu, conversion FLAC impossible sans déplacer le son "
-                                     f"({name}) ; retirez la piste.")
+                                     f"({name}) ; retirez la piste ou {BASE_ONLY}.")
             for instant, gap in gaps[:5]:
                 note(f"Source discontinue : {spec.name}, trou de {gap / 90:.1f} ms à {instant / 90000:.3f} s.")
+            if total > 5:
+                note(f"Source discontinue : {spec.name}, {total} trous au total.")
+    _check_flac_signatures(work_dir / "playlist.mkv", ffprobe, flac, playlist_ranks, probe.streams, cancelled, name)
+
+    # -- références et transformations PGS ----------------------------------------------------------------
+    edits: list[PgsEdit] = []
+    expected_pgs: dict[int, list[pgs.Change]] = {}
+    pgs_units_by_index: dict[int, tuple[list[tuple[int, int]], set[int]]] = {}
+    inserted_payloads: dict[int, bytes] = {}
+    references: dict[int, Path] = {}
+    for index in pgs_indexes:
+        check_cancel()
+        spec = by_index[index]
+        track = playlist_ranks[index] + 1
+        delivered = list(iter_pes_payloads(work_dir / f"pes-{spec.pid:04x}.bin"))
+        types = np.array([payload[0] if payload else -1 for _spn, _pts, _dts, payload in delivered], dtype=np.int16)
+        units, orphans = pgs_units(types)
+        pgs_units_by_index[index] = (units, orphans)
+        cut = neutralized.by_pid(spec.pid)
+        _require_attributed_orphans(units, orphans, delivered, cut, spec.name)
+        reference_path = work_dir / f"pgs-{spec.pid:04x}.ref"
+        reference_entries = _reference_entries(delivered, cut)
+        write_pes_payloads(reference_path, reference_entries)
+        references[index] = reference_path
+        try:
+            sets = _display_sets(reference_entries)
+            chronology = pgs.chronology(sets, end=clip.out_90k, start=clip.in_90k)
+            inherited = pgs.inherited_set(sets, clip.in_90k)
+        except pgs.PgsDecodeError as exc:
+            raise PassCheckError(f"{spec.name} : {exc} ; retirez la piste ou {BASE_ONLY} ({name}).") from exc
+        expected_pgs[index] = _in_artifact_frame(chronology, origin)
+        insert: tuple[int, bytes] | None = None
+        if inherited is not None:
+            # Affichage hérité d'avant IN (PCS neutralisé) : jeu autonome réinséré au point de réinsertion.
+            point = max(clip.in_90k, origin)
+            insert = (int(quantized_ms(np.array([point - origin]))[0]) * 1_000_000, b"".join(inherited[1]))
+            inserted_payloads[track] = insert[1]
+        complete = [rank for rank in range(len(units)) if rank not in orphans]
+        delivered_sets = [(int(delivered[units[rank][0]][1]),
+                           [segment for item in delivered[units[rank][0]:units[rank][1] + 1]
+                            for segment in pgs.split_segments(item[3])]) for rank in complete]
+        try:
+            shown = pgs.chronology([*([(max(clip.in_90k, origin), inherited[1])] if inherited else []),
+                                    *delivered_sets])
+        except pgs.PgsDecodeError as exc:
+            raise PassCheckError(f"{spec.name} : sous-titres livrés non décodables sans l'état antérieur à IN ({exc})"
+                                 f" ; retirez la piste ou {BASE_ONLY} ({name}).") from exc
+        end: tuple[int, int] | None = None
+        if shown and not shown[-1].empty:
+            end_ns = int(quantized_ms(np.array([clip.out_90k - origin]))[0]) * 1_000_000
+            if complete:
+                end = (max(complete), end_ns)
+            elif insert is not None:
+                raise PassCheckError(f"{spec.name} : affichage hérité actif jusqu'à OUT sans jeu livré ; retirez la "
+                                     f"piste ou {BASE_ONLY} ({name}).")
+        if orphans or end is not None or insert is not None:
+            edits.append(PgsEdit(track, frozenset(orphans), end, insert))
+    transform = pgs_transform(edits) if edits else None
 
     # -- assemblage et écriture confirmée -------------------------------------------------------------------
-    playlist_tracks = {index: rank for rank, index in enumerate(plan.playlist_streams)}
-    written = {rank + 1: WrittenTrack(kinds[index] == "video") for rank, index in enumerate(plan.playlist_streams)}
-    enhancement_written = WrittenTrack(True)
-    transforms = []
-    expected_pgs: dict[int, list[pgs.Change]] = {}
-    pgs_plans: dict[int, tuple[list[tuple[int, int]], set[int]]] = {}
-    for index in pgs_indexes:
+    written: dict[int, WrittenTrack] = {}
+    for rank, index in enumerate(plan.playlist_streams):
         spec = by_index[index]
-        track = playlist_tracks[index] + 1
-        units, orphans = pgs_units(segment_types[index])
-        pgs_plans[index] = (units, orphans)
-        pes_list = list(iter_pes_payloads(work_dir / f"pes-{spec.pid:04x}.bin"))
-        if orphans:
-            _require_attributed_orphans(units, orphans, pes_list, neutralized.by_pid(spec.pid), spec.name)
-            transforms.append(pgs_drop_transform(track, orphans))
-        reference = _pgs_reference(pes_list, neutralized.by_pid(spec.pid))
-        try:
-            chronology = pgs.chronology(reference, end=clip.out_90k, start=clip.in_90k)
-            inherited = pgs.inherited_set(reference, clip.in_90k)
-        except pgs.PgsDecodeError as exc:
-            raise PassCheckError(f"{spec.name} : {exc} ; retirez la piste ({name}).") from exc
-        if inherited is not None and inherited[0] < clip.in_90k:
-            # Affichage hérité d'avant IN (PCS neutralisé) : jeu autonome réinséré à IN (troncature).
-            transforms.append(pgs_insert_transform(track, at_relative_90k=clip.in_90k - origin,
-                                                   segments=inherited[1]))
-        expected_pgs[index] = [
-            pgs.Change(int(quantized_ms(np.array([change.time - origin]))[0]), change.image, change.forced,
-                       change.forced_flags)
-            for change in chronology
-        ]
-        segments = [pgs.split_segments(payload) for _spn, _pts, _dts, payload in pes_list]
-        complete = [unit for rank, unit in enumerate(units) if rank not in orphans]
-        try:
-            delivered = pgs.chronology(
-                (int(crc[spec.crc_index]["pts"][first]) + origin,
-                 [segment for rank in range(first, last + 1) for segment in segments[rank]])
-                for first, last in complete)
-        except pgs.PgsDecodeError as exc:
-            raise PassCheckError(f"{spec.name} : sous-titres livrés non décodables ({exc})") from exc
-        if delivered and not delivered[-1].empty:
-            last_complete = max(rank for rank in range(len(units)) if rank not in orphans)
-            transforms.append(pgs_end_transform(track, last_rank=last_complete,
-                                                out_relative_90k=clip.out_90k - origin))
-    transform = _chain(transforms) if transforms else None
+        if index in flac:
+            continue
+        expected_units: ExpectedUnits
+        if spec.kind == "pgs":
+            units, orphans = pgs_units_by_index[index]
+            expected_units = ExpectedUnits.from_packets(crc[spec.crc_index], units=units, untimed=orphans)
+        else:
+            csizes = stream_recs[spec.crc_index]["csize"] if spec.kind == "video" else None
+            expected_units = ExpectedUnits.from_packets(crc[spec.crc_index], csizes=csizes)
+        written[rank + 1] = WrittenTrack(spec.kind == "video", expected=expected_units, label=spec.name)
+    enhancement_written = WrittenTrack(True, expected=ExpectedUnits.from_packets(
+        crc[enhancement_spec.crc_index], csizes=stream_recs[enhancement_spec.crc_index]["csize"]),
+        label=enhancement_spec.name)
+    collected: dict[int, list] = {playlist_ranks[index] + 1: [] for index in pgs_indexes}
 
     def space(needed: int, what: str) -> None:
         require_space(work_dir, needed, what)
 
-    collected: dict[int, list] = {playlist_tracks[index] + 1: [] for index in pgs_indexes}
-    verifiers = _flac_verifiers(work_dir / "playlist.mkv", ffmpeg, flac, playlist_tracks, survey, probe.streams)
-    try:
-        p7 = assemble_p7(
-            work_dir, playlist=work_dir / "playlist.mkv", enhancement=work_dir / "enhancement.mkv",
-            width=pair.width, height=pair.height, frame_rate=pair.frame_rate, ffmpeg=ffmpeg, dovi_tool=dovi_tool,
-            run=run, cancelled=cancelled, name=name, written=written, enhancement_written=enhancement_written,
-            transform=transform, keep_enhancement=keep_enhancement, require_space=space, collect=collected,
-            observers={track: verifier.feed for track, verifier in verifiers.items()})
-        for index in flac:
-            track = playlist_tracks[index] + 1
-            spec = by_index[index]
-            decoded = verifiers.pop(track).finish()
-            compare_lpcm(survey.lpcm[spec.pid], decoded, label=spec.name)
-            first = int(quantized_ms(crc[spec.crc_index]["pts"][:1])[0])
-            if not written[track].timestamps or written[track].timestamps[0] // 1_000_000 != first:
-                raise PassCheckError(f"{spec.name} : FLAC placé ailleurs que le LPCM source ({name}).")
-    except LpcmCheckError as exc:
-        raise PassCheckError(f"Conversion LPCM → FLAC ({name}) : {exc} ; retirez la piste.") from exc
-    finally:
-        for verifier in verifiers.values():
-            verifier.abort()
-    for index, rank in playlist_tracks.items():
-        if index in flac:
-            continue  # contrôle décodé D8
-        spec = by_index[index]
-        written_units: list[tuple[int, int]] | None = None
-        untimed: set[int] | None = None
-        if spec.kind == "pgs":
-            written_units, untimed = pgs_plans[index]
-        check_written(spec, crc[spec.crc_index], written[rank + 1], survey.pids[spec.pid].digest(spec.group),
-                      units=written_units, untimed=untimed)
-    if raw_base:
-        check_written(base_spec, crc[base_spec.crc_index], written[len(plan.playlist_streams)],
-                      survey.pids[pair.base_pid].digest())
-    check_written(enhancement_spec, crc[enhancement_spec.crc_index], enhancement_written,
-                  survey.pids[pair.enhancement_pid].digest())
-    _check_pgs_output(collected, {playlist_tracks[index] + 1: expected for index, expected in expected_pgs.items()},
-                      name)
-    for leftover in ("playlist.mkv", "releve.crc", *(path.name for path in work_dir.glob("survey-*.bin"))):
-        (work_dir / leftover).unlink(missing_ok=True)
-    return PreparedPlaylist(
-        path=p7, tracks={index: rank for index, rank in playlist_tracks.items() if index in retained},
-        raw_base_track=len(plan.playlist_streams) - 1 if raw_base else None, signatures=signatures,
-        readable=readable, origin_90k=origin, in_90k=clip.in_90k, out_90k=clip.out_90k,
-        pgs_references={index: work_dir / f"pes-{by_index[index].pid:04x}.bin" for index in pgs_indexes},
-        warnings=tuple(warnings))
-
-
-def _flac_verifiers(playlist: Path, ffmpeg: str, flac: set[int], tracks: dict[int, int], survey: StreamSurvey,
-                    streams: dict[int, ProbedStream]) -> dict[int, FlacVerifier]:
-    """Un décodeur FLAC par piste convertie (D8), nourri pendant la lecture au rang de ``playlist.mkv``."""
-    if not flac:
-        return {}
-    from core.matroska.reader import MatroskaReader
-
-    by_number = {track.number: track for track in MatroskaReader(playlist).tracks()}
     verifiers: dict[int, FlacVerifier] = {}
     try:
         for index in sorted(flac):
-            track = tracks[index] + 1
-            channels = int(streams[index].raw.get("channels") or 0)
-            verifiers[track] = FlacVerifier(ffmpeg, by_number[track].codec_private, channels)
-    except BaseException:
+            spec = by_index[index]
+            reference = survey.lpcm[spec.pid]
+            track = playlist_ranks[index] + 1
+            first = int(stream_recs[spec.crc_index]["pts"][0]) - origin
+            codec_private = next(entry for entry in MatroskaReader(work_dir / "playlist.mkv").tracks()
+                                 if entry.number == track).codec_private
+            verifiers[track] = FlacVerifier(ffmpeg, codec_private, channels=reference.channels, rate=reference.rate,
+                                            bits=reference.bits, first_90k=first, label=spec.name)
+        p7 = assemble_p7(
+            work_dir, playlist=work_dir / "playlist.mkv", enhancement=work_dir / "enhancement.mkv",
+            width=pair.width, height=pair.height, frame_rate=pair.frame_rate, dovi_tool=dovi_tool,
+            run=run, cancelled=cancelled, name=name, written=written, enhancement_written=enhancement_written,
+            transform=transform, keep_enhancement=keep_enhancement, require_space=space, collect=collected,
+            observers={track: _flac_observer(verifier) for track, verifier in verifiers.items()})
+        for index in sorted(flac):
+            spec = by_index[index]
+            decoded = verifiers.pop(playlist_ranks[index] + 1).finish()
+            compare_lpcm(survey.lpcm[spec.pid], decoded, label=spec.name)
+    except LpcmCheckError as exc:
+        raise PassCheckError(f"Conversion LPCM → FLAC ({name}) : {exc} ; retirez la piste ou {BASE_ONLY}.") from exc
+    finally:
         for verifier in verifiers.values():
             verifier.abort()
-        raise
-    return verifiers
+    for rank, index in enumerate(plan.playlist_streams):
+        if index in flac:
+            continue
+        spec = by_index[index]
+        source_digest = survey.pids[spec.pid].digest(spec.group)
+        check_written(spec, written[rank + 1], source_digest)
+    check_written(enhancement_spec, enhancement_written, survey.pids[pair.enhancement_pid].digest())
+    _check_pgs_output(collected, {playlist_ranks[index] + 1: wanted for index, wanted in expected_pgs.items()},
+                      inserted_payloads, references, playlist_ranks, clip.in_90k, name)
+    for leftover in ("playlist.mkv", *(path.name for path in work_dir.glob("survey-*.bin")),
+                     *(path.name for path in work_dir.glob("units-*.bin")),
+                     *(path.name for path in work_dir.glob("pes-*.bin")), "pusi.bin",
+                     *(path.name for path in crc_paths.values())):
+        (work_dir / leftover).unlink(missing_ok=True)
+    return PreparedPlaylist(
+        path=p7, tracks={index: playlist_ranks[index] for index in retained},
+        raw_base_track=1 if raw_base else None, signatures=signatures,
+        readable=readable, origin_90k=origin, in_90k=clip.in_90k, out_90k=clip.out_90k,
+        pgs_references=references, warnings=tuple(warnings))
+
+
+def _flac_observer(verifier: FlacVerifier) -> Callable[[MatroskaBlock], None]:
+    def observe(block: MatroskaBlock) -> None:
+        verifier.feed(block.payload, block.timestamp_ns if block.timestamp_ns is not None
+                      else block.timestamp_ms * 1_000_000)
+
+    return observe
 
 
 def eval_rate(rate: str) -> float:
@@ -392,73 +528,105 @@ def eval_rate(rate: str) -> float:
     return float(Fraction(rate))
 
 
-def _chain(transforms: list) -> Callable:
-    def apply(block):
-        blocks = [block]
-        for transform in transforms:
-            blocks = [result for item in blocks for result in transform(item)]
-        return blocks
-
-    return apply
-
-
-def _pgs_reference(payloads: list[tuple[int, int, int, bytes]], neutralized: list) -> list[tuple[int, list[bytes]]]:
-    """Jeux d'affichage de la référence PGS : PES livrés et PES neutralisés avant ``IN`` (état hérité), datés au PTS
-    source, dans l'ordre du clip. Les groupes orphelins (jeu dont libbluray a neutralisé le PCS à ``OUT``) sont
-    écartés : ils ne changent pas l'affichage."""
-    from core.bluray_p7.survey import parse_pes_header
-
-    stamped: list[tuple[int, int, bytes]] = []
-    for entry in neutralized:
-        if entry.side != "before":
-            continue
-        _pts, _dts, length, _extension, defect = parse_pes_header(bytes(entry.data))
-        if defect:
-            raise PassCheckError("PES PGS neutralisé illisible")
-        stamped.append((entry.spn, entry.pts, bytes(entry.data[length:])))
-    stamped.extend((spn, pts, payload) for spn, pts, _dts, payload in payloads)
-    stamped.sort(key=lambda item: item[0])
-    segments = [(pts, segment) for _spn, pts, payload in stamped for segment in pgs.split_segments(payload)]
-    sets: list[tuple[int, list[bytes]]] = []
-    current: list[bytes] | None = None
-    time = 0
-    for stamp, segment in segments:
-        if segment[0] == pgs.PCS:
-            if current is not None:
-                raise PassCheckError("Référence PGS non décodable : jeu d'affichage sans END")
-            current, time = [segment], stamp
-        elif current is None:
-            continue  # segment orphelin : contrôlé par _require_attributed_orphans
+def _in_artifact_frame(changes: list[pgs.Change], origin: int) -> list[pgs.Change]:
+    """Chronologie attendue ramenée au repère de ``p7.mkv`` : instants quantifiés à la ms, coupés à 0 (une
+    présentation qui chevauche l'origine est visible dès 0), un seul changement par instant (le dernier)."""
+    found: list[pgs.Change] = []
+    for change in changes:
+        stamp = int(quantized_ms(np.array([max(change.time, origin) - origin]))[0])
+        moved = pgs.Change(stamp, change.image, change.forced, change.forced_flags)
+        if found and found[-1].time == stamp:
+            found[-1] = moved
         else:
-            current.append(segment)
-            if segment[0] == pgs.END:
-                sets.append((time, current))
-                current = None
-    return sets
+            found.append(moved)
+    return found
+
+
+def _check_flac_signatures(playlist: Path, ffprobe: str, flac: set[int], ranks: dict[int, int],
+                           streams: dict[int, ProbedStream], cancelled: Callable[[], bool] | None, name: str) -> None:
+    """D8 : piste FLAC de ``playlist.mkv`` de même fréquence, canaux, disposition et profondeur que le LPCM."""
+    from core.runner import TaskCancelledError
+
+    if not flac:
+        return
+    try:
+        with cancel_event(cancelled) as event:
+            result = run_probe([ffprobe, "-v", "error", "-show_streams", "-of", "json", str(playlist)], timeout=120,
+                               cancel_event=event)
+    except ProbeCancelledError as exc:
+        raise TaskCancelledError() from exc
+    listed = {stream.get("index"): stream for stream in json.loads(result.stdout or "{}").get("streams", [])}
+    for index in flac:
+        written = listed.get(ranks[index], {})
+        source = streams[index].raw
+        found = [(str(stream.get(key)) for key in ("sample_rate", "channels", "channel_layout"))
+                 for stream in (written, source)]
+        left, right = (*found[0], stream_bits(written)), (*found[1], stream_bits(source))
+        if left != right:
+            raise PassCheckError(f"Conversion LPCM → FLAC ({name}) : FLAC {left} pour {right} à la source (fréquence, "
+                                 f"canaux, disposition, profondeur) ; retirez la piste ou {BASE_ONLY}.")
+
+
+def _reference_entries(delivered: list[tuple[int, int, int, bytes]], neutralized: list
+                       ) -> list[tuple[int, int, int, bytes]]:
+    """Référence PGS : PES livrés et PES neutralisés relus (avant ``IN`` et jeux coupés à ``OUT``), dans l'ordre du
+    clip, PTS / DTS source, charges sans en-tête PES."""
+    entries = list(delivered)
+    for entry in neutralized:
+        data = bytes(entry.data)
+        pts, dts, length, _extension, defect = parse_pes_header(data)
+        if defect:
+            raise PassCheckError(f"PES PGS neutralisé illisible (paquet {entry.spn}) : {defect}")
+        entries.append((entry.spn, pts, dts, data[length:]))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _display_sets(entries: list[tuple[int, int, int, bytes]]) -> list[tuple[int, list[bytes]]]:
+    """Jeux d'affichage (instant du PCS, segments) de la référence ; toute structure incomplète est refusée."""
+    return list(pgs.group_display_sets((pts, segment) for _spn, pts, _dts, payload in entries
+                                       for segment in pgs.split_segments(payload)))
 
 
 def _require_attributed_orphans(units: list[tuple[int, int]], orphans: set[int],
-                                payloads: list[tuple[int, int, int, bytes]], neutralized: list, label: str) -> None:
-    """Groupes orphelins admis seulement s'ils suivent un PCS que libbluray a neutralisé après ``OUT`` (jeu incomplet
-    à la borne) et terminent la piste ; tout autre segment sans PCS est une perte inexpliquée."""
-    from core.bluray_p7.survey import parse_pes_header
-
-    cut = [entry.spn for entry in neutralized if entry.side == "after" and entry.data
-           and bytes(entry.data)[parse_pes_header(bytes(entry.data))[2]:][:1] == bytes([pgs.PCS])]
-    complete = [rank for rank in range(len(units)) if rank not in orphans]
+                                delivered: list[tuple[int, int, int, bytes]], neutralized: list, label: str) -> None:
+    """Groupe orphelin admis seulement s'il suit, sans PES livré entre eux, un PCS que libbluray a neutralisé après
+    une lecture (jeu coupé à ``OUT``) ; tout autre segment sans PCS est une perte inexpliquée."""
+    spns = np.array([item[0] for item in delivered], dtype=np.int64)
+    cut = sorted(entry.spn for entry in neutralized if entry.side == "after" and entry.composition)
     for rank in orphans:
-        first_spn = payloads[units[rank][0]][0]
-        if not cut or first_spn < min(cut) or (complete and max(complete) > rank):
-            raise PassCheckError(f"{label} : segments PGS sans PCS livrés hors d'un jeu coupé à OUT ; retirez la piste.")
+        first_spn = int(spns[units[rank][0]])
+        before = [spn for spn in cut if spn < first_spn]
+        if not before or np.any((spns > before[-1]) & (spns < first_spn)):
+            raise PassCheckError(f"{label} : segments PGS sans PCS livrés hors d'un jeu coupé à OUT ; retirez la "
+                                 f"piste ou {BASE_ONLY}.")
 
 
-def _incomplete_sets(neutralized, pgs_pids: set[int]) -> set[int]:
-    """PID PGS dont libbluray a neutralisé le PCS d'un jeu à une borne (segments suivants livrés sans lui)."""
-    found = set()
-    for entry in neutralized.pes:
-        if entry.pid in pgs_pids and entry.side == "after":
-            found.add(entry.pid)
-    return found
+def _admitted_breaks(survey: StreamSurvey, neutralized: NeutralizationReport, pgs_pids: set[int], name: str
+                     ) -> set[tuple[int, int, int]]:
+    """Ruptures de continuité admises : sur un PID PGS, au premier paquet livré après le PCS d'un jeu que
+    libbluray a neutralisé (jeu coupé à ``OUT``), le saut égal aux paquets neutralisés ; toute autre → refus."""
+    admitted: set[tuple[int, int, int]] = set()
+    for pid, found in survey.pids.items():
+        if found.malformed:
+            spn, defect = found.malformed[0]
+            raise PassCheckError(f"Flux PID 0x{pid:04x} malformé au paquet {spn} ({defect}) ({name}) ; {BASE_ONLY}.")
+        if found.transport_errors:
+            raise PassCheckError(f"Erreur de transport sur le PID 0x{pid:04x} (paquet {found.transport_errors[0]}) "
+                                 f"({name}) ; {BASE_ONLY}.")
+        if found.breaks_overflow:
+            raise PassCheckError(f"Pertes de transport innombrables sur le PID 0x{pid:04x} ({name}) ; {BASE_ONLY}.")
+        if not found.breaks:
+            continue
+        positions = neutralized.payload_positions(pid)
+        cuts = sorted(entry.spn for entry in neutralized.by_pid(pid) if entry.side == "after" and entry.composition)
+        for spn, previous, expected, got in found.breaks:
+            attributed = pid in pgs_pids and any(previous < cut < spn for cut in cuts)
+            if not attributed or not explained_break(positions, previous, spn, expected, got):
+                raise PassCheckError(f"Perte de transport sur le PID 0x{pid:04x} (paquet {spn}) ({name}) ; "
+                                     f"{BASE_ONLY}.")
+            admitted.add((pid, expected, got))
+    return admitted
 
 
 def _check_fingerprints(clip: EligibleClip, survey: StreamSurvey, nulls: np.ndarray) -> None:
@@ -472,7 +640,7 @@ def _check_fingerprints(clip: EligibleClip, survey: StreamSurvey, nulls: np.ndar
     for label, delivered, original, start in (("tête", survey.head, head, 0),
                                               ("queue", survey.tail, tail, size - len(survey.tail))):
         if len(delivered) != len(original):
-            raise PassCheckError(f"Empreinte de {label} du clip lu différente du fichier")
+            raise PassCheckError(f"Empreinte de {label} du clip lu différente du fichier ; {BASE_ONLY}.")
         left = bytearray(delivered)
         right = bytearray(original)
         first = start // M2TS_PACKET
@@ -486,53 +654,73 @@ def _check_fingerprints(clip: EligibleClip, survey: StreamSurvey, nulls: np.ndar
             raise PassCheckError(f"Empreinte de {label} du clip lu différente du fichier ; {BASE_ONLY}.")
 
 
-def _check_diagnostics(passe: Diagnostics, reader: Diagnostics, streams: dict[int, ProbedStream], plan: PassPlan,
-                       *, incomplete: set[int], name: str, note: Callable[[str], None]) -> None:
-    """Règles des diagnostics : correction temporelle → refus ; perte de transport sur un flux de la passe → refus
-    (seule exception : jeu PGS incomplet aux bornes) ; muxeur sur la vidéo → refus, ailleurs WARN."""
+def _check_diagnostics(passe: Diagnostics, reader: Diagnostics, plan: PassPlan, *,
+                       admitted: set[tuple[int, int, int]], pgs_with_orphans: set[int], playlist_ranks: dict[int, int],
+                       survey_ranks: dict[int, int], pass_pids: set[int], name: str,
+                       note: Callable[[str], None]) -> None:
+    """Règles des diagnostics, sur le décompte complet : correction temporelle → refus ; perte de transport sur un
+    flux de la passe (ou non attribuée) → refus, sauf rupture de continuité attribuée à un jeu PGS coupé à ``OUT`` ;
+    muxeur : horodatage absent du seul groupe orphelin de ce jeu admis, vidéo → refus, ailleurs WARN ; erreur → refus."""
     pass_indexes = set(plan.survey_streams)
-    pass_pids = {streams[index].pid for index in pass_indexes}
-    for pid, line in passe.corrections + reader.corrections:
-        if pid is None or pid in pass_pids:
+    for diagnostics in (passe, reader):
+        if (line := diagnostics.first("correction")) is not None:
             raise PassCheckError(f"Correction temporelle du démultiplexeur ({name}) : {line.strip()} ; {BASE_ONLY}.")
-    for pid, line in passe.continuity:
-        if pid in pass_pids and pid not in incomplete:
-            raise PassCheckError(f"Perte de transport ({name}) : {line.strip()} ; {BASE_ONLY}.")
-    for index, line in passe.transport:
-        if index is None or index in pass_indexes:
-            if index is not None and streams[index].pid in incomplete:
-                continue
-            raise PassCheckError(f"Perte de transport ({name}) : {line.strip()} ; {BASE_ONLY}.")
-    video_outputs = {(0, 0), (1, 0), *(((0, len(plan.playlist_streams) - 1),) if plan.raw_base else ())}
-    # Jeu PGS incomplet aux bornes : le muxeur signale l'horodatage absent du groupe orphelin (bloc retiré ensuite).
-    orphan_outputs = {rank for rank, index in enumerate(plan.playlist_streams)
-                      if index in streams and streams[index].pid in incomplete}
-    unset_allowed = False
-    for target, line in passe.muxer:
-        if target is not None and target[0] == -1 and target[1] in orphan_outputs:
-            unset_allowed = True
-            note(f"Muxeur ({name}) : {line.strip()} (jeu PGS incomplet à OUT, retiré)")
+        for key, _count, examples in diagnostics.entries("transport"):
+            # Perte sur un flux hors de la passe (flux écarté) : sans effet sur l'artefact.
+            if key is None or key in pass_indexes:
+                raise PassCheckError(f"Perte de transport ({name}) : {examples[0].strip()} ; {BASE_ONLY}.")
+        if (line := diagnostics.first("error")) is not None:
+            raise PassCheckError(f"Lecture unique en erreur ({name}) : {line.strip()} ; {BASE_ONLY}.")
+    for key, _count, examples in passe.entries("continuity"):
+        triple = tuple(key) if isinstance(key, tuple) else ()
+        if len(triple) == 3 and triple[0] in pass_pids and triple not in admitted:
+            raise PassCheckError(f"Perte de transport ({name}) : {examples[0].strip()} ; {BASE_ONLY}.")
+    video_outputs = {(0, 0), (1, 0), (2, 0), (2, 1), *(((0, 1),) if plan.raw_base else ())}
+    orphan_matroska = {playlist_ranks[index] for index in pgs_with_orphans}
+    orphan_framecrc = {survey_ranks[index] for index in pgs_with_orphans}
+    unset_allowed: set[str] = set()
+    for key, _count, examples in passe.entries("muxer"):
+        line = examples[0].strip()
+        if isinstance(key, tuple) and len(key) == 3 and key[0] == -1:
+            target = (int(key[1]), int(key[2]))
+            if target in video_outputs:
+                raise PassCheckError(f"Avertissement du muxeur sur la vidéo ({name}) : {line} ; {BASE_ONLY}.")
+            note(f"Muxeur ({name}) : {line}")
             continue
-        if target is None and unset_allowed and "did not produce proper pts" in line:
+        named = tuple(key) if isinstance(key, tuple) else (None, None, None)
+        muxer, address, stream = named[0], named[1], named[2]
+        if "Timestamps are unset" in line and stream is not None and (
+                (muxer == "matroska" and stream in orphan_matroska) or (muxer == "framecrc" and stream in
+                                                                         orphan_framecrc)):
+            unset_allowed.add(f"{muxer}@{address}")
+            note(f"Muxeur ({name}) : {line} (jeu PGS coupé à OUT, segments retirés)")
             continue
-        if target is None or target in video_outputs or target[0] in (2, -1):
-            raise PassCheckError(f"Avertissement du muxeur sur la vidéo ({name}) : {line.strip()}.")
-        note(f"Muxeur ({name}) : {line.strip()}")
-    if passe.errors or reader.errors:
-        raise PassCheckError(f"Lecture unique en erreur ({name}) : {(passe.errors + reader.errors)[0].strip()}.")
+        if "did not produce proper pts" in line and unset_allowed:
+            continue
+        raise PassCheckError(f"Avertissement du muxeur non attribuable ({name}) : {line} ; {BASE_ONLY}.")
 
 
-def _check_pgs_output(blocks: dict[int, list], expected: dict[int, list[pgs.Change]], name: str) -> None:
+def _check_pgs_output(blocks: dict[int, list], expected: dict[int, list[pgs.Change]], inserted: dict[int, bytes],
+                      references: dict[int, Path], ranks: dict[int, int], in_90k: int, name: str) -> None:
     """Oracle PGS sur ``p7.mkv`` (blocs gardés pendant sa relecture) : chronologie décodée de chaque piste =
-    chronologie attendue, à la ms."""
+    chronologie attendue, à la ms ; jeu réinséré identique octet pour octet au jeu source relu."""
+    by_track = {ranks[index] + 1: path for index, path in references.items()}
     for track, wanted in expected.items():
         try:
-            sets = [((b.timestamp_ns if b.timestamp_ns is not None else b.timestamp_ms * 1_000_000) // 1_000_000,
-                     pgs.split_segments(b.payload)) for b in blocks[track]]
+            if track in inserted:
+                sets = _display_sets(list(iter_pes_payloads(by_track[track])))
+                source_set = pgs.inherited_set(sets, in_90k)
+                if source_set is None or b"".join(source_set[1]) != inserted[track] or not any(
+                        bytes(block.payload) == b"".join(source_set[1]) for block in blocks[track][:1]):
+                    raise pgs.PgsDecodeError("jeu réinséré à IN différent du jeu source relu")
+            sets_written = [((b.timestamp_ns if b.timestamp_ns is not None else b.timestamp_ms * 1_000_000)
+                             // 1_000_000, pgs.split_segments(b.payload)) for b in blocks[track]]
             durations = [None if b.duration_ns is None else b.duration_ns // 1_000_000 for b in blocks[track]]
-            pgs.compare(wanted, pgs.chronology(sets, durations=durations), label=f"p7.mkv, piste {track}")
+            pgs.compare(wanted, pgs.chronology(sets_written, durations=durations), label=f"p7.mkv, piste {track}")
         except pgs.PgsDecodeError as exc:
-            raise PassCheckError(f"Sous-titres PGS de p7.mkv ({name}) : {exc}") from exc
+            raise PassCheckError(f"Sous-titres PGS de p7.mkv ({name}) : {exc} ; retirez la piste ou {BASE_ONLY}.") \
+                from exc
 
 
-__all__ = ["PreparedPlaylist", "ReadableCodec", "prepare_bluray_playlist", "NULL_PID", "WINDOW"]
+__all__ = ["InventoryStream", "PreparedPlaylist", "ReadableCodec", "inspect_playlist", "prepare_bluray_playlist",
+           "NULL_PID", "WINDOW", "CHUNK", "COMPOSITION"]

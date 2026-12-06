@@ -24,8 +24,8 @@ class PassPlan:
 
     @property
     def playlist_streams(self) -> tuple[int, ...]:
-        """Flux de ``playlist.mkv`` dans l'ordre de ses pistes : BL, retenus, BL brute (D6)."""
-        return (self.base_index, *self.retained, *((self.base_index,) if self.raw_base else ()))
+        """Flux de ``playlist.mkv`` dans l'ordre de ses pistes : BL, BL brute en seconde piste (D6), retenus."""
+        return (self.base_index, *((self.base_index,) if self.raw_base else ()), *self.retained)
 
     @property
     def survey_streams(self) -> tuple[int, ...]:
@@ -52,6 +52,5 @@ def pass_command(ffmpeg: str, plan: PassPlan, work_dir: Path, *, timestamp_args:
                 str(work_dir / "enhancement.mkv")]
     for index in plan.survey_streams:
         command += ["-map", f"0:{index}"]
-    command += ["-c", "copy", "-max_muxing_queue_size", "65536", "-muxing_queue_data_threshold", str(1 << 30),
-                "-f", "framecrc", str(work_dir / "releve.crc")]
+    command += ["-c", "copy", *common, "-f", "framecrc", str(work_dir / "releve.crc")]
     return command

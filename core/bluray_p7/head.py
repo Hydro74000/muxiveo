@@ -1,8 +1,10 @@
-"""Sondage adaptatif (E2) : tête des octets livrés par libbluray, jusqu'au premier PES utile de chaque flux.
+"""Sondage adaptatif (E2) : tête des octets livrés par libbluray, jusqu'au premier contenu utile de chaque flux.
 
-Le lecteur de la passe (même commande ``bluray:``) livre la tête de la playlist ; le relevé indépendant y repère le
-premier PES livré (non neutralisé) de chaque flux à caractériser ; FFprobe analyse ces mêmes octets avec un sondage
-fixé juste au-delà du plus tardif : index démultiplexés, signatures et paramètres exigés par le muxage.
+Le lecteur de la passe (même commande ``bluray:``) livre la tête de la playlist ; le relevé indépendant y repère,
+pour chaque **flux démultiplexé** à caractériser (un PID TrueHD + AC-3 en porte deux, séparés par leur extension),
+le premier PES livré utile (PGS : premier PCS, qui porte les dimensions) ; la lecture continue ensuite d'une marge
+réelle en octets et en temps, bornée en mémoire et en durée. FFprobe analyse ces mêmes octets avec un sondage
+fixé sur ce qui a été lu : index démultiplexés, signatures et paramètres exigés par le muxage.
 """
 from __future__ import annotations
 
@@ -11,18 +13,21 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 from typing import Callable
 
 from core.bluray_p7.clip import M2TS_PACKET, EligibleClip
-from core.bluray_p7.relay import reader_command, start_process
+from core.bluray_p7.relay import (
+    Diagnostics, cancel_event, close_process, drain_stderr, reader_command, start_process,
+)
 from core.bluray_p7.survey import WINDOW, StreamSurvey
-from core.subprocess_utils import kill_process_tree, run_probe
+from core.subprocess_utils import ProbeCancelledError, kill_process_tree, run_probe
 
 #: Bornes du sondage (mémoire : un sondage garde ses paquets, ≈ sa taille en RAM).
 MAX_PROBE_BYTES = 1 << 30
 MAX_PROBE_SECONDS = 120.0
 _BYTE_MARGIN = 32 * 1024 * 1024
-_TIME_MARGIN_S = 2.0
+_TIME_MARGIN_90K = 2 * 90000
 #: Extensions d'identifiant de flux d'un PID TrueHD + AC-3 (HDMV) : TrueHD 0x72, AC-3 0x76.
 TRUEHD_EXTENSION, AC3_EXTENSION = 0x72, 0x76
 
@@ -34,17 +39,19 @@ class ProbedStream:
     codec_type: str
     codec_name: str
     raw: dict
+    group: int = 0
 
     @property
     def signature(self) -> tuple:
-        """Signature de flux : PID, codec et paramètres qui fixent son muxage."""
+        """Signature de flux : PID, flux du PID (extension), codec et paramètres qui fixent son muxage."""
         raw = self.raw
         if self.codec_type == "audio":
-            return (self.pid, self.codec_name, raw.get("sample_rate"), raw.get("channels"),
+            return (self.pid, self.group, self.codec_name, raw.get("sample_rate"), raw.get("channels"),
                     raw.get("channel_layout"), raw.get("bits_per_raw_sample"))
         if self.codec_type == "video":
-            return (self.pid, self.codec_name, raw.get("width"), raw.get("height"), raw.get("r_frame_rate"))
-        return (self.pid, self.codec_name, raw.get("width"), raw.get("height"))
+            return (self.pid, self.group, self.codec_name, raw.get("width"), raw.get("height"),
+                    raw.get("r_frame_rate"))
+        return (self.pid, self.group, self.codec_name, raw.get("width"), raw.get("height"))
 
     def characterized(self) -> bool:
         """Paramètres exigés par le muxage présents (audio : fréquence, canaux, disposition ; PGS : dimensions)."""
@@ -62,7 +69,7 @@ class HeadProbe:
     streams: dict[int, ProbedStream]
     probesize: int
     analyzeduration_us: int
-    late: frozenset[int]  # index sans premier PES utile dans la borne
+    late: frozenset[int]  # index sans premier contenu utile dans la borne
 
 
 def _pid(stream: dict) -> int:
@@ -72,98 +79,147 @@ def _pid(stream: dict) -> int:
         return -1
 
 
+def stream_groups(streams: dict[int, ProbedStream] | dict[int, dict]) -> dict[int, tuple[int, frozenset[int] | None]]:
+    """Index démultiplexé → (flux du PID, extensions) : un PID qui porte TrueHD et AC-3 donne deux flux séparés par
+    leur extension (0x72 / 0x76) ; sinon un seul flux, toutes extensions (DTS-HD : cœur et extension ensemble)."""
+    by_pid: dict[int, list[tuple[int, str]]] = {}
+    for index, stream in streams.items():
+        pid = stream.pid if isinstance(stream, ProbedStream) else _pid(stream)
+        codec = stream.codec_name if isinstance(stream, ProbedStream) else str(stream.get("codec_name") or "")
+        by_pid.setdefault(pid, []).append((index, codec))
+    groups: dict[int, tuple[int, frozenset[int] | None]] = {}
+    for pid, members in by_pid.items():
+        if len(members) == 1:
+            groups[members[0][0]] = (0, None)
+            continue
+        for index, codec in members:
+            if codec == "truehd":
+                groups[index] = (0, frozenset({TRUEHD_EXTENSION}))
+            elif codec in ("ac3", "eac3"):
+                groups[index] = (1, frozenset({AC3_EXTENSION}))
+            else:
+                raise RuntimeError(f"PID 0x{pid:04x} partagé par des flux non pris en charge")
+    return groups
+
+
+def pid_groups(groups: dict[int, tuple[int, frozenset[int] | None]], pids: dict[int, int]
+               ) -> dict[int, dict[int, int]]:
+    """PID → extension → flux, pour le relevé (seuls les PID partagés)."""
+    found: dict[int, dict[int, int]] = {}
+    for index, (group, extensions) in groups.items():
+        if extensions is not None and index in pids:
+            for extension in extensions:
+                found.setdefault(pids[index], {})[extension] = group
+    return found
+
+
 def probe_head(
-    clip: EligibleClip, work_dir: Path, *, ffmpeg: str, ffprobe: str, needed: dict[int, str],
+    clip: EligibleClip, work_dir: Path, *, ffmpeg: str, ffprobe: str, needed: dict[int, dict],
     cancelled: Callable[[], bool] | None = None,
 ) -> HeadProbe:
-    """Tête livrée jusqu'au premier PES utile de chaque PID de ``needed`` (PID → nature), sondée par FFprobe.
+    """Tête livrée jusqu'au premier contenu utile de chaque flux de ``needed`` (index démultiplexé → flux de
+    l'inventaire ``bluray:`` : ``id``, ``codec_type``, ``codec_name``), puis une marge, sondée par FFprobe.
 
-    Un PID sans PES utile dans la borne reste non caractérisé (``late``) : sa décision revient à l'appelant
+    Un flux sans contenu utile dans la borne reste non caractérisé (``late``) : sa décision revient à l'appelant
     (inventaire : marqué ; préparation : refus « retirer la piste »).
     """
+    from core.runner import TaskCancelledError
+
     head = work_dir / "head.m2ts"
     survey_dir = work_dir / "head-survey"
     survey_dir.mkdir(exist_ok=True)
-    survey = StreamSurvey(survey_dir, needed)
+    groups = stream_groups(needed)
+    pids = {index: _pid(stream) for index, stream in needed.items()}
+    kinds: dict[int, str] = {}
+    for index, stream in needed.items():
+        kind = "video" if stream.get("codec_type") == "video" else (
+            "pgs" if stream.get("codec_name") == "hdmv_pgs_subtitle" else
+            "audio" if stream.get("codec_type") == "audio" else "other")
+        kinds[pids[index]] = kind
+    survey = StreamSurvey(survey_dir, kinds, groups=pid_groups(groups, pids))
+    wanted = {index: (pids[index], groups[index][0]) for index in needed}
     reader = start_process(reader_command(ffmpeg, clip), stdout=subprocess.PIPE)
-    assert reader.stdout is not None and reader.stderr is not None
-    first: dict[int, tuple[int, int]] = {}
+    diagnostics = Diagnostics()
+    drain = drain_stderr(reader, diagnostics)
+    stop = threading.Event()
+
+    def watch() -> None:
+        while not stop.wait(0.1):
+            if cancelled is not None and cancelled():
+                kill_process_tree(reader, timeout=0.2)
+                return
+
+    watcher = threading.Thread(target=watch, name="bluray-head-watch", daemon=True)
+    watcher.start()
     delivered = 0
+    found: dict[int, tuple[int, int]] = {}
+    margin_from: tuple[int, int] | None = None
+    assert reader.stdout is not None
     try:
         with head.open("wb") as target:
             pending = bytearray()
             while delivered < MAX_PROBE_BYTES:
-                if cancelled is not None and cancelled():
-                    from core.runner import TaskCancelledError
-
-                    raise TaskCancelledError()
                 chunk = reader.stdout.read(4 * 1024 * 1024)
                 if not chunk:
                     break
                 pending += chunk
-                while len(pending) >= WINDOW:
+                while len(pending) >= WINDOW and delivered < MAX_PROBE_BYTES:
                     window = bytes(pending[:WINDOW])
                     del pending[:WINDOW]
                     target.write(window)
                     survey.feed(window)
                     delivered += len(window)
-                for pid, found in survey.pids.items():
-                    if pid not in first and found.first is not None:
-                        first[pid] = found.first
-                if len(first) == len(needed):
+                for index, (pid, group) in wanted.items():
+                    first = survey.pids[pid].firsts.get(group)
+                    if index not in found and first is not None:
+                        found[index] = first
+                starts = [pts for survey_pid in survey.pids.values() for _spn, pts in survey_pid.firsts.values()]
+                latest = max((survey_pid.last_pts for survey_pid in survey.pids.values()), default=-1)
+                if starts and latest >= 0 and latest - min(starts) > MAX_PROBE_SECONDS * 90000:
                     break
-            if pending and len(first) < len(needed):
-                target.write(bytes(pending[:len(pending) - len(pending) % M2TS_PACKET]))
+                if len(found) == len(wanted):
+                    if margin_from is None:
+                        margin_from = (delivered, max(pts for _spn, pts in found.values()))
+                    if delivered - margin_from[0] >= _BYTE_MARGIN and latest - margin_from[1] >= _TIME_MARGIN_90K:
+                        break
+            if pending and delivered < MAX_PROBE_BYTES:
+                tail = bytes(pending[:len(pending) - len(pending) % M2TS_PACKET])
+                target.write(tail)
+                delivered += len(tail)
     finally:
+        stop.set()
         kill_process_tree(reader)
         reader.wait()
-        reader.stdout.close()
-        reader.stderr.close()
+        watcher.join()
+        drain.join()
+        close_process(reader)
         survey.close()
         shutil.rmtree(survey_dir, ignore_errors=True)
+    if cancelled is not None and cancelled():
+        head.unlink(missing_ok=True)
+        raise TaskCancelledError()
     try:
-        if first:
-            last_byte = max(spn for spn, _pts in first.values()) * M2TS_PACKET + M2TS_PACKET
-            earliest = min(pts for _spn, pts in first.values())
-            latest = max(pts for _spn, pts in first.values())
-        else:
-            last_byte, earliest, latest = 0, 0, 0
-        probesize = min(MAX_PROBE_BYTES, max(5_000_000, last_byte + _BYTE_MARGIN))
-        seconds = min(MAX_PROBE_SECONDS, (latest - earliest) / 90000 + _TIME_MARGIN_S)
+        starts = [pts for _spn, pts in found.values()]
+        seconds = min(MAX_PROBE_SECONDS, (max(starts) - min(starts)) / 90000 + 2.0) if starts else 5.0
+        probesize = max(5_000_000, delivered)
         analyzeduration = max(5_000_000, int(seconds * 1_000_000))
-        result = run_probe([
-            ffprobe, "-v", "error", "-probesize", str(probesize), "-analyzeduration", str(analyzeduration),
-            "-f", "mpegts", "-i", str(head), "-show_streams", "-of", "json",
-        ], timeout=600)
+        try:
+            with cancel_event(cancelled) as event:
+                result = run_probe([
+                    ffprobe, "-v", "error", "-probesize", str(probesize), "-analyzeduration", str(analyzeduration),
+                    "-f", "mpegts", "-i", str(head), "-show_streams", "-of", "json",
+                ], timeout=600, cancel_event=event)
+        except ProbeCancelledError as exc:
+            raise TaskCancelledError() from exc
         if result.returncode:
             raise RuntimeError(f"Sondage de la playlist Blu-ray impossible : {(result.stderr or '').strip()[-300:]}")
-        streams = {}
-        for raw in json.loads(result.stdout or "{}").get("streams", []):
-            if isinstance(raw.get("index"), int):
-                streams[raw["index"]] = ProbedStream(raw["index"], _pid(raw), str(raw.get("codec_type") or ""),
-                                                     str(raw.get("codec_name") or ""), raw)
+        listed = {raw["index"]: raw for raw in json.loads(result.stdout or "{}").get("streams", [])
+                  if isinstance(raw.get("index"), int)}
+        probed_groups = stream_groups(listed)
+        streams = {index: ProbedStream(index, _pid(raw), str(raw.get("codec_type") or ""),
+                                       str(raw.get("codec_name") or ""), raw, probed_groups[index][0])
+                   for index, raw in listed.items()}
     finally:
         head.unlink(missing_ok=True)
-    late = frozenset(index for index, stream in streams.items() if stream.pid in needed and stream.pid not in first)
+    late = frozenset(index for index in needed if index not in found)
     return HeadProbe(streams, probesize, analyzeduration, late)
-
-
-def stream_groups(streams: dict[int, ProbedStream]) -> dict[int, tuple[int, frozenset[int] | None]]:
-    """Index démultiplexé → (flux du PID, extensions) : un PID qui porte TrueHD et AC-3 donne deux flux séparés par
-    leur extension (0x72 / 0x76) ; sinon un seul flux, toutes extensions (DTS-HD : cœur et extension ensemble)."""
-    by_pid: dict[int, list[ProbedStream]] = {}
-    for stream in streams.values():
-        by_pid.setdefault(stream.pid, []).append(stream)
-    groups: dict[int, tuple[int, frozenset[int] | None]] = {}
-    for members in by_pid.values():
-        if len(members) == 1:
-            groups[members[0].index] = (0, None)
-            continue
-        for stream in members:
-            if stream.codec_name == "truehd":
-                groups[stream.index] = (0, frozenset({TRUEHD_EXTENSION}))
-            elif stream.codec_name in ("ac3", "eac3"):
-                groups[stream.index] = (1, frozenset({AC3_EXTENSION}))
-            else:
-                raise RuntimeError(f"PID 0x{stream.pid:04x} partagé par des flux non pris en charge")
-    return groups

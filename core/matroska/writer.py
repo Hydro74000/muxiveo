@@ -601,6 +601,21 @@ def merge_track_statistics_tags(
     return element(TAGS_ID, b"".join(rebuilt)) if rebuilt else b""
 
 
+def strip_track_statistics_tags(raw_tags: bytes, track_uids: set[int]) -> bytes:
+    """Tags recopiés sans les statistiques des pistes ``track_uids`` (régénérées ailleurs) ; ``b""`` s'il ne reste
+    rien. Les autres tags, globaux comme par piste, sont conservés tels quels."""
+    rebuilt: list[bytes] = []
+    for child_id, child_raw in _raw_children(_element_payload(raw_tags)):
+        if child_id != TAG_ID or not (_tag_target_track_uids(child_raw) & track_uids):
+            rebuilt.append(child_raw)
+            continue
+        kept = [raw for tag_child_id, raw in _raw_children(_element_payload(child_raw))
+                if not (tag_child_id == SIMPLE_TAG_ID and _simple_tag_name(raw).upper() in _TRACK_STATISTICS_TAGS)]
+        if any(tag_child_id == SIMPLE_TAG_ID for tag_child_id, _raw in _raw_children(b"".join(kept))):
+            rebuilt.append(element(TAG_ID, b"".join(kept)))
+    return element(TAGS_ID, b"".join(rebuilt)) if rebuilt else b""
+
+
 def _plan_info(plan: MatroskaMuxPlan, duration_ns: int) -> bytes:
     return element(INFO_ID, b"".join((
         uint_element(TIMESTAMP_SCALE_ID, plan.timestamp_scale_ns),

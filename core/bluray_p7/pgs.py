@@ -18,6 +18,11 @@ import numpy as np
 PCS, WDS, PDS, ODS, END = 0x16, 0x17, 0x14, 0x15, 0x80
 EPOCH_START, ACQUISITION_POINT = 0x80, 0x40
 _EMPTY = hashlib.blake2b(b"", digest_size=16).digest()
+#: Bornes du décodeur (allocations) : plan graphique, objets d'une composition, fenêtres, objet RLE.
+MAX_PLANE = (3840, 2160)
+MAX_OBJECTS = 64
+MAX_WINDOWS = 64
+MAX_OBJECT_BYTES = 16 * 1024 * 1024
 
 
 class PgsDecodeError(ValueError):
@@ -71,6 +76,7 @@ class PgsDecoder:
     _fragments: dict[int, tuple[int, int, int, bytearray]] = field(default_factory=dict)
     composition: list[tuple[int, int, bool, int, int, tuple[int, int, int, int] | None]] = field(default_factory=list)
     palette_id: int = 0
+    plane: tuple[int, int] = (0, 0)
 
     def display_set(self, time: int, segments: list[bytes]) -> Change:
         if not segments or segments[0][0] != PCS or segments[-1][0] != END:
@@ -80,7 +86,13 @@ class PgsDecoder:
         pcs = segments[0][3:]
         if len(pcs) < 11:
             raise PgsDecodeError("PCS tronqué")
+        width, height = int.from_bytes(pcs[0:2], "big"), int.from_bytes(pcs[2:4], "big")
+        if not (0 < width <= MAX_PLANE[0] and 0 < height <= MAX_PLANE[1]):
+            raise PgsDecodeError(f"plan graphique PGS hors bornes ({width} × {height})")
         state, palette_update, palette_id, count = pcs[7], bool(pcs[8] & 0x80), pcs[9], pcs[10]
+        if count > MAX_OBJECTS:
+            raise PgsDecodeError("composition PGS de trop nombreux objets")
+        self.plane = (width, height)
         if state & EPOCH_START:
             self.objects.clear()
             self.palettes.clear()
@@ -121,8 +133,8 @@ class PgsDecoder:
         return self._render(time)
 
     def _windows(self, data: bytes) -> None:
-        if not data or len(data) < 1 + 9 * data[0]:
-            raise PgsDecodeError("WDS tronqué")
+        if not data or len(data) != 1 + 9 * data[0] or data[0] > MAX_WINDOWS:
+            raise PgsDecodeError("WDS tronqué ou mal formé")
         for index in range(data[0]):
             base = 1 + 9 * index
             values = [int.from_bytes(data[base + 1 + 2 * k:base + 3 + 2 * k], "big") for k in range(4)]
@@ -146,11 +158,15 @@ class PgsDecoder:
                 raise PgsDecodeError("ODS tronqué")
             length = int.from_bytes(data[4:7], "big")
             width, height = int.from_bytes(data[7:9], "big"), int.from_bytes(data[9:11], "big")
+            if not (0 < width <= MAX_PLANE[0] and 0 < height <= MAX_PLANE[1]) or length > MAX_OBJECT_BYTES:
+                raise PgsDecodeError("objet PGS hors bornes")
             self._fragments[object_id] = (length, width, height, bytearray(data[11:]))
         else:
             if object_id not in self._fragments:
                 raise PgsDecodeError("suite d'objet PGS sans début")
             self._fragments[object_id][3].extend(data[4:])
+            if len(self._fragments[object_id][3]) > MAX_OBJECT_BYTES:
+                raise PgsDecodeError("objet PGS hors bornes")
         if sequence & 0x40:
             length, width, height, rle = self._fragments.pop(object_id)
             if len(rle) != length - 4:
@@ -158,32 +174,60 @@ class PgsDecoder:
             self.objects[object_id] = _Object(width, height, decode_rle(bytes(rle), width, height))
 
     def _render(self, time: int) -> Change:
+        """Plan graphique composé : objets recadrés, placés et limités à leur fenêtre, passés par la palette ;
+        empreinte de la zone visible (pixels transparents ramenés à zéro), rendu « forcés uniquement » à part."""
         if not self.composition:
             return Change(time, _EMPTY, _EMPTY, ())
         palette = self.palettes.get(self.palette_id)
         if palette is None:
             raise PgsDecodeError("palette PGS de la composition absente")
-        image = hashlib.blake2b(digest_size=16)
-        forced = hashlib.blake2b(digest_size=16)
+        width, height = self.plane
+        placed: list[tuple[bool, int, int, np.ndarray]] = []
         flags: list[tuple[int, bool]] = []
-        any_forced = False
         for object_id, window_id, is_forced, x, y, crop in self.composition:
             found = self.objects.get(object_id)
-            if found is None or window_id not in self.windows:
+            window = self.windows.get(window_id)
+            if found is None or window is None:
                 raise PgsDecodeError("objet ou fenêtre PGS de la composition absent")
             pixels = found.indices
             if crop is not None:
                 cx, cy, cw, ch = crop
+                if cx + cw > found.width or cy + ch > found.height:
+                    raise PgsDecodeError("recadrage d'objet PGS hors de l'objet")
                 pixels = pixels[cy:cy + ch, cx:cx + cw]
-            rendered = palette[pixels]
-            part = (x.to_bytes(2, "big") + y.to_bytes(2, "big") + pixels.shape[1].to_bytes(2, "big")
-                    + pixels.shape[0].to_bytes(2, "big") + rendered.tobytes())
-            image.update(part)
-            if is_forced:
-                forced.update(part)
-                any_forced = True
+            wx, wy, ww, wh = window
+            left, top = max(x, wx, 0), max(y, wy, 0)
+            right = min(x + pixels.shape[1], wx + ww, width)
+            bottom = min(y + pixels.shape[0], wy + wh, height)
             flags.append((object_id, is_forced))
-        return Change(time, image.digest(), forced.digest() if any_forced else _EMPTY, tuple(flags))
+            if right > left and bottom > top:
+                placed.append((is_forced, left, top, palette[pixels[top - y:bottom - y, left - x:right - x]]))
+        return Change(time, _plane_digest(placed, False), _plane_digest(placed, True), tuple(flags))
+
+
+def _plane_digest(placed: list[tuple[bool, int, int, np.ndarray]], forced_only: bool) -> bytes:
+    """Empreinte de la zone visible du plan composé (boîte englobante des pixels non transparents)."""
+    items = [item for item in placed if item[0] or not forced_only]
+    if not items:
+        return _EMPTY
+    left = min(item[1] for item in items)
+    top = min(item[2] for item in items)
+    right = max(item[1] + item[3].shape[1] for item in items)
+    bottom = max(item[2] + item[3].shape[0] for item in items)
+    region = np.zeros((bottom - top, right - left, 4), dtype=np.uint8)
+    for _forced, x, y, rendered in items:
+        region[y - top:y - top + rendered.shape[0], x - left:x - left + rendered.shape[1]] = rendered
+    region[region[..., 3] == 0] = 0
+    visible = region[..., 3] != 0
+    rows, columns = np.flatnonzero(visible.any(axis=1)), np.flatnonzero(visible.any(axis=0))
+    if not rows.size:
+        return _EMPTY
+    crop = region[rows[0]:rows[-1] + 1, columns[0]:columns[-1] + 1]
+    digest = hashlib.blake2b(digest_size=16)
+    for value in (left + int(columns[0]), top + int(rows[0]), crop.shape[1], crop.shape[0]):
+        digest.update(value.to_bytes(4, "big"))
+    digest.update(np.ascontiguousarray(crop).tobytes())
+    return digest.digest()
 
 
 def decode_rle(data: bytes, width: int, height: int) -> np.ndarray:
@@ -252,23 +296,32 @@ def group_display_sets(segments: Iterable[tuple[int, bytes]]) -> Iterator[tuple[
         raise PgsDecodeError("dernier jeu d'affichage PGS sans END")
 
 
+def _display(change: Change) -> tuple[bytes, bytes, tuple[tuple[int, bool], ...]]:
+    return change.image, change.forced, change.forced_flags
+
+
 def chronology(sets: Iterable[tuple[int, list[bytes]]], *, end: int | None = None, start: int | None = None,
                durations: Iterable[int | None] | None = None) -> list[Change]:
-    """Changements effectifs de l'affichage. ``durations`` : durée explicite de chaque jeu (bloc Matroska), dont
-    la fin efface l'affichage si aucun jeu ne le change avant ; ``end`` : effacement final (``OUT``) ; ``start`` :
-    état antérieur ramené à cet instant (``IN`` : affichage hérité d'avant la borne)."""
+    """Changements effectifs de l'affichage. ``durations`` : durée explicite de chaque jeu (bloc Matroska) ; son
+    échéance efface l'affichage tant qu'aucun jeu ne le **change** avant (un jeu sans effet visible la conserve) ;
+    ``end`` : effacement final (``OUT``) ; ``start`` : état antérieur ramené à cet instant (affichage hérité)."""
     decoder = PgsDecoder()
     changes: list[Change] = []
+    shown = Change(0, _EMPTY, _EMPTY, ())
     pending_end: int | None = None
     duration_iter = iter(durations) if durations is not None else None
     for time, segments in sets:
         if pending_end is not None and pending_end < time:
-            _append(changes, Change(pending_end, _EMPTY, _EMPTY, ()))
-        pending_end = None
+            shown = Change(pending_end, _EMPTY, _EMPTY, ())
+            _append(changes, shown)
+            pending_end = None
         change = decoder.display_set(time, segments)
-        _append(changes, change)
         duration = next(duration_iter, None) if duration_iter is not None else None
-        if duration is not None:
+        if _display(change) != _display(shown):
+            shown = change
+            _append(changes, change)
+            pending_end = time + duration if duration is not None else None
+        elif duration is not None:
             pending_end = time + duration
     if pending_end is not None and (end is None or pending_end < end):
         _append(changes, Change(pending_end, _EMPTY, _EMPTY, ()))
@@ -287,15 +340,16 @@ def chronology(sets: Iterable[tuple[int, list[bytes]]], *, end: int | None = Non
 
 
 def inherited_set(sets: list[tuple[int, list[bytes]]], start: int) -> tuple[int, list[bytes]] | None:
-    """Jeu d'affichage autonome qui reproduit seul l'affichage hérité à ``start`` (début d'époque ou point
-    d'acquisition, ressources toutes dans le jeu), ``None`` si l'affichage à ``start`` est vide.
+    """Jeu d'affichage autonome qui reproduit seul l'affichage hérité **d'avant** ``start`` (jeux strictement
+    antérieurs ; un jeu livré à ``start`` même n'en fait pas partie), ``None`` si cet affichage est vide.
 
-    :class:`PgsDecodeError` si l'affichage hérité ne se reconstruit pas d'un seul jeu (troncature impossible).
+    Le dernier jeu antérieur doit être un début d'époque ou un point d'acquisition qui rend seul le même affichage ;
+    :class:`PgsDecodeError` sinon (troncature impossible : refus explicite).
     """
     decoder = PgsDecoder()
     last: tuple[int, list[bytes], Change] | None = None
     for time, segments in sets:
-        if time > start:
+        if time >= start:
             break
         last = (time, segments, decoder.display_set(time, segments))
     if last is None or last[2].empty:
@@ -307,7 +361,7 @@ def inherited_set(sets: list[tuple[int, list[bytes]]], start: int) -> tuple[int,
         alone = PgsDecoder().display_set(time, segments)
     except PgsDecodeError as exc:
         raise PgsDecodeError("affichage hérité d'avant IN dépendant d'un jeu antérieur") from exc
-    if (alone.image, alone.forced, alone.forced_flags) != (change.image, change.forced, change.forced_flags):
+    if _display(alone) != _display(change):
         raise PgsDecodeError("affichage hérité d'avant IN dépendant d'un jeu antérieur")
     return time, segments
 

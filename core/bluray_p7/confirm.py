@@ -1,8 +1,10 @@
 """Confrontations de la passe : relevé indépendant ↔ relevé FFmpeg (``framecrc``) ↔ MKV écrits.
 
-Couverture ordonnée (octets, frontières, temps, adler32 de localisation), origine de la passe, appariement BL / EL
-au tick, table EP ↔ fichier, fin de lecture, bornes de présentation de chaque piste retenue, continuité des flux
-audio et écriture confirmée (nombre, ordre, horodatage quantifié et empreinte forte de chaque bloc écrit).
+Couverture ordonnée (octets, frontières, temps, adler32 de localisation) avec les seuls découpages et regroupements
+que justifient les unités relevées par codec, origine de la passe, appariement BL / EL au tick, table EP ↔ fichier,
+fin de lecture, bornes de présentation de chaque couche et piste retenue, continuité des flux audio et écriture
+confirmée (chaque bloc écrit comparé à son unité au fil de la lecture : instant quantifié, taille, durée, empreinte
+forte). Tous les relevés sont lus par fenêtres depuis le disque : mémoire bornée sur un film entier.
 """
 from __future__ import annotations
 
@@ -10,17 +12,27 @@ from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
 import re
-from typing import Iterable
+from typing import BinaryIO, Iterable, Iterator
 
 import numpy as np
 
-from core.bluray_p7.survey import MALFORMED, RECORD, update_nal_digest
+from core.bluray_p7.audio_frames import rescale
+from core.bluray_p7.survey import MALFORMED, RECORD, iter_units, update_nal_digest
 
-CRC = np.dtype([("dts", "<i8"), ("pts", "<i8"), ("duration", "<i8"), ("size", "<u4"), ("adler", "<u4")])
+CRC = np.dtype([("dts", "<i8"), ("pts", "<i8"), ("duration", "<i8"), ("size", "<u4"), ("adler", "<u4"),
+                ("flags", "<u2")])
 _ADLER_BASE = 65521
 _NO_PTS = -(1 << 62)
+#: Paquet marqué corrompu par le démultiplexeur (``AV_PKT_FLAG_CORRUPT``).
+_CORRUPT = 0x2
+#: Paquets confrontés par fenêtre (mémoire bornée).
+CHUNK = 1 << 20
 #: Types de segments PGS (HDMV) : composition, fenêtres, palette, objet, fin de jeu.
 PCS, WDS, PDS, ODS, END = 0x16, 0x17, 0x14, 0x15, 0x80
+#: Codecs dont un paquet peut regrouper plusieurs PES au même instant (DTS-HD : cœur et extension).
+_GROUPING = frozenset({"dts"})
+#: Codecs dont un PES peut être découpé en plusieurs paquets, aux frontières de ses unités.
+_SPLITTING = frozenset({"ac3", "eac3", "truehd", "mlp", "dts"})
 
 
 class PassCheckError(RuntimeError):
@@ -29,38 +41,85 @@ class PassCheckError(RuntimeError):
 
 @dataclass(frozen=True)
 class StreamSpec:
-    """Flux démultiplexé de la passe : rang dans ``framecrc``, PID, flux du PID (extension), nature."""
+    """Flux démultiplexé de la passe : rang dans ``framecrc``, PID, flux du PID (extension), nature, codec."""
 
     crc_index: int
     pid: int
     group: int
-    kind: str  # "video" | "audio" | "pgs" | "ig"
+    kind: str  # "video" | "audio" | "pgs" | "text"
     extensions: frozenset[int] | None = None  # None : toutes les extensions du PID
     label: str = ""
+    codec: str = ""
 
     @property
     def name(self) -> str:
         return self.label or f"PID 0x{self.pid:04x}"
 
 
-def parse_framecrc(path: Path) -> dict[int, np.ndarray]:
-    """Paquets par flux (``framecrc`` : DTS, PTS, durée, taille, adler32 initialisé à 0), base de temps 1/90000."""
-    rows: dict[int, list[tuple[int, int, int, int, int]]] = {}
+def convert_framecrc(path: Path, out_dir: Path) -> dict[int, Path]:
+    """Relevé ``framecrc`` (texte) → un fichier binaire ``CRC`` par flux, lu en flux (mémoire bornée).
+
+    Base de temps exigée : 1/90000. ``flags`` : 1 (image clé) sauf ``F=0x…`` explicite.
+    """
     timebase = re.compile(r"#tb (\d+): (\d+)/(\d+)")
-    with path.open("r", encoding="ascii", errors="replace") as handle:
-        for line in handle:
-            if line.startswith("#"):
-                match = timebase.match(line)
-                if match and (int(match.group(2)), int(match.group(3))) != (1, 90000):
-                    raise PassCheckError(f"base de temps inattendue du relevé de la passe : {line.strip()}")
-                continue
-            fields = [value.strip() for value in line.split(",")]
-            if len(fields) < 6:
-                continue
-            dts = _NO_PTS if fields[1] == "NOPTS" else int(fields[1])
-            pts = _NO_PTS if fields[2] == "NOPTS" else int(fields[2])
-            rows.setdefault(int(fields[0]), []).append((dts, pts, int(fields[3]), int(fields[4]), int(fields[5], 16)))
-    return {index: np.array(values, dtype=CRC) for index, values in rows.items()}
+    handles: dict[int, BinaryIO] = {}
+    buffers: dict[int, list[tuple[int, int, int, int, int, int]]] = {}
+    paths: dict[int, Path] = {}
+
+    def flush(index: int) -> None:
+        rows = buffers.get(index)
+        if rows:
+            np.array(rows, dtype=CRC).tofile(handles[index])
+            rows.clear()
+
+    try:
+        with path.open("r", encoding="ascii", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("#"):
+                    match = timebase.match(line)
+                    if match and (int(match.group(2)), int(match.group(3))) != (1, 90000):
+                        raise PassCheckError(f"base de temps inattendue du relevé de la passe : {line.strip()}")
+                    continue
+                fields = line.split(",", 6)
+                if len(fields) < 6:
+                    continue
+                flags = 1
+                if len(fields) == 7 and "F=0x" in fields[6]:
+                    flags = int(fields[6].split("F=0x", 1)[1].split(",", 1)[0], 16)
+                index = int(fields[0])
+                dts = _NO_PTS if fields[1].strip() == "NOPTS" else int(fields[1])
+                pts = _NO_PTS if fields[2].strip() == "NOPTS" else int(fields[2])
+                rows = buffers.setdefault(index, [])
+                if index not in handles:
+                    paths[index] = out_dir / f"crc-{index}.bin"
+                    handles[index] = paths[index].open("wb")
+                rows.append((dts, pts, int(fields[3]), int(fields[4]), int(fields[5], 16), flags))
+                if len(rows) >= 65536:
+                    flush(index)
+        for index in list(buffers):
+            flush(index)
+    finally:
+        for opened in handles.values():
+            opened.close()
+    return paths
+
+
+def load_crc(path: Path | None) -> np.ndarray:
+    if path is None or not path.exists() or not path.stat().st_size:
+        return np.zeros(0, dtype=CRC)
+    return np.memmap(path, dtype=CRC, mode="r")
+
+
+def parse_framecrc(path: Path) -> dict[int, np.ndarray]:
+    """Relevé complet en mémoire (petits relevés et tests) ; la préparation passe par :func:`convert_framecrc`."""
+    out_dir = path.parent / f".{path.name}.bin"
+    out_dir.mkdir(exist_ok=True)
+    try:
+        return {index: np.array(load_crc(target)) for index, target in convert_framecrc(path, out_dir).items()}
+    finally:
+        for item in out_dir.iterdir():
+            item.unlink()
+        out_dir.rmdir()
 
 
 def adler0_combine(first: int, second: int, second_length: int) -> int:
@@ -72,18 +131,30 @@ def adler0_combine(first: int, second: int, second_length: int) -> int:
     return s1 | (s2 << 16)
 
 
-def stream_records(records: np.ndarray, spec: StreamSpec) -> np.ndarray:
+def _adler_runs(adlers: np.ndarray, sizes: np.ndarray, starts: np.ndarray) -> np.ndarray:
+    """adler32 (initialisé à 0) de chaque suite contiguë ``[starts[k], starts[k+1])`` de charges consécutives."""
+    s1 = (adlers & 0xFFFF).astype(np.int64)
+    s2 = (adlers >> 16).astype(np.int64)
+    lengths = sizes.astype(np.int64)
+    ends = np.append(starts[1:], len(adlers))
+    # Longueur suivant chaque charge dans sa suite : somme des longueurs ultérieures du même groupe.
+    total = np.add.reduceat(lengths, starts) if len(starts) else np.zeros(0, dtype=np.int64)
+    before = np.cumsum(lengths) - lengths
+    group = np.repeat(np.arange(len(starts)), ends - starts)
+    after = (before[starts][group] + total[group]) - before - lengths
+    run_s1 = np.add.reduceat(s1, starts) % _ADLER_BASE if len(starts) else s1
+    weighted = (s2 + (after % _ADLER_BASE) * s1) % _ADLER_BASE
+    run_s2 = np.add.reduceat(weighted, starts) % _ADLER_BASE if len(starts) else s2
+    return (run_s1 | (run_s2 << 16)).astype(np.int64)
+
+
+def stream_records(records: np.ndarray, spec: StreamSpec) -> tuple[np.ndarray, np.ndarray]:
+    """PES du flux (extension) et leur rang dans le relevé du PID (renvois des unités audio)."""
     if spec.extensions is None:
-        return records
-    return records[np.isin(records["ext"], np.array(sorted(spec.extensions), dtype=np.int16))]
-
-
-@dataclass
-class CoverageResult:
-    """Correspondance paquet FFmpeg → PES du relevé (index du premier PES de chaque paquet)."""
-
-    first_pes: np.ndarray
-    pes_per_packet: np.ndarray
+        return records, np.arange(len(records), dtype=np.int64)
+    mask = np.isin(records["ext"], np.array(sorted(spec.extensions), dtype=np.int16))
+    ranks = np.flatnonzero(mask)
+    return records[ranks], ranks
 
 
 def pass_origin(base_records: np.ndarray, base_packets: np.ndarray) -> int:
@@ -93,53 +164,167 @@ def pass_origin(base_records: np.ndarray, base_packets: np.ndarray) -> int:
     return int(base_records["pts"][0]) - int(base_packets["pts"][0])
 
 
-def check_coverage(spec: StreamSpec, records: np.ndarray, packets: np.ndarray, origin: int) -> CoverageResult:
+def check_coverage(spec: StreamSpec, records: np.ndarray, packets: np.ndarray, origin: int, *,
+                   ranks: np.ndarray | None = None, units_path: Path | None = None, chunk: int = CHUNK) -> None:
     """Couverture ordonnée : chaque octet de chaque PES du flux dans un paquet FFmpeg, dans l'ordre, au bon instant.
 
-    Un paquet commence à une frontière de PES et peut en regrouper plusieurs consécutifs (DTS-HD : cœur et
-    extension au même PTS) ; tout PES regroupé porteur d'un PTS doit avoir celui du paquet. Aucun découpage de PES
-    n'est admis (aucun observé sur les codecs des disques mesurés).
+    Paquet = un PES entier ; ou plusieurs PES consécutifs au même instant (codecs qui regroupent : DTS-HD) ; ou une
+    partie d'un PES coupée aux frontières de ses unités relevées (AC-3, E-AC-3, TrueHD, DTS), datée du PTS du PES
+    plus la durée des unités qui la précèdent. Paquet marqué corrompu, PES malformé, chevauchement : refus.
     """
     name = spec.name
     if records.size and np.any(records["flags"] & MALFORMED):
         bad = int(records["spn"][np.flatnonzero(records["flags"] & MALFORMED)[0]])
         raise PassCheckError(f"{name} : PES malformé au paquet {bad} du clip")
-    sizes = records["size"].astype(np.int64)
-    if int(sizes.sum()) != int(packets["size"].astype(np.int64).sum()):
-        raise PassCheckError(
-            f"{name} : {int(sizes.sum())} octets relevés dans la source, {int(packets['size'].sum())} lus par la passe")
-    ends = np.cumsum(sizes)
-    packet_ends = np.cumsum(packets["size"].astype(np.int64))
-    boundaries = np.searchsorted(ends, packet_ends)
-    if np.any(boundaries >= len(ends)) or np.any(ends[np.minimum(boundaries, len(ends) - 1)] != packet_ends):
-        rank = int(np.flatnonzero(ends[np.minimum(boundaries, len(ends) - 1)] != packet_ends)[0])
-        raise PassCheckError(f"{name} : paquet {rank} de la passe coupé à l'intérieur d'un PES (découpage non admis)")
-    first = np.concatenate(([0], boundaries[:-1] + 1)).astype(np.int64)
-    count = (boundaries + 1 - first).astype(np.int64)
-    expected_pts = records["pts"][first]
-    absolute = packets["pts"] + origin
-    wrong = np.flatnonzero((expected_pts >= 0) & (packets["pts"] != _NO_PTS) & (absolute != expected_pts))
-    if wrong.size:
-        rank = int(wrong[0])
-        raise PassCheckError(
-            f"{name} : paquet {rank} de la passe à {int(absolute[rank])} (90 kHz), PES source à {int(expected_pts[rank])}")
-    grouped = np.flatnonzero(count > 1)
-    for rank in grouped.tolist():
-        members = records[first[rank]:first[rank] + count[rank]]
-        stamped = members["pts"][members["pts"] >= 0]
-        if stamped.size and np.any(stamped != stamped[0]):
-            raise PassCheckError(f"{name} : paquet {rank} de la passe regroupe des PES d'instants différents")
-    adlers = records["adler"].astype(np.int64)
-    combined = adlers[first].copy()
-    for rank in grouped.tolist():
-        value = int(adlers[first[rank]])
-        for member in range(first[rank] + 1, first[rank] + count[rank]):
-            value = adler0_combine(value, int(adlers[member]), int(sizes[member]))
-        combined[rank] = value
-    mismatch = np.flatnonzero(combined != packets["adler"].astype(np.int64))
-    if mismatch.size:
-        raise PassCheckError(f"{name} : charge du paquet {int(mismatch[0])} de la passe différente de la source")
-    return CoverageResult(first, count)
+    if packets.size and np.any(packets["flags"] & _CORRUPT):
+        raise PassCheckError(f"{name} : paquet {int(np.flatnonzero(packets['flags'] & _CORRUPT)[0])} de la passe "
+                             "marqué corrompu")
+    total_records = int(records["size"].astype(np.int64).sum()) if records.size else 0
+    total_packets = int(packets["size"].astype(np.int64).sum()) if packets.size else 0
+    if total_records != total_packets:
+        raise PassCheckError(f"{name} : {total_records} octets relevés dans la source, {total_packets} lus par la passe")
+    if not packets.size:
+        return
+    ranks = np.arange(len(records), dtype=np.int64) if ranks is None else ranks
+    units = _UnitCursor(units_path)
+    record_offset = 0  # rang du premier PES de la fenêtre
+    record_start = 0  # octet de début de ce PES dans la suite des charges
+    byte = 0  # octet de début du paquet courant
+    for first in range(0, len(packets), chunk):
+        part = np.asarray(packets[first:first + chunk])
+        sizes = part["size"].astype(np.int64)
+        starts = byte + np.concatenate(([0], np.cumsum(sizes)[:-1]))
+        ends = starts + sizes
+        # PES couvrant la fenêtre : extension par paliers jusqu'à dépasser la fin de la fenêtre.
+        span = max(64, 2 * len(part))
+        while True:
+            window = np.asarray(records[record_offset:record_offset + span])
+            record_ends = record_start + np.cumsum(window["size"].astype(np.int64))
+            if record_ends.size and (record_ends[-1] >= ends[-1] or record_offset + span >= len(records)):
+                break
+            span *= 2
+        record_starts = np.concatenate(([record_start], record_ends[:-1]))
+        holder = np.searchsorted(record_ends, starts, side="right")
+        if np.any(holder >= len(window)):
+            raise PassCheckError(f"{name} : paquet de la passe au-delà des PES relevés")
+        at_start = starts == record_starts[holder]
+        last = np.searchsorted(record_ends, ends, side="left")
+        whole = at_start & (last < len(window)) & (record_ends[np.minimum(last, len(window) - 1)] == ends)
+        inside = ~whole & (ends <= record_ends[holder])
+        if np.any(~whole & ~inside):
+            rank = first + int(np.flatnonzero(~whole & ~inside)[0])
+            raise PassCheckError(f"{name} : paquet {rank} de la passe à cheval sur deux PES")
+        absolute = part["pts"] + origin
+        stamped = part["pts"] != _NO_PTS
+        # Paquets entiers (un ou plusieurs PES).
+        whole_rows = np.flatnonzero(whole)
+        if whole_rows.size:
+            begin, finish = holder[whole_rows], last[whole_rows]
+            count = finish - begin + 1
+            grouped = np.flatnonzero(count > 1)
+            if grouped.size and spec.codec not in _GROUPING:
+                raise PassCheckError(f"{name} : paquet {first + int(whole_rows[grouped[0]])} de la passe regroupe "
+                                     f"plusieurs PES ({spec.codec or spec.kind} ne regroupe pas)")
+            expected = window["pts"][begin]
+            wrong = np.flatnonzero(stamped[whole_rows] & (expected >= 0) & (absolute[whole_rows] != expected))
+            if wrong.size:
+                rank = int(whole_rows[wrong[0]])
+                raise PassCheckError(f"{name} : paquet {first + rank} de la passe à {int(absolute[rank])} (90 kHz), "
+                                     f"PES source à {int(expected[wrong[0]])}")
+            missing = np.flatnonzero(~stamped[whole_rows] & (spec.kind in ("video", "audio")))
+            if missing.size:
+                raise PassCheckError(f"{name} : paquet {first + int(whole_rows[missing[0]])} de la passe sans PTS")
+            combined = window["adler"].astype(np.int64)[begin]
+            for index in grouped.tolist():
+                members = window[begin[index]:finish[index] + 1]
+                stamps = members["pts"][members["pts"] >= 0]
+                if stamps.size and np.any(stamps != stamps[0]):
+                    raise PassCheckError(f"{name} : paquet {first + int(whole_rows[index])} de la passe regroupe "
+                                         "des PES d'instants différents")
+                value = int(members["adler"][0])
+                for member in members[1:]:
+                    value = adler0_combine(value, int(member["adler"]), int(member["size"]))
+                combined[index] = value
+            mismatch = np.flatnonzero(combined != part["adler"].astype(np.int64)[whole_rows])
+            if mismatch.size:
+                raise PassCheckError(f"{name} : charge du paquet {first + int(whole_rows[mismatch[0]])} de la passe "
+                                     "différente de la source")
+        # Parties de PES (découpage aux unités).
+        split_rows = np.flatnonzero(inside)
+        if split_rows.size:
+            if spec.codec not in _SPLITTING:
+                raise PassCheckError(f"{name} : paquet {first + int(split_rows[0])} de la passe coupe un PES "
+                                     f"({spec.codec or spec.kind} ne se découpe pas)")
+            _check_split(name, first, part, starts, ends, holder, split_rows, window, record_starts,
+                         ranks[record_offset:record_offset + len(window)], units, origin, stamped)
+        byte = int(ends[-1])
+        # Fenêtre suivante : à partir du PES qui contient le prochain octet.
+        consumed = int(np.searchsorted(record_ends, byte, side="right"))
+        record_start = int(record_ends[consumed - 1]) if consumed else record_start
+        record_offset += consumed
+
+
+class _UnitCursor:
+    """Unités relevées des PES découpés, lues dans l'ordre du fichier (une seule lecture)."""
+
+    def __init__(self, path: Path | None) -> None:
+        self._iter: Iterator[tuple[int, np.ndarray, np.ndarray]] = iter_units(path) if path is not None else iter(())
+        self._current: tuple[int, np.ndarray, np.ndarray] | None = None
+
+    def get(self, rank: int) -> tuple[np.ndarray, np.ndarray] | None:
+        while self._current is None or self._current[0] < rank:
+            self._current = next(self._iter, None)
+            if self._current is None:
+                return None
+        return (self._current[1], self._current[2]) if self._current[0] == rank else None
+
+
+def _check_split(name: str, first: int, part: np.ndarray, starts: np.ndarray, ends: np.ndarray, holder: np.ndarray,
+                 rows: np.ndarray, window: np.ndarray, record_starts: np.ndarray, ranks: np.ndarray,
+                 units: _UnitCursor, origin: int, stamped: np.ndarray) -> None:
+    """Parties d'un PES : frontières = frontières d'unités relevées, PTS = PTS du PES + durée des unités
+    antérieures, charges recomposant celle du PES."""
+    # Un PES découpé a toutes ses parties dans la fenêtre sauf aux bords ; elles sont regroupées par PES.
+    records_of = holder[rows]
+    breaks = np.flatnonzero(np.diff(records_of)) + 1
+    for group in np.split(np.arange(rows.size), breaks):
+        local = int(records_of[group[0]])
+        record = window[local]
+        found = units.get(int(ranks[local]))
+        if found is None:
+            raise PassCheckError(f"{name} : PES {int(record['spn'])} du clip découpé par la passe sans unités relevées")
+        sizes, samples = found
+        bounds = np.concatenate(([0], np.cumsum(sizes.astype(np.int64))))
+        index = rows[group]
+        offsets_start = starts[index] - record_starts[local]
+        offsets_end = ends[index] - record_starts[local]
+        position_start = np.searchsorted(bounds, offsets_start)
+        position_end = np.searchsorted(bounds, offsets_end)
+        if np.any(bounds[np.minimum(position_start, len(bounds) - 1)] != offsets_start) or np.any(
+                bounds[np.minimum(position_end, len(bounds) - 1)] != offsets_end):
+            raise PassCheckError(f"{name} : PES {int(record['spn'])} du clip coupé hors d'une frontière d'unité")
+        rate = int(record["rate"])
+        if rate <= 0 or int(record["units"]) != len(sizes):
+            raise PassCheckError(f"{name} : PES {int(record['spn'])} du clip découpé sans durée d'unité connue")
+        elapsed = np.concatenate(([0], np.cumsum([rescale(int(value), rate) for value in samples])))
+        expected = int(record["pts"]) + elapsed[position_start]
+        actual = part["pts"][index] + origin
+        if np.any(~stamped[index]) or np.any(actual != expected):
+            rank = first + int(index[np.flatnonzero(~stamped[index] | (actual != expected))[0]])
+            raise PassCheckError(f"{name} : partie {rank} de la passe datée hors de la cadence de ses unités")
+    # Charges : les parties successives d'un même PES (dans la fenêtre) recomposent sa charge ; un PES dont les
+    # parties débordent de la fenêtre est contrôlé sur la portion présente par l'empreinte forte (écriture).
+    groups = np.split(rows, breaks)
+    for index in groups:
+        local = int(holder[index[0]])
+        if starts[index[0]] != record_starts[local] or ends[index[-1]] != record_starts[local] + int(
+                window[local]["size"]):
+            continue
+        run = _adler_runs(part["adler"][index].astype(np.int64), part["size"][index].astype(np.int64),
+                          np.array([0]))
+        if int(run[0]) != int(window[local]["adler"]):
+            raise PassCheckError(f"{name} : charge du PES {int(window[local]['spn'])} du clip différente de ses "
+                                 "parties lues par la passe")
 
 
 def check_layer_pairing(base: np.ndarray, enhancement: np.ndarray, base_packets: np.ndarray,
@@ -151,75 +336,95 @@ def check_layer_pairing(base: np.ndarray, enhancement: np.ndarray, base_packets:
             f"({base_packets.size} / {enhancement_packets.size} dans la passe)")
     for label, left, right in (("source", base["pts"], enhancement["pts"]),
                                ("passe", base_packets["pts"], enhancement_packets["pts"])):
-        apart = np.flatnonzero(left != right)
-        if apart.size:
-            rank = int(apart[0])
-            raise PassCheckError(f"Dolby Vision : BL et EL désappariées au rang {rank} ({label}, au tick près)")
+        for offset in range(0, len(left), CHUNK):
+            apart = np.flatnonzero(np.asarray(left[offset:offset + CHUNK]) != np.asarray(right[offset:offset + CHUNK]))
+            if apart.size:
+                rank = offset + int(apart[0])
+                raise PassCheckError(f"Dolby Vision : BL et EL désappariées au rang {rank} ({label}, au tick près)")
 
 
 def check_entry_points(base: np.ndarray, entry_points: Iterable[tuple[int, int]], *, in_90k: int,
                        frame_90k: float) -> None:
     """Table EP ↔ fichier : chaque entrée (PTS, paquet) désigne un début de PES BL portant ce PTS (précision de la
-    table : bits de poids faible ignorés) ; la première présente la première image à ``IN`` (demi-image près)."""
+    table : bits de poids faible ignorés) ; la première désigne le **premier** PES BL livré, présenté à ``IN``
+    (demi-image près)."""
     points = list(entry_points)
     if not points:
         raise PassCheckError("table EP de la couche de base vide")
-    spns = base["spn"].astype(np.int64)
+    spns = np.asarray(base["spn"]).astype(np.int64)
+    if not spns.size or int(spns[0]) != points[0][1]:
+        raise PassCheckError("première entrée EP ailleurs qu'au premier PES de la couche de base livré")
     for rank, (pts, spn) in enumerate(points):
         index = int(np.searchsorted(spns, spn))
         if index >= len(spns) or int(spns[index]) != spn:
             raise PassCheckError(f"entrée EP {rank} : aucun début d'image BL au paquet {spn}")
         if (int(base["pts"][index]) >> 9) != (pts >> 9):
             raise PassCheckError(f"entrée EP {rank} : image BL du paquet {spn} datée autrement que la table EP")
-    first_pts = int(base["pts"][int(np.searchsorted(spns, points[0][1]))])
-    if abs(first_pts - in_90k) > frame_90k / 2:
+    if abs(int(base["pts"][0]) - in_90k) > frame_90k / 2:
         raise PassCheckError("premier point d'accès de la couche de base éloigné de IN")
 
 
 def check_end(base: np.ndarray, *, out_90k: int, frame_90k: float) -> None:
     """Fin de la dernière image BL présentée (plus grand PTS + une image) à moins d'une demi-image de ``OUT``."""
-    end = int(base["pts"].max()) + frame_90k
+    end = int(np.asarray(base["pts"]).max()) + frame_90k
     if abs(end - out_90k) > frame_90k / 2:
         raise PassCheckError(
             f"lecture incomplète : dernière image BL finissant à {end:.0f} (90 kHz), OUT à {out_90k}")
 
 
-def check_bounds(spec: StreamSpec, records: np.ndarray, *, in_90k: int, out_90k: int, frame_90k: float,
-                 segment_types: np.ndarray | None = None) -> None:
+def check_bounds(spec: StreamSpec, records: np.ndarray, *, in_90k: int, out_90k: int, frame_90k: float) -> None:
     """Bornes de présentation (conventions E1) sur **chaque** PTS du relevé source, avant toute quantification.
 
-    Vidéo : image ≥ ``IN`` (demi-image près) et < ``OUT`` ; audio : unité ≥ ``IN`` et ≤ ``OUT`` (convention de
-    libbluray : l'unité à ``OUT`` est lue) ; PG / IG : ``IN`` ≤ PTS de composition < ``OUT``, segments de
-    préparation libres (instants de décodage).
+    Vidéo (BL et EL) : image ≥ ``IN`` (demi-image près) et < ``OUT`` ; audio : unité ≥ ``IN`` et ≤ ``OUT``
+    (libbluray lit l'unité à ``OUT``) ; PG : ``IN`` ≤ PTS de composition (PCS) < ``OUT``, autres segments libres
+    (instants de décodage) ; sous-titres texte : hors du filtre de libbluray, non bornés.
     """
-    pts = records["pts"]
-    if spec.kind in ("pgs", "ig"):
-        if segment_types is None:
-            raise PassCheckError(f"{spec.name} : types de segments graphiques inconnus")
-        pts = pts[segment_types == (PCS if spec.kind == "pgs" else 0x18)]
-        low, high_ok = pts >= in_90k, pts < out_90k
-    elif spec.kind == "video":
-        low, high_ok = pts >= in_90k - frame_90k / 2, pts < out_90k
-    else:
-        low, high_ok = pts >= in_90k, pts <= out_90k
-    stamped = pts >= 0
-    bad = np.flatnonzero(stamped & ~(low & high_ok))
-    if bad.size:
-        value = int(pts[bad[0]])
-        where = "avant IN" if value < in_90k else "après OUT"
-        raise PassCheckError(
-            f"{spec.name} : présentation {where} livrée par libbluray (PTS {value}, IN {in_90k}, OUT {out_90k}) ; "
-            "retirez la piste ou choisissez « Remux HDR10, base seule »")
+    from core.bluray_p7.survey import COMPOSITION
+
+    if spec.kind == "text":
+        return
+    for offset in range(0, len(records), CHUNK):
+        window = np.asarray(records[offset:offset + CHUNK])
+        pts = window["pts"]
+        if spec.kind == "pgs":
+            pts = pts[(window["flags"] & COMPOSITION) != 0]
+            low, high_ok = pts >= in_90k, pts < out_90k
+        elif spec.kind == "video":
+            low, high_ok = pts >= in_90k - frame_90k / 2, pts < out_90k
+        else:
+            low, high_ok = pts >= in_90k, pts <= out_90k
+        bad = np.flatnonzero((pts >= 0) & ~(low & high_ok))
+        if bad.size:
+            value = int(pts[bad[0]])
+            where = "avant IN" if value < in_90k else "après OUT"
+            raise PassCheckError(
+                f"{spec.name} : présentation {where} livrée par libbluray (PTS {value}, IN {in_90k}, OUT {out_90k}) ; "
+                "retirez la piste ou choisissez « Remux HDR10, base seule »")
 
 
-def audio_gaps(packets: np.ndarray, origin: int) -> list[tuple[int, int]]:
-    """Trous d'un flux audio continu (PTS + durée ≠ PTS suivant, au tick) : (instant absolu, écart en ticks)."""
-    if packets.size < 2:
-        return []
-    following = packets["pts"][1:]
-    expected = packets["pts"][:-1] + packets["duration"][:-1]
-    gap = np.flatnonzero((packets["duration"][:-1] > 0) & (following != expected))
-    return [(int(packets["pts"][index] + origin), int(following[index] - expected[index])) for index in gap.tolist()]
+def audio_gaps(packets: np.ndarray, origin: int, *, limit: int = 1000) -> tuple[list[tuple[int, int]], int]:
+    """Trous d'un flux audio continu (PTS + durée ≠ PTS suivant, au tick) : premiers (instant absolu, écart en
+    ticks) et nombre total."""
+    found: list[tuple[int, int]] = []
+    total = 0
+    previous_end: int | None = None
+    for offset in range(0, len(packets), CHUNK):
+        window = np.asarray(packets[offset:offset + CHUNK])
+        if not window.size:
+            continue
+        pts = window["pts"]
+        ends = pts + window["duration"]
+        following = pts[1:]
+        gap = np.flatnonzero((window["duration"][:-1] > 0) & (following != ends[:-1]))
+        if previous_end is not None and int(pts[0]) != previous_end:
+            total += 1
+            if len(found) < limit:
+                found.append((previous_end + origin, int(pts[0]) - previous_end))
+        total += int(gap.size)
+        for index in gap[:max(0, limit - len(found))].tolist():
+            found.append((int(pts[index] + origin + window["duration"][index]), int(following[index] - ends[index])))
+        previous_end = int(ends[-1]) if window["duration"][-1] > 0 else None
+    return found, total
 
 
 def pgs_units(segment_types: np.ndarray) -> tuple[list[tuple[int, int]], set[int]]:
@@ -248,79 +453,127 @@ def pgs_units(segment_types: np.ndarray) -> tuple[list[tuple[int, int]], set[int
     return units, orphans
 
 
-def display_sets(segment_types: np.ndarray) -> list[tuple[int, int]]:
-    """Jeux d'affichage PGS (rangs de segments [début, fin]) : PCS … END, comme le regroupement du muxeur."""
-    sets: list[tuple[int, int]] = []
-    start = None
-    for rank, kind in enumerate(segment_types.tolist()):
-        if kind == PCS:
-            start = rank
-        elif kind == END and start is not None:
-            sets.append((start, rank))
-            start = None
-    return sets
+def quantized_ms(pts_90k: np.ndarray) -> np.ndarray:
+    """Horodatage Matroska (1 ms) d'un PTS relatif à 90 kHz, arrondi au plus proche (mesuré en A0)."""
+    return np.floor(np.asarray(pts_90k) / 90 + 0.5).astype(np.int64)
+
+
+class ExpectedUnits:
+    """Unités attendues d'une piste écrite (relevé FFmpeg) : instant quantifié, taille dans la représentation
+    commune, durée (ms, -1 : aucune) ; unités sans horodatage (groupes orphelins retirés ensuite).
+
+    Paquets : calculés par fenêtres depuis le relevé projeté (mémoire bornée) ; PGS : un bloc par jeu, en mémoire.
+    """
+
+    _WINDOW = 1 << 16
+
+    def __init__(self, packets: np.ndarray, *, csizes: np.ndarray | None = None,
+                 units: list[tuple[int, int]] | None = None, untimed: set[int] | None = None) -> None:
+        self.untimed = frozenset(untimed or ())
+        self._packets = packets
+        self._csizes = csizes
+        self._window = (-1, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
+        self._grouped: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        if units is not None:
+            pts = np.asarray(packets["pts"]).astype(np.int64)
+            sizes = np.asarray(packets["size"]).astype(np.int64)
+            firsts = np.array([unit[0] for unit in units], dtype=np.int64)
+            lasts = np.array([unit[1] for unit in units], dtype=np.int64)
+            cumulative = np.concatenate(([0], np.cumsum(sizes)))
+            self._grouped = (quantized_ms(pts[firsts]) if firsts.size else np.zeros(0, dtype=np.int64),
+                             cumulative[lasts + 1] - cumulative[firsts], np.full(firsts.size, -1, dtype=np.int64))
+            self._length = len(units)
+        else:
+            self._length = len(packets)
+
+    @classmethod
+    def from_packets(cls, packets: np.ndarray, *, csizes: np.ndarray | None = None,
+                     units: list[tuple[int, int]] | None = None, untimed: set[int] | None = None) -> "ExpectedUnits":
+        """``csizes`` : taille commune de chaque paquet (vidéo : NAL normalisées préfixées de 4 octets) ;
+        ``units`` : regroupement des paquets en blocs (PGS : un bloc par jeu)."""
+        return cls(packets, csizes=csizes, units=units, untimed=untimed)
+
+    def __len__(self) -> int:
+        return self._length
+
+    def at(self, rank: int) -> tuple[int, int, int]:
+        """(instant ms, taille, durée ms ou -1) de l'unité ``rank``."""
+        if self._grouped is not None:
+            return (int(self._grouped[0][rank]), int(self._grouped[1][rank]), int(self._grouped[2][rank]))
+        start, stamps, sizes, durations = self._window
+        if not start <= rank < start + len(stamps):
+            start = rank - rank % self._WINDOW
+            part = np.asarray(self._packets[start:start + self._WINDOW])
+            stamps = quantized_ms(part["pts"].astype(np.int64))
+            source = self._csizes[start:start + self._WINDOW] if self._csizes is not None else part["size"]
+            sizes = np.asarray(source).astype(np.int64)
+            duration = part["duration"].astype(np.int64)
+            durations = np.where(duration > 0, np.floor(duration / 90 + 0.5), -1).astype(np.int64)
+            self._window = (start, stamps, sizes, durations)
+        offset = rank - start
+        return int(stamps[offset]), int(sizes[offset]), int(durations[offset])
 
 
 @dataclass
 class WrittenTrack:
-    """Blocs écrits d'une piste, accumulés pendant une lecture que la préparation fait déjà."""
+    """Blocs écrits d'une piste, comparés un à un à leurs unités attendues pendant une lecture déjà faite."""
 
     video: bool
     length_size: int = 4
+    expected: ExpectedUnits | None = None
+    label: str = ""
     count: int = 0
-    timestamps: list[int] = field(default_factory=list)  # ns
-    durations: list[int] = field(default_factory=list)  # ns, -1 si absente
-    sizes: list[int] = field(default_factory=list)
+    first_timestamp_ns: int | None = None
     digest: "hashlib.blake2b" = field(default_factory=lambda: hashlib.blake2b(digest_size=32))
+    error: str | None = None
 
     def add(self, timestamp_ns: int, duration_ns: int | None, payload: bytes) -> None:
+        rank = self.count
         self.count += 1
-        self.timestamps.append(timestamp_ns)
-        self.durations.append(-1 if duration_ns is None else duration_ns)
+        if self.first_timestamp_ns is None:
+            self.first_timestamp_ns = timestamp_ns
+        size = 0
         if self.video:
-            size = 0
             offset = 0
             while offset + self.length_size <= len(payload):
                 length = int.from_bytes(payload[offset:offset + self.length_size], "big")
                 offset += self.length_size
-                nal = payload[offset:offset + length]
+                nal = payload[offset:offset + length].rstrip(b"\0")
                 offset += length
-                update_nal_digest(self.digest, nal)
-                size += len(nal)
-            self.sizes.append(size)
+                if nal:
+                    update_nal_digest(self.digest, nal)
+                    size += 4 + len(nal)
         else:
             self.digest.update(payload)
-            self.sizes.append(len(payload))
+            size = len(payload)
+        expected = self.expected
+        if expected is None or self.error is not None:
+            return
+        name = self.label or "piste"
+        if rank >= len(expected):
+            self.error = f"{name} : bloc {rank} écrit au-delà des {len(expected)} unités lues par la passe"
+            return
+        stamp_ms, unit_size, unit_duration = expected.at(rank)
+        if unit_size != size:
+            self.error = f"{name} : bloc {rank} de {size} octets pour une unité de {unit_size}"
+        elif rank not in expected.untimed and timestamp_ns // 1_000_000 != stamp_ms:
+            self.error = f"{name} : bloc {rank} écrit à {timestamp_ns // 1_000_000} ms au lieu de {stamp_ms} ms"
+        elif duration_ns is not None and unit_duration >= 0 and duration_ns // 1_000_000 != unit_duration:
+            self.error = f"{name} : bloc {rank} d'une durée différente de son unité"
 
 
-def quantized_ms(pts_90k: np.ndarray) -> np.ndarray:
-    """Horodatage Matroska (1 ms) d'un PTS relatif à 90 kHz, arrondi au plus proche (mesuré en A0)."""
-    return np.floor(pts_90k / 90 + 0.5).astype(np.int64)
-
-
-def check_written(spec: StreamSpec, packets: np.ndarray, written: WrittenTrack, source_digest: str, *,
-                  units: list[tuple[int, int]] | None = None, untimed: set[int] | None = None) -> None:
-    """Écriture confirmée : bloc i = unité i du relevé de la passe (paquet, ou jeu d'affichage PGS), même instant
-    quantifié à 1 ms, même empreinte forte que la source dans la représentation commune."""
+def check_written(spec: StreamSpec, written: WrittenTrack, source_digest: str) -> None:
+    """Écriture confirmée : erreurs relevées au fil de la lecture, nombre de blocs, empreinte forte."""
     name = spec.name
-    if units is None:
-        unit_pts = packets["pts"]
-    else:
-        unit_pts = np.array([packets["pts"][first] for first, _last in units], dtype=np.int64)
-    if written.count != len(unit_pts):
-        raise PassCheckError(f"{name} : {len(unit_pts)} unités lues par la passe, {written.count} blocs écrits")
-    expected = quantized_ms(unit_pts)
-    actual = np.array(written.timestamps, dtype=np.int64) // 1_000_000
-    mismatch = expected != actual
-    if untimed:
-        mismatch[np.array(sorted(untimed), dtype=np.int64)] = False  # groupes orphelins retirés ensuite
-    wrong = np.flatnonzero(mismatch)
-    if wrong.size:
-        rank = int(wrong[0])
-        raise PassCheckError(f"{name} : bloc {rank} écrit à {int(actual[rank])} ms au lieu de {int(expected[rank])} ms")
+    if written.error is not None:
+        raise PassCheckError(written.error)
+    expected = written.expected
+    if expected is not None and written.count != len(expected):
+        raise PassCheckError(f"{name} : {len(expected)} unités lues par la passe, {written.count} blocs écrits")
     if written.digest.hexdigest() != source_digest:
         raise PassCheckError(f"{name} : contenu écrit différent de la source (empreinte forte)")
 
 
 def survey_records(path: Path) -> np.ndarray:
-    return np.fromfile(path, dtype=RECORD) if path.exists() else np.zeros(0, dtype=RECORD)
+    return np.memmap(path, dtype=RECORD, mode="r") if path.exists() and path.stat().st_size else \
+        np.zeros(0, dtype=RECORD)

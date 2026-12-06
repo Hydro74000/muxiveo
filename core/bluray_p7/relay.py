@@ -7,98 +7,116 @@ relevé indépendant. Les journaux des deux processus sont filtrés au fil de l'
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import queue
 import re
 import subprocess
 import sys
 import threading
-from typing import Any, BinaryIO, Callable
+from typing import Any, Callable, Iterator
 
 from core.bluray_p7.clip import EligibleClip
 from core.bluray_p7.survey import WINDOW, StreamSurvey
 from core.subprocess_utils import kill_process_tree, subprocess_windows_no_window_kwargs
 
-#: Lignes « debug » du démultiplexeur gardées par motif (le reste est compté puis oublié).
-_MAX_KEPT = 200
-#: Correction temporelle du démultiplexeur (avertissement d'une piste démarrée, correction inter-flux) : refus.
+#: Exemples gardés par clé (le décompte, lui, est exact : verdict calculé sur tout le journal).
+_EXAMPLES = 3
+#: Préfixe FFmpeg ``[contexte @ 0xadresse] [niveau] message`` (``-loglevel level+…``).
+_PREFIX = re.compile(r"^\[(?P<context>[^\]@]+?) @ (?P<address>0x[0-9a-fA-F]+)\] \[(?P<level>\w+)\] (?P<message>.*)$")
+#: Correction temporelle du démultiplexeur (décalage de toute l'entrée) : refus, quel que soit le flux.
 _CORRECTION = re.compile(r"timestamp discontinuity", re.IGNORECASE)
-_STREAM_ID = re.compile(r"stream id=(\d+)", re.IGNORECASE)
 #: Estimation de cadence du sondage, sans correction : ignorée.
 _IGNORED = re.compile(r"DTS discontinuity in stream", re.IGNORECASE)
-_CONTINUITY = re.compile(r"Continuity check failed for pid (\d+)", re.IGNORECASE)
-#: « PES packet size mismatch » ne nomme pas son flux : il marque le paquet, que « Packet corrupt » nomme ensuite.
+_CONTINUITY = re.compile(r"Continuity check failed for pid (\d+) expected (\d+) got (\d+)", re.IGNORECASE)
+_TRANSPORT = re.compile(r"(TEI flag|transport error|corrupt (decoded )?frame|Invalid data found)", re.IGNORECASE)
+#: « PES packet size mismatch » ne nomme pas son flux : le paquet rendu aussitôt par le même démultiplexeur porte
+#: « Packet corrupt (stream = N » ; une seconde taille incohérente avant lui reste non attribuée.
 _SIZE_MISMATCH = re.compile(r"PES packet size mismatch", re.IGNORECASE)
 _CORRUPT = re.compile(r"Packet corrupt \(stream = (\d+)", re.IGNORECASE)
-_TRANSPORT = re.compile(r"(transport error|corrupt (decoded )?frame|Invalid data found)", re.IGNORECASE)
 _MUXER = re.compile(r"(Non-monotonic DTS|non monotonically increasing dts|Application provided invalid|"
                     r"dropping|Discarding|Too many packets buffered|Timestamps are unset|"
                     r"did not produce proper pts)", re.IGNORECASE)
-#: « Timestamps are unset in a packet for stream N » : flux N du muxeur qui l'émet (fichier non nommé).
 _UNSET = re.compile(r"Timestamps are unset in a packet for stream (\d+)", re.IGNORECASE)
-_OUTPUT_STREAM = re.compile(r"(?:output stream|stream) (\d+):(\d+)", re.IGNORECASE)
+_OUTPUT_STREAM = re.compile(r"(?:output stream|stream) #?(\d+):(\d+)", re.IGNORECASE)
+#: Contexte d'un flux de sortie de fftools (``vost#0:1/copy``, ``aost#…``, ``sost#…``) : sortie et flux nommés.
+_OUTPUT_CONTEXT = re.compile(r"^[avsdt]?ost#(\d+):(\d+)")
 
 
 @dataclass
 class Diagnostics:
-    """Journal filtré d'un processus, chaque ligne rattachée à son flux quand le journal le nomme.
+    """Journal filtré d'un processus : décompte exact par catégorie et par clé, quelques exemples par clé.
 
-    ``corrections`` : (PID ou ``None`` pour une correction inter-flux, ligne) ; ``continuity`` : (PID, ligne) ;
-    ``transport`` : (index démultiplexé ou ``None``, ligne) ; ``muxer`` : ((sortie, flux) ou ``None``, ligne).
+    Clés : ``correction`` → ``None`` ; ``continuity`` → (PID, attendu, reçu) ; ``transport`` → index démultiplexé
+    ou ``None`` (non attribué) ;
+    ``muxer`` → (muxeur, adresse, flux du muxeur ou ``None``) ou (-1, sortie, flux) quand le journal nomme
+    ``sortie:flux`` ; ``error`` → ``None``. Aucun quota ne masque une ligne : chaque catégorie est comptée.
     """
 
-    corrections: list[tuple[int | None, str]] = field(default_factory=list)
-    continuity: list[tuple[int, str]] = field(default_factory=list)
-    transport: list[tuple[int | None, str]] = field(default_factory=list)
-    muxer: list[tuple[tuple[int, int] | None, str]] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
+    counts: dict[tuple[str, object], int] = field(default_factory=dict)
+    examples: dict[tuple[str, object], list[str]] = field(default_factory=dict)
     lines: int = 0
     tail: deque[str] = field(default_factory=lambda: deque(maxlen=40))
-    _mismatch: list[str] = field(default_factory=list)
+    _pending: dict[str, str] = field(default_factory=dict)
+
+    def _add(self, category: str, key: object, line: str) -> None:
+        slot = (category, key)
+        self.counts[slot] = self.counts.get(slot, 0) + 1
+        kept = self.examples.setdefault(slot, [])
+        if len(kept) < _EXAMPLES:
+            kept.append(line)
 
     def consume(self, line: str) -> None:
         self.lines += 1
         self.tail.append(line)
-        if _IGNORED.search(line):
+        match = _PREFIX.match(line)
+        context, address, message = ((match.group("context"), match.group("address"), match.group("message"))
+                                     if match else ("", "", line))
+        if _IGNORED.search(message):
             return
-        if _CORRECTION.search(line):
-            match = _STREAM_ID.search(line)
-            _keep(self.corrections, (int(match.group(1)) if match else None, line))
-        elif match := _CONTINUITY.search(line):
-            _keep(self.continuity, (int(match.group(1)), line))
-        elif _SIZE_MISMATCH.search(line):
-            self._mismatch.append(line)
-        elif match := _CORRUPT.search(line):
-            index = int(match.group(1))
-            for pending in self._mismatch:
-                _keep(self.transport, (index, pending))
-            self._mismatch.clear()
-            _keep(self.transport, (index, line))
-        elif _TRANSPORT.search(line):
-            _keep(self.transport, (None, line))
-        elif _MUXER.search(line):
-            match = _OUTPUT_STREAM.search(line)
-            unset = _UNSET.search(line)
-            if match:
-                target: tuple[int, int] | None = (int(match.group(1)), int(match.group(2)))
-            elif unset:
-                target = (-1, int(unset.group(1)))
+        if _CORRECTION.search(message):
+            self._add("correction", None, line)
+        elif found := _CONTINUITY.search(message):
+            self._add("continuity", (int(found.group(1)), int(found.group(2)), int(found.group(3))), line)
+        elif _SIZE_MISMATCH.search(message):
+            previous = self._pending.pop(address, None)
+            if previous is not None:
+                self._add("transport", None, previous)
+            self._pending[address] = line
+        elif found := _CORRUPT.search(message):
+            index = int(found.group(1))
+            pending = self._pending.pop(address, None)
+            if pending is not None:
+                self._add("transport", index, pending)
+            self._add("transport", index, line)
+        elif _TRANSPORT.search(message):
+            self._add("transport", None, line)
+        elif _MUXER.search(message):
+            named = _OUTPUT_STREAM.search(message) or _OUTPUT_CONTEXT.match(context)
+            unset = _UNSET.search(message)
+            muxer = context.rsplit("/", 1)[-1]
+            if named:
+                key: object = (-1, int(named.group(1)), int(named.group(2)))
             else:
-                target = None
-            _keep(self.muxer, (target, line))
+                key = (muxer, address, int(unset.group(1)) if unset else None)
+            self._add("muxer", key, line)
         elif "[error]" in line or "[fatal]" in line:
-            _keep(self.errors, line)
+            self._add("error", None, line)
 
     def finish(self) -> None:
-        """Taille de PES incohérente jamais rattachée à un paquet : flux inconnu, retenue comme perte."""
-        for pending in self._mismatch:
-            _keep(self.transport, (None, pending))
-        self._mismatch.clear()
+        """Taille incohérente jamais suivie de son paquet : flux inconnu, retenue comme perte non attribuée."""
+        for line in self._pending.values():
+            self._add("transport", None, line)
+        self._pending.clear()
 
+    def entries(self, category: str) -> list[tuple[object, int, list[str]]]:
+        """(clé, décompte, exemples) de ``category``, dans l'ordre d'apparition."""
+        return [(key, count, self.examples[(kind, key)]) for (kind, key), count in self.counts.items()
+                if kind == category]
 
-def _keep(target: list, entry: object) -> None:
-    if len(target) < _MAX_KEPT:
-        target.append(entry)
+    def first(self, category: str) -> str | None:
+        found = self.entries(category)
+        return found[0][2][0] if found else None
 
 
 def start_process(command: list[str], *, stdin: Any = subprocess.DEVNULL, stdout: Any = subprocess.DEVNULL
@@ -135,9 +153,58 @@ def start_process(command: list[str], *, stdin: Any = subprocess.DEVNULL, stdout
     return proc
 
 
-def _drain(stream: BinaryIO, diagnostics: Diagnostics) -> None:
-    for raw in iter(stream.readline, b""):
-        diagnostics.consume(raw.decode("utf-8", "replace").rstrip())
+def drain_stderr(proc: subprocess.Popen, diagnostics: Diagnostics) -> threading.Thread:
+    """Fil qui vide ``stderr`` ligne à ligne dans ``diagnostics`` (un pipe plein bloquerait le processus)."""
+    stream = proc.stderr
+    assert stream is not None
+
+    def run() -> None:
+        for raw in iter(stream.readline, b""):
+            diagnostics.consume(raw.decode("utf-8", "replace").rstrip())
+
+    thread = threading.Thread(target=run, name="bluray-stderr", daemon=True)
+    thread.start()
+    return thread
+
+
+def close_process(proc: subprocess.Popen) -> None:
+    """Processus terminé : pipes fermés et job Windows libéré."""
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+    job = getattr(proc, "_muxiveo_job", None)
+    if job is not None:
+        try:
+            job.close()
+        except OSError:
+            pass
+        setattr(proc, "_muxiveo_job", None)
+
+
+@contextmanager
+def cancel_event(cancelled: Callable[[], bool] | None) -> Iterator[threading.Event | None]:
+    """Événement levé dès que ``cancelled`` répond vrai (sondes à événement d'annulation), fil arrêté à la sortie."""
+    if cancelled is None:
+        yield None
+        return
+    event, done = threading.Event(), threading.Event()
+
+    def poll() -> None:
+        while not done.wait(0.1):
+            if cancelled():
+                event.set()
+                return
+
+    thread = threading.Thread(target=poll, name="bluray-cancel-poll", daemon=True)
+    thread.start()
+    try:
+        yield event
+    finally:
+        done.set()
+        thread.join()
 
 
 def reader_command(ffmpeg: str, clip: EligibleClip) -> list[str]:
@@ -159,15 +226,25 @@ class RelayResult:
     pass_code: int
     reader: Diagnostics
     passe: Diagnostics
+    #: Passe sortie avant la fin des octets (pipe rompu) : lecteur arrêté, lecture incomplète.
+    pass_left_early: bool = False
+
+
+def _read(stream: Any, size: int) -> bytes:
+    read1 = getattr(stream, "read1", None)
+    return read1(size) if read1 is not None else stream.read(size)
 
 
 def relay(
     reader_cmd: list[str], pass_cmd: list[str], survey: StreamSurvey, *,
     cancelled: Callable[[], bool] | None = None, on_progress: Callable[[int], None] | None = None,
+    abort: Callable[[], str | None] | None = None,
 ) -> RelayResult:
     """Lit une seule fois les octets du lecteur, les transmet à la passe et au relevé (fenêtres alignées).
 
-    Le relevé tourne dans son propre fil, nourri par une file bornée ; toute erreur arrête les deux processus.
+    Le relevé tourne dans son propre fil, nourri par une file bornée. Annulation, erreur du relevé ou motif rendu
+    par ``abort`` (refus anticipé, ex. clip riche en bourrage) arrêtent les deux processus, y compris pendant une
+    lecture, une écriture ou l'attente de leur fin : la surveillance reste active jusqu'à la fin des deux.
     """
     reader_diag, pass_diag = Diagnostics(), Diagnostics()
     reader = start_process(reader_cmd, stdout=subprocess.PIPE)
@@ -176,55 +253,57 @@ def relay(
     except BaseException:
         kill_process_tree(reader)
         reader.wait()
+        close_process(reader)
         raise
-    assert reader.stdout is not None and reader.stderr is not None
-    assert passe.stdin is not None and passe.stderr is not None
-    drains = [threading.Thread(target=_drain, args=(proc.stderr, diag), daemon=True)
-              for proc, diag in ((reader, reader_diag), (passe, pass_diag))]
-    for thread in drains:
-        thread.start()
+    assert reader.stdout is not None and passe.stdin is not None
+    drains = [drain_stderr(reader, reader_diag), drain_stderr(passe, pass_diag)]
     windows: queue.Queue[bytes | None] = queue.Queue(maxsize=8)
     failure: list[BaseException] = []
+    stop = threading.Event()
+    reason: list[str] = []
+
+    def halt() -> None:
+        stop.set()
+        kill_process_tree(reader, timeout=0.2)
+        kill_process_tree(passe, timeout=0.2)
 
     def consume() -> None:
         try:
             while (window := windows.get()) is not None:
-                survey.feed(window)
+                if not stop.is_set():
+                    survey.feed(window)
         except BaseException as exc:  # noqa: BLE001 — transmis au fil principal
             failure.append(exc)
+            halt()
             while windows.get() is not None:
                 pass
 
     scanner = threading.Thread(target=consume, name="bluray-survey", daemon=True)
     scanner.start()
-    stop_watch = threading.Event()
+    finished = threading.Event()
 
     def watch() -> None:
-        # Un lecteur bloqué (disque lent, libbluray muet) n'empêche jamais l'annulation.
-        while not stop_watch.wait(0.1):
+        # Un lecteur bloqué (disque lent, libbluray muet), une passe bloquée ou une attente de fin n'empêchent
+        # jamais l'annulation ni un refus anticipé.
+        while not finished.wait(0.1):
             if cancelled is not None and cancelled():
-                kill_process_tree(reader, timeout=0.2)
-                kill_process_tree(passe, timeout=0.2)
-                return
+                halt()
+            elif abort is not None and not reason and (found := abort()):
+                reason.append(found)
+                halt()
 
-    watcher = threading.Thread(target=watch, name="bluray-relay-cancel", daemon=True)
+    watcher = threading.Thread(target=watch, name="bluray-relay-watch", daemon=True)
     watcher.start()
     delivered = 0
     pending = bytearray()
-    interrupted = False
+    left_early = False
     try:
-        while True:
-            if cancelled is not None and cancelled():
-                interrupted = True
-                break
-            if failure:
-                break
-            chunk = reader.stdout.read1(4 * 1024 * 1024) if hasattr(reader.stdout, "read1") else \
-                reader.stdout.read(4 * 1024 * 1024)
+        while not stop.is_set():
+            chunk = _read(reader.stdout, 4 * 1024 * 1024)
             if not chunk:
                 break
             pending += chunk
-            while len(pending) >= WINDOW:
+            while len(pending) >= WINDOW and not stop.is_set():
                 window = bytes(pending[:WINDOW])
                 del pending[:WINDOW]
                 passe.stdin.write(window)
@@ -232,41 +311,45 @@ def relay(
                 delivered += len(window)
                 if on_progress is not None:
                     on_progress(delivered)
-        if pending and not interrupted and not failure:
+        if pending and not stop.is_set():
             # Fin du clip : une queue hors paquet entier est transmise telle quelle (le compte d'octets la refuse).
             window = bytes(pending)
             passe.stdin.write(window)
             windows.put(window[:len(window) - len(window) % 192])
             delivered += len(window)
     except BrokenPipeError:
-        pass  # passe arrêtée : son code et son journal disent pourquoi
+        # Passe sortie avant la fin : le lecteur, dont plus personne ne vide la sortie, est arrêté.
+        left_early = True
+        kill_process_tree(reader, timeout=0.2)
     except BaseException:
-        interrupted = True
+        halt()
         raise
     finally:
-        stop_watch.set()
-        watcher.join()
-        if cancelled is not None and cancelled():
-            interrupted = True
         windows.put(None)
-        scanner.join()
-        if interrupted or failure:
-            kill_process_tree(reader)
-            kill_process_tree(passe)
         try:
             passe.stdin.close()
         except OSError:
             pass
         reader_code = reader.wait()
         pass_code = passe.wait()
+        finished.set()
+        watcher.join()
+        scanner.join()
         for thread in drains:
             thread.join()
         reader_diag.finish()
         pass_diag.finish()
-        reader.stdout.close()
+        close_process(reader)
+        close_process(passe)
         survey.close()
     if failure:
         raise failure[0]
-    if interrupted:
+    if cancelled is not None and cancelled():
         raise RelayCancelled()
-    return RelayResult(delivered, reader_code, pass_code, reader_diag, pass_diag)
+    if reason:
+        raise RelayAborted(reason[0])
+    return RelayResult(delivered, reader_code, pass_code, reader_diag, pass_diag, left_early)
+
+
+class RelayAborted(RuntimeError):
+    """Lecture unique arrêtée par un refus anticipé (motif destiné à l'utilisateur)."""

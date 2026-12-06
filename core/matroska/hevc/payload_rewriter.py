@@ -47,7 +47,7 @@ from ..native_muxer import (
     _HvccComponents,
 )
 from ..reader import MatroskaBlock, MatroskaReader, payload_children
-from ..writer import MatroskaWriteProgress, MatroskaWriter
+from ..writer import MatroskaWriteProgress, MatroskaWriter, strip_track_statistics_tags
 from .static_hdr import MasteringColour, static_hdr_from_nals
 from .static_hdr import with_colour_static_hdr as _with_light_levels
 from ..validation import MatroskaPacketValidation
@@ -459,8 +459,10 @@ def rewrite_file_video_payloads(
         output, mux_tracks, _packets(),
         timestamp_scale_ns=reader.timestamp_scale_ns(),
         duration_ns=reader.segment_duration_ns() or 0,
-        opaque_top_level=tuple(raw for kind in (ATTACHMENTS_ID, CHAPTERS_ID, TAGS_ID)
-                               for raw in reader.raw_top_level(kind)),
+        # Statistiques recopiées retirées : le writer les régénère (sinon chaque piste en porterait deux jeux).
+        opaque_top_level=tuple(raw for kind in (ATTACHMENTS_ID, CHAPTERS_ID) for raw in reader.raw_top_level(kind))
+        + tuple(stripped for raw in reader.raw_top_level(TAGS_ID)
+                if (stripped := strip_track_statistics_tags(raw, {track.uid for track in tracks}))),
         title=reader.segment_title(), regenerate_statistics=True,
         muxing_app=muxing_app or "Muxiveo", writing_app=writing_app or "Muxiveo",
     )

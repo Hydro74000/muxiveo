@@ -1,7 +1,9 @@
 """Relevé indépendant de FFmpeg sur les octets livrés par libbluray : PES, empreintes, continuité, neutralisations.
 
-Analyse vectorisée (numpy) des en-têtes TS des seuls PID de la passe, PES réassemblés pour ces PID. Le relevé est
-écrit en flux sur disque (enregistrements compacts) : un film entier n'est jamais gardé en mémoire.
+Analyse vectorisée (numpy) des en-têtes TS, PES réassemblés pour les seuls PID de la passe. Le relevé est écrit en
+flux sur disque (enregistrements compacts) : un film entier n'est jamais gardé en mémoire. Pour chaque PID du filtre
+de libbluray, les débuts de PES livrés sont aussi consignés avec l'instant que lit le filtre (contrôle exact des
+neutralisations, :mod:`core.bluray_p7.neutralized`).
 """
 from __future__ import annotations
 
@@ -14,34 +16,57 @@ import zlib
 
 import numpy as np
 
+from core.bluray_p7.audio_frames import SplitState, split_units
 from core.bluray_p7.clip import ALIGNED_UNIT, M2TS_PACKET
 
 #: Fenêtre de lecture : unités alignées entières (≈ 8 Mio).
 WINDOW = ALIGNED_UNIT * 1365
 NULL_PID = 0x1FFF
-#: Paquets livrés en 0x1FFF au-delà desquels la relecture ponctuelle est jugée indéterminée (refus).
+#: Paquets livrés en 0x1FFF au-delà desquels la relecture ponctuelle est jugée indéterminée (refus pendant la passe).
 MAX_NULL_PACKETS = 2_000_000
+#: Ruptures de continuité consignées par PID au-delà desquelles le relevé se déclare saturé (refus).
+MAX_BREAKS = 100_000
 
 RECORD = np.dtype([
     ("spn", "<u8"), ("pts", "<i8"), ("dts", "<i8"), ("size", "<u4"), ("adler", "<u4"), ("flags", "<u2"),
-    ("ext", "<i2"),
+    ("ext", "<i2"), ("csize", "<u4"), ("units", "<u2"), ("samples", "<u4"), ("rate", "<u4"),
 ])
-#: ``flags`` : PES malformé (en-tête invalide, longueur incohérente).
+#: ``flags`` : PES malformé (en-tête invalide, longueur incohérente, PTS absent là où le flux l'exige).
 MALFORMED = 1
+#: ``flags`` : PES PGS ouvrant un jeu d'affichage (segment PCS en tête).
+COMPOSITION = 2
+#: Débuts de PES livrés d'un PID du filtre : instant lu par libbluray (-1 : aucun), drapeaux ``PUSI_*``.
+PUSI = np.dtype([("spn", "<u8"), ("pid", "<u2"), ("pts", "<i8"), ("flags", "<u1")])
+#: libbluray n'examine pas ce début (erreur de transport, sans charge, champ d'adaptation trop long).
+PUSI_SKIPPED = 1
+#: Instant que libbluray lirait au-delà du paquet (en-tête PES coupé) : neutralisation non vérifiable.
+PUSI_INDETERMINATE = 2
 _COLUMNS = np.arange(M2TS_PACKET, dtype=np.int16)
+_VALID_STREAM_IDS = frozenset({0xBD, 0xBE, 0xBF, 0xFD, *range(0xC0, 0xF0)})
 
 
-def _timestamp(raw: bytes, position: int) -> int:
+def _timestamp(raw: bytes, position: int, prefix: int) -> int | None:
+    """Horodatage 33 bits ; ``None`` si les bits de marquage ou le préfixe sont faux."""
     b = raw[position:position + 5]
+    if (b[0] >> 4) != prefix or not (b[0] & 1 and b[2] & 1 and b[4] & 1):
+        return None
     return ((b[0] >> 1) & 0x07) << 30 | b[1] << 22 | (b[2] >> 1) << 15 | b[3] << 7 | b[4] >> 1
 
 
 def parse_pes_header(raw: bytes) -> tuple[int, int, int, int, str]:
-    """(PTS, DTS, longueur d'en-tête, extension d'identifiant de flux, défaut) ; -1 = absent."""
+    """(PTS, DTS, longueur d'en-tête, extension d'identifiant de flux, défaut) ; -1 = absent.
+
+    Contrôles : code de début, identifiant de flux, bits « 10 », marquages des horodatages, champs annoncés
+    contenus dans l'en-tête, octets de bourrage à 0xFF.
+    """
     if len(raw) < 9 or raw[:3] != b"\0\0\1":
         return -1, -1, 0, -1, "code de début absent"
+    if raw[3] not in _VALID_STREAM_IDS:
+        return -1, -1, 0, -1, f"identifiant de flux 0x{raw[3]:02x} inattendu"
     if raw[3] in (0xBE, 0xBF):
         return -1, -1, 6, -1, ""
+    if raw[6] & 0xC0 != 0x80:
+        return -1, -1, 0, -1, "marquage de l'en-tête PES invalide"
     flags, header_length = raw[7], raw[8]
     end = 9 + header_length
     if len(raw) < end:
@@ -51,31 +76,72 @@ def parse_pes_header(raw: bytes) -> tuple[int, int, int, int, str]:
     if flags & 0x80:
         if position + 5 > end:
             return -1, -1, end, -1, "PTS hors de l'en-tête"
-        pts = _timestamp(raw, position)
+        found = _timestamp(raw, position, 3 if flags & 0x40 else 2)
+        if found is None:
+            return -1, -1, end, -1, "PTS mal marqué"
+        pts = found
         position += 5
         if flags & 0x40:
             if position + 5 > end:
                 return -1, -1, end, -1, "DTS hors de l'en-tête"
-            dts = _timestamp(raw, position)
+            found = _timestamp(raw, position, 1)
+            if found is None:
+                return -1, -1, end, -1, "DTS mal marqué"
+            dts = found
             position += 5
     elif flags & 0x40:
         return -1, -1, end, -1, "DTS sans PTS"
     position += (6 if flags & 0x20 else 0) + (3 if flags & 0x10 else 0) + (1 if flags & 0x08 else 0)
     position += (1 if flags & 0x04 else 0) + (2 if flags & 0x02 else 0)
     extension = -1
-    if flags & 0x01 and position < end:
+    if flags & 0x01:
+        if position >= end:
+            return -1, -1, end, -1, "extension hors de l'en-tête"
         extension_flags = raw[position]
         position += 1
         position += (16 if extension_flags & 0x80 else 0)
-        if extension_flags & 0x40 and position < end:
+        if extension_flags & 0x40:
+            if position >= end:
+                return -1, -1, end, -1, "extension hors de l'en-tête"
             position += 1 + raw[position]
         position += (2 if extension_flags & 0x20 else 0) + (2 if extension_flags & 0x10 else 0)
-        if extension_flags & 0x01 and position + 1 < end:
-            if raw[position] & 0x7F:
+        if extension_flags & 0x01:
+            if position + 2 > end:
+                return -1, -1, end, -1, "extension hors de l'en-tête"
+            length = raw[position] & 0x7F
+            if length and raw[position + 1] & 0x80 == 0:
                 extension = raw[position + 1] & 0x7F
+            position += 1 + length
     if position > end:
-        return -1, -1, end, -1, "extension hors de l'en-tête"
+        return -1, -1, end, -1, "champs hors de l'en-tête"
+    if any(byte != 0xFF for byte in raw[position:end]):
+        return -1, -1, end, -1, "bourrage de l'en-tête PES invalide"
     return pts, dts, end, extension, ""
+
+
+def libbluray_pts(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Instant lu par le filtre de libbluray sur des paquets de début de PES (``_filter_es_pts``) et drapeaux.
+
+    Même lecture que ``m2ts_filter.c`` : charge après le champ d'adaptation, code de début, longueur ≥ 9,
+    identifiant ≠ 0xBF et PTS annoncé ; -1 sinon. ``PUSI_SKIPPED`` : début non examiné par libbluray.
+    """
+    tp_error = (rows[:, 5] & 0x80) != 0
+    payload = (rows[:, 7] & 0x10) != 0
+    adaptation = (rows[:, 7] & 0x20) != 0
+    offset = np.where(adaptation, rows[:, 8].astype(np.int32) + 5, 4)
+    skipped = tp_error | ~payload | (offset >= 188)
+    start = 4 + np.minimum(offset, 187)
+    length = 188 - offset
+    index = np.minimum(start[:, None] + np.arange(14)[None, :], M2TS_PACKET - 1)
+    head = np.take_along_axis(rows, index, axis=1).astype(np.int64)
+    readable = (head[:, 0] == 0) & (head[:, 1] == 0) & (head[:, 2] == 1) & (length >= 9) & (head[:, 3] != 0xBF) \
+        & ((head[:, 7] & 0x80) != 0)
+    beyond = readable & (start + 14 > M2TS_PACKET)
+    pts = ((head[:, 9] & 0x0E) << 29) | (head[:, 10] << 22) | ((head[:, 11] & 0xFE) << 14) | (head[:, 12] << 7) \
+        | ((head[:, 13] & 0xFE) >> 1)
+    pts = np.where(readable, pts, -1)
+    flags = np.where(skipped, PUSI_SKIPPED, 0) | np.where(beyond & ~skipped, PUSI_INDETERMINATE, 0)
+    return pts, flags.astype(np.uint8)
 
 
 def annexb_nals(data: bytes) -> Iterator[bytes]:
@@ -104,55 +170,82 @@ class PidSurvey:
 
     pid: int
     records_path: Path
-    video: bool
+    kind: str
     keep_payloads: bool
     count: int = 0
     digests: dict[int, "hashlib.blake2b"] = field(default_factory=dict)
-    nal_count: int = 0
-    continuity_errors: list[int] = field(default_factory=list)
+    #: Ruptures de continuité : (paquet, paquet livré précédent du PID, compteur attendu, compteur reçu).
+    breaks: list[tuple[int, int, int, int]] = field(default_factory=list)
+    breaks_overflow: bool = False
     transport_errors: list[int] = field(default_factory=list)
     malformed: list[tuple[int, str]] = field(default_factory=list)
     last_cc: int | None = None
-    #: Premier PES livré porteur d'un PTS : (rang du paquet, PTS) — sondage adaptatif (E2).
-    first: tuple[int, int] | None = None
+    last_spn: int = -1
+    #: Plus grand PTS livré (borne de temps du sondage).
+    last_pts: int = -1
+    #: Premier PES utile livré de chaque flux du PID (groupe → (paquet, PTS)) ; PGS : premier PCS (dimensions).
+    firsts: dict[int, tuple[int, int]] = field(default_factory=dict)
     _pending: list[tuple] = field(default_factory=list)
     _buffer: bytearray = field(default_factory=bytearray)
     _spn: int = -1
     _handle: BinaryIO | None = None
     _payloads: BinaryIO | None = None
+    _units: BinaryIO | None = None
+    _split: dict[int, SplitState] = field(default_factory=dict)
+
+    @property
+    def video(self) -> bool:
+        return self.kind == "video"
+
+    @property
+    def first(self) -> tuple[int, int] | None:
+        return min(self.firsts.values()) if self.firsts else None
 
     def records(self) -> np.ndarray:
-        """Enregistrements PES (ordre du fichier) ; lus depuis le disque après :meth:`StreamSurvey.close`."""
+        """Enregistrements PES (ordre du fichier), projetés depuis le disque sans les charger en mémoire."""
         if not self.records_path.exists() or not self.count:
             return np.zeros(0, dtype=RECORD)
-        return np.fromfile(self.records_path, dtype=RECORD)
+        return np.memmap(self.records_path, dtype=RECORD, mode="r")
 
     def digest(self, group: int = 0) -> str:
         found = self.digests.get(group)
         return found.hexdigest() if found is not None else hashlib.blake2b(digest_size=32).hexdigest()
+
+    @property
+    def units_path(self) -> Path:
+        return self.records_path.with_name(f"units-{self.pid:04x}.bin")
 
 
 class StreamSurvey:
     """Relevé incrémental : :meth:`feed` reçoit les fenêtres livrées dans l'ordre, :meth:`close` termine."""
 
     def __init__(self, work_dir: Path, pids: dict[int, str], *, payload_pids: set[int] | None = None,
-                 groups: dict[int, dict[int, int]] | None = None, lpcm_pids: set[int] | None = None) -> None:
-        """``pids`` : PID → nature (``video`` : empreinte sur les NAL normalisées ; autre : charge concaténée).
-        ``groups`` : PID → extension d'identifiant de flux → flux démultiplexé (un PID TrueHD + AC-3 donne deux
-        flux ; défaut : un seul flux par PID, extensions entrelacées comme DTS-HD). ``payload_pids`` : PID dont
-        les PES sont conservés en entier (référence PGS)."""
+                 groups: dict[int, dict[int, int]] | None = None, lpcm_pids: set[int] | None = None,
+                 codecs: dict[int, dict[int, str]] | None = None, filter_pids: frozenset[int] = frozenset()
+                 ) -> None:
+        """``pids`` : PID → nature (``video`` : empreinte sur les NAL normalisées, PTS exigé ; ``audio`` : PTS
+        exigé, unités relevées ; ``pgs`` : PTS exigé sur le PCS ; autre : charge seule). ``groups`` : PID →
+        extension d'identifiant de flux → flux démultiplexé (un PID TrueHD + AC-3 donne deux flux). ``codecs`` :
+        PID → flux → codec (découpage audio). ``payload_pids`` : PID dont les PES sont conservés en entier
+        (référence PGS). ``filter_pids`` : PID du filtre de libbluray, dont les débuts de PES livrés sont consignés.
+        """
         from core.bluray_p7.lpcm import LpcmReference
 
         self.work_dir = work_dir
         self.groups = groups or {}
+        self.codecs = codecs or {}
         #: Référence LPCM décodée indépendamment (D8), par PID converti en FLAC.
         self.lpcm = {pid: LpcmReference() for pid in (lpcm_pids or set())}
         keep = payload_pids or set()
         self.pids = {
-            pid: PidSurvey(pid, work_dir / f"survey-{pid:04x}.bin", kind == "video", pid in keep)
+            pid: PidSurvey(pid, work_dir / f"survey-{pid:04x}.bin", kind, pid in keep)
             for pid, kind in pids.items()
         }
         self._pid_array = np.array(sorted(pids), dtype=np.int32)
+        self._filter_array = np.array(sorted(filter_pids), dtype=np.int32)
+        self.pusi_path = work_dir / "pusi.bin"
+        self._pusi: BinaryIO | None = None
+        self.pusi_count = 0
         self.packets = 0
         self.encrypted_units: list[int] = []
         self.sync_losses: list[int] = []
@@ -189,6 +282,16 @@ class StreamSurvey:
             self.null_count += int(nulls.size)
             if self.null_count <= MAX_NULL_PACKETS:
                 self.null_packets.append((base + nulls).astype(np.uint64))
+        if self._filter_array.size:
+            starts = np.flatnonzero(((array[:, 5] & 0x40) != 0) & np.isin(pid, self._filter_array))
+            if starts.size:
+                pts, flags = libbluray_pts(array[starts])
+                log = np.zeros(starts.size, dtype=PUSI)
+                log["spn"], log["pid"], log["pts"], log["flags"] = base + starts, pid[starts], pts, flags
+                if self._pusi is None:
+                    self._pusi = self.pusi_path.open("wb")
+                log.tofile(self._pusi)
+                self.pusi_count += int(starts.size)
         selected = np.isin(pid, self._pid_array)
         if selected.any():
             for value in np.unique(pid[selected]).tolist():
@@ -203,21 +306,30 @@ class StreamSurvey:
         control = (header[:, 7] >> 4) & 3
         has_payload = (control & 1) == 1
         adaptation = (control & 2) != 0
-        offset = np.where(adaptation, 9 + header[:, 8].astype(np.int16), 8).astype(np.int16)
-        bad_adaptation = adaptation & (header[:, 8] > 183)
+        length = header[:, 8].astype(np.int16)
+        offset = np.where(adaptation, 9 + length, 8).astype(np.int16)
+        bad_adaptation = (control == 0) | (adaptation & has_payload & (length > 182)) \
+            | (adaptation & ~has_payload & (length != 183))
         if bad_adaptation.any():
-            survey.malformed.append((int(base + rows[np.flatnonzero(bad_adaptation)[0]]), "adaptation invalide"))
+            survey.malformed.append((int(base + rows[np.flatnonzero(bad_adaptation)[0]]), "champ d'adaptation invalide"))
         keep = has_payload & ~bad_adaptation
         cc = (header[:, 7] & 0x0F).astype(np.int16)[keep]
+        kept_rows = rows[keep]
         if cc.size:
-            previous = np.concatenate(([survey.last_cc], cc[:-1])) if survey.last_cc is not None else cc[:-1]
-            following = cc if survey.last_cc is not None else cc[1:]
-            breaks = np.flatnonzero((following - previous) % 16 != 1)
-            if breaks.size and len(survey.continuity_errors) < 64:
-                shift = 0 if survey.last_cc is not None else 1
-                survey.continuity_errors.extend((base + rows[keep][breaks + shift]).tolist())
+            previous_cc = np.concatenate(([survey.last_cc if survey.last_cc is not None else -1], cc[:-1]))
+            previous_spn = np.concatenate(([survey.last_spn], base + kept_rows[:-1]))
+            expected = (previous_cc + 1) % 16
+            breaks = np.flatnonzero((previous_cc >= 0) & (cc != expected))
+            if breaks.size:
+                for rank in breaks.tolist():
+                    if len(survey.breaks) >= MAX_BREAKS:
+                        survey.breaks_overflow = True
+                        break
+                    survey.breaks.append((int(base + kept_rows[rank]), int(previous_spn[rank]), int(expected[rank]),
+                                          int(cc[rank])))
             survey.last_cc = int(cc[-1])
-        rows, header, offset = rows[keep], header[keep], offset[keep]
+            survey.last_spn = int(base + kept_rows[-1])
+        rows, header, offset = kept_rows, header[keep], offset[keep]
         if not rows.size:
             return
         payload = header[_COLUMNS[None, :] >= offset[:, None]].tobytes()
@@ -245,24 +357,49 @@ class StreamSurvey:
         if not defect and declared and declared + 6 != len(data):
             defect = f"longueur annoncée {declared + 6} ≠ {len(data)}"
         payload = data[header_length:] if header_length else b""
-        flags = MALFORMED if defect else 0
-        if defect and len(survey.malformed) < 64:
-            survey.malformed.append((spn, defect))
+        flags = 0
+        if survey.kind == "pgs" and payload[:1] == b"\x16":
+            flags |= COMPOSITION
+        if not defect and pts < 0 and (survey.kind in ("video", "audio") or flags & COMPOSITION):
+            defect = "PTS absent"
+        if defect:
+            flags |= MALFORMED
+            if len(survey.malformed) < 64:
+                survey.malformed.append((spn, defect))
         group = self.groups.get(survey.pid, {}).get(extension, 0)
         digest = survey.digests.setdefault(group, hashlib.blake2b(digest_size=32))
+        csize = len(payload)
         if survey.video:
+            csize = 0
             for nal in annexb_nals(payload):
                 update_nal_digest(digest, nal)
-                survey.nal_count += 1
+                csize += 4 + len(nal)
         else:
             digest.update(payload)
-        # adler32 initialisé à 0, comme framecrc (repère de localisation seulement, l'empreinte forte tranche).
+        units, samples, rate = 0, 0, 0
+        codec = self.codecs.get(survey.pid, {}).get(group)
+        if survey.kind == "audio" and codec and not defect:
+            found = split_units(codec, payload, survey._split.setdefault(group, SplitState()))
+            if found is not None:
+                pieces, rate = found
+                units, samples = len(pieces), sum(piece[1] for piece in pieces)
+                if units > 1:
+                    if survey._units is None:
+                        survey._units = survey.units_path.open("wb")
+                    survey._units.write(struct.pack("<QI", survey.count, units))
+                    survey._units.write(np.array([piece[0] for piece in pieces], dtype="<u4").tobytes())
+                    survey._units.write(np.array([piece[1] for piece in pieces], dtype="<u4").tobytes())
         reference = self.lpcm.get(survey.pid)
         if reference is not None and not defect:
             reference.feed_pes(payload)
-        if survey.first is None and pts >= 0:
-            survey.first = (spn, pts)
-        survey._pending.append((spn, pts, dts, len(payload), zlib.adler32(payload, 0), flags, extension))
+        useful = pts >= 0 and not defect and (survey.kind != "pgs" or flags & COMPOSITION)
+        if useful and group not in survey.firsts:
+            survey.firsts[group] = (spn, pts)
+        if pts >= 0 and not defect:
+            survey.last_pts = max(survey.last_pts, pts)
+        # adler32 initialisé à 0, comme framecrc (repère de localisation seulement, l'empreinte forte tranche).
+        survey._pending.append((spn, pts, dts, len(payload), zlib.adler32(payload, 0), flags, extension, csize,
+                                units, samples, rate))
         if survey.keep_payloads:
             if survey._payloads is None:
                 survey._payloads = (self.work_dir / f"pes-{survey.pid:04x}.bin").open("wb")
@@ -288,9 +425,11 @@ class StreamSurvey:
         for survey in self.pids.values():
             self._finish(survey)
             self._flush(survey)
-            for handle in (survey._handle, survey._payloads):
+            for handle in (survey._handle, survey._payloads, survey._units):
                 if handle is not None:
                     handle.close()
+        if self._pusi is not None:
+            self._pusi.close()
 
     # -- résultats ----------------------------------------------------------------------------------------
     @property
@@ -308,6 +447,24 @@ class StreamSurvey:
             return np.zeros(0, dtype=np.uint64)
         return np.concatenate(self.null_packets)
 
+    def pusi_log(self) -> np.ndarray:
+        """Débuts de PES livrés des PID du filtre (ordre du clip), projetés depuis le disque."""
+        if not self.pusi_count or not self.pusi_path.exists():
+            return np.zeros(0, dtype=PUSI)
+        return np.memmap(self.pusi_path, dtype=PUSI, mode="r")
+
+
+def iter_units(path: Path) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
+    """PES découpés en plusieurs unités audio : (rang du PES, tailles, échantillons), dans l'ordre."""
+    if not path.exists():
+        return
+    with path.open("rb") as handle:
+        while head := handle.read(12):
+            rank, count = struct.unpack("<QI", head)
+            sizes = np.frombuffer(handle.read(4 * count), dtype="<u4")
+            samples = np.frombuffer(handle.read(4 * count), dtype="<u4")
+            yield rank, sizes, samples
+
 
 def iter_pes_payloads(path: Path) -> Iterator[tuple[int, int, int, bytes]]:
     """PES conservés d'un PID (référence PGS) : (paquet, PTS, DTS, charge) dans l'ordre du fichier."""
@@ -315,3 +472,10 @@ def iter_pes_payloads(path: Path) -> Iterator[tuple[int, int, int, bytes]]:
         while head := handle.read(28):
             spn, pts, dts, size = struct.unpack("<QqqI", head)
             yield spn, pts, dts, handle.read(size)
+
+
+def write_pes_payloads(path: Path, entries: Iterator[tuple[int, int, int, bytes]] | list) -> None:
+    """Écrit des PES au format de :func:`iter_pes_payloads`."""
+    with path.open("wb") as handle:
+        for spn, pts, dts, payload in entries:
+            handle.write(struct.pack("<QqqI", spn, pts, dts, len(payload)) + payload)

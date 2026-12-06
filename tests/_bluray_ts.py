@@ -170,8 +170,21 @@ def erase() -> list[bytes]:
 
 
 # -- CLPI / MPLS ----------------------------------------------------------------------------------------------------
-def clpi(*, packets_count: int, start: int, end_: int, stc: int = 1, ref_offset: int = 0) -> bytes:
-    """CLPI complète et cohérente : ClipInfo, SequenceInfo (une ATC), ProgramInfo et CPI vides."""
+def ep_map(pid: int, points: list[tuple[int, int]]) -> bytes:
+    """Bloc CPI (longueur, type EP_map) d'un PID : une entrée grossière par entrée fine (PTS 90 kHz, paquet)."""
+    coarse = b"".join(((rank << 14) | ((pts >> 19) & 0x3FFF)).to_bytes(4, "big") + spn.to_bytes(4, "big")
+                      for rank, (pts, spn) in enumerate(points))
+    fine = b"".join(((((pts >> 9) & 0x7FF) << 17) | (spn & 0x1FFFF)).to_bytes(4, "big") for pts, spn in points)
+    table = (4 + len(coarse)).to_bytes(4, "big") + coarse + fine
+    header = bytes([0, 1]) + pid.to_bytes(2, "big") + ((len(points) << 18) | len(points)).to_bytes(6, "big") \
+        + (2 + 12).to_bytes(4, "big")
+    body = bytes([0x00, 0x01]) + header + table
+    return len(body).to_bytes(4, "big") + body
+
+
+def clpi(*, packets_count: int, start: int, end_: int, stc: int = 1, ref_offset: int = 0,
+         entry_points: list[tuple[int, int]] | None = None, cpi: bytes | None = None) -> bytes:
+    """CLPI complète et cohérente : ClipInfo, SequenceInfo (une ATC), ProgramInfo vide et CPI (EP_map de 0x1011)."""
     clip_info = bytes(12) + packets_count.to_bytes(4, "big")
     clip_info = len(clip_info).to_bytes(4, "big") + clip_info
     sequence = bytes([0, 1]) + bytes(4) + bytes([stc, ref_offset])
@@ -179,7 +192,8 @@ def clpi(*, packets_count: int, start: int, end_: int, stc: int = 1, ref_offset:
         sequence += (0x1001).to_bytes(2, "big") + bytes(4) + start.to_bytes(4, "big") + end_.to_bytes(4, "big")
     sequence = len(sequence).to_bytes(4, "big") + sequence
     program = (2).to_bytes(4, "big") + bytes(2)
-    cpi = (2).to_bytes(4, "big") + bytes(2)
+    if cpi is None:
+        cpi = ep_map(0x1011, entry_points if entry_points is not None else [((2 * start) & ~0x1FF, 0)])
     sequence_at = 40 + len(clip_info)
     program_at = sequence_at + len(sequence)
     cpi_at = program_at + len(program)
@@ -189,20 +203,23 @@ def clpi(*, packets_count: int, start: int, end_: int, stc: int = 1, ref_offset:
 
 
 def mpls(*, clip: str = "00001", in_: int, out: int, items: int = 1, angles: bool = False,
-         ref_stc: int = 0) -> bytes:
+         ref_stc: int = 0, stn: tuple[int, int, int, int] = (1, 1, 1, 0)) -> bytes:
+    """MPLS d'un ou plusieurs PlayItems ; STN : comptes vidéo, audio, PG, IG (sans entrées de flux)."""
     start = 58
     data = bytearray(start)
     data[:8] = b"MPLS0200"
     data[8:12] = start.to_bytes(4, "big")
     section = bytearray(b"\0\0\0\0\0\0") + items.to_bytes(2, "big") + b"\0\0"
     for _ in range(items):
-        item = bytearray(22)
+        item = bytearray(50)
         item[2:7] = clip.encode()
         item[7:11] = b"M2TS"
         item[11:13] = (0x10 if angles else 0x01).to_bytes(2, "big")
         item[13] = ref_stc
         item[14:18] = in_.to_bytes(4, "big")
         item[18:22] = out.to_bytes(4, "big")
+        item[34:36] = (14).to_bytes(2, "big")
+        item[38:42] = bytes(stn)
         item[0:2] = (len(item) - 2).to_bytes(2, "big")
         section += item
     section[:4] = (len(section) - 4).to_bytes(4, "big")

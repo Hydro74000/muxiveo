@@ -11,11 +11,10 @@ from dataclasses import dataclass, field
 import hashlib
 import subprocess
 import threading
-from typing import Callable
 
 import numpy as np
 
-from core.bluray_p7.relay import start_process
+from core.bluray_p7.relay import close_process, start_process
 from core.subprocess_utils import kill_process_tree
 
 #: Disposition HDMV (4 bits) → (canaux utiles, ordre FFmpeg de chaque canal source ; None = bourrage).
@@ -32,6 +31,10 @@ _LAYOUTS: dict[int, tuple[int, tuple[int | None, ...]]] = {
     11: (8, (0, 1, 2, 6, 4, 5, 7, 3)),
 }
 _BITS = {1: 16, 3: 24}
+_RATES = {1: 48000, 4: 96000, 5: 192000}
+#: Taille de bloc FLAC par code (0 et 6 / 7 : lus ailleurs).
+_FLAC_BLOCK = {1: 192, **{code: 576 << (code - 2) for code in range(2, 6)}, **{code: 256 << (code - 8)
+                                                                               for code in range(8, 16)}}
 
 
 class LpcmCheckError(RuntimeError):
@@ -66,17 +69,18 @@ class LpcmReference(ChannelDigest):
 
     layout: int | None = None
     bits: int = 0
+    rate: int = 0
 
     def feed_pes(self, payload: bytes) -> None:
         if len(payload) < 4:
             raise LpcmCheckError("PES LPCM trop court")
         layout, rate_code, bits_code = payload[2] >> 4, payload[2] & 0x0F, payload[3] >> 6
-        if layout not in _LAYOUTS or bits_code not in _BITS or rate_code not in (1, 4, 5):
+        if layout not in _LAYOUTS or bits_code not in _BITS or rate_code not in _RATES:
             raise LpcmCheckError("en-tête LPCM non pris en charge")
         if self.layout is None:
-            self.layout, self.bits = layout, _BITS[bits_code]
-        elif (layout, _BITS[bits_code]) != (self.layout, self.bits):
-            raise LpcmCheckError("format LPCM variable en cours de piste")
+            self.layout, self.bits, self.rate = layout, _BITS[bits_code], _RATES[rate_code]
+        elif (layout, _BITS[bits_code], _RATES[rate_code]) != (self.layout, self.bits, self.rate):
+            raise LpcmCheckError("format LPCM (disposition, profondeur ou fréquence) variable en cours de piste")
         useful, order = _LAYOUTS[layout]
         width = 2 if self.bits == 16 else 3
         raw = np.frombuffer(payload, dtype=np.uint8, offset=4)
@@ -96,22 +100,83 @@ class LpcmReference(ChannelDigest):
         self.feed(out)
 
 
-class FlacVerifier:
-    """Décode les blocs FLAC d'une piste par FFmpeg (``-f flac`` sur l'entrée standard) et en prend l'empreinte."""
+def stream_bits(raw: dict) -> int:
+    """Profondeur utile d'un flux audio d'après FFprobe : ``bits_per_raw_sample``, sinon le format d'échantillon
+    (LPCM Blu-ray 16 bits : champ absent, format ``s16``)."""
+    value = str(raw.get("bits_per_raw_sample") or "")
+    if value.isdigit() and int(value):
+        return int(value)
+    return {"s16": 16, "s16p": 16, "s32": 32, "s32p": 32}.get(str(raw.get("sample_fmt") or ""), 0)
 
-    def __init__(self, ffmpeg: str, codec_private: bytes, channels: int) -> None:
-        if codec_private[:4] != b"fLaC":
-            raise LpcmCheckError("en-tête FLAC absent de la piste convertie")
+
+def flac_streaminfo(codec_private: bytes) -> tuple[int, int, int]:
+    """(fréquence, canaux, profondeur) du bloc STREAMINFO d'un CodecPrivate FLAC (``fLaC`` + métadonnées)."""
+    if codec_private[:4] != b"fLaC" or len(codec_private) < 8 + 34 or codec_private[4] & 0x7F != 0:
+        raise LpcmCheckError("en-tête FLAC (STREAMINFO) absent de la piste convertie")
+    info = codec_private[8:8 + 34]
+    packed = int.from_bytes(info[10:13], "big") << 8 | info[13]
+    return packed >> 12, ((packed >> 9) & 0x07) + 1, ((packed >> 4) & 0x1F) + 1
+
+
+def flac_block_samples(frame: bytes) -> int:
+    """Échantillons d'une trame FLAC (code de taille de bloc de son en-tête)."""
+    if len(frame) < 6 or frame[0] != 0xFF or frame[1] & 0xFE != 0xF8:
+        raise LpcmCheckError("trame FLAC sans synchronisation")
+    code, rate_code = frame[2] >> 4, frame[2] & 0x0F
+    position = 4
+    first = frame[position]
+    length = 1 if first < 0x80 else next((k for k in range(2, 8) if first >> (7 - k) == (0xFF >> (7 - k)) - 1), 0)
+    if not length:
+        raise LpcmCheckError("numéro de trame FLAC invalide")
+    position += length
+    if code == 6:
+        return frame[position] + 1
+    if code == 7:
+        return int.from_bytes(frame[position:position + 2], "big") + 1
+    if code not in _FLAC_BLOCK:
+        raise LpcmCheckError("taille de bloc FLAC réservée")
+    del rate_code
+    return _FLAC_BLOCK[code]
+
+
+class FlacVerifier:
+    """Décode les blocs FLAC d'une piste par FFmpeg (``-f flac`` sur l'entrée standard) et en prend l'empreinte ;
+    vérifie l'en-tête natif (fréquence, canaux, profondeur) et la position de chaque bloc écrit."""
+
+    def __init__(self, ffmpeg: str, codec_private: bytes, *, channels: int, rate: int, bits: int,
+                 first_90k: int, label: str = "") -> None:
+        found = flac_streaminfo(codec_private)
+        if found != (rate, channels, bits):
+            raise LpcmCheckError(f"{label} : FLAC {found[0]} Hz, {found[1]} canaux, {found[2]} bits pour un LPCM "
+                                 f"{rate} Hz, {channels} canaux, {bits} bits")
         self.result = ChannelDigest()
         self._channels = channels
-        self._proc = start_process(
-            [ffmpeg, "-nostdin", "-v", "error", "-f", "flac", "-i", "pipe:0", "-f", "s32le", "-ac", str(channels),
-             "pipe:1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        assert self._proc.stdin is not None
+        self._rate = rate
+        self._first_90k = first_90k
+        self._samples = 0
+        self._label = label
+        self.position_error: str | None = None
+        self._stderr: list[bytes] = []
         self._failure: list[BaseException] = []
-        self._reader = threading.Thread(target=self._read, daemon=True)
-        self._reader.start()
-        self._proc.stdin.write(codec_private)
+        self._proc = start_process(
+            [ffmpeg, "-nostdin", "-v", "error", "-f", "flac", "-i", "pipe:0", "-f", "s32le", "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self._threads = [threading.Thread(target=self._read, daemon=True),
+                         threading.Thread(target=self._drain, daemon=True)]
+        for thread in self._threads:
+            thread.start()
+        try:
+            assert self._proc.stdin is not None
+            self._proc.stdin.write(codec_private)
+        except BaseException:
+            self.abort()
+            raise
+
+    def _drain(self) -> None:
+        assert self._proc.stderr is not None
+        for line in iter(self._proc.stderr.readline, b""):
+            if sum(len(part) for part in self._stderr) < 65536:
+                self._stderr.append(line)
 
     def _read(self) -> None:
         assert self._proc.stdout is not None
@@ -129,25 +194,44 @@ class FlacVerifier:
         except BaseException as exc:  # noqa: BLE001 — remonté par finish()
             self._failure.append(exc)
 
-    def feed(self, payload: bytes) -> None:
+    def feed(self, payload: bytes, timestamp_ns: int | None = None) -> None:
+        """Bloc FLAC écrit : décodé, et sa position confrontée au compte d'échantillons (± 1 ms d'arrondi)."""
+        if timestamp_ns is not None and self.position_error is None:
+            try:
+                expected = (self._first_90k + self._samples * 90000 / self._rate) / 90
+                if abs(timestamp_ns / 1_000_000 - expected) > 1.0:
+                    self.position_error = (f"{self._label} : bloc FLAC à {timestamp_ns / 1e6:.3f} ms, attendu à "
+                                           f"{expected:.3f} ms d'après les échantillons qui le précèdent")
+                self._samples += flac_block_samples(payload)
+            except LpcmCheckError as exc:
+                self.position_error = f"{self._label} : {exc}"
         assert self._proc.stdin is not None
         self._proc.stdin.write(payload)
 
     def abort(self) -> None:
         kill_process_tree(self._proc)
         self._proc.wait()
-        self._reader.join()
+        for thread in self._threads:
+            thread.join()
+        close_process(self._proc)
 
     def finish(self) -> ChannelDigest:
         assert self._proc.stdin is not None
-        self._proc.stdin.close()
+        try:
+            self._proc.stdin.close()
+        except OSError:
+            pass
         code = self._proc.wait()
-        self._reader.join()
-        stderr = self._proc.stderr.read().decode("utf-8", "replace") if self._proc.stderr is not None else ""
-        if code or stderr.strip():
-            raise LpcmCheckError(f"décodage FLAC en échec : {stderr.strip()[-200:] or code}")
+        for thread in self._threads:
+            thread.join()
+        close_process(self._proc)
+        stderr = b"".join(self._stderr).decode("utf-8", "replace").strip()
+        if code or stderr:
+            raise LpcmCheckError(f"décodage FLAC en échec : {stderr[-200:] or code}")
         if self._failure:
             raise self._failure[0]
+        if self.position_error is not None:
+            raise LpcmCheckError(self.position_error)
         return self.result
 
 
@@ -158,5 +242,3 @@ def compare(reference: ChannelDigest, decoded: ChannelDigest, *, label: str) -> 
             f"pour {reference.samples} × {reference.channels})")
 
 
-def flac_observer(verifier: FlacVerifier) -> Callable[[bytes], None]:
-    return verifier.feed
