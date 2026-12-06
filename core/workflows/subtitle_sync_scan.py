@@ -10,6 +10,7 @@ from typing import Callable
 
 import numpy as np
 
+from core.bluray import ffmpeg_input_args
 from core.subprocess_utils import run_interruptible, subprocess_windows_no_window_kwargs
 from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
@@ -122,8 +123,7 @@ class SubtitleSyncScanner:
             "-nostdin",
             "-v",
             "error",
-            "-i",
-            str(source_path),
+            *ffmpeg_input_args(source_path),
             "-map",
             map_arg,
             "-f",

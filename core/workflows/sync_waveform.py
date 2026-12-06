@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
+from core.bluray import ffmpeg_input_args
 from core.subprocess_utils import ProbeCancelledError, run_cancellable_capture, subprocess_windows_no_window_kwargs
 
 #: Fréquence de décodage (Hz) : assez pour des pics à la milliseconde, sans décoder la pleine résolution.
@@ -29,7 +30,7 @@ def track_peaks(ffmpeg: str, path: Path, stream: str | int, *, start_s: float, d
                 resolution_ms: int = 10, cancel: threading.Event | None = None) -> np.ndarray:
     """Pic d'amplitude (mono, 0–1) de chaque tranche de ``resolution_ms`` sur [start, start + durée]."""
     command = [ffmpeg, "-nostdin", "-v", "error", "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{duration_s:.3f}",
-               "-i", str(path), "-map", stream_map(stream), "-ac", "1", "-ar", str(DECODE_RATE), "-f", "f32le",
+               *ffmpeg_input_args(path), "-map", stream_map(stream), "-ac", "1", "-ar", str(DECODE_RATE), "-f", "f32le",
                "pipe:1"]
 
     def check_cancelled() -> None:

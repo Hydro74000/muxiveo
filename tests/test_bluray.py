@@ -685,3 +685,60 @@ def test_main_window_global_drop_collects_bluray_playlist_not_raw_segments(tmp_p
     sources = MainWindow._collect_drop_source_paths([root])
 
     assert sources == [playlist]
+
+
+def test_sync_analyses_open_a_bluray_playlist_through_libbluray(tmp_path: Path, monkeypatch) -> None:
+    """Analyse audio, forme d'onde et sous-titres : la playlist est ouverte par ``bluray:``, jamais en chemin brut."""
+    import numpy as np
+
+    from core.workflows import sync_waveform
+    from core.workflows.audio_sync import AudioSyncTrack
+    from core.workflows.audio_sync_scan import AudioSyncScanner
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12)
+    expected = ["-playlist", "12", "-i", f"bluray:{root}"]
+    commands: list[list[str]] = []
+
+    def fake_run(command, **_kwargs):
+        commands.append(list(command))
+        if "format=duration" in command:
+            return subprocess.CompletedProcess(command, 0, json.dumps({"format": {"duration": "10"}}), "")
+        if command[0] == "ffprobe":
+            payload = {"streams": [{"codec_name": "ac3", "channels": 2, "channel_layout": "stereo",
+                                    "sample_rate": "48000"}],
+                       "packets": [{"pts_time": "0.5"}], "format": {"start_time": "0"}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+        if "blackdetect=d=0.08:pix_th=0.1" in command:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return subprocess.CompletedProcess(command, 0, np.zeros(4, dtype="<f4").tobytes(), b"")
+
+    scanner = AudioSyncScanner("ffmpeg", "ffprobe")
+    monkeypatch.setattr(scanner, "_run", fake_run)
+    track = AudioSyncTrack(playlist, 1)
+    assert scanner.duration(track) == 10.0
+    assert scanner.channel_layout(track) == (2, "stereo")
+    scanner.samples(track, 5.0, 2.0)
+    scanner.envelope(track)
+    scanner.envelope_mixes(track, None, (None, None))
+    scanner.pitch_samples(track, 5.0, 2.0)
+    scanner.black_transitions(track, 5.0, 2.0)
+
+    subtitles = SubtitleSyncScanner("ffmpeg")
+    monkeypatch.setattr(subtitles, "_run", lambda command, **_kw: (
+        commands.append(list(command))
+        or subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nBonjour\n", b"")))
+    assert subtitles.extract_cues(playlist, 3)
+
+    def fake_capture(command, **_kwargs):
+        commands.append(list(command))
+        return SimpleNamespace(returncode=0, stdout=np.zeros(80, dtype="<f4").tobytes(), stderr=b"")
+
+    monkeypatch.setattr(sync_waveform, "run_cancellable_capture", fake_capture)
+    sync_waveform.track_peaks("ffmpeg", playlist, 1, start_s=1.0, duration_s=1.0)
+
+    assert len(commands) == 9
+    for command in commands:
+        assert str(playlist) not in command, command
+        position = command.index("-playlist")
+        assert command[position:position + 4] == expected, command

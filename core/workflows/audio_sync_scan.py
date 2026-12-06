@@ -9,6 +9,7 @@ import re
 import threading
 from typing import TYPE_CHECKING, Any
 
+from core.bluray import ffmpeg_input_args, ffprobe_input_args
 from core.subprocess_utils import run_interruptible, subprocess_text_kwargs, subprocess_windows_no_window_kwargs
 from core.workflows.audio_sync import (
     SYNC_AUDIO_ORIGIN_FILTER, AudioSyncError, AudioSyncReviewRequired, AudioSyncTrack, format_sync_ranges,
@@ -198,7 +199,7 @@ class AudioSyncScanner:
 
     def _probe_duration(self, track) -> float:
         result = self._run([self.ffprobe, "-v", "error", "-show_entries",
-                                 "format=duration", "-of", "json", str(track.source_path)],
+                                 "format=duration", "-of", "json", *ffprobe_input_args(track.source_path)],
                                 capture_output=True, timeout=30, **subprocess_text_kwargs())
         if result.returncode:
             raise AudioSyncError(result.stderr)
@@ -216,7 +217,7 @@ class AudioSyncScanner:
         result = self._run([self.ffprobe, "-v", "error", "-select_streams", str(track.stream_index).removeprefix("0:"),
                             "-read_intervals", "%+#1", "-show_entries",
                             "stream=codec_name,profile,channels,channel_layout,sample_rate:packet=pts_time:format=start_time",
-                            "-of", "json", str(track.source_path)],
+                            "-of", "json", *ffprobe_input_args(track.source_path)],
                            timeout=30, **subprocess_text_kwargs())
         if result.returncode:
             raise AudioSyncError("Impossible de lire la disposition audio ; revue manuelle de la synchro nécessaire.")
@@ -268,7 +269,7 @@ class AudioSyncScanner:
         seek_in, trim_filters = _seek_args(start)
         af = ",".join([*trim_filters, af])
         result = self._run([
-            self.ffmpeg, "-v", "error", *seek_in, *self._decoder_args(track), "-i", str(track.source_path),
+            self.ffmpeg, "-v", "error", *seek_in, *self._decoder_args(track), *ffmpeg_input_args(track.source_path),
             "-map", _stream_spec(track),
             "-t", str(duration), "-af", af,
             "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
@@ -328,7 +329,7 @@ class AudioSyncScanner:
         """
         import numpy as np
         result = self._run([
-            self.ffmpeg, "-nostdin", "-v", "error", *self._decoder_args(track), "-i", str(track.source_path),
+            self.ffmpeg, "-nostdin", "-v", "error", *self._decoder_args(track), *ffmpeg_input_args(track.source_path),
             "-map", _stream_spec(track),
             "-af", ",".join([SYNC_AUDIO_ORIGIN_FILTER, *self._envelope_chain(cadence_filter, downmix)]),
             "-ac", "1", "-ar", "1000", "-f", "f32le", "pipe:1",
@@ -354,7 +355,7 @@ class AudioSyncScanner:
                   for i, downmix in enumerate(downmixes)]
         graph.append("".join(f"[e{i}]" for i in range(count)) + f"amerge=inputs={count}[out]")
         result = self._run([
-            self.ffmpeg, "-nostdin", "-v", "error", *self._decoder_args(track), "-i", str(track.source_path),
+            self.ffmpeg, "-nostdin", "-v", "error", *self._decoder_args(track), *ffmpeg_input_args(track.source_path),
             "-filter_complex", ";".join(graph), "-map", "[out]", "-f", "f32le", "pipe:1",
         ], timeout=max(120, self.duration(track) * 2), abort=abort, **subprocess_windows_no_window_kwargs())
         if result.returncode:
@@ -405,7 +406,7 @@ class AudioSyncScanner:
         seek_in, trim_filters = _seek_args(start)
         af = ",".join([*trim_filters, af])
         result = self._run([
-            self.ffmpeg, "-v", "error", *seek_in, *self._decoder_args(track), "-i", str(track.source_path),
+            self.ffmpeg, "-v", "error", *seek_in, *self._decoder_args(track), *ffmpeg_input_args(track.source_path),
             "-map", _stream_spec(track),
             "-t", str(duration), "-af", af,
             "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
@@ -560,7 +561,7 @@ class AudioSyncScanner:
 
     def black_transitions(self, track, start, duration):
         result = self._run([self.ffmpeg, "-nostdin", "-hide_banner", "-ss", str(start),
-            "-i", str(track.source_path), "-t", str(duration), "-an", "-sn",
+            *ffmpeg_input_args(track.source_path), "-t", str(duration), "-an", "-sn",
             "-vf", "blackdetect=d=0.08:pix_th=0.1", "-f", "null", "-"],
             timeout=max(120, duration * 4), **subprocess_text_kwargs())
         if result.returncode:
