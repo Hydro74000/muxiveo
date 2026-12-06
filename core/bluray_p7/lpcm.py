@@ -157,7 +157,8 @@ class FlacVerifier:
     les deux arrondis au plus proche de FFmpeg. ``cancelled`` : interrogé par un fil qui arrête le décodeur."""
 
     def __init__(self, ffmpeg: str, codec_private: bytes, *, channels: int, rate: int, bits: int,
-                 first_90k: int, label: str = "", cancelled: Callable[[], bool] | None = None) -> None:
+                 first_90k: int, label: str = "", cancelled: Callable[[], bool] | None = None,
+                 default_ns: int | None = None) -> None:
         found = flac_streaminfo(codec_private)
         if found != (rate, channels, bits):
             raise LpcmCheckError(f"{label} : FLAC {found[0]} Hz, {found[1]} canaux, {found[2]} bits pour un LPCM "
@@ -169,6 +170,8 @@ class FlacVerifier:
         self._samples = 0
         self._label = label
         self._cancelled = cancelled
+        self._default_ns = default_ns
+        self._last_samples: int | None = None
         self.position_error: str | None = None
         self._stderr: list[bytes] = []
         self._failure: list[BaseException] = []
@@ -236,7 +239,13 @@ class FlacVerifier:
                 if timestamp_ns != expected_ms * 1_000_000:
                     self.position_error = (f"{self._label} : bloc FLAC à {timestamp_ns / 1e6:.3f} ms, attendu à "
                                            f"{expected_ms} ms d'après les échantillons qui le précèdent")
-                self._samples += flac_block_samples(payload)
+                # Durée implicite (DefaultDuration) : celle de chaque bloc, le dernier (reste) excepté.
+                if self._default_ns is not None and self._last_samples is not None \
+                        and abs(self._last_samples * 1e9 / self._rate - self._default_ns) > 1:
+                    self.position_error = (f"{self._label} : durée de bloc FLAC annoncée {self._default_ns / 1e6:g} ms "
+                                           f"pour {self._last_samples} échantillons")
+                self._last_samples = flac_block_samples(payload)
+                self._samples += self._last_samples
             except LpcmCheckError as exc:
                 self.position_error = f"{self._label} : {exc}"
         self._write(payload)

@@ -1,8 +1,9 @@
-"""Sondage adaptatif (E2) : tête des octets livrés par libbluray, jusqu'au premier contenu utile de chaque flux.
+"""Sondage adaptatif (E2) : tête des octets livrés par libbluray, jusqu'au premier contenu de chaque flux A/V.
 
 Le lecteur de la passe (même commande ``bluray:``) livre la tête de la playlist ; le relevé indépendant y repère,
 pour chaque **flux démultiplexé** à caractériser (un PID TrueHD + AC-3 en porte deux, séparés par leur extension),
-le premier PES livré utile (PGS : premier PCS, qui porte les dimensions) ; la lecture continue ensuite d'une marge
+le premier PES livré utile ; les sous-titres n'ont aucun paramètre exigé par le muxage, une piste tardive (forcés) ou
+vide ne prolonge donc pas le sondage ; la lecture continue ensuite d'une marge
 réelle en octets et en temps, bornée en mémoire et en durée. FFprobe analyse ces mêmes octets avec un sondage
 fixé sur ce qui a été lu : index démultiplexés, signatures et paramètres exigés par le muxage.
 """
@@ -51,16 +52,14 @@ class ProbedStream:
         if self.codec_type == "video":
             return (self.pid, self.group, self.codec_name, raw.get("width"), raw.get("height"),
                     raw.get("r_frame_rate"))
-        return (self.pid, self.group, self.codec_name, raw.get("width"), raw.get("height"))
+        return (self.pid, self.group, self.codec_name)
 
     def characterized(self) -> bool:
-        """Paramètres exigés par le muxage présents (audio : fréquence, canaux, disposition ; PGS : dimensions)."""
+        """Paramètres exigés par le muxage présents (audio : fréquence, canaux, disposition ; sous-titres : aucun)."""
         raw = self.raw
         if self.codec_type == "audio":
             return bool(int(raw.get("sample_rate") or 0) and int(raw.get("channels") or 0)
                         and raw.get("channel_layout") not in (None, "", "unknown"))
-        if self.codec_name == "hdmv_pgs_subtitle":
-            return bool(int(raw.get("width") or 0) and int(raw.get("height") or 0))
         return True
 
 
@@ -69,7 +68,8 @@ class HeadProbe:
     streams: dict[int, ProbedStream]
     probesize: int
     analyzeduration_us: int
-    late: frozenset[int]  # index sans premier contenu utile dans la borne
+    late: frozenset[int]  # index audio / vidéo sans premier contenu utile dans la borne
+    firsts: dict[int, int]  # index audio / vidéo → premier PTS livré (90 kHz)
 
 
 def _pid(stream: dict) -> int:
@@ -131,14 +131,12 @@ def probe_head(
     survey_dir = work_dir / "head-survey"
     survey_dir.mkdir(exist_ok=True)
     everything = program or needed
+    needed = {index: stream for index, stream in needed.items() if stream.get("codec_type") in ("video", "audio")}
     groups = stream_groups(everything)
     pids = {index: _pid(stream) for index, stream in everything.items()}
     kinds: dict[int, str] = {}
     for index, stream in needed.items():
-        kind = "video" if stream.get("codec_type") == "video" else (
-            "pgs" if stream.get("codec_name") == "hdmv_pgs_subtitle" else
-            "audio" if stream.get("codec_type") == "audio" else "other")
-        kinds[pids[index]] = kind
+        kinds[pids[index]] = str(stream["codec_type"])
     survey = StreamSurvey(survey_dir, kinds, groups=pid_groups(groups, pids))
     pids = {index: pids[index] for index in needed}
     wanted = {index: (pids[index], groups[index][0]) for index in needed}
@@ -179,7 +177,8 @@ def probe_head(
                         found[index] = first
                 starts = [pts for survey_pid in survey.pids.values() for _spn, pts in survey_pid.firsts.values()]
                 latest = max((survey_pid.last_pts for survey_pid in survey.pids.values()), default=-1)
-                if starts and latest >= 0 and latest - min(starts) > MAX_PROBE_SECONDS * 90000:
+                # Marge : un premier PES commencé dans la borne doit pouvoir finir de s'assembler.
+                if starts and latest >= 0 and latest - min(starts) > (MAX_PROBE_SECONDS + 5) * 90000:
                     break
                 if len(found) == len(wanted):
                     if margin_from is None:
@@ -202,6 +201,9 @@ def probe_head(
     if cancelled is not None and cancelled():
         head.unlink(missing_ok=True)
         raise TaskCancelledError()
+    for index, (pid, group) in wanted.items():
+        if index not in found and group in survey.pids[pid].firsts:
+            found[index] = survey.pids[pid].firsts[group]  # PES terminé à la fermeture du relevé
     if found:
         # Borne en temps sur le premier contenu de chaque flux (une fenêtre peut la franchir).
         earliest = min(pts for _spn, pts in found.values())
@@ -230,4 +232,4 @@ def probe_head(
     finally:
         head.unlink(missing_ok=True)
     late = frozenset(index for index in needed if index not in found)
-    return HeadProbe(streams, probesize, analyzeduration, late)
+    return HeadProbe(streams, probesize, analyzeduration, late, {index: first[1] for index, first in found.items()})

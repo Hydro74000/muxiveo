@@ -39,6 +39,8 @@ _MUXER = re.compile(r"(Non-monotonic DTS|non monotonically increasing dts|Applic
                     r"did not produce proper pts|Failed to parse PGS)", re.IGNORECASE)
 _UNSET = re.compile(r"Timestamps are unset in a packet for stream (\d+)", re.IGNORECASE)
 _OUTPUT_STREAM = re.compile(r"(?:output stream|stream) #?(\d+):(\d+)", re.IGNORECASE)
+#: Description de l'entrée MPEG-TS (seul format qui affiche ses identifiants) : ``Stream #0:2[0x1100]: Audio: dts``.
+_INPUT_STREAM = re.compile(r"Stream #0:(\d+)\[0x([0-9a-f]+)\](?:\([^)]*\))?(?:, \d+, \d+/\d+)?: \w+: (\w+)")
 #: Contexte d'un flux de sortie de fftools (``vost#0:1/copy``, ``aost#…``, ``sost#…``) : sortie et flux nommés.
 _OUTPUT_CONTEXT = re.compile(r"^[avsdt]?ost#(\d+):(\d+)")
 
@@ -49,14 +51,16 @@ class Diagnostics:
 
     Clés : ``correction`` → ``None`` ; ``continuity`` → (PID, attendu, reçu) ; ``transport`` → index démultiplexé
     ou ``None`` (non attribué) ;
-    ``muxer`` → (muxeur, adresse, flux du muxeur ou ``None``) ou (-1, sortie, flux) quand le journal nomme
-    ``sortie:flux`` ; ``error`` → ``None``. Aucun quota ne masque une ligne : chaque catégorie est comptée.
+    ``muxer`` → (muxeur, adresse, flux du muxeur ou ``None``, nature) ou (-1, sortie, flux, nature) quand le journal
+    nomme ``sortie:flux`` ; ``error`` → ``None``. Aucun quota ne masque une ligne : chaque catégorie est comptée.
     """
 
     counts: dict[tuple[str, object], int] = field(default_factory=dict)
     examples: dict[tuple[str, object], list[str]] = field(default_factory=dict)
     lines: int = 0
     tail: deque[str] = field(default_factory=lambda: deque(maxlen=40))
+    #: Flux de l'entrée tels que le processus les numérote : index → (PID, codec).
+    input_streams: dict[int, tuple[int, str]] = field(default_factory=dict)
     _pending: dict[str, str] = field(default_factory=dict)
 
     def _add(self, category: str, key: object, line: str) -> None:
@@ -74,7 +78,11 @@ class Diagnostics:
                                      if match else ("", "", line))
         if _IGNORED.search(message):
             return
-        if _CORRECTION.search(message):
+        if found := _INPUT_STREAM.search(message):
+            self.input_streams.setdefault(int(found.group(1)), (int(found.group(2), 16), found.group(3)))
+        elif "[error]" in line or "[fatal]" in line:
+            self._add("error", None, line)
+        elif _CORRECTION.search(message):
             self._add("correction", None, line)
         elif found := _CONTINUITY.search(message):
             self._add("continuity", (int(found.group(1)), int(found.group(2)), int(found.group(3))), line)
@@ -92,16 +100,16 @@ class Diagnostics:
         elif _TRANSPORT.search(message):
             self._add("transport", None, line)
         elif _MUXER.search(message):
+            nature = _MUXER.search(message)
+            kind = nature.group(1).lower() if nature else ""
             named = _OUTPUT_STREAM.search(message) or _OUTPUT_CONTEXT.match(context)
             unset = _UNSET.search(message)
             muxer = context.rsplit("/", 1)[-1]
             if named:
-                key: object = (-1, int(named.group(1)), int(named.group(2)))
+                key: object = (-1, int(named.group(1)), int(named.group(2)), kind)
             else:
-                key = (muxer, address, int(unset.group(1)) if unset else None)
+                key = (muxer, address, int(unset.group(1)) if unset else None, kind)
             self._add("muxer", key, line)
-        elif "[error]" in line or "[fatal]" in line:
-            self._add("error", None, line)
 
     def finish(self) -> None:
         """Taille incohérente jamais suivie de son paquet : flux inconnu, retenue comme perte non attribuée."""

@@ -1,0 +1,215 @@
+"""Sous-titres PGS aux bornes de la playlist : ce que le spectateur voit entre ``IN`` et ``OUT``, rien d'autre.
+
+libbluray ne filtre les PG que dans sa plage (0x1200 + rang) ; ceux des UHD (0x12A0…) arrivent entiers. Quel que soit
+le cas, la piste écrite montre la même chose que la playlist : jeux composés avant ``IN`` ou à partir de ``OUT``
+écartés, affichage encore visible à ``OUT`` terminé à ``OUT``, affichage ou ressources d'avant ``IN`` encore utiles
+repris à l'origine par les jeux d'origine, octets inchangés (le dernier s'il se suffit, sinon toute l'époque). Le
+résultat est comparé par décodage à la chronologie attendue. Une piste que la source elle-même rend indécodable est
+copiée telle quelle, avec un avertissement : sa fidélité reste prouvée bloc par bloc.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable, Iterator
+
+import numpy as np
+
+from core.bluray_p7 import pgs
+from core.bluray_p7.confirm import PassCheckError, pgs_units, quantized_ms
+from core.bluray_p7.survey import iter_pes_payloads, parse_pes_header, write_pes_payloads
+from core.matroska.reader import MatroskaBlock
+
+Entry = tuple[int, int, int, bytes]
+
+
+def _ms(ticks: int) -> int:
+    return int(quantized_ms(np.array([ticks]))[0])
+
+
+@dataclass
+class PgsTrack:
+    """Piste PGS livrée : repères légers de chaque PES (les charges restent sur disque), blocs du muxeur."""
+
+    path: Path
+    spns: np.ndarray
+    pts: np.ndarray
+    units: list[tuple[int, int]]
+    orphans: set[int]
+
+    @classmethod
+    def read(cls, path: Path, cancelled: Callable[[], bool] | None = None) -> "PgsTrack":
+        spns, pts, kinds = [], [], []
+        for spn, stamp, _dts, payload in _entries(path, cancelled):
+            spns.append(spn)
+            pts.append(stamp)
+            kinds.append(payload[0] if payload else -1)
+        units, orphans = pgs_units(np.array(kinds, dtype=np.int16))
+        return cls(path, np.array(spns, dtype=np.int64), np.array(pts, dtype=np.int64), units, orphans)
+
+    def sets(self, ranks: set[int], cancelled: Callable[[], bool] | None = None) -> Iterator[tuple[int, list[bytes]]]:
+        """(PTS du PCS, segments) des blocs ``ranks``, dans l'ordre, relus depuis le disque."""
+        unit = 0
+        current: list[bytes] = []
+        for position, (_spn, _pts, _dts, payload) in enumerate(_entries(self.path, cancelled)):
+            first, last = self.units[unit]
+            if unit in ranks:
+                current += pgs.split_segments(payload)
+            if position == last:
+                if unit in ranks:
+                    yield int(self.pts[first]), current
+                    current = []
+                unit += 1
+
+
+def _entries(path: Path, cancelled: Callable[[], bool] | None) -> Iterator[Entry]:
+    if not path.exists():
+        return
+    for rank, entry in enumerate(iter_pes_payloads(path)):
+        if cancelled is not None and rank % 256 == 0 and cancelled():
+            from core.runner import TaskCancelledError
+
+            raise TaskCancelledError()
+        yield entry
+
+
+def neutralized_entries(neutralized: Iterable) -> list[Entry]:
+    """PES PGS neutralisés par libbluray, relus dans le clip : charges sans en-tête, PTS / DTS source."""
+    found: list[Entry] = []
+    for entry in neutralized:
+        data = bytes(entry.data)
+        pts, dts, length, _extension, defect = parse_pes_header(data)
+        declared = int.from_bytes(data[4:6], "big") if len(data) >= 6 else 0
+        if not defect and declared and declared + 6 != len(data):
+            defect = f"longueur annoncée {declared + 6} ≠ {len(data)}"
+        if defect:
+            raise PassCheckError(f"PES PGS neutralisé illisible (paquet {entry.spn}) : {defect}")
+        found.append((entry.spn, pts, dts, data[length:]))
+    return sorted(found, key=lambda item: item[0])
+
+
+def _merged(delivered: Iterator[Entry], extra: list[Entry]) -> Iterator[Entry]:
+    pending = list(extra)
+    for entry in delivered:
+        while pending and pending[0][0] < entry[0]:
+            yield pending.pop(0)
+        yield entry
+    yield from pending
+
+
+@dataclass
+class PgsPlan:
+    """Piste PGS de ``p7.mkv``, instants en ms dans le repère de la passe."""
+
+    reference: Path
+    drop: frozenset[int]
+    #: Jeux d'avant ``IN`` repris à l'origine (octets d'origine), dans l'ordre.
+    leading: list[bytes] = field(default_factory=list)
+    #: Dernier bloc gardé encore affiché à ``OUT`` (rang d'origine ; -1 : dernier jeu repris), ``None`` sinon.
+    open_rank: int | None = None
+    expected: list[pgs.Change] | None = None
+    first_ms: int | None = None
+    warning: str | None = None
+    memo: pgs.PgsMemo = field(default_factory=pgs.PgsMemo)
+
+
+def plan_track(track: PgsTrack, neutralized: Iterable, reference: Path, *, in_90k: int, out_90k: int, origin: int,
+               cancelled: Callable[[], bool] | None = None) -> PgsPlan:
+    """Décide des blocs gardés, des jeux repris et de la fin à ``OUT`` ; écrit la référence complète de la piste."""
+    write_pes_payloads(reference, _merged(_entries(track.path, cancelled), neutralized_entries(neutralized)))
+    in_ms, out_ms = _ms(in_90k - origin), _ms(out_90k - origin)
+    kept = {rank for rank, (first, _last) in enumerate(track.units) if rank not in track.orphans
+            and in_90k <= int(track.pts[first]) < out_90k and _ms(int(track.pts[first]) - origin) < out_ms}
+    plan = PgsPlan(reference, frozenset(range(len(track.units))) - kept)
+    if kept:
+        plan.first_ms = min(_ms(int(track.pts[track.units[rank][0]]) - origin) for rank in kept)
+    epoch: list[list[bytes]] = []
+    try:
+        built = pgs.Chronology(plan.memo)
+        segments = ((pts, segment) for _spn, pts, _dts, payload in _entries(reference, cancelled)
+                    for segment in pgs.split_segments(payload))
+        for time, display_set in pgs.group_display_sets(segments):
+            built.add(time, display_set)
+            if time < in_90k:
+                epoch = [display_set] if pgs.starts_epoch(display_set) else [*epoch, display_set]
+        expected = pgs.normalized(
+            pgs.Change(_ms(change.time - origin), change.image, change.forced, change.forced_flags)
+            for change in built.finish(start=in_90k, end=out_90k))
+    except pgs.PgsDecodeError as exc:
+        plan.warning = f"sous-titres PGS atypiques dans la source ({exc}) : copiés sans contrôle de l'affichage"
+        return plan
+    candidates: list[list[list[bytes]]] = [[]]
+    if epoch and pgs.refreshes(epoch[-1]):
+        candidates.append([epoch[-1]])
+    if len(epoch) > 1:
+        candidates.append(epoch)
+    for leading in candidates:
+        try:
+            attempt = pgs.Chronology(plan.memo)
+            for display_set in leading:
+                attempt.add(in_ms, display_set)
+            for time, display_set in track.sets(kept, cancelled):
+                attempt.add(_ms(time - origin), display_set)
+        except pgs.PgsDecodeError:
+            continue
+        if attempt.finish(end=out_ms) == expected:
+            plan.leading = [b"".join(display_set) for display_set in leading]
+            plan.expected = expected
+            if not attempt.empty:
+                plan.open_rank = max(kept) if kept else -1
+            return plan
+    plan.warning = "affichage PGS antérieur au début de la playlist non reproductible : sous-titres suivants copiés seuls"
+    return plan
+
+
+def leading_blocks(plan: PgsPlan, track_number: int, *, at_ms: int, out_ms: int) -> list[MatroskaBlock]:
+    """Blocs repris d'avant ``IN`` (repère de ``p7.mkv``) ; le dernier finit à ``OUT`` si rien ne le remplace."""
+    blocks = []
+    for rank, payload in enumerate(plan.leading):
+        key = rank == 0 or pgs.refreshes(pgs.split_segments(payload))
+        block = MatroskaBlock(track_number=track_number, timestamp_ms=at_ms, timestamp_ns=at_ms * 1_000_000,
+                              flags=0x80 if key else 0, is_keyframe=key, payload=payload)
+        if plan.open_rank == -1 and rank == len(plan.leading) - 1:
+            block = with_duration(block, (out_ms - at_ms) * 1_000_000, earlier_ns=at_ms * 1_000_000)
+        blocks.append(block)
+    return blocks
+
+
+def with_duration(block: MatroskaBlock, duration_ns: int, *, earlier_ns: int | None) -> MatroskaBlock:
+    """Bloc à durée explicite, tel qu'un ``BlockGroup`` l'écrit : pas de bit « clé » ; un jeu non clé le reste par sa
+    référence au bloc précédent de la piste."""
+    from dataclasses import replace
+
+    stamp = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+    key = bool(block.flags & 0x80) if block.is_keyframe is None else block.is_keyframe
+    key = key or earlier_ns is None
+    references = () if key or earlier_ns is None else (earlier_ns - stamp,)
+    return replace(block, flags=block.flags & 0x0E, is_keyframe=key, duration_ns=duration_ns,
+                   duration_ms=duration_ns // 1_000_000, references_ns=references,
+                   references=tuple(value // 1_000_000 for value in references))
+
+
+class WrittenSubtitles:
+    """Oracle d'une piste PGS de ``p7.mkv``, nourri bloc par bloc pendant sa relecture."""
+
+    def __init__(self, plan: PgsPlan, label: str) -> None:
+        self._plan, self._label = plan, label
+        self._built = pgs.Chronology(plan.memo)
+
+    def feed(self, block: MatroskaBlock) -> None:
+        if self._plan.expected is None:
+            return
+        try:
+            self._built.add(block.timestamp_ms, pgs.split_segments(block.payload), block.duration_ms)
+        except pgs.PgsDecodeError as exc:
+            raise PassCheckError(f"Sous-titres PGS de p7.mkv ({self._label}) : {exc}") from exc
+
+    def check(self, shift_ms: int) -> None:
+        if self._plan.expected is None:
+            return
+        wanted = pgs.normalized(pgs.Change(max(0, change.time - shift_ms), change.image, change.forced,
+                                           change.forced_flags) for change in self._plan.expected)
+        try:
+            pgs.compare(wanted, self._built.finish(), label=self._label)
+        except pgs.PgsDecodeError as exc:
+            raise PassCheckError(f"Sous-titres PGS de p7.mkv : {exc}") from exc

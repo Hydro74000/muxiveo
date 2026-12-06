@@ -85,7 +85,7 @@ def sample_clip(clip: EligibleClip, pids: set[int], cancelled: Callable[[], bool
 
 
 def estimate(clip: EligibleClip, *, base_pid: int, enhancement_pid: int, retained_pids: set[int], raw_base: bool,
-             pgs_pids: set[int], audio_pids: set[int], filter_pids: set[int], keep_enhancement: bool = False,
+             pgs_pids: set[int], split_pids: set[int], filter_pids: set[int], keep_enhancement: bool = False,
              cancelled: Callable[[], bool] | None = None) -> SpaceEstimate:
     """Besoin d'espace de chaque étape (octets) ; échec de lecture du clip : ``InsufficientSpace`` explicite."""
     size = clip.size_bytes
@@ -104,9 +104,9 @@ def estimate(clip: EligibleClip, *, base_pid: int, enhancement_pid: int, retaine
     base, enhancement, retained = volume({base_pid}), volume({enhancement_pid}), volume(retained_pids)
     pgs = volume(pgs_pids) + 1024 * 1024
     surveyed = {base_pid, enhancement_pid, *retained_pids}
-    audio = pes(audio_pids)
-    ffmpeg_packets = pes(surveyed) + audio * (_AUDIO_SPLIT - 1)
-    surveys = pes(surveyed) * _RECORD + pes(filter_pids) * _PUSI + audio * _AUDIO_SPLIT * _UNIT_BYTES \
+    split = pes(split_pids)
+    ffmpeg_packets = pes(surveyed) + split * (_AUDIO_SPLIT - 1)
+    surveys = pes(surveyed) * _RECORD + pes(filter_pids) * _PUSI + split * _AUDIO_SPLIT * _UNIT_BYTES \
         + ffmpeg_packets * _CRC_LINE
     playlist = base + retained + (base if raw_base else 0)
     combined = base + enhancement

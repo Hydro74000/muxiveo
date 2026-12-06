@@ -21,6 +21,8 @@ from core.bluray_p7.survey import MALFORMED, RECORD, DiskArray, iter_units, upda
 
 CRC = np.dtype([("dts", "<i8"), ("pts", "<i8"), ("duration", "<i8"), ("size", "<u4"), ("adler", "<u4"),
                 ("flags", "<u2")])
+#: Plus courte ligne de données ``framecrc`` (champs de largeur fixe) : majorant du nombre de paquets d'un relevé.
+CRC_LINE_MIN = 58
 _ADLER_BASE = 65521
 _NO_PTS = -(1 << 62)
 #: Paquet marqué corrompu par le démultiplexeur (``AV_PKT_FLAG_CORRUPT``).
@@ -417,56 +419,47 @@ def check_end(base: np.ndarray, *, out_90k: int, frame_90k: float) -> None:
 
 
 def check_bounds(spec: StreamSpec, records: "DiskArray | np.ndarray", *, in_90k: int, out_90k: int,
-                 frame_90k: float, ranks: np.ndarray | None = None, units_path: Path | None = None) -> None:
-    """Bornes de présentation (conventions E1 du plan) sur **chaque** PTS du relevé source, avant quantification.
+                 frame_90k: float) -> None:
+    """Chaque image BL / EL présentée dans la playlist : ≥ ``IN`` (demi-image près) et < ``OUT``.
 
-    Vidéo (BL et EL) : image ≥ ``IN`` (demi-image près) et < ``OUT`` ; audio : chaque unité ≥ ``IN`` et < ``OUT``
-    — PES, et unités d'un PES découpé, datées du PTS du PES plus la durée des unités qui les précèdent (une unité
-    commencée avant ``OUT`` peut finir après) ; PG : ``IN`` ≤ PTS de composition (PCS) < ``OUT``, autres segments
-    libres (instants de décodage) ; sous-titres texte : hors du filtre de libbluray, non bornés.
-    """
-
-    if spec.kind == "text":
-        return
-    units = _UnitCursor(units_path) if spec.kind == "audio" else None
-    try:
-        _bound(spec, records, in_90k, out_90k, frame_90k,
-               np.arange(len(records), dtype=np.int64) if ranks is None else ranks, units)
-    finally:
-        if units is not None:
-            units.close()
-
-
-def _bound(spec: StreamSpec, records: "DiskArray | np.ndarray", in_90k: int, out_90k: int, frame_90k: float,
-           record_ranks: np.ndarray, units: "_UnitCursor | None") -> None:
-    from core.bluray_p7.survey import COMPOSITION
-
+    Une image au-dehors trahit un flux incohérent (la vidéo fixe la durée et l'appariement des couches) : refus. Les
+    autres pistes sont simplement coupées aux bornes (:func:`out_of_playlist`, sous-titres PGS)."""
     for offset in range(0, len(records), CHUNK):
-        window = np.asarray(records[offset:offset + CHUNK])
-        pts = window["pts"]
-        if spec.kind == "pgs":
-            pts = pts[(window["flags"] & COMPOSITION) != 0]
-            low, high_ok = pts >= in_90k, pts < out_90k
-        elif spec.kind == "video":
-            low, high_ok = pts >= in_90k - frame_90k / 2, pts < out_90k
-        else:
-            starts = [pts]
-            for local in np.flatnonzero(window["units"] > 1).tolist():
-                found = units.get(int(record_ranks[offset + local])) if units is not None else None
-                rate = int(window["rate"][local])
-                if found is None or rate <= 0:
-                    raise PassCheckError(f"{spec.name} : unités du PES {int(window['spn'][local])} introuvables")
-                elapsed = np.cumsum([rescale(int(value), rate) for value in found[1][:-1]], dtype=np.int64)
-                starts.append(int(pts[local]) + elapsed)
-            pts = np.concatenate(starts)
-            low, high_ok = pts >= in_90k, pts < out_90k
-        bad = np.flatnonzero((pts >= 0) & ~(low & high_ok))
+        pts = np.asarray(records[offset:offset + CHUNK])["pts"]
+        bad = np.flatnonzero((pts < in_90k - frame_90k / 2) | (pts >= out_90k))
         if bad.size:
-            value = int(pts[bad[0]])
-            where = "avant IN" if value < in_90k else "à OUT ou après"
-            raise PassCheckError(
-                f"{spec.name} : présentation {where} livrée par libbluray (PTS {value}, IN {in_90k}, OUT {out_90k}) ; "
-                "retirez la piste ou choisissez « Remux HDR10, base seule »")
+            raise PassCheckError(f"{spec.name} : image présentée hors de la playlist (PTS {int(pts[bad[0]])}, IN "
+                                 f"{in_90k}, OUT {out_90k})")
+
+
+def out_of_playlist(packets: "DiskArray | np.ndarray", origin: int, *, in_90k: int, out_90k: int
+                    ) -> tuple[np.ndarray, int | None]:
+    """Unités audio qui commencent avant ``IN`` ou à partir de ``OUT`` : rangs, et PTS absolu de la première unité
+    gardée. Unité = paquet de la passe (PES, ou partie d'un PES découpé) : une unité commencée avant ``OUT`` est
+    gardée entière."""
+    outside: list[np.ndarray] = []
+    first: int | None = None
+    for offset in range(0, len(packets), CHUNK):
+        pts = np.asarray(packets[offset:offset + CHUNK])["pts"] + origin
+        away = (pts < in_90k) | (pts >= out_90k)
+        outside.append(offset + np.flatnonzero(away))
+        if not away.all():
+            lowest = int(pts[~away].min())
+            first = lowest if first is None else min(first, lowest)
+    return (np.concatenate(outside) if outside else np.zeros(0, dtype=np.int64)), first
+
+
+def check_default_duration(name: str, default_ns: int | None, packets: "DiskArray | np.ndarray") -> None:
+    """Durée implicite des blocs (``DefaultDuration`` de la piste) : celle de chaque unité, au tick de 90 kHz près."""
+    if default_ns is None:
+        return
+    ticks = default_ns * 90000 / 1e9
+    for offset in range(0, len(packets), CHUNK):
+        durations = np.asarray(packets[offset:offset + CHUNK])["duration"]
+        wrong = np.flatnonzero((durations > 0) & (np.abs(durations - ticks) >= 1))
+        if wrong.size:
+            raise PassCheckError(f"{name} : durée de bloc annoncée {default_ns / 1e6:g} ms, unité "
+                                 f"{offset + int(wrong[0])} de {int(durations[wrong[0]]) / 90:g} ms")
 
 
 def audio_gaps(packets: np.ndarray, origin: int, *, limit: int = 1000) -> tuple[list[tuple[int, int]], int]:

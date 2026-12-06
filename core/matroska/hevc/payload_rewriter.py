@@ -18,10 +18,11 @@ un échec strict avant commit (le candidat ``.partial`` est supprimé).
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypeVar
 
 from ..editors.dovi import DolbyVisionConfigRecord
 from ..ids import (
@@ -54,6 +55,7 @@ from ..validation import MatroskaPacketValidation
 
 
 #: Types NAL des parameter sets (CodecPrivate hvcC et in-band).
+_T = TypeVar("_T")
 _PARAMETER_SET_TYPES = frozenset({32, 33, 34})  # VPS, SPS, PPS
 #: NAL dont une copie identique dans le même access unit n'apporte rien (parameter sets, SEI prefix).
 _DEDUPLICATED_TYPES = _PARAMETER_SET_TYPES | {39}
@@ -362,6 +364,16 @@ class MatroskaHevcPayloadRewriter:
         )
 
 
+@contextmanager
+def _closed(items: Iterator[_T]) -> Iterator[Iterator[_T]]:
+    try:
+        yield items
+    finally:
+        close = getattr(items, "close", None)
+        if close is not None:
+            close()
+
+
 def rewrite_file_video_payloads(
     *,
     source: Path,
@@ -376,6 +388,8 @@ def rewrite_file_video_payloads(
     dovi_record: DolbyVisionConfigRecord | None = None,
     transform: Callable[[MatroskaBlock], list[MatroskaBlock]] | None = None,
     observe: Callable[[MatroskaBlock, MatroskaBlock | None], None] | None = None,
+    shift_ms: int = 0,
+    leading: Sequence[MatroskaBlock] = (),
 ) -> HevcPayloadRewriteResult:
     """Fichier complet : payloads de la piste vidéo ``track_index`` (rang dans Tracks) remplacés.
 
@@ -386,6 +400,7 @@ def rewrite_file_video_payloads(
     ``dovi_record`` : record Dolby Vision (dvcC) posé sur la seule piste réécrite. ``transform`` : blocs des
     autres pistes remplacés par ceux qu'il rend (liste vide : bloc retiré ; réservé aux corrections d'appelant
     contrôlées ensuite). ``observe`` : chaque bloc lu (avant transformation) et le bloc vidéo écrit en regard.
+    ``shift_ms`` : avance retirée à tous les blocs (avant ``transform``) ; ``leading`` : blocs écrits avant eux.
     """
     reader = MatroskaReader(source)
     reader.segment()
@@ -420,9 +435,21 @@ def rewrite_file_video_payloads(
     frames = {"count": 0, "discarded": 0}
 
     def _packets() -> Iterator[MatroskaMuxPacket]:
-        au_iter = iter_hevc_access_units(injected_hevc, max(64 * 1024, int(chunk_size)), cancel_cb=cancel_cb)
+        # Itérateurs fermés quoi qu'il arrive : fichiers relâchés même quand une exception garde sa trace.
+        with _closed(iter_hevc_access_units(injected_hevc, max(64 * 1024, int(chunk_size)), cancel_cb=cancel_cb)
+                     ) as au_iter, _closed(reader.blocks(first_lace_only=True)) as blocks:
+            yield from _rewritten(au_iter, blocks)
+
+    def _rewritten(au_iter: Iterator[HevcAccessUnit], blocks: Iterator[MatroskaBlock]) -> Iterator[MatroskaMuxPacket]:
         index = 0
-        for block in reader.blocks(first_lace_only=True):
+        for block in leading:
+            yield MatroskaMuxPacket(block.track_number, block, index)
+            index += 1
+        for block in blocks:
+            if shift_ms:
+                stamp = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+                block = replace(block, timestamp_ms=block.timestamp_ms - shift_ms,
+                                timestamp_ns=stamp - shift_ms * 1_000_000)
             if block.track_number != video.number and (transform is not None or observe is not None):
                 if observe is not None:
                     observe(block, None)
@@ -455,8 +482,9 @@ def rewrite_file_video_payloads(
             raise HevcPayloadAlignmentError(
                 f"Désalignement : plus d'access units injectés que de blocs vidéo ({frames['count']} bloc(s)).")
 
+    packets = _packets()
     plan = MatroskaMuxPlan(
-        output, mux_tracks, _packets(),
+        output, mux_tracks, packets,
         timestamp_scale_ns=reader.timestamp_scale_ns(),
         duration_ns=reader.segment_duration_ns() or 0,
         # Statistiques recopiées retirées : le writer les régénère (sinon chaque piste en porterait deux jeux).
@@ -466,7 +494,8 @@ def rewrite_file_video_payloads(
         title=reader.segment_title(), regenerate_statistics=True,
         muxing_app=muxing_app or "Muxiveo", writing_app=writing_app or "Muxiveo",
     )
-    MatroskaWriter().write(plan, cancel_cb=cancel_cb, progress_cb=progress_cb)
+    with _closed(packets):
+        MatroskaWriter().write(plan, cancel_cb=cancel_cb, progress_cb=progress_cb)
     return HevcPayloadRewriteResult(
         output=output,
         frames_rewritten=frames["count"],

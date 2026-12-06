@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import re
 from typing import Iterable, Iterator
 
 import numpy as np
@@ -56,14 +57,32 @@ class Change:
 
     @property
     def empty(self) -> bool:
-        return self.image == _EMPTY
+        return self.image == _EMPTY and not self.forced_flags
+
+
+@dataclass
+class PgsMemo:
+    """Résultats de décodage partagés entre les lectures d'une même piste (référence, essai, fichier écrit) : objets
+    RLE déjà validés et rendus déjà composés, par empreinte de **toutes** leurs entrées ; seules des empreintes sont
+    gardées, jamais les images."""
+
+    valid: set[bytes] = field(default_factory=set)
+    renders: dict[bytes, tuple[bytes, bytes]] = field(default_factory=dict)
 
 
 @dataclass
 class _Object:
     width: int
     height: int
-    indices: np.ndarray
+    key: bytes
+    rle: bytes
+    pixels: np.ndarray | None = None
+
+    @property
+    def indices(self) -> np.ndarray:
+        if self.pixels is None:
+            self.pixels = decode_rle(self.rle, self.width, self.height)
+        return self.pixels
 
 
 @dataclass
@@ -77,6 +96,7 @@ class PgsDecoder:
     composition: list[tuple[int, int, bool, int, int, tuple[int, int, int, int] | None]] = field(default_factory=list)
     palette_id: int = 0
     plane: tuple[int, int] = (0, 0)
+    memo: PgsMemo = field(default_factory=PgsMemo)
 
     def display_set(self, time: int, segments: list[bytes]) -> Change:
         if not segments or segments[0][0] != PCS or segments[-1][0] != END:
@@ -175,7 +195,13 @@ class PgsDecoder:
             length, width, height, rle = self._fragments.pop(object_id)
             if len(rle) != length - 4:
                 raise PgsDecodeError("longueur d'objet PGS incohérente")
-            self.objects[object_id] = _Object(width, height, decode_rle(bytes(rle), width, height))
+            data = bytes(rle)
+            key = hashlib.blake2b(width.to_bytes(2, "big") + height.to_bytes(2, "big") + data, digest_size=16).digest()
+            found = _Object(width, height, key, data)
+            if key not in self.memo.valid:
+                found.pixels = decode_rle(data, width, height)
+                self.memo.valid.add(key)
+            self.objects[object_id] = found
 
     def _render(self, time: int) -> Change:
         """Plan graphique composé : objets recadrés, placés et limités à leur fenêtre, passés par la palette ;
@@ -186,27 +212,35 @@ class PgsDecoder:
         if palette is None:
             raise PgsDecodeError("palette PGS de la composition absente")
         width, height = self.plane
-        placed: list[tuple[bool, int, int, np.ndarray]] = []
+        inputs = hashlib.blake2b(width.to_bytes(4, "big") + height.to_bytes(4, "big") + palette.tobytes(),
+                                 digest_size=16)
         flags: list[tuple[int, bool]] = []
         for object_id, window_id, is_forced, x, y, crop in self.composition:
-            found = self.objects.get(object_id)
-            window = self.windows.get(window_id)
+            found, window = self.objects.get(object_id), self.windows.get(window_id)
             if found is None or window is None:
                 raise PgsDecodeError("objet ou fenêtre PGS de la composition absent")
-            pixels = found.indices
-            if crop is not None:
-                cx, cy, cw, ch = crop
-                if cx + cw > found.width or cy + ch > found.height:
-                    raise PgsDecodeError("recadrage d'objet PGS hors de l'objet")
-                pixels = pixels[cy:cy + ch, cx:cx + cw]
-            wx, wy, ww, wh = window
-            left, top = max(x, wx, 0), max(y, wy, 0)
-            right = min(x + pixels.shape[1], wx + ww, width)
-            bottom = min(y + pixels.shape[0], wy + wh, height)
+            if crop is not None and (crop[0] + crop[2] > found.width or crop[1] + crop[3] > found.height):
+                raise PgsDecodeError("recadrage d'objet PGS hors de l'objet")
             flags.append((object_id, is_forced))
-            if right > left and bottom > top:
-                placed.append((is_forced, left, top, palette[pixels[top - y:bottom - y, left - x:right - x]]))
-        return Change(time, _plane_digest(placed, False), _plane_digest(placed, True), tuple(flags))
+            inputs.update(found.key + bytes([is_forced, crop is not None]))
+            for value in (x, y, *window, *(crop or (0, 0, 0, 0))):
+                inputs.update(value.to_bytes(2, "big"))
+        key = inputs.digest()
+        if key not in self.memo.renders:
+            placed: list[tuple[bool, int, int, np.ndarray]] = []
+            for object_id, window_id, is_forced, x, y, crop in self.composition:
+                pixels = self.objects[object_id].indices
+                if crop is not None:
+                    pixels = pixels[crop[1]:crop[1] + crop[3], crop[0]:crop[0] + crop[2]]
+                wx, wy, ww, wh = self.windows[window_id]
+                left, top = max(x, wx), max(y, wy)
+                right = min(x + pixels.shape[1], wx + ww, width)
+                bottom = min(y + pixels.shape[0], wy + wh, height)
+                if right > left and bottom > top:
+                    placed.append((is_forced, left, top, palette[pixels[top - y:bottom - y, left - x:right - x]]))
+            self.memo.renders[key] = _plane_digest(placed, False), _plane_digest(placed, True)
+        image, forced = self.memo.renders[key]
+        return Change(time, image, forced, tuple(flags))
 
 
 def _plane_digest(placed: list[tuple[bool, int, int, np.ndarray]], forced_only: bool) -> bytes:
@@ -234,48 +268,45 @@ def _plane_digest(placed: list[tuple[bool, int, int, np.ndarray]], forced_only: 
     return digest.digest()
 
 
+#: Jeton RLE HDMV : pixels isolés, fin de ligne, ou répétition (longueur sur 6 ou 14 bits, couleur facultative).
+_RLE = re.compile(rb"([\x01-\xff]+)|\x00(?:(\x00)|([\x01-\x3f])|([\x40-\x7f].)|([\x80-\xbf].)|([\xc0-\xff]..))", re.DOTALL)
+
+
 def decode_rle(data: bytes, width: int, height: int) -> np.ndarray:
     """Objet PGS (RLE HDMV) → indices de palette ; chaque ligne doit faire exactement ``width`` pixels."""
-    out = np.zeros((height, width), dtype=np.uint8)
-    line = column = 0
-    position = 0
-    size = len(data)
-    while position < size:
-        value = data[position]
-        position += 1
-        if value:
-            count, color = 1, value
+    parts: list[bytes] = []
+    position = column = lines = 0
+    for token in _RLE.finditer(data):
+        if token.start() != position:
+            raise PgsDecodeError("RLE PGS tronqué")
+        position = token.end()
+        kind = token.lastindex or 0
+        if kind == 2:
+            if column != width:
+                raise PgsDecodeError("ligne RLE PGS de longueur incohérente")
+            lines += 1
+            column = 0
+            continue
+        raw = token.group(kind)
+        if kind == 1:
+            run = raw
+        elif kind == 3:
+            run = bytes(raw[0])
+        elif kind == 4:
+            run = bytes(((raw[0] & 0x3F) << 8) | raw[1])
+        elif kind == 5:
+            run = raw[1:] * (raw[0] & 0x3F)
         else:
-            if position >= size:
-                raise PgsDecodeError("RLE PGS tronqué")
-            flag = data[position]
-            position += 1
-            if flag == 0:
-                if column != width:
-                    raise PgsDecodeError("ligne RLE PGS de longueur incohérente")
-                line += 1
-                column = 0
-                continue
-            count = flag & 0x3F
-            if flag & 0x40:
-                if position >= size:
-                    raise PgsDecodeError("RLE PGS tronqué")
-                count = (count << 8) | data[position]
-                position += 1
-            color = 0
-            if flag & 0x80:
-                if position >= size:
-                    raise PgsDecodeError("RLE PGS tronqué")
-                color = data[position]
-                position += 1
-        if line >= height or column + count > width:
+            run = raw[2:] * (((raw[0] & 0x3F) << 8) | raw[1])
+        column += len(run)
+        if column > width or lines >= height:
             raise PgsDecodeError("RLE PGS hors de l'objet")
-        if color:
-            out[line, column:column + count] = color
-        column += count
-    if line != height or column:
+        parts.append(run)
+    if position != len(data):
+        raise PgsDecodeError("RLE PGS tronqué")
+    if lines != height or column:
         raise PgsDecodeError("objet RLE PGS incomplet")
-    return out
+    return np.frombuffer(b"".join(parts), dtype=np.uint8).reshape(height, width)
 
 
 def group_display_sets(segments: Iterable[tuple[int, bytes]]) -> Iterator[tuple[int, list[bytes]]]:
@@ -304,80 +335,84 @@ def _display(change: Change) -> tuple[bytes, bytes, tuple[tuple[int, bool], ...]
     return change.image, change.forced, change.forced_flags
 
 
+class Chronology:
+    """Chronologie affichée d'une piste, construite jeu par jeu : seuls les changements effectifs sont gardés."""
+
+    def __init__(self, memo: PgsMemo | None = None) -> None:
+        self._decoder = PgsDecoder(memo=memo or PgsMemo())
+        self._shown = Change(0, _EMPTY, _EMPTY, ())
+        self._pending_end: int | None = None
+        self.changes: list[Change] = []
+
+    @property
+    def empty(self) -> bool:
+        """Écran vide après le dernier jeu ajouté."""
+        return self._shown.empty
+
+    def add(self, time: int, segments: list[bytes], duration: int | None = None) -> None:
+        """Jeu d'affichage à ``time`` ; ``duration`` : durée explicite (bloc Matroska), dont l'échéance efface
+        l'affichage tant qu'aucun jeu ne le **change** avant (un jeu sans effet visible la conserve)."""
+        if self._pending_end is not None and self._pending_end <= time:
+            self._shown = Change(self._pending_end, _EMPTY, _EMPTY, ())
+            self.changes.append(self._shown)
+            self._pending_end = None
+        change = self._decoder.display_set(time, segments)
+        if _display(change) != _display(self._shown):
+            self._shown = change
+            self.changes.append(change)
+            self._pending_end = time + duration if duration is not None else None
+        elif duration is not None:
+            self._pending_end = time + duration
+
+    def finish(self, *, start: int | None = None, end: int | None = None) -> list[Change]:
+        """Changements ; ``end`` : effacement final (``OUT``), rien au-delà ; ``start`` : état antérieur ramené à cet
+        instant (affichage hérité d'avant ``IN``)."""
+        changes = list(self.changes)
+        if self._pending_end is not None:
+            changes.append(Change(self._pending_end, _EMPTY, _EMPTY, ()))
+        if end is not None:
+            changes = [change for change in changes if change.time < end]
+            if changes and not changes[-1].empty:
+                changes.append(Change(end, _EMPTY, _EMPTY, ()))
+        if start is not None:
+            changes = [Change(max(change.time, start), change.image, change.forced, change.forced_flags)
+                       for change in changes]
+        return normalized(changes)
+
+
+def normalized(changes: Iterable[Change]) -> list[Change]:
+    """Un seul changement par instant (le dernier), aucun changement sans effet, pas d'effacement initial."""
+    by_time: list[Change] = []
+    for change in changes:
+        if by_time and by_time[-1].time == change.time:
+            by_time[-1] = change
+        else:
+            by_time.append(change)
+    found: list[Change] = []
+    for change in by_time:
+        if (_display(found[-1]) != _display(change)) if found else not change.empty:
+            found.append(change)
+    return found
+
+
 def chronology(sets: Iterable[tuple[int, list[bytes]]], *, end: int | None = None, start: int | None = None,
                durations: Iterable[int | None] | None = None) -> list[Change]:
-    """Changements effectifs de l'affichage. ``durations`` : durée explicite de chaque jeu (bloc Matroska) ; son
-    échéance efface l'affichage tant qu'aucun jeu ne le **change** avant (un jeu sans effet visible la conserve) ;
-    ``end`` : effacement final (``OUT``) ; ``start`` : état antérieur ramené à cet instant (affichage hérité)."""
-    decoder = PgsDecoder()
-    changes: list[Change] = []
-    shown = Change(0, _EMPTY, _EMPTY, ())
-    pending_end: int | None = None
+    """Chronologie d'une suite de jeux (voir :class:`Chronology`)."""
+    built = Chronology()
     duration_iter = iter(durations) if durations is not None else None
     for time, segments in sets:
-        if pending_end is not None and pending_end < time:
-            shown = Change(pending_end, _EMPTY, _EMPTY, ())
-            _append(changes, shown)
-            pending_end = None
-        change = decoder.display_set(time, segments)
-        duration = next(duration_iter, None) if duration_iter is not None else None
-        if _display(change) != _display(shown):
-            shown = change
-            _append(changes, change)
-            pending_end = time + duration if duration is not None else None
-        elif duration is not None:
-            pending_end = time + duration
-    if pending_end is not None and (end is None or pending_end < end):
-        _append(changes, Change(pending_end, _EMPTY, _EMPTY, ()))
-    if end is not None:
-        changes = [change for change in changes if change.time < end]
-        if changes and not changes[-1].empty:
-            changes.append(Change(end, _EMPTY, _EMPTY, ()))
-    if start is not None:
-        before = [change for change in changes if change.time <= start]
-        after = [change for change in changes if change.time > start]
-        changes = after
-        if before and not before[-1].empty:
-            inherited = before[-1]
-            changes = [Change(start, inherited.image, inherited.forced, inherited.forced_flags), *after]
-    return changes
+        built.add(time, segments, next(duration_iter, None) if duration_iter is not None else None)
+    return built.finish(start=start, end=end)
 
 
-def inherited_set(sets: list[tuple[int, list[bytes]]], start: int) -> tuple[int, list[bytes]] | None:
-    """Jeu d'affichage autonome qui reproduit seul l'affichage hérité **d'avant** ``start`` (jeux strictement
-    antérieurs ; un jeu livré à ``start`` même n'en fait pas partie), ``None`` si cet affichage est vide.
-
-    Le dernier jeu antérieur doit être un début d'époque ou un point d'acquisition qui rend seul le même affichage ;
-    :class:`PgsDecodeError` sinon (troncature impossible : refus explicite).
-    """
-    decoder = PgsDecoder()
-    last: tuple[int, list[bytes], Change] | None = None
-    for time, segments in sets:
-        if time >= start:
-            break
-        last = (time, segments, decoder.display_set(time, segments))
-    if last is None or last[2].empty:
-        return None
-    time, segments, change = last
-    if not segments[0][3:][7] & (EPOCH_START | ACQUISITION_POINT):
-        raise PgsDecodeError("affichage hérité d'avant IN bâti sur plusieurs jeux d'affichage")
-    try:
-        alone = PgsDecoder().display_set(time, segments)
-    except PgsDecodeError as exc:
-        raise PgsDecodeError("affichage hérité d'avant IN dépendant d'un jeu antérieur") from exc
-    if _display(alone) != _display(change):
-        raise PgsDecodeError("affichage hérité d'avant IN dépendant d'un jeu antérieur")
-    return time, segments
+def starts_epoch(segments: list[bytes]) -> bool:
+    """Jeu en début d'époque : le décodeur repart de zéro, rien d'antérieur ne lui sert."""
+    return len(segments[0]) > 10 and bool(segments[0][10] & EPOCH_START)
 
 
-def _append(changes: list[Change], change: Change) -> None:
-    if changes and (changes[-1].image, changes[-1].forced, changes[-1].forced_flags) == (
-            change.image, change.forced, change.forced_flags):
-        return
-    if changes and changes[-1].time == change.time:
-        changes[-1] = change
-        return
-    changes.append(change)
+def refreshes(segments: list[bytes]) -> bool:
+    """Jeu décodable seul en principe (début d'époque ou point d'acquisition)."""
+    return len(segments[0]) > 10 and bool(segments[0][10] & (EPOCH_START | ACQUISITION_POINT))
 
 
 def compare(expected: list[Change], actual: list[Change], *, label: str) -> None:

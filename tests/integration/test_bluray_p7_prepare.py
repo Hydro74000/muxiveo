@@ -239,9 +239,9 @@ def test_real_playlist_defects_are_refused_by_the_production_path(tmp_path, monk
 
 @pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
 def test_real_pgs_sets_cut_by_libbluray_at_both_bounds(tmp_path, monkeypatch):
-    """Vrai libbluray, passe complète : jeu d'effacement à OUT au PCS neutralisé (WDS / END livrés) → segments
-    retirés, fin à OUT ; jeu entier avant IN encore affiché → réinséré à l'origine, octets inchangés. Contre-épreuve :
-    même rupture sur un autre jeu du même PID → refus."""
+    """Vrai libbluray, passe complète, mêmes coupes sur des pistes qu'il filtre (0x1200…) et qu'il livre entières
+    (0x12A0… des UHD) : effacement à OUT → retiré, sous-titre terminé à OUT ; sous-titre commencé avant IN → présent
+    dès l'origine, octets inchangés. Contre-épreuve : rupture sur un autre jeu d'un PID filtré → refus."""
     import sys
 
     from core.bluray_dovi import detect_bluray_dolby_vision
@@ -253,40 +253,43 @@ def test_real_pgs_sets_cut_by_libbluray_at_both_bounds(tmp_path, monkeypatch):
     from tests.integration._bluray_edit import edited_title
 
     item = parse_single_play_item(Path(str(PLAYLIST)).read_bytes())
-    playlist = edited_title(Path(str(PLAYLIST)), tmp_path / "disc", cut_at_out=(0x12A0, 0x1200),
-                            before_in=(0x12A2, 0x1202), in_90k=item.in_ticks * 2, out_90k=item.out_ticks * 2)
+    playlist = edited_title(Path(str(PLAYLIST)), tmp_path / "disc", cut_at_out={0x12A0: 0x1200, 0x12A1: 0x12A1},
+                            before_in={0x12A2: 0x1202, 0x12A3: 0x12A3}, in_90k=item.in_ticks * 2, out_90k=item.out_ticks * 2)
     probe = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}",
          "-show_streams", "-of", "json"], check=True, capture_output=True, text=True, timeout=300).stdout)["streams"]
     pair = detect_bluray_dolby_vision(playlist, probe, DoviProfileDetector(), ffprobe="ffprobe")
     assert pair is not None
     by_pid = {int(str(stream.get("id")), 0): stream["index"] for stream in probe}
-    cut, inherited = by_pid[0x1200], by_pid[0x1202]
+    ending, opening = [by_pid[0x1200], by_pid[0x12A1]], [by_pid[0x1202], by_pid[0x12A3]]
     inventory = prepare_module.inspect_playlist(playlist, tmp_path / "inventory", ffmpeg="ffmpeg", ffprobe="ffprobe")
     warnings: list[str] = []
 
     def prepare(folder: str):
         return prepare_module.prepare_bluray_playlist(
-            playlist, pair, tmp_path / folder, retained=[by_pid[0x1100], cut, inherited], ffmpeg="ffmpeg",
+            playlist, pair, tmp_path / folder, retained=[by_pid[0x1100], *ending, *opening], ffmpeg="ffmpeg",
             ffprobe="ffprobe", dovi_tool="dovi_tool", warn=warnings.append,
             run=lambda command, _label: subprocess.run(command, check=True, stdout=subprocess.DEVNULL, timeout=3600),
             expected_signatures={index: entry.signature for index, entry in inventory.items()})
 
     prepared = prepare("p7")
     out_ms = int((prepared.out_90k - prepared.origin_90k) / 90 + 0.5)
-    blocks: dict[int, list] = {prepared.tracks[cut] + 1: [], prepared.tracks[inherited] + 1: []}
+    blocks: dict[int, list] = {prepared.tracks[index] + 1: [] for index in ending + opening}
     for block in MatroskaReader(prepared.path).blocks():
         if block.track_number in blocks:
             blocks[block.track_number].append(block)
-    at_out, at_in = blocks[prepared.tracks[cut] + 1], blocks[prepared.tracks[inherited] + 1]
-    assert all(block.payload[0] == 0x16 for block in at_out + at_in)  # aucun groupe orphelin
-    assert at_out[-1].timestamp_ms + at_out[-1].duration_ms == out_ms
-    source = [payload for _spn, _pts, _dts, payload in iter_pes_payloads(prepared.pgs_references[inherited])]
-    first_set = source[:[payload[0] for payload in source].index(0x80) + 1]
-    assert at_in[0].timestamp_ms == 0 and at_in[0].payload == b"".join(first_set)
-    shown = pgs.chronology([(block.timestamp_ms, pgs.split_segments(block.payload)) for block in at_in])
-    assert not shown[0].empty and shown[0].time == 0 and shown[1].empty
-    assert any("jeu PGS coupé à OUT" in message for message in warnings)
+    assert all(block.payload[0] == 0x16 for found in blocks.values() for block in found)  # aucun groupe orphelin
+    for index in ending:
+        last = blocks[prepared.tracks[index] + 1][-1]
+        assert last.timestamp_ms + last.duration_ms == out_ms
+    for index in opening:
+        found = blocks[prepared.tracks[index] + 1]
+        source = [payload for _spn, _pts, _dts, payload in iter_pes_payloads(prepared.pgs_references[index])]
+        first_set = source[:[payload[0] for payload in source].index(0x80) + 1]
+        assert found[0].timestamp_ms == 0 and found[0].payload == b"".join(first_set)
+        shown = pgs.chronology([(block.timestamp_ms, pgs.split_segments(block.payload)) for block in found])
+        assert not shown[0].empty and shown[0].time == 0 and shown[1].empty
+    assert not warnings  # coupes ordinaires : rien à signaler
 
     script = tmp_path / "filter.py"
     script.write_text(_FILTER.replace("0x12A0", "0x1200"))

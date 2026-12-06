@@ -75,17 +75,18 @@ def _move_set(rows: np.ndarray, entries: list[tuple[int, int]], composition_90k:
             rows[spn][position:position + 5] = list(_timestamp(marker, value))
 
 
-def edited_title(source: Path, target: Path, *, cut_at_out: tuple[int, int], before_in: tuple[int, int],
+def edited_title(source: Path, target: Path, *, cut_at_out: dict[int, int], before_in: dict[int, int],
                  in_90k: int, out_90k: int) -> Path:
     """Copie le disque de ``source`` (``.mpls``) sous ``target`` ; rend la playlist copiée.
 
-    ``cut_at_out`` / ``before_in`` : (PID d'origine, PID dans la plage du filtre). Piste ``cut_at_out`` : dernier
+    ``cut_at_out`` / ``before_in`` : PID d'origine → PID écrit (identique : piste hors du filtre de libbluray, livrée
+    entière). Piste ``cut_at_out`` : dernier
     effacement re-daté (jeux suivants retirés), PCS à ``OUT``, WDS et END juste avant. Piste ``before_in`` : premier jeu entier
     re-daté avant ``IN``, son effacement d'origine conservé."""
     root = source.parents[2]
     shutil.copytree(root, target)
     clip = next((target / "BDMV" / "STREAM").glob("*.m2ts"))
-    remap = dict((cut_at_out, before_in))
+    remap = {**cut_at_out, **before_in}
     rows = np.memmap(clip, dtype=np.uint8, mode="r+").reshape(-1, 192)
     pmt: list[int] = []
     starts: dict[int, list[tuple[int, int]]] = {pid: [] for pid in remap}  # (paquet, type de segment)
@@ -103,20 +104,21 @@ def edited_title(source: Path, target: Path, *, cut_at_out: tuple[int, int], bef
                 packet[6] = new & 0xFF
     assert _patch_pmt(rows, pmt, remap)
 
-    entries = starts[cut_at_out[0]]
-    kinds = [kind for _spn, kind in entries]
-    rank = max(k for k in range(len(kinds) - 2) if kinds[k:k + 3] == [0x16, 0x17, 0x80])
-    erase = entries[rank:rank + 3]
-    if rank + 3 < len(entries):
-        # Jeux suivants remplacés par du bourrage dans la copie : l'effacement re-daté est le dernier de la piste.
-        tail = rows[entries[rank + 3][0]:]
-        later = np.flatnonzero((((tail[:, 5].astype(np.int32) & 0x1F) << 8) | tail[:, 6]) == cut_at_out[1])
-        tail[later, 5] |= 0x1F
-        tail[later, 6] = 0xFF
-    _move_set(rows, erase, out_90k)
-    opening = starts[before_in[0]]
-    end = next(rank for rank, (_spn, kind) in enumerate(opening) if kind == 0x80)
-    _move_set(rows, opening[:end + 1], in_90k - 1000)
+    for pid, new in cut_at_out.items():
+        entries = starts[pid]
+        kinds = [kind for _spn, kind in entries]
+        rank = max(k for k in range(len(kinds) - 2) if kinds[k:k + 3] == [0x16, 0x17, 0x80])
+        if rank + 3 < len(entries):
+            # Jeux suivants remplacés par du bourrage dans la copie : l'effacement re-daté est le dernier de la piste.
+            tail = rows[entries[rank + 3][0]:]
+            later = np.flatnonzero((((tail[:, 5].astype(np.int32) & 0x1F) << 8) | tail[:, 6]) == new)
+            tail[later, 5] |= 0x1F
+            tail[later, 6] = 0xFF
+        _move_set(rows, entries[rank:rank + 3], out_90k)
+    for pid in before_in:
+        opening = starts[pid]
+        end = next(rank for rank, (_spn, kind) in enumerate(opening) if kind == 0x80)
+        _move_set(rows, opening[:end + 1], in_90k - 1000)
     rows.flush()
     del rows
     return target / source.relative_to(root)

@@ -183,7 +183,10 @@ class DiskArray:
     def __init__(self, path: Path, dtype: np.dtype) -> None:
         self.path = path
         self.dtype = np.dtype(dtype)
-        self._length = path.stat().st_size // self.dtype.itemsize if path.exists() else 0
+        size = path.stat().st_size if path.exists() else 0
+        if size % self.dtype.itemsize:
+            raise OSError(f"relevé {path.name} tronqué")
+        self._length = size // self.dtype.itemsize
 
     def __len__(self) -> int:
         return self._length
@@ -196,7 +199,10 @@ class DiskArray:
         count = max(0, min(stop, self._length) - start)
         if not count:
             return np.zeros(0, dtype=self.dtype)
-        return np.fromfile(self.path, dtype=self.dtype, count=count, offset=start * self.dtype.itemsize)
+        rows = np.fromfile(self.path, dtype=self.dtype, count=count, offset=start * self.dtype.itemsize)
+        if len(rows) != count:
+            raise OSError(f"relevé {self.path.name} lu partiellement")
+        return rows
 
     def __getitem__(self, key: object) -> np.ndarray:
         if isinstance(key, str):
@@ -273,6 +279,17 @@ class PidSurvey:
     @property
     def units_path(self) -> Path:
         return self.records_path.with_name(f"units-{self.pid:04x}.bin")
+
+
+def _close(handle: BinaryIO | None) -> BaseException | None:
+    """Ferme un fichier du relevé ; rend l'erreur (disque plein) sans empêcher la fermeture des suivants."""
+    if handle is None:
+        return None
+    try:
+        handle.close()
+    except OSError as exc:
+        return exc
+    return None
 
 
 class StreamSurvey:
@@ -509,12 +526,9 @@ class StreamSurvey:
                 self._flush(survey)
             except BaseException as exc:  # noqa: BLE001 — fichiers fermés quoi qu'il arrive, erreur rendue ensuite
                 failure = failure or exc
-            finally:
-                for handle in (survey._handle, survey._payloads, survey._units):
-                    if handle is not None:
-                        handle.close()
-        if self._pusi is not None:
-            self._pusi.close()
+            for handle in (survey._handle, survey._payloads, survey._units):
+                failure = _close(handle) or failure
+        failure = _close(self._pusi) or failure
         if failure is not None:
             raise failure
 

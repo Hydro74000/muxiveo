@@ -23,6 +23,8 @@ class PassPlan:
     analyzeduration_us: int = 5_000_000
     #: Pistes PGS retenues : regroupement par jeu appliqué explicitement (voir :func:`pass_command`).
     pgs: frozenset[int] = field(default_factory=frozenset)
+    #: Instant source (90 kHz) écrit à 0 par la passe ; ``None`` : départ choisi par FFmpeg.
+    origin_90k: int | None = None
 
     @property
     def playlist_streams(self) -> tuple[int, ...]:
@@ -38,13 +40,18 @@ class PassPlan:
 def pass_command(ffmpeg: str, plan: PassPlan, work_dir: Path, *, timestamp_args: list[str] | None = None) -> list[str]:
     """Commande de la passe.
 
+    Origine imposée (``-copyts -itsoffset``, exacte au tick de 90 kHz : la microseconde de l'option est plus fine) : le
+    repère ne dépend pas de ce qui précède ``IN`` sur une piste, et FFmpeg ne corrige aucune discontinuité à notre
+    insu (un saut reste visible dans les PTS confrontés à la source).
+
     ``pgs_frame_merge`` est posé explicitement sur chaque piste PGS : inséré par le seul muxeur Matroska, il prend le
     numéro de flux du PCS, et un groupe privé de son PCS (jeu coupé à ``OUT`` par libbluray) partirait sur le flux 0,
     c'est-à-dire au milieu de la couche de base. Posé ici, fftools repose le flux de la piste avant le muxeur, dont
     l'instance laisse ensuite passer les jeux déjà regroupés.
     """
+    origin = [] if plan.origin_90k is None else ["-copyts", "-itsoffset", f"{-plan.origin_90k / 90000:.6f}"]
     command = [
-        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "level+debug", "-y",
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "level+debug", "-y", *origin,
         "-probesize", str(plan.probesize), "-analyzeduration", str(plan.analyzeduration_us),
         "-f", "mpegts", "-i", "pipe:0",
     ]

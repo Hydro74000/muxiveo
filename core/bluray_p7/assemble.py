@@ -10,11 +10,11 @@ métadonnées conservées hors liste explicite, invariant de chronologie.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterator
+from typing import BinaryIO, Callable, Iterator, Sequence
 
 from core.bluray_dovi import _hvcc_parameter_sets, _length_size
 from core.bluray_p7.confirm import PassCheckError, WrittenTrack
@@ -99,11 +99,12 @@ def _rank_digest(nals: list[bytes]) -> bytes:
     return digest.digest()
 
 
-def _frame_key(block: MatroskaBlock) -> bytes:
+def _frame_key(block: MatroskaBlock, shift_ms: int = 0) -> bytes:
     """Propriétés d'un bloc hors charge (instant, durée, drapeaux, références, annexes) : identiques entre la BL de
     ``playlist.mkv`` et l'image P7 du même rang."""
     digest = hashlib.blake2b(digest_size=16)
-    for value in (_block_ns(block), -1 if block.duration_ns is None else block.duration_ns, block.flags & 0xFF,
+    for value in (_block_ns(block) - shift_ms * 1_000_000,
+                  -1 if block.duration_ns is None else block.duration_ns, block.flags & 0xFF,
                   int(bool(block.is_keyframe)), block.discard_padding_ns, block.lace_count, block.lacing_mode,
                   int(block.unrepresented_group_elements), len(block.references_ns), *block.references_ns):
         digest.update(int(value).to_bytes(9, "big", signed=True))
@@ -141,6 +142,7 @@ def scan_layers(
     playlist: Path, enhancement: Path, *, base_track: int, written: dict[int, WrittenTrack],
     enhancement_written: WrittenTrack, cancelled: Callable[[], bool] | None, name: str,
     base_out: Path, enhancement_out: Path, observers: dict[int, Callable[[MatroskaBlock], None]] | None = None,
+    shift_ms: int = 0,
 ) -> RankExpectation:
     """Lecture unique des deux MKV : couches au rang (même instant, RPU présent), flux annexe B écrits, attente
     de chaque rang de la piste P7, écriture confirmée de chaque piste (blocs passés à ``written``).
@@ -199,7 +201,7 @@ def scan_layers(
                                           enhancement_sets)
             if sum(_nal_type(nal) == _RPU for nal in el_nals) != 1:
                 raise PassCheckError(f"Couche d'amélioration sans RPU Dolby Vision unique à l'image {rank} ({name}).")
-            expectation.frames += _frame_key(block)
+            expectation.frames += _frame_key(block, shift_ms)
             expectation.nals += _rank_digest(written_sequence(base_nals, el_nals))
         if next(enhancement_blocks, None) is not None:
             raise PassCheckError(f"Couche d'amélioration plus longue que la couche de base ({name}).")
@@ -238,15 +240,17 @@ def assemble_p7(
     dovi_tool: str, run: Callable[[list[str], str], object], cancelled: Callable[[], bool] | None,
     name: str, written: dict[int, WrittenTrack], enhancement_written: WrittenTrack,
     transform: Callable[[MatroskaBlock], list[MatroskaBlock]] | None = None,
+    leading: Sequence[MatroskaBlock] = (), shift_ms: int = 0,
     keep_enhancement: bool = False, require_space: Callable[[int, str], None] | None = None,
-    collect: dict[int, list[MatroskaBlock]] | None = None,
+    collect: dict[int, Callable[[MatroskaBlock], None]] | None = None,
     observers: dict[int, Callable[[MatroskaBlock], None]] | None = None,
 ) -> Path:
     """``work_dir/p7.mkv`` : BL de ``playlist.mkv`` (piste 0) remplacée par la P7, autres pistes recopiées.
 
     ``written`` / ``enhancement_written`` reçoivent les blocs lus (écriture confirmée, sans lecture de plus).
-    ``transform`` : transformations PGS aux bornes (seules admises, contrôlées par l'oracle PGS). ``collect`` :
-    numéros de piste dont les blocs de ``p7.mkv`` sont gardés pendant sa relecture (oracle PGS, sans autre lecture).
+    ``shift_ms`` : avance de la passe retirée à tous les blocs ; ``transform`` / ``leading`` : contenu hors de la
+    playlist retiré, fins à ``OUT``, jeux PGS repris d'avant ``IN`` (seules transformations admises). ``collect`` :
+    piste → observateur de ses blocs pendant la relecture de ``p7.mkv`` (oracle PGS en flux, sans autre lecture).
     """
     from core.matroska.editors.dovi import DolbyVisionConfigRecord, minimum_dovi_level
     from core.matroska.hevc.payload_rewriter import rewrite_file_video_payloads
@@ -259,7 +263,8 @@ def assemble_p7(
         require_space(playlist.stat().st_size + enhancement.stat().st_size, "flux annexe B")
     expectation = scan_layers(
         playlist, enhancement, base_track=0, written=written, enhancement_written=enhancement_written,
-        cancelled=cancelled, name=name, base_out=base, enhancement_out=enhanced, observers=observers)
+        cancelled=cancelled, name=name, base_out=base, enhancement_out=enhanced, observers=observers,
+        shift_ms=shift_ms)
     if not keep_enhancement:
         enhancement.unlink()
     if require_space is not None:
@@ -275,6 +280,8 @@ def assemble_p7(
         rpu_present=True, el_present=True, bl_present=True, bl_signal_compat_id=6,
     )
     trace = StrictTrace()
+    for block in leading:
+        trace.add(block)
     base_number = MatroskaReader(playlist).tracks()[0].number
 
     def observe(source: MatroskaBlock, rewritten: MatroskaBlock | None) -> None:
@@ -290,6 +297,7 @@ def assemble_p7(
     rewrite_file_video_payloads(
         source=playlist, track_index=0, injected_hevc=combined, output=output, cancel_cb=cancelled,
         dovi_record=record, transform=transformed if transform is not None else None, observe=observe,
+        shift_ms=shift_ms, leading=leading,
     )
     combined.unlink()
     verify_p7(output, playlist, trace, expectation, cancelled=cancelled, name=name, expected_record=record.to_bytes(),
@@ -353,7 +361,7 @@ def _check_metadata(output: Path, playlist: Path, name: str) -> None:
 
 def verify_p7(output: Path, playlist: Path, trace: StrictTrace, expectation: RankExpectation, *,
               cancelled: Callable[[], bool] | None, name: str, expected_record: bytes,
-              collect: dict[int, list[MatroskaBlock]] | None = None) -> None:
+              collect: dict[int, Callable[[MatroskaBlock], None]] | None = None) -> None:
     """``p7.mkv`` relu : piste P7 confrontée rang par rang à l'attente tirée des couches (instant, durée, drapeaux,
     NAL de la BL puis EL et RPU), ``hvcC`` identique à sa reconstruction depuis les jeux en bande de la première
     image, record P7, blocs non vidéo identiques à la suite attendue, pistes et métadonnées inchangées, invariant de
@@ -389,7 +397,7 @@ def verify_p7(output: Path, playlist: Path, trace: StrictTrace, expectation: Ran
 
 
 def _verify_blocks(blocks, video, length_size: int, expectation: RankExpectation, source_tracks, found: StrictTrace,
-                   collect: dict[int, list[MatroskaBlock]] | None, cancelled: Callable[[], bool] | None, name: str,
+                   collect: dict[int, Callable[[MatroskaBlock], None]] | None, cancelled: Callable[[], bool] | None, name: str,
                    state: dict) -> None:
     """Parcours de ``p7.mkv`` : blocs non vidéo dans la trace stricte, images P7 confrontées au rang."""
     from core.runner import TaskCancelledError
@@ -404,14 +412,14 @@ def _verify_blocks(blocks, video, length_size: int, expectation: RankExpectation
         if block.track_number != video.number:
             found.add(block)
             if collect is not None and block.track_number in collect:
-                collect[block.track_number].append(replace(block, payload=bytes(block.payload)))
+                collect[block.track_number](block)
             continue
         if rank >= len(expectation):
             raise PassCheckError(f"p7.mkv : plus d'images P7 que de rangs lus ({name}).")
         nals = length_prefixed_nals(block.payload, length_size)
         layers = [nal for nal in nals if _nal_type(nal) not in (_EL, _RPU)]
         if (_frame_key(block) != bytes(expectation.frames[16 * rank:16 * rank + 16])
-                or _rank_digest([nal.rstrip(b"\0") for nal in nals])
+                or _rank_digest(nals)
                 != bytes(expectation.nals[16 * rank:16 * rank + 16])):
             raise PassCheckError(f"p7.mkv : image P7 {rank + 1} différente des couches du même rang ({name}).")
         if rank == 0:
@@ -439,59 +447,42 @@ def dovi_record_of(raw_entry: bytes) -> bytes | None:
 
 
 @dataclass(frozen=True)
-class PgsEdit:
-    """Transformations PGS aux bornes d'une piste, indexées sur ses blocs **d'origine** (rangs de ``playlist.mkv``).
+class TrackEdit:
+    """Contenu hors de la playlist d'une piste non vidéo, par rang de ses blocs **d'origine** (``playlist.mkv``).
 
-    ``drop`` : groupes orphelins d'un jeu dont libbluray a neutralisé le PCS ; ``end`` : (rang du dernier bloc
-    actif, fin ``OUT`` en ns dans le repère de ``p7.mkv``) ; ``insert`` : (instant en ns, charge) du jeu autonome
-    hérité d'avant ``IN``, réinséré au point de réinsertion.
+    ``drop`` : blocs retirés (unités audio et jeux PGS avant ``IN`` ou à partir de ``OUT``, segments d'un jeu dont
+    libbluray a neutralisé le PCS) ; ``end`` : (rang du dernier jeu encore affiché, ``OUT`` en ns dans le repère de
+    ``p7.mkv``) ; ``earlier_ns`` : dernier jeu repris d'avant ``IN``, s'il y en a.
     """
 
     track_number: int
     drop: frozenset[int] = frozenset()
     end: tuple[int, int] | None = None
-    insert: tuple[int, bytes] | None = None
+    earlier_ns: int | None = None
 
 
-def pgs_transform(edits: list[PgsEdit]) -> Callable[[MatroskaBlock], list[MatroskaBlock]]:
-    """Transformation unique des blocs non vidéo : rangs comptés sur les seuls blocs d'origine de chaque piste
-    (un bloc réinséré ne décale aucun rang) ; jeu hérité placé avant le premier bloc non vidéo qui ne le précède
-    pas (entrelacement conservé)."""
+def track_transform(edits: list[TrackEdit]) -> Callable[[MatroskaBlock], list[MatroskaBlock]]:
+    """Applique les :class:`TrackEdit` ; rangs comptés sur les seuls blocs d'origine de chaque piste."""
+    from core.bluray_p7.subtitles import with_duration
+
     by_track = {edit.track_number: edit for edit in edits}
     ranks = {edit.track_number: -1 for edit in edits}
-    pending = {edit.track_number: edit.insert for edit in edits if edit.insert is not None}
-    previous: dict[int, int] = {}  # dernier bloc écrit de chaque piste (référence d'un jeu non clé)
+    previous = {edit.track_number: edit.earlier_ns for edit in edits}
 
     def apply(block: MatroskaBlock) -> list[MatroskaBlock]:
-        out: list[MatroskaBlock] = []
-        stamp = _block_ns(block)
-        for track_number, (at_ns, payload) in list(pending.items()):
-            if stamp >= at_ns:
-                out.append(MatroskaBlock(track_number=track_number, timestamp_ms=at_ns // 1_000_000, flags=0x80,
-                                         payload=payload, timestamp_ns=at_ns, is_keyframe=True))
-                previous[track_number] = at_ns
-                del pending[track_number]
         edit = by_track.get(block.track_number)
         if edit is None:
-            return [*out, block]
+            return [block]
         ranks[block.track_number] += 1
         rank = ranks[block.track_number]
         if rank in edit.drop:
-            return out
+            return []
+        stamp = _block_ns(block)
         if edit.end is not None and rank == edit.end[0]:
-            duration = edit.end[1] - stamp
-            if duration <= 0:
+            if edit.end[1] <= stamp:
                 raise PassCheckError("dernier sous-titre PGS actif après OUT")
-            # Bloc à durée = BlockGroup : pas de bit « clé » ; un jeu non clé le reste par sa référence au précédent.
-            key = bool(block.flags & 0x80) if block.is_keyframe is None else block.is_keyframe
-            earlier = previous.get(block.track_number)
-            if not key and earlier is None:
-                raise PassCheckError("dernier sous-titre PGS dépendant d'un jeu absent")
-            references = () if key or earlier is None else (earlier - stamp,)
-            block = replace(block, flags=block.flags & 0x0E, is_keyframe=key, duration_ns=duration,
-                            duration_ms=duration // 1_000_000, references_ns=references,
-                            references=tuple(value // 1_000_000 for value in references))
+            block = with_duration(block, edit.end[1] - stamp, earlier_ns=previous[block.track_number])
         previous[block.track_number] = stamp
-        return [*out, block]
+        return [block]
 
     return apply
