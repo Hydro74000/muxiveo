@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from core.bluray import analysis_source
 from core.jobs.constants import EXIT_EXISTS
 from core.jobs.errors import JobError
 from core.jobs.options import call_supported
@@ -39,11 +40,15 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
     if ":v" in spec_str or spec_str == "v":
         return "video"
     try:
-        cmd = [str(ffprobe), "-v", "error", "-select_streams", str(stream_spec),
-               "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)]
+        # Playlist Blu-ray : son clip (``bluray:`` lu en chemin brut échoue) ; `-select_streams` attend « 11 » ou
+        # « a:1 », pas le « 0:11 » de `-map`.
+        source = analysis_source(path)
+        selector = spec_str[2:] if spec_str.startswith("0:") else spec_str
+        cmd = [str(ffprobe), "-v", "error", "-select_streams", selector,
+               "-show_entries", "stream=codec_type", "-of", "json", str(source)]
         res = run_probe(cmd, timeout=10, cancel_event=cancel_event)
-        # CSV : champs vides ajoutés par les side data de flux (Dolby Vision) → « video, ».
-        output = res.stdout.strip().split(",", 1)[0].strip().lower()
+        streams = json.loads(res.stdout or "{}").get("streams") or []
+        output = str(streams[0].get("codec_type", "")).lower() if streams and isinstance(streams[0], dict) else ""
         if output in {"audio", "subtitle", "video"}:
             return output
     except ProbeCancelledError:

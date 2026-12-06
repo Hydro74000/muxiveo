@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.bluray import analysis_source
 from core.i18n import translate_text
 from core.subprocess_utils import subprocess_text_kwargs, subprocess_windows_no_window_kwargs
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
@@ -1687,7 +1688,7 @@ class SyncStudioDialog(QDialog):
                         "-ss",
                         str(max(0.0, start_s)),
                         "-i",
-                        str(audio_source),
+                        str(analysis_source(audio_source)),
                         "-map",
                         f"0:{audio_stream}?",
                         "-t",
@@ -1710,7 +1711,7 @@ class SyncStudioDialog(QDialog):
                         "error",
                         "-copyts",
                         "-i",
-                        str(self.target_source_path),
+                        str(analysis_source(self.target_source_path)),
                         "-filter_complex",
                         graph,
                         "-map",

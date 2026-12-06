@@ -278,6 +278,86 @@ def ffprobe_input_args(path: Path | str) -> list[str]:
     return ["-playlist", str(title.playlist_id), "-i", f"bluray:{title.disc_root}"]
 
 
+_M2TS_PACKET = 192
+
+#: Analyse refusée sur une playlist dont le clip ne peut pas être lu directement.
+UNSUPPORTED_ANALYSIS_PLAYLIST = ("Playlist Blu-ray de plusieurs segments ou ne couvrant qu'une partie de son clip : "
+                                 "analyse non prise en charge ; remuxer d'abord la playlist.")
+
+
+def _u32(data: bytes, offset: int) -> int:
+    if offset < 0 or offset + 4 > len(data):
+        raise ValueError("lecture hors du fichier")
+    return int.from_bytes(data[offset:offset + 4], "big")
+
+
+def whole_clip_of_playlist(path: Path | str) -> Path | None:
+    """`.m2ts` d'une playlist dont l'unique PlayItem couvre son clip entier, ``None`` sinon.
+
+    Conditions, lues dans la MPLS et la CLPI complètes : un seul PlayItem, sans angles multiples ; une seule
+    séquence STC dans le clip, désignée par le PlayItem ; ``IN`` / ``OUT`` égaux aux bornes de présentation de
+    cette séquence ; fichier de taille exactement ``number_of_source_packets`` × 192. Le clip présente alors
+    exactement ce que présente la playlist : il se lit comme un fichier ordinaire (seek, durée).
+    """
+    playlist = Path(path)
+    if not is_bluray_playlist(playlist):
+        return None
+    disc_root = find_disc_root(playlist)
+    if disc_root is None:
+        return None
+    try:
+        mpls = playlist.read_bytes()
+        if mpls[:4] != b"MPLS":
+            return None
+        start = _u32(mpls, 8)
+        if start + 10 > len(mpls) or int.from_bytes(mpls[start + 6:start + 8], "big") != 1:
+            return None
+        item_len = int.from_bytes(mpls[start + 10:start + 12], "big")
+        item = mpls[start + 10:start + 12 + item_len]
+        if len(item) < 22 or len(item) != 2 + item_len:
+            return None
+        clip_id, codec_id = _decode_ascii(item[2:7]), _decode_ascii(item[7:11])
+        if not re.fullmatch(r"\d{5}", clip_id) or codec_id != "M2TS" or item[12] & 0x10:
+            return None
+        ref_stc, in_ticks, out_ticks = item[13], _u32(item, 14), _u32(item, 18)
+        clpi = (disc_root / "BDMV" / "CLIPINF" / f"{clip_id}.clpi").read_bytes()
+        if clpi[:4] != b"HDMV":
+            return None
+        packets = _u32(clpi, 56)
+        sequence = _u32(clpi, 8)
+        sequence_end = sequence + 4 + _u32(clpi, sequence)
+        if sequence_end > len(clpi) or sequence + 6 > len(clpi) or clpi[sequence + 5] != 1:
+            return None
+        atc = sequence + 6
+        if atc + 6 + 14 > sequence_end or clpi[atc + 4] != 1 or clpi[atc + 5] != ref_stc:
+            return None
+        stc = atc + 6
+        if (_u32(clpi, stc + 6), _u32(clpi, stc + 10)) != (in_ticks, out_ticks):
+            return None
+        clip = disc_root / "BDMV" / "STREAM" / f"{clip_id}.m2ts"
+        if packets <= 0 or clip.stat().st_size != packets * _M2TS_PACKET:
+            return None
+    except (OSError, ValueError):
+        return None
+    return clip
+
+
+def analysis_source(path: Path | str) -> Path:
+    """Fichier lu par une analyse (synchro, forme d'onde, écoute) : le clip d'une playlist qui le couvre entier.
+
+    Lecture directe du `.m2ts` : mêmes octets que la playlist, seek et durée fiables (``bluray:`` ne donne ni
+    durée ni seek temporel sûr). Autre playlist : ``ValueError`` (analyse non prise en charge). Autre fichier :
+    inchangé.
+    """
+    path = Path(path)
+    if not is_bluray_playlist(path):
+        return path
+    clip = whole_clip_of_playlist(path)
+    if clip is None:
+        raise ValueError(UNSUPPORTED_ANALYSIS_PLAYLIST)
+    return clip
+
+
 def validate_bluray_source(path: Path | str) -> list[str]:
     path = Path(path)
     if not is_bluray_playlist(path):

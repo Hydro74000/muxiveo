@@ -10,7 +10,7 @@ from typing import Callable
 
 import numpy as np
 
-from core.bluray import ffmpeg_input_args
+from core.bluray import analysis_source
 from core.subprocess_utils import run_interruptible, subprocess_windows_no_window_kwargs
 from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
@@ -111,7 +111,11 @@ class SubtitleSyncScanner:
             except Exception as exc:
                 raise SubtitleSyncError(f"Erreur de lecture du sous-titre {source_path.name} : {exc}") from exc
 
-        # Extraction par FFmpeg depuis conteneur MKV / MP4
+        # Extraction par FFmpeg depuis conteneur MKV / MP4 (playlist Blu-ray : son clip)
+        try:
+            media_source = analysis_source(source_path)
+        except ValueError as exc:
+            raise SubtitleSyncError(str(exc)) from exc
         if isinstance(stream_index, str) and (stream_index.startswith("0:") or ":" in stream_index):
             map_arg = stream_index
         elif stream_index is not None:
@@ -123,7 +127,8 @@ class SubtitleSyncScanner:
             "-nostdin",
             "-v",
             "error",
-            *ffmpeg_input_args(source_path),
+            "-i",
+            str(media_source),
             "-map",
             map_arg,
             "-f",
