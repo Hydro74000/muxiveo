@@ -663,6 +663,10 @@ def test_written_p7_sequence_follows_dovi_tool_and_the_rewriter():
     el_aud, el_slice, rpu = bytes([35 << 1, 1, 0x50]), bytes([1 << 1, 1, 2]), bytes([62 << 1, 1, 1])
     assert written_sequence([aud, sei, vps, sps, slice_], [el_aud, el_slice, rpu]) == [
         aud, vps, sps, sei, slice_, b"\x7e\x01" + el_aud, b"\x7e\x01" + el_slice, rpu]
+    # Dernière image d'un disque réel : fin de séquence dans chaque couche, après le RPU dans l'EL.
+    eos = bytes([36 << 1, 1])
+    assert written_sequence([aud, slice_, eos], [el_aud, el_slice, rpu, eos]) == [
+        aud, slice_, eos, b"\x7e\x01" + el_aud, b"\x7e\x01" + el_slice, rpu, b"\x7e\x01" + eos]
     # Doublon exact de jeu de paramètres : retiré une fois, comme le réécrivain ; jeu différent : NAL en plus.
     assert written_sequence([vps, vps, slice_], [rpu]).count(vps) == 1
     assert len(written_sequence([vps, bytes([0x40, 0x01, 9]), slice_], [rpu])) == 4
@@ -1141,10 +1145,12 @@ def test_p7_assembly_checks_each_rank_against_the_layers(tmp_path, permute):
     _write_mkv(playlist, (track(1, 1, "V_MPEGH/ISO/HEVC", base_private), track(2, 17, "S_HDMV/PGS")),
                [block for pair in zip(base_blocks, pgs_blocks) for block in pair])
     rpu = [bytes([62 << 1, 1, 0x19, k]) for k in range(count)]
+    eos = [bytes([36 << 1, 1])] if not permute else []  # marqueur de fin sur la dernière image, comme un film
     el_frames = [bytes([(19 if k == 0 else 1) << 1, 1, 0x80, 0x40 + k]) + bytes(6) for k in range(count)]
     _write_mkv(enhancement, (track(1, 1, "V_MPEGH/ISO/HEVC", el_private),), [
         MatroskaBlock(track_number=1, timestamp_ms=42 * k, flags=0x80 if k == 0 else 0,
-                      payload=length_prefixed([aud, *([vps, sps, pps] if k == 0 else []), el_frames[k], rpu[k]]),
+                      payload=length_prefixed([aud, *([vps, sps, pps] if k == 0 else []), el_frames[k], rpu[k],
+                                               *(eos if k == count - 1 else [])]),
                       timestamp_ns=42_000_000 * k, is_keyframe=k == 0) for k in range(count)])
 
     def fake_mux(command: list[str], _label: str) -> None:
@@ -1154,8 +1160,7 @@ def test_p7_assembly_checks_each_rank_against_the_layers(tmp_path, permute):
             el_units[1], el_units[2] = el_units[2], el_units[1]
         out = bytearray()
         for bl, el in zip(base_units, el_units):
-            added = [bytes([0x7E, 0x01]) + nal for nal in el if (nal[0] >> 1) & 0x3F != 62]  # comme dovi_tool
-            added += [nal for nal in el if (nal[0] >> 1) & 0x3F == 62]
+            added = [nal if (nal[0] >> 1) & 0x3F == 62 else bytes([0x7E, 0x01]) + nal for nal in el]  # comme dovi_tool
             for nal in bl + added:
                 out += b"\0\0\0\1" + nal
         Path(command[command.index("-o") + 1]).write_bytes(bytes(out))

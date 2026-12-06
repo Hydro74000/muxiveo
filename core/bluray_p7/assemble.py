@@ -70,15 +70,15 @@ def _nal_type(nal: bytes) -> int:
 def written_sequence(base: list[bytes], enhancement: list[bytes]) -> list[bytes]:
     """NAL attendues d'une image P7 écrite, d'après les couches du même rang.
 
-    ``dovi_tool mux`` : NAL de la BL telles quelles, puis chaque NAL de l'EL (AUD et jeux de paramètres compris)
-    enveloppée dans une NAL 63 (en-tête ``7E 01``), puis le RPU (62). Le réécrivain retire ensuite les doublons
+    ``dovi_tool mux`` : NAL de la BL telles quelles, puis celles de l'EL dans leur ordre, chacune (AUD et jeux de
+    paramètres compris) enveloppée dans une NAL 63 (en-tête ``7E 01``) sauf le RPU (62), laissé nu à sa place : la
+    dernière image d'un film porte encore un marqueur de fin de séquence (36) après lui. Le réécrivain retire ensuite les doublons
     exacts de jeux de paramètres et de SEI préfixes et trie les NAL dans l'ordre H.265 (tri stable). Zéros de fin
     retirés (frontière du code de début suivant).
     """
     from core.matroska.hevc.payload_rewriter import _DEDUPLICATED_TYPES, _canonical_nal_rank
 
-    composed = [*base, *(b"\x7e\x01" + nal for nal in enhancement if _nal_type(nal) != _RPU),
-                *(nal for nal in enhancement if _nal_type(nal) == _RPU)]
+    composed = [*base, *(nal if _nal_type(nal) == _RPU else b"\x7e\x01" + nal for nal in enhancement)]
     seen: set[bytes] = set()
     kept: list[bytes] = []
     for nal in composed:
