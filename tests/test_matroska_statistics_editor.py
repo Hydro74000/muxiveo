@@ -308,7 +308,7 @@ def test_encode_workflow_derives_passthrough_statistics(tmp_path: Path) -> None:
             PlannedTrackMetadata("video", src, 0),
             PlannedTrackMetadata("audio", src, 1),
         ),
-        sync_analysis=SyncAnalysisPlan(False, (), False, False, False, False, None),
+        sync_analysis=SyncAnalysisPlan(False, False, False, False, None),
         container_metadata=ContainerMetadataPlan(None, False, False, False, False, MappingProxyType({})),
     )
 

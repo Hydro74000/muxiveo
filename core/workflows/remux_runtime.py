@@ -263,7 +263,9 @@ class RemuxRuntimeRunner:
                 chapter_input_index: int | None = None
                 if run_config.chapter_overrides:
                     cb.log_step(6, "Matérialisation des chapitres FFMetadata")
-                    duration_s = probe_media_duration_seconds(cb.ffprobe_bin, run_config.sources[0].path)
+                    duration_s = probe_media_duration_seconds(
+                        cb.ffprobe_bin, run_config.sources[0].path, cancelled=signals._cancel_event.is_set,
+                    )
                     chapter_meta_file = write_ffmetadata_chapters(
                         entries=run_config.chapter_overrides,
                         out_dir=tmp_dir,

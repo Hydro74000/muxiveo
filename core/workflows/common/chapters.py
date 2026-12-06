@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
+from typing import Callable
 
 from core.bluray import ffprobe_input_args, title_for_playlist, is_bluray_playlist
-from core.subprocess_utils import subprocess_text_kwargs
+from core.runner import TaskCancelledError
+from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwargs
 
 
 def ffmeta_escape(value: str) -> str:
@@ -15,7 +16,15 @@ def ffmeta_escape(value: str) -> str:
     return text
 
 
-def probe_media_duration_seconds(ffprobe_bin: str, source: Path) -> float | None:
+def probe_media_duration_seconds(
+    ffprobe_bin: str, source: Path, *, cancelled: Callable[[], bool] | None = None,
+) -> float | None:
+    """Durée du média (s) ou ``None`` ; sonde tuée à l'annulation (``TaskCancelledError``)."""
+    def check_cancelled() -> None:
+        if cancelled is not None and cancelled():
+            raise TaskCancelledError()
+
+    check_cancelled()
     if is_bluray_playlist(source):
         title = title_for_playlist(source)
         if title is not None and title.duration_s > 0:
@@ -30,13 +39,8 @@ def probe_media_duration_seconds(ffprobe_bin: str, source: Path) -> float | None
     cmd.extend(ffprobe_input_args(source))
     try:
         # ffprobe configuré, arguments séparés et chemin média protégé, sans shell.
-        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            check=False,
-            timeout=20,
-            **subprocess_text_kwargs(),
+        result = run_cancellable_capture(
+            cmd, cancel_cb=cancelled, check_cancelled=check_cancelled, timeout=20, **subprocess_text_kwargs(),
         )
     except FileNotFoundError:
         return None

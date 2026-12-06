@@ -77,7 +77,7 @@ def test_resolve_source_layout_dedupes_all_encode_inputs(tmp_path):
     assert layout.source_idx == {src: 0, alt: 1}
 
 
-@pytest.mark.parametrize("mode", ["shared", "synced_audio", "synced_subtitle", "no_audio", "no_subtitles", "wildcard"])
+@pytest.mark.parametrize("mode", ["shared", "no_audio", "no_subtitles", "wildcard"])
 def test_prepared_mux_isolates_only_shared_subtitle_readers(tmp_path, mode):
     src, alt = tmp_path / "src.mkv", tmp_path / "alt.mkv"
     cfg = _make_config(
@@ -97,24 +97,12 @@ def test_prepared_mux_isolates_only_shared_subtitle_readers(tmp_path, mode):
         video_stream_index=lambda config: 0,
         video_map_key=lambda config: (config.source, 0, "video"),
     )
-    sync_remap = {}
-    if mode == "synced_audio":
-        sync_remap[(alt, 1, "audio")] = (3, 0)
-    elif mode == "synced_subtitle":
-        sync_remap[(alt, 3, "subtitle")] = (3, 0)
-    original_remap = dict(sync_remap)
     result = plan_isolated_subtitle_inputs(
-        cfg, plan, source_idx={src: 1, alt: 2}, sync_remap=sync_remap, start_input_index=4,
+        cfg, plan, source_idx={src: 1, alt: 2}, start_input_index=4,
     )
-    assert sync_remap == original_remap
-    assert all(result.remap[key] == value for key, value in original_remap.items())
     if mode in {"no_audio", "no_subtitles"}:
         assert result.paths == ()
         assert result.copy_input_indices == (1, 2)
-    elif mode == "synced_audio":
-        assert result.paths == (src,)
-        assert result.remap[(src, 2, "subtitle")] == (4, 2)
-        assert (alt, 3, "subtitle") not in result.remap
     else:
         assert result.paths == (src, alt)
         assert result.copy_input_indices == (4, 5)

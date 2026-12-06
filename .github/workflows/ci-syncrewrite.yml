@@ -5,7 +5,7 @@ name: Sync Rewrite & Profiles Tests (POSIX)
 #
 # Couverture :
 #   - réécriture physique des timestamps par piste (audio_sync, sync_rewrite,
-#     remux timeline sync, bridge encode → remux, panneaux UI associés)
+#     entrelacement multi-source, bridge encode → remux, panneaux UI associés)
 #   - profils : expressions de critères, keywords/aliases, sélecteurs stables,
 #     output_template CLI et éditeur de profils UI.
 

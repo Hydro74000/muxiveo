@@ -23,7 +23,6 @@ def plan_isolated_subtitle_inputs(
     plan: EncodePlan,
     *,
     source_idx: Mapping[Path, int],
-    sync_remap: Mapping[MapKey, tuple[int, int]],
     start_input_index: int,
     shared_inputs: Collection[int] = (),
 ) -> IsolatedSubtitleInputs:
@@ -38,15 +37,11 @@ def plan_isolated_subtitle_inputs(
     qui fournit aussi la vidéo, lue dans l'ordre du fichier par un seul
     démultiplexeur ; la rouvrir doublerait sa lecture sans rien corriger).
 
-    Run after timeline sync and before metadata/offset inputs. Existing sync
-    remaps remain authoritative; subsequent per-track offsets still apply.
+    Run before metadata/offset inputs; subsequent per-track offsets still apply.
     """
-    remap = dict(sync_remap)
+    remap: dict[MapKey, tuple[int, int]] = {}
     audio_inputs = {
-        remap.get(
-            (Path(audio.source_path or config.source), int(audio.stream_index), "audio"),
-            (source_idx.get(Path(audio.source_path or config.source), source_idx.get(config.source, 0)), 0),
-        )[0]
+        source_idx.get(Path(audio.source_path or config.source), source_idx.get(config.source, 0))
         for audio in config.audio_tracks
     }
     wildcard = bool(config.copy_subtitles and not plan.subtitles_resolved and not plan.resolved_subtitle_tracks)
@@ -56,7 +51,7 @@ def plan_isolated_subtitle_inputs(
         keys = [
             (Path(path), int(stream), "subtitle")
             for path, stream in plan.resolved_subtitle_tracks
-            if Path(path) == source and (Path(path), int(stream), "subtitle") not in remap
+            if Path(path) == source
         ]
         subtitle_input_index = input_index
         if input_index in audio_inputs and input_index not in shared_inputs and (keys or wildcard):

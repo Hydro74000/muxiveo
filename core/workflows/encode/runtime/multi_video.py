@@ -834,7 +834,7 @@ class MultiVideoPipelineRunner:
                 strict_interleave = cb.strict_interleave(config=config, all_sources=all_sources, plan=encode_plan)
 
                 subtitle_inputs = plan_isolated_subtitle_inputs(
-                    config, encode_plan, source_idx=source_idx, sync_remap={},
+                    config, encode_plan, source_idx=source_idx,
                     start_input_index=len(prepared_inputs_ready) + len(all_sources),
                 )
                 for source in subtitle_inputs.paths:
@@ -849,6 +849,7 @@ class MultiVideoPipelineRunner:
                     plan=encode_plan,
                     chapter_materialize_dir=chapter_dir,
                     chapter_probe_source=config.source,
+                    signals=signals,
                 )
                 resolved_subtitle_tracks = list(encode_plan.resolved_subtitle_tracks)
                 track_input_paths = build_track_input_paths(

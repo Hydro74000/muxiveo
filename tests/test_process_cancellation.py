@@ -238,3 +238,46 @@ def test_merge_dovi_unexpected_error_still_emits_terminal_signal(qt_app, tmp_pat
     paths = _WorkflowPaths.from_config(tmp_path / 'w', tmp_path / 'o', tmp_path / 'f.mkv', 'out')
     workflow._run(tmp_path / 'f1.mkv', tmp_path / 'f2.mkv', paths, DoviProfile.P8_1)
     assert failures and 'disque plein' in failures[0]
+
+
+def test_chapter_duration_probe_is_killed_on_cancel(tmp_path, monkeypatch):
+    """Sonde de durée des chapitres : annulée avant le lancement, ou tuée pendant la lecture."""
+    from core.workflows.common.chapters import probe_media_duration_seconds
+
+    with pytest.raises(TaskCancelledError):
+        probe_media_duration_seconds('ffprobe', tmp_path / 'in.mkv', cancelled=lambda: True)
+
+    real_popen = subprocess.Popen
+    started, cancelled = threading.Event(), threading.Event()
+    processes, outcomes = [], []
+
+    def dispatch(cmd, **kwargs):
+        if cmd[0] != 'ffprobe':
+            return real_popen(cmd, **kwargs)
+        proc = real_popen([sys.executable, '-c', 'import time; time.sleep(30)'], **kwargs)
+        processes.append(proc)
+        started.set()
+        return proc
+
+    monkeypatch.setattr(subprocess, 'Popen', dispatch)
+
+    def worker():
+        try:
+            probe_media_duration_seconds('ffprobe', tmp_path / 'in.mkv', cancelled=cancelled.is_set)
+        except BaseException as exc:
+            outcomes.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        assert started.wait(5)
+        cancelled.set()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert len(outcomes) == 1 and isinstance(outcomes[0], TaskCancelledError)
+        assert processes[0].poll() is not None
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                proc.kill()
+        thread.join(5)

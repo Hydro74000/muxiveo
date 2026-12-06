@@ -1,11 +1,7 @@
 name: Sync Rewrite & Profiles Tests (Windows)
 
 # Pendant Windows du workflow ``ci-syncrewrite.yml`` : valide les chemins
-# code Windows réels (named pipes, mmap, séparateurs de chemin, BCP-47).
-#
-# Sur Windows, ``_IS_WINDOWS`` vaut True nativement : les tests qui le
-# monkeypatchent à True deviennent no-op et exécutent la vraie branche
-# Windows de ``start_live_demux_session``.
+# code Windows réels (séparateurs de chemin, BCP-47).
 #
 # Le bootstrap utilise le Qt réel de l'application, installé depuis
 # requirements.txt, et conserve les contrôles de pytest-qt.

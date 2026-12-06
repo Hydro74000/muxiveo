@@ -86,7 +86,6 @@ def _isolate_subtitles(
     plan: _EncodePlan,
     *,
     source_idx: dict[Path, int],
-    sync_remap: dict,
     start_input_index: int,
 ) -> IsolatedSubtitleInputs:
     """Sous-titres d'une entrée qui fournit l'audio mais pas la vidéo : lus par une entrée à part.
@@ -95,9 +94,9 @@ def _isolate_subtitles(
     son démultiplexeur : FFmpeg écrit alors des minutes d'audio avant la
     vidéo, lue sur une autre entrée. L'entrée de la vidéo reste partagée.
     """
-    video_input = int(sync_remap.get(plan.video_key, plan.video_default_map)[0])
+    video_input = int(plan.video_default_map[0])
     isolated = plan_isolated_subtitle_inputs(
-        config, plan, source_idx=source_idx, sync_remap=sync_remap,
+        config, plan, source_idx=source_idx,
         start_input_index=start_input_index, shared_inputs=(video_input,),
     )
     for source in isolated.paths:
@@ -123,7 +122,7 @@ def build_single_pass(
     for src in all_sources:
         append_ffmpeg_input_args(cmd, src)
     subtitles = _isolate_subtitles(
-        cmd, config, plan, source_idx=source_idx, sync_remap={}, start_input_index=len(all_sources),
+        cmd, config, plan, source_idx=source_idx, start_input_index=len(all_sources),
     )
     metadata_inputs = callbacks.materialize_container_metadata_inputs(
         config,
@@ -220,7 +219,7 @@ def build_two_pass(
 
     pass2 = _base()
     subtitles = _isolate_subtitles(
-        pass2, config, plan, source_idx=source_idx, sync_remap={}, start_input_index=len(all_sources),
+        pass2, config, plan, source_idx=source_idx, start_input_index=len(all_sources),
     )
     metadata_inputs = callbacks.materialize_container_metadata_inputs(
         config,
@@ -291,7 +290,7 @@ def build_runtime_single_pass_with_sync(
     for src in all_sources:
         append_ffmpeg_input_args(cmd, src)
     subtitles = _isolate_subtitles(
-        cmd, config, plan, source_idx=source_idx, sync_remap={}, start_input_index=len(all_sources),
+        cmd, config, plan, source_idx=source_idx, start_input_index=len(all_sources),
     )
     sync_remap = subtitles.remap
 
@@ -302,6 +301,7 @@ def build_runtime_single_pass_with_sync(
         plan=plan,
         chapter_materialize_dir=chapter_materialize_dir,
         chapter_probe_source=config.source,
+        signals=signals,
     )
     cmd.extend(metadata_inputs.input_args)
 
@@ -400,7 +400,7 @@ def build_runtime_two_pass_with_sync(
 
     pass2 = _base()
     subtitles = _isolate_subtitles(
-        pass2, config, plan, source_idx=source_idx, sync_remap={}, start_input_index=len(all_sources),
+        pass2, config, plan, source_idx=source_idx, start_input_index=len(all_sources),
     )
     sync_remap = subtitles.remap
     metadata_inputs = callbacks.materialize_container_metadata_inputs(
@@ -410,6 +410,7 @@ def build_runtime_two_pass_with_sync(
         plan=plan,
         chapter_materialize_dir=chapter_materialize_dir,
         chapter_probe_source=config.source,
+        signals=signals,
     )
     pass2.extend(metadata_inputs.input_args)
 

@@ -35,8 +35,8 @@ class RemuxPostprocessService:
             log_cb=log_cb,
         )
 
-    def probe_duration_seconds(self, source: Path) -> float | None:
-        return probe_media_duration_seconds(self._ffprobe_bin, source)
+    def probe_duration_seconds(self, source: Path, *, cancelled: Callable[[], bool] | None = None) -> float | None:
+        return probe_media_duration_seconds(self._ffprobe_bin, source, cancelled=cancelled)
 
     @staticmethod
     def write_ffmetadata_chapters(

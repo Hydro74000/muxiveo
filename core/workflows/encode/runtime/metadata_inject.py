@@ -1014,7 +1014,7 @@ class MetadataInjectRunner:
                 strict_interleave = cb.strict_interleave(config=config, all_sources=all_sources, plan=encode_plan)
 
                 subtitle_inputs = plan_isolated_subtitle_inputs(
-                    config, encode_plan, source_idx=recon_source_idx, sync_remap={},
+                    config, encode_plan, source_idx=recon_source_idx,
                     start_input_index=2 + len(extra_sources),
                 )
                 for source in subtitle_inputs.paths:
@@ -1029,6 +1029,7 @@ class MetadataInjectRunner:
                     plan=encode_plan,
                     chapter_materialize_dir=tmp,
                     chapter_probe_source=config.source,
+                    signals=signals,
                 )
 
                 recon_cmd.extend(cb.ffmpeg_thread_args())

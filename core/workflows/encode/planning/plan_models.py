@@ -110,7 +110,6 @@ class SyncMappedTrackPlan:
 @dataclass(frozen=True)
 class SyncAnalysisPlan:
     enabled: bool
-    mapped_tracks: tuple[SyncMappedTrackPlan, ...]
     offset_requires_file_fallback: bool
     needs_subtitle_prescan: bool
     strict_interleave_without_prescan: bool

@@ -325,7 +325,7 @@ def test_chapter_duration_probe_prefers_mpls_duration_without_ffprobe(
     def fail_run(*_args, **_kwargs):
         raise AssertionError("ffprobe should not be called for a valid Blu-ray playlist duration")
 
-    monkeypatch.setattr("core.workflows.common.chapters.subprocess.run", fail_run)
+    monkeypatch.setattr("core.workflows.common.chapters.run_cancellable_capture", fail_run)
 
     assert probe_media_duration_seconds("ffprobe", playlist) == pytest.approx(15.0)
 

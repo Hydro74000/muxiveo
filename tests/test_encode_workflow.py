@@ -120,7 +120,7 @@ from core.workflows.encode import (
     VideoResizeSettings,
 )
 from core.inspector import ChapterEntry
-from core.runner import TaskSignals
+from core.runner import TaskCancelledError, TaskSignals
 from core.workflows.common.sync_rewrite import SyncRewritePreparedInput
 from core.workflows.encode.runtime.hdr_metadata import HdrMetadataProbeService
 from core.workflows.encode.runtime.dovi_p7_router import P7RoutingDecision
@@ -5189,6 +5189,42 @@ class TestEncodeRuntimeMultiSourceSync:
         )
 
         assert wf._strict_interleave(config=cfg, all_sources=[src_main, src_alt]) is True
+
+    @pytest.mark.parametrize("builder", ["single", "two_pass", "nvencc"])
+    def test_cancelled_job_stops_before_the_chapter_duration_probe(self, tmp_path, monkeypatch, builder):
+        """Chapitres personnalisés d'un job annulé : la sonde de durée n'est jamais lancée."""
+        src_main = tmp_path / "main.mkv"
+        src_alt = tmp_path / "alt.mkv"
+        src_main.touch()
+        src_alt.touch()
+        wf = _make_workflow()
+        codec = "nvencc_hevc" if builder == "nvencc" else "libx265"
+        cfg = _make_config(
+            src_main,
+            tmp_path / "out.mkv",
+            video=_make_video_settings(
+                codec=codec, quality_mode=QualityMode.SIZE if builder == "two_pass" else QualityMode.CRF,
+            ),
+            duration_s=3600.0,
+            audio_tracks=[AudioTrackSettings(stream_index=1, codec="copy", source_path=src_alt)],
+            subtitle_tracks=[(src_main, 3)],
+            chapter_overrides=[ChapterEntry(timecode_s=0.0, name="Intro")],
+        )
+        monkeypatch.setattr(
+            "core.workflows.common.chapters.run_cancellable_capture",
+            lambda *_a, **_k: pytest.fail("chapter probe launched after cancellation"),
+        )
+        signals = TaskSignals()
+        signals._cancel_event.set()
+        with patch.object(wf, "_strict_interleave", return_value=True), pytest.raises(TaskCancelledError):
+            if builder == "single":
+                wf._build_runtime_single_pass_with_sync(cfg, chapter_materialize_dir=tmp_path, signals=signals)
+            elif builder == "two_pass":
+                wf._build_runtime_two_pass_with_sync(cfg, chapter_materialize_dir=tmp_path, signals=signals)
+            else:
+                wf._build_runtime_nvencc_remux_cmd(
+                    cfg, tmp_path / "nvencc.mkv", chapter_materialize_dir=tmp_path, signals=signals,
+                )
 
     def test_strict_interleave_not_needed_for_a_single_source(self, tmp_path):
         src = tmp_path / "main.mkv"

@@ -1078,6 +1078,7 @@ class EncodeWorkflow(QObject):
         *,
         video_offset_ms: int = 0,
         chapter_materialize_dir: Path | None = None,
+        signals: TaskSignals | None = None,
         plan: _EncodePlan | None = None,
     ) -> list[str]:
         return _NvenccRuntimeRemuxBuilder(
@@ -1099,6 +1100,7 @@ class EncodeWorkflow(QObject):
             encoded_video,
             video_offset_ms=video_offset_ms,
             chapter_materialize_dir=chapter_materialize_dir,
+            signals=signals,
             plan=plan,
         )
 
@@ -1491,6 +1493,7 @@ class EncodeWorkflow(QObject):
         plan: _EncodePlan | None = None,
         chapter_materialize_dir: Path | None = None,
         chapter_probe_source: Path | None = None,
+        signals: TaskSignals | None = None,
     ) -> tuple[int, int | None, int | None]:
         """Ajoute les inputs nécessaires aux metadata (chapitres/tags) et retourne leurs index."""
         planned = _prepare_container_metadata_inputs_plan(
@@ -1501,7 +1504,7 @@ class EncodeWorkflow(QObject):
             container_metadata_plan=(plan.container_metadata if plan is not None else None),
             chapter_materialize_dir=chapter_materialize_dir,
             chapter_probe_source=chapter_probe_source,
-            probe_duration_seconds=self._postprocess_service.probe_duration_seconds,
+            probe_duration_seconds=self._chapter_duration_probe(signals),
             write_ffmetadata_chapters=lambda entries, out_dir, duration_s: self._postprocess_service.write_ffmetadata_chapters(
                 entries=entries,
                 out_dir=out_dir,
@@ -1523,6 +1526,7 @@ class EncodeWorkflow(QObject):
         plan: _EncodePlan | None = None,
         chapter_materialize_dir: Path | None = None,
         chapter_probe_source: Path | None = None,
+        signals: TaskSignals | None = None,
     ) -> _MaterializedContainerMetadataPlan:
         return _materialize_container_metadata_inputs_plan(
             config,
@@ -1531,13 +1535,18 @@ class EncodeWorkflow(QObject):
             container_metadata_plan=(plan.container_metadata if plan is not None else None),
             chapter_materialize_dir=chapter_materialize_dir,
             chapter_probe_source=chapter_probe_source,
-            probe_duration_seconds=self._postprocess_service.probe_duration_seconds,
+            probe_duration_seconds=self._chapter_duration_probe(signals),
             write_ffmetadata_chapters=lambda entries, out_dir, duration_s: self._postprocess_service.write_ffmetadata_chapters(
                 entries=entries,
                 out_dir=out_dir,
                 duration_s=duration_s,
             ),
         )
+
+    def _chapter_duration_probe(self, signals: TaskSignals | None) -> Callable[[Path], float | None]:
+        """Sonde de durée des chapitres, tuée à l'annulation du job (``signals``)."""
+        cancelled = signals._cancel_event.is_set if signals is not None else None
+        return lambda source: self._postprocess_service.probe_duration_seconds(source, cancelled=cancelled)
 
     def _append_container_metadata_args(
         self,

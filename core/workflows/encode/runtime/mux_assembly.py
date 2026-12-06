@@ -188,7 +188,7 @@ class EncodeFinalMuxBuilder:
             append_ffmpeg_input_args(cmd, src)
 
         subtitle_inputs = plan_isolated_subtitle_inputs(
-            config, plan, source_idx=source_idx, sync_remap={},
+            config, plan, source_idx=source_idx,
             start_input_index=len(video_inputs) + len(all_sources),
         )
         for source in subtitle_inputs.paths:

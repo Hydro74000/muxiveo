@@ -177,7 +177,6 @@ def build_sync_analysis_plan(
     if len(source_idx_local) < 2:
         return SyncAnalysisPlan(
             enabled=False,
-            mapped_tracks=(),
             offset_requires_file_fallback=False,
             needs_subtitle_prescan=False,
             strict_interleave_without_prescan=False,
@@ -201,7 +200,6 @@ def build_sync_analysis_plan(
     if offset_requires_sync:
         return SyncAnalysisPlan(
             enabled=True,
-            mapped_tracks=mapped_tracks,
             offset_requires_file_fallback=True,
             needs_subtitle_prescan=False,
             strict_interleave_without_prescan=True,
@@ -211,7 +209,6 @@ def build_sync_analysis_plan(
     if subtitles_resolved:
         return SyncAnalysisPlan(
             enabled=True,
-            mapped_tracks=mapped_tracks,
             offset_requires_file_fallback=False,
             needs_subtitle_prescan=True,
             strict_interleave_without_prescan=False,
@@ -226,7 +223,6 @@ def build_sync_analysis_plan(
     strict_without_prescan = bool(config.copy_subtitles and needs_strict_interleave_for_encode(mapped_tracks))
     return SyncAnalysisPlan(
         enabled=True,
-        mapped_tracks=mapped_tracks,
         offset_requires_file_fallback=False,
         needs_subtitle_prescan=False,
         strict_interleave_without_prescan=strict_without_prescan,

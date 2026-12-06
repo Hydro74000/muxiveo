@@ -446,6 +446,7 @@ class NvenccRuntimeRemuxBuilder:
         *,
         video_offset_ms: int = 0,
         chapter_materialize_dir: Path | None = None,
+        signals: TaskSignals | None = None,
         plan: EncodePlan | None = None,
     ) -> list[str]:
         cb = self._cb
@@ -462,7 +463,7 @@ class NvenccRuntimeRemuxBuilder:
             append_ffmpeg_input_args(cmd, src)
 
         subtitle_inputs = plan_isolated_subtitle_inputs(
-            config, plan, source_idx=source_idx_shifted, sync_remap={},
+            config, plan, source_idx=source_idx_shifted,
             start_input_index=1 + len(all_sources),
         )
         for source in subtitle_inputs.paths:
@@ -476,6 +477,7 @@ class NvenccRuntimeRemuxBuilder:
             plan=plan,
             chapter_materialize_dir=chapter_materialize_dir,
             chapter_probe_source=config.source,
+            signals=signals,
         )
         cmd.extend(metadata_inputs.input_args)
         cmd.extend(cb.ffmpeg_thread_args(None))
@@ -911,6 +913,7 @@ class NvenccDirectOutputRunner:
                         intermediate,
                         video_offset_ms=video_offset_ms,
                         chapter_materialize_dir=chapter_dir,
+                        signals=signals,
                         plan=plan,
                     )
 
