@@ -117,9 +117,12 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     guard = guard_for(ctx, sources=(request.ref, request.target,
                                     *playlist_disc_files(request.ref), *playlist_disc_files(request.target)))
     if request.output_json is not None:
-        written = Path(request.output_json).resolve()
+        output = Path(request.output_json)
+        # Entrée que le remplacement modifiera (parent résolu + dernier composant : un lien posé dans BDMV est
+        # remplacé, pas sa cible) et cible du lien éventuel.
+        places = {output.parent.resolve() / output.name, output.resolve()}
         for tree in (*disc_tree_of(request.ref), *disc_tree_of(request.target)):
-            if written.is_relative_to(tree.resolve()):
+            if any(place.is_relative_to(tree.resolve()) for place in places):
                 raise SidecarConflictError(f"calibration écrite : {request.output_json} désigne un fichier du disque "
                                            f"Blu-ray ({tree}) ; rien n'a été écrit.")
     if request.output_json is not None:

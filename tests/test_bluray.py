@@ -103,6 +103,8 @@ def _mpls_bytes(
 
     section[:4] = (len(section) - 4).to_bytes(4, "big")
     data.extend(section)
+    data[12:16] = len(data).to_bytes(4, "big")  # PlayListMark : section vide mais entière (libbluray l'exige)
+    data.extend((2).to_bytes(4, "big") + b"\0\0")
     return bytes(data)
 
 
@@ -833,10 +835,11 @@ def test_analysis_title_counts_the_declared_playitems(tmp_path: Path) -> None:
     _root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
     data = bytearray(playlist.read_bytes())
     start = int.from_bytes(data[8:12], "big")
-    data[start + 6:start + 8] = (2).to_bytes(2, "big")  # deux PlayItems déclarés, un seul lisible
+    data[start + 6:start + 8] = (2).to_bytes(2, "big")  # deux PlayItems déclarés, un seul présent
     playlist.write_bytes(bytes(data))
-    with pytest.raises(ValueError, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
+    with pytest.raises(ValueError, match="Playlist Blu-ray illisible"):  # libbluray la rejetterait aussi
         analysis_title(playlist)
+    assert UNSUPPORTED_ANALYSIS_PLAYLIST
 
 
 def test_subtitle_scan_against_reference_audio_passes_its_cancel_token(tmp_path: Path, monkeypatch) -> None:
@@ -902,6 +905,14 @@ def test_effective_playlist_follows_libbluray_and_the_disc_tree_is_never_written
     main.write_bytes(b"MPLS0200")  # principale illisible : libbluray se replie sur la copie
     assert effective_playlist(main) == backup and analysis_title(main).playlist_path == backup
     assert disc_tree_of(main) == [root / "BDMV", root / "CERTIFICATE"]
+    # Principale lisible par le parseur mais marques tronquées : libbluray passe à la copie (deux PlayItems).
+    data = bytearray(_mpls_bytes([("00001", 10.0)]))
+    data[12:16] = (len(data) + 100).to_bytes(4, "big")
+    main.write_bytes(bytes(data))
+    backup.write_bytes(_mpls_bytes([("00001", 10.0), ("00001", 5.0)]))
+    assert effective_playlist(main) == backup
+    with pytest.raises(ValueError, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
+        analysis_title(main)
     assert disc_tree_of(tmp_path / "film.mkv") == []
 
 
@@ -916,3 +927,25 @@ def test_image_subtitles_give_an_explicit_cue_refusal(tmp_path: Path, monkeypatc
     with pytest.raises(SubtitleSyncError, match="Sous-titres image"):
         scanner.extract_cues(movie, 3)
     assert IMAGE_SUBTITLES_UNSUPPORTED.startswith("Sous-titres image")
+
+
+def test_listen_excerpt_handles_fractional_junctions_and_the_track_rate() -> None:
+    from core.workflows.cadence import detect_cadence_from_metadata, filter_time_stretch
+    from core.workflows.physical_sync import cadence_chain
+    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import _listen_excerpt
+
+    # Jonctions donneur à 480 000,25 et 480 000,75 ms : écoute à la première, jamais de jonction négative.
+    close = SyncCalibration((SyncSegment(0, 0), SyncSegment(480_000.25, 50), SyncSegment(480_000.75, 120)))
+    begin = next(start for start, _stop, index in close.output_ranges() if index == 1)
+    plan = _listen_excerpt(close, begin / 1000.0)
+    assert plan is not None and plan.first_fade_in
+    assert plan.input_seek * 1000.0 - 480_000.25 < 0.001  # au plus 1 µs après la jonction
+    # Débit réel de la piste (44,1 kHz) : même arrondi d'asetrate que la réécriture physique.
+    asetrate = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=detect_cadence_from_metadata(24000 / 1001, 25.0),
+                               cadence_audio_method="asetrate")
+    plan_441 = _listen_excerpt(asetrate, 7000.0, 44100)
+    effective = filter_time_stretch(cadence_chain(asetrate, 44100), input_rate=44100)
+    assert plan_441 is not None
+    assert plan_441.input_seek * effective + plan_441.output_seek == pytest.approx(7000.0, abs=1e-6)
+    assert effective != filter_time_stretch(cadence_chain(asetrate))  # 48 kHz : autre arrondi

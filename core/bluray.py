@@ -306,17 +306,52 @@ def analysis_title(path: Path | str) -> BluRayTitle | None:
 
 
 def effective_playlist(path: Path | str) -> Path:
-    """MPLS que libbluray ouvre pour ce numéro : la principale (``BDMV/PLAYLIST``) si elle se lit, sinon sa copie
-    ``BDMV/BACKUP/PLAYLIST`` ; une requête qui désigne la copie est ainsi validée sur la playlist réellement lue."""
+    """MPLS que libbluray ouvre pour ce numéro : ``NNNNN.mpls`` de ``BDMV/PLAYLIST`` si elle franchit ses contrôles
+    de structure, sinon sa copie ``BDMV/BACKUP/PLAYLIST`` ; ni l'une ni l'autre : ``ValueError``. Une requête qui
+    désigne la copie, ou une principale que libbluray rejetterait, est ainsi validée sur la playlist réellement lue."""
     path = Path(path)
     root = find_disc_root(path)
-    if root is None:
+    playlist_id = playlist_id_from_path(path)
+    if root is None or playlist_id is None:
         return path
-    for candidate in (root / "BDMV" / "PLAYLIST" / path.name, root / "BDMV" / "BACKUP" / "PLAYLIST" / path.name):
-        title = title_for_playlist(candidate) if candidate.is_file() else None
-        if title is not None and title.segments:
+    name = f"{playlist_id:05d}.mpls"  # nom que libbluray construit
+    for candidate in (root / "BDMV" / "PLAYLIST" / name, root / "BDMV" / "BACKUP" / "PLAYLIST" / name):
+        if candidate.is_file() and _mpls_parses_like_libbluray(candidate):
             return candidate
-    return path
+    raise ValueError(f"Playlist Blu-ray illisible : {path}")
+
+
+def _u32(data: bytes, offset: int) -> int:
+    if offset < 0 or offset + 4 > len(data):
+        raise ValueError("lecture hors du fichier")
+    return int.from_bytes(data[offset:offset + 4], "big")
+
+
+def _mpls_parses_like_libbluray(path: Path) -> bool:
+    """La MPLS franchit les contrôles de structure de libbluray (``mpls_parse.c``) : en-tête, sections PlayList et
+    PlayListMark entières dans le fichier, chaque PlayItem dans sa section, marques comprises dans la leur. Un échec
+    fait passer libbluray à la copie ``BACKUP`` : la validation doit suivre le même choix."""
+    try:
+        data = path.read_bytes()
+        if len(data) < 40 or data[:4] != b"MPLS" or data[4:8] not in (b"0100", b"0200", b"0300"):
+            return False
+        playlist, marks = _u32(data, 8), _u32(data, 12)
+        playlist_end = playlist + 4 + _u32(data, playlist)
+        marks_end = marks + 4 + _u32(data, marks)
+        if not (40 <= playlist and playlist_end <= len(data) and 40 <= marks and marks_end <= len(data)):
+            return False
+        count = int.from_bytes(data[playlist + 6:playlist + 8], "big")
+        position = playlist + 10
+        for _ in range(count):
+            position += 2 + int.from_bytes(data[position:position + 2], "big")
+            if position > playlist_end:
+                return False
+        if count == 0:
+            return False
+        mark_count = int.from_bytes(data[marks + 4:marks + 6], "big")
+        return marks + 6 + 14 * mark_count <= marks_end
+    except (ValueError, IndexError):
+        return False
 
 
 def disc_tree_of(path: Path | str) -> list[Path]:

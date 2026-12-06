@@ -27,6 +27,15 @@ _CASES = {
 }
 
 
+def _lag(a: np.ndarray, b: np.ndarray, max_lag: int = 24000) -> int:
+    """Décalage (échantillons) de ``b`` sur ``a`` par corrélation FFT, borné à ``max_lag``."""
+    a, b = a - a.mean(), b - b.mean()
+    size = 1 << (len(a) + len(b)).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(a, size) * np.conj(np.fft.rfft(b, size)), size)
+    lags = np.r_[0:max_lag + 1, -max_lag:0]
+    return int(lags[int(np.argmax(corr[lags]))])
+
+
 @pytest.fixture(scope="module")
 def source(tmp_path_factory) -> Path:
     """10 min de bruit modulé (corrélation sans ambiguïté), 48 kHz stéréo, FLAC."""
@@ -37,8 +46,10 @@ def source(tmp_path_factory) -> Path:
     return path
 
 
-def _render(source: Path, calibration: SyncCalibration, start_s: float, out: Path, *, excerpt: bool) -> np.ndarray:
-    command = _aligned_listen_command("ffmpeg", ["-i", str(source)], 0, calibration, start_s, 80, out, excerpt=excerpt)
+def _render(source: Path, calibration: SyncCalibration, start_s: float, out: Path, *, excerpt: bool,
+            sample_rate: int | None = None) -> np.ndarray:
+    command = _aligned_listen_command("ffmpeg", ["-i", str(source)], 0, calibration, start_s, 80, out, excerpt=excerpt,
+                                      sample_rate=sample_rate)
     subprocess.run(command, check=True, capture_output=True, timeout=300)
     data = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-ac", "1", "-f", "s16le", "-"],
                           check=True, capture_output=True, timeout=60).stdout
@@ -55,8 +66,7 @@ def test_excerpt_renders_like_the_full_listen(source: Path, tmp_path: Path, case
     assert size >= 48000 * 14
     a, b = full[:size], part[:size]
     tail_a, tail_b = a[-48000 * 4:], b[-48000 * 4:]  # partie sonore (la fenêtre peut s'ouvrir dans un silence)
-    corr = np.correlate(tail_a - tail_a.mean(), tail_b - tail_b.mean(), "full")
-    lag = abs(int(np.argmax(corr)) - (len(tail_a) - 1))
+    lag = abs(_lag(tail_a, tail_b))
     if calibration.active_cadence is not None:
         # Conversion de cadence : le rééchantillonneur (asetrate) et les fenêtres glissantes (atempo) dépendent du
         # point de départ ; extrait aligné (asetrate : à l'échantillon ; atempo : à 1 ms) et même enveloppe sonore.
@@ -71,3 +81,25 @@ def test_excerpt_renders_like_the_full_listen(source: Path, tmp_path: Path, case
     assert np.abs(a - b).max() <= 0.01 * max(1.0, np.abs(a).max())
     # Les 50 premières millisecondes : fondu d'entrée de la jonction ou silence, identiques.
     assert np.abs(a[:2400] - b[:2400]).max() <= 0.01 * max(1.0, np.abs(a).max())
+
+
+def test_excerpt_at_44100_hz_matches_the_physical_rewrite_rate(tmp_path_factory, tmp_path: Path) -> None:
+    """Piste à 44,1 kHz accélérée (23,976 → 25 i/s, asetrate) : rendu complet au débit réel (graphe de la réécriture
+    physique) et extrait alignés à l'échantillon après une demi-heure de source ; la chaîne à 48 kHz d'avant
+    dérivait. Source WAV : recherche exacte à l'échantillon (un MKA date ses trames à la milliseconde, ±0,5 ms)."""
+    source = tmp_path_factory.mktemp("listen441") / "source.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=1800:c=pink:r=44100:a=0.4:seed=5",
+                    "-af", "volume='0.2+0.8*abs(sin(2*PI*t/1.3))':eval=frame", "-c:a", "pcm_s16le", str(source)],
+                   check=True, capture_output=True, timeout=600)
+    calibration = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=detect_cadence_from_metadata(24000 / 1001, 25.0),
+                                  cadence_audio_method="asetrate")
+    start = 1700.0
+    full = _render(source, calibration, start, tmp_path / "full.wav", excerpt=False, sample_rate=44100)
+
+    def lag(part: np.ndarray) -> int:
+        size = min(len(full), len(part))
+        return abs(_lag(full[size - 44100 * 4:size], part[size - 44100 * 4:size]))
+
+    assert lag(_render(source, calibration, start, tmp_path / "part.wav", excerpt=True, sample_rate=44100)) <= 1
+    # Chaîne ramenée à 48 kHz (débit non transmis) : autre arrondi d'asetrate, l'extrait s'écarte nettement.
+    assert lag(_render(source, calibration, start, tmp_path / "old.wav", excerpt=True)) > 40

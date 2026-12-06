@@ -118,17 +118,19 @@ class ListenExcerpt(NamedTuple):
     first_fade_in: bool  # l'extrait commence à une jonction : fondu d'entrée du segment conservé
 
 
-def _listen_excerpt(calibration: SyncCalibration, start_s: float) -> ListenExcerpt | None:
+def _listen_excerpt(calibration: SyncCalibration, start_s: float,
+                    sample_rate: int | None = None) -> ListenExcerpt | None:
     """Écoute recalée lue à partir d'une recherche en entrée ; ``None`` → décodage depuis le début.
 
     Le graphe de calibration rebase chaque segment (``asetpts=PTS-STARTPTS``) puis concatène : il ne place juste
     que depuis le début de la source. Le rendu complet coupe aux positions théoriques (rapport ``r``) un son étiré
     par le rapport **effectif** de la chaîne de cadence (``r_eff`` : débit entier d'``asetrate``) : un instant
-    ``t`` du segment ``k`` sort à ``t · r_eff + décalage_k``. L'extrait part de ``S`` (premier instant de la cible
-    joué dans la fenêtre moins 5 s, jamais avant le début joué de son segment ``k`` ; fenêtre ouverte dans un
-    silence : début joué du segment suivant) avec une calibration réexprimée : segment ``k`` à 0 sans décalage,
-    suivants à ``s_j − S · r_eff / r`` et décalages relatifs à celui de ``k`` ; sortie de l'extrait = sortie
-    d'origine − ``T0`` (``T0 = S · r_eff + décalage_k``). Recherche à moins d'une seconde du début : ``None``.
+    ``t`` du segment ``k`` sort à ``t · r_eff + décalage_k``. L'extrait vise le premier instant de la cible joué
+    dans la fenêtre moins 5 s, jamais avant le début joué de son segment ``k`` (fenêtre ouverte dans un silence :
+    début joué du segment suivant) ; il cherche à la milliseconde entière ``S`` (par défaut) et réexprime la
+    calibration : segment ``k`` à 0, suivants à ``s_j − S · r_eff / r``, décalages relatifs à celui de ``k`` ; à une
+    jonction, le premier segment rogne la fraction lue avant le début joué (décalage ``−trim``) et garde son fondu
+    d'entrée. Sortie de l'extrait = sortie d'origine − ``T0``. Recherche à moins d'une seconde du début : ``None``.
     """
     from dataclasses import replace as replace_calibration
 
@@ -141,42 +143,50 @@ def _listen_excerpt(calibration: SyncCalibration, start_s: float) -> ListenExcer
         return None
     begin, _stop, index = ranges[0]
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
-    chain = cadence_chain(calibration)
-    effective = filter_time_stretch(chain) if chain is not None else 1.0
+    chain = cadence_chain(calibration, sample_rate)  # débit réel de la piste, comme la réécriture physique
+    effective = filter_time_stretch(chain, input_rate=sample_rate) if chain is not None else 1.0
     segment = calibration.segments[index]
     played_from = (begin - segment.shift_ms) / effective  # début joué du segment (temps source)
     if begin > window_ms:
-        seek_ms = played_from  # fenêtre dans un silence : le silence est généré, le segment suivant lu
+        target_ms = played_from  # fenêtre dans un silence : le silence est généré, le segment suivant lu
     else:
-        seek_ms = max(played_from, (window_ms - segment.shift_ms) / effective - 5000.0)
+        target_ms = max(played_from, (window_ms - segment.shift_ms) / effective - 5000.0)
+    junction = target_ms - played_from < 1.0
+    if junction:
+        target_ms = played_from
+    # Recherche à la milliseconde entière, par défaut : précision des horodatages du conteneur (Matroska : une
+    # recherche fractionnaire rogne à une position ambiguë, jusqu'à 0,5 ms). À une jonction, la fraction lue en
+    # trop est rognée par le premier segment (décalage −trim) : fondu et jonctions restent exacts.
+    seek_ms = float(math.floor(target_ms + 1e-9))
     if seek_ms < 1000.0:
         return None
-    # Recherche passée à FFmpeg à la milliseconde : origine calculée sur cette valeur exacte (sinon jusqu'à 0,5 ms
-    # d'écart, étirées par la cadence). Jamais avant le début joué du segment (arrondi supérieur).
-    seek_ms = float(math.ceil(seek_ms - 1e-9))
-    origin_ms = seek_ms * effective + segment.shift_ms
-    segments = (SyncSegment(0.0, 0.0),
-                *(SyncSegment(later.start_ms - seek_ms * effective / ratio, later.shift_ms - segment.shift_ms)
+    trim = (target_ms - seek_ms) * effective if junction else 0.0
+    origin_ms = (target_ms if junction else seek_ms) * effective + segment.shift_ms
+    segments = (SyncSegment(0.0, -trim),
+                *(SyncSegment(later.start_ms - seek_ms * effective / ratio, later.shift_ms - segment.shift_ms - trim)
                   for later in calibration.segments[index + 1:]))
     return ListenExcerpt(replace_calibration(calibration, segments=segments), seek_ms / 1000.0,
-                         (window_ms - origin_ms) / 1000.0, index > 0 and seek_ms - played_from < 1.0)
+                         (window_ms - origin_ms) / 1000.0, index > 0 and junction)
 
 
 def _aligned_listen_command(ffmpeg: str, input_args: list[str], stream_index, calibration: SyncCalibration,
-                            start_s: float, crossfade_ms: int, out_path: Path, *, excerpt: bool = True) -> list[str]:
+                            start_s: float, crossfade_ms: int, out_path: Path, *, excerpt: bool = True,
+                            sample_rate: int | None = None) -> list[str]:
     """Commande de l'écoute recalée (15 s à ``start_s`` sur l'axe de sortie). ``excerpt`` : extrait lu par recherche
-    en entrée quand c'est possible (``_listen_excerpt``), sinon décodage depuis le début."""
+    en entrée quand c'est possible (``_listen_excerpt``), sinon décodage depuis le début. ``sample_rate`` : débit
+    réel de la piste (conversion ``asetrate`` arrondie comme la réécriture physique)."""
     from core.workflows.common.sync_rewrite import SYNC_AUDIO_ORIGIN_FILTER
 
-    plan = _listen_excerpt(calibration, start_s) if excerpt else None
+    plan = _listen_excerpt(calibration, start_s, sample_rate) if excerpt else None
     if plan is None:
-        graph = audio_filter(calibration, crossfade_ms=crossfade_ms)
+        graph = audio_filter(calibration, crossfade_ms=crossfade_ms, sample_rate=sample_rate)
         output_seek = max(0.0, start_s)
         # Origine du conteneur ramenée à 0 : le filtre d'origine comblerait sinon de silence tout ce qui précède le
         # départ de la source (M2TS à 600 s : extrait entièrement muet).
         timeline = ["-copyts", "-start_at_zero"]
     else:
-        graph = audio_filter(plan.calibration, crossfade_ms=crossfade_ms, first_fade_in=plan.first_fade_in)
+        graph = audio_filter(plan.calibration, crossfade_ms=crossfade_ms, sample_rate=sample_rate,
+                             first_fade_in=plan.first_fade_in)
         if plan.output_seek < 0:  # fenêtre ouverte dans un silence : généré, pas décodé
             graph = graph.replace("[out]", "[excerpt]") + f";[excerpt]adelay={-plan.output_seek * 1000:.3f}:all=1[out]"
         output_seek = max(0.0, plan.output_seek)
@@ -192,6 +202,7 @@ class SyncStudioDialog(QDialog):
     """Éditeur d'inspection et d'ajustement acoustique partagé par Remux et Hybrid."""
 
     _waveform_loading = Signal(str)
+    _cues_unavailable = Signal(str)
     _segment_audio_ready = Signal(object, object, object, float, object)
     _subtitles_ready = Signal(object, object)
     _auto_sub_sync_ready = Signal(object)
@@ -337,6 +348,7 @@ class SyncStudioDialog(QDialog):
         self._reload_timer.timeout.connect(self._reload_current_window)
 
         self._waveform_loading.connect(self._on_waveform_loading)
+        self._cues_unavailable.connect(self._on_cues_unavailable)
         self._segment_audio_ready.connect(self._on_segment_audio_ready)
         self._subtitles_ready.connect(self._on_subtitles_ready)
         self._auto_sub_sync_ready.connect(self._on_auto_sub_sync_ready)
@@ -779,6 +791,12 @@ class SyncStudioDialog(QDialog):
         self.waveform.context_requested.connect(self._on_waveform_context)
         self.waveform.section_changed.connect(lambda start, end: self._set_section(start, end))
         wc_layout.addWidget(self.waveform)
+        # Motif des répliques indisponibles (sous-titres image…) : reste visible après le chargement de la fenêtre.
+        self.cue_status = QLabel("")
+        self.cue_status.setWordWrap(True)
+        self.cue_status.setStyleSheet(f"color: {_C.WARN}; font-size: {_font_px(10)}px; font-weight: 600;")
+        self.cue_status.hide()
+        wc_layout.addWidget(self.cue_status)
 
         # Barre de défilement horizontal synchronisée avec le zoom / pan
         self.zoom_scrollbar = QScrollBar(Qt.Orientation.Horizontal, self)
@@ -1498,7 +1516,7 @@ class SyncStudioDialog(QDialog):
                             new_tgt_cues = []
                     if cue_errors and not self._closing:
                         # Motif affiché (sous-titres image…) plutôt qu'une liste de répliques vide.
-                        self._waveform_loading.emit(translate_text("Répliques non disponibles : {error}",
+                        self._cues_unavailable.emit(translate_text("Répliques non disponibles : {error}",
                                                                    error=translate_text(cue_errors[0])))
                     if not self._closing:
                         self._subtitles_ready.emit(new_ref_cues, new_tgt_cues)
@@ -1713,6 +1731,12 @@ class SyncStudioDialog(QDialog):
         self.listen_status.setText(translate_text("Échec de l'auto-synchronisation : {error}", error=err))
         self.waveform.set_loading("")
 
+    def _on_cues_unavailable(self, text: str) -> None:
+        if getattr(self, "_closing", False):
+            return
+        self.cue_status.setText(text)
+        self.cue_status.show()
+
     def _on_waveform_loading(self, text: str) -> None:
         if getattr(self, "_closing", False):
             return
@@ -1793,9 +1817,14 @@ class SyncStudioDialog(QDialog):
                         str(out_path),
                     ]
                 else:
+                    try:
+                        rate = int(scanner._stream(AudioSyncTrack(self.target_source_path, self.target_stream_index))
+                                   .get("sample_rate") or 0) or None
+                    except Exception:  # noqa: BLE001 — débit inconnu : chaîne ramenée à 48 kHz, comme avant
+                        rate = None
                     cmd = _aligned_listen_command(
                         self.ffmpeg_bin, analysis_input_args(self.target_source_path), self.target_stream_index,
-                        calibration, start_s, self.crossfade_ms, out_path,
+                        calibration, start_s, self.crossfade_ms, out_path, sample_rate=rate,
                     )
                 res = scanner._run(cmd, timeout=30, **subprocess_text_kwargs())
                 if res.returncode != 0:

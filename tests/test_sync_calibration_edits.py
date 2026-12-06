@@ -563,3 +563,18 @@ def test_studio_records_a_refusal_only_when_the_user_unchecks(qt_app, tmp_path, 
     assert dialog.cadence_declined
     dialog._reset_shifts()
     assert not dialog.cadence_declined
+
+
+def test_studio_keeps_the_cue_refusal_visible_after_the_window_loads(qt_app, tmp_path, monkeypatch):
+    from core.workflows.subtitle_sync_scan import IMAGE_SUBTITLES_UNSUPPORTED
+
+    _mod, dialog = _studio(tmp_path, monkeypatch)
+    try:
+        dialog._cues_unavailable.emit(f"Répliques non disponibles : {IMAGE_SUBTITLES_UNSUPPORTED}")
+        qt_app.processEvents()
+        dialog.waveform.set_loading("")  # fenêtre chargée : le texte de chargement de la forme d'onde s'efface
+        qt_app.processEvents()
+        assert dialog.cue_status.isVisibleTo(dialog)
+        assert "Sous-titres image" in dialog.cue_status.text()
+    finally:
+        dialog.close()
