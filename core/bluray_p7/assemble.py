@@ -67,6 +67,12 @@ def _nal_type(nal: bytes) -> int:
     return (nal[0] >> 1) & 0x3F
 
 
+def mux_command(dovi_tool: str, base: Path, enhancement: Path, output: Path) -> list[str]:
+    """Combinaison des couches ; ``--no-add-aud`` : délimiteurs d'unité d'accès de la BL gardés tels quels (absents
+    s'ils le sont), au lieu d'être régénérés."""
+    return [dovi_tool, "mux", "--no-add-aud", "--bl", str(base), "--el", str(enhancement), "-o", str(output)]
+
+
 def written_sequence(base: list[bytes], enhancement: list[bytes]) -> list[bytes]:
     """NAL attendues d'une image P7 écrite, d'après les couches du même rang.
 
@@ -269,7 +275,7 @@ def assemble_p7(
         enhancement.unlink()
     if require_space is not None:
         require_space(base.stat().st_size + enhanced.stat().st_size + 8 * 1024**2, "flux P7")
-    run([dovi_tool, "mux", "--bl", str(base), "--el", str(enhanced), "-o", str(combined)], "Blu-ray Dolby Vision P7")
+    run(mux_command(dovi_tool, base, enhanced, combined), "Blu-ray Dolby Vision P7")
     base.unlink()
     enhanced.unlink()
     if require_space is not None:

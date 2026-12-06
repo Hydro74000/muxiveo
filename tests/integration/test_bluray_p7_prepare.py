@@ -17,7 +17,7 @@ import pytest
 
 from core.bluray_p7.confirm import pgs_units
 from core.bluray_p7.lpcm import FlacVerifier, LpcmCheckError, compare, lpcm_select, stream_bits
-from core.bluray_p7.survey import WINDOW, StreamSurvey, iter_pes_payloads
+from core.bluray_p7.survey import WINDOW, StreamSurvey, annexb_nals, iter_pes_payloads
 from core.matroska.reader import MatroskaReader
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 from tests import _bluray_ts as ts
@@ -394,3 +394,34 @@ def test_real_shared_truehd_and_dts_hd_streams_are_covered_and_confirmed(tmp_pat
             written[block.track_number].add(block.timestamp_ns, block.duration_ns, block.payload)
         for spec in specs:
             check_written(spec, written[spec.crc_index + 1], survey.pids[spec.pid].digest(spec.group))
+
+
+@pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
+@pytest.mark.parametrize("delimiters", ["source", "generic", "absent"])
+def test_real_layers_are_combined_as_expected_whatever_their_delimiters(tmp_path, delimiters):
+    """``dovi_tool`` réel : chaque image combinée puis mise en bloc est la suite attendue des NAL de ses couches, avec
+    les délimiteurs du disque, d'un remux (type d'image générique) ou sans délimiteur, et fin de séquence finale."""
+    from core.bluray_p7.assemble import length_prefixed_nals, mux_command, written_sequence
+    from core.matroska.hevc.access_units import iter_hevc_access_units
+    from core.matroska.hevc.payload_rewriter import _au_to_block_payload
+
+    clip = next((Path(str(PLAYLIST)).parents[1] / "STREAM").glob("*.m2ts"))
+    survey = StreamSurvey(tmp_path, {0x1011: "video", 0x1015: "video"}, payload_pids={0x1011, 0x1015})
+    with clip.open("rb") as handle:
+        _feed(survey, handle.read(WINDOW * 8))
+    layers = []
+    for pid in (0x1011, 0x1015):
+        frames = [list(annexb_nals(entry[3])) for entry in iter_pes_payloads(tmp_path / f"pes-{pid:04x}.bin")][:96]
+        for frame in frames:
+            assert (frame[0][0] >> 1) & 0x3F == 35
+            frame[:1] = {"source": frame[:1], "generic": [bytes([0x46, 1, 0x10])], "absent": []}[delimiters]
+        frames[-1].append(bytes([36 << 1, 1]))
+        layers.append(frames)
+    paths = [tmp_path / "bl.hevc", tmp_path / "el.hevc"]
+    for path, frames in zip(paths, layers):
+        path.write_bytes(b"".join(b"\0\0\0\1" + nal for frame in frames for nal in frame))
+    subprocess.run(mux_command("dovi_tool", *paths, tmp_path / "p7.hevc"), check=True, stdout=subprocess.DEVNULL,
+                   timeout=120)
+    units = [length_prefixed_nals(_au_to_block_payload(unit, 4), 4) for unit in iter_hevc_access_units(
+        tmp_path / "p7.hevc")]
+    assert units == [written_sequence(base, enhancement) for base, enhancement in zip(*layers)]
