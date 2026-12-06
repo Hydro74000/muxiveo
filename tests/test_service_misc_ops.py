@@ -140,9 +140,10 @@ def test_sync_scan_uses_ports_and_writes_calibration(tmp_path):
 
 def test_sync_scan_refuses_an_unsupported_bluray_playlist_before_any_probe(tmp_path):
     from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST
-    from tests.test_bluray import _make_bluray_tree
+    from tests.test_bluray import _add_long_title, _make_bluray_tree
 
-    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=12)  # deux PlayItems
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12)  # deux PlayItems
+    _add_long_title(root)
     ctx, _sink = _ctx(SimpleNamespace(sync_cadence_auto_apply=False),
                       ports={"audio_scanner": lambda: pytest.fail("aucune analyse attendue"),
                              "detect_stream_kind": lambda *_a, **_k: pytest.fail("aucune sonde attendue")})
@@ -154,9 +155,10 @@ def test_sync_scan_refuses_an_unsupported_bluray_playlist_before_any_probe(tmp_p
                                     "BDMV/PLAYLIST/00012.mpls", "BDMV/PLAYLIST/00099.mpls",
                                     "BDMV/CLIPINF/00077.clpi", "BDMV/calibration.json"])
 def test_sync_scan_never_writes_its_calibration_over_a_disc_file(tmp_path, target):
-    from tests.test_bluray import _make_bluray_tree
+    from tests.test_bluray import _add_long_title, _make_bluray_tree
 
     root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    _add_long_title(root)
     (root / "BDMV" / "CLIPINF").mkdir(exist_ok=True)
     (root / "BDMV" / "CLIPINF" / "00001.clpi").write_bytes(b"HDMV0200")
     backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00012.mpls"  # requête par la copie BACKUP
@@ -233,3 +235,20 @@ def test_hybrid_run_refuses_ambiguous_sources(tmp_path):
     with pytest.raises(JobError) as caught:
         call(CATALOG, "hybrid.run", {"output_dir": str(tmp_path), "ref": str(tmp_path / "r.mkv")}, _ctx()[0])
     assert caught.value.exit_code == 2
+
+
+def test_sync_scan_refuses_a_calibration_through_a_linked_disc_folder(tmp_path):
+    from tests.test_bluray import _add_long_title, _make_bluray_tree
+
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    _add_long_title(root)
+    outside = tmp_path / "ailleurs"
+    outside.mkdir()
+    (root / "BDMV" / "AUXDATA").symlink_to(outside, target_is_directory=True)  # sous-dossier de BDMV lié ailleurs
+    ctx, _sink = _ctx(SimpleNamespace(sync_cadence_auto_apply=False),
+                      ports={"audio_scanner": lambda: pytest.fail("aucune analyse attendue"),
+                             "detect_stream_kind": lambda *_a, **_k: "audio"})
+    with pytest.raises(Exception, match="désigne un fichier du disque"):
+        call(CATALOG, "sync.scan", {"ref": str(playlist), "target": str(tmp_path / "t.mkv"),
+                                    "output_json": str(root / "BDMV" / "AUXDATA" / "calibration.json")}, ctx)
+    assert not (outside / "calibration.json").exists()

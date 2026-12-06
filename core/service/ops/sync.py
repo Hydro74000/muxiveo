@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,11 +119,13 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
                                     *playlist_disc_files(request.ref), *playlist_disc_files(request.target)))
     if request.output_json is not None:
         output = Path(request.output_json)
-        # Entrée que le remplacement modifiera (parent résolu + dernier composant : un lien posé dans BDMV est
-        # remplacé, pas sa cible) et cible du lien éventuel.
-        places = {output.parent.resolve() / output.name, output.resolve()}
+        # Chemin tel qu'écrit (un sous-dossier de BDMV lié ailleurs reste dans BDMV), entrée que le remplacement
+        # modifiera (parent résolu + dernier composant : un lien posé dans BDMV est remplacé, pas sa cible) et
+        # cible résolue ; arborescences prises telles quelles et résolues.
+        places = {Path(os.path.abspath(output)), output.parent.resolve() / output.name, output.resolve()}
         for tree in (*disc_tree_of(request.ref), *disc_tree_of(request.target)):
-            if any(place.is_relative_to(tree.resolve()) for place in places):
+            roots = {Path(os.path.abspath(tree)), tree.resolve()}
+            if any(place.is_relative_to(root) for place in places for root in roots):
                 raise SidecarConflictError(f"calibration écrite : {request.output_json} désigne un fichier du disque "
                                            f"Blu-ray ({tree}) ; rien n'a été écrit.")
     if request.output_json is not None:

@@ -71,6 +71,11 @@ def test_excerpt_renders_like_the_full_listen(source: Path, tmp_path: Path, case
         # Conversion de cadence : le rééchantillonneur (asetrate) et les fenêtres glissantes (atempo) dépendent du
         # point de départ ; extrait aligné (asetrate : à l'échantillon ; atempo : à 1 ms) et même enveloppe sonore.
         assert lag <= (48 if calibration.cadence_audio_method == "atempo" else 1)
+        if calibration.cadence_audio_method == "atempo":
+            # Fenêtres glissantes d'atempo : écart local borné (< 10 ms par seconde d'extrait), sans convergence
+            # avec un préroulage plus long (mesuré : ±4 ms à 5, 30 et 120 s) ; inaudible pour juger une synchro.
+            local = [abs(_lag(a[i:i + 48000], b[i:i + 48000], 960)) for i in range(0, size - 48000, 48000)]
+            assert max(local) <= 480
         usable = size // 2400 * 2400
         envelope_a = np.abs(a[:usable]).reshape(-1, 2400).mean(axis=1)
         envelope_b = np.abs(b[:usable]).reshape(-1, 2400).mean(axis=1)

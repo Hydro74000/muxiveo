@@ -17,8 +17,7 @@ from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 
 #: Sous-titres image : la synchro par répliques exige une piste texte.
-IMAGE_SUBTITLES_UNSUPPORTED = ("Sous-titres image (PGS, VobSub…) : synchro par répliques impossible ; choisir une "
-                               "piste de sous-titres texte ou une référence audio.")
+IMAGE_SUBTITLES_UNSUPPORTED = "Sous-titres image (PGS, VobSub…) : aucune réplique texte à lire."
 
 
 class SubtitleSyncError(Exception):

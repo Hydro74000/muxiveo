@@ -283,6 +283,25 @@ UNSUPPORTED_ANALYSIS_PLAYLIST = ("Playlist Blu-ray de plusieurs segments : analy
                                  "d'abord la playlist.")
 
 
+#: Protocole ``bluray:`` de FFmpeg : au moins un titre de 180 s sur le disque, même avec ``-playlist N``.
+SHORT_TITLES_DISC = ("Disque Blu-ray sans aucun titre d'au moins 3 minutes : FFmpeg ne l'ouvre pas (« 0 usable "
+                     "playlists ») ; remuxer d'abord la playlist.")
+_LONG_TITLES: dict[tuple[str, int], bool] = {}
+
+
+def _has_long_title(disc_root: Path) -> bool:
+    """Le disque porte au moins une playlist de 180 s ou plus (seuil ``MIN_PLAYLIST_LENGTH`` du protocole
+    ``bluray:``, figé dans FFmpeg 8.1) ; mémorisé par dossier ``PLAYLIST`` (chemin, date)."""
+    folder = disc_root / "BDMV" / "PLAYLIST"
+    try:
+        key = (str(folder), folder.stat().st_mtime_ns)
+    except OSError:
+        key = (str(folder), 0)
+    if key not in _LONG_TITLES:
+        _LONG_TITLES[key] = bool(discover_titles(disc_root, min_duration_s=180.0))
+    return _LONG_TITLES[key]
+
+
 def analysis_title(path: Path | str) -> BluRayTitle | None:
     """Titre d'une playlist analysable (synchro, forme d'onde, écoute) : un seul PlayItem, lu par ``bluray:``.
 
@@ -297,6 +316,8 @@ def analysis_title(path: Path | str) -> BluRayTitle | None:
     title = title_for_playlist(path)
     if title is None or not title.segments:
         raise ValueError(f"Playlist Blu-ray invalide : {path}")
+    if not _has_long_title(title.disc_root):
+        raise ValueError(SHORT_TITLES_DISC)
     if len(title.segments) != 1 or _declared_play_items(path) != 1:
         raise ValueError(UNSUPPORTED_ANALYSIS_PLAYLIST)
     segment = title.segments[0]
@@ -328,12 +349,14 @@ def _u32(data: bytes, offset: int) -> int:
 
 
 def _mpls_parses_like_libbluray(path: Path) -> bool:
-    """La MPLS franchit les contrôles de structure de libbluray (``mpls_parse.c``) : en-tête, sections PlayList et
-    PlayListMark entières dans le fichier, chaque PlayItem dans sa section, marques comprises dans la leur. Un échec
-    fait passer libbluray à la copie ``BACKUP`` : la validation doit suivre le même choix."""
+    """La MPLS franchit les contrôles de structure de libbluray (``mpls_parse.c``, versions 0100, 0200, 0240, 0300) :
+    en-tête, sections PlayList et PlayListMark entières dans le fichier, chaque PlayItem, SubPath et SubPlayItem dans
+    sa section, marques comprises dans la leur. Un échec fait passer libbluray à la copie ``BACKUP`` : la validation
+    doit suivre le même choix. Contrôle de structure seulement : une MPLS que libbluray rejetterait pour un défaut
+    de contenu plus fin reste une limite connue (l'analyse échouerait alors à la lecture, jamais en silence)."""
     try:
         data = path.read_bytes()
-        if len(data) < 40 or data[:4] != b"MPLS" or data[4:8] not in (b"0100", b"0200", b"0300"):
+        if len(data) < 40 or data[:4] != b"MPLS" or data[4:8] not in (b"0100", b"0200", b"0240", b"0300"):
             return False
         playlist, marks = _u32(data, 8), _u32(data, 12)
         playlist_end = playlist + 4 + _u32(data, playlist)
@@ -348,6 +371,17 @@ def _mpls_parses_like_libbluray(path: Path) -> bool:
                 return False
         if count == 0:
             return False
+        # SubPaths : chacun entier dans la section, ses SubPlayItems entiers dans le SubPath.
+        for _ in range(int.from_bytes(data[playlist + 8:playlist + 10], "big")):
+            sub_end = position + 4 + _u32(data, position)
+            if sub_end > playlist_end or position + 10 > sub_end:
+                return False
+            item = position + 10
+            for _ in range(data[position + 9]):
+                item += 2 + int.from_bytes(data[item:item + 2], "big")
+                if item > sub_end:
+                    return False
+            position = sub_end
         mark_count = int.from_bytes(data[marks + 4:marks + 6], "big")
         return marks + 6 + 14 * mark_count <= marks_end
     except (ValueError, IndexError):
@@ -392,15 +426,21 @@ def playlist_disc_files(path: Path | str) -> list[Path]:
     clips de ses segments, ``index.bdmv``, ``MovieObject.bdmv``, et leurs copies ``BACKUP`` (libbluray s'y replie).
     ``[]`` pour un fichier ordinaire."""
     path = Path(path)
-    title = title_for_playlist(path) if is_bluray_playlist(path) else None
-    if title is None:
+    if not is_bluray_playlist(path):
         return []
-    bdmv = title.disc_root / "BDMV"
-    files = [bdmv / "PLAYLIST" / title.playlist_path.name, bdmv / "index.bdmv", bdmv / "MovieObject.bdmv"]
-    for segment in title.segments:
-        files += [segment.path, bdmv / "CLIPINF" / f"{segment.clip_id}.clpi"]
-    backups = [bdmv / "BACKUP" / item.relative_to(bdmv) for item in files if "STREAM" not in item.parts]
-    return list(dict.fromkeys([path, *files, *backups]))
+    try:
+        effective = effective_playlist(path)
+    except ValueError:
+        effective = path
+    titles = [title for title in (title_for_playlist(path), title_for_playlist(effective)) if title is not None]
+    files: list[Path] = [path]
+    for title in titles:  # MPLS demandée et MPLS que libbluray ouvre : clips de l'une et de l'autre
+        bdmv = title.disc_root / "BDMV"
+        own = [bdmv / "PLAYLIST" / title.playlist_path.name, bdmv / "index.bdmv", bdmv / "MovieObject.bdmv"]
+        for segment in title.segments:
+            own += [segment.path, bdmv / "CLIPINF" / f"{segment.clip_id}.clpi"]
+        files += own + [bdmv / "BACKUP" / item.relative_to(bdmv) for item in own if "STREAM" not in item.parts]
+    return list(dict.fromkeys(files))
 
 
 def validate_bluray_source(path: Path | str) -> list[str]:

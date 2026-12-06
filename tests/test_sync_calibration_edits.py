@@ -570,11 +570,14 @@ def test_studio_keeps_the_cue_refusal_visible_after_the_window_loads(qt_app, tmp
 
     _mod, dialog = _studio(tmp_path, monkeypatch)
     try:
-        dialog._cues_unavailable.emit(f"Répliques non disponibles : {IMAGE_SUBTITLES_UNSUPPORTED}")
+        dialog._cues_unavailable.emit(f"Répliques de la cible non disponibles : {IMAGE_SUBTITLES_UNSUPPORTED}")
         qt_app.processEvents()
         dialog.waveform.set_loading("")  # fenêtre chargée : le texte de chargement de la forme d'onde s'efface
         qt_app.processEvents()
         assert dialog.cue_status.isVisibleTo(dialog)
         assert "Sous-titres image" in dialog.cue_status.text()
+        dialog._cues_unavailable.emit("")  # extraction suivante réussie : statut effacé
+        qt_app.processEvents()
+        assert not dialog.cue_status.isVisibleTo(dialog)
     finally:
         dialog.close()

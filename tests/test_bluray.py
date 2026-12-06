@@ -140,6 +140,11 @@ def _make_bluray_tree(
     return root, playlist
 
 
+def _add_long_title(root: Path) -> None:
+    """Titre de plus de 180 s : FFmpeg n'ouvre un disque par ``bluray:`` que s'il en porte au moins un."""
+    _write_playlist(root, playlist_id=900, items=[("00001", 3600.0)])
+
+
 def _track(tid: int, track_type: str = "video") -> TrackEntry:
     return TrackEntry(
         mkv_tid=tid,
@@ -695,6 +700,7 @@ def test_analysis_inputs_open_a_single_playitem_playlist_through_libbluray(tmp_p
     )
 
     root, single = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    _add_long_title(root)
     expected = ["-playlist", "12", "-i", f"bluray:{root}"]
     assert analysis_title(single).duration_s == pytest.approx(10.0)
     assert analysis_input_args(single) == expected and analysis_probe_args(single) == expected
@@ -781,7 +787,8 @@ def test_sync_analyses_refuse_a_multi_segment_playlist_explicitly(tmp_path: Path
     from core.workflows.subtitle_sync_scan import SubtitleSyncError, SubtitleSyncScanner
     from core.workflows.sync_waveform import WaveformError, track_peaks
 
-    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=12)  # deux PlayItems
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12)  # deux PlayItems
+    _add_long_title(root)
     message = UNSUPPORTED_ANALYSIS_PLAYLIST[:30]
     with pytest.raises(AudioSyncError, match=message):
         AudioSyncScanner().duration(AudioSyncTrack(playlist, 1))
@@ -832,7 +839,8 @@ def test_playlist_disc_files_cover_everything_libbluray_reads(tmp_path: Path) ->
 def test_analysis_title_counts_the_declared_playitems(tmp_path: Path) -> None:
     from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST, analysis_title
 
-    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    _add_long_title(root)
     data = bytearray(playlist.read_bytes())
     start = int.from_bytes(data[8:12], "big")
     data[start + 6:start + 8] = (2).to_bytes(2, "big")  # deux PlayItems déclarés, un seul présent
@@ -896,6 +904,7 @@ def test_effective_playlist_follows_libbluray_and_the_disc_tree_is_never_written
     from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST, analysis_title, disc_tree_of, effective_playlist
 
     root, main = _make_bluray_tree(tmp_path, playlist_id=12)  # principale : deux PlayItems
+    _add_long_title(root)
     backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00012.mpls"
     backup.parent.mkdir(parents=True)
     backup.write_bytes(_mpls_bytes([("00001", 10.0)]))  # copie divergente d'un seul PlayItem
@@ -949,3 +958,46 @@ def test_listen_excerpt_handles_fractional_junctions_and_the_track_rate() -> Non
     assert plan_441 is not None
     assert plan_441.input_seek * effective + plan_441.output_seek == pytest.approx(7000.0, abs=1e-6)
     assert effective != filter_time_stretch(cadence_chain(asetrate))  # 48 kHz : autre arrondi
+
+
+def test_analysis_refuses_a_disc_without_any_long_title(tmp_path: Path) -> None:
+    from core.bluray import SHORT_TITLES_DISC, analysis_title
+
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 62.9)])
+    with pytest.raises(ValueError, match="sans aucun titre"):
+        analysis_title(playlist)  # FFmpeg annoncerait « 0 usable playlists »
+    _write_playlist(root, playlist_id=900, items=[("00001", 3600.0)])
+    assert analysis_title(playlist) is not None  # un autre titre franchit le seuil : la playlist courte s'ouvre
+    assert SHORT_TITLES_DISC
+
+
+def test_mpls_structure_checks_follow_libbluray(tmp_path: Path) -> None:
+    from core.bluray import _mpls_parses_like_libbluray
+
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    data = bytearray(playlist.read_bytes())
+    data[4:8] = b"0240"  # version acceptée par libbluray
+    playlist.write_bytes(bytes(data))
+    assert _mpls_parses_like_libbluray(playlist)
+    # SubPath déclaré dont le SubPlayItem dépasse : libbluray rejette la MPLS.
+    start = int.from_bytes(data[8:12], "big")
+    data[start + 8:start + 10] = (1).to_bytes(2, "big")
+    section_end = start + 4 + int.from_bytes(data[start:start + 4], "big")
+    subpath = (12).to_bytes(4, "big") + bytes([0, 2, 0, 0, 0, 1]) + (40).to_bytes(2, "big") + bytes(4)
+    data[section_end:section_end] = subpath
+    data[start:start + 4] = (int.from_bytes(data[start:start + 4], "big") + len(subpath)).to_bytes(4, "big")
+    data[12:16] = (int.from_bytes(data[12:16], "big") + len(subpath)).to_bytes(4, "big")
+    playlist.write_bytes(bytes(data))
+    assert not _mpls_parses_like_libbluray(playlist)
+
+
+def test_disc_files_cover_the_effective_playlist_clips(tmp_path: Path) -> None:
+    from core.bluray import playlist_disc_files
+
+    root, main = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00012.mpls"
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(_mpls_bytes([("00007", 10.0)]))
+    main.write_bytes(b"MPLS0200")  # principale illisible : libbluray lit la copie, qui vise un autre clip
+    files = set(playlist_disc_files(main))
+    assert root / "BDMV" / "STREAM" / "00007.m2ts" in files

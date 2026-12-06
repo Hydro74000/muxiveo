@@ -131,6 +131,8 @@ def _listen_excerpt(calibration: SyncCalibration, start_s: float,
     calibration : segment ``k`` à 0, suivants à ``s_j − S · r_eff / r``, décalages relatifs à celui de ``k`` ; à une
     jonction, le premier segment rogne la fraction lue avant le début joué (décalage ``−trim``) et garde son fondu
     d'entrée. Sortie de l'extrait = sortie d'origine − ``T0``. Recherche à moins d'une seconde du début : ``None``.
+    Limites de l'aperçu : ``atempo`` (fenêtres glissantes) dépend de son point de départ, écart local < 10 ms sans
+    convergence par un préroulage plus long ; source Matroska à 44,1 kHz : trames datées à la ms, ±0,5 ms.
     """
     from dataclasses import replace as replace_calibration
 
@@ -1504,20 +1506,25 @@ class SyncStudioDialog(QDialog):
                         try:
                             new_ref_cues = sub_scanner.extract_cues(self.reference_source_path, self.reference_stream_index)
                         except SubtitleSyncError as exc:
-                            cue_errors.append(str(exc))
+                            # Référence image : une référence audio ou une piste texte permet la synchro.
+                            cue_errors.append(translate_text(
+                                "Répliques de la référence non disponibles : {error} Choisir une référence audio ou "
+                                "une piste de sous-titres texte.", error=translate_text(str(exc))))
                         except Exception:
                             new_ref_cues = []
                     if is_tgt_sub:
                         try:
                             new_tgt_cues = sub_scanner.extract_cues(self.target_source_path, self.target_stream_index)
                         except SubtitleSyncError as exc:
-                            cue_errors.append(str(exc))
+                            # Cible image : la synchro par répliques ne peut pas la recaler, quelle que soit la référence.
+                            cue_errors.append(translate_text(
+                                "Répliques de la cible non disponibles : {error} La synchro par répliques ne peut pas "
+                                "la recaler.", error=translate_text(str(exc))))
                         except Exception:
                             new_tgt_cues = []
-                    if cue_errors and not self._closing:
-                        # Motif affiché (sous-titres image…) plutôt qu'une liste de répliques vide.
-                        self._cues_unavailable.emit(translate_text("Répliques non disponibles : {error}",
-                                                                   error=translate_text(cue_errors[0])))
+                    if not self._closing:
+                        # Motif de chaque extraction de cette fenêtre ; aucun : statut effacé.
+                        self._cues_unavailable.emit("\n".join(cue_errors))
                     if not self._closing:
                         self._subtitles_ready.emit(new_ref_cues, new_tgt_cues)
 
@@ -1735,7 +1742,7 @@ class SyncStudioDialog(QDialog):
         if getattr(self, "_closing", False):
             return
         self.cue_status.setText(text)
-        self.cue_status.show()
+        self.cue_status.setVisible(bool(text))
 
     def _on_waveform_loading(self, text: str) -> None:
         if getattr(self, "_closing", False):

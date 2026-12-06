@@ -12387,12 +12387,16 @@
     "fra": "Conversion de cadence changée pendant l'analyse : résultat écarté, relancer la synchro.",
     "eng": "Cadence conversion changed during the analysis: result discarded, run the sync again."
   },
-  "Répliques non disponibles : {error}": {
-    "fra": "Répliques non disponibles : {error}",
-    "eng": "Subtitle cues unavailable: {error}"
+  "Répliques de la référence non disponibles : {error} Choisir une référence audio ou une piste de sous-titres texte.": {
+    "fra": "Répliques de la référence non disponibles : {error} Choisir une référence audio ou une piste de sous-titres texte.",
+    "eng": "Reference cues unavailable: {error} Choose an audio reference or a text subtitle track."
   },
-  "Sous-titres image (PGS, VobSub…) : synchro par répliques impossible ; choisir une piste de sous-titres texte ou une référence audio.": {
-    "fra": "Sous-titres image (PGS, VobSub…) : synchro par répliques impossible ; choisir une piste de sous-titres texte ou une référence audio.",
-    "eng": "Image subtitles (PGS, VobSub…): cue-based sync is impossible; choose a text subtitle track or an audio reference."
+  "Répliques de la cible non disponibles : {error} La synchro par répliques ne peut pas la recaler.": {
+    "fra": "Répliques de la cible non disponibles : {error} La synchro par répliques ne peut pas la recaler.",
+    "eng": "Target cues unavailable: {error} Cue-based sync cannot realign it."
+  },
+  "Sous-titres image (PGS, VobSub…) : aucune réplique texte à lire.": {
+    "fra": "Sous-titres image (PGS, VobSub…) : aucune réplique texte à lire.",
+    "eng": "Image subtitles (PGS, VobSub…): no text cue to read."
   }
 }
