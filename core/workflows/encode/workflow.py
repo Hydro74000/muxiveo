@@ -1504,7 +1504,7 @@ class EncodeWorkflow(QObject):
             container_metadata_plan=(plan.container_metadata if plan is not None else None),
             chapter_materialize_dir=chapter_materialize_dir,
             chapter_probe_source=chapter_probe_source,
-            probe_duration_seconds=self._chapter_duration_probe(signals),
+            probe_duration_seconds=self._duration_probe(signals),
             write_ffmetadata_chapters=lambda entries, out_dir, duration_s: self._postprocess_service.write_ffmetadata_chapters(
                 entries=entries,
                 out_dir=out_dir,
@@ -1535,7 +1535,7 @@ class EncodeWorkflow(QObject):
             container_metadata_plan=(plan.container_metadata if plan is not None else None),
             chapter_materialize_dir=chapter_materialize_dir,
             chapter_probe_source=chapter_probe_source,
-            probe_duration_seconds=self._chapter_duration_probe(signals),
+            probe_duration_seconds=self._duration_probe(signals),
             write_ffmetadata_chapters=lambda entries, out_dir, duration_s: self._postprocess_service.write_ffmetadata_chapters(
                 entries=entries,
                 out_dir=out_dir,
@@ -1543,8 +1543,8 @@ class EncodeWorkflow(QObject):
             ),
         )
 
-    def _chapter_duration_probe(self, signals: TaskSignals | None) -> Callable[[Path], float | None]:
-        """Sonde de durée des chapitres, tuée à l'annulation du job (``signals``)."""
+    def _duration_probe(self, signals: TaskSignals | None) -> Callable[[Path], float | None]:
+        """Sonde de durée (chapitres, estimation d'espace), tuée à l'annulation du job (``signals``)."""
         cancelled = signals._cancel_event.is_set if signals is not None else None
         return lambda source: self._postprocess_service.probe_duration_seconds(source, cancelled=cancelled)
 
@@ -5271,17 +5271,19 @@ class EncodeWorkflow(QObject):
             size_to_bitrate_kbps=self._size_to_bitrate_kbps,
         )
 
-    def _estimate_inject_storage_requirements(self, config: EncodeConfig) -> tuple[int, int]:
+    def _estimate_inject_storage_requirements(
+        self, config: EncodeConfig, *, signals: TaskSignals | None = None,
+    ) -> tuple[int, int]:
         return _estimate_inject_storage_requirements_runtime(
             config,
-            probe_duration_seconds=self._postprocess_service.probe_duration_seconds,
+            probe_duration_seconds=self._duration_probe(signals),
             size_to_bitrate_kbps=self._size_to_bitrate_kbps,
         )
 
-    def _ensure_inject_storage_available(self, config: EncodeConfig) -> None:
+    def _ensure_inject_storage_available(self, config: EncodeConfig, *, signals: TaskSignals | None = None) -> None:
         _ensure_inject_storage_available_runtime(
             config,
-            estimate_requirements=self._estimate_inject_storage_requirements,
+            estimate_requirements=lambda current: self._estimate_inject_storage_requirements(current, signals=signals),
             log_info=lambda message: self.log_message.emit("INFO", message),
             disk_usage=shutil.disk_usage,
             stat=os.stat,

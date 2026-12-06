@@ -188,6 +188,9 @@ def run_cancellable_capture(
             return result
         except BaseException:
             kill_process_tree(proc, timeout=0.2)
+            if cancel_cb is not None and cancel_cb():
+                # Annulation prioritaire sur un délai ou une erreur survenus en même temps.
+                check_cancelled()
             raise
         finally:
             if on_end is not None:

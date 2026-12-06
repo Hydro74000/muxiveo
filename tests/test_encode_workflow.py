@@ -3154,6 +3154,20 @@ class TestInjectStorageChecks:
         assert any("Estimation espace injection" in msg for _lvl, msg in logs), \
             f"Log d'estimation absent. Logs: {logs}"
 
+    def test_inject_storage_estimate_stops_on_cancellation(self, tmp_path, monkeypatch):
+        """Durée inconnue : la sonde de l'estimation d'espace n'est pas lancée pour un job annulé."""
+        cfg = self._make_inject_config(tmp_path)
+        cfg.duration_s = None
+        wf = _make_workflow()
+        monkeypatch.setattr(
+            "core.workflows.common.chapters.run_cancellable_capture",
+            lambda *_a, **_k: pytest.fail("duration probe launched after cancellation"),
+        )
+        signals = TaskSignals()
+        signals._cancel_event.set()
+        with pytest.raises(TaskCancelledError):
+            wf._ensure_inject_storage_available(cfg, signals=signals)
+
     def test_inject_path_raises_when_storage_is_insufficient(self, tmp_path):
         cfg = self._make_inject_config(tmp_path)
         wf = _make_workflow()

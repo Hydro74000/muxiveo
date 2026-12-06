@@ -39,7 +39,7 @@ class EncodePreparationRunnerCallbacks:
     wants_dynamic_hdr_copy: Callable[[EncodeConfig], bool]
     wants_dovi_profile_normalization: Callable[[EncodeConfig], bool]
     needs_metadata_inject: Callable[[EncodeConfig], bool]
-    ensure_inject_storage_available: Callable[[EncodeConfig], None]
+    ensure_inject_storage_available: Callable[..., None]
     build_encode_plan: Callable[[EncodeConfig], EncodePlan]
     bind_output_hooks: Callable[..., None]
     run_multi_video_pipeline: Callable[..., TaskSignals]
@@ -396,7 +396,7 @@ class EncodePreparationRunner:
                     else "Injection HDR statique: pipeline fichier (codec sans support natif fiable)."
                 ),
             )
-            cb.ensure_inject_storage_available(prepared_config)
+            cb.ensure_inject_storage_available(prepared_config, signals=prep_signals)
         cb.check_cancelled(prep_signals)
 
         if prep_signals is not None:

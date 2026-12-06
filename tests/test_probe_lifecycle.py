@@ -128,3 +128,20 @@ def test_descendant_holding_stdout_cannot_keep_probe_alive(tmp_path: Path, mode:
             from contextlib import suppress
             with suppress(OSError):
                 os.kill(int(pidfile.read_text()), 9)
+
+
+def test_cancellation_wins_over_a_concurrent_timeout(monkeypatch) -> None:
+    """Délai expiré alors que l'annulation est déjà demandée (surveillant pas encore passé) : annulation."""
+    import contextlib
+
+    from core import subprocess_utils
+
+    monkeypatch.setattr(subprocess_utils, "watch_process_cancellation", lambda *_a, **_k: contextlib.nullcontext())
+    cancel = threading.Event()
+    timer = threading.Timer(0.1, cancel.set)
+    timer.start()
+    try:
+        with pytest.raises(ProbeCancelledError):
+            run_probe(SLEEPER, timeout=0.6, cancel_event=cancel)
+    finally:
+        timer.cancel()
