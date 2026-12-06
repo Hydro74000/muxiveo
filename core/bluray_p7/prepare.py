@@ -258,7 +258,7 @@ def _prepare(
             raise PassCheckError(f"Piste {index} ({listed.get('codec_name')}) non prise en charge par la lecture "
                                  f"unique ({name}) ; retirez la piste ou {BASE_ONLY}.")
     require_space(work_dir, min(clip.size_bytes, MAX_PROBE_BYTES) + MARGIN_BYTES, "sondage",
-                      cancelled=cancelled)
+                  cancelled=cancelled)
     probe = probe_head(clip, work_dir, ffmpeg=ffmpeg, ffprobe=ffprobe,
                        needed={index: streams[index] for index in (*layers, *retained)}, program=streams,
                        cancelled=cancelled)
