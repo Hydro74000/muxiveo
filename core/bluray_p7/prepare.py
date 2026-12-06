@@ -144,7 +144,8 @@ def inspect_playlist(source: Path, work_dir: Path, *, ffmpeg: str, ffprobe: str,
     needed = {index: stream for index, stream in streams.items() if _kind(stream) != "other"}
     work_dir.mkdir()
     try:
-        require_space(work_dir, min(clip.size_bytes, MAX_PROBE_BYTES) + MARGIN_BYTES, "sondage")
+        require_space(work_dir, min(clip.size_bytes, MAX_PROBE_BYTES) + MARGIN_BYTES, "sondage",
+                      cancelled=cancelled)
         probe = probe_head(clip, work_dir, ffmpeg=ffmpeg, ffprobe=ffprobe, needed=needed, program=streams,
                            cancelled=cancelled)
     finally:
@@ -256,7 +257,8 @@ def _prepare(
         if kinds[index] == "other" or (index in retained and kinds[index] == "video"):
             raise PassCheckError(f"Piste {index} ({listed.get('codec_name')}) non prise en charge par la lecture "
                                  f"unique ({name}) ; retirez la piste ou {BASE_ONLY}.")
-    require_space(work_dir, min(clip.size_bytes, MAX_PROBE_BYTES) + MARGIN_BYTES, "sondage")
+    require_space(work_dir, min(clip.size_bytes, MAX_PROBE_BYTES) + MARGIN_BYTES, "sondage",
+                      cancelled=cancelled)
     probe = probe_head(clip, work_dir, ffmpeg=ffmpeg, ffprobe=ffprobe,
                        needed={index: streams[index] for index in (*layers, *retained)}, program=streams,
                        cancelled=cancelled)
@@ -343,7 +345,7 @@ def _prepare(
     check_cancel()
     # Conversion : le relevé binaire coexiste avec le texte ; majorant = lignes de longueur minimale.
     require_space(work_dir, (work_dir / "releve.crc").stat().st_size // CRC_LINE_MIN * CRC.itemsize + MARGIN_BYTES,
-                  "relevé de la passe")
+                  "relevé de la passe", cancelled=cancelled)
     headers: dict[int, dict[str, str]] = {}
     crc_paths = convert_framecrc(work_dir / "releve.crc", work_dir, headers=headers, cancelled=cancelled)
     (work_dir / "releve.crc").unlink()

@@ -133,20 +133,24 @@ def check_estimate(work_dir: Path, estimated: SpaceEstimate) -> str | None:
     juste : avertissement rendu, les contrôles de chaque étape trancheront sur les tailles réelles."""
     free = disk_usage(work_dir).free
     if free < estimated.peak * (1 - ESTIMATE_UNCERTAINTY):
-        require_space(work_dir, estimated.peak, "préparation complète", wait=False)
+        raise InsufficientSpace(_shortage("préparation complète", estimated.peak, free))
     if free < estimated.peak:
         return (f"Espace de travail juste pour préparer la vidéo Dolby Vision : environ {estimated.peak / 1024**3:.1f} Gio "
                 f"nécessaires, {free / 1024**3:.1f} Gio libres.")
     return None
 
 
-def require_space(work_dir: Path, needed: int, what: str, *, cancelled: Callable[[], bool] | None = None,
-                  wait: bool = True) -> None:
+def _shortage(what: str, needed: int, free: int) -> str:
+    return (f"Espace de travail insuffisant pour préparer la vidéo Dolby Vision ({what}) : "
+            f"{needed / 1024**3:.1f} Gio nécessaires, {free / 1024**3:.1f} Gio libres.")
+
+
+def require_space(work_dir: Path, needed: int, what: str, *, cancelled: Callable[[], bool] | None = None) -> None:
     """Contrôle juste-à-temps sur le volume du dossier de travail ; l'espace d'un gros fichier tout juste supprimé peut
     mettre quelques secondes à être rendu (btrfs) : attente bornée avant de refuser."""
     from core.runner import TaskCancelledError
 
-    deadline = time.monotonic() + (RELEASE_WAIT_S if wait else 0)
+    deadline = time.monotonic() + RELEASE_WAIT_S
     while (free := disk_usage(work_dir).free) < needed:
         if cancelled is not None and cancelled():
             raise TaskCancelledError()
@@ -154,6 +158,4 @@ def require_space(work_dir: Path, needed: int, what: str, *, cancelled: Callable
             break
         time.sleep(0.5)
     if free < needed:
-        raise InsufficientSpace(
-            f"Espace de travail insuffisant pour préparer la vidéo Dolby Vision ({what}) : "
-            f"{needed / 1024**3:.1f} Gio nécessaires, {free / 1024**3:.1f} Gio libres.")
+        raise InsufficientSpace(_shortage(what, needed, free))
