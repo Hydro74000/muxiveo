@@ -304,7 +304,8 @@ def _prepare(
     pass_start = probe.firsts[pair.base_index] - PASS_LEAD_90K
     plan = PassPlan(pair.base_index, pair.enhancement_index, retained, raw_base, frozenset(flac),
                     probe.probesize, probe.analyzeduration_us, frozenset(pgs_indexes),
-                    {index: lpcm_select(int(probe.streams[index].raw["sample_rate"]), clip.in_90k - pass_start,
+                    {index: lpcm_select(int(probe.streams[index].raw["sample_rate"]),
+                                        probe.firsts[index] - pass_start, clip.in_90k - pass_start,
                                         clip.out_90k - pass_start) for index in flac}, pass_start)
     codecs: dict[int, dict[int, str]] = {}
     for index in retained:

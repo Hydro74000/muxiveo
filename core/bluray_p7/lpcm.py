@@ -159,10 +159,21 @@ def _rescale(value: int, numerator: int, denominator: int) -> int:
     return (product + half) // denominator if product >= 0 else -((-product + half) // denominator)
 
 
-def lpcm_select(rate: int, start_90k: int, end_90k: int) -> str:
-    """Filtre FFmpeg : trames LPCM (une par PES) commencées dans la playlist, avant tout regroupement en blocs FLAC ;
-    bornes dans le repère de la passe."""
-    return f"aselect='gte(pts,{_rescale(start_90k, rate, 90000)})*lt(pts,{_rescale(end_90k, rate, 90000)})'"
+#: Durée d'un PES LPCM Blu-ray (1/200 s) à 90 kHz.
+_PES_90K = 450
+
+
+def lpcm_select(rate: int, first_90k: int, start_90k: int, end_90k: int) -> str:
+    """Filtre FFmpeg : trames LPCM (une par PES) commencées dans la playlist, avant tout regroupement en blocs FLAC.
+
+    Les PES se suivent tous les 1/200 s depuis ``first_90k`` ; le choix est fait ici à 90 kHz, et le seuil placé à
+    mi-chemin du PES précédent : l'arrondi de FFmpeg à la fréquence audio ne peut pas le faire basculer. Instants dans
+    le repère de la passe."""
+    def threshold(bound: int) -> int:
+        rank = -((first_90k - bound) // _PES_90K)  # premier PES commencé à ``bound`` ou après
+        return _rescale(first_90k + rank * _PES_90K - _PES_90K // 2, rate, 90000)
+
+    return f"aselect='gte(pts,{threshold(start_90k)})*lt(pts,{threshold(end_90k)})'"
 
 
 class FlacVerifier:
