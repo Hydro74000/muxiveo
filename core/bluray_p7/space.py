@@ -19,6 +19,8 @@ import numpy as np
 from core.bluray_p7.clip import M2TS_PACKET, EligibleClip
 
 MARGIN_BYTES = 64 * 1024 * 1024
+#: Part de l'estimation initiale en deçà de laquelle un manque n'est pas certain.
+ESTIMATE_UNCERTAINTY = 0.1
 #: Attente de l'espace rendu par les suppressions avant un refus.
 RELEASE_WAIT_S = 30.0
 #: Fenêtres échantillonnées (paquets chacune) : ≈ 96 Mio lus sur un film.
@@ -126,11 +128,30 @@ def estimate(clip: EligibleClip, *, base_pid: int, enhancement_pid: int, retaine
     return SpaceEstimate(base, enhancement, retained, surveys, pgs, steps)
 
 
-def require_space(work_dir: Path, needed: int, what: str) -> None:
+def check_estimate(work_dir: Path, estimated: SpaceEstimate) -> str | None:
+    """Avant la passe : refus si le manque dépasse l'incertitude de l'estimation (échantillonnage et marges) ; place
+    juste : avertissement rendu, les contrôles de chaque étape trancheront sur les tailles réelles."""
+    free = disk_usage(work_dir).free
+    if free < estimated.peak * (1 - ESTIMATE_UNCERTAINTY):
+        require_space(work_dir, estimated.peak, "préparation complète", wait=False)
+    if free < estimated.peak:
+        return (f"Espace de travail juste pour préparer la vidéo Dolby Vision : environ {estimated.peak / 1024**3:.1f} Gio "
+                f"nécessaires, {free / 1024**3:.1f} Gio libres.")
+    return None
+
+
+def require_space(work_dir: Path, needed: int, what: str, *, cancelled: Callable[[], bool] | None = None,
+                  wait: bool = True) -> None:
     """Contrôle juste-à-temps sur le volume du dossier de travail ; l'espace d'un gros fichier tout juste supprimé peut
     mettre quelques secondes à être rendu (btrfs) : attente bornée avant de refuser."""
-    deadline = time.monotonic() + RELEASE_WAIT_S
-    while (free := disk_usage(work_dir).free) < needed and time.monotonic() < deadline:
+    from core.runner import TaskCancelledError
+
+    deadline = time.monotonic() + (RELEASE_WAIT_S if wait else 0)
+    while (free := disk_usage(work_dir).free) < needed:
+        if cancelled is not None and cancelled():
+            raise TaskCancelledError()
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.5)
     if free < needed:
         raise InsufficientSpace(

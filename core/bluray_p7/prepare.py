@@ -32,7 +32,7 @@ from core.bluray_p7.neutralized import (
 )
 from core.bluray_p7.passe import PassPlan, pass_command
 from core.bluray_p7.relay import Diagnostics, RelayCancelled, cancel_event, reader_command, relay
-from core.bluray_p7.space import MARGIN_BYTES, estimate, require_space
+from core.bluray_p7.space import MARGIN_BYTES, check_estimate, estimate, require_space
 from core.bluray_p7.subtitles import PgsPlan, PgsTrack, WrittenSubtitles, leading_blocks, plan_track
 from core.bluray_p7.survey import NULL_PID, StreamSurvey
 from core.matroska.hevc.access_units import HevcStreamCancelled
@@ -298,7 +298,8 @@ def _prepare(
         split_pids={pids[index] for index in retained if probe.streams[index].codec_name == "truehd"},
         filter_pids=set(filtered),
         keep_enhancement=keep_enhancement, cancelled=cancelled)
-    require_space(work_dir, estimate_.peak, "préparation complète")
+    if (tight := check_estimate(work_dir, estimate_)) is not None:
+        note(tight)
 
     # -- passe unique ---------------------------------------------------------------------------------------
     pass_start = probe.firsts[pair.base_index] - PASS_LEAD_90K
@@ -478,7 +479,7 @@ def _prepare(
                                    crc[by_index[index].crc_index])
 
     def space(needed: int, what: str) -> None:
-        require_space(work_dir, needed, what)
+        require_space(work_dir, needed, what, cancelled=cancelled)
 
     verifiers: dict[int, FlacVerifier] = {}
     try:
