@@ -628,3 +628,39 @@ def test_studio_retries_the_failed_cue_role_only(qt_app, tmp_path, monkeypatch):
         while not dialog._shutdown.done.is_set() and time.monotonic() < deadline:
             qt_app.processEvents()
             time.sleep(0.01)
+
+
+def test_studio_retries_missing_cues_for_a_cached_window_and_rearms_the_duration(qt_app, tmp_path, monkeypatch):
+    import time
+
+    import numpy as np
+
+    from core.workflows.remux_models import TrackEntry
+    from core.workflows.subtitle_sync_scan import SubtitleCue, SubtitleSyncScanner
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as mod
+
+    monkeypatch.setattr(mod.SyncStudioDialog, "_load_segment_audio_async", lambda *_a, **_k: None)
+    target = TrackEntry(2, "subtitle", "SRT", "", "fre", "")
+    dialog = mod.SyncStudioDialog(target_entry=target, target_source_path=tmp_path / "t.mkv", target_stream_index=2,
+                                  reference_entry=None, reference_source_path=None, reference_stream_index=None)
+    monkeypatch.undo()  # vrai chargement ensuite
+    calls: list[int] = []
+    monkeypatch.setattr(SubtitleSyncScanner, "extract_cues",
+                        lambda _self, _path, _stream: calls.append(1) or [SubtitleCue(1000, 2000, "Bonjour")])
+    try:
+        dialog._audio_cache[(30000, ())] = (np.array([], dtype=np.float32), [])  # fenêtre déjà en cache
+        dialog._load_segment_audio_async(0, 30.0, None)
+        deadline = time.monotonic() + 10
+        while not dialog._tgt_cues and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)
+        assert calls == [1] and dialog._tgt_cues  # répliques retentées malgré le cache audio
+        dialog._duration_requested = True
+        dialog._on_duration_ready(0.0)  # durée inconnue (ouverture refusée, délai…) : demande réarmée
+        assert dialog._duration_requested is False
+    finally:
+        dialog.close()
+        deadline = time.monotonic() + 5
+        while not dialog._shutdown.done.is_set() and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)

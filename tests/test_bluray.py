@@ -1022,3 +1022,58 @@ def test_disc_files_cover_the_effective_playlist_clips(tmp_path: Path) -> None:
     main.write_bytes(b"MPLS0200")  # principale illisible : libbluray lit la copie, qui vise un autre clip
     files = set(playlist_disc_files(main))
     assert root / "BDMV" / "STREAM" / "00007.m2ts" in files
+
+
+def test_disc_tree_follows_nested_links_without_looping(tmp_path: Path) -> None:
+    from core.bluray import disc_tree_of, disc_write_conflict
+
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    first, second = tmp_path / "ext1", tmp_path / "ext2"
+    second.mkdir()
+    (first / "PLAYLIST").parent.mkdir()
+    (first / "PLAYLIST").symlink_to(second, target_is_directory=True)  # lien dans un dossier lié
+    (first / "boucle").symlink_to(root / "BDMV", target_is_directory=True)  # cycle
+    (root / "BDMV" / "BACKUP").symlink_to(first, target_is_directory=True)
+    places = disc_tree_of(playlist)
+    assert first.resolve() in places and second.resolve() in places
+    assert disc_write_conflict(second / "00099.mpls", [playlist]) is not None
+    assert disc_write_conflict(tmp_path / "calibration.json", [playlist]) is None
+
+
+def test_bluray_opening_failure_other_than_short_titles_is_retried(tmp_path: Path, monkeypatch) -> None:
+    import core.subprocess_utils as subprocess_utils
+    from core.bluray import require_bluray_opens
+
+    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 600.0)])
+    answers = [(1, "bluray: clip 00001.m2ts manquant\n"), (0, "")]
+    calls: list[int] = []
+
+    def fake_probe(command, **_kwargs):
+        code, stderr = answers[len(calls)]
+        calls.append(code)
+        return subprocess.CompletedProcess(command, code, "{}", stderr)
+
+    monkeypatch.setattr(subprocess_utils, "run_probe", fake_probe)
+    with pytest.raises(ValueError, match="manquant"):
+        require_bluray_opens("ffprobe", playlist)
+    require_bluray_opens("ffprobe", playlist)  # clip remis en place : sondé de nouveau, jamais un refus mémorisé
+    assert calls == [1, 0]
+
+
+def test_unreadable_main_playlist_falls_back_to_its_backup(tmp_path: Path) -> None:
+    import os
+
+    from core.bluray import effective_playlist, playlist_disc_files
+
+    root, main = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00012.mpls"
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(_mpls_bytes([("00007", 10.0)]))
+    main.chmod(0)
+    try:
+        if os.access(main, os.R_OK):
+            pytest.skip("droits ignorés (exécution en administrateur)")
+        assert effective_playlist(main) == backup
+        assert root / "BDMV" / "STREAM" / "00007.m2ts" in set(playlist_disc_files(main))
+    finally:
+        main.chmod(0o644)

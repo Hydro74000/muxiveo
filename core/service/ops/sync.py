@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from core.bluray import (
-    analysis_probe_args, analysis_title, disc_tree_of, playlist_disc_files, require_bluray_opens,
+    analysis_probe_args, analysis_title, disc_write_conflict, playlist_disc_files, require_bluray_opens,
 )
 from core.jobs.constants import EXIT_EXISTS
 from core.jobs.errors import JobError
@@ -121,16 +120,9 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     guard = guard_for(ctx, sources=(request.ref, request.target,
                                     *playlist_disc_files(request.ref), *playlist_disc_files(request.target)))
     if request.output_json is not None:
-        output = Path(request.output_json)
-        # Chemin tel qu'écrit (un sous-dossier de BDMV lié ailleurs reste dans BDMV), entrée que le remplacement
-        # modifiera (parent résolu + dernier composant : un lien posé dans BDMV est remplacé, pas sa cible) et
-        # cible résolue ; arborescences prises telles quelles et résolues.
-        places = {Path(os.path.abspath(output)), output.parent.resolve() / output.name, output.resolve()}
-        for tree in (*disc_tree_of(request.ref), *disc_tree_of(request.target)):
-            roots = {Path(os.path.abspath(tree)), tree.resolve()}
-            if any(place.is_relative_to(root) for place in places for root in roots):
-                raise SidecarConflictError(f"calibration écrite : {request.output_json} désigne un fichier du disque "
-                                           f"Blu-ray ({tree}) ; rien n'a été écrit.")
+        conflict = disc_write_conflict(request.output_json, (request.ref, request.target))
+        if conflict is not None:
+            raise SidecarConflictError(f"calibration écrite : {conflict}")
     if request.output_json is not None:
         guard.claim(request.output_json, "calibration écrite")
     ffprobe, ffmpeg = ctx.tool("ffprobe"), ctx.tool("ffmpeg")
@@ -260,6 +252,10 @@ def sync_waveform(request: WaveformRequest, ctx: ExecutionContext) -> WaveformRe
     from core.subprocess_utils import ProbeCancelledError
     from core.workflows.sync_waveform import WaveformError, track_peaks
 
+    try:
+        require_bluray_opens(ctx.tool("ffprobe"), request.source, cancel_event=ctx.cancel.event)
+    except ValueError as exc:
+        raise JobError(f"Forme d'onde impossible : {exc}", 6) from exc
     try:
         peaks = track_peaks(ctx.tool("ffmpeg"), request.source, request.stream, start_s=request.start_s,
                             duration_s=request.duration_s, resolution_ms=request.resolution_ms,

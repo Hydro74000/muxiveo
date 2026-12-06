@@ -17,7 +17,7 @@ from core.service.errors import ApiError, ErrorCode
 from core.service.models import Model, field
 from core.service.operations import operation
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, invert_calibration
-from core.sidecar_output import SidecarGuard, guard_for
+from core.sidecar_output import SidecarConflictError, SidecarGuard, guard_for
 
 
 @dataclass(frozen=True)
@@ -77,8 +77,14 @@ def _result(calibration: SyncCalibration, written: Path | None = None) -> Calibr
 def _guard(ctx: ExecutionContext, output: Path | None, media: tuple[Path, ...] = ()) -> SidecarGuard:
     """Calibration écrite réservée avant toute analyse : jamais sur un média sondé ni sur le document de la
     requête ; la calibration éditée elle-même reste remplaçable (``force``)."""
-    guard = guard_for(ctx, sources=media)
+    from core.bluray import disc_write_conflict, playlist_disc_files
+
+    # Playlist Blu-ray sondée : tous les fichiers du disque qu'elle fait lire sont des sources (clips compris).
+    guard = guard_for(ctx, sources=(*media, *(item for source in media for item in playlist_disc_files(source))))
     if output is not None:
+        conflict = disc_write_conflict(output, media)
+        if conflict is not None:
+            raise SidecarConflictError(f"calibration écrite : {conflict}")
         guard.claim(output, "calibration écrite")
     return guard
 

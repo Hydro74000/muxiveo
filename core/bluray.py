@@ -336,8 +336,9 @@ def require_bluray_opens(ffprobe: str, path: Path | str, *, cancel_event=None) -
         elif "0 usable playlists" in stderr:
             _OPENS[key] = SHORT_TITLES_DISC
         else:
+            # Échec d'une autre nature (clip absent, droits…) : jamais mémorisé, retenté au prochain appel.
             last = next((line for line in reversed(stderr.splitlines()) if line.strip()), "")
-            _OPENS[key] = f"FFprobe n'ouvre pas la playlist Blu-ray : {last}"
+            raise ValueError(f"FFprobe n'ouvre pas la playlist Blu-ray : {last}")
     reason = _OPENS[key]
     if reason is not None:
         raise ValueError(reason)
@@ -424,27 +425,59 @@ def _mpls_parses_like_libbluray(path: Path) -> bool:
             position = sub_end
         mark_count = int.from_bytes(data[marks + 4:marks + 6], "big")
         return marks + 6 + 14 * mark_count <= marks_end
-    except (ValueError, IndexError):
+    except (OSError, ValueError, IndexError):  # illisible (droits…) : libbluray passe aussi à la copie
         return False
 
 
 def disc_tree_of(path: Path | str) -> list[Path]:
-    """Répertoires du disque d'une playlist, jamais destinations d'une écriture : ``BDMV`` (toutes les MPLS, CLPI,
-    clips et sauvegardes que libbluray inventorie ou ouvre), ``CERTIFICATE``, et la cible de tout sous-dossier lié
-    qu'ils contiennent (``BDMV/PLAYLIST`` posé ailleurs reste protégé). ``[]`` pour un fichier ordinaire."""
+    """Emplacements du disque d'une playlist, jamais destinations d'une écriture : ``BDMV`` (toutes les MPLS, CLPI,
+    clips et sauvegardes que libbluray inventorie ou ouvre), ``CERTIFICATE``, la cible de tout dossier lié qu'ils
+    contiennent — liens imbriqués suivis, cycles écartés — et la cible de tout fichier lié. ``[]`` pour un fichier
+    ordinaire."""
     path = Path(path)
     root = find_disc_root(path) if is_bluray_playlist(path) else None
     if root is None:
         return []
-    trees = [root / "BDMV", root / "CERTIFICATE"]
-    linked: list[Path] = []
-    for tree in trees:
-        for folder, directories, _files in os.walk(tree):
+    places: list[Path] = [root / "BDMV", root / "CERTIFICATE"]
+    pending = list(places)
+    visited: set[Path] = set()
+    while pending:
+        folder = pending.pop()
+        try:
+            real = folder.resolve()
+        except OSError:
+            continue
+        if real in visited:
+            continue
+        visited.add(real)
+        for current, directories, files in os.walk(folder):
             for name in directories:
-                entry = Path(folder) / name
+                entry = Path(current) / name
                 if entry.is_symlink():
-                    linked.append(entry.resolve())
-    return trees + linked
+                    target = entry.resolve()
+                    places.append(target)
+                    pending.append(target)
+            for name in files:
+                entry = Path(current) / name
+                if entry.is_symlink():
+                    places.append(entry.resolve())
+    return list(dict.fromkeys(places))
+
+
+def disc_write_conflict(output: Path | str, sources) -> str | None:
+    """Motif de refus si ``output`` désigne un emplacement d'un disque Blu-ray lu (``disc_tree_of``) : chemin tel
+    qu'écrit, entrée que le remplacement modifiera (parent résolu + dernier composant) et cible résolue ; ``None``
+    sinon."""
+    output = Path(output)
+    places = {Path(os.path.abspath(output)), output.parent.resolve() / output.name, output.resolve()}
+    for source in sources:
+        if source is None:
+            continue
+        for tree in disc_tree_of(source):
+            roots = {Path(os.path.abspath(tree)), tree.resolve()}
+            if any(place == root or place.is_relative_to(root) for place in places for root in roots):
+                return f"{output} désigne un fichier du disque Blu-ray ({tree}) ; rien n'a été écrit."
+    return None
 
 
 def _declared_play_items(path: Path) -> int:
@@ -483,7 +516,14 @@ def playlist_disc_files(path: Path | str) -> list[Path]:
         effective = effective_playlist(path)
     except ValueError:
         effective = path
-    titles = [title for title in (title_for_playlist(path), title_for_playlist(effective)) if title is not None]
+    titles = []
+    for candidate in (path, effective):
+        try:
+            title = title_for_playlist(candidate)
+        except OSError:  # illisible : protégée par son chemin, ses clips par la copie effective
+            title = None
+        if title is not None:
+            titles.append(title)
     files: list[Path] = [path]
     for title in titles:  # MPLS demandée et MPLS que libbluray ouvre : clips de l'une et de l'autre
         bdmv = title.disc_root / "BDMV"

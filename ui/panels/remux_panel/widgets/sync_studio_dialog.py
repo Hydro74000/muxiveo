@@ -1104,6 +1104,7 @@ class SyncStudioDialog(QDialog):
         self.timeline.setEnabled(self._duration_ms > 0)
         if not self._duration_ms:
             self.timeline_label.setText(translate_text("Durée indisponible"))
+            self._duration_requested = False  # retentée au prochain chargement (échec transitoire)
         self._update_timeline(self._current_start_s * 1000)
 
     def _update_timeline(self, position_ms: float) -> None:
@@ -1469,10 +1470,16 @@ class SyncStudioDialog(QDialog):
         target_ranges = () if self.target_entry.is_subtitle else self._target_ranges(start_s)
         key = (round(start_s * 1000.0), target_ranges)
         self._window_key = key
+        reference_is_sub = self.reference_entry is not None and self.reference_entry.is_subtitle
+        cues_missing = ((reference_is_sub and not self._ref_cues)
+                        or (self.target_entry.is_subtitle and not self._tgt_cues))
+        cues_only = False
         if key in self._audio_cache:
             ref_samples, tgt_chunks = self._audio_cache[key]
             self._apply_audio_to_waveform(idx, ref_samples, tgt_chunks, start_s, cut_ms)
-            return
+            if not cues_missing:
+                return
+            cues_only = True  # fenêtre en cache : seules les répliques encore manquantes sont retentées
 
         is_sub = self.target_entry.is_subtitle
         loading_msg = (
@@ -1480,11 +1487,14 @@ class SyncStudioDialog(QDialog):
             if is_sub
             else translate_text("Extraction audio du segment {idx}…", idx=idx + 1)
         )
-        self.waveform.set_loading(loading_msg)
-        read_duration = not self._duration_requested and self.target_source_path.is_file()
-        self._duration_requested = True
+        if not cues_only:
+            self.waveform.set_loading(loading_msg)
+        read_duration = not cues_only and not self._duration_requested and self.target_source_path.is_file()
+        if read_duration:
+            self._duration_requested = True  # réarmé par `_on_duration_ready` si la durée reste inconnue
 
         def _worker() -> None:
+            duration_sent = False
             try:
                 # Playlist Blu-ray non analysable : motif affiché (« Aperçu non disponible : … »).
                 for source in (self.target_source_path, self.reference_source_path):
@@ -1532,10 +1542,13 @@ class SyncStudioDialog(QDialog):
                         self._cues_unavailable.emit("\n".join(cue_errors))
                     if not self._closing:
                         self._subtitles_ready.emit(new_ref_cues, new_tgt_cues)
+                if cues_only:
+                    return
 
                 # Échantillons audio
                 scanner = AudioSyncScanner(self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event)
                 if read_duration:
+                    duration_sent = True
                     try:
                         duration = scanner.duration(AudioSyncTrack(self.target_source_path, self.target_stream_index))
                         if not self._closing:
@@ -1561,6 +1574,8 @@ class SyncStudioDialog(QDialog):
                     self._segment_audio_ready.emit(key, ref_samples, tgt_chunks, start_s, cut_ms)
             except Exception as exc:
                 if not self._closing:
+                    if read_duration and not duration_sent:
+                        self._duration_ready.emit(0.0)  # durée non lue (ouverture refusée…) : demande réarmée
                     self._waveform_loading.emit(translate_text("Aperçu non disponible : {error}", error=exc))
 
         self._executor.submit(_worker)
@@ -1641,6 +1656,9 @@ class SyncStudioDialog(QDialog):
         def _worker() -> None:
             try:
                 from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+                for source in (self.reference_source_path or self.target_source_path, self.target_source_path):
+                    analysis_title(source)
+                    require_bluray_opens(self.ffprobe_bin, source, cancel_event=self._cancel_event)
                 scanner = SubtitleSyncScanner(self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event)
                 is_ref_sub = self.reference_entry is not None and self.reference_entry.is_subtitle
                 ref_src = self.reference_source_path or self.target_source_path
@@ -1805,6 +1823,8 @@ class SyncStudioDialog(QDialog):
             try:
                 out_path = Path(self._temp_dir.name) / f"{uuid.uuid4().hex}.wav"
                 scanner = AudioSyncScanner(self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event)
+                for source in (self.reference_source_path or self.target_source_path, self.target_source_path):
+                    require_bluray_opens(self.ffprobe_bin, source, cancel_event=self._cancel_event)
 
                 if is_sub:
                     # Pour les sous-titres, extraire l'audio de référence à écouter

@@ -119,3 +119,20 @@ def test_waveform_peaks(monkeypatch):
                                                   "resolution_ms": 10}, _ctx())
     assert result.peaks == (0.8, 0.8) and seen[0][seen[0].index("-map") + 1] == "0:3"
     assert sync_waveform.stream_map("a:1") == "0:a:1" and sync_waveform.stream_map("0:a:2") == "0:a:2"
+
+
+@pytest.mark.parametrize("target", ["BDMV/STREAM/00001.m2ts", "BDMV/CLIPINF/00001.clpi", "BDMV/new.json"])
+def test_resolve_cadence_never_writes_over_the_analysed_disc(tmp_path, target):
+    from tests.test_bluray import _make_bluray_tree
+
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    (root / "BDMV" / "CLIPINF").mkdir(exist_ok=True)
+    (root / "BDMV" / "CLIPINF" / "00001.clpi").write_bytes(b"HDMV0200")
+    destination = root / target
+    before = destination.read_bytes() if destination.exists() else None
+    with pytest.raises(JobError, match="désigne"):
+        call(CATALOG, "calibration.edit", {
+            "calibration": {"value": SyncCalibration.linear(0).to_dict()}, "output": str(destination),
+            "force": True, "resolve_cadence": [{"path": str(playlist), "stream": 1},
+                                               {"path": str(tmp_path / "t.mkv"), "stream": 1}]}, _ctx())
+    assert (destination.read_bytes() if destination.exists() else None) == before
