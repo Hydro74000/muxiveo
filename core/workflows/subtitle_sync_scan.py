@@ -350,7 +350,7 @@ class SubtitleSyncScanner:
             # Référence audio vs cible sous-titres
             _log(f"Extraction audio de référence ({reference_source.name} #{reference_stream_index})…")
             from core.workflows.audio_sync_scan import AudioSyncScanner
-            audio_scanner = AudioSyncScanner(self.ffmpeg, self.ffprobe)
+            audio_scanner = AudioSyncScanner(self.ffmpeg, self.ffprobe, cancel_event=self.cancel_event)
             from core.workflows.audio_sync import AudioSyncTrack
             ref_track = AudioSyncTrack(reference_source, reference_stream_index)
             # Analyser les premières minutes (ou fenêtres significatives)

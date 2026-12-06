@@ -60,10 +60,11 @@ def test_real_playlist_analysis_reads_what_the_playlist_presents() -> None:
     assert detect_stream_kind("ffprobe", playlist, audio, default="subtitle") == "audio"
 
 
-@pytest.mark.parametrize("subtitle_target", [False, True])
-def test_real_playlist_sync_studio_listen_is_not_silent(qt_app, monkeypatch, subtitle_target) -> None:
+@pytest.mark.parametrize(("subtitle_target", "start_s"), [(False, 600.0), (True, 600.0), (False, -60.0)])
+def test_real_playlist_sync_studio_listen_is_not_silent(qt_app, monkeypatch, subtitle_target, start_s) -> None:
     """Écoute du Synchro Studio sur la playlist : extrait recalé (audio) ou référence (sous-titres), signal présent
-    à l'instant demandé (origine du M2TS non nulle : jamais un extrait muet)."""
+    à l'instant demandé (origine du M2TS non nulle : jamais un extrait muet) ; ``start_s`` négatif : compté depuis
+    la fin du titre (recherche en entrée, sous le délai de 30 s du Studio), extrait = clip décalé de 300 ms."""
     import time
 
     from core.workflows.remux_models import TrackEntry
@@ -86,8 +87,9 @@ def test_real_playlist_sync_studio_listen_is_not_silent(qt_app, monkeypatch, sub
     else:
         editor = SyncStudioDialog(TrackEntry(audio, "audio", "DTS", "", "eng", ""), playlist, audio, None, None, None,
                                   SyncCalibration((SyncSegment(0, 300),)), embedded=True, crossfade_ms=0)
+    start = start_s if start_s >= 0 else title.duration_s + start_s
     try:
-        editor._current_start_s = 600.0
+        editor._current_start_s = start
         editor._toggle_listen()
         deadline = time.monotonic() + 120
         while not previews and not errors and time.monotonic() < deadline:
@@ -97,6 +99,19 @@ def test_real_playlist_sync_studio_listen_is_not_silent(qt_app, monkeypatch, sub
         samples = subprocess.run(["ffmpeg", "-v", "error", "-i", previews[0], "-t", "5", "-ac", "1", "-f", "s16le", "-"],
                                  check=True, capture_output=True, timeout=30).stdout
         assert np.abs(np.frombuffer(samples, dtype="<i2")).mean() > 50
+        if not subtitle_target:
+            # Décalage de +300 ms : l'extrait à `start` est la source à `start − 0,3 s`.
+            clip = title.segments[0].path
+            preview = subprocess.run(["ffmpeg", "-v", "error", "-i", previews[0], "-t", "4", "-ac", "1", "-ar", "8000",
+                                      "-f", "s16le", "-"], check=True, capture_output=True, timeout=30).stdout
+            direct = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start - 0.3:.3f}", "-i", str(clip), "-map",
+                                     f"0:{audio}", "-t", "4", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+                                    check=True, capture_output=True, timeout=120).stdout
+            a = np.frombuffer(preview, dtype="<i2").astype(float)
+            b = np.frombuffer(direct, dtype="<i2").astype(float)
+            size = min(len(a), len(b))
+            corr = np.correlate(a[:size] - a[:size].mean(), b[:size] - b[:size].mean(), "full")
+            assert abs(int(np.argmax(corr)) - (size - 1)) <= 16  # 2 ms à 8 kHz
     finally:
         editor.close()
         deadline = time.monotonic() + 5

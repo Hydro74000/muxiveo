@@ -296,9 +296,21 @@ def analysis_title(path: Path | str) -> BluRayTitle | None:
     title = title_for_playlist(path)
     if title is None or not title.segments:
         raise ValueError(f"Playlist Blu-ray invalide : {path}")
-    if len(title.segments) != 1:
+    if len(title.segments) != 1 or _declared_play_items(path) != 1:
         raise ValueError(UNSUPPORTED_ANALYSIS_PLAYLIST)
+    segment = title.segments[0]
+    if not segment.out_time_s > segment.in_time_s:
+        raise ValueError(f"Playlist Blu-ray invalide : {path}")
     return title
+
+
+def _declared_play_items(path: Path) -> int:
+    """Nombre de PlayItems déclaré dans l'en-tête de la MPLS (et non ceux que le parseur a pu lire)."""
+    data = path.read_bytes()
+    start = int.from_bytes(data[8:12], "big") if len(data) >= 12 else 0
+    if data[:4] != b"MPLS" or start <= 0 or start + 8 > len(data):
+        return 0
+    return int.from_bytes(data[start + 6:start + 8], "big")
 
 
 def analysis_input_args(path: Path | str) -> list[str]:
@@ -317,11 +329,20 @@ def analysis_probe_args(path: Path | str) -> list[str]:
     return ["-playlist", str(title.playlist_id), "-i", f"bluray:{title.disc_root}"]
 
 
-def playlist_clips(path: Path | str) -> list[Path]:
-    """Clips (``.m2ts``) lus par une playlist, à protéger comme sources ; ``[]`` pour un fichier ordinaire."""
+def playlist_disc_files(path: Path | str) -> list[Path]:
+    """Fichiers du disque lus pour ouvrir une playlist par ``bluray:``, à protéger comme sources : MPLS, CLPI et
+    clips de ses segments, ``index.bdmv``, ``MovieObject.bdmv``, et leurs copies ``BACKUP`` (libbluray s'y replie).
+    ``[]`` pour un fichier ordinaire."""
     path = Path(path)
     title = title_for_playlist(path) if is_bluray_playlist(path) else None
-    return [segment.path for segment in title.segments] if title is not None else []
+    if title is None:
+        return []
+    bdmv = title.disc_root / "BDMV"
+    files = [bdmv / "PLAYLIST" / title.playlist_path.name, bdmv / "index.bdmv", bdmv / "MovieObject.bdmv"]
+    for segment in title.segments:
+        files += [segment.path, bdmv / "CLIPINF" / f"{segment.clip_id}.clpi"]
+    backups = [bdmv / "BACKUP" / item.relative_to(bdmv) for item in files if "STREAM" not in item.parts]
+    return list(dict.fromkeys([path, *files, *backups]))
 
 
 def validate_bluray_source(path: Path | str) -> list[str]:

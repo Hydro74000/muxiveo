@@ -689,21 +689,21 @@ def test_main_window_global_drop_collects_bluray_playlist_not_raw_segments(tmp_p
 
 def test_analysis_inputs_open_a_single_playitem_playlist_through_libbluray(tmp_path: Path) -> None:
     from core.bluray import (
-        UNSUPPORTED_ANALYSIS_PLAYLIST, analysis_input_args, analysis_probe_args, analysis_title, playlist_clips,
+        UNSUPPORTED_ANALYSIS_PLAYLIST, analysis_input_args, analysis_probe_args, analysis_title, playlist_disc_files,
     )
 
     root, single = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
     expected = ["-playlist", "12", "-i", f"bluray:{root}"]
     assert analysis_title(single).duration_s == pytest.approx(10.0)
     assert analysis_input_args(single) == expected and analysis_probe_args(single) == expected
-    assert playlist_clips(single) == [root / "BDMV" / "STREAM" / "00001.m2ts"]
+    assert root / "BDMV" / "STREAM" / "00001.m2ts" in playlist_disc_files(single)
     multi = _write_playlist(root, playlist_id=13, items=[("00001", 10.0), ("00001", 5.0)])
     with pytest.raises(ValueError, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
         analysis_input_args(multi)
     ordinary = tmp_path / "film.mkv"
     assert analysis_title(ordinary) is None
     assert analysis_input_args(ordinary) == ["-i", str(ordinary)] and analysis_probe_args(ordinary) == [str(ordinary)]
-    assert playlist_clips(ordinary) == []
+    assert playlist_disc_files(ordinary) == []
 
 
 def test_sync_analyses_open_the_playlist_through_libbluray(tmp_path: Path, monkeypatch) -> None:
@@ -809,3 +809,87 @@ def test_detect_stream_kind_keeps_the_selector_case_and_only_shortcuts_type_pref
     assert sync_ops.detect_stream_kind("ffprobe", movie, "0:s:1", default="audio") == "subtitle"
     assert sync_ops.detect_stream_kind("ffprobe", movie, "V:0", default="audio") == "video"
     assert len(seen) == 1
+
+
+def test_playlist_disc_files_cover_everything_libbluray_reads(tmp_path: Path) -> None:
+    from core.bluray import playlist_disc_files
+
+    root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    bdmv = root / "BDMV"
+    files = set(playlist_disc_files(playlist))
+    for expected in (playlist, bdmv / "index.bdmv", bdmv / "MovieObject.bdmv", bdmv / "CLIPINF" / "00001.clpi",
+                     bdmv / "STREAM" / "00001.m2ts", bdmv / "BACKUP" / "PLAYLIST" / "00012.mpls",
+                     bdmv / "BACKUP" / "CLIPINF" / "00001.clpi", bdmv / "BACKUP" / "index.bdmv"):
+        assert expected in files, expected
+    backup = bdmv / "BACKUP" / "PLAYLIST" / "00012.mpls"
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(playlist.read_bytes())
+    assert playlist in set(playlist_disc_files(backup))  # requête par la copie BACKUP : la MPLS principale aussi
+
+
+def test_analysis_title_counts_the_declared_playitems(tmp_path: Path) -> None:
+    from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST, analysis_title
+
+    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
+    data = bytearray(playlist.read_bytes())
+    start = int.from_bytes(data[8:12], "big")
+    data[start + 6:start + 8] = (2).to_bytes(2, "big")  # deux PlayItems déclarés, un seul lisible
+    playlist.write_bytes(bytes(data))
+    with pytest.raises(ValueError, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
+        analysis_title(playlist)
+
+
+def test_subtitle_scan_against_reference_audio_passes_its_cancel_token(tmp_path: Path, monkeypatch) -> None:
+    import threading
+
+    from core.workflows import audio_sync_scan
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+
+    seen: dict = {}
+
+    class _Scanner:
+        def __init__(self, *_args, **kwargs):
+            seen.update(kwargs)
+            raise RuntimeError("arrêt après construction")
+
+    monkeypatch.setattr(audio_sync_scan, "AudioSyncScanner", _Scanner)
+    token = threading.Event()
+    srt = tmp_path / "t.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nBonjour\n", encoding="utf-8")
+    scanner = SubtitleSyncScanner(cancel_event=token)
+    with pytest.raises(RuntimeError, match="arrêt après construction"):
+        scanner.scan(tmp_path / "ref.mkv", 1, srt, 0, is_ref_sub=False)
+    assert seen.get("cancel_event") is token
+
+
+@pytest.mark.parametrize(("segments", "cadence", "start_s"), [
+    (((0, 300),), None, 600.0),
+    (((0, 300), (1_000_000, -200)), None, 1200.0),
+    (((0, 300), (1_000_000, -200)), None, 1000.2),   # fenêtre juste avant une jonction à saut négatif
+    (((0, 0),), (25.0, 24000 / 1001), 7600.0),        # conversion de cadence
+])
+def test_listen_excerpt_places_every_target_instant_like_the_full_calibration(segments, cadence, start_s) -> None:
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import _listen_excerpt
+
+    mismatch = detect_cadence_from_metadata(*cadence) if cadence else None
+    calibration = SyncCalibration(tuple(SyncSegment(a, b) for a, b in segments), cadence_mismatch=mismatch)
+    excerpt = _listen_excerpt(calibration, start_s)
+    assert excerpt is not None
+    rebased, input_seek, output_seek = excerpt
+    origin_ms = start_s * 1000.0 - output_seek * 1000.0
+    assert 0.0 <= output_seek <= 6.0
+    for step in range(0, 20_000, 250):  # instants de la cible lus par l'extrait
+        donor = input_seek * 1000.0 + step
+        assert rebased.output_time_ms(step) == pytest.approx(calibration.output_time_ms(donor) - origin_ms, abs=1e-6)
+
+
+def test_listen_excerpt_falls_back_near_the_start_or_in_a_silent_gap() -> None:
+    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import _listen_excerpt
+
+    assert _listen_excerpt(SyncCalibration((SyncSegment(0, 300),)), 2.0) is None
+    # Saut positif de 10 s à 100 s : la fenêtre à 100,5 s s'ouvre dans le silence inséré.
+    gap = SyncCalibration((SyncSegment(0, 0), SyncSegment(100_000, 10_000)))
+    assert _listen_excerpt(gap, 100.5) is None

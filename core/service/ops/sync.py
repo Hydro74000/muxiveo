@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from core.bluray import analysis_probe_args, analysis_title, playlist_clips
+from core.bluray import analysis_probe_args, analysis_title, playlist_disc_files
 from core.jobs.constants import EXIT_EXISTS
 from core.jobs.errors import JobError
 from core.jobs.options import call_supported
@@ -112,10 +112,10 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
             analysis_title(source)
         except ValueError as exc:
             raise AudioSyncError(str(exc)) from exc
-    # Calibration réservée avant l'analyse : jamais sur la référence, la cible (clips d'une playlist compris) ni le
-    # document de la requête.
+    # Calibration réservée avant l'analyse : jamais sur la référence, la cible (fichiers du disque d'une playlist
+    # compris : MPLS, CLPI, clips, index, copies BACKUP) ni le document de la requête.
     guard = guard_for(ctx, sources=(request.ref, request.target,
-                                    *playlist_clips(request.ref), *playlist_clips(request.target)))
+                                    *playlist_disc_files(request.ref), *playlist_disc_files(request.target)))
     if request.output_json is not None:
         guard.claim(request.output_json, "calibration écrite")
     ffprobe, ffmpeg = ctx.tool("ffprobe"), ctx.tool("ffmpeg")

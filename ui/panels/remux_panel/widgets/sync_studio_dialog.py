@@ -108,6 +108,38 @@ def _pitch_method(calibration: SyncCalibration) -> str | None:
     return selected if selected in ("asetrate", "atempo") else None
 
 
+def _listen_excerpt(calibration: SyncCalibration, start_s: float) -> tuple[SyncCalibration, float, float] | None:
+    """Écoute recalée lue à partir d'une recherche en entrée : ``(calibration de l'extrait, recherche d'entrée,
+    recherche de sortie)`` en secondes, ``None`` → décodage depuis le début.
+
+    Le graphe de calibration rebase chaque segment (``asetpts=PTS-STARTPTS``) puis concatène : il ne place juste
+    que depuis le début de la source. L'extrait part donc de ``S`` (premier instant de la cible joué dans la fenêtre,
+    moins 5 s, jamais avant le début effectivement joué de son segment ``k``), avec une calibration réexprimée
+    depuis ``S`` : segment ``k`` à 0 sans décalage, suivants rebasés, décalages relatifs à celui de ``k``. Sortie de
+    l'extrait = sortie d'origine − ``T0`` (``T0`` : instant de sortie de ``S``). Fenêtre ouverte dans un silence entre
+    deux segments, ou recherche trop proche du début : ``None``.
+    """
+    from dataclasses import replace as replace_calibration
+
+    window_ms = start_s * 1000.0
+    ranges = [item for item in calibration.output_ranges() if item[1] > window_ms]
+    if not ranges:
+        return None
+    begin, _stop, index = ranges[0]
+    if begin > window_ms:
+        return None
+    ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
+    segment = calibration.segments[index]
+    played_from = (begin - segment.shift_ms) / ratio  # début effectivement joué du segment (temps source)
+    seek_ms = max(played_from, calibration.donor_time_ms(window_ms) - 5000.0, 0.0)
+    if seek_ms < 1000.0:
+        return None
+    origin_ms = seek_ms * ratio + segment.shift_ms
+    segments = (SyncSegment(0.0, 0.0), *(SyncSegment(later.start_ms - seek_ms, later.shift_ms - segment.shift_ms)
+                                         for later in calibration.segments[index + 1:]))
+    return replace_calibration(calibration, segments=segments), seek_ms / 1000.0, (window_ms - origin_ms) / 1000.0
+
+
 class SyncStudioDialog(QDialog):
     """Éditeur d'inspection et d'ajustement acoustique partagé par Remux et Hybrid."""
 
@@ -1704,25 +1736,29 @@ class SyncStudioDialog(QDialog):
                     ]
                 else:
                     from core.workflows.common.sync_rewrite import SYNC_AUDIO_ORIGIN_FILTER
-                    graph = audio_filter(calibration, crossfade_ms=self.crossfade_ms).replace(
+                    excerpt = _listen_excerpt(calibration, start_s)
+                    excerpt_calibration, input_seek, output_seek = (
+                        excerpt if excerpt is not None else (calibration, 0.0, max(0.0, start_s)))
+                    graph = audio_filter(excerpt_calibration, crossfade_ms=self.crossfade_ms).replace(
                         "[0:a:0]", f"[0:{self.target_stream_index}]{SYNC_AUDIO_ORIGIN_FILTER},"
                     )
+                    # Extrait : recherche en entrée, horodatages rebasés à son début (fin de titre UHD : 46 s en
+                    # décodant depuis le début, au-delà du délai). Sinon origine du conteneur ramenée à 0 : le filtre
+                    # d'origine comblerait de silence tout ce qui précède le départ de la source (M2TS à 600 s).
+                    timeline = (["-ss", f"{input_seek:.3f}"] if excerpt is not None else ["-copyts", "-start_at_zero"])
                     cmd = [
                         self.ffmpeg_bin,
                         "-nostdin",
                         "-v",
                         "error",
-                        "-copyts",
-                        # Origine du conteneur ramenée à 0 : sinon le filtre d'origine comble de silence tout ce qui
-                        # précède le départ de la source (M2TS à 600 s : extrait entièrement muet).
-                        "-start_at_zero",
+                        *timeline,
                         *analysis_input_args(self.target_source_path),
                         "-filter_complex",
                         graph,
                         "-map",
                         "[out]",
                         "-ss",
-                        str(max(0.0, start_s)),
+                        f"{output_seek:.3f}",
                         "-t",
                         "15",
                         "-ac",

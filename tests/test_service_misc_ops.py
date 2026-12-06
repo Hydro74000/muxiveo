@@ -150,19 +150,26 @@ def test_sync_scan_refuses_an_unsupported_bluray_playlist_before_any_probe(tmp_p
         call(CATALOG, "sync.scan", {"ref": str(playlist), "target": str(tmp_path / "t.mkv")}, ctx)
 
 
-def test_sync_scan_never_writes_its_calibration_over_a_clip_of_the_playlist(tmp_path):
+@pytest.mark.parametrize("target", ["BDMV/STREAM/00001.m2ts", "BDMV/CLIPINF/00001.clpi", "BDMV/index.bdmv",
+                                    "BDMV/PLAYLIST/00012.mpls"])
+def test_sync_scan_never_writes_its_calibration_over_a_disc_file(tmp_path, target):
     from tests.test_bluray import _make_bluray_tree
 
     root, playlist = _make_bluray_tree(tmp_path, playlist_id=12, items=[("00001", 10.0)])
-    clip = root / "BDMV" / "STREAM" / "00001.m2ts"
-    before = clip.read_bytes()
+    (root / "BDMV" / "CLIPINF").mkdir(exist_ok=True)
+    (root / "BDMV" / "CLIPINF" / "00001.clpi").write_bytes(b"HDMV0200")
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00012.mpls"  # requête par la copie BACKUP
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(playlist.read_bytes())
+    destination = root / target
+    before = destination.read_bytes()
     ctx, _sink = _ctx(SimpleNamespace(sync_cadence_auto_apply=False),
                       ports={"audio_scanner": lambda: pytest.fail("aucune analyse attendue"),
                              "detect_stream_kind": lambda *_a, **_k: "audio"})
     with pytest.raises(Exception, match="désigne source de la requête"):
-        call(CATALOG, "sync.scan", {"ref": str(playlist), "target": str(tmp_path / "t.mkv"),
-                                    "output_json": str(clip)}, ctx)
-    assert clip.read_bytes() == before
+        call(CATALOG, "sync.scan", {"ref": str(backup), "target": str(tmp_path / "t.mkv"),
+                                    "output_json": str(destination)}, ctx)
+    assert destination.read_bytes() == before
 
 
 # --- HDR ---------------------------------------------------------------------------------
