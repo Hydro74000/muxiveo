@@ -934,7 +934,7 @@ def test_head_and_tail_fingerprints_tolerate_only_justified_nulls(tmp_path, open
     survey = StreamSurvey(tmp_path, {0x1100: "audio"})
     survey.feed(delivered)
     survey.close()
-    _check_fingerprints(clip, survey, survey.null_positions())
+    _check_fingerprints(clip, survey)
     altered = bytearray(delivered)
     altered[20 * 192 + 100] ^= 1
     (tmp_path / "s").mkdir()
@@ -942,7 +942,7 @@ def test_head_and_tail_fingerprints_tolerate_only_justified_nulls(tmp_path, open
     survey.feed(bytes(altered))
     survey.close()
     with pytest.raises(confirm.PassCheckError, match="Empreinte"):
-        _check_fingerprints(clip, survey, survey.null_positions())
+        _check_fingerprints(clip, survey)
 
 
 def test_space_estimate_counts_surveys_from_sampled_pes_and_refuses_early(tmp_path, opens, monkeypatch):
@@ -983,8 +983,8 @@ def test_relay_feeds_pass_and_survey_the_same_bytes(tmp_path):
     assert received.read_bytes() == data and survey.pids[0x1100].count == 20 and not result.pass_left_early
 
 
-def test_relay_reports_premature_end_early_exit_cancellation_and_aborts(tmp_path):
-    from core.bluray_p7.relay import RelayAborted, RelayCancelled, relay
+def test_relay_reports_premature_end_early_exit_and_cancellation(tmp_path):
+    from core.bluray_p7.relay import RelayCancelled, relay
 
     short = _python("import sys; sys.stdout.buffer.write(bytes(192 * 32)); sys.exit(0)")
     sink = _python("import sys; sys.stdin.buffer.read()")
@@ -996,7 +996,6 @@ def test_relay_reports_premature_end_early_exit_cancellation_and_aborts(tmp_path
     for label, kwargs, expected in (
         ("early", {}, None),
         ("cancel", {"cancelled": (lambda calls=iter(range(10**9)): next(calls) > 5)}, RelayCancelled),
-        ("abort", {"abort": lambda: "trop de bourrage"}, RelayAborted),
     ):
         folder = tmp_path / label
         folder.mkdir()
@@ -1348,3 +1347,55 @@ def test_imposed_origin_is_exact_at_the_tick():
         command = pass_command("ffmpeg", PassPlan(0, 1, origin_90k=origin), Path("w"))
         offset_us = round(float(command[command.index("-itsoffset") + 1]) * 1_000_000)
         assert round(offset_us * 90000 / 1_000_000) == -origin and "-copyts" in command
+
+
+def test_source_padding_is_never_a_reason_to_refuse(tmp_path, monkeypatch):
+    """Multiplex plein de bourrage d'origine : relu par lots et compté ; la neutralisation au milieu reste trouvée."""
+    from core.bluray_p7 import neutralized as module
+
+    monkeypatch.setattr(module, "_WINDOW", 700)
+    monkeypatch.setattr(module, "_RUN_UNITS", 5)
+    padding = [ts.null_packet() for _ in range(3000)]
+    for label, wiped, sides in (("ok", [0], ["before"]), ("lost", [0, 1], None)):
+        folder = tmp_path / label
+        folder.mkdir()
+        case = _neutralized_case(folder, audio_pts=[2 * IN - 720, 2 * IN, 2 * IN + 2880], wiped=wiped, extra=[padding])
+        if sides is None:
+            with pytest.raises(NeutralizationError, match="libbluray le lit"):
+                check_neutralized(layers={0x1011}, **case)
+        else:
+            report = check_neutralized(layers={0x1011}, **case)
+            assert [entry.side for entry in report.pes] == sides and report.padding >= 3000
+
+
+def test_atypical_pgs_outside_the_playlist_changes_nothing_inside(tmp_path):
+    broken = ts.subtitle(2)
+    broken[3] = ts.ods(0, [[1] * 4, [1] * 3])
+    after = _pgs_plan(tmp_path, [(180_000, ts.subtitle()), (900_000, broken)])
+    assert after.warning is None and after.open_rank == 0 and after.expected[-1].time == 10_000
+    before = _pgs_plan(tmp_path, [(9_000, broken), (180_000, ts.subtitle()), (270_000, ts.erase())])
+    assert before.warning is None and [change.time for change in before.expected] == [2000, 3000]
+
+
+def test_last_pgs_set_without_end_is_copied(tmp_path):
+    plan = _pgs_plan(tmp_path, [(180_000, ts.subtitle()), (270_000, ts.erase()), (360_000, ts.subtitle(2)[:-1])])
+    assert plan.warning and not plan.drop and plan.open_rank == 2  # copié, et terminé à OUT
+    assert confirm.pgs_units(np.array([0x16, 0x17, 0x80, 0x16, 0x17])) == ([(0, 2), (3, 4)], set())
+
+
+def test_failed_reference_write_releases_its_source(tmp_path):
+    from core.bluray_p7.survey import write_pes_payloads
+
+    closed = []
+
+    def entries():
+        try:
+            yield 1, 2, 3, b"x"
+            yield 1, 2, 3, "pas des octets"
+        finally:
+            closed.append(True)
+
+    source = entries()
+    with pytest.raises(TypeError):
+        write_pes_payloads(tmp_path / "ref", source)
+    assert closed

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
 import struct
-from typing import BinaryIO, Iterator
+from typing import BinaryIO, Iterable, Iterator
 import zlib
 
 import numpy as np
@@ -22,10 +22,6 @@ from core.bluray_p7.clip import ALIGNED_UNIT, M2TS_PACKET
 #: Fenêtre de lecture : unités alignées entières (≈ 8 Mio).
 WINDOW = ALIGNED_UNIT * 1365
 NULL_PID = 0x1FFF
-#: Paquets livrés en 0x1FFF au-delà desquels la relecture ponctuelle est jugée indéterminée (refus pendant la passe).
-MAX_NULL_PACKETS = 2_000_000
-#: Unités alignées à relire (paquets livrés en 0x1FFF) au-delà desquelles la relecture est refusée (≈ 400 Mio).
-MAX_NULL_UNITS = 65_536
 #: Ruptures de continuité consignées par PID au-delà desquelles le relevé se déclare saturé (refus).
 MAX_BREAKS = 100_000
 #: Taille d'un PES au-delà de laquelle il est déclaré malformé (début suivant absent) : mémoire bornée.
@@ -297,6 +293,7 @@ class StreamSurvey:
 
     def __init__(self, work_dir: Path, pids: dict[int, str], *, payload_pids: set[int] | None = None,
                  groups: dict[int, dict[int, int]] | None = None, lpcm_pids: set[int] | None = None,
+                 lpcm_bounds: tuple[int, int] | None = None,
                  codecs: dict[int, dict[int, str]] | None = None, filter_pids: frozenset[int] = frozenset()
                  ) -> None:
         """``pids`` : PID → nature (``video`` : empreinte sur les NAL normalisées, PTS exigé ; ``audio`` : PTS
@@ -311,7 +308,7 @@ class StreamSurvey:
         self.groups = groups or {}
         self.codecs = codecs or {}
         #: Référence LPCM décodée indépendamment (D8), par PID converti en FLAC.
-        self.lpcm = {pid: LpcmReference() for pid in (lpcm_pids or set())}
+        self.lpcm = {pid: LpcmReference(bounds=lpcm_bounds) for pid in (lpcm_pids or set())}
         keep = payload_pids or set()
         self.pids = {
             pid: PidSurvey(pid, work_dir / f"survey-{pid:04x}.bin", kind, pid in keep)
@@ -325,11 +322,8 @@ class StreamSurvey:
         self.packets = 0
         self.encrypted_units: list[int] = []
         self.sync_losses: list[int] = []
-        self.null_packets: list[np.ndarray] = []
         self.null_count = 0
-        #: Unités alignées contenant au moins un paquet livré en 0x1FFF (coût de la relecture ponctuelle).
-        self.null_units = 0
-        self._last_null_unit = -1
+        self._nulls: BinaryIO | None = None
         self.head = b""
         self._tail: list[bytes] = []
         self._closed = False
@@ -358,12 +352,10 @@ class StreamSurvey:
         pid = ((array[:, 5].astype(np.int32) & 0x1F) << 8) | array[:, 6]
         nulls = np.flatnonzero(pid == NULL_PID)
         if nulls.size:
-            units = np.unique((base + nulls) // 32)
-            self.null_units += int(units.size) - int(units[0] == self._last_null_unit)
-            self._last_null_unit = int(units[-1])
             self.null_count += int(nulls.size)
-            if self.null_count <= MAX_NULL_PACKETS:
-                self.null_packets.append((base + nulls).astype(np.uint64))
+            if self._nulls is None:
+                self._nulls = (self.work_dir / "nulls.bin").open("wb")
+            (base + nulls).astype("<u8").tofile(self._nulls)
         if self._filter_array.size:
             starts = np.flatnonzero(((array[:, 5] & 0x40) != 0) & np.isin(pid, self._filter_array))
             if starts.size:
@@ -488,7 +480,7 @@ class StreamSurvey:
                     survey._units.write(np.array([piece[1] for piece in pieces], dtype="<u4").tobytes())
         reference = self.lpcm.get(survey.pid)
         if reference is not None and not defect:
-            reference.feed_pes(payload)
+            reference.feed_pes(payload, pts)
         useful = pts >= 0 and not defect and (survey.kind != "pgs" or flags & COMPOSITION)
         if useful and group not in survey.firsts:
             survey.firsts[group] = (spn, pts)
@@ -529,6 +521,7 @@ class StreamSurvey:
             for handle in (survey._handle, survey._payloads, survey._units):
                 failure = _close(handle) or failure
         failure = _close(self._pusi) or failure
+        failure = _close(self._nulls) or failure
         if failure is not None:
             raise failure
 
@@ -542,11 +535,9 @@ class StreamSurvey:
         joined = b"".join(self._tail)
         return joined[-WINDOW:]
 
-    def null_positions(self) -> np.ndarray:
-        """Rangs (paquets) des paquets livrés en 0x1FFF, dans l'ordre."""
-        if not self.null_packets:
-            return np.zeros(0, dtype=np.uint64)
-        return np.concatenate(self.null_packets)
+    def null_positions(self) -> DiskArray:
+        """Rangs (paquets) des paquets livrés en 0x1FFF, dans l'ordre, lus depuis le disque par fenêtres."""
+        return DiskArray(self.work_dir / "nulls.bin", np.dtype("<u8"))
 
     def pusi_log(self) -> DiskArray:
         """Débuts de PES livrés des PID du filtre (ordre du clip), lus depuis le disque par fenêtres."""
@@ -560,9 +551,16 @@ def iter_units(path: Path) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
     with path.open("rb") as handle:
         while head := handle.read(12):
             rank, count = struct.unpack("<QI", head)
-            sizes = np.frombuffer(handle.read(4 * count), dtype="<u4")
-            samples = np.frombuffer(handle.read(4 * count), dtype="<u4")
+            sizes = np.frombuffer(_exactly(handle, 4 * count), dtype="<u4")
+            samples = np.frombuffer(_exactly(handle, 4 * count), dtype="<u4")
             yield rank, sizes, samples
+
+
+def _exactly(handle: BinaryIO, size: int) -> bytes:
+    data = handle.read(size)
+    if len(data) != size:
+        raise OSError("relevé tronqué")
+    return data
 
 
 def iter_pes_payloads(path: Path) -> Iterator[tuple[int, int, int, bytes]]:
@@ -570,11 +568,17 @@ def iter_pes_payloads(path: Path) -> Iterator[tuple[int, int, int, bytes]]:
     with path.open("rb") as handle:
         while head := handle.read(28):
             spn, pts, dts, size = struct.unpack("<QqqI", head)
-            yield spn, pts, dts, handle.read(size)
+            yield spn, pts, dts, _exactly(handle, size)
 
 
-def write_pes_payloads(path: Path, entries: Iterator[tuple[int, int, int, bytes]] | list) -> None:
-    """Écrit des PES au format de :func:`iter_pes_payloads`."""
-    with path.open("wb") as handle:
-        for spn, pts, dts, payload in entries:
-            handle.write(struct.pack("<QqqI", spn, pts, dts, len(payload)) + payload)
+def write_pes_payloads(path: Path, entries: Iterable[tuple[int, int, int, bytes]]) -> None:
+    """Écrit des PES au format de :func:`iter_pes_payloads` ; un générateur source est fermé même si l'écriture
+    échoue (disque plein), pour que son fichier reste supprimable."""
+    try:
+        with path.open("wb") as handle:
+            for spn, pts, dts, payload in entries:
+                handle.write(struct.pack("<QqqI", spn, pts, dts, len(payload)) + payload)
+    finally:
+        close = getattr(entries, "close", None)
+        if close is not None:
+            close()

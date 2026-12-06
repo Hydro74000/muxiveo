@@ -23,6 +23,8 @@ class PassPlan:
     analyzeduration_us: int = 5_000_000
     #: Pistes PGS retenues : regroupement par jeu appliqué explicitement (voir :func:`pass_command`).
     pgs: frozenset[int] = field(default_factory=frozenset)
+    #: Pistes LPCM : filtre qui ne garde que le son de la playlist (avant l'encodeur FLAC).
+    flac_filters: dict[int, str] = field(default_factory=dict)
     #: Instant source (90 kHz) écrit à 0 par la passe ; ``None`` : départ choisi par FFmpeg.
     origin_90k: int | None = None
 
@@ -63,6 +65,8 @@ def pass_command(ffmpeg: str, plan: PassPlan, work_dir: Path, *, timestamp_args:
     for output_index, index in enumerate(plan.playlist_streams):
         if index in plan.flac:
             command += [f"-c:{output_index}", "flac", f"-compression_level:{output_index}", "5"]
+            if index in plan.flac_filters:
+                command += [f"-filter:{output_index}", plan.flac_filters[index]]
         elif index in plan.pgs:
             command += [f"-bsf:{output_index}", "pgs_frame_merge"]
     command += [*common, *(timestamp_args or []), str(work_dir / "playlist.mkv")]

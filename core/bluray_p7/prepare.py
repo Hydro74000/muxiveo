@@ -26,15 +26,15 @@ from core.bluray_p7.confirm import (
     load_crc, out_of_playlist, pass_origin, quantized_ms, stream_records,
 )
 from core.bluray_p7.head import MAX_PROBE_BYTES, ProbedStream, pid_groups, probe_head, stream_groups
-from core.bluray_p7.lpcm import FlacVerifier, LpcmCheckError, compare as compare_lpcm, stream_bits
+from core.bluray_p7.lpcm import FlacVerifier, LpcmCheckError, compare as compare_lpcm, lpcm_select, stream_bits
 from core.bluray_p7.neutralized import (
     NeutralizationError, NeutralizationReport, check_neutralized, explained_break, filter_list,
 )
 from core.bluray_p7.passe import PassPlan, pass_command
-from core.bluray_p7.relay import Diagnostics, RelayAborted, RelayCancelled, cancel_event, reader_command, relay
+from core.bluray_p7.relay import Diagnostics, RelayCancelled, cancel_event, reader_command, relay
 from core.bluray_p7.space import MARGIN_BYTES, estimate, require_space
 from core.bluray_p7.subtitles import PgsPlan, PgsTrack, WrittenSubtitles, leading_blocks, plan_track
-from core.bluray_p7.survey import MAX_NULL_PACKETS, MAX_NULL_UNITS, StreamSurvey
+from core.bluray_p7.survey import NULL_PID, StreamSurvey
 from core.matroska.hevc.access_units import HevcStreamCancelled
 from core.matroska.hevc.payload_rewriter import HevcPayloadAlignmentError
 from core.matroska.reader import MatroskaBlock, MatroskaReader, payload_children
@@ -301,35 +301,28 @@ def _prepare(
     require_space(work_dir, estimate_.peak, "préparation complète")
 
     # -- passe unique ---------------------------------------------------------------------------------------
+    pass_start = probe.firsts[pair.base_index] - PASS_LEAD_90K
     plan = PassPlan(pair.base_index, pair.enhancement_index, retained, raw_base, frozenset(flac),
                     probe.probesize, probe.analyzeduration_us, frozenset(pgs_indexes),
-                    probe.firsts[pair.base_index] - PASS_LEAD_90K)
+                    {index: lpcm_select(int(probe.streams[index].raw["sample_rate"]), clip.in_90k - pass_start,
+                                        clip.out_90k - pass_start) for index in flac}, pass_start)
     codecs: dict[int, dict[int, str]] = {}
     for index in retained:
         codecs.setdefault(pids[index], {})[groups[index][0]] = probe.streams[index].codec_name
     survey = StreamSurvey(
         work_dir, {pids[index]: kinds[index] for index in plan.survey_streams}, payload_pids=pgs_pids,
-        groups=pid_groups(groups, {index: stream.pid for index, stream in probe.streams.items()}), lpcm_pids={pids[index] for index in flac}, codecs=codecs,
+        groups=pid_groups(groups, {index: stream.pid for index, stream in probe.streams.items()}), lpcm_pids={pids[index] for index in flac},
+        lpcm_bounds=(clip.in_90k, clip.out_90k), codecs=codecs,
         filter_pids=frozenset(filtered))
     command = pass_command(ffmpeg, plan, work_dir, timestamp_args=matroska_output_args(ffmpeg, work_dir / "x.mkv"))
 
-    def abort() -> str | None:
-        if survey.null_count > MAX_NULL_PACKETS or survey.null_units > MAX_NULL_UNITS:
-            return (f"Clip {clip.m2ts.name} riche en bourrage : neutralisations non vérifiables ({name}) ; "
-                    f"{BASE_ONLY}.")
-        return None
-
     try:
-        result = relay(reader_command(ffmpeg, clip), command, survey, cancelled=cancelled, abort=abort)
+        result = relay(reader_command(ffmpeg, clip), command, survey, cancelled=cancelled)
     except RelayCancelled as exc:
         raise TaskCancelledError() from exc
-    except RelayAborted as exc:
-        raise PassCheckError(str(exc)) from exc
     except LpcmCheckError as exc:
         raise PassCheckError(f"LPCM de la source illisible ({name}) : {exc} ; retirez la piste ou {BASE_ONLY}.") \
             from exc
-    if (refusal := abort()) is not None:  # plafond franchi par les dernières fenêtres du relevé
-        raise PassCheckError(refusal)
     if result.pass_left_early:
         raise PassCheckError(f"Passe arrêtée avant la fin de la lecture ({name}) : "
                              f"{result.passe.tail[-1] if result.passe.tail else 'code ' + str(result.pass_code)} ; "
@@ -363,7 +356,7 @@ def _prepare(
             cancelled=cancelled)
     except NeutralizationError as exc:
         raise PassCheckError(f"Lecture de la playlist ({name}) : {exc} ; {BASE_ONLY}.") from exc
-    _check_fingerprints(clip, survey, survey.null_positions())
+    _check_fingerprints(clip, survey)
     if origin != plan.origin_90k:
         raise PassCheckError(f"Origine de la passe différente de celle demandée ({name}) ; {BASE_ONLY}.")
     _check_pass_map(headers, result.passe.input_streams, plan, probe.streams, name)
@@ -430,12 +423,7 @@ def _prepare(
         outside, first_kept = out_of_playlist(packets, origin, in_90k=clip.in_90k, out_90k=clip.out_90k)
         if first_kept is None:
             raise PassCheckError(f"{spec.name} : aucun son dans la playlist ({name}) ; retirez la piste ou {BASE_ONLY}.")
-        if index in flac:
-            # Blocs FLAC sans rapport avec les PES : une unité à OUT (lue par libbluray) reste, rien avant IN.
-            if int(packets[0]["pts"]) + origin < clip.in_90k:
-                raise PassCheckError(f"{spec.name} : LPCM commencé avant la playlist ({name}) ; retirez la piste ou "
-                                     f"{BASE_ONLY}.")
-        elif outside.size:
+        if outside.size and index not in flac:  # LPCM : déjà coupé avant l'encodeur FLAC
             edits.append(TrackEdit(playlist_ranks[index] + 1, frozenset(outside.tolist())))
         starts.append(int(quantized_ms(np.array([first_kept - origin]))[0]))
     _check_flac_signatures(work_dir / "playlist.mkv", ffprobe, flac, playlist_ranks, probe.streams, cancelled, name)
@@ -497,7 +485,8 @@ def _prepare(
             spec = by_index[index]
             reference = survey.lpcm[spec.pid]
             track = playlist_ranks[index] + 1
-            first = int(stream_recs[spec.crc_index][0]["pts"]) - origin
+            assert reference.first_90k is not None  # au moins une unité dans la playlist (contrôlé plus haut)
+            first = reference.first_90k - origin
             verifiers[track] = FlacVerifier(ffmpeg, written_tracks[track].codec_private, channels=reference.channels, rate=reference.rate,
                                             bits=reference.bits, first_90k=first, label=spec.name,
                                             cancelled=cancelled,
@@ -533,7 +522,7 @@ def _prepare(
         oracle.check(shift_ms)
     for leftover in ("playlist.mkv", *(path.name for path in work_dir.glob("survey-*.bin")),
                      *(path.name for path in work_dir.glob("units-*.bin")),
-                     *(path.name for path in work_dir.glob("pes-*.bin")), "pusi.bin",
+                     *(path.name for path in work_dir.glob("pes-*.bin")), "pusi.bin", "nulls.bin",
                      *(path.name for path in crc_paths.values())):
         (work_dir / leftover).unlink(missing_ok=True)
     return PreparedPlaylist(
@@ -651,7 +640,7 @@ def _admitted_breaks(survey: StreamSurvey, neutralized: NeutralizationReport, pg
     return admitted
 
 
-def _check_fingerprints(clip: EligibleClip, survey: StreamSurvey, nulls: np.ndarray) -> None:
+def _check_fingerprints(clip: EligibleClip, survey: StreamSurvey) -> None:
     """Tête et queue livrées = celles du ``.m2ts``, octets de PID exceptés pour les seuls paquets livrés en 0x1FFF
     (déjà justifiés par la relecture)."""
     size = clip.size_bytes
@@ -659,20 +648,16 @@ def _check_fingerprints(clip: EligibleClip, survey: StreamSurvey, nulls: np.ndar
         head = handle.read(len(survey.head))
         handle.seek(max(0, size - len(survey.tail)))
         tail = handle.read(len(survey.tail))
-    for label, delivered, original, start in (("tête", survey.head, head, 0),
-                                              ("queue", survey.tail, tail, size - len(survey.tail))):
+    for label, delivered, original in (("tête", survey.head, head), ("queue", survey.tail, tail)):
         if len(delivered) != len(original):
             raise PassCheckError(f"Empreinte de {label} du clip lu différente du fichier ; {BASE_ONLY}.")
-        left = bytearray(delivered)
-        right = bytearray(original)
-        first = start // M2TS_PACKET
-        last = (start + len(delivered)) // M2TS_PACKET
-        for spn in nulls[(nulls >= first) & (nulls < last)].tolist():
-            offset = (int(spn) - first) * M2TS_PACKET
-            for buffer in (left, right):
-                buffer[offset + 5] &= 0xE0
-                buffer[offset + 6] = 0
-        if left != right:
+        left, right = (np.frombuffer(data, dtype=np.uint8).reshape(-1, M2TS_PACKET).copy()
+                       for data in (delivered, original))
+        nulls = (((left[:, 5].astype(np.int32) & 0x1F) << 8) | left[:, 6]) == NULL_PID
+        for rows in (left, right):
+            rows[nulls, 5] &= 0xE0
+            rows[nulls, 6] = 0
+        if not np.array_equal(left, right):
             raise PassCheckError(f"Empreinte de {label} du clip lu différente du fichier ; {BASE_ONLY}.")
 
 

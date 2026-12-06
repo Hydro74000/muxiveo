@@ -9,9 +9,10 @@ copiée telle quelle, avec un avertissement : sa fidélité reste prouvée bloc 
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from contextlib import closing
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import Callable, Generator, Iterable
 
 import numpy as np
 
@@ -23,7 +24,8 @@ from core.matroska.reader import MatroskaBlock
 Entry = tuple[int, int, int, bytes]
 
 
-def _ms(ticks: int) -> int:
+def quantize(ticks: int) -> int:
+    """Milliseconde Matroska d'un instant relatif à 90 kHz."""
     return int(quantized_ms(np.array([ticks]))[0])
 
 
@@ -40,14 +42,16 @@ class PgsTrack:
     @classmethod
     def read(cls, path: Path, cancelled: Callable[[], bool] | None = None) -> "PgsTrack":
         spns, pts, kinds = [], [], []
-        for spn, stamp, _dts, payload in _entries(path, cancelled):
-            spns.append(spn)
-            pts.append(stamp)
-            kinds.append(payload[0] if payload else -1)
+        with closing(_entries(path, cancelled)) as entries:
+            for spn, stamp, _dts, payload in entries:
+                spns.append(spn)
+                pts.append(stamp)
+                kinds.append(payload[0] if payload else -1)
         units, orphans = pgs_units(np.array(kinds, dtype=np.int16))
         return cls(path, np.array(spns, dtype=np.int64), np.array(pts, dtype=np.int64), units, orphans)
 
-    def sets(self, ranks: set[int], cancelled: Callable[[], bool] | None = None) -> Iterator[tuple[int, list[bytes]]]:
+    def sets(self, ranks: set[int], cancelled: Callable[[], bool] | None = None
+             ) -> Generator[tuple[int, list[bytes]], None, None]:
         """(PTS du PCS, segments) des blocs ``ranks``, dans l'ordre, relus depuis le disque."""
         unit = 0
         current: list[bytes] = []
@@ -62,7 +66,7 @@ class PgsTrack:
                 unit += 1
 
 
-def _entries(path: Path, cancelled: Callable[[], bool] | None) -> Iterator[Entry]:
+def _entries(path: Path, cancelled: Callable[[], bool] | None) -> Generator[Entry, None, None]:
     if not path.exists():
         return
     for rank, entry in enumerate(iter_pes_payloads(path)):
@@ -88,13 +92,62 @@ def neutralized_entries(neutralized: Iterable) -> list[Entry]:
     return sorted(found, key=lambda item: item[0])
 
 
-def _merged(delivered: Iterator[Entry], extra: list[Entry]) -> Iterator[Entry]:
+def _merged(delivered: Generator[Entry, None, None], extra: list[Entry]) -> Generator[Entry, None, None]:
     pending = list(extra)
-    for entry in delivered:
-        while pending and pending[0][0] < entry[0]:
-            yield pending.pop(0)
-        yield entry
+    with closing(delivered):
+        for entry in delivered:
+            while pending and pending[0][0] < entry[0]:
+                yield pending.pop(0)
+            yield entry
     yield from pending
+
+
+def _display_sets(entries: Iterable[Entry]) -> Generator[tuple[int, list[bytes]], None, None]:
+    """Jeux de la référence : PES d'un PCS au suivant, charges brutes (validées par qui les décode)."""
+    time = 0
+    current: list[bytes] = []
+    for _spn, pts, _dts, payload in entries:
+        if payload[:1] == bytes([pgs.PCS]):
+            if current:
+                yield time, current
+            time, current = pts, []
+        current.append(payload)
+    if current:
+        yield time, current
+
+
+def _expected(reference: Path, memo: pgs.PgsMemo, *, in_90k: int, out_90k: int, origin: int,
+              cancelled: Callable[[], bool] | None) -> tuple[list[pgs.Change], list[list[bytes]]]:
+    """Chronologie que la playlist présente (ms, repère de la passe) et jeux de l'époque ouverte avant ``IN``.
+
+    Un jeu composé à partir de ``OUT`` n'est pas décodé ; un jeu défectueux d'avant ``IN`` n'empêche rien tant qu'une
+    époque repart ensuite."""
+    built = pgs.Chronology(memo)
+    epoch: list[list[bytes]] = []
+    broken = False
+    with closing(_entries(reference, cancelled)) as entries:
+        for time, payloads in _display_sets(entries):
+            if time >= out_90k:
+                continue
+            try:
+                display_set = [segment for payload in payloads for segment in pgs.split_segments(payload)]
+                fresh = pgs.starts_epoch(display_set)
+                if broken and not fresh:
+                    if time < in_90k:
+                        continue
+                    raise pgs.PgsDecodeError("jeu dépendant d'un jeu défectueux")
+                broken = False
+                built.add(time, display_set)
+            except pgs.PgsDecodeError:
+                if time >= in_90k:
+                    raise
+                built, epoch, broken = pgs.Chronology(memo), [], True
+                continue
+            if time < in_90k:
+                epoch = [display_set] if fresh else [*epoch, display_set]
+    changes = built.finish(start=in_90k, end=out_90k)
+    return pgs.normalized(pgs.Change(quantize(change.time - origin), change.image, change.forced, change.forced_flags)
+                          for change in changes), epoch
 
 
 @dataclass
@@ -117,26 +170,18 @@ def plan_track(track: PgsTrack, neutralized: Iterable, reference: Path, *, in_90
                cancelled: Callable[[], bool] | None = None) -> PgsPlan:
     """Décide des blocs gardés, des jeux repris et de la fin à ``OUT`` ; écrit la référence complète de la piste."""
     write_pes_payloads(reference, _merged(_entries(track.path, cancelled), neutralized_entries(neutralized)))
-    in_ms, out_ms = _ms(in_90k - origin), _ms(out_90k - origin)
+    in_ms, out_ms = quantize(in_90k - origin), quantize(out_90k - origin)
     kept = {rank for rank, (first, _last) in enumerate(track.units) if rank not in track.orphans
-            and in_90k <= int(track.pts[first]) < out_90k and _ms(int(track.pts[first]) - origin) < out_ms}
+            and in_90k <= int(track.pts[first]) < out_90k and quantize(int(track.pts[first]) - origin) < out_ms}
     plan = PgsPlan(reference, frozenset(range(len(track.units))) - kept)
     if kept:
-        plan.first_ms = min(_ms(int(track.pts[track.units[rank][0]]) - origin) for rank in kept)
-    epoch: list[list[bytes]] = []
+        plan.first_ms = min(quantize(int(track.pts[track.units[rank][0]]) - origin) for rank in kept)
     try:
-        built = pgs.Chronology(plan.memo)
-        segments = ((pts, segment) for _spn, pts, _dts, payload in _entries(reference, cancelled)
-                    for segment in pgs.split_segments(payload))
-        for time, display_set in pgs.group_display_sets(segments):
-            built.add(time, display_set)
-            if time < in_90k:
-                epoch = [display_set] if pgs.starts_epoch(display_set) else [*epoch, display_set]
-        expected = pgs.normalized(
-            pgs.Change(_ms(change.time - origin), change.image, change.forced, change.forced_flags)
-            for change in built.finish(start=in_90k, end=out_90k))
+        expected, epoch = _expected(reference, plan.memo, in_90k=in_90k, out_90k=out_90k, origin=origin,
+                                    cancelled=cancelled)
     except pgs.PgsDecodeError as exc:
         plan.warning = f"sous-titres PGS atypiques dans la source ({exc}) : copiés sans contrôle de l'affichage"
+        plan.open_rank = _still_composed(track, kept, cancelled)
         return plan
     candidates: list[list[list[bytes]]] = [[]]
     if epoch and pgs.refreshes(epoch[-1]):
@@ -148,8 +193,9 @@ def plan_track(track: PgsTrack, neutralized: Iterable, reference: Path, *, in_90
             attempt = pgs.Chronology(plan.memo)
             for display_set in leading:
                 attempt.add(in_ms, display_set)
-            for time, display_set in track.sets(kept, cancelled):
-                attempt.add(_ms(time - origin), display_set)
+            with closing(track.sets(kept, cancelled)) as sets:
+                for time, display_set in sets:
+                    attempt.add(quantize(time - origin), display_set)
         except pgs.PgsDecodeError:
             continue
         if attempt.finish(end=out_ms) == expected:
@@ -159,7 +205,18 @@ def plan_track(track: PgsTrack, neutralized: Iterable, reference: Path, *, in_90
                 plan.open_rank = max(kept) if kept else -1
             return plan
     plan.warning = "affichage PGS antérieur au début de la playlist non reproductible : sous-titres suivants copiés seuls"
+    plan.open_rank = _still_composed(track, kept, cancelled)
     return plan
+
+
+def _still_composed(track: PgsTrack, kept: set[int], cancelled: Callable[[], bool] | None) -> int | None:
+    """Sans décodage possible : dernier jeu gardé s'il compose au moins un objet (à terminer à ``OUT``)."""
+    if not kept:
+        return None
+    wanted = track.units[max(kept)][0]
+    with closing(_entries(track.path, cancelled)) as entries:
+        payload = next(entry[3] for position, entry in enumerate(entries) if position == wanted)
+    return max(kept) if len(payload) > 13 and payload[:1] == bytes([pgs.PCS]) and payload[13] else None
 
 
 def leading_blocks(plan: PgsPlan, track_number: int, *, at_ms: int, out_ms: int) -> list[MatroskaBlock]:
@@ -178,8 +235,6 @@ def leading_blocks(plan: PgsPlan, track_number: int, *, at_ms: int, out_ms: int)
 def with_duration(block: MatroskaBlock, duration_ns: int, *, earlier_ns: int | None) -> MatroskaBlock:
     """Bloc à durée explicite, tel qu'un ``BlockGroup`` l'écrit : pas de bit « clé » ; un jeu non clé le reste par sa
     référence au bloc précédent de la piste."""
-    from dataclasses import replace
-
     stamp = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
     key = bool(block.flags & 0x80) if block.is_keyframe is None else block.is_keyframe
     key = key or earlier_ns is None

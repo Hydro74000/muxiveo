@@ -66,13 +66,20 @@ class ChannelDigest:
 
 
 class LpcmReference(ChannelDigest):
-    """Décodage indépendant des PES ``pcm_bluray`` (charges sans en-tête PES)."""
+    """Décodage indépendant des PES ``pcm_bluray`` (charges sans en-tête PES) ; ``bounds`` (``IN``, ``OUT``) : seuls
+    les PES commencés dans la playlist sont retenus, comme dans la passe (:func:`lpcm_select`)."""
 
     layout: int | None = None
     bits: int = 0
     rate: int = 0
+    #: PTS du premier PES retenu.
+    first_90k: int | None = None
 
-    def feed_pes(self, payload: bytes) -> None:
+    def __init__(self, *, bounds: tuple[int, int] | None = None) -> None:
+        super().__init__()
+        self._bounds = bounds
+
+    def feed_pes(self, payload: bytes, pts: int = 0) -> None:
         if len(payload) < 4:
             raise LpcmCheckError("PES LPCM trop court")
         layout, rate_code, bits_code = payload[2] >> 4, payload[2] & 0x0F, payload[3] >> 6
@@ -82,6 +89,10 @@ class LpcmReference(ChannelDigest):
             self.layout, self.bits, self.rate = layout, _BITS[bits_code], _RATES[rate_code]
         elif (layout, _BITS[bits_code], _RATES[rate_code]) != (self.layout, self.bits, self.rate):
             raise LpcmCheckError("format LPCM (disposition, profondeur ou fréquence) variable en cours de piste")
+        if self._bounds is not None and not self._bounds[0] <= pts < self._bounds[1]:
+            return
+        if self.first_90k is None:
+            self.first_90k = pts
         useful, order = _LAYOUTS[layout]
         width = 2 if self.bits == 16 else 3
         raw = np.frombuffer(payload, dtype=np.uint8, offset=4)
@@ -146,6 +157,12 @@ def _rescale(value: int, numerator: int, denominator: int) -> int:
     product = value * numerator
     half = denominator // 2
     return (product + half) // denominator if product >= 0 else -((-product + half) // denominator)
+
+
+def lpcm_select(rate: int, start_90k: int, end_90k: int) -> str:
+    """Filtre FFmpeg : trames LPCM (une par PES) commencées dans la playlist, avant tout regroupement en blocs FLAC ;
+    bornes dans le repère de la passe."""
+    return f"aselect='gte(pts,{_rescale(start_90k, rate, 90000)})*lt(pts,{_rescale(end_90k, rate, 90000)})'"
 
 
 class FlacVerifier:

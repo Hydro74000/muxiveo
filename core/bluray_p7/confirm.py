@@ -488,28 +488,25 @@ def audio_gaps(packets: np.ndarray, origin: int, *, limit: int = 1000) -> tuple[
 
 
 def pgs_units(segment_types: np.ndarray) -> tuple[list[tuple[int, int]], set[int]]:
-    """Unités écrites par le muxeur Matroska (``pgs_frame_merge`` : un bloc par END) : jeux complets PCS … END et
-    groupes orphelins (segments sans PCS jusqu'au END, ou jusqu'à la fin) ; rend aussi les rangs orphelins."""
+    """Blocs écrits par ``pgs_frame_merge`` (un par END, et le reste en fin de flux) ; rend aussi les rangs des groupes
+    **orphelins**, sans PCS. Un jeu ouvert par son PCS mais sans END en fin de flux reste un bloc de la piste (source
+    atypique, copiée)."""
     units: list[tuple[int, int]] = []
     orphans: set[int] = set()
     start: int | None = None
-    complete = False
+    opened = False
     kinds = segment_types.tolist()
     for rank, kind in enumerate(kinds):
         if start is None:
-            start, complete = rank, kind == PCS
-        elif kind == PCS:
-            units.append((start, rank - 1))
-            orphans.add(len(units) - 1)
-            start, complete = rank, True
-        if kind == END:
+            start, opened = rank, kind == PCS
+        elif kind == PCS and not opened:
+            opened = True  # le PCS date le bloc, segments sans PCS compris
+            orphans.add(len(units))
+        if kind == END or rank == len(kinds) - 1:
             units.append((start, rank))
-            if not complete:
+            if not opened:
                 orphans.add(len(units) - 1)
             start = None
-    if start is not None:
-        units.append((start, len(kinds) - 1))
-        orphans.add(len(units) - 1)
     return units, orphans
 
 

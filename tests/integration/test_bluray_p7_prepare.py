@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from core.bluray_p7.confirm import pgs_units
-from core.bluray_p7.lpcm import FlacVerifier, LpcmCheckError, compare, stream_bits
+from core.bluray_p7.lpcm import FlacVerifier, LpcmCheckError, compare, lpcm_select, stream_bits
 from core.bluray_p7.survey import WINDOW, StreamSurvey, iter_pes_payloads
 from core.matroska.reader import MatroskaReader
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
@@ -79,6 +79,33 @@ def test_lpcm_flac_conversion_is_bit_exact_against_the_independent_reference(tmp
         moved.feed(block.payload, (block.timestamp_ms + (40 if rank == 2 else 0)) * 1_000_000)
     with pytest.raises(LpcmCheckError, match="attendu"):
         moved.finish()
+
+
+def test_lpcm_is_cut_to_the_playlist_before_the_flac_encoder(tmp_path):
+    """PES LPCM avant IN, à OUT et après : absents du FLAC, positions et échantillons exacts."""
+    source, converted = tmp_path / "lpcm.m2ts", tmp_path / "flac.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=1:c=pink:r=48000:a=0.5", "-ac", "2",
+                    "-c:a", "pcm_bluray", "-sample_fmt", "s16", "-streamid", "0:0x1100", "-f", "mpegts",
+                    "-mpegts_m2ts_mode", "1", str(source)], check=True, timeout=120)
+    survey = StreamSurvey(tmp_path, {0x1100: "audio"})
+    _feed(survey, source.read_bytes())
+    stamps = survey.pids[0x1100].records()["pts"].tolist()
+    start, end = stamps[3], stamps[-2]  # OUT exactement sur un PES
+    (tmp_path / "cut").mkdir()
+    survey = StreamSurvey(tmp_path / "cut", {0x1100: "audio"}, lpcm_pids={0x1100}, lpcm_bounds=(start, end))
+    _feed(survey, source.read_bytes())
+    reference, origin = survey.lpcm[0x1100], stamps[0] - 5_400_000
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-copyts", "-itsoffset", f"{-origin / 90000:.6f}", "-i", str(source),
+                    "-map", "0:a", "-c:a", "flac", "-filter:0", lpcm_select(48000, start - origin, end - origin),
+                    "-avoid_negative_ts", "disabled", *matroska_output_args("ffmpeg", converted), str(converted)],
+                   check=True, timeout=120)
+    reader = MatroskaReader(converted)
+    verifier = FlacVerifier("ffmpeg", reader.tracks()[0].codec_private, channels=2, rate=48000, bits=16,
+                            first_90k=reference.first_90k - origin)
+    for block in reader.blocks():
+        verifier.feed(block.payload, block.timestamp_ns)
+    compare(reference, verifier.finish(), label="coupé")
+    assert reference.first_90k == start and reference.samples * 90000 // 48000 == end - start
 
 
 def test_muxer_writes_pgs_orphan_segments_as_their_own_block_on_their_track(tmp_path):

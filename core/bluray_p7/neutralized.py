@@ -96,44 +96,64 @@ class _Read:
     flags: int
 
 
-def _reread(m2ts: Path, positions: np.ndarray, cancelled: Callable[[], bool] | None) -> tuple[int, list[_Read]]:
-    """Paquets relus, une lecture par unité alignée qui en contient ; rend le bourrage d'origine compté à part."""
+#: Écart entre unités alignées en deçà duquel elles sont lues d'un trait, et taille d'une telle lecture.
+_RUN_GAP, _RUN_UNITS = 16, 1365
+#: Paquets réellement neutralisés gardés en mémoire (bornes de la playlist : quelques milliers sur un disque).
+_MAX_NEUTRALIZED = 1_000_000
+
+
+def _reread(m2ts: Path, positions: object, keep: set[int], cancelled: Callable[[], bool] | None
+            ) -> tuple[int, list[_Read]]:
+    """Paquets livrés en 0x1FFF relus dans le clip, par lectures groupées : bourrage d'origine écarté d'un bloc et
+    seulement compté (un multiplex à débit constant peut en être plein), paquets neutralisés rendus un à un."""
+    from core.runner import TaskCancelledError
+
     padding = 0
     found: list[_Read] = []
-    if not positions.size:
-        return 0, found
-    units = positions.astype(np.int64) // 32
-    unique_units, first_index = np.unique(units, return_index=True)
-    bounds = [*first_index.tolist(), int(positions.size)]
     with m2ts.open("rb") as handle:
-        for rank, unit in enumerate(unique_units.tolist()):
-            if cancelled is not None and rank % 1024 == 0 and cancelled():
-                from core.runner import TaskCancelledError
-
-                raise TaskCancelledError()
-            handle.seek(unit * ALIGNED_UNIT)
-            block = handle.read(ALIGNED_UNIT)
-            members = positions[bounds[rank]:bounds[rank + 1]].astype(np.int64)
-            local = members - unit * 32
-            if np.any((local + 1) * M2TS_PACKET > len(block)):
-                raise NeutralizationError(f"unité alignée {unit} du clip illisible à la relecture")
-            rows = np.frombuffer(block, dtype=np.uint8)[:len(block) - len(block) % M2TS_PACKET].reshape(-1, M2TS_PACKET)
-            selected = rows[local]
-            if np.any(selected[:, 4] != 0x47):
-                raise NeutralizationError(f"paquet de l'unité alignée {unit} du clip illisible à la relecture")
-            pids = ((selected[:, 5].astype(np.int32) & 0x1F) << 8) | selected[:, 6]
-            pts, flags = libbluray_pts(selected)
-            for row, spn, pid, value, flag in zip(selected, members.tolist(), pids.tolist(), pts.tolist(),
-                                                 flags.tolist()):
-                if pid == NULL_PID:
-                    padding += 1
-                    continue
-                control = (row[7] >> 4) & 3
-                offset = 8 + (1 + int(row[8]) if control & 2 else 0)
-                has_payload = bool(control & 1) and offset < M2TS_PACKET
-                found.append(_Read(int(spn), int(pid), bool(row[5] & 0x40), bytes(row[offset:]) if has_payload
-                                   else b"", has_payload, int(value), int(flag)))
+        for start in range(0, len(positions), _WINDOW):  # type: ignore[arg-type]
+            window = np.asarray(positions[start:start + _WINDOW]).astype(np.int64)  # type: ignore[index]
+            units = window // 32
+            opened = 0
+            while opened < len(window):
+                if cancelled is not None and cancelled():
+                    raise TaskCancelledError()
+                # Suite d'unités proches, bornée à une lecture de 8 Mio.
+                limit = int(np.searchsorted(units, units[opened] + _RUN_UNITS))
+                jumps = np.flatnonzero(np.diff(units[opened:limit]) > _RUN_GAP)
+                closed = opened + int(jumps[0]) + 1 if jumps.size else limit
+                first, last = int(units[opened]), int(units[closed - 1])
+                handle.seek(first * ALIGNED_UNIT)
+                block = handle.read((last - first + 1) * ALIGNED_UNIT)
+                local = window[opened:closed] - first * 32
+                if (int(local[-1]) + 1) * M2TS_PACKET > len(block):
+                    raise NeutralizationError(f"unité alignée {last} du clip illisible à la relecture")
+                selected = np.frombuffer(block, dtype=np.uint8, count=len(block) // M2TS_PACKET * M2TS_PACKET
+                                         ).reshape(-1, M2TS_PACKET)[local]
+                if np.any(selected[:, 4] != 0x47):
+                    raise NeutralizationError(f"paquet illisible à la relecture (unités alignées {first} à {last})")
+                pids = ((selected[:, 5].astype(np.int32) & 0x1F) << 8) | selected[:, 6]
+                real = np.flatnonzero(pids != NULL_PID)
+                padding += int(len(pids) - real.size)
+                if real.size:
+                    if len(found) + real.size > _MAX_NEUTRALIZED:
+                        raise NeutralizationError("trop de paquets neutralisés par libbluray pour être vérifiés")
+                    found += _reads(selected[real], window[opened:closed][real], pids[real], keep)
+                opened = closed
     return padding, found
+
+
+def _reads(rows: np.ndarray, spns: np.ndarray, pids: np.ndarray, keep: set[int]) -> list[_Read]:
+    pts, flags = libbluray_pts(rows)
+    found = []
+    for row, spn, pid, value, flag in zip(rows, spns.tolist(), pids.tolist(), pts.tolist(), flags.tolist()):
+        control = (row[7] >> 4) & 3
+        offset = 8 + (1 + int(row[8]) if control & 2 else 0)
+        has_payload = bool(control & 1) and offset < M2TS_PACKET
+        starts = bool(row[5] & 0x40)
+        payload = bytes(row[offset:]) if has_payload and (starts or pid in keep) else b""
+        found.append(_Read(int(spn), int(pid), starts, payload, has_payload, int(value), int(flag)))
+    return found
 
 
 @dataclass
@@ -206,10 +226,10 @@ def _check_continuations(pid: int, queries: list[tuple[int, int]], spns: np.ndar
 
 
 def check_neutralized(
-    m2ts: Path, positions: np.ndarray, *, layers: set[int], filtered: Sequence[int], delivered: object,
+    m2ts: Path, positions: object, *, layers: set[int], filtered: Sequence[int], delivered: object,
     in_90k: int, out_90k: int, keep_payload: set[int] | None = None, cancelled: Callable[[], bool] | None = None,
 ) -> NeutralizationReport:
-    """Relit chaque paquet livré en 0x1FFF (``positions`` : rangs triés) et le confronte à l'état du filtre.
+    """Relit chaque paquet livré en 0x1FFF (``positions`` : rangs triés, tableau ou relevé sur disque) et le confronte à l'état du filtre.
 
     ``filtered`` : liste initiale de libbluray (:func:`filter_list`) ; ``delivered`` : débuts de PES livrés des PID
     du filtre (relevé, dtype ``PUSI``, tableau ou :class:`core.bluray_p7.survey.DiskArray`, parcouru par fenêtres) ;
@@ -219,7 +239,7 @@ def check_neutralized(
     from core.bluray_p7.survey import parse_pes_header
 
     keep = keep_payload or set()
-    padding, reads = _reread(m2ts, positions, cancelled)
+    padding, reads = _reread(m2ts, positions, keep, cancelled)
     report = NeutralizationReport(padding=padding)
     filtered_set = set(filtered)
     for read in reads:

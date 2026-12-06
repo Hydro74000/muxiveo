@@ -257,13 +257,12 @@ def _read(stream: Any, size: int) -> bytes:
 def relay(
     reader_cmd: list[str], pass_cmd: list[str], survey: StreamSurvey, *,
     cancelled: Callable[[], bool] | None = None, on_progress: Callable[[int], None] | None = None,
-    abort: Callable[[], str | None] | None = None,
 ) -> RelayResult:
     """Lit une seule fois les octets du lecteur, les transmet à la passe et au relevé (fenêtres alignées).
 
-    Le relevé tourne dans son propre fil, nourri par une file bornée. Annulation, erreur du relevé ou motif rendu
-    par ``abort`` (refus anticipé, ex. clip riche en bourrage) arrêtent les deux processus, y compris pendant une
-    lecture, une écriture ou l'attente de leur fin : la surveillance reste active jusqu'à la fin des deux.
+    Le relevé tourne dans son propre fil, nourri par une file bornée. Annulation et erreur du relevé arrêtent les deux
+    processus, y compris pendant une lecture, une écriture ou l'attente de leur fin : la surveillance reste active
+    jusqu'à la fin des deux.
     """
     reader_diag, pass_diag = Diagnostics(), Diagnostics()
     reader = start_process(reader_cmd, stdout=subprocess.PIPE)
@@ -280,7 +279,6 @@ def relay(
     windows: queue.Queue[bytes | None] = queue.Queue(maxsize=8)
     failure: list[BaseException] = []
     stop = threading.Event()
-    reason: list[str] = []
 
     def halt() -> None:
         stop.set()
@@ -307,12 +305,9 @@ def relay(
 
     def watch() -> None:
         # Un lecteur bloqué (disque lent, libbluray muet), une passe bloquée ou une attente de fin n'empêchent
-        # jamais l'annulation ni un refus anticipé ; une passe sortie pendant qu'on l'alimente arrête le lecteur.
+        # jamais l'annulation ; une passe sortie pendant qu'on l'alimente arrête le lecteur.
         while not finished.wait(0.1):
             if cancelled is not None and cancelled():
-                halt()
-            elif abort is not None and not reason and (found := abort()):
-                reason.append(found)
                 halt()
             elif feeding.is_set() and passe.poll() is not None and not early.is_set():
                 early.set()
@@ -373,10 +368,4 @@ def relay(
         raise failure[0]
     if cancelled is not None and cancelled():
         raise RelayCancelled()
-    if reason:
-        raise RelayAborted(reason[0])
     return RelayResult(delivered, reader_code, pass_code, reader_diag, pass_diag, left_early or early.is_set())
-
-
-class RelayAborted(RuntimeError):
-    """Lecture unique arrêtée par un refus anticipé (motif destiné à l'utilisateur)."""
