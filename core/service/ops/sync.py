@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from core.bluray import analysis_probe_args, analysis_title, playlist_disc_files
+from core.bluray import analysis_probe_args, analysis_title, disc_tree_of, playlist_disc_files
 from core.jobs.constants import EXIT_EXISTS
 from core.jobs.errors import JobError
 from core.jobs.options import call_supported
@@ -22,7 +22,7 @@ from core.workflows.audio_sync import AudioSyncError, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
 from core.workflows.subtitle_sync import shift_text
 from core.workflows.sync_calibration import SyncCalibration
-from core.sidecar_output import guard_for
+from core.sidecar_output import SidecarConflictError, guard_for
 
 
 def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, default: str = "audio", *,
@@ -116,6 +116,12 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     # compris : MPLS, CLPI, clips, index, copies BACKUP) ni le document de la requête.
     guard = guard_for(ctx, sources=(request.ref, request.target,
                                     *playlist_disc_files(request.ref), *playlist_disc_files(request.target)))
+    if request.output_json is not None:
+        written = Path(request.output_json).resolve()
+        for tree in (*disc_tree_of(request.ref), *disc_tree_of(request.target)):
+            if written.is_relative_to(tree.resolve()):
+                raise SidecarConflictError(f"calibration écrite : {request.output_json} désigne un fichier du disque "
+                                           f"Blu-ray ({tree}) ; rien n'a été écrit.")
     if request.output_json is not None:
         guard.claim(request.output_json, "calibration écrite")
     ffprobe, ffmpeg = ctx.tool("ffprobe"), ctx.tool("ffmpeg")

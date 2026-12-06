@@ -5,10 +5,11 @@ from dataclasses import replace
 from fractions import Fraction
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import math
 import tempfile
 import threading
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
@@ -108,36 +109,83 @@ def _pitch_method(calibration: SyncCalibration) -> str | None:
     return selected if selected in ("asetrate", "atempo") else None
 
 
-def _listen_excerpt(calibration: SyncCalibration, start_s: float) -> tuple[SyncCalibration, float, float] | None:
-    """Écoute recalée lue à partir d'une recherche en entrée : ``(calibration de l'extrait, recherche d'entrée,
-    recherche de sortie)`` en secondes, ``None`` → décodage depuis le début.
+class ListenExcerpt(NamedTuple):
+    """Écoute recalée lue à partir d'une recherche en entrée (secondes)."""
+
+    calibration: SyncCalibration  # calibration réexprimée depuis la recherche
+    input_seek: float
+    output_seek: float  # négatif : silence à placer avant l'extrait (fenêtre ouverte dans un silence)
+    first_fade_in: bool  # l'extrait commence à une jonction : fondu d'entrée du segment conservé
+
+
+def _listen_excerpt(calibration: SyncCalibration, start_s: float) -> ListenExcerpt | None:
+    """Écoute recalée lue à partir d'une recherche en entrée ; ``None`` → décodage depuis le début.
 
     Le graphe de calibration rebase chaque segment (``asetpts=PTS-STARTPTS``) puis concatène : il ne place juste
-    que depuis le début de la source. L'extrait part donc de ``S`` (premier instant de la cible joué dans la fenêtre,
-    moins 5 s, jamais avant le début effectivement joué de son segment ``k``), avec une calibration réexprimée
-    depuis ``S`` : segment ``k`` à 0 sans décalage, suivants rebasés, décalages relatifs à celui de ``k``. Sortie de
-    l'extrait = sortie d'origine − ``T0`` (``T0`` : instant de sortie de ``S``). Fenêtre ouverte dans un silence entre
-    deux segments, ou recherche trop proche du début : ``None``.
+    que depuis le début de la source. Le rendu complet coupe aux positions théoriques (rapport ``r``) un son étiré
+    par le rapport **effectif** de la chaîne de cadence (``r_eff`` : débit entier d'``asetrate``) : un instant
+    ``t`` du segment ``k`` sort à ``t · r_eff + décalage_k``. L'extrait part de ``S`` (premier instant de la cible
+    joué dans la fenêtre moins 5 s, jamais avant le début joué de son segment ``k`` ; fenêtre ouverte dans un
+    silence : début joué du segment suivant) avec une calibration réexprimée : segment ``k`` à 0 sans décalage,
+    suivants à ``s_j − S · r_eff / r`` et décalages relatifs à celui de ``k`` ; sortie de l'extrait = sortie
+    d'origine − ``T0`` (``T0 = S · r_eff + décalage_k``). Recherche à moins d'une seconde du début : ``None``.
     """
     from dataclasses import replace as replace_calibration
+
+    from core.workflows.cadence import filter_time_stretch
+    from core.workflows.physical_sync import cadence_chain
 
     window_ms = start_s * 1000.0
     ranges = [item for item in calibration.output_ranges() if item[1] > window_ms]
     if not ranges:
         return None
     begin, _stop, index = ranges[0]
-    if begin > window_ms:
-        return None
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
+    chain = cadence_chain(calibration)
+    effective = filter_time_stretch(chain) if chain is not None else 1.0
     segment = calibration.segments[index]
-    played_from = (begin - segment.shift_ms) / ratio  # début effectivement joué du segment (temps source)
-    seek_ms = max(played_from, calibration.donor_time_ms(window_ms) - 5000.0, 0.0)
+    played_from = (begin - segment.shift_ms) / effective  # début joué du segment (temps source)
+    if begin > window_ms:
+        seek_ms = played_from  # fenêtre dans un silence : le silence est généré, le segment suivant lu
+    else:
+        seek_ms = max(played_from, (window_ms - segment.shift_ms) / effective - 5000.0)
     if seek_ms < 1000.0:
         return None
-    origin_ms = seek_ms * ratio + segment.shift_ms
-    segments = (SyncSegment(0.0, 0.0), *(SyncSegment(later.start_ms - seek_ms, later.shift_ms - segment.shift_ms)
-                                         for later in calibration.segments[index + 1:]))
-    return replace_calibration(calibration, segments=segments), seek_ms / 1000.0, (window_ms - origin_ms) / 1000.0
+    # Recherche passée à FFmpeg à la milliseconde : origine calculée sur cette valeur exacte (sinon jusqu'à 0,5 ms
+    # d'écart, étirées par la cadence). Jamais avant le début joué du segment (arrondi supérieur).
+    seek_ms = float(math.ceil(seek_ms - 1e-9))
+    origin_ms = seek_ms * effective + segment.shift_ms
+    segments = (SyncSegment(0.0, 0.0),
+                *(SyncSegment(later.start_ms - seek_ms * effective / ratio, later.shift_ms - segment.shift_ms)
+                  for later in calibration.segments[index + 1:]))
+    return ListenExcerpt(replace_calibration(calibration, segments=segments), seek_ms / 1000.0,
+                         (window_ms - origin_ms) / 1000.0, index > 0 and seek_ms - played_from < 1.0)
+
+
+def _aligned_listen_command(ffmpeg: str, input_args: list[str], stream_index, calibration: SyncCalibration,
+                            start_s: float, crossfade_ms: int, out_path: Path, *, excerpt: bool = True) -> list[str]:
+    """Commande de l'écoute recalée (15 s à ``start_s`` sur l'axe de sortie). ``excerpt`` : extrait lu par recherche
+    en entrée quand c'est possible (``_listen_excerpt``), sinon décodage depuis le début."""
+    from core.workflows.common.sync_rewrite import SYNC_AUDIO_ORIGIN_FILTER
+
+    plan = _listen_excerpt(calibration, start_s) if excerpt else None
+    if plan is None:
+        graph = audio_filter(calibration, crossfade_ms=crossfade_ms)
+        output_seek = max(0.0, start_s)
+        # Origine du conteneur ramenée à 0 : le filtre d'origine comblerait sinon de silence tout ce qui précède le
+        # départ de la source (M2TS à 600 s : extrait entièrement muet).
+        timeline = ["-copyts", "-start_at_zero"]
+    else:
+        graph = audio_filter(plan.calibration, crossfade_ms=crossfade_ms, first_fade_in=plan.first_fade_in)
+        if plan.output_seek < 0:  # fenêtre ouverte dans un silence : généré, pas décodé
+            graph = graph.replace("[out]", "[excerpt]") + f";[excerpt]adelay={-plan.output_seek * 1000:.3f}:all=1[out]"
+        output_seek = max(0.0, plan.output_seek)
+        # Recherche en entrée, horodatages rebasés à son début (fin de titre UHD : 46 s en décodant depuis le début,
+        # au-delà du délai).
+        timeline = ["-ss", f"{plan.input_seek:.3f}"]
+    graph = graph.replace("[0:a:0]", f"[0:{stream_index}]{SYNC_AUDIO_ORIGIN_FILTER},")
+    return [ffmpeg, "-nostdin", "-v", "error", *timeline, *input_args, "-filter_complex", graph, "-map", "[out]",
+            "-ss", f"{output_seek:.6f}", "-t", "15", "-ac", "2", "-c:a", "pcm_s16le", str(out_path)]
 
 
 class SyncStudioDialog(QDialog):
@@ -1430,18 +1478,28 @@ class SyncStudioDialog(QDialog):
                     sub_scanner = SubtitleSyncScanner(
                         self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event,
                     )
+                    from core.workflows.subtitle_sync_scan import SubtitleSyncError
                     new_ref_cues = []
                     new_tgt_cues = []
+                    cue_errors: list[str] = []
                     if is_ref_sub and self.reference_source_path is not None and self.reference_stream_index is not None:
                         try:
                             new_ref_cues = sub_scanner.extract_cues(self.reference_source_path, self.reference_stream_index)
+                        except SubtitleSyncError as exc:
+                            cue_errors.append(str(exc))
                         except Exception:
                             new_ref_cues = []
                     if is_tgt_sub:
                         try:
                             new_tgt_cues = sub_scanner.extract_cues(self.target_source_path, self.target_stream_index)
+                        except SubtitleSyncError as exc:
+                            cue_errors.append(str(exc))
                         except Exception:
                             new_tgt_cues = []
+                    if cue_errors and not self._closing:
+                        # Motif affiché (sous-titres image…) plutôt qu'une liste de répliques vide.
+                        self._waveform_loading.emit(translate_text("Répliques non disponibles : {error}",
+                                                                   error=translate_text(cue_errors[0])))
                     if not self._closing:
                         self._subtitles_ready.emit(new_ref_cues, new_tgt_cues)
 
@@ -1735,38 +1793,10 @@ class SyncStudioDialog(QDialog):
                         str(out_path),
                     ]
                 else:
-                    from core.workflows.common.sync_rewrite import SYNC_AUDIO_ORIGIN_FILTER
-                    excerpt = _listen_excerpt(calibration, start_s)
-                    excerpt_calibration, input_seek, output_seek = (
-                        excerpt if excerpt is not None else (calibration, 0.0, max(0.0, start_s)))
-                    graph = audio_filter(excerpt_calibration, crossfade_ms=self.crossfade_ms).replace(
-                        "[0:a:0]", f"[0:{self.target_stream_index}]{SYNC_AUDIO_ORIGIN_FILTER},"
+                    cmd = _aligned_listen_command(
+                        self.ffmpeg_bin, analysis_input_args(self.target_source_path), self.target_stream_index,
+                        calibration, start_s, self.crossfade_ms, out_path,
                     )
-                    # Extrait : recherche en entrée, horodatages rebasés à son début (fin de titre UHD : 46 s en
-                    # décodant depuis le début, au-delà du délai). Sinon origine du conteneur ramenée à 0 : le filtre
-                    # d'origine comblerait de silence tout ce qui précède le départ de la source (M2TS à 600 s).
-                    timeline = (["-ss", f"{input_seek:.3f}"] if excerpt is not None else ["-copyts", "-start_at_zero"])
-                    cmd = [
-                        self.ffmpeg_bin,
-                        "-nostdin",
-                        "-v",
-                        "error",
-                        *timeline,
-                        *analysis_input_args(self.target_source_path),
-                        "-filter_complex",
-                        graph,
-                        "-map",
-                        "[out]",
-                        "-ss",
-                        f"{output_seek:.3f}",
-                        "-t",
-                        "15",
-                        "-ac",
-                        "2",
-                        "-c:a",
-                        "pcm_s16le",
-                        str(out_path),
-                    ]
                 res = scanner._run(cmd, timeout=30, **subprocess_text_kwargs())
                 if res.returncode != 0:
                     raise RuntimeError(res.stderr)

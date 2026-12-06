@@ -12386,5 +12386,13 @@
   "Conversion de cadence changée pendant l'analyse : résultat écarté, relancer la synchro.": {
     "fra": "Conversion de cadence changée pendant l'analyse : résultat écarté, relancer la synchro.",
     "eng": "Cadence conversion changed during the analysis: result discarded, run the sync again."
+  },
+  "Répliques non disponibles : {error}": {
+    "fra": "Répliques non disponibles : {error}",
+    "eng": "Subtitle cues unavailable: {error}"
+  },
+  "Sous-titres image (PGS, VobSub…) : synchro par répliques impossible ; choisir une piste de sous-titres texte ou une référence audio.": {
+    "fra": "Sous-titres image (PGS, VobSub…) : synchro par répliques impossible ; choisir une piste de sous-titres texte ou une référence audio.",
+    "eng": "Image subtitles (PGS, VobSub…): cue-based sync is impossible; choose a text subtitle track or an audio reference."
   }
 }

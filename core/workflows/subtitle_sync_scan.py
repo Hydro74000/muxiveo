@@ -16,6 +16,11 @@ from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 
+#: Sous-titres image : la synchro par répliques exige une piste texte.
+IMAGE_SUBTITLES_UNSUPPORTED = ("Sous-titres image (PGS, VobSub…) : synchro par répliques impossible ; choisir une "
+                               "piste de sous-titres texte ou une référence audio.")
+
+
 class SubtitleSyncError(Exception):
     """Erreur survenue pendant l'analyse ou la synchronisation de sous-titres."""
     pass
@@ -137,6 +142,9 @@ class SubtitleSyncScanner:
         result = self._run(cmd, timeout=45.0, **subprocess_windows_no_window_kwargs())
         if result.returncode != 0:
             err = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else str(result.stderr)
+            if "from text to text or bitmap to bitmap" in err:
+                # Sous-titres image (PGS, VobSub, DVB) : aucune réplique texte à corréler.
+                raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
             raise SubtitleSyncError(f"Échec de l'extraction des sous-titres : {err}")
 
         text = result.stdout.decode("utf-8", errors="replace") if isinstance(result.stdout, bytes) else str(result.stdout)

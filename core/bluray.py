@@ -293,6 +293,7 @@ def analysis_title(path: Path | str) -> BluRayTitle | None:
     path = Path(path)
     if not is_bluray_playlist(path):
         return None
+    path = effective_playlist(path)
     title = title_for_playlist(path)
     if title is None or not title.segments:
         raise ValueError(f"Playlist Blu-ray invalide : {path}")
@@ -302,6 +303,28 @@ def analysis_title(path: Path | str) -> BluRayTitle | None:
     if not segment.out_time_s > segment.in_time_s:
         raise ValueError(f"Playlist Blu-ray invalide : {path}")
     return title
+
+
+def effective_playlist(path: Path | str) -> Path:
+    """MPLS que libbluray ouvre pour ce numéro : la principale (``BDMV/PLAYLIST``) si elle se lit, sinon sa copie
+    ``BDMV/BACKUP/PLAYLIST`` ; une requête qui désigne la copie est ainsi validée sur la playlist réellement lue."""
+    path = Path(path)
+    root = find_disc_root(path)
+    if root is None:
+        return path
+    for candidate in (root / "BDMV" / "PLAYLIST" / path.name, root / "BDMV" / "BACKUP" / "PLAYLIST" / path.name):
+        title = title_for_playlist(candidate) if candidate.is_file() else None
+        if title is not None and title.segments:
+            return candidate
+    return path
+
+
+def disc_tree_of(path: Path | str) -> list[Path]:
+    """Répertoires du disque d'une playlist, jamais destinations d'une écriture : ``BDMV`` (toutes les MPLS, CLPI,
+    clips et sauvegardes que libbluray inventorie ou ouvre) et ``CERTIFICATE``. ``[]`` pour un fichier ordinaire."""
+    path = Path(path)
+    root = find_disc_root(path) if is_bluray_playlist(path) else None
+    return [] if root is None else [root / "BDMV", root / "CERTIFICATE"]
 
 
 def _declared_play_items(path: Path) -> int:

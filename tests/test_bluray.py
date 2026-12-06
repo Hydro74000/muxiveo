@@ -862,34 +862,57 @@ def test_subtitle_scan_against_reference_audio_passes_its_cancel_token(tmp_path:
     assert seen.get("cancel_event") is token
 
 
-@pytest.mark.parametrize(("segments", "cadence", "start_s"), [
-    (((0, 300),), None, 600.0),
-    (((0, 300), (1_000_000, -200)), None, 1200.0),
-    (((0, 300), (1_000_000, -200)), None, 1000.2),   # fenêtre juste avant une jonction à saut négatif
-    (((0, 0),), (25.0, 24000 / 1001), 7600.0),        # conversion de cadence
-])
-def test_listen_excerpt_places_every_target_instant_like_the_full_calibration(segments, cadence, start_s) -> None:
+def test_listen_excerpt_plan_rebases_from_the_seek_point() -> None:
     from core.workflows.cadence import detect_cadence_from_metadata
     from core.workflows.sync_calibration import SyncCalibration, SyncSegment
     from ui.panels.remux_panel.widgets.sync_studio_dialog import _listen_excerpt
 
-    mismatch = detect_cadence_from_metadata(*cadence) if cadence else None
-    calibration = SyncCalibration(tuple(SyncSegment(a, b) for a, b in segments), cadence_mismatch=mismatch)
-    excerpt = _listen_excerpt(calibration, start_s)
-    assert excerpt is not None
-    rebased, input_seek, output_seek = excerpt
-    origin_ms = start_s * 1000.0 - output_seek * 1000.0
-    assert 0.0 <= output_seek <= 6.0
-    for step in range(0, 20_000, 250):  # instants de la cible lus par l'extrait
-        donor = input_seek * 1000.0 + step
-        assert rebased.output_time_ms(step) == pytest.approx(calibration.output_time_ms(donor) - origin_ms, abs=1e-6)
-
-
-def test_listen_excerpt_falls_back_near_the_start_or_in_a_silent_gap() -> None:
-    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
-    from ui.panels.remux_panel.widgets.sync_studio_dialog import _listen_excerpt
-
+    linear = _listen_excerpt(SyncCalibration((SyncSegment(0, 300),)), 600.0)
+    assert linear is not None
+    assert linear.input_seek == pytest.approx(594.7) and linear.output_seek == pytest.approx(5.0)
+    assert not linear.first_fade_in and linear.calibration.segments == (SyncSegment(0.0, 0.0),)
     assert _listen_excerpt(SyncCalibration((SyncSegment(0, 300),)), 2.0) is None
-    # Saut positif de 10 s à 100 s : la fenêtre à 100,5 s s'ouvre dans le silence inséré.
-    gap = SyncCalibration((SyncSegment(0, 0), SyncSegment(100_000, 10_000)))
-    assert _listen_excerpt(gap, 100.5) is None
+    cut = SyncCalibration((SyncSegment(0, 300), SyncSegment(1_000_000, -200)))
+    at_junction = _listen_excerpt(cut, 1000.3)  # premier instant joué du segment qui suit la coupe
+    assert at_junction is not None and at_junction.first_fade_in and at_junction.output_seek == pytest.approx(0.0)
+    before_junction = _listen_excerpt(cut, 1000.2)
+    assert before_junction is not None and not before_junction.first_fade_in
+    assert before_junction.calibration.segments[1].shift_ms == pytest.approx(-500.0)
+    gap = SyncCalibration((SyncSegment(0, 0), SyncSegment(7_600_000, 10_000)))
+    in_gap = _listen_excerpt(gap, 7600.5)  # silence inséré de 7600 à 7610 s : généré, pas décodé
+    assert in_gap is not None and in_gap.output_seek == pytest.approx(-9.5) and in_gap.first_fade_in
+    asetrate = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=detect_cadence_from_metadata(25.0, 24000 / 1001),
+                               cadence_audio_method="asetrate")
+    plan = _listen_excerpt(asetrate, 7600.0)
+    effective = 48000 / round(48000 * asetrate.cadence_mismatch.speed_factor)  # débit entier d'asetrate
+    assert plan is not None
+    assert plan.input_seek * effective + plan.output_seek == pytest.approx(7600.0)
+
+
+def test_effective_playlist_follows_libbluray_and_the_disc_tree_is_never_written(tmp_path: Path) -> None:
+    from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST, analysis_title, disc_tree_of, effective_playlist
+
+    root, main = _make_bluray_tree(tmp_path, playlist_id=12)  # principale : deux PlayItems
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00012.mpls"
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(_mpls_bytes([("00001", 10.0)]))  # copie divergente d'un seul PlayItem
+    assert effective_playlist(backup) == main
+    with pytest.raises(ValueError, match=UNSUPPORTED_ANALYSIS_PLAYLIST[:30]):
+        analysis_title(backup)  # validée sur la playlist que libbluray ouvre
+    main.write_bytes(b"MPLS0200")  # principale illisible : libbluray se replie sur la copie
+    assert effective_playlist(main) == backup and analysis_title(main).playlist_path == backup
+    assert disc_tree_of(main) == [root / "BDMV", root / "CERTIFICATE"]
+    assert disc_tree_of(tmp_path / "film.mkv") == []
+
+
+def test_image_subtitles_give_an_explicit_cue_refusal(tmp_path: Path, monkeypatch) -> None:
+    from core.workflows.subtitle_sync_scan import IMAGE_SUBTITLES_UNSUPPORTED, SubtitleSyncError, SubtitleSyncScanner
+
+    scanner = SubtitleSyncScanner("ffmpeg")
+    stderr = b"[sost#0:0/srt] Subtitle encoding currently only possible from text to text or bitmap to bitmap\n"
+    monkeypatch.setattr(scanner, "_run", lambda command, **_kw: subprocess.CompletedProcess(command, 1, b"", stderr))
+    movie = tmp_path / "film.mkv"
+    movie.write_bytes(b"")
+    with pytest.raises(SubtitleSyncError, match="Sous-titres image"):
+        scanner.extract_cues(movie, 3)
+    assert IMAGE_SUBTITLES_UNSUPPORTED.startswith("Sous-titres image")

@@ -27,33 +27,38 @@ from core.workflows.common.sync_rewrite import (
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 
 
-def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int | None = None) -> str:
-    """Fondus de bord sans chevauchement : la durée et les ancrages restent exacts.
-
-    ``sample_rate`` : débit réel de la piste, requis par la conversion de cadence ``asetrate``.
-    """
+def cadence_chain(calibration: SyncCalibration, sample_rate: int | None = None) -> str | None:
+    """Chaîne de conversion de cadence d'une calibration (``None`` : aucune), telle qu'``audio_filter`` l'applique."""
     from fractions import Fraction
 
     from core.workflows.cadence import build_cadence_audio_filter, build_speed_pitch_audio_filter
 
+    mismatch = calibration.active_cadence
+    if mismatch is None and calibration.cadence_pitch_factor == 1.0:
+        return None
+    if calibration.cadence_pitch_factor == 1.0 and mismatch is not None:
+        return build_cadence_audio_filter(mismatch, getattr(calibration, "cadence_audio_method", "atempo"),
+                                          sample_rate=sample_rate)
+    # Méthodes différentes composées : la hauteur ne suit plus la vitesse.
+    speed: Fraction | float = 1.0
+    if mismatch is not None:
+        speed = Fraction(mismatch.speed_ratio) if mismatch.speed_ratio else mismatch.speed_factor
+    return build_speed_pitch_audio_filter(speed, calibration.audio_pitch_factor, sample_rate)
+
+
+def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int | None = None, *,
+                 first_fade_in: bool = False) -> str:
+    """Fondus de bord sans chevauchement : la durée et les ancrages restent exacts.
+
+    ``sample_rate`` : débit réel de la piste, requis par la conversion de cadence ``asetrate``.
+    ``first_fade_in`` : fondu d'entrée aussi sur le premier segment (extrait qui commence à une jonction).
+    """
     segments = calibration.segments
     parts, labels, previous_end = [], [], 0.0
     in_labels = ["[0:a:0]"] * len(segments)
 
-    mismatch = calibration.active_cadence
-    if mismatch is not None or calibration.cadence_pitch_factor != 1.0:
-        if calibration.cadence_pitch_factor == 1.0 and mismatch is not None:
-            cadence_str = build_cadence_audio_filter(
-                mismatch,
-                getattr(calibration, "cadence_audio_method", "atempo"),
-                sample_rate=sample_rate,
-            )
-        else:
-            # Méthodes différentes composées : la hauteur ne suit plus la vitesse.
-            speed: Fraction | float = 1.0
-            if mismatch is not None:
-                speed = Fraction(mismatch.speed_ratio) if mismatch.speed_ratio else mismatch.speed_factor
-            cadence_str = build_speed_pitch_audio_filter(speed, calibration.audio_pitch_factor, sample_rate)
+    cadence_str = cadence_chain(calibration, sample_rate)
+    if cadence_str is not None:
         if len(segments) > 1:
             split_labels = "".join(f"[cin{i}]" for i in range(len(segments)))
             parts.append(f"[0:a:0]{cadence_str},asplit={len(segments)}{split_labels}")
@@ -77,7 +82,7 @@ def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int
         fade = max(0, crossfade_ms / 1000 / 2)
         if stop is not None:
             fade = min(fade, (stop - start) / 2000)
-        if fade and index:
+        if fade and (index or first_fade_in):
             chain += f",afade=t=in:d={fade:.6f}"
         if fade and stop is not None:
             chain += f",afade=t=out:st={max(0, (stop - start) / 1000 - fade):.6f}:d={fade:.6f}"

@@ -151,7 +151,8 @@ def test_sync_scan_refuses_an_unsupported_bluray_playlist_before_any_probe(tmp_p
 
 
 @pytest.mark.parametrize("target", ["BDMV/STREAM/00001.m2ts", "BDMV/CLIPINF/00001.clpi", "BDMV/index.bdmv",
-                                    "BDMV/PLAYLIST/00012.mpls"])
+                                    "BDMV/PLAYLIST/00012.mpls", "BDMV/PLAYLIST/00099.mpls",
+                                    "BDMV/CLIPINF/00077.clpi", "BDMV/calibration.json"])
 def test_sync_scan_never_writes_its_calibration_over_a_disc_file(tmp_path, target):
     from tests.test_bluray import _make_bluray_tree
 
@@ -162,14 +163,14 @@ def test_sync_scan_never_writes_its_calibration_over_a_disc_file(tmp_path, targe
     backup.parent.mkdir(parents=True)
     backup.write_bytes(playlist.read_bytes())
     destination = root / target
-    before = destination.read_bytes()
+    before = destination.read_bytes() if destination.exists() else None
     ctx, _sink = _ctx(SimpleNamespace(sync_cadence_auto_apply=False),
                       ports={"audio_scanner": lambda: pytest.fail("aucune analyse attendue"),
                              "detect_stream_kind": lambda *_a, **_k: "audio"})
-    with pytest.raises(Exception, match="désigne source de la requête"):
+    with pytest.raises(Exception, match="désigne (source de la requête|un fichier du disque)"):
         call(CATALOG, "sync.scan", {"ref": str(backup), "target": str(tmp_path / "t.mkv"),
                                     "output_json": str(destination)}, ctx)
-    assert destination.read_bytes() == before
+    assert (destination.read_bytes() if destination.exists() else None) == before
 
 
 # --- HDR ---------------------------------------------------------------------------------
