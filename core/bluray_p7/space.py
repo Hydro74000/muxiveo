@@ -151,10 +151,11 @@ def require_space(work_dir: Path, needed: int, what: str, *, cancelled: Callable
     from core.runner import TaskCancelledError
 
     deadline = time.monotonic() + RELEASE_WAIT_S
-    while (free := disk_usage(work_dir).free) < needed:
-        if cancelled is not None and cancelled():
+    while True:
+        free = disk_usage(work_dir).free
+        if cancelled is not None and cancelled():  # prioritaire, que la place soit revenue ou non
             raise TaskCancelledError()
-        if time.monotonic() >= deadline:
+        if free >= needed or time.monotonic() >= deadline:
             break
         time.sleep(0.5)
     if free < needed:

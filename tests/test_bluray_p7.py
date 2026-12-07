@@ -971,6 +971,8 @@ def test_space_estimate_counts_surveys_from_sampled_pes_and_refuses_early(tmp_pa
 
     with pytest.raises(TaskCancelledError):  # annulation pendant l'attente : jamais une erreur d'espace
         space.require_space(tmp_path, estimate.peak, "p7.mkv", cancelled=lambda: True)
+    with pytest.raises(TaskCancelledError):  # même si la place suffit : l'étape suivante ne démarre pas
+        space.require_space(tmp_path, 1, "p7.mkv", cancelled=lambda: True)
     assert "juste" in space.check_estimate(tmp_path, estimate)  # manque inférieur à l'incertitude : averti
     monkeypatch.setattr(space, "disk_usage", lambda _path: type("U", (), {"free": estimate.peak // 2})())
     with pytest.raises(space.InsufficientSpace):
