@@ -396,6 +396,8 @@ def start_extraction(info: FileInfo, targets: Sequence[tuple[ExtractionPlan, Pat
                 conflict = disc_write_conflict(Path(output), [info.path])
                 if conflict:
                     raise JobError(conflict, EXIT_ARGS)
+            # Doublons, dossiers, sorties imbriquées ; remplacement déjà confirmé par le panneau (``force``).
+            check_outputs([Path(output) for _plan, output in targets], source=Path(info.path), force=True)
             source = prepare_bluray_extraction(info, [plan for plan, _output in targets], tools=tools, run=run,
                                                work_root=work_root, output_path=Path(targets[0][1]),
                                                cancelled=signals._cancel_event.is_set,
@@ -477,15 +479,15 @@ def prepare_bluray_extraction(info: FileInfo, plans: Sequence[ExtractionPlan], *
     try:
         inventory = inspect_playlist(Path(info.path), owned.path / "sondage", ffmpeg=tools.ffmpeg,
                                      ffprobe=tools.ffprobe, cancelled=cancelled, warn=warn)
-        # EL conservée : annexe B tirée de l'EL de la passe (mode complet), ou EL en Matroska (tout mode).
-        keep_el = any(plan.layer == "el" and (not light or (plan.plan is not None and plan.plan.extension == ".mkv"))
-                      for plan in plans)
+        # EL en Matroska : EL de la passe conservée (tout mode) ; EL annexe B : flux confirmé par la passe.
+        keep_el = any(plan.layer == "el" and plan.plan is not None and plan.plan.extension == ".mkv" for plan in plans)
+        keep_el_hevc = not light and any(plan.layer == "el" and plan.plan is None for plan in plans)
         prepared = prepare_bluray_playlist(
             Path(info.path), pair, owned.path / "p7", retained=retained,
             raw_base=not light and any(plan.layer == "bl" for plan in plans),
             expected_signatures={index: entry.signature for index, entry in inventory.items()},
             ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe, dovi_tool=tools.dovi_tool, run=run, cancelled=cancelled,
-            warn=warn, keep_enhancement=keep_el, layers_only=light)
+            warn=warn, keep_enhancement=keep_el, layers_only=light, keep_enhancement_hevc=keep_el_hevc)
         return BlurayExtractionSource(prepared, Path(info.path), owned,
                                       owned.path / "p7" / "enhancement.mkv" if keep_el else None)
     except TaskCancelledError:
@@ -568,10 +570,12 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
             room(track_bytes(p7, int(prepared.raw_base_track)), "extraction BL")
             run(_annexb_of(tools.ffmpeg, p7, int(prepared.raw_base_track), str(candidate)), "extract-bl")
         elif plan.layer == "el":
-            if source.enhancement_mkv is None:
+            # Flux annexe B de l'EL relu et confirmé par la passe : copié tel quel.
+            enhancement_hevc = prepared.enhancement_hevc
+            if enhancement_hevc is None:
                 raise ValueError("Couche EL non conservée par la passe.")
-            room(size_of(source.enhancement_mkv), "extraction EL")
-            run(_annexb_of(tools.ffmpeg, source.enhancement_mkv, 0, str(candidate)), "extract-el")
+            room(size_of(enhancement_hevc), "extraction EL")
+            _copy_cancellable(enhancement_hevc, candidate, cancelled)
         elif plan.layer == "rpu":
             run(PipelineCommand([tools.dovi_tool, "extract-rpu", "-", "-o", str(candidate)],
                                 [_annexb_of(tools.ffmpeg, p7, 0, "-")]), "extract-rpu")
@@ -759,6 +763,7 @@ def extract(
         conflict = disc_write_conflict(output, [info.path])  # avant toute préparation
         if conflict:
             raise JobError(conflict, EXIT_ARGS)
+        check_outputs([Path(output)], source=Path(info.path), force=True)  # dossier, source : avant la passe
         own = prepare_bluray_extraction(info, [plan], tools=tools, run=run, work_root=work_root, output_path=output,
                                         cancelled=cancelled, warn=warn)
         try:

@@ -322,7 +322,7 @@ def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origi
     d'origine, segments recopiés tels quels, repère ``origin_90k`` de l'artefact, instant antérieur ramené à zéro) :
     jeux de l'époque ouverte avant ``IN`` repris à ``IN``, chacun à part (octets d'origine), jeux présentés de ``IN`` à
     ``OUT`` exclu, effacement écrit à ``OUT`` si une image y est encore affichée. Jeu défectueux d'avant ``IN`` :
-    écarté avec les jeux qui en dépendent, jusqu'au prochain début d'époque (règle de l'oracle de la passe). Vérifié
+    écarté avec les jeux qui en dépendent (même après ``IN`` : indécodables), jusqu'au prochain début d'époque. Vérifié
     par décodage du fichier écrit : chronologie de la référence bornée à ``IN`` – ``OUT``. Jeu indécodable à partir
     de ``IN`` : piste copiée telle quelle (r54), rien de déduit."""
     Item = tuple[int, int, bytes]
@@ -347,27 +347,28 @@ def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origi
         for time, items in display_sets(entries):
             if time >= out_90k:
                 continue
-            if time >= in_90k:
-                kept.append(items)
-            if built is None:
+            if built is None:  # source atypique à partir de IN : copiée telle quelle
+                if time >= in_90k:
+                    kept.append(items)
                 continue
             try:
                 display_set = [segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)]
                 fresh = pgs.starts_epoch(display_set)
                 if broken and not fresh:
-                    if time < in_90k:
-                        continue
-                    raise pgs.PgsDecodeError("jeu dépendant d'un jeu défectueux")
+                    continue  # dépend d'un jeu défectueux d'avant IN : indécodable, écarté jusqu'à la prochaine époque
                 broken = False
                 built.add(time, display_set)
             except pgs.PgsDecodeError:
                 if time >= in_90k:
-                    built = None  # source atypique à partir de IN : copiée telle quelle
+                    built = None
+                    kept.append(items)
                     continue
                 built, epoch, broken = pgs.Chronology(), [], True
                 continue
             if time < in_90k:
                 epoch = [items] if fresh else [*epoch, items]
+            else:
+                kept.append(items)
 
     def at(time: int) -> int:
         return max(0, time - origin_90k)

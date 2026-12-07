@@ -182,12 +182,14 @@ def prepare_bluray_playlist(
     expected_signatures: dict[int, tuple], ffmpeg: str, ffprobe: str, dovi_tool: str,
     run: Callable[[list[str], str], object], cancelled: Callable[[], bool] | None = None,
     warn: Callable[[str], None] | None = None, keep_enhancement: bool = False, layers_only: bool = False,
+    keep_enhancement_hevc: bool = False,
 ) -> PreparedPlaylist:
     """Prépare ``work_dir/p7.mkv`` (``work_dir`` créé ici, supprimé en cas d'échec).
 
     ``layers_only`` (extraction de couches seules, aucune piste retenue) : même passe et mêmes confrontations, seuls
     les flux annexe B confirmés de la BL et de l'EL sont rendus (``base_hevc``, ``enhancement_hevc``) — ni P7
-    combinée ni réécriture.
+    combinée ni réécriture. ``keep_enhancement_hevc`` : flux annexe B de l'EL confirmé par la passe gardé aussi en
+    mode complet (``enhancement_hevc``, extraction de l'EL).
 
     ``retained`` : index démultiplexés des pistes retenues (ordre des pistes de l'artefact après la vidéo, et après
     la BL brute en seconde piste si ``raw_base``, D6) ; ``expected_signatures`` : signatures de l'inventaire
@@ -199,7 +201,7 @@ def prepare_bluray_playlist(
             return _prepare(Path(source), pair, work_dir, retained=tuple(retained), raw_base=raw_base,
                             expected=expected_signatures, ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool,
                             run=run, cancelled=cancelled, warn=warn, keep_enhancement=keep_enhancement,
-                            layers_only=layers_only)
+                            layers_only=layers_only, keep_enhancement_hevc=keep_enhancement_hevc)
         except PassCheckError as exc:
             # D3 : tout refus de confrontation propose la base seule.
             if "base seule" in str(exc):
@@ -235,7 +237,7 @@ def _prepare(
     source: Path, pair: BluRayDolbyVision, work_dir: Path, *, retained: tuple[int, ...], raw_base: bool,
     expected: dict[int, tuple], ffmpeg: str, ffprobe: str, dovi_tool: str, run: Callable[[list[str], str], object],
     cancelled: Callable[[], bool] | None, warn: Callable[[str], None] | None, keep_enhancement: bool,
-    layers_only: bool = False,
+    layers_only: bool = False, keep_enhancement_hevc: bool = False,
 ) -> PreparedPlaylist:
     from core.runner import TaskCancelledError
     from core.workflows.common.ffmpeg_runtime import matroska_output_args
@@ -322,7 +324,7 @@ def _prepare(
         retained_pids={pids[index] for index in retained}, raw_base=raw_base, pgs_pids=pgs_pids,
         split_pids={pids[index] for index in retained if probe.streams[index].codec_name == "truehd"},
         filter_pids=set(filtered),
-        keep_enhancement=keep_enhancement, cancelled=cancelled, layers_only=layers_only)
+        keep_enhancement=keep_enhancement or keep_enhancement_hevc, cancelled=cancelled, layers_only=layers_only)
     check_cancel()
     if (tight := check_estimate(work_dir, estimate_)) is not None:
         note(tight)
@@ -534,6 +536,7 @@ def _prepare(
             layer_bytes=sum(int(window["size"].astype(np.int64).sum()) for index in layers
                             for window in _windows(records[pids[index]])),
             transform=transform, leading=leading, shift_ms=shift_ms, keep_enhancement=keep_enhancement,
+            keep_enhancement_hevc=keep_enhancement_hevc,
             require_space=space, collect={track: oracle.feed for track, oracle in subtitles.items()},
             observers={track: _flac_observer(verifier) for track, verifier in verifiers.items()},
             layers_only=layers_only)
@@ -573,7 +576,7 @@ def _prepare(
         advance_ms=PASS_LEAD_90K // 90 - shift_ms,
         pgs_leading={index: list(planned.leading) for index, planned in pgs_plans.items()},
         base_hevc=p7 if layers_only else None,
-        enhancement_hevc=work_dir / "enhancement.hevc" if layers_only else None)
+        enhancement_hevc=work_dir / "enhancement.hevc" if layers_only or keep_enhancement_hevc else None)
 
 
 def _flac_observer(verifier: FlacVerifier) -> Callable[[MatroskaBlock], None]:

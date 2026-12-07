@@ -395,3 +395,22 @@ def test_cancellation_survives_a_candidate_that_cannot_be_removed(tmp_path, monk
         extract.extract(info, plan, tmp_path / "audio.ac3", tools=extract.ExtractTools("ffmpeg"), run=run,
                         warn=warnings.append)
     assert released and warnings and "non supprimé" in warnings[0]
+
+
+def test_directory_output_is_refused_before_the_pass_in_isolated_calls(tmp_path, monkeypatch):
+    """Appel isolé (``force``) vers une destination qui est un dossier : refus avant toute préparation."""
+    from core.bluray_p7 import prepare as prepare_module
+    from core.jobs import extract
+    from core.jobs.errors import JobError
+
+    path = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
+    pair = BluRayDolbyVision(0, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
+    info = FileInfo(path, "mpegts", 1, None, None, bluray_dolby_vision=pair)
+    info.video_tracks = [SimpleNamespace(index=0, codec="hevc", dovi_profile=7, language=None)]
+    monkeypatch.setattr(prepare_module, "inspect_playlist",
+                        lambda *_a, **_k: pytest.fail("passe lancée malgré une destination-dossier"))
+    target = tmp_path / "sortie.rpu.bin"
+    target.mkdir()
+    with pytest.raises(JobError, match="est un dossier"):
+        extract.extract(info, extract.plan_track(info, 0, layer="rpu"), target, tools=extract.ExtractTools("ffmpeg"),
+                        run=lambda *_a: None, force=True, work_root=tmp_path / "work")

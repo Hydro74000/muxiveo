@@ -604,7 +604,8 @@ def test_real_playlist_extraction_reads_the_disc_once_for_a_mixed_request(tmp_pa
     plans = [jobs.plan_track(info, pair.base_index, container=True), jobs.plan_track(info, audio),
              jobs.plan_track(info, subtitle), jobs.plan_track(info, pair.base_index, layer="bl"),
              jobs.plan_track(info, pair.base_index, layer="rpu"), jobs.plan_track(info, subtitle, container=True),
-             jobs.plan_track(info, pair.enhancement_index, container=True)]
+             jobs.plan_track(info, pair.enhancement_index, container=True),
+             jobs.plan_track(info, pair.base_index, layer="el")]
     tools = jobs.ExtractTools("ffmpeg", "dovi_tool", ffprobe="ffprobe")
     run = jobs.tool_runner(CancelToken())
     outputs = [tmp_path / plan.default_name for plan in plans]
@@ -647,7 +648,16 @@ def test_real_playlist_extraction_reads_the_disc_once_for_a_mixed_request(tmp_pa
 
     # EL en Matroska et P7 extraites sur le même repère que l'artefact (premier instant identique).
     assert first_pts(outputs[6]) == first_pts(outputs[0])
-    light = tmp_path / "seul.rpu.bin"
-    rpu_plan = jobs.plan_track(info, pair.base_index, layer="rpu")
-    jobs.extract(info, rpu_plan, light, tools=tools, run=run, work_root=tmp_path / "work")
-    assert light.read_bytes() == outputs[4].read_bytes()
+    # Mode léger (RPU + EL, une passe) : mêmes octets que le mode complet.
+    light_plans = [jobs.plan_track(info, pair.base_index, layer="rpu"), jobs.plan_track(info, pair.base_index, layer="el")]
+    light_outputs = [tmp_path / "seul.rpu.bin", tmp_path / "seul.el.hevc"]
+    light_source = jobs.prepare_bluray_extraction(info, light_plans, tools=tools, run=run, work_root=tmp_path / "work",
+                                                  output_path=light_outputs[0])
+    assert light_source is not None and light_source.light
+    try:
+        for plan, output in zip(light_plans, light_outputs):
+            jobs.extract(info, plan, output, tools=tools, run=run, source=light_source)
+    finally:
+        light_source.close()
+    assert light_outputs[0].read_bytes() == outputs[4].read_bytes()
+    assert light_outputs[1].read_bytes() == outputs[7].read_bytes()

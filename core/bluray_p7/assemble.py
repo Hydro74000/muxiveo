@@ -250,7 +250,7 @@ def assemble_p7(
     keep_enhancement: bool = False, require_space: Callable[[int, str], None] | None = None,
     collect: dict[int, Callable[[MatroskaBlock], None]] | None = None,
     observers: dict[int, Callable[[MatroskaBlock], None]] | None = None,
-    layers_only: bool = False,
+    layers_only: bool = False, keep_enhancement_hevc: bool = False,
 ) -> Path:
     """``work_dir/p7.mkv`` : BL de ``playlist.mkv`` (piste 0) remplacée par la P7, autres pistes recopiées.
 
@@ -284,7 +284,8 @@ def assemble_p7(
     run(mux_command(dovi_tool, base, enhanced, combined), "Blu-ray Dolby Vision P7")
     base_size = base.stat().st_size
     base.unlink()
-    enhanced.unlink()
+    if not keep_enhancement_hevc:  # EL annexe B confirmée, gardée pour son extraction
+        enhanced.unlink()
     if require_space is not None:
         # La P7 remplace la BL de ``playlist.mkv`` : seules les autres pistes s'y ajoutent.
         size = combined.stat().st_size + max(0, playlist.stat().st_size - base_size)
