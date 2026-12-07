@@ -1434,3 +1434,26 @@ def test_track_identifier_starting_with_a_zero_byte_is_not_a_difference():
     assert _entry_fields(entry(uid)) == _entry_fields(entry(uid[1:]))
     assert _entry_fields(entry(uid)) != _entry_fields(entry(bytes([1]) + uid[1:]))
     assert _entry_fields(entry(uid)) != _entry_fields(entry(uid, "A_EAC3"))
+
+
+def test_sup_extraction_keeps_exact_times_and_clears_a_display_still_shown_at_out(tmp_path):
+    """``.sup`` depuis la référence de la passe : jeu d'avant ``IN`` écarté, jeu repris placé à ``IN``, jeu présenté
+    à son PTS exact (90 kHz, repère de l'artefact), effacement écrit à ``OUT`` et vérifié au décodage."""
+    from core.bluray_p7 import pgs
+    from core.bluray_p7.subtitles import read_sup, write_sup
+    from core.bluray_p7.survey import write_pes_payloads
+    from tests._bluray_ts import subtitle
+
+    origin, in_90k, out_90k = 1_000_000, 1_090_000, 1_900_000
+    reference = tmp_path / "pgs.ref"
+    write_pes_payloads(reference, [(1, in_90k - 90_000, in_90k - 90_000, b"".join(subtitle(2))),
+                                   (2, in_90k + 45_001, in_90k + 45_001, b"".join(subtitle(1)))])
+    output = tmp_path / "piste.sup"
+    write_sup(reference, output, leading=[b"".join(subtitle(3))], in_90k=in_90k, out_90k=out_90k, origin_90k=origin)
+    sets = read_sup(output)
+    assert [time for time, _segments in sets] == [in_90k - origin, in_90k + 45_001 - origin, out_90k - origin]
+    built = pgs.Chronology()
+    for time, display_set in sets:
+        built.add(time, display_set)
+    changes = built.finish()
+    assert changes[-1].empty and changes[-1].time == out_90k - origin

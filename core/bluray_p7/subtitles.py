@@ -12,7 +12,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Generator, Iterable
+from typing import Callable, Generator, Iterable, Sequence
 
 import numpy as np
 
@@ -268,3 +268,95 @@ class WrittenSubtitles:
             pgs.compare(wanted, self._built.finish(), label=self._label)
         except pgs.PgsDecodeError as exc:
             raise PassCheckError(f"Sous-titres PGS de p7.mkv : {exc}") from exc
+
+
+def clear_set(display_sets: Iterable[list[bytes]]) -> list[bytes] | None:
+    """Jeu d'effacement après ``display_sets`` : PCS du dernier jeu sans objet (état normal, numéro de composition
+    suivant), fenêtres du dernier WDS (un PCS vide sans WDS peut être ignoré tant que le plan est occupé), END."""
+    pcs_segment = wds_segment = None
+    for display_set in display_sets:
+        for segment in display_set:
+            if segment[:1] == bytes([pgs.PCS]):
+                pcs_segment = segment
+            elif segment[:1] == bytes([pgs.WDS]):
+                wds_segment = segment
+    if pcs_segment is None or len(pcs_segment) < 14:
+        return None
+    data = pcs_segment[3:]
+    number = (int.from_bytes(data[5:7], "big") + 1) % 65536
+    body = data[:5] + number.to_bytes(2, "big") + b"\x00\x00" + data[9:10] + b"\x00"
+    found = [bytes([pgs.PCS]) + len(body).to_bytes(2, "big") + body]
+    if wds_segment is not None:
+        found.append(wds_segment)
+    found.append(bytes([pgs.END, 0, 0]))
+    return found
+
+
+def _sup_entry(pts: int, dts: int, segment: bytes) -> bytes:
+    return b"PG" + (pts & 0xFFFFFFFF).to_bytes(4, "big") + (dts & 0xFFFFFFFF).to_bytes(4, "big") + segment
+
+
+def read_sup(path: Path) -> list[tuple[int, list[bytes]]]:
+    """Jeux d'un ``.sup`` : (PTS du PCS, segments), dans l'ordre."""
+    data = path.read_bytes()
+    sets: list[tuple[int, list[bytes]]] = []
+    offset = 0
+    while offset < len(data):
+        if data[offset:offset + 2] != b"PG" or offset + 13 > len(data):
+            raise pgs.PgsDecodeError(f"en-tête .sup invalide à l'octet {offset}")
+        pts = int.from_bytes(data[offset + 2:offset + 6], "big")
+        size = int.from_bytes(data[offset + 11:offset + 13], "big")
+        segment = data[offset + 10:offset + 13 + size]
+        if len(segment) != 3 + size:
+            raise pgs.PgsDecodeError("segment .sup tronqué")
+        if segment[:1] == bytes([pgs.PCS]) or not sets:
+            sets.append((pts, []))
+        sets[-1][1].append(segment)
+        offset += 13 + size
+    return sets
+
+
+def write_sup(reference: Path, output: Path, *, leading: Sequence[bytes], in_90k: int, out_90k: int, origin_90k: int,
+              cancelled: Callable[[], bool] | None = None) -> None:
+    """``.sup`` de la piste telle que la playlist la présente, depuis la référence de la passe (PTS / DTS d'origine à
+    90 kHz, segments recopiés tels quels, repère ``origin_90k``) : jeux repris d'avant ``IN`` placés à ``IN``, jeux
+    présentés de ``IN`` à ``OUT`` exclu, effacement écrit à ``OUT`` si une image y est encore affichée. Vérifié par
+    décodage du fichier écrit : image présente juste avant ``OUT``, absente à ``OUT``."""
+    groups: list[tuple[int, list[tuple[int, int, bytes]]]] = [
+        (in_90k, [(in_90k, in_90k, payload)]) for payload in leading]
+    with closing(_entries(reference, cancelled)) as entries:
+        current: list[tuple[int, int, bytes]] | None = None
+        for _spn, pts, dts, payload in entries:
+            if payload[:1] == bytes([pgs.PCS]):
+                current = [] if in_90k <= pts < out_90k else None
+                if current is not None:
+                    groups.append((pts, current))
+            if current is not None:
+                current.append((pts, dts, payload))
+    sets = [(time, [segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)])
+            for time, items in groups]
+    built = pgs.Chronology()
+    try:
+        for time, display_set in sets:
+            built.add(time, display_set)
+        open_at_out = not built.empty
+    except pgs.PgsDecodeError:
+        open_at_out = False  # source atypique : copiée telle quelle (r54), sans effacement déduit
+    clear = clear_set(display_set for _time, display_set in sets) if open_at_out else None
+    with output.open("wb") as handle:
+        for _time, items in groups:
+            for pts, dts, payload in items:
+                for segment in pgs.split_segments(payload):
+                    handle.write(_sup_entry(pts - origin_90k, max(0, dts - origin_90k), segment))
+        if clear is not None:
+            for segment in clear:
+                handle.write(_sup_entry(out_90k - origin_90k, out_90k - origin_90k, segment))
+    if clear is not None:
+        decoded = pgs.Chronology()
+        for time, display_set in read_sup(output):
+            decoded.add(time, display_set)
+        changes = decoded.finish()
+        before = [change for change in changes if change.time < out_90k - origin_90k]
+        at_out = [change for change in changes if change.time <= out_90k - origin_90k]
+        if not before or before[-1].empty or not at_out or not at_out[-1].empty:
+            raise pgs.PgsDecodeError("effacement à OUT non vérifié au décodage du .sup")

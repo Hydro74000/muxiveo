@@ -335,55 +335,6 @@ def _origin(monkeypatch, *, container, layers, audio, enhancement=None, second_a
         "format": {"start_time": str(container), "format_name": "mpegts"}, "streams": streams})
 
 
-@pytest.mark.parametrize("starts,retained,accepted", [
-    ({}, [2], True),                                    # disque réel : tout à 4199,000 s
-    ({"audio": 4199.0005}, [2], True),                  # écart sous la milliseconde
-    ({"audio": 4200.0}, [2], False),                    # audio retenu en retard sur la vidéo
-    ({"layers": 4199.5}, [2], False),                   # vidéo en retard sur le conteneur
-    ({"enhancement": 4199.042}, [2], False),            # EL décalée de la BL
-    ({"enhancement": 4199.0007}, [2], False),           # même sous la milliseconde : appariement exact exigé
-    ({"second_audio": "N/A"}, [2, 3], False),           # flux retenu sans origine lisible
-    ({"second_audio": 4200.0}, [2, 3], False),          # second audio relu seul s'il est décalé ou réécrit
-    ({"subtitle": 4225.943}, [2, 6], False),            # PGS retenu démarrant plus tard
-    ({"audio": 4200.0}, [], True),                      # vidéo seule de la playlist
-])
-def test_p7_requires_every_retained_playlist_track_on_the_video_origin(monkeypatch, starts, retained, accepted):
-    _origin(monkeypatch, container=4199.0, layers=starts.get("layers", 4199.0), audio=starts.get("audio", 4199.0),
-            enhancement=starts.get("enhancement"), second_audio=starts.get("second_audio", 4199.0),
-            subtitle=starts.get("subtitle", 4199.0))
-
-    def check():
-        bluray_dovi.require_common_origin(Path("00800.mpls"), PAIR, "ffprobe", retained_streams=retained,
-                                          cancelled=None)
-
-    if accepted:
-        check()
-    else:
-        with pytest.raises(RuntimeError, match="base seule"):
-            check()
-
-
-def test_layers_are_demuxed_on_the_ffmpeg_timeline(tmp_path, monkeypatch):
-    monkeypatch.setattr(bluray_dovi, "title_for_playlist", lambda _path: SimpleNamespace(segments=()))
-    _origin(monkeypatch, container=4199.0, layers=4199.0, audio=4199.0)
-
-    class StopAfterCommand(Exception):
-        pass
-
-    def run(command, label):
-        # Sans -copyts : sauts de jonction corrigés par FFmpeg, comme pour toute autre lecture de la playlist.
-        assert "-copyts" not in command
-        assert command[command.index("-itsoffset") + 1] == "0.000000000"
-        assert command.index("-itsoffset") < command.index("-i") < command.index("-map")
-        raise StopAfterCommand
-
-    with pytest.raises(StopAfterCommand):
-        bluray_dovi.prepare_bluray_dolby_vision(
-            tmp_path / "00800.mpls", PAIR, tmp_path / "work", ffmpeg="ffmpeg", dovi_tool="dovi_tool", run=run,
-            cancelled=None,
-        )
-
-
 def _m2ts(path, pids):
     packets = bytearray()
     for pid in pids:
@@ -415,41 +366,6 @@ def _clpi(path, pid, points, *, stc_sequences=1):
 
 def _segment(clip, start, end):
     return SimpleNamespace(path=clip, clip_id=clip.stem, in_time_s=start, out_time_s=end)
-
-
-def test_layer_size_counts_every_played_segment_from_the_ep_map(tmp_path):
-    (tmp_path / "STREAM").mkdir()
-    (tmp_path / "CLIPINF").mkdir()
-    # Sans EP_map : clip entier par segment, chaque passage d'un clip rejoué compté.
-    mixed = _m2ts(tmp_path / "STREAM" / "00001.m2ts", [PAIR.base_pid, 0x1100] * 4096)
-    title = SimpleNamespace(segments=(_segment(mixed, 0, 10), _segment(mixed, 0, 10)))
-    assert bluray_dovi.estimated_layer_bytes(title, PAIR) == mixed.stat().st_size
-    # Débit variable : première moitié du clip faite des couches. EP_map : instants 0, 11,65 et 23,3 s aux
-    # paquets 0, 4096 et 8192 ; segment sur la première moitié, toute en BL.
-    clip = _m2ts(tmp_path / "STREAM" / "00002.m2ts", [PAIR.base_pid] * 4096 + [0x1100] * 4096)
-    clpi = _clpi(tmp_path / "CLIPINF" / "00002.clpi", PAIR.base_pid, [(0, 0), (1, 4096), (2, 8192)])
-    assert bluray_dovi.clip_entry_points(clpi, PAIR.base_pid) == [
-        (0.0, 0), pytest.approx((2**20 / 90000, 4096)), pytest.approx((2**21 / 90000, 8192))]
-    title = SimpleNamespace(segments=(_segment(clip, 0, 2**20 / 90000),))
-    assert bluray_dovi.estimated_layer_bytes(title, PAIR) == clip.stat().st_size // 2
-    # Deux séquences STC : un même instant peut revenir, EP_map écartée (clip entier).
-    _clpi(tmp_path / "CLIPINF" / "00002.clpi", PAIR.base_pid, [(0, 0), (1, 4096), (2, 8192)], stc_sequences=2)
-    size = clip.stat().st_size
-    assert bluray_dovi._played_range(title.segments[0], PAIR.base_pid, size) == (0, size)
-
-
-def test_insufficient_space_stops_before_demuxing_the_layers(tmp_path, monkeypatch):
-    clip = _m2ts(tmp_path / "00001.m2ts", [PAIR.base_pid] * 32)
-    monkeypatch.setattr(bluray_dovi, "title_for_playlist",
-                        lambda _path: SimpleNamespace(segments=(_segment(clip, 0, 10),)))
-    monkeypatch.setattr(bluray_dovi, "disk_usage", lambda _path: SimpleNamespace(free=clip.stat().st_size - 1))
-    run = Mock()
-    with pytest.raises(RuntimeError, match="Espace de travail insuffisant"):
-        bluray_dovi.prepare_bluray_dolby_vision(
-            tmp_path / "00800.mpls", PAIR, tmp_path / "work", ffmpeg="ffmpeg", dovi_tool="dovi_tool",
-            run=run, cancelled=None,
-        )
-    run.assert_not_called()
 
 
 def _nals(*types):

@@ -7,14 +7,19 @@ from pathlib import Path
 from typing import Any, Literal
 
 from core.inspector import FileInspector
+from core.jobs.constants import EXIT_ARGS
+from core.jobs.errors import JobError
 from core.jobs.extract import (
     ExtractionPlan,
     ExtractTools,
     check_outputs,
+    default_output_dir,
     extract,
     plan_all,
     plan_attachment,
+    needs_single_pass,
     plan_track,
+    prepare_bluray_extraction,
     required_tools,
     skip_reasons,
     tool_runner,
@@ -112,29 +117,44 @@ def media_extract(request: ExtractRequest, ctx: ExecutionContext) -> ExtractResu
     if request.all:
         for track, reason in skip_reasons(info, [plan for plan, _out in planned]):
             ctx.events.warning(f"Piste {track} ignorée : {reason}", code="extract_skipped")
-    output_dir = Path(request.output_dir or Path(request.source).parent)
+    output_dir = Path(request.output_dir or default_output_dir(Path(request.source)))
     targets = [(plan, out if out is not None else output_dir / plan.default_name) for plan, out in planned]
     check_outputs([target for _plan, target in targets], source=Path(request.source), force=request.force)
+    from core.bluray import disc_write_conflict
+
+    for _plan, target in targets:  # toutes les destinations, avant la passe, --force compris
+        conflict = disc_write_conflict(Path(target), [Path(request.source)])
+        if conflict:
+            raise JobError(conflict, EXIT_ARGS)
     results = [{**plan.describe(), "path": str(target)} for plan, target in targets]
     if request.dry_run:
         return ExtractResult(outputs=tuple(results), dry_run=True)
     tools = ExtractTools(ffmpeg=ctx.tool("ffmpeg"), dovi_tool=ctx.tool("dovi_tool"),
                          hdr10plus_tool=ctx.tool("hdr10plus"), ffprobe=ctx.tool("ffprobe"))
     required_tools([plan for plan, _target in targets], tools)
-    # Dossier de travail : reconstitution P7 d'une piste Dolby Vision Blu-ray seulement.
+    # Dossier de travail : lecture unique d'une playlist Blu-ray Dolby Vision P7 (une passe pour toute la demande).
     work_root = (Path(ctx.overrides.work_dir or ctx.config.work_dir)
-                 if any(plan.bluray_layers is not None for plan, _target in targets) else None)
-    total = len(targets)
-    for position, (plan, target) in enumerate(targets):
-        ctx.cancel.raise_if_cancelled()
-        ctx.events.progress(pct=100.0 * position / total, stage=plan.kind, layer=plan.layer, label=plan.label or None)
-        ctx.events.log("info", f"Extraction {position + 1}/{total} : {plan.label or plan.kind} → {target}")
+                 if any(needs_single_pass(plan) for plan, _target in targets) else None)
+    source = prepare_bluray_extraction(
+        info, [plan for plan, _target in targets], tools=tools, run=tool_runner(ctx.cancel), work_root=work_root,
+        output_path=targets[0][1] if targets else output_dir, cancelled=ctx.cancel.event.is_set,
+        warn=lambda message: ctx.events.warning(message, code="bluray_p7"))
+    try:
+        total = len(targets)
+        for position, (plan, target) in enumerate(targets):
+            ctx.cancel.raise_if_cancelled()
+            ctx.events.progress(pct=100.0 * position / total, stage=plan.kind, layer=plan.layer,
+                                label=plan.label or None)
+            ctx.events.log("info", f"Extraction {position + 1}/{total} : {plan.label or plan.kind} → {target}")
 
-        def stage_pct(pct: int, done: int = position) -> None:
-            ctx.events.progress(pct=(done + pct / 100.0) * 100.0 / total)
+            def stage_pct(pct: int, done: int = position) -> None:
+                ctx.events.progress(pct=(done + pct / 100.0) * 100.0 / total)
 
-        extract(info, plan, target, tools=tools, run=tool_runner(ctx.cancel, stage_pct), force=request.force,
-                work_root=work_root, cancelled=ctx.cancel.event.is_set)
-        ctx.events.artifact("output", str(target))
+            extract(info, plan, target, tools=tools, run=tool_runner(ctx.cancel, stage_pct), force=request.force,
+                    work_root=work_root, cancelled=ctx.cancel.event.is_set, source=source)
+            ctx.events.artifact("output", str(target))
+    finally:
+        if source is not None:
+            source.close()
     ctx.events.progress(pct=100.0)
     return ExtractResult(outputs=tuple(results))

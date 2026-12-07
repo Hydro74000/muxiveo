@@ -581,3 +581,64 @@ def test_real_playlist_encode_reads_the_disc_once_and_keeps_every_track_in_place
                                     (["-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}"],
                                      audio[0]))]
     assert hashes[0] == hashes[1]
+
+
+@pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
+def test_real_playlist_extraction_reads_the_disc_once_for_a_mixed_request(tmp_path, qt_app):
+    """Extraction réelle mixte (P7 Matroska, audio, PGS ``.sup``, BL, RPU) : une seule lecture de la playlist, aucune
+    commande ``bluray:`` ensuite ; P7 signalée, audio identique à la lecture de la playlist, ``.sup`` décodable ; puis
+    RPU seul en mode léger (sans P7 combinée)."""
+    import unittest.mock
+
+    from core.bluray_p7.subtitles import read_sup
+    from core.inspector import FileInspector
+    from core.jobs import extract as jobs
+    from core.service.context import CancelToken
+
+    playlist = Path(str(PLAYLIST))
+    info = FileInspector().inspect(playlist)
+    pair = info.bluray_dolby_vision
+    assert pair is not None
+    audio = info.audio_tracks[0].index
+    subtitle = info.subtitle_tracks[0].index
+    plans = [jobs.plan_track(info, pair.base_index, container=True), jobs.plan_track(info, audio),
+             jobs.plan_track(info, subtitle), jobs.plan_track(info, pair.base_index, layer="bl"),
+             jobs.plan_track(info, pair.base_index, layer="rpu")]
+    tools = jobs.ExtractTools("ffmpeg", "dovi_tool", ffprobe="ffprobe")
+    run = jobs.tool_runner(CancelToken())
+    outputs = [tmp_path / plan.default_name for plan in plans]
+    commands: list[list[str]] = []
+    original = subprocess.Popen
+
+    def spy(command, *args, **kwargs):
+        commands.append([str(part) for part in command])
+        return original(command, *args, **kwargs)
+
+    with unittest.mock.patch("subprocess.Popen", spy):
+        source = jobs.prepare_bluray_extraction(info, plans, tools=tools, run=run, work_root=tmp_path / "work",
+                                                output_path=outputs[0])
+        assert source is not None and not source.light
+        try:
+            for plan, output in zip(plans, outputs):
+                jobs.extract(info, plan, output, tools=tools, run=run, source=source)
+        finally:
+            source.close()
+    after = commands[next(rank for rank, command in enumerate(commands) if "pipe:0" in command) + 1:]
+    assert not [command for command in after if any("bluray:" in part or part.endswith(".m2ts") for part in command)]
+    assert all(output.stat().st_size > 0 for output in outputs)
+    side = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream_side_data=dv_profile",
+                                      "-of", "json", str(outputs[0])], check=True, capture_output=True, text=True,
+                                     timeout=120).stdout)["streams"][0]
+    assert side["side_data_list"][0]["dv_profile"] == 7
+    hashes = [subprocess.run(["ffmpeg", "-v", "error", *source_args, "-map", f"0:{index}", "-c", "copy", "-f",
+                              "streamhash", "-hash", "md5", "-"], check=True, capture_output=True, text=True,
+                             timeout=600).stdout.split("=")[-1]
+              for source_args, index in ((["-i", str(outputs[1])], 0),
+                                         (["-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}"],
+                                          audio))]
+    assert hashes[0] == hashes[1]
+    assert read_sup(outputs[2]) is not None
+    light = tmp_path / "seul.rpu.bin"
+    rpu_plan = jobs.plan_track(info, pair.base_index, layer="rpu")
+    jobs.extract(info, rpu_plan, light, tools=tools, run=run, work_root=tmp_path / "work")
+    assert light.read_bytes() == outputs[4].read_bytes()

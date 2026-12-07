@@ -75,6 +75,11 @@ class PreparedPlaylist:
     #: Avance de l'artefact sur la lecture ``bluray:`` (ms) : premier contenu antérieur au départ du format. Les
     #: pistes de l'artefact y sont ``advance_ms`` plus tard que dans la lecture de la playlist.
     advance_ms: int = 0
+    #: Jeux PGS d'avant ``IN`` repris à ``IN`` (octets d'origine), par index : extraction ``.sup`` exacte.
+    pgs_leading: dict[int, list[bytes]] = field(default_factory=dict)
+    #: Mode léger (``layers_only``) : flux annexe B confirmés de la BL et de l'EL (``path`` : BL) ; sinon ``None``.
+    base_hevc: Path | None = None
+    enhancement_hevc: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -176,9 +181,13 @@ def prepare_bluray_playlist(
     source: Path, pair: BluRayDolbyVision, work_dir: Path, *, retained: Sequence[int], raw_base: bool = False,
     expected_signatures: dict[int, tuple], ffmpeg: str, ffprobe: str, dovi_tool: str,
     run: Callable[[list[str], str], object], cancelled: Callable[[], bool] | None = None,
-    warn: Callable[[str], None] | None = None, keep_enhancement: bool = False,
+    warn: Callable[[str], None] | None = None, keep_enhancement: bool = False, layers_only: bool = False,
 ) -> PreparedPlaylist:
     """Prépare ``work_dir/p7.mkv`` (``work_dir`` créé ici, supprimé en cas d'échec).
+
+    ``layers_only`` (extraction de couches seules, aucune piste retenue) : même passe et mêmes confrontations, seuls
+    les flux annexe B confirmés de la BL et de l'EL sont rendus (``base_hevc``, ``enhancement_hevc``) — ni P7
+    combinée ni réécriture.
 
     ``retained`` : index démultiplexés des pistes retenues (ordre des pistes de l'artefact après la vidéo, et après
     la BL brute en seconde piste si ``raw_base``, D6) ; ``expected_signatures`` : signatures de l'inventaire
@@ -189,7 +198,8 @@ def prepare_bluray_playlist(
         try:
             return _prepare(Path(source), pair, work_dir, retained=tuple(retained), raw_base=raw_base,
                             expected=expected_signatures, ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool,
-                            run=run, cancelled=cancelled, warn=warn, keep_enhancement=keep_enhancement)
+                            run=run, cancelled=cancelled, warn=warn, keep_enhancement=keep_enhancement,
+                            layers_only=layers_only)
         except PassCheckError as exc:
             # D3 : tout refus de confrontation propose la base seule.
             if "base seule" in str(exc):
@@ -225,6 +235,7 @@ def _prepare(
     source: Path, pair: BluRayDolbyVision, work_dir: Path, *, retained: tuple[int, ...], raw_base: bool,
     expected: dict[int, tuple], ffmpeg: str, ffprobe: str, dovi_tool: str, run: Callable[[list[str], str], object],
     cancelled: Callable[[], bool] | None, warn: Callable[[str], None] | None, keep_enhancement: bool,
+    layers_only: bool = False,
 ) -> PreparedPlaylist:
     from core.runner import TaskCancelledError
     from core.workflows.common.ffmpeg_runtime import matroska_output_args
@@ -241,6 +252,8 @@ def _prepare(
             raise TaskCancelledError()
 
     name = source.name
+    if layers_only and (retained or raw_base):
+        raise ValueError("Mode léger : couches seules, aucune piste retenue.")
     layers = (pair.base_index, pair.enhancement_index)
     if len(set(retained)) != len(retained):
         raise PassCheckError(f"Pistes retenues en double ({name}) : une piste ne se retient qu'une fois.")
@@ -522,7 +535,8 @@ def _prepare(
                             for window in _windows(records[pids[index]])),
             transform=transform, leading=leading, shift_ms=shift_ms, keep_enhancement=keep_enhancement,
             require_space=space, collect={track: oracle.feed for track, oracle in subtitles.items()},
-            observers={track: _flac_observer(verifier) for track, verifier in verifiers.items()})
+            observers={track: _flac_observer(verifier) for track, verifier in verifiers.items()},
+            layers_only=layers_only)
         for index in sorted(flac):
             spec = by_index[index]
             decoded = verifiers.pop(playlist_ranks[index] + 1).finish()
@@ -543,8 +557,9 @@ def _prepare(
         source_digest = survey.pids[spec.pid].digest(spec.group)
         check_written(spec, written[rank + 1], source_digest)
     check_written(enhancement_spec, enhancement_written, survey.pids[pair.enhancement_pid].digest())
-    for oracle in subtitles.values():
-        oracle.check(shift_ms)
+    if not layers_only:
+        for oracle in subtitles.values():
+            oracle.check(shift_ms)
     for leftover in ("playlist.mkv", *(path.name for path in work_dir.glob("survey-*.bin")),
                      *(path.name for path in work_dir.glob("units-*.bin")),
                      *(path.name for path in work_dir.glob("pes-*.bin")), "pusi.bin", "nulls.bin",
@@ -555,7 +570,10 @@ def _prepare(
         raw_base_track=1 if raw_base else None, signatures=signatures,
         readable=readable, origin_90k=final_origin, in_90k=clip.in_90k, out_90k=clip.out_90k,
         pgs_references={index: planned.reference for index, planned in pgs_plans.items()}, warnings=tuple(warnings),
-        advance_ms=PASS_LEAD_90K // 90 - shift_ms)
+        advance_ms=PASS_LEAD_90K // 90 - shift_ms,
+        pgs_leading={index: list(planned.leading) for index, planned in pgs_plans.items()},
+        base_hevc=p7 if layers_only else None,
+        enhancement_hevc=work_dir / "enhancement.hevc" if layers_only else None)
 
 
 def _flac_observer(verifier: FlacVerifier) -> Callable[[MatroskaBlock], None]:

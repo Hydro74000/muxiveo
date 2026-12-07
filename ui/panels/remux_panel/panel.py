@@ -38,7 +38,8 @@ from core.file_types import is_accepted
 from core.i18n import apply_translations, translate_text
 from core.inspector import AttachmentInfo, ChapterEntry, FileInfo
 from core.jobs.errors import JobError
-from core.jobs.extract import LAYER_LABELS, ExtractionPlan, ExtractTools, plan_attachment, plan_track, read_attachment, start_extraction
+from core.jobs.extract import (LAYER_LABELS, ExtractionPlan, ExtractTools, default_output_dir, plan_attachment,
+                               plan_track, read_attachment, start_extraction)
 from core.media_info_fetcher import MediaDetails
 from core.profiles.decision import DecisionProfileManager, apply_decision_profile as apply_decision_profile_v1
 from core.runner import TaskSignals
@@ -4379,7 +4380,7 @@ class RemuxPanel(QWidget):
         out_str, chosen_filter = QFileDialog.getSaveFileName(
             self,
             translate_text("Extraire la piste"),
-            str(source.path.parent / plan.default_name),
+            str(default_output_dir(source.path) / plan.default_name),
             ";;".join(filters),
             options=QFileDialog.Option.DontConfirmOverwrite,
         )
@@ -4412,7 +4413,7 @@ class RemuxPanel(QWidget):
         out_str, _ = QFileDialog.getSaveFileName(
             self,
             translate_text("Extraire la pièce jointe"),
-            str(source.path.parent / plan.default_name),
+            str(default_output_dir(source.path) / plan.default_name),
             translate_text("Tous les fichiers (*)"),
             options=QFileDialog.Option.DontConfirmOverwrite,
         )

@@ -56,39 +56,46 @@ def test_bluray_remux_job_preserves_physical_el(tmp_path, monkeypatch, order, ed
 
 
 @pytest.mark.parametrize("layer,index", [("bl", 0), ("el", 4), ("rpu", 4)])
-def test_split_bluray_extraction_uses_physical_stream(tmp_path, monkeypatch, layer, index):
+def test_layer_only_bluray_extraction_reads_the_confirmed_layers_of_a_light_pass(tmp_path, monkeypatch, layer, index):
+    """Couche seule (BL, EL, RPU) d'un couple Blu-ray : lecture unique en mode léger (flux annexe B confirmés, sans P7
+    combinée), sortie tirée de ces flux — jamais de lecture ``bluray:`` de la couche."""
+    from core.bluray_p7 import prepare as prepare_module
     from core.jobs import extract
-    from core.pipeline_command import command_stages
 
     path = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
-    monkeypatch.setattr("core.bluray.title_for_playlist",
-                        lambda _: SimpleNamespace(playlist_id=800, disc_root=tmp_path))
     pair = BluRayDolbyVision(0, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
     info = FileInfo(path, "mpegts", 1, None, None, bluray_dolby_vision=pair)
     info.video_tracks = [SimpleNamespace(index=0, codec="hevc", dovi_profile=None)]
     plan = extract.plan_track(info, 0, layer=layer)
-    assert plan.stream_index == 0
-    assert plan.physical_layer_index == index
-    tools = extract.ExtractTools("ffmpeg", "dovi_tool")
-    if layer != "rpu":
-        extract.required_tools([plan], extract.ExtractTools("sh", "missing-dovi-tool-test"))
-    output = tmp_path / plan.default_name
+    assert plan.stream_index == 0 and plan.physical_layer_index == index
+    calls = []
+
+    def prepared(_source, _pair, work_dir, **kwargs):
+        calls.append(kwargs)
+        work_dir.mkdir()
+        (work_dir / "base.hevc").write_bytes(b"BL")
+        (work_dir / "enhancement.hevc").write_bytes(b"EL")
+        return SimpleNamespace(path=work_dir / "base.hevc", base_hevc=work_dir / "base.hevc",
+                               enhancement_hevc=work_dir / "enhancement.hevc")
+
+    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: {})
+    monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", prepared)
+    commands = []
 
     def run(command, label):
-        stages = command_stages(command)
-        decode = stages[0]
-        assert decode[decode.index("-map") + 1] == f"0:{index}"
-        assert decode[decode.index("-playlist") + 1] == "800"
-        assert label == f"extract-{layer}"
-        if layer == "rpu":
-            assert decode[-1] == "-"
-            assert stages[1][1:4] == ["extract-rpu", "-", "-o"]
-        else:
-            assert len(stages) == 1
-        Path(stages[-1][-1]).write_bytes(b"extracted layer")
+        commands.append((list(command), label))
+        Path(command[command.index("-o") + 1]).write_bytes(b"RPU")
 
-    extract.extract(info, plan, output, tools=tools, run=run)
-    assert output.read_bytes() == b"extracted layer"
+    output = tmp_path / plan.default_name
+    extract.extract(info, plan, output, tools=extract.ExtractTools("ffmpeg", "dovi_tool"), run=run,
+                    work_root=tmp_path / "work")
+    assert calls[0]["layers_only"] is True and calls[0]["retained"] == ()
+    assert output.read_bytes() == {"bl": b"BL", "el": b"EL", "rpu": b"RPU"}[layer]
+    if layer == "rpu":
+        assert commands[0][0][:3] == ["dovi_tool", "extract-rpu", "-i"] and commands[0][0][3].endswith("enhancement.hevc")
+    else:
+        assert not commands
+    assert not [entry for entry in (tmp_path / "work").iterdir() if entry.is_dir()]  # dossier process supprimé
 
 
 @pytest.mark.parametrize("layer", ["el", "rpu"])
@@ -175,8 +182,10 @@ def test_fel_analyzer_refuses_separate_bluray_layers(tmp_path):
 
 
 @pytest.mark.parametrize("container", [False, True])
-def test_logical_bluray_video_is_extracted_as_rebuilt_p7(tmp_path, monkeypatch, container):
-    from core import bluray_dovi
+def test_logical_bluray_video_is_extracted_from_the_single_pass_artifact(tmp_path, monkeypatch, container):
+    """Piste logique P7 : lecture unique complète, puis piste vidéo seule tirée de ``p7.mkv`` (Matroska contrôlé, ou
+    flux HEVC) ; dossier process supprimé à la fin."""
+    from core.bluray_p7 import prepare as prepare_module
     from core.jobs import extract
 
     path = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
@@ -185,30 +194,31 @@ def test_logical_bluray_video_is_extracted_as_rebuilt_p7(tmp_path, monkeypatch, 
     info.video_tracks = [SimpleNamespace(index=0, codec="hevc", dovi_profile=7, language=None)]
     plan = extract.plan_track(info, 0, container=container)
     assert plan.bluray_layers == pair and "P7" in plan.label
-    with pytest.raises(extract.JobError, match="introuvable"):
-        extract.required_tools([plan], extract.ExtractTools("sh", "missing-dovi-tool-test", ffprobe="sh"))
     work_root = tmp_path / "work"
-    prepared = []
+    calls = []
 
-    def prepare(source, layers, work_dir, **kwargs):
-        prepared.append((source, layers, work_dir.parent.parent == work_root))
+    def prepared(_source, _pair, work_dir, **kwargs):
+        calls.append(kwargs)
         work_dir.mkdir()
         (work_dir / "p7.mkv").write_bytes(b"p7")
-        return work_dir / "p7.mkv"
+        return SimpleNamespace(path=work_dir / "p7.mkv", base_hevc=None, enhancement_hevc=None, tracks={})
 
-    monkeypatch.setattr(bluray_dovi, "prepare_bluray_dolby_vision", prepare)
+    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: {})
+    monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", prepared)
+    monkeypatch.setattr(extract, "_require_p7_signal", lambda *_a: None)
     commands = []
 
     def run(command, label):
         commands.append((command, label))
+        assert "bluray:" not in " ".join(command)
         Path(command[-1]).write_bytes(Path(command[command.index("-i") + 1]).read_bytes())
 
     output = tmp_path / ("video.mkv" if container else "video.hevc")
     extract.extract(info, plan, output, tools=extract.ExtractTools("ffmpeg", "dovi_tool"), run=run,
                     work_root=work_root)
     assert output.read_bytes() == b"p7"
-    assert prepared == [(path, pair, True)]
-    assert [label for _command, label in commands] == ([] if container else ["extract-p7"])
+    assert calls[0]["layers_only"] is False and calls[0]["retained"] == ()
+    assert [label for _command, label in commands] == ["extract-p7"]
     assert not [entry for entry in work_root.iterdir() if entry.is_dir()]  # dossier process supprimé
     assert extract.plan_track(info, 0, layer="bl").bluray_layers is None
 
@@ -256,3 +266,22 @@ def test_exact_job_asking_for_p7_is_refused_when_the_pair_is_unavailable(tmp_pat
     job["track_order"] = [{"selector": {"source": 0, "type": "audio", "id": 2}}]
     config = build_remux_config(job, AppConfig(), CommonOptions(), Logger())
     assert [stream for _, stream, _ in config.track_order] == [2]
+
+
+def test_extraction_never_writes_into_the_disc_and_defaults_to_its_root(tmp_path):
+    """Destination dans ``BDMV/STREAM`` : refusée, ``force`` compris ; dossier par défaut d'une playlist : racine du
+    disque (jamais ``BDMV/PLAYLIST``)."""
+    from core.jobs import extract
+    from core.jobs.errors import JobError
+
+    playlist = tmp_path / "disc" / "BDMV" / "PLAYLIST" / "00800.mpls"
+    playlist.parent.mkdir(parents=True)
+    playlist.write_bytes(b"MPLS")
+    (tmp_path / "disc" / "BDMV" / "index.bdmv").write_bytes(b"x")
+    (tmp_path / "disc" / "BDMV" / "STREAM").mkdir()
+    assert extract.default_output_dir(playlist) == tmp_path / "disc"
+    info = FileInfo(playlist, "mpegts", 1, None, None)
+    plan = extract.ExtractionPlan("audio", 2, plan=None, default_name="a.ac3")
+    with pytest.raises(JobError, match="Blu-ray"):
+        extract.extract(info, plan, tmp_path / "disc" / "BDMV" / "STREAM" / "a.ac3",
+                        tools=extract.ExtractTools("ffmpeg"), run=lambda *_a: None, force=True)
