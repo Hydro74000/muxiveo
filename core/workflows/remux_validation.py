@@ -80,6 +80,11 @@ def validate_remux_config(
     conflict = disc_write_conflict(config.output, [src.path for src in config.sources])
     if conflict:
         errors.append(conflict)
+    if config.work_dir is not None:
+        # Dossier de travail (intermédiaires, passe Blu-ray) : jamais sous l'arborescence du disque lu.
+        conflict = disc_write_conflict(Path(config.work_dir) / ".muxiveo-work", [src.path for src in config.sources])
+        if conflict:
+            errors.append(f"Dossier de travail : {conflict}")
 
     file_indexes = [src.file_index for src in config.sources]
     if len(set(file_indexes)) != len(file_indexes):

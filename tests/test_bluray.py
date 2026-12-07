@@ -1105,6 +1105,25 @@ def test_remux_never_writes_into_the_disc_tree_even_when_forced(tmp_path: Path) 
     assert not output.exists()
 
 
+def test_remux_work_dir_inside_the_disc_tree_is_refused_before_creation(tmp_path: Path) -> None:
+    """Dossier de travail sous ``BDMV`` (intermédiaires, passe P7) : refus à la validation et à l'exécution, rien n'y
+    est créé ; sortie hors du disque."""
+    from core.output_commit import ExistingPolicy
+    from core.workflows.remux import RemuxWorkflow
+    from core.workflows.remux_models import RemuxConfig, RemuxError, SourceInput
+
+    root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
+    work = root / "BDMV" / "STREAM" / "travail"
+    track = _track(0)
+    config = RemuxConfig([SourceInput(playlist, 0, [track])], tmp_path / "remux.mkv", [(0, 0, track.entry_id)],
+                         work_dir=work)
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    assert any(error.startswith("Dossier de travail") for error in workflow.validate(config))
+    with pytest.raises(RemuxError, match="Dossier de travail"):
+        workflow.run(config, existing=ExistingPolicy("allow"))
+    assert not work.exists()
+
+
 def test_disc_guard_refuses_aliases_of_the_files_read_by_the_playlist(tmp_path: Path) -> None:
     """Fichiers lus par la playlist protégés hors de l'arborescence : lien physique, copie vue par un autre montage
     (même taille, mêmes extrémités), structure de disque par un autre chemin ; un fichier sans rapport passe."""
