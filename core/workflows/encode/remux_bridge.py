@@ -137,13 +137,21 @@ def merge_remux_into_encode_config(
 
     # Lignes sans identifiant : appariées dans l'ordre des lignes du job conteneur (k-ième piste du même flux ↔ k-ième
     # ligne), jamais à la dernière piste indexée par chemin ; l'identifiant trouvé leur est rendu.
+    # Identifiants explicites réservés d'abord : une ligne déjà désignée n'est jamais rendue à une ligne anonyme.
+    claimed = {str(entry) for entry in (*(video.track_entry_id for video in video_tracks),
+                                        *(audio.track_entry_id for audio in encode_cfg.audio_tracks)) if entry}
     pending: dict[tuple[str, Path, int], list[TrackEntry]] = {}
     for src_path, track in ordered_tracks:
+        if track.entry_id in claimed:
+            continue
         pending.setdefault((track.track_type, Path(src_path), int(track.mkv_tid)), []).append(track)
 
     def _next_line(track_type: str, src_path: Path, stream_index: int) -> TrackEntry | None:
         queue = pending.get((track_type, Path(src_path), int(stream_index)))
-        return queue.pop(0) if queue else _find_track(Path(src_path), int(stream_index), track_type)
+        if queue:
+            return queue.pop(0)
+        found = _find_track(Path(src_path), int(stream_index), track_type)
+        return None if found is not None and found.entry_id in claimed else found
 
     resolved_videos = []
     for video_order, video_settings in enumerate(video_tracks, start=1):

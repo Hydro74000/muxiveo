@@ -269,10 +269,11 @@ class _Route:
             self._composition_cleared = False
             plain = _pgs_plain(block.payload)
             if plain is not None and len(plain[0]) >= 14 and plain[0][0] == _PGS_PCS and plain[0][11] & 0x80:
-                # Mise à jour de palette seule : redevient la composition effacée (ses objets, sinon les siens).
+                # Mise à jour de palette seule : le décodeur garde la composition affichée (objets, positions,
+                # forçage), jamais les objets que le jeu déclare : composition effacée restituée telle quelle.
                 size = int.from_bytes(plain[0][1:3], "big")
                 body, rest = plain[0][3:3 + size], plain[0][3 + size:]
-                objects = body[10:] if body[10] else (self._cleared_objects or body[10:])
+                objects = self._cleared_objects or body[10:]
                 body = body[:8] + bytes([body[8] & 0x7F]) + body[9:10] + objects
                 data = bytes([_PGS_PCS]) + len(body).to_bytes(2, "big") + body + rest
                 payload = _pgs_payload(data, plain[1])

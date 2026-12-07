@@ -175,12 +175,38 @@ def planned_substitution(config: EncodeConfig, converted: list[VideoEncodeSettin
 
 def explicit_references(config: EncodeConfig, subtitles: list[tuple[Path, int]]) -> EncodeConfig:
     """Références rendues explicites avant substitution : source de chaque piste audio, liste des sous-titres
-    (copie générique résolue, même ordre, mêmes métadonnées de sortie)."""
+    (copie générique résolue, même ordre, mêmes métadonnées de sortie), identifiant de chaque ligne. Un délai sans
+    identifiant est rattaché à la seule ligne de son chemin d'origine : deux chemins du même titre (``PLAYLIST`` et
+    ``BACKUP``) deviennent le même flux de l'artefact, leurs délais restent à leur ligne."""
+    videos = [dataclasses.replace(video, track_entry_id=video.track_entry_id or f"ligne-video-{rank}")
+              for rank, video in enumerate(_videos(config))]
+    audio = [dataclasses.replace(track, source_path=_source(config, track.source_path),
+                                 track_entry_id=track.track_entry_id or f"ligne-audio-{rank}")
+             for rank, track in enumerate(config.audio_tracks)]
+    known = list(config.subtitle_entry_ids) if len(config.subtitle_entry_ids) == len(subtitles) else []
+    subtitle_ids = [(known[rank] if known and known[rank] else f"ligne-subtitle-{rank}")
+                    for rank in range(len(subtitles))]
+    lines: dict[tuple[str, Path, int], list[str]] = {}
+    for video in videos:
+        lines.setdefault(("video", _source(config, video.source_path), int(video.stream_index or 0)),
+                         []).append(str(video.track_entry_id))
+    for track in audio:
+        lines.setdefault(("audio", Path(track.source_path or config.source), int(track.stream_index)),
+                         []).append(str(track.track_entry_id))
+    for (path, index), entry in zip(subtitles, subtitle_ids):
+        lines.setdefault(("subtitle", Path(path), int(index)), []).append(entry)
+    offsets = []
+    for offset in config.track_time_offsets:
+        same = lines.get((offset.track_type.strip().lower(), Path(offset.source_path), int(offset.stream_index)), [])
+        if not offset.track_entry_id and len(same) == 1:
+            offset = dataclasses.replace(offset, track_entry_id=same[0])
+        offsets.append(offset)
     return dataclasses.replace(
         config,
-        audio_tracks=[dataclasses.replace(audio, source_path=_source(config, audio.source_path))
-                      for audio in config.audio_tracks],
-        subtitle_tracks=list(subtitles),
+        video=videos[0] if videos else config.video,
+        video_tracks=videos if config.video_tracks else [],
+        audio_tracks=audio, subtitle_tracks=list(subtitles), subtitle_entry_ids=subtitle_ids,
+        track_time_offsets=offsets,
     )
 
 

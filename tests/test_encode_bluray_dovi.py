@@ -51,6 +51,14 @@ def bluray_encode(tmp_path, monkeypatch):
     return workflow, config, detect, prepare
 
 
+def _offsets_of(offsets):
+    return [(offset.track_type, Path(offset.source_path), offset.stream_index, offset.offset_ms) for offset in offsets]
+
+
+def _offsets(config):
+    return _offsets_of(config.track_time_offsets)
+
+
 def test_every_playlist_track_is_read_from_the_single_pass_artifact(bluray_encode):
     """Vidéo P7, audio et décalages lus dans ``p7.mkv`` (même chronologie : plus de compensation du départ des
     couches) ; la source principale, la playlist, devient l'artefact."""
@@ -61,10 +69,10 @@ def test_every_playlist_track_is_read_from_the_single_pass_artifact(bluray_encod
     assert actual.video.bluray_dovi_start_offset_s is None
     assert actual.source == prepared_source
     assert [(audio.source_path, audio.stream_index) for audio in actual.audio_tracks] == [(prepared_source, 1)]
-    assert actual.track_time_offsets == [
+    assert _offsets(actual) == _offsets_of([
         TrackOffset("video", prepared_source, 0, 125),
         TrackOffset("audio", prepared_source, 1, 250),
-    ]
+    ])
     assert prepare.call_args.kwargs["retained"] == (2,) and prepare.call_args.kwargs["raw_base"] is False
     assert prepare.call_args.kwargs["ffprobe"] == workflow._ffprobe_path()
 
@@ -223,11 +231,11 @@ def test_p7_and_base_only_clones_read_the_artifact_and_keep_the_video_delay(blur
     artifact = prepare.return_value
     assert [(video.source_path, video.stream_index) for video in actual.video_tracks] == [(artifact, 0), (artifact, 1)]
     assert prepare.call_args.kwargs["raw_base"] is True
-    assert actual.track_time_offsets == [
+    assert _offsets(actual) == _offsets_of([
         TrackOffset("video", artifact, 0, 125),
         TrackOffset("video", artifact, 1, 125),
         TrackOffset("audio", artifact, 2, 250),
-    ]
+    ])
 
 
 def test_layer_type_relecture_is_cancellable(bluray_encode, monkeypatch):
@@ -521,3 +529,42 @@ def test_bridge_keeps_each_occurrence_delay_in_the_historic_track_order(tmp_path
     assert [track.track_entry_id for track in merged.audio_tracks] == [first.entry_id, second.entry_id]
     assert sorted((offset.track_entry_id, offset.offset_ms) for offset in merged.track_time_offsets
                   if offset.track_type == "audio") == sorted([(first.entry_id, 100), (second.entry_id, 450)])
+
+
+def test_playlist_and_backup_lines_without_ids_keep_their_own_delays(bluray_encode, tmp_path):
+    """Même flux audio lu par ``BDMV/PLAYLIST`` (+100 ms) et par sa copie ``BACKUP`` (+450 ms), sans identifiant de
+    ligne : une seule passe, chaque ligne garde son délai (alias de la seconde au lancement)."""
+    from core.workflows.encode.line_aliases import split_duplicate_lines
+
+    workflow, config, _, prepare = bluray_encode
+    (tmp_path / "BDMV" / "index.bdmv").write_bytes(b"x")
+    backup = tmp_path / "BDMV" / "BACKUP" / "PLAYLIST" / "00800.mpls"
+    backup.parent.mkdir(parents=True)
+    backup.touch()
+    config = replace(config, audio_tracks=[AudioTrackSettings(2, source_path=config.source),
+                                           AudioTrackSettings(2, source_path=backup)],
+                     track_time_offsets=[TrackOffset("audio", config.source, 2, 100), TrackOffset("audio", backup, 2, 450)])
+    actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    assert prepare.call_count == 1 and prepare.call_args.kwargs["retained"] == (2,)
+    split = split_duplicate_lines(actual, lambda path, count: tmp_path / f"alias{count}" / path.name)
+    second = tmp_path / "alias1" / "p7.mkv"
+    assert sorted((str(offset.source_path), offset.offset_ms) for offset in split.track_time_offsets
+                  if offset.track_type == "audio") == sorted([(str(prepare.return_value), 100), (str(second), 450)])
+
+
+def test_bridge_never_gives_an_explicit_line_to_an_anonymous_one(tmp_path):
+    """Ligne audio désignée (+100 ms) et ligne anonyme du même flux (+450 ms) : chacune son occurrence, son délai."""
+    from core.workflows.encode.remux_bridge import merge_remux_into_encode_config
+    from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+
+    source = tmp_path / "film.mkv"
+    first = TrackEntry(1, "audio", "AC3", "", "fra", "", time_shift_ms=100)
+    second = TrackEntry(1, "audio", "AC3", "", "eng", "", time_shift_ms=450)
+    remux = RemuxConfig([SourceInput(source, 0, [first, second])], tmp_path / "out.mkv",
+                        [(0, 1, first.entry_id), (0, 1, second.entry_id)])
+    encode = EncodeConfig(source, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy", stream_index=0),
+                          audio_tracks=[AudioTrackSettings(1, source_path=source, track_entry_id=first.entry_id),
+                                        AudioTrackSettings(1, source_path=source)])
+    merged = merge_remux_into_encode_config(encode, remux)
+    assert [track.track_entry_id for track in merged.audio_tracks] == [first.entry_id, second.entry_id]
+    assert sorted(offset.offset_ms for offset in merged.track_time_offsets if offset.track_type == "audio") == [100, 450]

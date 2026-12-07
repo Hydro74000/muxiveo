@@ -525,3 +525,28 @@ def test_palette_update_without_objects_after_an_expired_display_shows_the_compo
     visible, at_zero, expected, expected_at_zero = _route_chronology(blocks, -800)
     assert at_zero is expected_at_zero is False
     assert [change for change in visible if change[0] > 0] == [change for change in expected if change[0] > 0]
+
+
+def test_palette_update_after_an_expired_display_keeps_the_cleared_composition_not_its_own_objects() -> None:
+    """Mise à jour de palette qui déclare un objet forcé : le décodeur garde la composition affichée (non forcée) ;
+    la reprise à zéro restitue celle-ci, comme la source décalée."""
+    from core.matroska.reader import MatroskaBlock
+    from tests._bluray_ts import end, erase, pcs, pds, subtitle
+
+    palette = b"".join([pcs([(0, 0, True, 100, 900)], state=0, palette_update=True),
+                        pds([(1, 90, 128, 128, 255)], version=1), end()])
+    blocks = [MatroskaBlock(1, 500, 0x80, b"".join(subtitle(1)), duration_ms=100),
+              MatroskaBlock(1, 1000, 0x80, palette), MatroskaBlock(1, 1300, 0x80, b"".join(erase()))]
+    from core.bluray_p7.pgs import Chronology, split_segments
+    from core.matroska.assembly import _Route
+
+    route = _Route(1, 0, -800 * 1_000_000, 1_000_000, "S_HDMV/PGS", True)
+    packets = [packet for rank, block in enumerate(blocks) for packet in route.packets(rank, block)] + route.flush()
+    out, expected = Chronology(), Chronology()
+    for packet in packets:
+        out.add(packet.block.timestamp_ms, split_segments(packet.block.payload), packet.block.duration_ms)
+    for block in blocks:
+        expected.add(block.timestamp_ms - 800, split_segments(block.payload), block.duration_ms)
+    shown = [(change.time, change.forced, change.forced_flags) for change in out.finish() if change.time > 0]
+    wanted = [(change.time, change.forced, change.forced_flags) for change in expected.finish() if change.time > 0]
+    assert shown == wanted
