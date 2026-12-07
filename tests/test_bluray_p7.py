@@ -1517,7 +1517,7 @@ def test_sup_broken_preamble_before_in_does_not_drop_the_clear_at_out(tmp_path):
     from core.bluray_p7 import pgs
     from core.bluray_p7.subtitles import read_sup, write_sup
     from core.bluray_p7.survey import write_pes_payloads
-    from tests._bluray_ts import pcs, segment, subtitle, wds
+    from tests._bluray_ts import ods, pcs, pds, segment, subtitle, wds
 
     in_90k, out_90k = 1_000, 3_000
     reference = tmp_path / "pgs.ref"
@@ -1537,12 +1537,24 @@ def test_sup_broken_preamble_before_in_does_not_drop_the_clear_at_out(tmp_path):
     sets = read_sup(output)
     assert [time for time, _segments in sets] == [100, 2_000]
     assert [(change.time, change.empty) for change in pgs.chronology(sets)] == [(100, False), (2_000, True)]
-    # Jeu autonome (fenêtre, palette, objet propres) sans début d'époque : décodable seul, gardé.
-    write_pes_payloads(reference, [(1, 900, 900, b"".join(subtitle(2)[:-1])),
-                                   (2, 1_050, 1_050, b"".join(subtitle(3, state=0x00))),
-                                   (3, 1_100, 1_100, b"".join(subtitle(1)))])
+    # Jeu autonome (fenêtre, palette de toutes ses entrées, objet propres) sans début d'époque : gardé ; jeu suivant
+    # qui réclame un objet perdu : écarté, la reprise continue jusqu'à l'époque suivante.
+    autonomous = (pcs([(0, 0, False, 100, 900)], state=0x00) + wds([(0, 100, 900, 4, 2)])
+                  + pds([(0, 16, 128, 128, 0), (3, 200, 128, 128, 255)]) + ods(0, [[3] * 4, [0, 3, 3, 0]])
+                  + segment(pgs.END))
+    lost_object = pcs([(5, 0, False, 100, 900)], state=0x00) + wds([(0, 100, 900, 4, 2)]) + segment(pgs.END)
+    write_pes_payloads(reference, [(1, 900, 900, b"".join(subtitle(2)[:-1])), (2, 1_050, 1_050, autonomous),
+                                   (3, 1_075, 1_075, lost_object), (4, 1_100, 1_100, b"".join(subtitle(1)))])
     write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k)
     sets = read_sup(output)
     assert [time for time, _segments in sets] == [50, 100, 2_000]
     assert [(change.time, change.empty) for change in pgs.chronology(sets)][0] == (50, False)
     assert pgs.chronology(sets)[-1].empty and pgs.chronology(sets)[-1].time == 2_000
+    # Objet d'une entrée de palette absente de l'état reconstruit (définie par le jeu perdu) : écarté, jamais
+    # publié tronqué.
+    partial = (pcs([(0, 0, False, 100, 900)], state=0x00) + wds([(0, 100, 900, 4, 2)])
+               + pds([(0, 16, 128, 128, 0)]) + ods(0, [[3] * 4, [0, 3, 3, 0]]) + segment(pgs.END))
+    write_pes_payloads(reference, [(1, 900, 900, b"".join(subtitle(2)[:-1])), (2, 1_050, 1_050, partial),
+                                   (3, 1_100, 1_100, b"".join(subtitle(1)))])
+    write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k)
+    assert [time for time, _segments in read_sup(output)] == [100, 2_000]

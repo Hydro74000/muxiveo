@@ -97,6 +97,10 @@ class PgsDecoder:
     palette_id: int = 0
     plane: tuple[int, int] = (0, 0)
     memo: PgsMemo = field(default_factory=PgsMemo)
+    #: Entrées définies de chaque palette (``strict_palette`` : reprise après un jeu perdu).
+    defined: dict[int, np.ndarray] = field(default_factory=dict)
+    #: Toute entrée de palette utilisée par un objet composé doit avoir été définie dans l'état reconstruit.
+    strict_palette: bool = False
 
     def display_set(self, time: int, segments: list[bytes]) -> Change:
         if not segments or segments[0][0] != PCS or segments[-1][0] != END:
@@ -118,6 +122,7 @@ class PgsDecoder:
         if state & EPOCH_START:
             self.objects.clear()
             self.palettes.clear()
+            self.defined.clear()
             self.windows.clear()
         objects: list[tuple[int, int, bool, int, int, tuple[int, int, int, int] | None]] = []
         position = 11
@@ -172,6 +177,10 @@ class PgsDecoder:
         entries = np.frombuffer(data[2:], dtype=np.uint8).reshape(-1, 5)
         table[entries[:, 0]] = entries[:, 1:]
         self.palettes[data[0]] = table
+        defined = self.defined.get(data[0])
+        defined = np.zeros(256, dtype=bool) if defined is None else defined.copy()
+        defined[entries[:, 0]] = True
+        self.defined[data[0]] = defined
 
     def _object(self, data: bytes) -> None:
         if len(data) < 4:
@@ -221,6 +230,12 @@ class PgsDecoder:
                 raise PgsDecodeError("objet ou fenêtre PGS de la composition absent")
             if crop is not None and (crop[0] + crop[2] > found.width or crop[1] + crop[3] > found.height):
                 raise PgsDecodeError("recadrage d'objet PGS hors de l'objet")
+            if self.strict_palette:
+                pixels = found.indices if crop is None else \
+                    found.indices[crop[1]:crop[1] + crop[3], crop[0]:crop[0] + crop[2]]
+                defined = self.defined.get(self.palette_id, np.zeros(256, dtype=bool))
+                if not defined[np.unique(pixels)].all():
+                    raise PgsDecodeError("entrée de palette PGS non définie dans l'état reconstruit")
             flags.append((object_id, is_forced))
             inputs.update(found.key + bytes([is_forced, crop is not None]))
             for value in (x, y, *window, *(crop or (0, 0, 0, 0))):
@@ -338,8 +353,8 @@ def _display(change: Change) -> tuple[bytes, bytes, tuple[tuple[int, bool], ...]
 class Chronology:
     """Chronologie affichée d'une piste, construite jeu par jeu : seuls les changements effectifs sont gardés."""
 
-    def __init__(self, memo: PgsMemo | None = None) -> None:
-        self._decoder = PgsDecoder(memo=memo or PgsMemo())
+    def __init__(self, memo: PgsMemo | None = None, *, strict_palette: bool = False) -> None:
+        self._decoder = PgsDecoder(memo=memo or PgsMemo(), strict_palette=strict_palette)
         self._shown = Change(0, _EMPTY, _EMPTY, ())
         self._pending_end: int | None = None
         self.changes: list[Change] = []
@@ -348,6 +363,17 @@ class Chronology:
     def empty(self) -> bool:
         """Écran vide après le dernier jeu ajouté."""
         return self._shown.empty
+
+    def set_strict_palette(self, strict: bool) -> None:
+        """Exige (reprise après un jeu perdu) ou non que chaque entrée de palette utilisée soit définie."""
+        self._decoder.strict_palette = strict
+
+    def trial_copy(self) -> "Chronology":
+        """Copie indépendante de l'état (essai d'un jeu sans toucher à l'original) ; caches partagés."""
+        import copy
+
+        memo = self._decoder.memo
+        return copy.deepcopy(self, {id(memo): memo})
 
     def add(self, time: int, segments: list[bytes], duration: int | None = None) -> None:
         """Jeu d'affichage à ``time`` ; ``duration`` : durée explicite (bloc Matroska), dont l'échéance efface

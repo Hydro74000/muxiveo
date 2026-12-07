@@ -355,23 +355,26 @@ def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origi
                 display_set = [segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)]
                 fresh = pgs.starts_epoch(display_set)
                 if broken and not fresh:
-                    # Reprise après un jeu défectueux d'avant IN : jeu gardé s'il se décode sur un état vierge
-                    # (fenêtres, palette, objets propres), écarté s'il dépend du jeu défectueux.
-                    trial = pgs.Chronology()
+                    # Reprise après un jeu défectueux d'avant IN, jusqu'au prochain début d'époque : chaque jeu essayé
+                    # sur une copie de l'état reconstruit, palette exigée pour toute entrée utilisée ; gardé s'il s'y
+                    # décode, écarté s'il réclame une ressource perdue avec le jeu défectueux.
+                    trial = built.trial_copy()
                     try:
                         trial.add(time, display_set)
                     except pgs.PgsDecodeError:
                         continue
                     built = trial
                 else:
+                    if fresh:
+                        built.set_strict_palette(False)
+                        broken = False
                     built.add(time, display_set)
-                broken = False
             except pgs.PgsDecodeError:
                 if time >= in_90k:
                     built = None
                     kept.append(items)
                     continue
-                built, epoch, broken = pgs.Chronology(), [], True
+                built, epoch, broken = pgs.Chronology(strict_palette=True), [], True
                 continue
             if time < in_90k:
                 epoch = [items] if fresh else [*epoch, items]
