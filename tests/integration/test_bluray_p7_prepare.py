@@ -669,6 +669,7 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
     """Réencodage réel d'une playlist P7 (A5) : x265 avec copie Dolby Vision, ou FEL intégré (mvo-fel) encodé par
     NVENC avec copie DV ; audio et PGS de la playlist lus dans l'artefact, aucune lecture ``bluray:`` après la passe ;
     sortie P8.1 (RPU à chaque image), autant d'images que la playlist, audio identique à la lecture ``bluray:``."""
+    import dataclasses
     import os
     import unittest.mock
 
@@ -701,11 +702,21 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
         audio_tracks=[AudioTrackSettings(audio, source_path=playlist)],
         subtitle_tracks=[(playlist, subtitle)], copy_subtitles=False, keep_chapters=False, mux_backend="auto",
         duration_s=info.duration_s)
+    from core.bluray_p7 import prepare as prepare_module
+
     workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False)
     logs: list[str] = []
     workflow.log_message.connect(lambda level, message: logs.append(f"{level} {message}"))
     commands: list[list[str]] = []
     original = subprocess.Popen
+    relays: list[int] = []
+    original_relay = prepare_module.relay
+
+    def counted_relay(*args, **kwargs):
+        relays.append(len(commands))  # lecture complète de la playlist (les sondages de tête s'arrêtent avant)
+        return original_relay(*args, **kwargs)
+
+    monkeypatch.setattr(prepare_module, "relay", counted_relay)
 
     def spy(command, *args, **kwargs):
         commands.append([str(part) for part in command])
@@ -714,6 +725,7 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
     with unittest.mock.patch("subprocess.Popen", spy):
         state = wait_task(workflow.run(config), timeout=1800.0)
     assert state["failed"] is None, (state["failed"], logs[-12:])
+    assert len(relays) == 1, "une seule lecture complète de la playlist"
     if mode == "fel_nvenc":  # FEL classé, confirmé et intégré : aucun repli sur la BL
         everything = logs + state["progress"]
         assert any("FEL confirmé" in line for line in everything), everything[-20:]
@@ -721,15 +733,13 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
     # Encodeur réellement lancé ; FEL : il lit les images reconstruites par le plugin (NUT sur pipe:0).
     encoders = [command for command in commands if codec in command]
     assert encoders, "encodeur attendu absent des commandes"
-    if mode == "fel_nvenc":  # images du plugin : NUT sur pipe:0, ou transport direct ffmpeg-fel (P010 final)
-        def nut_input(command: list[str]) -> bool:
-            return any(command[rank:rank + 4] == ["-f", "nut", "-i", "pipe:0"] for rank in range(len(command)))
-
-        assert any(nut_input(command) or Path(command[0]).name == "ffmpeg-fel" for command in encoders)
-    # Passe = dernière lecture de la playlist en octets bruts (-f data) ; plus aucune lecture du disque après elle.
+    if mode == "fel_nvenc":  # images reconstruites par le plugin (NUT sur pipe:0 ; transport direct non configuré)
+        assert any(any(command[rank:rank + 4] == ["-f", "nut", "-i", "pipe:0"] for rank in range(len(command)))
+                   for command in encoders)
+    # Lecture complète = dernière lecture de la playlist en octets bruts (-f data), lancée par le relais compté.
     passes = [rank for rank, command in enumerate(commands)
               if any("bluray:" in part for part in command) and "data" in command]
-    assert passes
+    assert passes and passes[-1] >= relays[0]
     after = commands[passes[-1] + 1:]
     assert not [command for command in after if any("bluray:" in part or part.endswith(".m2ts") for part in command)]
     probe = json.loads(subprocess.run(
@@ -739,24 +749,55 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
     record = probe[0]["side_data_list"][0]
     assert (record["dv_profile"], record["dv_bl_signal_compatibility_id"]) == (8, 1)
 
-    def count(source_args: list[str], index: int) -> int:
+    def count(source_args: list[str], index: int, *, decoded: bool = False) -> int:
+        option, field = ("-count_frames", "nb_read_frames") if decoded else ("-count_packets", "nb_read_packets")
         return int(json.loads(subprocess.run(
-            ["ffprobe", "-v", "error", *source_args, "-select_streams", str(index), "-count_packets",
-             "-show_entries", "stream=nb_read_packets", "-of", "json"], check=True, capture_output=True, text=True,
-            timeout=900).stdout)["streams"][0]["nb_read_packets"])
+            ["ffprobe", "-v", "error", *source_args, "-select_streams", str(index), option,
+             "-show_entries", f"stream={field}", "-of", "json"], check=True, capture_output=True, text=True,
+            timeout=1800).stdout)["streams"][0][field])
 
     reading = ["-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}"]
-    frames = count(["-i", str(output)], 0)
-    assert frames == count(reading, pair.base_index) > 0
+    frames = count(["-i", str(output)], 0, decoded=True)  # images décodées, pas seulement des paquets
+    assert frames == count(reading, pair.base_index, decoded=True) > 0
     # RPU image par image : L1 de chaque image de la sortie = L1 de la même image de la playlist (EL d'origine).
     enhancement = tmp_path / "playlist-el.hevc"
     subprocess.run(["ffmpeg", "-v", "error", *reading, "-map", f"0:{pair.enhancement_index}", "-c", "copy",
                     "-f", "hevc", str(enhancement)], check=True, capture_output=True, timeout=900)
     written_l1 = _l1_sequence(output, tmp_path)
-    assert len(written_l1) == frames and written_l1 == _l1_sequence(enhancement, tmp_path)
-    # Audio et PGS non vides, audio identique à la lecture de la playlist.
+    assert len(written_l1) == frames and None not in written_l1 and written_l1 == _l1_sequence(enhancement, tmp_path)
+    # Audio et PGS non vides ; audio identique à la lecture de la playlist et placé comme elle face à la vidéo ;
+    # premier sous-titre placé comme à la lecture.
     assert count(["-i", str(output)], 1) == count(reading, audio) > 0
-    assert count(["-i", str(output)], 2) > 0
+    assert count(["-i", str(output)], 2) > 1
+
+    def first_pts(source_args: list[str], index: int) -> float:
+        return float(subprocess.run(
+            ["ffprobe", "-v", "error", *source_args, "-select_streams", str(index), "-read_intervals", "%+#1",
+             "-show_entries", "packet=pts_time", "-of", "csv=p=0"], check=True, capture_output=True, text=True,
+            timeout=300).stdout.split()[0].split(",")[0])  # FFmpeg récent : champs vides ajoutés en CSV
+
+    for written, read in ((1, audio), (2, subtitle)):
+        assert abs((first_pts(["-i", str(output)], written) - first_pts(["-i", str(output)], 0))
+                   - (first_pts(reading, read) - first_pts(reading, pair.base_index))) < 0.002
+    if mode == "fel_nvenc":
+        # Apport du FEL : mêmes réglages sans intégration (BL seule) → images différentes à plusieurs instants.
+        base_only = tmp_path / "bl_seule.mkv"
+        bl_video = dataclasses.replace(video, bake_dovi_fel=False)
+        # Configuration neuve : ``video_tracks`` (rempli à la construction) suivrait sinon l'ancienne vidéo.
+        state = wait_task(workflow.run(EncodeConfig(
+            playlist, base_only, work_dir=tmp_path / "work-bl", video=bl_video,
+            audio_tracks=[AudioTrackSettings(audio, source_path=playlist)], subtitle_tracks=[(playlist, subtitle)],
+            copy_subtitles=False, keep_chapters=False, mux_backend="auto", duration_s=info.duration_s)),
+            timeout=1800.0)
+        assert state["failed"] is None, state["failed"]
+
+        def frame_md5(path: Path, at: float) -> str:
+            return subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{at:.3f}", "-i", str(path), "-map", "0:v:0",
+                                   "-frames:v", "1", "-f", "framemd5", "-"], check=True, capture_output=True,
+                                  text=True, timeout=300).stdout.splitlines()[-1].split(",")[-1]
+
+        instants = (30.0, 90.0, 150.0)
+        assert sum(frame_md5(output, at) != frame_md5(base_only, at) for at in instants) >= 2
     hashes = [subprocess.run(["ffmpeg", "-v", "error", *source, "-map", f"0:{index}", "-c", "copy", "-f", "streamhash",
                               "-hash", "md5", "-"], check=True, capture_output=True, text=True,
                              timeout=600).stdout.split("=")[-1]
@@ -840,10 +881,18 @@ def test_real_playlist_previews_rebuild_p7_aligned_with_the_source(tmp_path, qt_
     # image du clip rendue par la même commande.
     in_clip = round(float(capture["scene_time_s"]) * float(rate)) - start
     assert 0 <= in_clip < len(clip_l1) and start + in_clip == expected
+    # Référence indépendante de la sélection par rang de l'aperçu : instant de l'image dans le clip (ordre
+    # d'affichage, ffprobe), recherche exacte par -ss, même tone mapping.
+    times = sorted(float(value.split(",")[0]) for value in subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=best_effort_timestamp_time",
+         "-of", "csv=p=0", str(kept[0])], check=True, capture_output=True, text=True, timeout=300).stdout.split())
+    assert len(times) == len(clip_l1)
     hdr_kind = workflow._encoded_preview_hdr_kind(kept[0], video, playlist, pair.base_index)
     reference = tmp_path / "attendue.png"
-    subprocess.run(workflow._build_preview_frame_by_rank_cmd(kept[0], reference, in_clip, hdr_kind), check=True,
-                   capture_output=True, timeout=300)
+    tonemap = workflow._preview_image_tonemap_filter(hdr_kind)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{times[in_clip] - times[0] - 0.0005:.6f}", "-i",
+                    str(kept[0]), "-map", "0:v:0", *(["-vf", tonemap] if tonemap else []), "-frames:v", "1",
+                    str(reference)], check=True, capture_output=True, timeout=300)
 
     def pixels(path: Path) -> str:
         return subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "framemd5", "-"], check=True,
