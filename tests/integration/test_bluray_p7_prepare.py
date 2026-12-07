@@ -426,3 +426,94 @@ def test_real_layers_are_combined_as_expected_whatever_their_delimiters(tmp_path
     units = [length_prefixed_nals(_au_to_block_payload(unit, 4), 4) for unit in iter_hevc_access_units(
         tmp_path / "p7.hevc")]
     assert units == [written_sequence(base, enhancement) for base, enhancement in zip(*layers)]
+
+
+@pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
+def test_real_playlist_remux_reads_the_disc_once_and_keeps_every_track_in_place(tmp_path, qt_app):
+    """Remux réel (backend natif) d'une playlist P7 inspectée comme dans l'interface, avec une piste décalée et une BL
+    brute : P7 en tête, audio identique à la lecture ``bluray:``, chaque piste à sa place (décalage compris), et
+    aucune lecture de la playlist après la passe."""
+    from core.inspector import FileInspector
+    from core.workflows.remux import RemuxWorkflow
+    from core.workflows.remux_models import RemuxConfig, SourceInput, clone_track_entry, tracks_from_file_info
+    from tests.integration._synth import wait_task
+
+    playlist = Path(str(PLAYLIST))
+    info = FileInspector().inspect(playlist)
+    assert info.bluray_dolby_vision is not None
+    tracks = tracks_from_file_info(info)
+    video = next(track for track in tracks if track.bluray_dolby_vision is not None)
+    raw = clone_track_entry(video)
+    raw.bluray_base_only = True
+    audio = [track for track in tracks if track.track_type == "audio"][:2]
+    audio[1].time_shift_ms = 250
+    subtitle = next(track for track in tracks if track.track_type == "subtitle")
+    lines = [video, raw, *audio, subtitle]
+    output = tmp_path / "remux.mkv"
+    config = RemuxConfig([SourceInput(playlist, 0, [*tracks, raw])], output,
+                         [(0, line.mkv_tid, line.entry_id) for line in lines], keep_chapters=False,
+                         mux_backend="auto", work_dir=tmp_path / "work")
+    logs: list[str] = []
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", dovi_tool_bin="dovi_tool")
+    workflow.log_message.connect(lambda level, message: logs.append(f"{level} {message}"))
+    commands: list[list[str]] = []
+    original = subprocess.Popen
+
+    def spy(command, *args, **kwargs):
+        commands.append([str(part) for part in command])
+        return original(command, *args, **kwargs)
+
+    import unittest.mock
+
+    with unittest.mock.patch("subprocess.Popen", spy):
+        state = wait_task(workflow.run(config), timeout=900.0)
+    assert state["failed"] is None, (state["failed"], logs[-10:])
+    after = commands[next(rank for rank, command in enumerate(commands) if "pipe:0" in command) + 1:]
+    assert not [command for command in after if any("bluray:" in part or part.endswith(".m2ts") for part in command)]
+    probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                       "stream=index,codec_name,start_time:stream_side_data=dv_profile",
+                                       "-of", "json", str(output)],
+                                      check=True, capture_output=True, text=True, timeout=120).stdout)["streams"]
+    assert [stream["codec_name"] for stream in probe] == ["hevc", "hevc", "dts", "dts", "hdmv_pgs_subtitle"][:len(probe)]
+    assert probe[0]["side_data_list"][0]["dv_profile"] == 7 and "side_data_list" not in probe[1]
+    # Placement : celui de la lecture bluray: (même repère), décalage de la ligne compris.
+    reading = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}",
+         "-show_entries", "stream=index,start_time:format=start_time", "-of", "json"],
+        check=True, capture_output=True, text=True, timeout=300).stdout)
+    origin = float(reading["format"]["start_time"])
+    starts = {stream["index"]: float(stream["start_time"]) - origin for stream in reading["streams"]}
+    for position, line in ((2, audio[0]), (3, audio[1])):
+        assert abs(float(probe[position]["start_time"]) - starts[line.mkv_tid] - line.time_shift_ms / 1000) < 0.002
+    hashes = [subprocess.run(["ffmpeg", "-v", "error", *source, "-map", f"0:{index}", "-c", "copy", "-f", "streamhash",
+                              "-hash", "md5", "-"], check=True, capture_output=True, text=True,
+                             timeout=600).stdout.split("=")[-1]
+              for source, index in ((["-i", str(output)], 2),
+                                    (["-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}"],
+                                     audio[0].mkv_tid))]
+    assert hashes[0] == hashes[1]
+
+
+@pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
+def test_real_playlist_remux_gives_the_same_track_identifiers_twice(tmp_path, qt_app):
+    """Deux remux de la même sélection : mêmes identifiants de piste (artefact écrit en bitexact, UID dérivés de la
+    playlist et non du dossier de travail)."""
+    from core.inspector import FileInspector
+    from core.workflows.remux import RemuxWorkflow
+    from core.workflows.remux_models import RemuxConfig, SourceInput, tracks_from_file_info
+    from tests.integration._synth import wait_task
+
+    playlist = Path(str(PLAYLIST))
+    tracks = tracks_from_file_info(FileInspector().inspect(playlist))
+    lines = [next(track for track in tracks if track.bluray_dolby_vision is not None),
+             next(track for track in tracks if track.track_type == "audio")]
+    identifiers = []
+    for run in range(2):
+        output = tmp_path / f"remux-{run}.mkv"
+        state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", dovi_tool_bin="dovi_tool").run(
+            RemuxConfig([SourceInput(playlist, 0, tracks)], output, [(0, line.mkv_tid, line.entry_id) for line in lines],
+                        keep_chapters=False, mux_backend="auto", work_dir=tmp_path / f"work-{run}")), timeout=900.0)
+        assert state["failed"] is None, state["failed"]
+        identifiers.append([track.uid for track in MatroskaReader(output).tracks()])
+        output.unlink()
+    assert identifiers[0] == identifiers[1]

@@ -238,8 +238,18 @@ def planned_rewrite_codec(
     )
 
 
+#: Codecs réécrits par copie avec coupe (sans réencodage) : seulement pour avancer la piste.
+_COPY_TRIM_KINDS = frozenset({"eac3_joc", "dts", "dts_object", "truehd_object"})
+
+
+def _starts_late(probe: Mapping[str, object]) -> bool:
+    """Flux qui commence plus d'une milliseconde après le départ de sa source."""
+    stream_start = timestamp_seconds(probe.get("start_time"))
+    return stream_start - timestamp_seconds(probe.get("_timestamp_origin_s")) > 0.001
+
+
 def _advanced_audio_kind_supports_offset(kind: str, offset_ms: int) -> bool:
-    if kind in {"eac3_joc", "dts", "dts_object", "truehd_object"}:
+    if kind in _COPY_TRIM_KINDS:
         return int(offset_ms or 0) < 0
     if kind in {"truehd", "pcm_lossless", "lossless", "lossless_to_flac", "lossy"}:
         return True
@@ -719,6 +729,14 @@ class SyncRewriteService:
                 return None
 
             kind = _advanced_audio_kind(source_codec_key, object_audio=object_audio)
+            if kind in _COPY_TRIM_KINDS and _starts_late(probe):
+                # La copie avec coupe repart à 0 : le retard propre de la piste dans sa source serait perdu
+                # (ex. piste décalée d'une playlist Blu-ray lue dans son artefact). Décalage simple, placement exact.
+                self._log(
+                    "Sync réelle audio avancée écartée : piste qui démarre après le début de sa source "
+                    f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index}) ; fallback offset."
+                )
+                return None
             if not kind or not _advanced_audio_kind_supports_offset(kind, int(offset_ms)):
                 self._log(
                     "Sync réelle audio avancée ignorée: stratégie absente ou non sûre "
@@ -739,7 +757,7 @@ class SyncRewriteService:
                 offset_ms=int(offset_ms),
             )
             _ = tooltip
-            if kind in {"eac3_joc", "dts", "dts_object", "truehd_object"}:
+            if kind in _COPY_TRIM_KINDS:
                 out = self._copy_trim_audio(
                     source=source,
                     stream_index=int(stream_index),
@@ -841,7 +859,7 @@ class SyncRewriteService:
             self._ffprobe,
             "-v", "error",
             "-show_entries",
-            "format=start_time:stream=index,codec_name,codec_long_name,profile,channels,channel_layout,bit_rate,sample_rate,initial_padding:stream_tags=title",
+            "format=start_time:stream=index,codec_name,codec_long_name,profile,channels,channel_layout,bit_rate,sample_rate,initial_padding,start_time:stream_tags=title",
             "-of", "json",
         ]
         cmd.extend(ffprobe_input_args(source))

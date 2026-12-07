@@ -57,7 +57,8 @@ def pass_command(ffmpeg: str, plan: PassPlan, work_dir: Path, *, timestamp_args:
         "-probesize", str(plan.probesize), "-analyzeduration", str(plan.analyzeduration_us),
         "-f", "mpegts", "-i", "pipe:0",
     ]
-    common = ["-map_chapters", "-1", "-avoid_negative_ts", "disabled", "-max_muxing_queue_size", "65536",
+    # bitexact : identifiants de piste déterministes (UID de sortie identiques d'une exécution à l'autre).
+    common = ["-map_chapters", "-1", "-fflags", "+bitexact", "-avoid_negative_ts", "disabled", "-max_muxing_queue_size", "65536",
               "-muxing_queue_data_threshold", str(1 << 30)]
     for index in plan.playlist_streams:
         command += ["-map", f"0:{index}"]

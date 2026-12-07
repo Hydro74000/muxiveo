@@ -130,7 +130,7 @@ class RemuxRuntimeRunner:
                         run_config, tmp_dir, ffmpeg=cb.ffmpeg_bin, ffprobe=cb.ffprobe_bin,
                         dovi_tool=cb.dovi_tool_bin,
                         run=lambda command, label: cb.run_cmd(command, cwd, label, signals.progress.emit, signals),
-                        cancelled=signals._cancel_event.is_set,
+                        cancelled=signals._cancel_event.is_set, warn=lambda message: cb.log("WARN", message),
                     )
                     plan = plan_remux(run_config, ffmpeg_bin=cb.ffmpeg_bin, ffprobe_bin=cb.ffprobe_bin)
                     output_contract = plan.output_contract

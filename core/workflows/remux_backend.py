@@ -530,7 +530,7 @@ def run_native_remux(
                 prepared_config = prepare_remux_bluray_dovi(
                     runtime_config, process_work_dir, ffmpeg=ffmpeg_bin, ffprobe=ffprobe_bin,
                     dovi_tool=dovi_tool_bin, run=_run_external, cancelled=signals._cancel_event.is_set,
-                    native=True,
+                    native=True, warn=lambda message: log("WARN", message),
                 )
             empty_count = [0]
 

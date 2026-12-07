@@ -98,22 +98,27 @@ def _kind(stream: dict) -> str:
 
 
 def _index_map(clip: EligibleClip, ffprobe: str, cancelled: Callable[[], bool] | None) -> dict[int, dict]:
-    """Index démultiplexé → flux (PID, nature), d'après la table des programmes lue par ``bluray:``."""
+    """Index démultiplexé → flux (PID, nature), d'après la table des programmes lue par ``bluray:`` ; clé ``-1`` :
+    départ de la lecture ``bluray:`` (``start_time`` du format, 90 kHz), origine que voit l'utilisateur."""
     from core.runner import TaskCancelledError
 
     try:
         with cancel_event(cancelled) as event:
             result = run_probe([
                 ffprobe, "-v", "error", "-playlist", str(clip.playlist_id), "-probesize", "5000000",
-                "-i", f"bluray:{clip.disc_root}", "-show_entries", "stream=index,id,codec_type,codec_name",
+                "-i", f"bluray:{clip.disc_root}", "-show_entries", "stream=index,id,codec_type,codec_name:format=start_time",
                 "-of", "json",
             ], timeout=120, cancel_event=event)
     except ProbeCancelledError as exc:
         raise TaskCancelledError() from exc
     if result.returncode:
         raise IneligiblePlaylist(f"Playlist Blu-ray illisible par FFprobe ; {BASE_ONLY}.")
-    return {stream["index"]: stream for stream in json.loads(result.stdout or "{}").get("streams", [])
-            if isinstance(stream.get("index"), int)}
+    payload = json.loads(result.stdout or "{}")
+    found = {stream["index"]: stream for stream in payload.get("streams", []) if isinstance(stream.get("index"), int)}
+    start = (payload.get("format") or {}).get("start_time")
+    if start not in (None, "N/A"):
+        found[-1] = {"start_90k": round(float(start) * 90000)}
+    return found
 
 
 def _pid_of(stream: dict) -> int:
@@ -141,6 +146,7 @@ def inspect_playlist(source: Path, work_dir: Path, *, ffmpeg: str, ffprobe: str,
     ``work_dir`` créé ici et supprimé à la fin (échec de suppression signalé)."""
     clip = _eligible(Path(source), ffprobe, cancelled)
     streams = _index_map(clip, ffprobe, cancelled)
+    streams.pop(-1, None)
     needed = {index: stream for index, stream in streams.items() if _kind(stream) != "other"}
     work_dir.mkdir()
     try:
@@ -244,6 +250,7 @@ def _prepare(
         raise PassCheckError(f"Dolby Vision Blu-ray : couche de base hors du PID vidéo principal ({name}) ; "
                              f"{BASE_ONLY}.")
     streams = _index_map(clip, ffprobe, cancelled)
+    reading_start = streams.pop(-1, {}).get("start_90k")
     if (_pid_of(streams.get(pair.base_index, {})) != pair.base_pid
             or _pid_of(streams.get(pair.enhancement_index, {})) != pair.enhancement_pid):
         raise PassCheckError(f"Dolby Vision Blu-ray : index des couches différents de l'inspection ({name}) ; "
@@ -306,7 +313,9 @@ def _prepare(
     check_cancel()
 
     # -- passe unique ---------------------------------------------------------------------------------------
-    pass_start = probe.firsts[pair.base_index] - PASS_LEAD_90K
+    # Repère de la lecture ``bluray:`` (celui de l'inspection, des décalages et des synchros de l'utilisateur) ;
+    # à défaut, départ de la couche de base.
+    pass_start = (reading_start if reading_start is not None else probe.firsts[pair.base_index]) - PASS_LEAD_90K
     plan = PassPlan(pair.base_index, pair.enhancement_index, retained, raw_base, frozenset(flac),
                     probe.probesize, probe.analyzeduration_us, frozenset(pgs_indexes),
                     {index: lpcm_select(int(probe.streams[index].raw["sample_rate"]),
@@ -444,7 +453,12 @@ def _prepare(
         if planned.first_ms is not None:
             starts.append(planned.first_ms)
     # Origine de l'artefact : premier contenu présenté ; l'avance de la passe est un nombre entier de ms.
-    shift_ms = min(starts)
+    # Origine = départ de la lecture ``bluray:`` : chaque piste garde la place que l'utilisateur lui a vue. Un premier
+    # contenu plus précoce (au plus une demi-image) l'avance, pour qu'aucun instant ne soit négatif.
+    shift_ms = min(PASS_LEAD_90K // 90, *starts)
+    if shift_ms < PASS_LEAD_90K // 90:
+        note(f"Origine de la vidéo Dolby Vision avancée de {PASS_LEAD_90K // 90 - shift_ms} ms sur la lecture de la "
+             f"playlist ({name}).")
     final_origin = origin + shift_ms * 90
     out_ms = int(quantized_ms(np.array([clip.out_90k - origin]))[0]) - shift_ms
     at_ms = max(0, int(quantized_ms(np.array([clip.in_90k - origin]))[0]) - shift_ms)

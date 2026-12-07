@@ -409,8 +409,8 @@ def verify_p7(output: Path, playlist: Path, trace: StrictTrace, expectation: Ran
         raise PassCheckError(f"p7.mkv : {rank} images P7 pour {len(expectation)} attendues ({name}).")
     if found.count != trace.count or found.keys.digest() != trace.keys.digest():
         raise PassCheckError(f"p7.mkv : blocs écrits différents de ceux attendus ({name}).")
-    if minimum is None or minimum != 0:
-        raise PassCheckError(f"p7.mkv : plus petit horodatage {minimum} ns au lieu de 0 ({name}).")
+    if minimum is None or minimum < 0:
+        raise PassCheckError(f"p7.mkv : horodatage négatif ({minimum} ns) ({name}).")
 
 
 def _verify_blocks(blocks, video, length_size: int, expectation: RankExpectation, source_tracks, found: StrictTrace,

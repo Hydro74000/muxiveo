@@ -48,30 +48,100 @@ def test_identifies_blu_ray_pair_with_rpu_and_stream_evidence(monkeypatch, secon
         assert detector.detect_from_dovi_tool.call_args.kwargs["stream_index"] == 4
 
 
-def test_remux_routes_a_shared_p7_artifact_only_for_selected_logical_video(tmp_path, monkeypatch):
+def _prepared(monkeypatch, artifact, *, tracks, raw_base_track=None):
+    """Lecture unique simulée : inventaire puis artefact ``p7.mkv`` (rangs des flux retenus)."""
+    from core.bluray_p7 import prepare as prepare_module
+
+    calls = []
+
+    def prepare(source, pair, work_dir, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(path=artifact, tracks=tracks, raw_base_track=raw_base_track, readable={})
+
+    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: {})
+    monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", prepare)
+    return calls
+
+
+_KWARGS = {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "dovi_tool": "dovi_tool", "run": Mock(), "cancelled": lambda: False}
+
+
+def test_remux_reads_every_playlist_line_from_the_single_pass_artifact(tmp_path, monkeypatch):
     source = tmp_path / "00800.mpls"
     source.touch()
     base = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
     alternate = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
-    audio = TrackEntry(2, "audio", "DTS", "", "", "")
+    raw = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR, bluray_base_only=True)
+    audio = TrackEntry(2, "audio", "DTS", "", "", "", time_shift_ms=40)
+    subtitle = TrackEntry(6, "subtitle", "PGS", "", "", "")
+    unused = TrackEntry(3, "audio", "AC3", "", "", "")
+    external = tmp_path / "extra.mkv"
     config = RemuxConfig(
-        [SourceInput(source, 0, [base, alternate, audio])], tmp_path / "output.mkv",
-        [(0, 0, base.entry_id), (0, 2, audio.entry_id), (0, 0, alternate.entry_id)],
+        [SourceInput(source, 0, [base, alternate, raw, audio, subtitle, unused], copy_tags=True, has_chapters=True),
+         SourceInput(external, 1, [TrackEntry(0, "audio", "AAC", "", "", "")])], tmp_path / "output.mkv",
+        [(0, 0, base.entry_id), (0, 2, audio.entry_id), (0, 0, alternate.entry_id), (1, 0), (0, 6, subtitle.entry_id),
+         (0, 0, raw.entry_id)],
     )
     artifact = tmp_path / "p7.mkv"
-    prepare = Mock(return_value=artifact)
-    monkeypatch.setattr(remux_bluray_dovi, "prepare_bluray_dolby_vision", prepare)
-    monkeypatch.setattr(remux_bluray_dovi, "require_common_origin", lambda *_a, **_k: None)
-    kwargs = {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "dovi_tool": "dovi_tool",
-              "run": Mock(), "cancelled": lambda: False, "native": True}
+    calls = _prepared(monkeypatch, artifact, tracks={2: 2, 6: 3}, raw_base_track=1)
     assert remux_bluray_dovi.bluray_dovi_video_positions(config) == (0, 1)
-    result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **kwargs)
-    assert result.track_order == [(1, 0, base.entry_id), (0, 2, audio.entry_id), (2, 0, alternate.entry_id)]
-    assert result.sources[0].path == source
-    assert result.sources[1].path == result.sources[2].path == artifact
-    prepare.assert_called_once()
+    result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
+    assert [(call["retained"], call["raw_base"]) for call in calls] == [((2, 6), True)]
+    playlist = result.sources[0]
+    assert (playlist.path, playlist.file_index, playlist.has_chapters, playlist.copy_tags) == (artifact, 0, False, False)
+    assert result.sources[1] == config.sources[1]
+    assert result.track_order == [(0, 0, base.entry_id), (0, 2, audio.entry_id), (0, 0, alternate.entry_id), (1, 0),
+                                  (0, 3, subtitle.entry_id), (0, 1, raw.entry_id)]
+    by_id = {track.entry_id: track for track in playlist.tracks}
+    assert unused.entry_id not in by_id and by_id[audio.entry_id].time_shift_ms == 40  # réglages conservés
+    assert all(track.bluray_dolby_vision is None for track in playlist.tracks)
+    assert remux_bluray_dovi.bluray_dovi_video_positions(result) == ()
     base.bluray_base_only = alternate.bluray_base_only = True
     assert remux_bluray_dovi.bluray_dovi_video_positions(config) == ()
+
+
+def test_two_occurrences_of_a_playlist_share_one_pass_and_keep_their_settings(tmp_path, monkeypatch):
+    source = tmp_path / "00800.mpls"
+    source.touch()
+    first = [TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR),
+             TrackEntry(2, "audio", "PCM_BLURAY", "", "", "", orig_codec="PCM_BLURAY")]
+    second = [TrackEntry(2, "audio", "AC3", "", "", "", orig_codec="PCM_BLURAY", time_shift_ms=-80)]
+    config = RemuxConfig([SourceInput(source, 0, first), SourceInput(source, 1, second)], tmp_path / "out.mkv",
+                         [(0, 0, first[0].entry_id), (0, 2, first[1].entry_id), (1, 2, second[0].entry_id)])
+    from core.bluray_p7 import prepare as prepare_module
+
+    calls = []
+    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: {})
+    monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", lambda *_a, **kwargs: calls.append(kwargs) or
+                        SimpleNamespace(path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None,
+                                        readable={2: SimpleNamespace(codec="flac")}))
+    result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
+    assert len(calls) == 1 and calls[0]["retained"] == (2,)
+    copied, variant = result.sources[0].tracks[1], result.sources[1].tracks[0]
+    assert (copied.mkv_tid, copied.codec, copied.orig_codec) == (1, "FLAC", "FLAC")  # LPCM lu en FLAC, copié
+    assert (variant.codec, variant.orig_codec, variant.time_shift_ms) == ("AC3", "FLAC", -80)
+    assert result.track_order == [(0, 0, first[0].entry_id), (0, 1, first[1].entry_id), (1, 1, second[0].entry_id)]
+
+
+def test_remux_refuses_an_extra_playlist_video_and_reports_preparation_refusals(tmp_path, monkeypatch):
+    from core.bluray_p7.confirm import PassCheckError
+    from core.bluray_p7 import prepare as prepare_module
+    from core.workflows.remux_models import RemuxError
+
+    source = tmp_path / "00800.mpls"
+    source.touch()
+    base = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
+    other = TrackEntry(7, "video", "HEVC", "", "", "")
+    config = RemuxConfig([SourceInput(source, 0, [base, other])], tmp_path / "out.mkv",
+                         [(0, 0, base.entry_id), (0, 7, other.entry_id)])
+    with pytest.raises(RemuxError, match="Vidéo supplémentaire"):
+        remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
+    config.track_order = [(0, 0, base.entry_id)]
+    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: {})
+    monkeypatch.setattr(prepare_module, "prepare_bluray_playlist",
+                        Mock(side_effect=PassCheckError("piste 2 refusée ; base seule")))
+    with pytest.raises(RemuxError, match="base seule"):
+        remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
 
 
 @pytest.mark.parametrize("has_stream_group", [False, True])
@@ -177,43 +247,6 @@ def test_layers_are_demuxed_on_the_ffmpeg_timeline(tmp_path, monkeypatch):
             tmp_path / "00800.mpls", PAIR, tmp_path / "work", ffmpeg="ffmpeg", dovi_tool="dovi_tool", run=run,
             cancelled=None,
         )
-
-
-def test_remux_checks_the_origin_of_the_tracks_read_with_the_p7(tmp_path, monkeypatch):
-    from core.workflows.common.timeline_sync import needs_strict_interleave
-    from core.workflows.remux_mapping import resolve_mapped_tracks
-
-    source = tmp_path / "00800.mpls"
-    source.touch()
-    base = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
-    audio = TrackEntry(2, "audio", "DTS", "", "", "", time_shift_ms=40)
-    subtitle = TrackEntry(6, "subtitle", "PGS", "", "", "")
-    config = RemuxConfig([SourceInput(source, 0, [base, audio, subtitle])], tmp_path / "out.mkv",
-                         [(0, 0, base.entry_id), (0, 2, audio.entry_id), (0, 6, subtitle.entry_id)])
-    checked = []
-    monkeypatch.setattr(remux_bluray_dovi, "require_common_origin",
-                        lambda _s, _p, _f, *, retained_streams, cancelled: checked.append(retained_streams))
-    artifact = tmp_path / "p7.mkv"
-    monkeypatch.setattr(remux_bluray_dovi, "prepare_bluray_dolby_vision", Mock(return_value=artifact))
-    result = remux_bluray_dovi.prepare_remux_bluray_dovi(
-        config, tmp_path, ffmpeg="ffmpeg", ffprobe="ffprobe", dovi_tool="dovi_tool", run=Mock(),
-        cancelled=lambda: False,
-    )
-    assert checked == [[2, 6]]
-    assert result.input_timestamp_offsets == config.input_timestamp_offsets
-    mapped = resolve_mapped_tracks(result)
-    # P7 sur une entrée distincte : entrelacement strict, pistes lues dans la playlist (même origine que la vidéo).
-    assert needs_strict_interleave(mapped)
-
-    monkeypatch.setattr(remux_bluray_dovi, "require_common_origin", Mock(side_effect=RuntimeError("base seule")))
-    prepare = Mock()
-    monkeypatch.setattr(remux_bluray_dovi, "prepare_bluray_dolby_vision", prepare)
-    with pytest.raises(RuntimeError, match="base seule"):
-        remux_bluray_dovi.prepare_remux_bluray_dovi(
-            config, tmp_path, ffmpeg="ffmpeg", ffprobe="ffprobe", dovi_tool="dovi_tool", run=Mock(),
-            cancelled=lambda: False,
-        )
-    prepare.assert_not_called()  # refus avant tout démuxage
 
 
 def _m2ts(path, pids):
@@ -366,27 +399,7 @@ def test_p7_remux_requires_dovi_tool_but_not_a_known_layer_type(tmp_path):
     assert "dovi_tool" not in workflow.compile_plan(config).required_tools
 
 
-def test_ffmpeg_preview_reads_the_planned_p7_instead_of_the_base_layer(tmp_path):
-    from core.workflows.remux import RemuxWorkflow
-
-    source = tmp_path / "00800.mpls"
-    source.touch()
-    base = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
-    audio = TrackEntry(2, "audio", "DTS", "", "", "")
-    config = RemuxConfig([SourceInput(source, 0, [base, audio])], tmp_path / "out.mkv",
-                         [(0, 0, base.entry_id), (0, 2, audio.entry_id)])
-    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
-    command = workflow.planned_command(config)
-    planned = str(remux_bluray_dovi.PLANNED_WORK_DIR / "bluray-dovi-0" / "p7.mkv")
-    assert planned in command
-    assert command[command.index("-map") + 1] == "1:0"  # vidéo lue dans la P7 préparée, audio dans la playlist
-    assert "dovi_tool mux" in workflow.preview_command(config)
-    assert workflow.execution_preview(config).get("command", command) == command
-    base.bluray_base_only = True
-    assert workflow.planned_command(config) == workflow.build_command(config)
-
-
-def test_native_preview_canonicalizes_the_playlist_without_the_base_layer(tmp_path):
+def test_previews_read_the_planned_artifact_for_every_playlist_track(tmp_path):
     from core.workflows.remux import RemuxWorkflow
 
     source = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
@@ -397,12 +410,17 @@ def test_native_preview_canonicalizes_the_playlist_without_the_base_layer(tmp_pa
     config = RemuxConfig([SourceInput(source, 0, [base, audio])], tmp_path / "out.mkv",
                          [(0, 0, base.entry_id), (0, 2, audio.entry_id)], mux_backend="auto")
     workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    command = workflow.planned_command(config)
+    planned = str(remux_bluray_dovi.PLANNED_WORK_DIR / "bluray-dovi-0" / "p7.mkv")
+    assert planned in command and str(source) not in " ".join(command)  # la playlist n'est plus une entrée
+    maps = [command[index + 1] for index, arg in enumerate(command) if arg == "-map"]
+    assert maps[:2] == ["0:0", "0:1"]
+    assert "dovi_tool mux" in workflow.preview_command(config)
     execution = workflow.execution_preview(config)
-    assert execution["selected_backend"] == "native"
-    (canonicalization,) = execution["preparation_commands"]
-    maps = [canonicalization[index + 1] for index, arg in enumerate(canonicalization) if arg == "-map"]
-    assert maps == ["0:2"]  # BL lue dans la P7 préparée, jamais recopiée de la playlist
-    assert execution["bluray_dovi_video_positions"] == [0]
+    assert execution["selected_backend"] == "native" and execution["bluray_dovi_video_positions"] == [0]
+    assert not execution["preparation_commands"]  # artefact Matroska : aucune canonicalisation de la playlist
+    base.bluray_base_only = True
+    assert workflow.planned_command(config) == workflow.build_command(config)
 
 
 @pytest.mark.parametrize("backend,refused", [("ffmpeg", True), ("auto", False)])

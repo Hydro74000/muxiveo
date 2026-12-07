@@ -304,11 +304,11 @@ class RemuxWorkflow(QObject):
         if bluray_dovi_video_positions(config):
             reference = "\n".join((
                 preview_comment(translate_text(
-                    "Préparation Dolby Vision P7 par Muxiveo avant le muxage : BL et EL de la playlist démuxées, "
-                    "vérifiées image par image, réunies par dovi_tool mux (BL+EL+RPU).")),
+                    "Préparation Dolby Vision P7 par Muxiveo avant le muxage : playlist lue une seule fois, BL, EL "
+                    "et pistes retenues vérifiées, couches réunies par dovi_tool mux (BL+EL+RPU).")),
                 preview_comment(translate_text(
-                    "Vidéo P7 lue dans {path}, créée au lancement ; son départ (-itsoffset) est mesuré à ce moment.",
-                    path=f"{PLANNED_WORK_DIR}/bluray-dovi-N/p7.mkv")),
+                    "Pistes de la playlist lues dans {path}, créé au lancement, au repère de la lecture de la "
+                    "playlist.", path=f"{PLANNED_WORK_DIR}/bluray-dovi-N/p7.mkv")),
                 reference,
             ))
         report = self.execution_preview(config)

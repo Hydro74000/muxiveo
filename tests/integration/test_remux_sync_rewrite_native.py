@@ -350,3 +350,30 @@ def test_preview_of_a_rewritten_variant_is_conditional(tmp_path: Path) -> None:
     variants = [action for action in plan.preparation_actions if action.kind == "audio_variant"]
     assert len(variants) == 1
     assert variants[0].command == () and "produite par la réécriture" in variants[0].description
+
+
+@pytest.mark.parametrize("backend", ["native", "ffmpeg"])
+def test_delayed_dts_advanced_keeps_its_own_delay(tmp_path: Path, backend: str) -> None:
+    """DTS qui démarre 500 ms après la vidéo, avancé de 200 ms : 300 ms en sortie. La copie avec coupe repartirait
+    à 0 (retard perdu) : écartée pour une piste qui démarre tard, au profit du décalage simple."""
+    source = tmp_path / "late_dts.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-itsoffset", "0.5", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=3", "-map", "0:v", "-map", "1:a", "-c:v", "ffv1",
+            "-c:a", "dca", "-strict", "-2", "-ac", "2", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="late")
+    tracks = [replace(track, time_shift_ms=-200) if track.track_type == "audio" else track for track in tracks]
+    output = tmp_path / f"late_{backend}.mkv"
+    logs: list[str] = []
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True,
+                             sync_advanced_audio_rewrite_enabled=True)
+    workflow.log_message.connect(lambda level, message: logs.append(message))
+    state = wait_task(workflow.run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+        mux_backend=backend, work_dir=tmp_path / "work")), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    assert any("démarre après le début de sa source" in message for message in logs)
+    starts = {stream["codec_type"]: float(stream["start_time"]) for stream in json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "json", str(output)],
+        check=True, capture_output=True, text=True).stdout)["streams"]}
+    assert abs(starts["audio"] - starts["video"] - 0.3) < 0.002
