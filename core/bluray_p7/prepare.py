@@ -34,7 +34,7 @@ from core.bluray_p7.passe import PassPlan, pass_command
 from core.bluray_p7.relay import Diagnostics, RelayCancelled, cancel_event, reader_command, relay
 from core.bluray_p7.space import MARGIN_BYTES, check_estimate, estimate, require_space
 from core.bluray_p7.subtitles import PgsPlan, PgsTrack, WrittenSubtitles, leading_blocks, plan_track
-from core.bluray_p7.survey import NULL_PID, StreamSurvey
+from core.bluray_p7.survey import NULL_PID, DiskArray, StreamSurvey
 from core.matroska.hevc.access_units import HevcStreamCancelled
 from core.matroska.hevc.payload_rewriter import HevcPayloadAlignmentError
 from core.matroska.reader import MatroskaBlock, MatroskaReader, payload_children
@@ -419,7 +419,7 @@ def _prepare(
     # -- confrontations ------------------------------------------------------------------------------------
     base_spec, enhancement_spec = by_index[pair.base_index], by_index[pair.enhancement_index]
     frame_90k = 90000 / eval_rate(pair.frame_rate)
-    stream_recs: dict[int, np.ndarray] = {}
+    stream_recs: dict[int, DiskArray | np.ndarray] = {}
     for spec in specs:
         check_cancel()
         packets = crc.setdefault(spec.crc_index, np.zeros(0, dtype=CRC))  # sous-titres vides : aucun paquet

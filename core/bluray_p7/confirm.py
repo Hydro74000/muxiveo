@@ -180,7 +180,7 @@ def stream_records(records: "DiskArray | np.ndarray", spec: StreamSpec) -> tuple
     return np.concatenate(parts), np.concatenate(ranks).astype(np.int64)
 
 
-def pass_origin(base_records: np.ndarray, base_packets: np.ndarray) -> int:
+def pass_origin(base_records: "DiskArray | np.ndarray", base_packets: "DiskArray | np.ndarray") -> int:
     """Origine de la passe (90 kHz) : départ absolu de la BL au relevé indépendant − PTS relatif au relevé FFmpeg."""
     if not len(base_records) or not len(base_packets) or int(base_records[0]["pts"]) < 0:
         raise PassCheckError("couche de base absente du relevé de la passe")
@@ -374,8 +374,8 @@ def _check_split(name: str, first: int, part: np.ndarray, starts: np.ndarray, en
                                  "parties lues par la passe")
 
 
-def check_layer_pairing(base: np.ndarray, enhancement: np.ndarray, base_packets: np.ndarray,
-                        enhancement_packets: np.ndarray) -> None:
+def check_layer_pairing(base: "DiskArray | np.ndarray", enhancement: "DiskArray | np.ndarray",
+                        base_packets: "DiskArray | np.ndarray", enhancement_packets: "DiskArray | np.ndarray") -> None:
     """BL et EL appariées au rang, au tick (90 kHz), à la source comme dans la passe."""
     if base.size != enhancement.size or base_packets.size != enhancement_packets.size:
         raise PassCheckError(
@@ -390,7 +390,7 @@ def check_layer_pairing(base: np.ndarray, enhancement: np.ndarray, base_packets:
                 raise PassCheckError(f"Dolby Vision : BL et EL désappariées au rang {rank} ({label}, au tick près)")
 
 
-def check_entry_points(base: np.ndarray, entry_points: Iterable[tuple[int, int]], *, in_90k: int,
+def check_entry_points(base: "DiskArray | np.ndarray", entry_points: Iterable[tuple[int, int]], *, in_90k: int,
                        frame_90k: float) -> None:
     """Table EP ↔ fichier : chaque entrée (PTS, paquet) désigne un début de PES BL portant ce PTS (précision de la
     table : bits de poids faible ignorés) ; la première désigne le **premier** PES BL livré, présenté à ``IN``
@@ -411,7 +411,7 @@ def check_entry_points(base: np.ndarray, entry_points: Iterable[tuple[int, int]]
         raise PassCheckError("premier point d'accès de la couche de base éloigné de IN")
 
 
-def check_end(base: np.ndarray, *, out_90k: int, frame_90k: float) -> None:
+def check_end(base: "DiskArray | np.ndarray", *, out_90k: int, frame_90k: float) -> None:
     """Fin de la dernière image BL présentée (plus grand PTS + une image) à moins d'une demi-image de ``OUT``."""
     end = int(np.asarray(base["pts"]).max()) + frame_90k
     if abs(end - out_90k) > frame_90k / 2:
@@ -463,7 +463,7 @@ def check_default_duration(name: str, default_ns: int | None, packets: "DiskArra
                                  f"{offset + int(wrong[0])} de {int(durations[wrong[0]]) / 90:g} ms")
 
 
-def audio_gaps(packets: np.ndarray, origin: int, *, limit: int = 1000) -> tuple[list[tuple[int, int]], int]:
+def audio_gaps(packets: "DiskArray | np.ndarray", origin: int, *, limit: int = 1000) -> tuple[list[tuple[int, int]], int]:
     """Trous d'un flux audio continu (PTS + durée ≠ PTS suivant, au tick) : premiers (instant absolu, écart en
     ticks) et nombre total."""
     found: list[tuple[int, int]] = []
@@ -525,7 +525,7 @@ class ExpectedUnits:
 
     _WINDOW = 1 << 16
 
-    def __init__(self, packets: np.ndarray, *, csizes: np.ndarray | None = None,
+    def __init__(self, packets: "DiskArray | np.ndarray", *, csizes: np.ndarray | None = None,
                  units: list[tuple[int, int]] | None = None, untimed: set[int] | None = None) -> None:
         self.untimed = frozenset(untimed or ())
         self._packets = packets
@@ -545,7 +545,7 @@ class ExpectedUnits:
             self._length = len(packets)
 
     @classmethod
-    def from_packets(cls, packets: np.ndarray, *, csizes: np.ndarray | None = None,
+    def from_packets(cls, packets: "DiskArray | np.ndarray", *, csizes: np.ndarray | None = None,
                      units: list[tuple[int, int]] | None = None, untimed: set[int] | None = None) -> "ExpectedUnits":
         """``csizes`` : taille commune de chaque paquet (vidéo : NAL normalisées préfixées de 4 octets) ;
         ``units`` : regroupement des paquets en blocs (PGS : un bloc par jeu)."""
