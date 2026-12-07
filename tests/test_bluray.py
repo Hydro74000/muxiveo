@@ -733,7 +733,7 @@ def test_sync_analyses_open_the_playlist_through_libbluray(tmp_path: Path, monke
         commands.append(list(command))
         if command[0] == "ffprobe":
             payload = {"streams": [{"codec_name": "ac3", "channels": 2, "channel_layout": "stereo",
-                                    "sample_rate": "48000"}],
+                                    "sample_rate": "48000", "start_time": "0.500000"}],
                        "packets": [{"pts_time": "0.5"}], "format": {"start_time": "0"}}
             return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
         if "blackdetect=d=0.08:pix_th=0.1" in command:
@@ -764,10 +764,13 @@ def test_sync_analyses_open_the_playlist_through_libbluray(tmp_path: Path, monke
 
     def fake_capture(command, **_kwargs):
         commands.append(list(command))
+        if command[0] == "ffprobe":
+            payload = {"streams": [{"start_time": "4199.500000"}], "format": {"start_time": "4199.000000"}}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode(), stderr=b"")
         return SimpleNamespace(returncode=0, stdout=np.zeros(80, dtype="<f4").tobytes(), stderr=b"")
 
     monkeypatch.setattr(sync_waveform, "run_cancellable_capture", fake_capture)
-    sync_waveform.track_peaks("ffmpeg", playlist, 1, start_s=1.0, duration_s=1.0)
+    sync_waveform.track_peaks("ffmpeg", playlist, 1, start_s=0.2, duration_s=1.0)
 
     def fake_probe(command, **_kwargs):
         commands.append(list(command))
@@ -777,7 +780,12 @@ def test_sync_analyses_open_the_playlist_through_libbluray(tmp_path: Path, monke
     assert sync_ops.detect_stream_kind("ffprobe", playlist, "0:11", default="audio") == "subtitle"
     assert commands[-1][commands[-1].index("-select_streams") + 1] == "11"
 
-    assert len(commands) == 9
+    # Piste à 0,5 s du départ de la playlist : décodée seule, FFmpeg la recalerait à 0 ; ``-itsoffset`` rend
+    # l'origine de la playlist (sans recherche ou recherche plus tôt que la piste), rien au-delà.
+    shifts = [command[command.index("-itsoffset") + 1] if "-itsoffset" in command else None
+              for command in commands if command[0] == "ffmpeg"]
+    assert shifts == [None, "0.500000", "0.500000", None, None, None, "0.300000"]
+    assert len(commands) == 10
     for command in commands:
         assert str(playlist) not in command, command
         position = command.index("-playlist")
@@ -1077,3 +1085,21 @@ def test_unreadable_main_playlist_falls_back_to_its_backup(tmp_path: Path) -> No
         assert root / "BDMV" / "STREAM" / "00007.m2ts" in set(playlist_disc_files(main))
     finally:
         main.chmod(0o644)
+
+
+def test_remux_never_writes_into_the_disc_tree_even_when_forced(tmp_path: Path) -> None:
+    """Sortie dans ``BDMV/STREAM`` d'une playlist lue : refus à la validation et à l'exécution (``force`` compris),
+    rien n'est écrit."""
+    from core.output_commit import ExistingPolicy
+    from core.workflows.remux import RemuxWorkflow
+    from core.workflows.remux_models import RemuxConfig, RemuxError, SourceInput
+
+    root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
+    output = root / "BDMV" / "STREAM" / "remux.mkv"
+    track = _track(0)
+    config = RemuxConfig([SourceInput(playlist, 0, [track])], output, [(0, 0, track.entry_id)])
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    assert any("désigne un fichier du disque Blu-ray" in error for error in workflow.validate(config))
+    with pytest.raises(RemuxError, match="disque Blu-ray"):
+        workflow.run(config, existing=ExistingPolicy("allow"))
+    assert not output.exists()

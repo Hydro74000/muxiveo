@@ -529,7 +529,8 @@ def build_audio_variant_command(
         command.extend(["-b:a", f"{variant.bitrate_kbps}k"])
     if variant.downmix_51:
         command.extend(["-ac:a", "6", "-channel_layout:a", "5.1"])
-    command.extend(matroska_output_args(ffmpeg_bin, target))
+    # bitexact : UID de l'intermédiaire déterministe, l'UID de sortie de la variante en dérive.
+    command.extend(["-fflags", "+bitexact", *matroska_output_args(ffmpeg_bin, target)])
     command.append(str(target))
     return command
 

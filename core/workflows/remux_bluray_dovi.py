@@ -6,6 +6,7 @@ La source est alors remplacée par l'artefact : mêmes lignes, mêmes réglages 
 seul l'index du flux change. L'artefact suit le repère de la lecture ``bluray:`` de la playlist : chaque piste garde
 la place que l'utilisateur lui a vue. Après la passe, plus aucune commande ne lit la playlist ni son clip.
 """
+import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
@@ -76,20 +77,36 @@ class PlaylistArtifact:
     readable: dict[int, str] = field(default_factory=dict)
 
 
+PlaylistKey = tuple[Path, int] | Path
+
+
+def playlist_key(path: Path | str) -> PlaylistKey:
+    """Titre lu : racine du disque et numéro de playlist (libbluray ouvre ``BDMV/PLAYLIST`` ou sa copie ``BACKUP``
+    d'après le numéro : les deux chemins désignent la même lecture) ; autre fichier : son chemin."""
+    from core.bluray import find_disc_root, playlist_id_from_path
+
+    path = Path(path)
+    root, playlist_id = find_disc_root(path), playlist_id_from_path(path)
+    if root is None or playlist_id is None:
+        return path
+    return (root.resolve(), playlist_id)
+
+
 def plan_playlists(config: RemuxConfig) -> list[PlaylistPlan]:
-    """Playlists à préparer, d'après les lignes de sortie (toutes occurrences d'une même playlist réunies)."""
+    """Playlists à préparer, d'après les lignes de sortie (toutes occurrences d'un même titre réunies, quel que soit
+    le chemin de sa playlist)."""
     mapped = resolve_mapped_tracks(config)
-    pairs: dict[Path, BluRayDolbyVision] = {}
+    pairs: dict[PlaylistKey, tuple[Path, BluRayDolbyVision]] = {}
     for item in mapped:
         pair = item.track.bluray_dolby_vision
         if pair is None or item.track.bluray_base_only:
             continue
         source = Path(item.source_path)
-        if pairs.setdefault(source, pair) != pair:
+        if pairs.setdefault(playlist_key(source), (source, pair))[1] != pair:
             raise RemuxError(f"Deux vidéos Dolby Vision différentes retenues dans {source.name}.")
     plans = []
-    for source, pair in pairs.items():
-        lines = [item for item in mapped if Path(item.source_path) == source]
+    for key, (source, pair) in pairs.items():
+        lines = [item for item in mapped if playlist_key(item.source_path) == key]
         if any(item.track.track_type == "video" and int(item.stream_index) != pair.base_index for item in lines):
             raise RemuxError(f"Vidéo supplémentaire de {source.name} retenue avec la P7 : non prise en charge ; "
                              "retirez-la ou choisissez « Remux HDR10, base seule ».")
@@ -105,7 +122,8 @@ def _rank(track: TrackEntry, plan: PlaylistPlan, artifact: PlaylistArtifact) -> 
     return artifact.ranks.get(track.mkv_tid)
 
 
-def substitute(config: RemuxConfig, artifacts: dict[Path, tuple[PlaylistPlan, PlaylistArtifact]]) -> RemuxConfig:
+def substitute(config: RemuxConfig,
+               artifacts: dict[PlaylistKey, tuple[PlaylistPlan, PlaylistArtifact]]) -> RemuxConfig:
     """Configuration dont chaque playlist préparée est remplacée par son artefact : même ``file_index`` (réglages
     rattachés à la source), lignes conservées (identités, langues, décalages, synchros), seul ``mkv_tid`` réécrit."""
     if not artifacts:
@@ -114,7 +132,7 @@ def substitute(config: RemuxConfig, artifacts: dict[Path, tuple[PlaylistPlan, Pl
     renumbered: dict[tuple[int, str], int] = {}
     first_rank: dict[tuple[int, int], int] = {}
     for source in config.sources:
-        found = artifacts.get(Path(source.path))
+        found = artifacts.get(playlist_key(source.path))
         if found is None:
             sources.append(source)
             continue
@@ -135,7 +153,8 @@ def substitute(config: RemuxConfig, artifacts: dict[Path, tuple[PlaylistPlan, Pl
     order = []
     for item in config.track_order:
         file_index, mkv_tid, entry_id = track_order_parts(item)
-        if not any(file_index == source.file_index and Path(source.path) in artifacts for source in config.sources):
+        if not any(file_index == source.file_index and playlist_key(source.path) in artifacts
+                   for source in config.sources):
             order.append(item)
             continue
         rank = renumbered.get((file_index, entry_id)) if entry_id else first_rank.get((file_index, mkv_tid))
@@ -156,15 +175,65 @@ def _readable(track: TrackEntry, codec: str | None) -> TrackEntry:
     return replace(track, orig_codec=label)
 
 
-def _planned_artifact(plan: PlaylistPlan, rank: int) -> PlaylistArtifact:
+def _is_lpcm(track: TrackEntry) -> bool:
+    return (track.orig_codec or track.codec).upper() == "PCM_BLURAY"
+
+
+def readable_projection(config: RemuxConfig) -> RemuxConfig:
+    """Pistes LPCM des playlists préparées projetées sur leur codec lisible (FLAC, D8), chemins inchangés : la
+    validation et la compilation du plan jugent ce que l'exécution muxera (synchro physique, variantes)."""
+    keys = {playlist_key(plan.source) for plan in plan_playlists(config)} if bluray_dovi_video_positions(config) \
+        else set()
+    if not keys:
+        return config
+    return replace(config, sources=[
+        replace(source, tracks=[_readable(track, "flac") if _is_lpcm(track) else track for track in source.tracks])
+        if playlist_key(source.path) in keys else source
+        for source in config.sources
+    ])
+
+
+def _planned_artifact(plan: PlaylistPlan, rank: int, lpcm: set[int]) -> PlaylistArtifact:
     ranks = {index: (2 if plan.raw_base else 1) + position for position, index in enumerate(plan.retained)}
-    return PlaylistArtifact(PLANNED_WORK_DIR / f"bluray-dovi-{rank}" / "p7.mkv", ranks, 1 if plan.raw_base else None)
+    return PlaylistArtifact(PLANNED_WORK_DIR / f"bluray-dovi-{rank}" / "p7.mkv", ranks, 1 if plan.raw_base else None,
+                            {index: "flac" for index in plan.retained if index in lpcm})
 
 
 def planned_remux_bluray_dovi(config: RemuxConfig) -> RemuxConfig:
     """Configuration du muxage final telle qu'après la préparation (aperçus : rien n'est lu ni écrit)."""
     plans = plan_playlists(config) if bluray_dovi_video_positions(config) else []
-    return substitute(config, {plan.source: (plan, _planned_artifact(plan, rank)) for rank, plan in enumerate(plans)})
+    lpcm = {(playlist_key(source.path), track.mkv_tid) for source in config.sources for track in source.tracks
+            if _is_lpcm(track)}
+    return substitute(config, {
+        playlist_key(plan.source): (plan, _planned_artifact(
+            plan, rank, {index for key, index in lpcm if key == playlist_key(plan.source)}))
+        for rank, plan in enumerate(plans)})
+
+
+def _check_inspected(config: RemuxConfig, plan: PlaylistPlan, inventory: dict) -> None:
+    """Lignes inspectées face à l'inventaire du lancement : PID des couches Dolby Vision, codec de chaque flux retenu
+    (une playlist modifiée depuis l'inspection désignerait d'autres flux sous les mêmes index)."""
+    def signature(index: int) -> tuple:
+        entry = inventory.get(index)
+        if entry is None:
+            raise RemuxError(f"{_CHANGED} (flux {index} absent).")
+        return tuple(entry.signature)
+
+    for index, pid in ((plan.pair.base_index, plan.pair.base_pid), (plan.pair.enhancement_index, plan.pair.enhancement_pid)):
+        if signature(index)[0] != pid:
+            raise RemuxError(f"{_CHANGED} (vidéo Dolby Vision, flux {index}).")
+    key = playlist_key(plan.source)
+    for source in config.sources:
+        if playlist_key(source.path) != key:
+            continue
+        for track in source.tracks:
+            if track.mkv_tid not in plan.retained or not track.orig_codec:
+                continue
+            if str(signature(track.mkv_tid)[2] or "").upper() != track.orig_codec.upper():
+                raise RemuxError(f"{_CHANGED} (flux {track.mkv_tid} : {track.orig_codec} inspecté).")
+
+
+_CHANGED = "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la"
 
 
 def prepare_remux_bluray_dovi(
@@ -177,19 +246,22 @@ def prepare_remux_bluray_dovi(
     from core.bluray_p7.confirm import PassCheckError
     from core.bluray_p7.prepare import inspect_playlist, prepare_bluray_playlist
 
-    artifacts: dict[Path, tuple[PlaylistPlan, PlaylistArtifact]] = {}
+    artifacts: dict[PlaylistKey, tuple[PlaylistPlan, PlaylistArtifact]] = {}
     for rank, plan in enumerate(plan_playlists(config)):
         folder = work_dir / f"bluray-dovi-{rank}"
         try:
             inventory = inspect_playlist(plan.source, work_dir / f"bluray-dovi-{rank}-sondage", ffmpeg=ffmpeg,
                                          ffprobe=ffprobe, cancelled=cancelled, warn=warn)
+            _check_inspected(config, plan, inventory)
             prepared = prepare_bluray_playlist(
                 plan.source, plan.pair, folder, retained=plan.retained, raw_base=plan.raw_base,
                 expected_signatures={index: entry.signature for index, entry in inventory.items()},
                 ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run, cancelled=cancelled, warn=warn)
         except (PassCheckError, ValueError, RuntimeError) as exc:  # refus motivé (annulation : non interceptée)
             raise RemuxError(str(exc)) from exc
-        artifacts[plan.source] = (plan, PlaylistArtifact(
+        except (OSError, subprocess.SubprocessError) as exc:  # incident technique : playlist et étape nommées
+            raise RemuxError(f"Préparation Dolby Vision de {plan.source.name} impossible : {exc}") from exc
+        artifacts[playlist_key(plan.source)] = (plan, PlaylistArtifact(
             prepared.path, dict(prepared.tracks), prepared.raw_base_track,
             {index: codec.codec for index, codec in prepared.readable.items()}))
     return substitute(config, artifacts)

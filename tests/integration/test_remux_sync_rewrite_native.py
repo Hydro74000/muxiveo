@@ -377,3 +377,168 @@ def test_delayed_dts_advanced_keeps_its_own_delay(tmp_path: Path, backend: str) 
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "json", str(output)],
         check=True, capture_output=True, text=True).stdout)["streams"]}
     assert abs(starts["audio"] - starts["video"] - 0.3) < 0.002
+
+
+@pytest.mark.parametrize("backend", ["native", "ffmpeg"])
+def test_dts_of_a_source_starting_late_advanced_keeps_its_content(tmp_path: Path, backend: str) -> None:
+    """Source entière (vidéo et DTS) à +500 ms, DTS avancé de 200 ms : coupe commune aux deux backends (FFmpeg
+    recale la source à 0, le recul ne peut y tenir), contenu avancé de 200 ms face à la vidéo, rien d'autre perdu.
+    Hors P7 : un artefact P7 commence toujours à 0 (piste la plus précoce), la coupe y est la seule possible."""
+    base = tmp_path / "base.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=3", "-map", "0:v", "-map", "1:a", "-c:v", "ffv1",
+            "-c:a", "dca", "-strict", "-2", "-ac", "2", str(base))
+    source = tmp_path / "late_source.mkv"
+    _ffmpeg("-itsoffset", "0.5", "-i", str(base), "-map", "0", "-c", "copy", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="late")
+    tracks = [replace(track, time_shift_ms=-200) if track.track_type == "audio" else track for track in tracks]
+    output = tmp_path / f"late_{backend}.mkv"
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True,
+                             sync_advanced_audio_rewrite_enabled=True)
+    state = wait_task(workflow.run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+        mux_backend=backend, work_dir=tmp_path / "work")), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+
+    def audio_packets(path: Path) -> int:
+        return len(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "packet=pts",
+                                   "-of", "csv=p=0", str(path)], check=True, capture_output=True,
+                                  text=True).stdout.split())
+
+    starts = {stream["codec_type"]: float(stream["start_time"]) for stream in json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "json", str(output)],
+        check=True, capture_output=True, text=True).stdout)["streams"]}
+    assert abs(starts["audio"] - starts["video"]) < 0.002
+    frame_s = 512 / 48000
+    assert audio_packets(source) - audio_packets(output) == round(0.2 / frame_s)
+
+
+def test_rewritten_track_of_a_second_occurrence_keeps_the_shared_file_origin(tmp_path: Path) -> None:
+    """Même MKV (départ +500 ms) en deux occurrences : vidéo directe par la première, DTS réécrit (avancé de 200 ms)
+    par la seconde. Le MKV garde ses PTS (route directe de la première) : la piste réécrite s'y place, comme si
+    une seule occurrence portait les deux pistes."""
+    base = tmp_path / "base.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=3", "-map", "0:v", "-map", "1:a", "-c:v", "ffv1",
+            "-c:a", "dca", "-strict", "-2", "-ac", "2", str(base))
+    source = tmp_path / "shared.mkv"
+    _ffmpeg("-itsoffset", "0.5", "-i", str(base), "-map", "0", "-c", "copy", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="shared")
+    video = [track for track in tracks if track.track_type == "video"]
+    audio = [replace(track, time_shift_ms=-200) for track in tracks if track.track_type == "audio"]
+    output = tmp_path / "shared_native.mkv"
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True,
+                             sync_advanced_audio_rewrite_enabled=True)
+    state = wait_task(workflow.run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=video), SourceInput(path=source, file_index=1, tracks=audio)],
+        output=output, track_order=[(0, video[0].mkv_tid, video[0].entry_id), (1, audio[0].mkv_tid, audio[0].entry_id)],
+        keep_chapters=False, mux_backend="native", work_dir=tmp_path / "work")), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    starts = {stream["codec_type"]: float(stream["start_time"]) for stream in json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "json", str(output)],
+        check=True, capture_output=True, text=True).stdout)["streams"]}
+    assert abs(starts["audio"] - starts["video"]) < 0.002
+
+
+@pytest.mark.parametrize("mode", ["variant", "physical"])
+def test_native_track_identifiers_are_the_same_on_every_run(tmp_path: Path, mode: str) -> None:
+    """Piste produite par un intermédiaire FFmpeg (variante FLAC → AC-3, synchro physique) : mêmes UID de sortie à
+    chaque exécution (intermédiaires écrits en bitexact, identité rattachée à la source d'origine)."""
+    source = tmp_path / "source.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2", "-map", "0:v", "-map", "1:a", "-c:v", "ffv1",
+            "-c:a", "flac", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="uid")
+    if mode == "variant":
+        tracks = [replace(track, codec="AC3") if track.track_type == "audio" else track for track in tracks]
+    else:
+        tracks = [replace(track, time_shift_ms=40) if track.track_type == "audio" else track for track in tracks]
+    identifiers = []
+    for run in range(2):
+        output = tmp_path / f"{mode}-{run}.mkv"
+        state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(RemuxConfig(
+            sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+            track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+            mux_backend="native", sync_mode="physical" if mode == "physical" else "container",
+            work_dir=tmp_path / f"work-{run}")), timeout=180.0)
+        assert state["failed"] is None, state["failed"]
+        identifiers.append([track.uid for track in MatroskaReader(output).tracks()])
+    assert identifiers[0] == identifiers[1]
+
+
+def _sup(sets: list[tuple[int, list[bytes]]]) -> bytes:
+    """Flux PGS brut (.sup) : jeux (instant en ms, segments)."""
+    out = bytearray()
+    for time_ms, segments in sets:
+        pts = time_ms * 90
+        for item in segments:
+            out += b"PG" + pts.to_bytes(4, "big") + pts.to_bytes(4, "big") + item
+    return bytes(out)
+
+
+def _shown(path: Path, times_ms: tuple[int, ...]) -> list[bool]:
+    """Oracle PGS par décodage (``core.bluray_p7.pgs.Chronology`` : jeux décodés, durées Matroska comprises) : image
+    affichée à chaque instant."""
+    from core.bluray_p7.pgs import Chronology, split_segments
+
+    reader = MatroskaReader(path)
+    number = next(track.number for track in reader.tracks() if track.track_type == 17)
+    built = Chronology()
+    for block in reader.blocks(track_numbers={number}):
+        built.add(block.timestamp_ms, split_segments(block.payload), block.duration_ms)
+    changes = built.finish()
+    shown = []
+    for time in times_ms:
+        current = [change for change in changes if change.time <= time]
+        shown.append(bool(current) and not current[-1].empty)
+    return shown
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_native_negative_delay_keeps_a_pgs_display_that_overlaps_zero(tmp_path: Path, prepared: bool) -> None:
+    """PGS affiché de 600 à 1 200 ms (jeu de préparation sans changement à 700 ms), décalé de −800 ms : visible de 0
+    à 400 ms (état à zéro repris depuis le début d'époque), plus rien ensuite (D2)."""
+    from tests._bluray_ts import end, erase, pcs, subtitle, wds
+
+    sets = [(600, subtitle(1))]
+    if prepared:
+        sets.append((700, [pcs([(0, 0, False, 100, 900)], state=0), wds([(0, 100, 900, 4, 2)]), end()]))
+    sets.append((1200, erase()))
+    sup = tmp_path / "in.sup"
+    sup.write_bytes(_sup(sets))
+    source = tmp_path / "pgs.mkv"
+    _ffmpeg("-copyts", "-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-i", str(sup), "-map", "0:v", "-map", "1:s",
+            "-c:v", "ffv1", "-c:s", "copy", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="pgs")
+    tracks = [replace(track, time_shift_ms=-800) if track.track_type == "subtitle" else track for track in tracks]
+    output = tmp_path / "pgs_native.mkv"
+    state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+        mux_backend="native", work_dir=tmp_path / "work")), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    assert _shown(source, (200, 600, 800, 1199, 1200)) == [False, True, True, True, False]  # source telle que lue
+    assert _shown(output, (0, 200, 399, 400, 800)) == [True, True, True, False, False]
+
+
+def test_native_negative_delay_shortens_a_text_cue_that_overlaps_zero(tmp_path: Path) -> None:
+    """Réplique SRT de 600 à 1 200 ms décalée de −800 ms : gardée de 0 à 400 ms."""
+    srt = tmp_path / "in.srt"
+    srt.write_text("1\n00:00:00,600 --> 00:00:01,200\nBonjour\n\n2\n00:00:01,500 --> 00:00:01,800\nSuite\n",
+                   encoding="utf-8")
+    source = tmp_path / "srt.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-i", str(srt), "-map", "0:v", "-map", "1:s", "-c:v", "ffv1",
+            "-c:s", "srt", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="srt")
+    tracks = [replace(track, time_shift_ms=-800) if track.track_type == "subtitle" else track for track in tracks]
+    output = tmp_path / "srt_native.mkv"
+    state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+        mux_backend="native", work_dir=tmp_path / "work")), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    cues = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries", "packet=pts_time,duration_time", "-of", "json",
+         str(output)], check=True, capture_output=True, text=True).stdout)["packets"]
+    assert [(float(cue["pts_time"]), float(cue["duration_time"])) for cue in cues] == [(0.0, 0.4), (0.7, 0.3)]

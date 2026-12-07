@@ -226,7 +226,9 @@ class RemuxWorkflow(QObject):
 
     def compile_plan(self, config: RemuxConfig) -> MuxExecutionPlan:
         """Compile le plan d'exécution unique consommé par validation/preview/run."""
-        config = self._absolute_paths_config(config)
+        from core.workflows.remux_bluray_dovi import readable_projection
+
+        config = readable_projection(self._absolute_paths_config(config))
         return _plan_remux(
             config, ffmpeg_bin=self._ffmpeg, ffprobe_bin=self._ffprobe,
             sync_rewrite=self.sync_rewrite_settings(),
@@ -425,6 +427,13 @@ class RemuxWorkflow(QObject):
             reservation = OutputReservation.acquire(config.output, existing=existing)
         except OutputBusyError as exc:
             raise RemuxError(str(exc)) from exc
+        from core.bluray import disc_write_conflict
+
+        # Revérifiée sous la réservation (lien changé depuis la validation).
+        conflict = disc_write_conflict(config.output, [source.path for source in config.sources])
+        if conflict:
+            reservation.release()
+            raise RemuxError(conflict)
         try:
             signals = backend.execute(config)
         except BaseException:

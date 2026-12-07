@@ -259,7 +259,7 @@ def sync_waveform(request: WaveformRequest, ctx: ExecutionContext) -> WaveformRe
     try:
         peaks = track_peaks(ctx.tool("ffmpeg"), request.source, request.stream, start_s=request.start_s,
                             duration_s=request.duration_s, resolution_ms=request.resolution_ms,
-                            cancel=ctx.cancel.event)
+                            cancel=ctx.cancel.event, ffprobe=ctx.tool("ffprobe"))
     except ProbeCancelledError as exc:
         raise ApiError(ErrorCode.CANCELLED, "Forme d'onde annulée.") from exc
     except (WaveformError, OSError) as exc:

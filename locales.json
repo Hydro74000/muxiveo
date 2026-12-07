@@ -12398,5 +12398,45 @@
   "Sous-titres image (PGS, VobSub…) : aucune réplique texte à lire.": {
     "fra": "Sous-titres image (PGS, VobSub…) : aucune réplique texte à lire.",
     "eng": "Image subtitles (PGS, VobSub…): no text cue to read."
+  },
+  "Signalisation Dolby Vision P7 absente de la piste vidéo #{index}.": {
+    "fra": "Signalisation Dolby Vision P7 absente de la piste vidéo #{index}.",
+    "eng": "Dolby Vision P7 signalling missing from video track #{index}."
+  },
+  "Deux vidéos Dolby Vision différentes retenues dans {name}.": {
+    "fra": "Deux vidéos Dolby Vision différentes retenues dans {name}.",
+    "eng": "Two different Dolby Vision videos selected in {name}."
+  },
+  "Vidéo supplémentaire de {name} retenue avec la P7 : non prise en charge ; retirez-la ou choisissez « Remux HDR10, base seule ».": {
+    "fra": "Vidéo supplémentaire de {name} retenue avec la P7 : non prise en charge ; retirez-la ou choisissez « Remux HDR10, base seule ».",
+    "eng": "Extra video of {name} selected with the P7: not supported; remove it or choose “HDR10 remux, base layer only”."
+  },
+  "Piste {index} de la playlist absente de l'artefact Dolby Vision.": {
+    "fra": "Piste {index} de la playlist absente de l'artefact Dolby Vision.",
+    "eng": "Playlist track {index} missing from the Dolby Vision artifact."
+  },
+  "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la (flux {index} absent).": {
+    "fra": "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la (flux {index} absent).",
+    "eng": "Blu-ray playlist changed since it was inspected; reload it (stream {index} missing)."
+  },
+  "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la (vidéo Dolby Vision, flux {index}).": {
+    "fra": "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la (vidéo Dolby Vision, flux {index}).",
+    "eng": "Blu-ray playlist changed since it was inspected; reload it (Dolby Vision video, stream {index})."
+  },
+  "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la (flux {index} : {codec} inspecté).": {
+    "fra": "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la (flux {index} : {codec} inspecté).",
+    "eng": "Blu-ray playlist changed since it was inspected; reload it (stream {index}: {codec} inspected)."
+  },
+  "Préparation Dolby Vision de {name} impossible : {error}": {
+    "fra": "Préparation Dolby Vision de {name} impossible : {error}",
+    "eng": "Dolby Vision preparation of {name} failed: {error}"
+  },
+  "Espace de travail insuffisant pour préparer la vidéo Dolby Vision ({step}) : {needed} Gio nécessaires, {free} Gio libres.": {
+    "fra": "Espace de travail insuffisant pour préparer la vidéo Dolby Vision ({step}) : {needed} Gio nécessaires, {free} Gio libres.",
+    "eng": "Not enough working space to prepare the Dolby Vision video ({step}): {needed} GiB needed, {free} GiB free."
+  },
+  "Espace de travail juste pour préparer la vidéo Dolby Vision : environ {needed} Gio nécessaires, {free} Gio libres.": {
+    "fra": "Espace de travail juste pour préparer la vidéo Dolby Vision : environ {needed} Gio nécessaires, {free} Gio libres.",
+    "eng": "Working space is tight for preparing the Dolby Vision video: about {needed} GiB needed, {free} GiB free."
   }
 }

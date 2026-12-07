@@ -68,6 +68,19 @@ def _surround_channels(channels: int, layout: str) -> tuple[str, ...] | None:
     return named
 
 
+def origin_shift_s(stream_start: float | None, format_start: float | None, seek_s: float = 0.0) -> float:
+    """Décalage d'entrée qui rend à une analyse restreinte à un flux l'origine du format (entrée à discontinuités) :
+    FFmpeg prend ``max(départ + seek, départ du flux)`` ; 0 si un départ est inconnu."""
+    if stream_start is None or format_start is None:
+        return 0.0
+    return max(0.0, stream_start - format_start - max(0.0, seek_s))
+
+
+def _seek_value(seek_in: list[str]) -> float:
+    """Valeur du ``-ss`` d'entrée de ``_seek_args`` (0 sans recherche)."""
+    return float(seek_in[1]) if seek_in else 0.0
+
+
 def _seek_args(start: float) -> tuple[list[str], list[str]]:
     """Retourne les options de seek et les filtres de découpage avant conversion de cadence.
 
@@ -184,13 +197,23 @@ class AudioSyncScanner:
                                  timeout_message="Délai d'analyse dépassé.",
                                  **kwargs)
 
-    @staticmethod
-    def _input(track) -> list[str]:
-        """Entrée FFmpeg : le fichier, ou la playlist Blu-ray par ``bluray:`` (un seul PlayItem, sinon refus)."""
+    def _input(self, track, seek_s: float = 0.0) -> list[str]:
+        """Entrée FFmpeg : le fichier, ou la playlist Blu-ray par ``bluray:`` (un seul PlayItem, sinon refus).
+
+        ``bluray:`` (MPEG-TS) : FFmpeg recale l'origine d'une entrée à discontinuités sur le premier des flux décodés
+        (``max(départ + seek, départ du flux)``) ; analysée seule, une piste qui démarre après la playlist serait
+        mesurée sur son propre départ. ``-itsoffset`` rétablit le départ de la playlist, repère du remux
+        (``origin_shift_s``) ; ``seek_s`` = ``-ss`` d'entrée de la commande."""
         try:
-            return analysis_input_args(track.source_path)
+            args = analysis_input_args(track.source_path)
+            title = analysis_title(track.source_path)
         except ValueError as exc:
             raise AudioSyncError(str(exc)) from exc
+        if title is None:
+            return args
+        stream = self._stream(track)
+        shift = origin_shift_s(stream.get("stream_start_s"), stream.get("format_start_s"), seek_s)
+        return [*(["-itsoffset", f"{shift:.6f}"] if shift > 0 else []), *args]
 
     @staticmethod
     def _probe_input(track) -> list[str]:
@@ -243,7 +266,7 @@ class AudioSyncScanner:
     def _probe_stream(self, track) -> dict[str, Any]:
         result = self._run([self.ffprobe, "-v", "error", "-select_streams", str(track.stream_index).removeprefix("0:"),
                             "-read_intervals", "%+#1", "-show_entries",
-                            "stream=codec_name,profile,channels,channel_layout,sample_rate:packet=pts_time:format=start_time",
+                            "stream=codec_name,profile,channels,channel_layout,sample_rate,start_time:packet=pts_time:format=start_time",
                             "-of", "json", *self._probe_input(track)],
                            timeout=30, **subprocess_text_kwargs())
         if result.returncode:
@@ -259,6 +282,7 @@ class AudioSyncScanner:
         fmt = payload.get("format") or {}
         return {**stream,
                 "first_packet_s": _timestamp(packets[0].get("pts_time")) if isinstance(packets[0], dict) else None,
+                "stream_start_s": _timestamp(stream.get("start_time")),
                 "format_start_s": _timestamp(fmt.get("start_time")) if isinstance(fmt, dict) else None}
 
     def start_delay_s(self, track) -> float | None:
@@ -296,7 +320,7 @@ class AudioSyncScanner:
         seek_in, trim_filters = _seek_args(start)
         af = ",".join([*trim_filters, af])
         result = self._run([
-            self.ffmpeg, "-v", "error", *seek_in, *self._decoder_args(track), *self._input(track),
+            self.ffmpeg, "-v", "error", *seek_in, *self._decoder_args(track), *self._input(track, _seek_value(seek_in)),
             "-map", _stream_spec(track),
             "-t", str(duration), "-af", af,
             "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
@@ -433,7 +457,7 @@ class AudioSyncScanner:
         seek_in, trim_filters = _seek_args(start)
         af = ",".join([*trim_filters, af])
         result = self._run([
-            self.ffmpeg, "-v", "error", *seek_in, *self._decoder_args(track), *self._input(track),
+            self.ffmpeg, "-v", "error", *seek_in, *self._decoder_args(track), *self._input(track, _seek_value(seek_in)),
             "-map", _stream_spec(track),
             "-t", str(duration), "-af", af,
             "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
@@ -587,8 +611,14 @@ class AudioSyncScanner:
                        cadence_method_auto=True)
 
     def black_transitions(self, track, start, duration):
+        # Vidéo décodée : origine recalée sur son départ (celui de la playlist sur un disque, la vidéo ouvrant le
+        # PlayItem) ; le décalage d'une piste audio ne s'y applique pas.
+        try:
+            source = analysis_input_args(track.source_path)
+        except ValueError as exc:
+            raise AudioSyncError(str(exc)) from exc
         result = self._run([self.ffmpeg, "-nostdin", "-hide_banner", "-ss", str(start),
-            *self._input(track), "-t", str(duration), "-an", "-sn",
+            *source, "-t", str(duration), "-an", "-sn",
             "-vf", "blackdetect=d=0.08:pix_th=0.1", "-f", "null", "-"],
             timeout=max(120, duration * 4), **subprocess_text_kwargs())
         if result.returncode:

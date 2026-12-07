@@ -137,10 +137,37 @@ class _IteratorSource:
             close()
 
 
-class _Route:
-    """Piste source → piste de sortie (décalage compris), avec sa file d'attente."""
+_PGS_CODEC = "S_HDMV/PGS"
+_PGS_PCS = 0x16
+#: États de composition PGS qui portent tout l'affichage (début d'époque, point d'acquisition).
+_PGS_FULL_STATES = (0x80, 0x40)
 
-    def __init__(self, track_number: int, output_index: int, offset_ns: int, scale_ns: int) -> None:
+
+def _pgs_composition(payload: bytes) -> tuple[int, int] | None:
+    """(état de composition, nombre d'objets affichés) du PCS en tête d'un jeu PGS ; ``None`` sans PCS."""
+    if len(payload) < 14 or payload[0] != _PGS_PCS:
+        return None
+    return payload[10], payload[13]
+
+
+def _at_zero(block: MatroskaBlock, end_ns: int | None) -> MatroskaBlock:
+    """Bloc placé à zéro, sa fin conservée (durée raccourcie)."""
+    duration_ns = None if end_ns is None else max(0, end_ns)
+    return replace(block, timestamp_ms=0, timestamp_ns=0,
+                   duration_ns=duration_ns if block.duration_ns is not None or block.duration_ms is not None else None,
+                   duration_ms=None if duration_ns is None or (block.duration_ns is None and block.duration_ms is None)
+                   else round(duration_ns / 1_000_000))
+
+
+class _Route:
+    """Piste source → piste de sortie (décalage compris), avec sa file d'attente.
+
+    Décalage négatif : un bloc passé sous zéro est écarté, sauf l'état d'un sous-titre encore affiché à zéro
+    (comme le décode un lecteur à l'instant 0) : réplique à durée raccourcie à zéro ; PGS, jeux depuis le dernier
+    début d'époque ou point d'acquisition placés à zéro si l'image est encore affichée."""
+
+    def __init__(self, track_number: int, output_index: int, offset_ns: int, scale_ns: int,
+                 codec_id: str = "", subtitle: bool = False) -> None:
         self.track_number = track_number
         self.output_index = output_index
         self.offset_ns = offset_ns
@@ -149,18 +176,60 @@ class _Route:
         self.queue: deque[tuple[int, MatroskaMuxPacket, int]] = deque()
         self.queued_bytes = 0
         self.own: Iterator[MatroskaMuxPacket] | None = None
+        self._pgs = codec_id == _PGS_CODEC
+        self._subtitle = subtitle or self._pgs
+        # PGS sous zéro : (rang, bloc décalé) depuis le dernier jeu complet, affichage en cours.
+        self._carried: list[tuple[int, MatroskaBlock]] = []
+        self._shown = False
 
-    def packet(self, sequence: int, block: MatroskaBlock) -> MatroskaMuxPacket | None:
+    def packets(self, sequence: int, block: MatroskaBlock) -> list[MatroskaMuxPacket]:
         block = quantize_block(block, self.scale_ns)
         source_timestamp_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
         shifted_timestamp_ns = source_timestamp_ns + self.offset_ns
-        if shifted_timestamp_ns < 0:
-            return None
         if self.offset_ns:
             block = replace(
                 block, timestamp_ms=round(shifted_timestamp_ns / 1_000_000), timestamp_ns=shifted_timestamp_ns,
             )
-        return MatroskaMuxPacket(self.output_index, block, sequence)
+        if shifted_timestamp_ns < 0:
+            self._below_zero(sequence, block, shifted_timestamp_ns)
+            return self._text_at_zero(sequence, block, shifted_timestamp_ns)
+        return [*self.flush(), MatroskaMuxPacket(self.output_index, block, sequence)]
+
+    def _below_zero(self, sequence: int, block: MatroskaBlock, timestamp_ns: int) -> None:
+        if not self._pgs:
+            return
+        composition = _pgs_composition(block.payload)
+        if composition is not None and composition[0] in _PGS_FULL_STATES:
+            self._carried = []
+        self._carried.append((sequence, block))
+        if composition is not None:
+            self._shown = composition[1] > 0
+
+    def _text_at_zero(self, sequence: int, block: MatroskaBlock, timestamp_ns: int) -> list[MatroskaMuxPacket]:
+        """Réplique (hors PGS) dont la fin dépasse zéro : à zéro, durée raccourcie."""
+        if not self._subtitle or self._pgs:
+            return []
+        duration_ns = block.duration_ns if block.duration_ns is not None else (
+            None if block.duration_ms is None else block.duration_ms * 1_000_000)
+        if duration_ns is None or timestamp_ns + duration_ns <= 0:
+            return []
+        return [MatroskaMuxPacket(self.output_index, _at_zero(block, timestamp_ns + duration_ns), sequence)]
+
+    def flush(self) -> list[MatroskaMuxPacket]:
+        """État PGS encore affiché à zéro (premier bloc au-delà de zéro, ou fin de piste) : jeux placés à zéro."""
+        carried, shown = self._carried, self._shown
+        self._carried, self._shown = [], False
+        if not shown:
+            return []
+        packets = []
+        for sequence, block in carried:
+            timestamp_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+            duration_ns = block.duration_ns if block.duration_ns is not None else (
+                None if block.duration_ms is None else block.duration_ms * 1_000_000)
+            packets.append(MatroskaMuxPacket(
+                self.output_index, _at_zero(block, None if duration_ns is None else timestamp_ns + duration_ns),
+                sequence))
+        return packets
 
 
 class _SharedArtifactRead:
@@ -229,7 +298,14 @@ class _SharedArtifactRead:
                 self._queued -= size
                 return packet
             if not self._pull():
-                return None
+                # Fin de la piste : état d'un sous-titre resté sous zéro.
+                for packet in route.flush():
+                    size = len(packet.block.encoded_frames_payload or packet.block.payload)
+                    route.queue.append((self._dispatched[route.track_number], packet, size))
+                    route.queued_bytes += size
+                    self._queued += size
+                if not route.queue:
+                    return None
 
     def finish(self) -> None:
         """Lecture partagée menée jusqu'à la fin du fichier : comptes des pistes indexées vérifiés.
@@ -266,14 +342,13 @@ class _SharedArtifactRead:
         for route in routes:
             if route.own is not None:
                 continue
-            packet = route.packet(sequence, block)
-            if packet is None:
-                # Écarté (avant zéro après décalage) : rien en file, le rang reste compté.
-                continue
-            size = len(packet.block.encoded_frames_payload or packet.block.payload)
-            route.queue.append((sequence, packet, size))
-            route.queued_bytes += size
-            self._queued += size
+            # Écarté (avant zéro après décalage) : rien en file, le rang reste compté. Rang en file = bloc lu (une
+            # lecture détachée reprend après lui, jamais sur un état de sous-titre déjà repris).
+            for packet in route.packets(sequence, block):
+                size = len(packet.block.encoded_frames_payload or packet.block.payload)
+                route.queue.append((sequence, packet, size))
+                route.queued_bytes += size
+                self._queued += size
         while self._queued > self._budget:
             loaded = [route for route in self._routes if route.own is None and route.queued_bytes]
             if not loaded:
@@ -296,9 +371,8 @@ class _SharedArtifactRead:
             for sequence, block in enumerate(blocks):
                 if sequence < start:
                     continue
-                packet = route.packet(sequence, block)
-                if packet is not None:
-                    yield packet
+                yield from route.packets(sequence, block)
+            yield from route.flush()
         finally:
             close = getattr(blocks, "close", None)
             if callable(close):
@@ -327,9 +401,8 @@ def _indexed_route_stream(
                     f"Index Matroska (Cues) incohérent : une entrée de la piste #{route.track_number} "
                     f"désigne un bloc de la piste #{block.track_number}."
                 )
-            packet = route.packet(sequence, block)
-            if packet is not None:
-                yield packet
+            yield from route.packets(sequence, block)
+        yield from route.flush()
     finally:
         close = getattr(blocks, "close", None)
         if callable(close):
@@ -751,7 +824,7 @@ def compile_assembly_plan(
     # artefact → UID source → UID de sortie (plusieurs pour une piste dupliquée).
     track_uid_maps: dict[Path, dict[int, list[int]]] = {}
     # Routes de sortie, dans l'ordre des pistes : (artefact, piste source, piste sortie, offset ms).
-    packet_routes: list[tuple[Path, int, int, int]] = []
+    packet_routes: list[tuple[Path, int, int, int, str, bool]] = []
     for output_index, track in enumerate(plan.ordered_tracks, start=1):
         artifact_tracks = native_tracks[track.artifact]
         if not 0 <= track.artifact_track_index < len(artifact_tracks):
@@ -827,7 +900,8 @@ def compile_assembly_plan(
             patch_flags=track.flags is not None,
             remove_closed_captions=track.remove_closed_captions,
         ))
-        packet_routes.append((track.artifact, source_track.number, output_index, int(track.time_shift_ms or 0)))
+        packet_routes.append((track.artifact, source_track.number, output_index, int(track.time_shift_ms or 0),
+                              source_track.codec_id, source_track.track_type == 17))
 
     # Une route par piste de sortie. Les routes d'un même artefact partagent une
     # lecture séquentielle unique (une seule passe d'E/S) ; une route dont la file
@@ -836,8 +910,8 @@ def compile_assembly_plan(
     # disposition des sources.
     routes_by_artifact: dict[Path, list[_Route]] = {}
     ordered_routes: list[tuple[Path, _Route]] = []
-    for artifact, track_number, output_index, offset_ms in packet_routes:
-        route = _Route(track_number, output_index, offset_ms * 1_000_000, timestamp_scale_ns)
+    for artifact, track_number, output_index, offset_ms, codec_id, subtitle in packet_routes:
+        route = _Route(track_number, output_index, offset_ms * 1_000_000, timestamp_scale_ns, codec_id, subtitle)
         routes_by_artifact.setdefault(artifact, []).append(route)
         ordered_routes.append((artifact, route))
     shared_reads = {

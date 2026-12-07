@@ -185,7 +185,10 @@ def _pattern_templates() -> tuple[tuple[str, re.Pattern[str]], ...]:
     """Gabarits à paramètres du catalogue et leur motif, compilés une seule fois (un cache borné recompilait tout
     le catalogue à chaque traduction dès qu'il dépassait sa taille)."""
     compiled = ((template, _compiled_pattern(template)) for template in _catalog())
-    return tuple((template, pattern) for template, pattern in compiled if pattern is not None)
+    # Le plus de texte fixe d'abord : un gabarit fait surtout de paramètres (« {lang_name} {codec} {channels} … »)
+    # correspond à presque tout message et masquerait un gabarit précis.
+    return tuple(sorted(((template, pattern) for template, pattern in compiled if pattern is not None),
+                        key=lambda item: -len(_PLACEHOLDER_RE.sub("", item[0]))))
 
 
 def translate_text(text: str, language: str | None = None, **kwargs: Any) -> str:

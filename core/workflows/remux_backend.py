@@ -724,9 +724,15 @@ def run_native_remux(
                     if position not in variant_positions
                 }
                 current_sources = {source.file_index: source for source in run_config.sources}
+                # Un MKV partagé par plusieurs occurrences (artefact P7 d'une playlist sélectionnée deux fois) garde
+                # ses PTS dès qu'une occurrence y a une route directe.
+                routed_paths = {current_sources[index].path for index in routed_sources if index in current_sources}
 
                 def _native_origin(rewrite: NativeRewrite) -> float | None:
                     source = current_sources.get(rewrite.origin_source_index)
+                    if (source is not None and rewrite.origin_path.suffix.lower() in MATROSKA_EXTENSIONS
+                            and source.path in routed_paths):
+                        return 0.0
                     if source is None or rewrite.origin_source_index not in routed_sources:
                         return None
                     if rewrite.origin_path.suffix.lower() in MATROSKA_EXTENSIONS:

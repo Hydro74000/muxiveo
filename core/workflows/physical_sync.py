@@ -220,7 +220,8 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
                 # Le filtre remet déjà le PCM à zéro. Conserver les timestamps
                 # de l'encodeur : setts annulerait son pré-roll tout en gardant
                 # le CodecDelay Matroska (+5 ms avec AC-3/E-AC-3 à 48 kHz).
-            command += [*matroska_output_args(ffmpeg, output), str(output)]
+            # bitexact : en-têtes (UID, SegmentUID) déterministes, l'UID de sortie en dérive.
+            command += ["-fflags", "+bitexact", *matroska_output_args(ffmpeg, output), str(output)]
         else:
             codec = track.codec.casefold()
             if codec in {"ass", "ssa"}:
@@ -342,7 +343,11 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
                         sync_rewrite_mode=SYNC_REWRITE_MODE_OFFSET if restored_ms else "",
                         sync_calibration=None, is_new=False, orig_codec=mapped.track.codec)
         source_index = max(s.file_index for s in sources) + 1
-        sources.append(SourceInput(output, source_index, [track]))
+        origin = next(s for s in config.sources if s.file_index == mapped.source_file_index)
+        # UID de sortie stable d'une exécution à l'autre : identité de la source d'origine (artefact P7, flux), sinon
+        # contenu de l'intermédiaire (écrit en bitexact).
+        sources.append(SourceInput(output, source_index, [track], origin_identity=(
+            f"{origin.origin_identity}:physical:{mapped.stream_index}:{output.name}" if origin.origin_identity else "")))
         for index, item in enumerate(order):
             if item[0] == mapped.source_file_index and item[1] == mapped.stream_index and (len(item) < 3 or item[2] == track.entry_id):
                 order[index] = (source_index, 0, track.entry_id)

@@ -74,6 +74,13 @@ def validate_remux_config(
     if name_error:
         errors.append(name_error)
 
+    from core.bluray import disc_write_conflict
+
+    # Sortie dans l'arborescence d'un disque lu (playlist, clips, copie BACKUP) : refus, même avec --force.
+    conflict = disc_write_conflict(config.output, [src.path for src in config.sources])
+    if conflict:
+        errors.append(conflict)
+
     file_indexes = [src.file_index for src in config.sources]
     if len(set(file_indexes)) != len(file_indexes):
         errors.append("Indices de source dupliqués dans la configuration (file_index).")
