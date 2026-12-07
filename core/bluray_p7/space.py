@@ -91,7 +91,8 @@ def sample_clip(clip: EligibleClip, pids: set[int], cancelled: Callable[[], bool
 
 def estimate(clip: EligibleClip, *, base_pid: int, enhancement_pid: int, retained_pids: set[int], raw_base: bool,
              pgs_pids: set[int], split_pids: set[int], filter_pids: set[int], keep_enhancement: bool = False,
-             cancelled: Callable[[], bool] | None = None, layers_only: bool = False) -> SpaceEstimate:
+             cancelled: Callable[[], bool] | None = None, layers_only: bool = False,
+             keep_enhancement_hevc: bool = False) -> SpaceEstimate:
     """Besoin d'espace de chaque étape (octets) ; échec de lecture du clip : ``InsufficientSpace`` explicite."""
     size = clip.size_bytes
     packets = clip.source_packets
@@ -120,7 +121,9 @@ def estimate(clip: EligibleClip, *, base_pid: int, enhancement_pid: int, retaine
         "annexe B": playlist + enhancement + base + enhancement + surveys + pgs,
         "dovi_tool mux": playlist + (enhancement if keep_enhancement else 0) + base + enhancement + combined
         + surveys + pgs,
-        "réécriture": playlist + (enhancement if keep_enhancement else 0) + combined + (combined + retained
+        # EL gardées : Matroska de la passe (``keep_enhancement``) et annexe B (``keep_enhancement_hevc``), chacune.
+        "réécriture": playlist + (enhancement if keep_enhancement else 0) + (enhancement if keep_enhancement_hevc
+                                                                            else 0) + combined + (combined + retained
                                                                                          + (base if raw_base else 0))
         + surveys + pgs,
     }

@@ -963,6 +963,13 @@ def test_space_estimate_counts_surveys_from_sampled_pes_and_refuses_early(tmp_pa
                               pgs_pids=set(), split_pids=set(), filter_pids={0x1011})
     assert estimate.peak == estimate.steps["réécriture"] and estimate.base > estimate.enhancement > 0
     assert estimate.surveys > 120 * 50  # PES relevés, débuts du filtre et lignes du relevé FFmpeg comptés
+    both = space.estimate(clip, base_pid=0x1011, enhancement_pid=0x1015, retained_pids=set(), raw_base=False,
+                          pgs_pids=set(), split_pids=set(), filter_pids={0x1011}, keep_enhancement=True,
+                          keep_enhancement_hevc=True)
+    one = space.estimate(clip, base_pid=0x1011, enhancement_pid=0x1015, retained_pids=set(), raw_base=False,
+                         pgs_pids=set(), split_pids=set(), filter_pids={0x1011}, keep_enhancement=True)
+    # EL gardée en Matroska et en annexe B : les deux présentes pendant la réécriture.
+    assert both.steps["réécriture"] - one.steps["réécriture"] >= both.enhancement
     monkeypatch.setattr(space, "disk_usage", lambda _path: type("U", (), {"free": estimate.peak - 1})())
     monkeypatch.setattr(space, "RELEASE_WAIT_S", 0.0)
     with pytest.raises(space.InsufficientSpace, match="insuffisant"):
@@ -1510,7 +1517,7 @@ def test_sup_broken_preamble_before_in_does_not_drop_the_clear_at_out(tmp_path):
     from core.bluray_p7 import pgs
     from core.bluray_p7.subtitles import read_sup, write_sup
     from core.bluray_p7.survey import write_pes_payloads
-    from tests._bluray_ts import subtitle
+    from tests._bluray_ts import pcs, segment, subtitle, wds
 
     in_90k, out_90k = 1_000, 3_000
     reference = tmp_path / "pgs.ref"
@@ -1521,11 +1528,21 @@ def test_sup_broken_preamble_before_in_does_not_drop_the_clear_at_out(tmp_path):
     sets = read_sup(output)
     assert [time for time, _segments in sets] == [100, 2_000]
     assert [(change.time, change.empty) for change in pgs.chronology(sets)] == [(100, False), (2_000, True)]
-    # Jeu dépendant du préambule défectueux juste après IN (point d'acquisition) : écarté lui aussi.
+    # Jeu dépendant du préambule défectueux juste après IN (objet absent sans le jeu défectueux) : écarté.
     write_pes_payloads(reference, [(1, 900, 900, b"".join(subtitle(2)[:-1])),
-                                   (2, 1_050, 1_050, b"".join(subtitle(3, state=0x00))),
+                                   (2, 1_050, 1_050, pcs([(5, 0, False, 100, 900)], state=0x00)
+                                    + wds([(0, 100, 900, 4, 2)]) + segment(pgs.END)),
                                    (3, 1_100, 1_100, b"".join(subtitle(1)))])
     write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k)
     sets = read_sup(output)
     assert [time for time, _segments in sets] == [100, 2_000]
     assert [(change.time, change.empty) for change in pgs.chronology(sets)] == [(100, False), (2_000, True)]
+    # Jeu autonome (fenêtre, palette, objet propres) sans début d'époque : décodable seul, gardé.
+    write_pes_payloads(reference, [(1, 900, 900, b"".join(subtitle(2)[:-1])),
+                                   (2, 1_050, 1_050, b"".join(subtitle(3, state=0x00))),
+                                   (3, 1_100, 1_100, b"".join(subtitle(1)))])
+    write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k)
+    sets = read_sup(output)
+    assert [time for time, _segments in sets] == [50, 100, 2_000]
+    assert [(change.time, change.empty) for change in pgs.chronology(sets)][0] == (50, False)
+    assert pgs.chronology(sets)[-1].empty and pgs.chronology(sets)[-1].time == 2_000

@@ -322,7 +322,7 @@ def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origi
     d'origine, segments recopiés tels quels, repère ``origin_90k`` de l'artefact, instant antérieur ramené à zéro) :
     jeux de l'époque ouverte avant ``IN`` repris à ``IN``, chacun à part (octets d'origine), jeux présentés de ``IN`` à
     ``OUT`` exclu, effacement écrit à ``OUT`` si une image y est encore affichée. Jeu défectueux d'avant ``IN`` :
-    écarté avec les jeux qui en dépendent (même après ``IN`` : indécodables), jusqu'au prochain début d'époque. Vérifié
+    écarté avec les jeux qui en dépendent (indécodables sur un état vierge, même après ``IN``). Vérifié
     par décodage du fichier écrit : chronologie de la référence bornée à ``IN`` – ``OUT``. Jeu indécodable à partir
     de ``IN`` : piste copiée telle quelle (r54), rien de déduit."""
     Item = tuple[int, int, bytes]
@@ -355,9 +355,17 @@ def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origi
                 display_set = [segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)]
                 fresh = pgs.starts_epoch(display_set)
                 if broken and not fresh:
-                    continue  # dépend d'un jeu défectueux d'avant IN : indécodable, écarté jusqu'à la prochaine époque
+                    # Reprise après un jeu défectueux d'avant IN : jeu gardé s'il se décode sur un état vierge
+                    # (fenêtres, palette, objets propres), écarté s'il dépend du jeu défectueux.
+                    trial = pgs.Chronology()
+                    try:
+                        trial.add(time, display_set)
+                    except pgs.PgsDecodeError:
+                        continue
+                    built = trial
+                else:
+                    built.add(time, display_set)
                 broken = False
-                built.add(time, display_set)
             except pgs.PgsDecodeError:
                 if time >= in_90k:
                     built = None

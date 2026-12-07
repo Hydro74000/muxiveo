@@ -324,7 +324,8 @@ def _prepare(
         retained_pids={pids[index] for index in retained}, raw_base=raw_base, pgs_pids=pgs_pids,
         split_pids={pids[index] for index in retained if probe.streams[index].codec_name == "truehd"},
         filter_pids=set(filtered),
-        keep_enhancement=keep_enhancement or keep_enhancement_hevc, cancelled=cancelled, layers_only=layers_only)
+        keep_enhancement=keep_enhancement, cancelled=cancelled, layers_only=layers_only,
+        keep_enhancement_hevc=keep_enhancement_hevc)
     check_cancel()
     if (tight := check_estimate(work_dir, estimate_)) is not None:
         note(tight)
