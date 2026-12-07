@@ -710,13 +710,29 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
     commands: list[list[str]] = []
     original = subprocess.Popen
     relays: list[int] = []
-    original_relay = prepare_module.relay
+    # Plages de commandes lancées pendant chaque sondage de tête (lecteur arrêté à ``MAX_PROBE_BYTES``) et pendant le
+    # relais (lecture complète) : toute commande qui touche le disque doit relever de l'une d'elles ou être un
+    # sondage FFprobe borné.
+    windows: dict[str, list[tuple[int, int]]] = {"head": [], "relay": []}
+    original_relay, original_head = prepare_module.relay, prepare_module.probe_head
 
     def counted_relay(*args, **kwargs):
-        relays.append(len(commands))  # lecture complète de la playlist (les sondages de tête s'arrêtent avant)
-        return original_relay(*args, **kwargs)
+        relays.append(len(commands))
+        start = len(commands)
+        try:
+            return original_relay(*args, **kwargs)
+        finally:
+            windows["relay"].append((start, len(commands)))
+
+    def counted_head(*args, **kwargs):
+        start = len(commands)
+        try:
+            return original_head(*args, **kwargs)
+        finally:
+            windows["head"].append((start, len(commands)))
 
     monkeypatch.setattr(prepare_module, "relay", counted_relay)
+    monkeypatch.setattr(prepare_module, "probe_head", counted_head)
 
     def spy(command, *args, **kwargs):
         commands.append([str(part) for part in command])
@@ -736,12 +752,28 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
     if mode == "fel_nvenc":  # images reconstruites par le plugin (NUT sur pipe:0 ; transport direct non configuré)
         assert any(any(command[rank:rank + 4] == ["-f", "nut", "-i", "pipe:0"] for rank in range(len(command)))
                    for command in encoders)
-    # Lecture complète = commande lancée par le relais compté (première lecture en octets bruts après son appel) ;
-    # plus aucun accès au disque ensuite, pas même une seconde lecture complète.
-    relay_command = next(rank for rank, command in enumerate(commands) if rank >= relays[0]
-                         and any("bluray:" in part for part in command) and "data" in command)
-    after = commands[relay_command + 1:]
-    assert not [command for command in after if any("bluray:" in part or part.endswith(".m2ts") for part in command)]
+    # Toute la trace : une seule commande lit le disque pendant le relais (la lecture complète) ; les autres accès
+    # sont des sondages bornés — lecteurs des sondages de tête, FFprobe d'en-tête (aucun parcours des paquets ou des
+    # images), FFmpeg limité en images, octets ou durée (détection du profil Dolby Vision) —, jamais après le relais.
+    def inside(rank: int, kind: str) -> bool:
+        return any(start <= rank < end for start, end in windows[kind])
+
+    def bounded_probe(command: list[str]) -> bool:
+        if Path(command[0]).name.startswith("ffmpeg"):
+            return any(option in command for option in ("-frames:v", "-fs", "-t", "-to"))
+        walks = any(option in command for option in ("-count_packets", "-count_frames", "-show_packets",
+                                                      "-show_frames"))
+        entries = " ".join(command[rank + 1] for rank, part in enumerate(command[:-1]) if part == "-show_entries")
+        return (Path(command[0]).name.startswith("ffprobe") and not walks
+                and ("-read_intervals" in command or not any(kind in entries for kind in ("packet", "frame"))))
+
+    disc = [rank for rank, command in enumerate(commands)
+            if any("bluray:" in part or part.endswith(".m2ts") for part in command)]
+    assert len([rank for rank in disc if inside(rank, "relay")]) == 1, "une seule lecture du disque par le relais"
+    stray = [commands[rank] for rank in disc if not inside(rank, "relay") and not inside(rank, "head")
+             and not bounded_probe(commands[rank])]
+    assert not stray, stray
+    assert not [rank for rank in disc if rank >= windows["relay"][0][1]], "accès au disque après la lecture complète"
     probe = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name:stream_side_data=dv_profile,dv_bl_signal_compatibility_id",
          "-of", "json", str(output)], check=True, capture_output=True, text=True, timeout=120).stdout)["streams"]
@@ -817,6 +849,28 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
                              timeout=600).stdout.split("=")[-1]
               for source, index in ((["-i", str(output)], 1), (reading, audio))]
     assert hashes[0] == hashes[1]
+
+
+def _rpu_nals_per_access_unit(path: Path) -> list[int]:
+    """Nombre de NAL RPU Dolby Vision (type 62) de chaque bloc de la première piste vidéo d'un MKV."""
+    from core.matroska.reader import MatroskaReader
+
+    reader = MatroskaReader(path)
+    reader.segment()
+    track = next(track for track in reader.tracks() if track.track_type == 1)
+    private = track.codec_private
+    length_size = (private[21] & 0x03) + 1 if len(private) >= 23 and private[0] == 1 else 4
+    counts: list[int] = []
+    for block in reader.blocks(track_numbers={track.number}):
+        payload, position, count = block.payload, 0, 0
+        while position + length_size <= len(payload):
+            size = int.from_bytes(payload[position:position + length_size], "big")
+            start = position + length_size
+            assert size >= 2 and start + size <= len(payload), "NAL tronqué"
+            count += (payload[start] >> 1) & 0x3F == 62
+            position = start + size
+        counts.append(count)
+    return counts
 
 
 def _l1_sequence(rpu_source: Path, work: Path) -> list[tuple]:
@@ -929,3 +983,5 @@ def test_real_playlist_previews_rebuild_p7_aligned_with_the_source(tmp_path, qt_
         timeout=300).stdout)["streams"][0]["nb_read_frames"])
     clip_rpu = _l1_sequence(clip, tmp_path)
     assert len(clip_rpu) == frames > 0 and None not in clip_rpu  # un RPU (L1 compris) par image décodée
+    # Exactement un NAL RPU (type 62) dans chaque unité d'accès de l'extrait.
+    assert _rpu_nals_per_access_unit(clip) == [1] * frames
