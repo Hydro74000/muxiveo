@@ -12,7 +12,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Generator, Iterable, Sequence
+from typing import Callable, Generator, Iterable
 
 import numpy as np
 
@@ -316,47 +316,61 @@ def read_sup(path: Path) -> list[tuple[int, list[bytes]]]:
     return sets
 
 
-def write_sup(reference: Path, output: Path, *, leading: Sequence[bytes], in_90k: int, out_90k: int, origin_90k: int,
+def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origin_90k: int,
               cancelled: Callable[[], bool] | None = None) -> None:
-    """``.sup`` de la piste telle que la playlist la présente, depuis la référence de la passe (PTS / DTS d'origine à
-    90 kHz, segments recopiés tels quels, repère ``origin_90k``) : jeux repris d'avant ``IN`` placés à ``IN``, jeux
-    présentés de ``IN`` à ``OUT`` exclu, effacement écrit à ``OUT`` si une image y est encore affichée. Vérifié par
-    décodage du fichier écrit : image présente juste avant ``OUT``, absente à ``OUT``."""
-    groups: list[tuple[int, list[tuple[int, int, bytes]]]] = [
-        (in_90k, [(in_90k, in_90k, payload)]) for payload in leading]
+    """``.sup`` de la piste telle que la playlist la présente, depuis la référence de la passe, à 90 kHz (PTS / DTS
+    d'origine, segments recopiés tels quels, repère ``origin_90k``, jamais négatif) : état d'avant ``IN`` repris à
+    ``IN`` par tous les jeux de l'époque ouverte (octets d'origine, même un remplacement quelques ticks après ``IN``
+    garde son état initial), jeux présentés de ``IN`` à ``OUT`` exclu, effacement écrit à ``OUT`` si une image y est
+    encore affichée. Vérifié par décodage du fichier écrit : même chronologie que celle attendue."""
+    origin = min(origin_90k, in_90k)
+    epoch: list[tuple[int, int, bytes]] = []
+    groups: list[tuple[int, list[tuple[int, int, bytes]]]] = []
     with closing(_entries(reference, cancelled)) as entries:
         current: list[tuple[int, int, bytes]] | None = None
+        before = True
         for _spn, pts, dts, payload in entries:
             if payload[:1] == bytes([pgs.PCS]):
-                current = [] if in_90k <= pts < out_90k else None
-                if current is not None:
-                    groups.append((pts, current))
-            if current is not None:
+                before = pts < in_90k
+                if before:
+                    if len(payload) > 10 and payload[10] & pgs.EPOCH_START:
+                        epoch = []  # début d'époque : rien d'antérieur ne sert plus
+                    current = None
+                else:
+                    current = [] if pts < out_90k else None
+                    if current is not None:
+                        groups.append((pts, current))
+            if before and pts < in_90k:
+                epoch.append((in_90k, in_90k, payload))
+            elif current is not None:
                 current.append((pts, dts, payload))
+    if epoch:
+        groups.insert(0, (in_90k, epoch))
     sets = [(time, [segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)])
             for time, items in groups]
-    built = pgs.Chronology()
     try:
+        expected = pgs.Chronology()
         for time, display_set in sets:
-            built.add(time, display_set)
-        open_at_out = not built.empty
+            expected.add(time - origin, display_set)
+        open_at_out = not expected.empty
+        decodable = True
     except pgs.PgsDecodeError:
-        open_at_out = False  # source atypique : copiée telle quelle (r54), sans effacement déduit
+        open_at_out, decodable = False, False  # source atypique : copiée telle quelle (r54), rien de déduit
     clear = clear_set(display_set for _time, display_set in sets) if open_at_out else None
     with output.open("wb") as handle:
         for _time, items in groups:
             for pts, dts, payload in items:
                 for segment in pgs.split_segments(payload):
-                    handle.write(_sup_entry(pts - origin_90k, max(0, dts - origin_90k), segment))
+                    handle.write(_sup_entry(max(0, pts - origin), max(0, dts - origin), segment))
         if clear is not None:
             for segment in clear:
-                handle.write(_sup_entry(out_90k - origin_90k, out_90k - origin_90k, segment))
-    if clear is not None:
-        decoded = pgs.Chronology()
-        for time, display_set in read_sup(output):
-            decoded.add(time, display_set)
-        changes = decoded.finish()
-        before = [change for change in changes if change.time < out_90k - origin_90k]
-        at_out = [change for change in changes if change.time <= out_90k - origin_90k]
-        if not before or before[-1].empty or not at_out or not at_out[-1].empty:
-            raise pgs.PgsDecodeError("effacement à OUT non vérifié au décodage du .sup")
+                handle.write(_sup_entry(out_90k - origin, out_90k - origin, segment))
+    if not decodable:
+        return
+    wanted = expected.finish(end=out_90k - origin if clear is not None else None)
+    decoded = pgs.Chronology()
+    for time, display_set in read_sup(output):
+        decoded.add(time, display_set)
+    if [(change.time, change.image, change.forced) for change in decoded.finish()] != \
+            [(change.time, change.image, change.forced) for change in wanted]:
+        raise pgs.PgsDecodeError("chronologie du .sup différente de celle de la playlist")

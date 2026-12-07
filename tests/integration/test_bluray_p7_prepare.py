@@ -603,7 +603,7 @@ def test_real_playlist_extraction_reads_the_disc_once_for_a_mixed_request(tmp_pa
     subtitle = info.subtitle_tracks[0].index
     plans = [jobs.plan_track(info, pair.base_index, container=True), jobs.plan_track(info, audio),
              jobs.plan_track(info, subtitle), jobs.plan_track(info, pair.base_index, layer="bl"),
-             jobs.plan_track(info, pair.base_index, layer="rpu")]
+             jobs.plan_track(info, pair.base_index, layer="rpu"), jobs.plan_track(info, subtitle, container=True)]
     tools = jobs.ExtractTools("ffmpeg", "dovi_tool", ffprobe="ffprobe")
     run = jobs.tool_runner(CancelToken())
     outputs = [tmp_path / plan.default_name for plan in plans]

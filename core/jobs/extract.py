@@ -57,6 +57,8 @@ class ExtractionPlan:
     physical_layer_index: int | None = None  # couche déjà séparée dans le Blu-ray
     #: Flux vidéo d'une piste Dolby Vision Blu-ray à deux flux : BL et EL réunies en P7 avant écriture.
     bluray_layers: BluRayDolbyVision | None = None
+    #: Piste d'une playlist P7 lue par la lecture unique (LPCM converti en FLAC, D8).
+    via_pass: bool = False
 
     def describe(self) -> dict[str, Any]:
         return {"kind": self.kind, "stream_index": self.stream_index, "layer": self.layer,
@@ -109,6 +111,13 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
     kind, track = resolve_track(info, selector)
     index = int(track.index)
     codec = str(getattr(track, "codec", "") or "")
+    found = getattr(info, "bluray_dolby_vision", None)
+    if kind == "video" and found is not None and index == found.enhancement_index and layer == "stream":
+        # Flux physique de l'EL (``--all``, sélection explicite) : couche EL, tirée de la lecture unique.
+        layer = "el"
+        selector = found.base_index
+        kind, track = resolve_track(info, selector)
+        index, codec = int(track.index), str(getattr(track, "codec", "") or "")
     if layer != "stream":
         if kind != "video" or codec.lower() != "hevc":
             raise JobError("Extraction : couches Dolby Vision / HDR10+ réservées aux pistes vidéo HEVC.",
@@ -142,6 +151,13 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
             raise JobError(str(exc), EXIT_VALIDATION) from exc
         if container and plan.extension != ".mks":
             plan = ExtractPlan("copy", ".mks", f"{codec} (Matroska)", "Matroska (*.mks)")
+    elif kind == "audio" and found is not None and codec.lower() == "pcm_bluray":
+        # LPCM d'une playlist P7 : converti en FLAC sans perte par la lecture unique (D8), format annoncé en conséquence.
+        plan = TrackExtractor.plan_audio("flac", container=container)
+        language = str(getattr(track, "language", "") or "und")
+        return ExtractionPlan(kind, index, layer, plan,
+                              TrackExtractor.default_output_name(info.path.stem, language, index, plan.extension),
+                              f"{plan.format_label} (LPCM converti sans perte)", via_pass=True)
     elif kind == "audio":
         try:
             plan = TrackExtractor.plan_audio(codec, container=container)
@@ -213,6 +229,10 @@ def check_outputs(outputs: Sequence[Path], *, source: Path, force: bool) -> None
         if resolved in seen:
             raise JobError(f"Extraction : deux éléments écriraient {output}.", EXIT_EXISTS)
         seen.add(resolved)
+    for output in seen:  # destination dont un dossier parent est une autre sortie ou un fichier existant
+        for parent in output.parents:
+            if parent in seen or parent.is_file():
+                raise JobError(f"Extraction : {output} se trouverait sous le fichier {parent}.", EXIT_EXISTS)
     existing = [str(output) for output in outputs if Path(output).expanduser().exists()]
     if existing and not force:
         raise JobError("Sortie(s) déjà existante(s) (utiliser --force) : " + ", ".join(existing), EXIT_EXISTS)
@@ -220,13 +240,15 @@ def check_outputs(outputs: Sequence[Path], *, source: Path, force: bool) -> None
 
 def skipped_tracks(info: FileInfo, plans: Sequence[ExtractionPlan]) -> list[str]:
     """Pistes que ``plan_all`` a écartées, pour le journal."""
-    kept = {plan.stream_index for plan in plans if plan.kind != "attachment"}
+    kept = {index for plan in plans if plan.kind != "attachment"
+            for index in (plan.stream_index, plan.physical_layer_index) if index is not None}
     return [f"#{track.index} ({track.codec})" for _kind, track in _tracks(info) if track.index not in kept]
 
 
 def skip_reasons(info: FileInfo, plans: Sequence[ExtractionPlan]) -> list[tuple[str, str]]:
     """Pistes écartées par ``plan_all`` et leur motif (sous-titre à OCR, PCM sans conteneur sans conversion…)."""
-    kept = {plan.stream_index for plan in plans if plan.kind != "attachment"}
+    kept = {index for plan in plans if plan.kind != "attachment"
+            for index in (plan.stream_index, plan.physical_layer_index) if index is not None}
     reasons: list[tuple[str, str]] = []
     for _kind, track in _tracks(info):
         if track.index in kept:
@@ -415,8 +437,10 @@ class BlurayExtractionSource:
 
 
 def needs_single_pass(plan: ExtractionPlan) -> bool:
-    """Le plan touche le couple Dolby Vision d'une playlist Blu-ray (P7, BL, EL, RPU) : lecture unique."""
-    return plan.bluray_layers is not None or (plan.layer in ("bl", "el", "rpu") and plan.physical_layer_index is not None)
+    """Le plan touche le couple Dolby Vision d'une playlist Blu-ray (P7, BL, EL, RPU) ou en lit une piste que seule
+    la lecture unique sait convertir (LPCM → FLAC) : lecture unique."""
+    return (plan.bluray_layers is not None or plan.via_pass
+            or (plan.layer in ("bl", "el", "rpu") and plan.physical_layer_index is not None))
 
 
 def prepare_bluray_extraction(info: FileInfo, plans: Sequence[ExtractionPlan], *, tools: ExtractTools,
@@ -435,6 +459,11 @@ def prepare_bluray_extraction(info: FileInfo, plans: Sequence[ExtractionPlan], *
 
     if work_root is None:
         raise JobError("Extraction Dolby Vision P7 : dossier de travail non fourni.", EXIT_ARGS)
+    from core.bluray import disc_write_conflict
+
+    conflict = disc_write_conflict(Path(work_root) / ".muxiveo-work", [info.path])
+    if conflict:  # intermédiaires jamais sous l'arborescence du disque lu
+        raise JobError(conflict, EXIT_ARGS)
     retained = tuple(sorted({plan.stream_index for plan in plans if plan.kind in ("audio", "subtitle")}))
     wants_p7 = any(plan.bluray_layers is not None for plan in plans)
     light = not wants_p7 and not retained
@@ -452,7 +481,8 @@ def prepare_bluray_extraction(info: FileInfo, plans: Sequence[ExtractionPlan], *
         return BlurayExtractionSource(prepared, Path(info.path), owned,
                                       owned.path / "p7" / "enhancement.mkv" if keep_el else None)
     except TaskCancelledError:
-        owned.remove()
+        with contextlib.suppress(OSError):  # un échec de nettoyage ne masque jamais l'annulation
+            owned.remove()
         raise
     except (PassCheckError, ValueError, RuntimeError, OSError) as exc:
         with contextlib.suppress(OSError):
@@ -503,7 +533,6 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
             return True
         p7 = prepared.path
         if plan.layer == "bl":
-            room(p7, "extraction BL")
             run(_annexb_of(tools.ffmpeg, p7, int(prepared.raw_base_track), str(candidate)), "extract-bl")
         elif plan.layer == "el":
             if source.enhancement_mkv is None:
@@ -523,13 +552,12 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
     if plan.bluray_layers is not None:
         if plan.plan is None:
             raise ValueError("Extraction P7 sans plan.")
-        room(p7, "extraction P7")
         if plan.plan.extension == ".mkv":
             from core.workflows.common.ffmpeg_runtime import matroska_output_args
 
             run([tools.ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(p7), "-map", "0:0", "-c", "copy",
                  *matroska_output_args(tools.ffmpeg, candidate), "-f", "matroska", str(candidate)], "extract-p7")
-            _require_p7_signal(tools.ffprobe, candidate)
+            _require_p7_signal(candidate)
         else:
             run([tools.ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(p7), "-map", "0:0", "-c:v", "copy",
                  "-f", "hevc", str(candidate)], "extract-p7")
@@ -543,8 +571,7 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
         from core.bluray_p7.subtitles import write_sup
 
         try:
-            write_sup(prepared.pgs_references[plan.stream_index], candidate,
-                      leading=prepared.pgs_leading.get(plan.stream_index, ()), in_90k=prepared.in_90k,
+            write_sup(prepared.pgs_references[plan.stream_index], candidate, in_90k=prepared.in_90k,
                       out_90k=prepared.out_90k, origin_90k=prepared.origin_90k, cancelled=cancelled)
         except PgsDecodeError as exc:
             raise JobError(f"Extraction PGS : {exc}", EXIT_WORKFLOW) from exc
@@ -555,28 +582,43 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
         track_plan = TrackExtractor.plan_audio("flac", container=bool(plan.plan and plan.plan.extension == ".mka"))
     if track_plan is None:
         raise ValueError(f"Extraction de la piste {plan.stream_index} sans plan.")
+    # Repère de l'artefact conservé (-copyts) : une piste qui démarre après zéro garde sa place.
     run(TrackExtractor.build_command(tools.ffmpeg, p7, rank, plan.kind, track_plan, candidate,
-                                     progress_args=progress_args, input_args=["-i", str(p7)]),
+                                     progress_args=progress_args, input_args=["-copyts", "-i", str(p7)]),
         f"extract-{plan.kind}-{plan.stream_index}")
+    if plan.kind == "subtitle" and track_plan.extension == ".mks":
+        _require_same_blocks(p7, rank, candidate)
     return True
 
 
-def _require_p7_signal(ffprobe: str, path: Path) -> None:
-    """Sortie Matroska d'une P7 : enregistrement Dolby Vision profil 7 présent (dvcC), sinon refus."""
-    import json
-    import subprocess
+def _require_same_blocks(artifact: Path, rank: int, candidate: Path) -> None:
+    """Sous-titres Matroska extraits : mêmes blocs que la piste de l'artefact (instants, durées, octets), fin à
+    ``OUT`` comprise ; sinon refus."""
+    from core.matroska.reader import MatroskaReader
 
-    result = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
-                             "stream_side_data=dv_profile", "-of", "json", str(path)],
-                            capture_output=True, text=True, timeout=120, check=False)
+    def blocks(path: Path, number: int) -> list[tuple]:
+        return [(block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000,
+                 block.duration_ns if block.duration_ns is not None else (
+                     None if block.duration_ms is None else block.duration_ms * 1_000_000), block.payload)
+                for block in MatroskaReader(path).blocks(track_numbers={number})]
+
+    source = MatroskaReader(artifact).tracks()[rank].number
+    written = MatroskaReader(candidate).tracks()[0].number
+    if blocks(artifact, source) != blocks(candidate, written):
+        raise JobError("Extraction des sous-titres : blocs écrits différents de ceux de la playlist.", EXIT_WORKFLOW)
+
+
+def _require_p7_signal(path: Path) -> None:
+    """Sortie Matroska d'une P7 : enregistrement Dolby Vision profil 7 (dvcC) lu dans l'en-tête Matroska, sans
+    processus ni attente ; sinon refus."""
+    from core.workflows.remux_bluray_dovi import validate_bluray_dovi_output
+    from core.workflows.remux_models import RemuxError
+
     try:
-        streams = json.loads(result.stdout or "{}").get("streams") or [{}]
-        profiles = [item.get("dv_profile") for item in streams[0].get("side_data_list") or []]
-    except (ValueError, AttributeError):
-        profiles = []
-    if 7 not in profiles:
-        raise JobError("Extraction Dolby Vision P7 : enregistrement Dolby Vision absent de la sortie.", EXIT_WORKFLOW)
-
+        validate_bluray_dovi_output(path, (0,))
+    except (RemuxError, OSError, ValueError) as exc:
+        raise JobError("Extraction Dolby Vision P7 : enregistrement Dolby Vision absent de la sortie.",
+                       EXIT_WORKFLOW) from exc
 
 def _copy_cancellable(source: Path, target: Path, cancelled: Callable[[], bool] | None) -> None:
     """Copie par blocs interrompue à l'annulation (la source reste pour d'autres sorties de la demande)."""
@@ -638,6 +680,11 @@ def extract(
     """
     output = Path(output).expanduser()
     if source is None and needs_single_pass(plan):
+        from core.bluray import disc_write_conflict
+
+        conflict = disc_write_conflict(output, [info.path])  # avant toute préparation
+        if conflict:
+            raise JobError(conflict, EXIT_ARGS)
         own = prepare_bluray_extraction(info, [plan], tools=tools, run=run, work_root=work_root, output_path=output,
                                         cancelled=cancelled)
         try:
@@ -697,7 +744,9 @@ def extract(
         else:
             run(stream_command(plan, tools, Path(info.path), candidate, progress_args),
                 f"extract-{plan.kind}-{plan.stream_index}")
-        if not candidate.exists() or candidate.stat().st_size == 0:
+        empty_sup = (source is not None and plan.kind == "subtitle" and plan.plan is not None
+                     and plan.plan.extension == ".sup" and plan.stream_index in source.prepared.pgs_references)
+        if not candidate.exists() or (candidate.stat().st_size == 0 and not empty_sup):
             raise JobError("Extraction : sortie vide (piste sans données ou couche absente).", EXIT_VALIDATION)
         if cancelled is not None and cancelled():
             from core.runner import TaskCancelledError

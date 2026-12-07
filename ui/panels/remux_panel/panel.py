@@ -38,8 +38,8 @@ from core.file_types import is_accepted
 from core.i18n import apply_translations, translate_text
 from core.inspector import AttachmentInfo, ChapterEntry, FileInfo
 from core.jobs.errors import JobError
-from core.jobs.extract import (LAYER_LABELS, ExtractionPlan, ExtractTools, default_output_dir, plan_attachment,
-                               plan_track, read_attachment, start_extraction)
+from core.jobs.extract import (LAYER_LABELS, ExtractionPlan, ExtractTools, default_output_dir, needs_single_pass,
+                               plan_attachment, plan_track, read_attachment, start_extraction)
 from core.media_info_fetcher import MediaDetails
 from core.profiles.decision import DecisionProfileManager, apply_decision_profile as apply_decision_profile_v1
 from core.runner import TaskSignals
@@ -4442,7 +4442,7 @@ class RemuxPanel(QWidget):
         self.log_message.emit("INFO", translate_text("{label} vers {name}…", label=label, name=out_path.name))
         signals = start_extraction(info, [(plan, out_path)], tools=tools, existing=existing,
                                    progress_args=ffmpeg_progress_args(),
-                                   work_root=Path(self._config.work_dir) if plan.bluray_layers is not None else None)
+                                   work_root=Path(self._config.work_dir) if needs_single_pass(plan) else None)
         self.extract_started.emit(
             signals,
             {

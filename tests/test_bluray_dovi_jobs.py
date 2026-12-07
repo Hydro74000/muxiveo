@@ -285,3 +285,44 @@ def test_extraction_never_writes_into_the_disc_and_defaults_to_its_root(tmp_path
     with pytest.raises(JobError, match="Blu-ray"):
         extract.extract(info, plan, tmp_path / "disc" / "BDMV" / "STREAM" / "a.ac3",
                         tools=extract.ExtractTools("ffmpeg"), run=lambda *_a: None, force=True)
+
+
+def test_p7_playlist_plans_lpcm_as_flac_and_its_physical_el_as_the_el_layer(tmp_path):
+    """Playlist P7 : LPCM planifié en FLAC par la lecture unique (nom et format annoncés), flux physique de l'EL
+    planifié comme la couche EL (tirée de l'artefact, jamais relu par ``bluray:``)."""
+    from core.jobs import extract
+
+    path = tmp_path / "BDMV" / "PLAYLIST" / "00800.mpls"
+    pair = BluRayDolbyVision(0, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
+    info = FileInfo(path, "mpegts", 1, None, None, bluray_dolby_vision=pair)
+    info.video_tracks = [SimpleNamespace(index=0, codec="hevc", dovi_profile=7, language=None),
+                         SimpleNamespace(index=4, codec="hevc", dovi_profile=None, language=None)]
+    info.audio_tracks = [SimpleNamespace(index=2, codec="pcm_bluray", language="fra")]
+    lpcm = extract.plan_track(info, 2)
+    assert lpcm.via_pass and lpcm.default_name.endswith(".flac") and extract.needs_single_pass(lpcm)
+    assert extract.plan_track(info, 2, container=True).default_name.endswith(".mka")
+    el = extract.plan_track(info, 4)
+    assert (el.layer, el.physical_layer_index) == ("el", 4) and extract.needs_single_pass(el)
+
+
+def test_nested_outputs_and_a_work_dir_inside_the_disc_are_refused_before_the_pass(tmp_path):
+    """``sortie.mkv`` et ``sortie.mkv/audio.ac3`` dans une même demande : refus ; dossier de travail sous ``BDMV`` :
+    refus avant toute préparation."""
+    from core.jobs import extract
+    from core.jobs.errors import JobError
+
+    source = tmp_path / "film.mkv"
+    with pytest.raises(JobError, match="sous le fichier"):
+        extract.check_outputs([tmp_path / "sortie.mkv", tmp_path / "sortie.mkv" / "audio.ac3"], source=source,
+                              force=True)
+    playlist = tmp_path / "disc" / "BDMV" / "PLAYLIST" / "00800.mpls"
+    playlist.parent.mkdir(parents=True)
+    playlist.write_bytes(b"MPLS")
+    (tmp_path / "disc" / "BDMV" / "index.bdmv").write_bytes(b"x")
+    pair = BluRayDolbyVision(0, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
+    info = FileInfo(playlist, "mpegts", 1, None, None, bluray_dolby_vision=pair)
+    info.video_tracks = [SimpleNamespace(index=0, codec="hevc", dovi_profile=7, language=None)]
+    plan = extract.plan_track(info, 0, layer="rpu")
+    with pytest.raises(JobError, match="Blu-ray"):
+        extract.prepare_bluray_extraction(info, [plan], tools=extract.ExtractTools("ffmpeg"), run=lambda *_a: None,
+                                          work_root=tmp_path / "disc" / "BDMV" / "STREAM", output_path=tmp_path / "x")

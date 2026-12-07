@@ -91,7 +91,7 @@ def sample_clip(clip: EligibleClip, pids: set[int], cancelled: Callable[[], bool
 
 def estimate(clip: EligibleClip, *, base_pid: int, enhancement_pid: int, retained_pids: set[int], raw_base: bool,
              pgs_pids: set[int], split_pids: set[int], filter_pids: set[int], keep_enhancement: bool = False,
-             cancelled: Callable[[], bool] | None = None) -> SpaceEstimate:
+             cancelled: Callable[[], bool] | None = None, layers_only: bool = False) -> SpaceEstimate:
     """Besoin d'espace de chaque étape (octets) ; échec de lecture du clip : ``InsufficientSpace`` explicite."""
     size = clip.size_bytes
     packets = clip.source_packets
@@ -124,6 +124,8 @@ def estimate(clip: EligibleClip, *, base_pid: int, enhancement_pid: int, retaine
                                                                                          + (base if raw_base else 0))
         + surveys + pgs,
     }
+    if layers_only:  # mode léger : ni mux P7 ni réécriture
+        steps = {name: value for name, value in steps.items() if name in ("passe", "annexe B")}
     steps = {name: value + max(value // 100, MARGIN_BYTES) for name, value in steps.items()}
     return SpaceEstimate(base, enhancement, retained, surveys, pgs, steps)
 
