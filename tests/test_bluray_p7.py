@@ -1558,3 +1558,49 @@ def test_sup_broken_preamble_before_in_does_not_drop_the_clear_at_out(tmp_path):
                                    (3, 1_100, 1_100, b"".join(subtitle(1)))])
     write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k)
     assert [time for time, _segments in read_sup(output)] == [100, 2_000]
+
+
+def test_pgs_recovery_rules_shared_by_sup_and_artifact(tmp_path):
+    """Reprise après un jeu défectueux d'avant ``IN`` : entrée de palette redéfinie par un jeu écarté oubliée ;
+    contrôle des entrées sur la zone réellement rendue ; jeu autonome d'avant ``IN`` repris aussi par l'oracle de
+    l'artefact ; défaut propre à un jeu après ``IN`` : copie telle quelle (r54), jamais écarté comme dépendant."""
+    from core.bluray_p7 import pgs
+    from core.bluray_p7.subtitles import _expected, read_sup, write_sup
+    from core.bluray_p7.survey import write_pes_payloads
+    from tests._bluray_ts import ods, pcs, pds, segment, subtitle, wds
+
+    in_90k, out_90k = 1_000, 3_000
+    reference, output = tmp_path / "pgs.ref", tmp_path / "piste.sup"
+    broken = b"".join(subtitle(2)[:-1])
+    window = wds([(0, 100, 900, 4, 2)])
+    autonomous = (pcs([(0, 0, False, 100, 900)], state=0x00) + window
+                  + pds([(0, 16, 128, 128, 0), (3, 200, 128, 128, 255)]) + ods(0, [[3] * 4, [0, 3, 3, 0]])
+                  + segment(pgs.END))
+
+    def times(entries):
+        write_pes_payloads(reference, entries)
+        write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k)
+        return [time for time, _segments in read_sup(output)]
+
+    # 1. Jeu écarté (objet perdu) qui redéfinit l'entrée 3 : le jeu suivant qui s'en sert est écarté aussi.
+    rejected = pcs([(5, 0, False, 100, 900)], state=0x00) + pds([(3, 90, 100, 100, 255)]) + segment(pgs.END)
+    reuse = pcs([(0, 0, False, 100, 900)], state=0x00) + segment(pgs.END)
+    assert times([(1, 900, 900, broken), (2, 1_050, 1_050, autonomous), (3, 1_060, 1_060, rejected),
+                  (4, 1_070, 1_070, reuse), (5, 1_100, 1_100, b"".join(subtitle(1)))]) == [50, 100, 2_000]
+    # 2. Entrée absente seulement hors de la fenêtre (5e colonne masquée) : jeu gardé.
+    masked = (pcs([(0, 0, False, 100, 900)], state=0x00) + window
+              + pds([(0, 16, 128, 128, 0), (3, 200, 128, 128, 255)])
+              + ods(0, [[3, 3, 3, 3, 7], [0, 3, 3, 0, 7]]) + segment(pgs.END))
+    assert times([(1, 900, 900, broken), (2, 1_050, 1_050, masked),
+                  (3, 1_100, 1_100, b"".join(subtitle(1)))]) == [50, 100, 2_000]
+    # 4. Défaut propre (RLE incohérent) après IN pendant la reprise : copié tel quel, avec les jeux suivants.
+    bad_rle = (pcs([(0, 0, False, 100, 900)], state=0x00) + window + pds([(3, 200, 128, 128, 255)])
+               + ods(0, [[3] * 4, [3] * 3]) + segment(pgs.END))
+    assert times([(1, 900, 900, broken), (2, 1_050, 1_050, autonomous), (3, 1_075, 1_075, bad_rle),
+                  (4, 1_100, 1_100, b"".join(subtitle(1)))]) == [50, 75, 100]
+    # 3. Oracle de l'artefact : jeu autonome juste avant IN repris (affiché dès IN), comme dans le .sup.
+    write_pes_payloads(reference, [(1, 800, 800, broken), (2, 950, 950, autonomous)])
+    changes, epoch = _expected(reference, pgs.PgsMemo(), in_90k=in_90k, out_90k=out_90k, origin=in_90k,
+                               cancelled=None)
+    assert len(epoch) == 1 and changes and not changes[0].empty
+    assert times([(1, 800, 800, broken), (2, 950, 950, autonomous)]) == [0, 2_000]

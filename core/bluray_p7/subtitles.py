@@ -116,6 +116,20 @@ def _display_sets(entries: Iterable[Entry]) -> Generator[tuple[int, list[bytes]]
         yield time, current
 
 
+def _recover(built: pgs.Chronology, time: int, display_set: list[bytes]) -> pgs.Chronology | None:
+    """Reprise après un jeu défectueux d'avant ``IN``, jusqu'au prochain début d'époque (règle commune au ``.sup`` et
+    à l'artefact) : jeu essayé sur une copie de l'état reconstruit, toute entrée de palette rendue exigée ; nouvel
+    état s'il s'y décode, ``None`` s'il réclame une ressource perdue (ressources qu'il redéfinissait oubliées).
+    Défaut propre au jeu (structure, RLE…) : :class:`PgsDecodeError` levée."""
+    trial = built.trial_copy()
+    try:
+        trial.add(time, display_set)
+    except pgs.PgsMissingResource:
+        built.forget(display_set)
+        return None
+    return trial
+
+
 def _expected(reference: Path, memo: pgs.PgsMemo, *, in_90k: int, out_90k: int, origin: int,
               cancelled: Callable[[], bool] | None) -> tuple[list[pgs.Change], list[list[bytes]]]:
     """Chronologie que la playlist présente (ms, repère de la passe) et jeux de l'époque ouverte avant ``IN``.
@@ -133,15 +147,21 @@ def _expected(reference: Path, memo: pgs.PgsMemo, *, in_90k: int, out_90k: int, 
                 display_set = [segment for payload in payloads for segment in pgs.split_segments(payload)]
                 fresh = pgs.starts_epoch(display_set)
                 if broken and not fresh:
-                    if time < in_90k:
+                    if time >= in_90k:  # artefact : jeux de [IN, OUT) copiés tels quels, avec avertissement
+                        raise pgs.PgsDecodeError("jeu dépendant d'un jeu défectueux")
+                    recovered = _recover(built, time, display_set)
+                    if recovered is None:
                         continue
-                    raise pgs.PgsDecodeError("jeu dépendant d'un jeu défectueux")
-                broken = False
-                built.add(time, display_set)
+                    built = recovered
+                else:
+                    if fresh and broken:
+                        built.set_strict_palette(False)
+                    broken = False
+                    built.add(time, display_set)
             except pgs.PgsDecodeError:
                 if time >= in_90k:
                     raise
-                built, epoch, broken = pgs.Chronology(memo), [], True
+                built, epoch, broken = pgs.Chronology(memo, strict_palette=True), [], True
                 continue
             if time < in_90k:
                 epoch = [display_set] if fresh else [*epoch, display_set]
@@ -186,7 +206,7 @@ def plan_track(track: PgsTrack, neutralized: Iterable, reference: Path, *, in_90
     candidates: list[list[list[bytes]]] = [[]]
     if epoch and pgs.refreshes(epoch[-1]):
         candidates.append([epoch[-1]])
-    if len(epoch) > 1:
+    if len(epoch) > 1 or (epoch and not pgs.refreshes(epoch[-1])):  # dont un jeu repris après un jeu défectueux
         candidates.append(epoch)
     for leading in candidates:
         try:
@@ -355,15 +375,12 @@ def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origi
                 display_set = [segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)]
                 fresh = pgs.starts_epoch(display_set)
                 if broken and not fresh:
-                    # Reprise après un jeu défectueux d'avant IN, jusqu'au prochain début d'époque : chaque jeu essayé
-                    # sur une copie de l'état reconstruit, palette exigée pour toute entrée utilisée ; gardé s'il s'y
-                    # décode, écarté s'il réclame une ressource perdue avec le jeu défectueux.
-                    trial = built.trial_copy()
-                    try:
-                        trial.add(time, display_set)
-                    except pgs.PgsDecodeError:
+                    # Reprise (``_recover``) : gardé s'il se décode sur l'état reconstruit, écarté s'il réclame une
+                    # ressource perdue ; défaut propre au jeu : traité plus bas (copie telle quelle après IN, r54).
+                    recovered = _recover(built, time, display_set)
+                    if recovered is None:
                         continue
-                    built = trial
+                    built = recovered
                 else:
                     if fresh:
                         built.set_strict_palette(False)

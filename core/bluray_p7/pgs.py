@@ -30,6 +30,11 @@ class PgsDecodeError(ValueError):
     """Flux PGS non décodable proprement : la sortie qui le porte est refusée."""
 
 
+class PgsMissingResource(PgsDecodeError):
+    """Jeu bien formé qui réclame une ressource absente de l'état (objet, fenêtre, palette ou entrée définie
+    ailleurs) : dépendance perdue, et non défaut du jeu lui-même."""
+
+
 def split_segments(payload: bytes) -> list[bytes]:
     """Segments d'un bloc Matroska ou d'un PES (type, longueur sur 2 octets, données) ; reste incohérent : erreur."""
     segments: list[bytes] = []
@@ -196,7 +201,7 @@ class PgsDecoder:
             self._fragments[object_id] = (length, width, height, bytearray(data[11:]))
         else:
             if object_id not in self._fragments:
-                raise PgsDecodeError("suite d'objet PGS sans début")
+                raise PgsMissingResource("suite d'objet PGS sans début")
             self._fragments[object_id][3].extend(data[4:])
             if len(self._fragments[object_id][3]) > MAX_OBJECT_BYTES:
                 raise PgsDecodeError("objet PGS hors bornes")
@@ -219,7 +224,7 @@ class PgsDecoder:
             return Change(time, _EMPTY, _EMPTY, ())
         palette = self.palettes.get(self.palette_id)
         if palette is None:
-            raise PgsDecodeError("palette PGS de la composition absente")
+            raise PgsMissingResource("palette PGS de la composition absente")
         width, height = self.plane
         inputs = hashlib.blake2b(width.to_bytes(4, "big") + height.to_bytes(4, "big") + palette.tobytes(),
                                  digest_size=16)
@@ -227,15 +232,20 @@ class PgsDecoder:
         for object_id, window_id, is_forced, x, y, crop in self.composition:
             found, window = self.objects.get(object_id), self.windows.get(window_id)
             if found is None or window is None:
-                raise PgsDecodeError("objet ou fenêtre PGS de la composition absent")
+                raise PgsMissingResource("objet ou fenêtre PGS de la composition absent")
             if crop is not None and (crop[0] + crop[2] > found.width or crop[1] + crop[3] > found.height):
                 raise PgsDecodeError("recadrage d'objet PGS hors de l'objet")
-            if self.strict_palette:
+            if self.strict_palette:  # entrées réellement rendues : intersection objet ∩ fenêtre ∩ plan
                 pixels = found.indices if crop is None else \
                     found.indices[crop[1]:crop[1] + crop[3], crop[0]:crop[0] + crop[2]]
+                wx, wy, ww, wh = window
+                left, top = max(x, wx), max(y, wy)
+                right = min(x + pixels.shape[1], wx + ww, width)
+                bottom = min(y + pixels.shape[0], wy + wh, height)
+                shown = pixels[top - y:bottom - y, left - x:right - x] if right > left and bottom > top else None
                 defined = self.defined.get(self.palette_id, np.zeros(256, dtype=bool))
-                if not defined[np.unique(pixels)].all():
-                    raise PgsDecodeError("entrée de palette PGS non définie dans l'état reconstruit")
+                if shown is not None and not defined[np.unique(shown)].all():
+                    raise PgsMissingResource("entrée de palette PGS non définie dans l'état reconstruit")
             flags.append((object_id, is_forced))
             inputs.update(found.key + bytes([is_forced, crop is not None]))
             for value in (x, y, *window, *(crop or (0, 0, 0, 0))):
@@ -367,6 +377,26 @@ class Chronology:
     def set_strict_palette(self, strict: bool) -> None:
         """Exige (reprise après un jeu perdu) ou non que chaque entrée de palette utilisée soit définie."""
         self._decoder.strict_palette = strict
+
+    def forget(self, segments: list[bytes]) -> None:
+        """Jeu écarté : ressources qu'il (re)définissait (entrées de palette, objets, fenêtres) retirées de l'état,
+        jusqu'à leur prochaine définition acceptée — jamais d'ancienne valeur réutilisée à leur place."""
+        decoder = self._decoder
+        for segment in segments:
+            kind, data = segment[0], segment[3:]
+            if kind == PDS and len(data) >= 2:
+                defined = decoder.defined.get(data[0])
+                if defined is not None:
+                    defined = defined.copy()
+                    defined[[entry[0] for entry in (data[2 + 5 * k:7 + 5 * k] for k in range((len(data) - 2) // 5))]] \
+                        = False
+                    decoder.defined[data[0]] = defined
+            elif kind == ODS and len(data) >= 2:
+                decoder.objects.pop(int.from_bytes(data[:2], "big"), None)
+                decoder._fragments.pop(int.from_bytes(data[:2], "big"), None)
+            elif kind == WDS and data:
+                for index in range(min(data[0], (len(data) - 1) // 9)):
+                    decoder.windows.pop(data[1 + 9 * index], None)
 
     def trial_copy(self) -> "Chronology":
         """Copie indépendante de l'état (essai d'un jeu sans toucher à l'original) ; caches partagés."""
