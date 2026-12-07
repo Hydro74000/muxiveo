@@ -55,11 +55,8 @@ def merge_remux_into_encode_config(
 
     # La sélection du job conteneur fait foi, même vide (tous les sous-titres
     # décochés) : jamais de repli sur la copie générique du panneau Encodage.
-    sub_tracks = [
-        (src_path, track.mkv_tid)
-        for src_path, track in ordered_tracks
-        if track.track_type == "subtitle"
-    ]
+    sub_lines = [(src_path, track) for src_path, track in ordered_tracks if track.track_type == "subtitle"]
+    sub_tracks = [(src_path, track.mkv_tid) for src_path, track in sub_lines]
 
     tag_overrides = remux_cfg.tag_overrides
     track_meta_edits: list[TrackMetaPatch] = []
@@ -125,6 +122,7 @@ def merge_remux_into_encode_config(
             offset_ms=offset_ms,
             sync_rewrite_mode=str(getattr(track, "sync_rewrite_mode", "") or ""),
             calibration=calibration,
+            track_entry_id=track.entry_id,
         ))
 
     def _find_track(src_path: Path, stream_index: int, track_type: str) -> TrackEntry | None:
@@ -161,10 +159,8 @@ def merge_remux_into_encode_config(
         _append_track_offset(TrackType.AUDIO.value, src_path, audio_settings.stream_index, audio_entry)
 
     sub_offset = audio_offset + len(encode_cfg.audio_tracks)
-    for sub_order, (sub_path, sub_sid) in enumerate(sub_tracks):
-        subtitle_entry = remux_track_map.get((sub_path, sub_sid))
-        if subtitle_entry is None:
-            continue
+    for sub_order, (sub_path, subtitle_entry) in enumerate(sub_lines):
+        sub_sid = subtitle_entry.mkv_tid
         edit = _make_edit(sub_offset + sub_order, subtitle_entry)
         if edit:
             track_meta_edits.append(edit)
@@ -199,6 +195,7 @@ def merge_remux_into_encode_config(
         audio_tracks=encode_cfg.audio_tracks,
         copy_subtitles=False,
         subtitle_tracks=sub_tracks,
+        subtitle_entry_ids=[track.entry_id for _path, track in sub_lines],
         keep_chapters=remux_cfg.keep_chapters,
         chapter_overrides=chapter_overrides,
         attachment_streams=attachment_streams,

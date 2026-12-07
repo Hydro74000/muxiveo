@@ -113,6 +113,9 @@ def substitute(config: EncodeConfig,
         return artifact.path, artifact.ranks[int(index)]
 
     videos = [video(settings) for settings in _videos(config)]
+    # Délai vidéo d'une ligne désignée (P7 ou BL brute du même flux de la playlist) : sur sa piste seule.
+    video_lines = {settings.track_entry_id: (Path(settings.source_path or config.source), int(settings.stream_index))
+                   for settings in videos if settings.track_entry_id}
     audio_tracks = []
     for audio in config.audio_tracks:
         # LPCM de la playlist lu en FLAC dans l'artefact (D8) : copie = FLAC sans perte.
@@ -127,6 +130,10 @@ def substitute(config: EncodeConfig,
             continue
         plan, artifact = found
         if offset.track_type.strip().lower() == "video":
+            line = video_lines.get(offset.track_entry_id or "")
+            if line is not None and line[0] == artifact.path:
+                offsets.append(dataclasses.replace(offset, source_path=line[0], stream_index=line[1]))
+                continue
             if int(offset.stream_index) == plan.pair.base_index:
                 offsets.append(dataclasses.replace(offset, source_path=artifact.path, stream_index=0))
                 if artifact.raw_base_rank is not None:

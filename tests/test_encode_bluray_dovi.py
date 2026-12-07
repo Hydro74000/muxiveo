@@ -23,7 +23,8 @@ def bluray_encode(tmp_path, monkeypatch):
     workflow = EncodeWorkflow(generate_nfo=False)
     monkeypatch.setattr(workflow._hdr_metadata_service, "ffprobe_streams_payload", lambda _, **_kwargs: {
         "format": {"start_time": "4199.000000"},
-        "streams": [{"index": 3, "codec_type": "video", "start_time": "4200.000000"}],
+        "streams": [{"index": 3, "codec_type": "video", "start_time": "4200.000000"},
+                    {"index": 0, "codec_type": "video", "start_time": "0.000000"}],  # vidéo P7 en tête de p7.mkv
     })
     pair = BluRayDolbyVision(3, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
     detect = Mock(return_value=pair)
@@ -90,7 +91,7 @@ def test_unknown_layer_type_is_read_on_the_rebuilt_p7(bluray_encode, monkeypatch
     read = Mock(return_value=found)
     monkeypatch.setattr(DoviProfileDetector, "detect_from_dovi_tool", read)
     if expected is None:
-        with pytest.raises(EncodeError, match="type FEL/MEL illisible"):
+        with pytest.raises(EncodeError, match="FEL/MEL"):
             workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
     else:
         actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
@@ -312,7 +313,8 @@ def test_implicit_subtitle_copy_from_the_playlist_is_checked_even_when_another_f
     main.touch()
     monkeypatch.setattr(workflow._hdr_metadata_service, "ffprobe_streams_payload", lambda _source, **_k: {
         "format": {"start_time": "0"},
-        "streams": [{"index": 3, "codec_type": "video"}, {"index": 2, "codec_type": "audio"},
+        "streams": [{"index": 0, "codec_type": "video", "start_time": "0"},
+                    {"index": 3, "codec_type": "video"}, {"index": 2, "codec_type": "audio"},
                     {"index": 6, "codec_type": "subtitle"}, {"index": 7, "codec_type": "subtitle"}],
     })
     # Source principale MKV ; vidéo P7 et audio lus dans la playlist ; sous-titres copiés sans sélection.
@@ -323,22 +325,6 @@ def test_implicit_subtitle_copy_from_the_playlist_is_checked_even_when_another_f
     assert prepare.call_args.kwargs["retained"] == (2, 6, 7)
     artifact = prepare.return_value
     assert actual.source == main and actual.subtitle_tracks[-2:] == [(artifact, 2), (artifact, 3)]
-
-
-def test_pgs_of_the_playlist_advanced_before_zero_needs_native_muxing(bluray_encode, monkeypatch):
-    """D2 : sous-titre de l'artefact dont la première image passerait sous zéro — refusé en muxage FFmpeg (image du
-    début perdue), admis en natif ; sous-titre qui commence après la coupe : admis."""
-    workflow, config, _, prepare = bluray_encode
-    config = replace(config, subtitle_tracks=[(config.source, 6)],
-                     track_time_offsets=[*config.track_time_offsets, TrackOffset("subtitle", config.source, 6, -800)])
-    actual = workflow._prepare_bluray_dolby_vision(replace(config, mux_backend="native"), config.work_dir, None)
-    artifact = prepare.return_value
-    for first, refused in (("0.600000", True), ("1.200000", False)):
-        monkeypatch.setattr(workflow._hdr_metadata_service, "ffprobe_streams_payload", lambda _source, **_k: {
-            "format": {"start_time": "0"}, "streams": [{"index": 2, "codec_type": "subtitle", "start_time": first}]})
-        errors = workflow._p7_subtitle_shift_errors(actual, [artifact], "ffmpeg")
-        assert bool(errors) is refused and (not errors or "#2" in errors[0])
-        assert not workflow._p7_subtitle_shift_errors(actual, [artifact], "native")
 
 
 def test_encode_never_writes_into_the_disc_tree(bluray_encode, tmp_path):
@@ -358,6 +344,8 @@ def test_physical_enhancement_line_selected_with_its_p7_is_refused_before_the_pa
     with pytest.raises(EncodeError, match="Vidéo supplémentaire"):
         workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
     prepare.assert_not_called()
+    p7 = replace(config.video, bluray_dolby_vision_pair=True)
+    assert workflow._planned_p7_errors(replace(config, video=p7, video_tracks=[p7, el]))  # dès la validation
 
 
 def test_command_preview_reads_the_planned_artifact(bluray_encode):
@@ -367,3 +355,41 @@ def test_command_preview_reads_the_planned_artifact(bluray_encode):
     video = replace(config.video, bluray_dolby_vision_pair=True)
     preview = workflow.preview_command(replace(config, video=video, video_tracks=[video]))
     assert "bluray:" not in preview and "p7.mkv" in preview
+
+
+def test_encode_refuses_a_p7_video_that_does_not_open_the_artifact(bluray_encode, monkeypatch):
+    """Piste de la playlist antérieure à la vidéo P7 (vidéo à 600 ms dans l'artefact) : encodage refusé, le remux
+    étant indiqué (décision de l'utilisateur)."""
+    workflow, config, _, _ = bluray_encode
+    monkeypatch.setattr(workflow._hdr_metadata_service, "ffprobe_streams_payload", lambda _source, **_k: {
+        "format": {"start_time": "4199.000000"},
+        "streams": [{"index": 3, "codec_type": "video", "start_time": "4199.000000"},
+                    {"index": 0, "codec_type": "video", "start_time": "0.600000"}]})
+    with pytest.raises(EncodeError, match="600 ms"):
+        workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+
+
+def test_duplicate_lines_of_one_stream_keep_their_own_delays(tmp_path):
+    """Deux lignes audio et deux lignes de sous-titres du même flux, délais distincts par ligne : chacune son chemin
+    (alias), son délai, sa place ; délai sans ligne désignée appliqué aux deux."""
+    from core.workflows.encode.line_aliases import split_duplicate_lines
+
+    source = tmp_path / "film.mkv"
+    source.write_bytes(b"x")
+    config = EncodeConfig(
+        source, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy", stream_index=0),
+        audio_tracks=[AudioTrackSettings(1, source_path=source, track_entry_id="a1"),
+                      AudioTrackSettings(1, source_path=source, track_entry_id="a2")],
+        subtitle_tracks=[(source, 2), (source, 2)], subtitle_entry_ids=["s1", "s2"], copy_subtitles=False,
+        track_time_offsets=[TrackOffset("audio", source, 1, 100, track_entry_id="a1"),
+                            TrackOffset("audio", source, 1, 450, track_entry_id="a2"),
+                            TrackOffset("subtitle", source, 2, -50)],
+    )
+    actual = split_duplicate_lines(config, lambda path, count: tmp_path / f"alias{count}" / path.name)
+    second = tmp_path / "alias1" / "film.mkv"
+    assert [track.source_path for track in actual.audio_tracks] == [source, second]
+    assert actual.subtitle_tracks == [(source, 2), (second, 2)]
+    assert sorted((str(offset.source_path), offset.track_type, offset.offset_ms)
+                  for offset in actual.track_time_offsets) == sorted([
+        (str(source), "audio", 100), (str(second), "audio", 450),
+        (str(source), "subtitle", -50), (str(second), "subtitle", -50)])

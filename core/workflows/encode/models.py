@@ -642,6 +642,9 @@ class EncodeConfig:
     # Pistes de sous-titres multi-sources : (chemin_source, stream_index_ffprobe)
     # Si non vide, remplace le copy_subtitles générique.
     subtitle_tracks:  list[SubtitleTrackRef] = field(default_factory=list)
+    #: Ligne de sortie de chaque sous-titre (``TrackEntry.entry_id``, même ordre que ``subtitle_tracks``) ; vide :
+    #: lignes anonymes.
+    subtitle_entry_ids: list[str] = field(default_factory=list)
     keep_chapters:    bool         = True
     #: Chapitres personnalisés à appliquer en post-traitement FFmpeg.
     #: None  → comportement keep_chapters (copie depuis la source ou rien).

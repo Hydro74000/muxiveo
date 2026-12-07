@@ -1,0 +1,109 @@
+"""Lignes de sortie qui lisent le même flux d'un même fichier (occurrences, clones, copies ``BACKUP`` d'une
+playlist lue dans son artefact P7).
+
+Le planificateur d'encodage indexe délais, calibrations et modes de synchro par (type, chemin, index) : deux lignes
+du même flux y partageraient leurs réglages, et la liste des sous-titres les fusionnerait. Au lancement, chaque
+ligne en double reçoit son propre chemin — lien physique du fichier dans le dossier de travail, sinon lien
+symbolique — et ses réglages (repérés par l'identifiant de ligne) le suivent. Le flux lu reste le même.
+"""
+from __future__ import annotations
+
+import dataclasses
+import os
+from collections.abc import Callable
+from pathlib import Path
+
+from core.workflows.encode.models import EncodeConfig, EncodeError
+
+
+def _lines(config: EncodeConfig) -> list[tuple[str, int, Path, int, str | None]]:
+    """(type, rang, chemin, index, identifiant) de chaque ligne de sortie, dans l'ordre."""
+    found: list[tuple[str, int, Path, int, str | None]] = []
+    videos = list(config.video_tracks) or ([config.video] if config.video is not None else [])
+    for rank, video in enumerate(videos):
+        found.append(("video", rank, Path(video.source_path or config.source), int(video.stream_index or 0),
+                      video.track_entry_id))
+    for rank, audio in enumerate(config.audio_tracks):
+        found.append(("audio", rank, Path(audio.source_path or config.source), int(audio.stream_index),
+                      audio.track_entry_id))
+    for rank, (path, index) in enumerate(config.subtitle_tracks):
+        entry = config.subtitle_entry_ids[rank] if rank < len(config.subtitle_entry_ids) else None
+        found.append(("subtitle", rank, Path(path), int(index), entry))
+    return found
+
+
+def duplicate_lines(config: EncodeConfig) -> bool:
+    """Au moins deux lignes lisent le même flux du même fichier."""
+    keys = [(path, index) for _type, _rank, path, index, _entry in _lines(config)]
+    return len(keys) != len(set(keys))
+
+
+def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Path]) -> EncodeConfig:
+    """Chaque ligne en double (au-delà de la première du flux) lit ``alias(chemin, n)`` ; ses délais (identifiant de
+    ligne, sinon tous ceux du flux) et sa place dans la liste des sous-titres la suivent. Playlist Blu-ray : jamais
+    aliasée (``bluray:`` lit le disque d'après le chemin)."""
+    from core.bluray import is_bluray_playlist
+
+    seen: dict[tuple[Path, int], int] = {}
+    moved: dict[tuple[str, int], Path] = {}
+    for kind, rank, path, index, _entry in _lines(config):
+        count = seen.get((path, index), 0)
+        seen[(path, index)] = count + 1
+        if count and not is_bluray_playlist(path):
+            moved[(kind, rank)] = alias(path, count)
+    if not moved:
+        return config
+    by_entry = {entry: (kind, rank) for kind, rank, _path, _index, entry in _lines(config) if entry}
+    keys = {(kind, rank): (path, index) for kind, rank, path, index, _entry in _lines(config)}
+
+    videos = list(config.video_tracks) or ([config.video] if config.video is not None else [])
+    videos = [dataclasses.replace(video, source_path=moved.get(("video", rank), video.source_path or config.source))
+              for rank, video in enumerate(videos)]
+    audio = [dataclasses.replace(track, source_path=moved.get(("audio", rank), track.source_path or config.source))
+             for rank, track in enumerate(config.audio_tracks)]
+    subtitles = [(moved.get(("subtitle", rank), Path(path)), index)
+                 for rank, (path, index) in enumerate(config.subtitle_tracks)]
+    offsets = []
+    for offset in config.track_time_offsets:
+        kind = offset.track_type.strip().lower()
+        line = by_entry.get(offset.track_entry_id or "")
+        if line is not None and line[0] == kind and keys.get(line) == (Path(offset.source_path),
+                                                                       int(offset.stream_index)):
+            target = moved.get(line)
+            offsets.append(offset if target is None else dataclasses.replace(offset, source_path=target))
+            continue
+        offsets.append(offset)
+        # Délai sans ligne désignée : il vaut pour toutes les lignes du flux.
+        offsets += [dataclasses.replace(offset, source_path=target)
+                    for (line_kind, rank), target in moved.items()
+                    if line_kind == kind and keys[(line_kind, rank)] == (Path(offset.source_path),
+                                                                         int(offset.stream_index))]
+    return dataclasses.replace(
+        config,
+        video=videos[0] if videos else config.video,
+        video_tracks=videos if config.video_tracks else [],
+        audio_tracks=audio, subtitle_tracks=subtitles, track_time_offsets=offsets,
+    )
+
+
+def work_dir_alias(work_dir: Path) -> Callable[[Path, int], Path]:
+    """Alias d'un fichier dans le dossier de travail : lien physique (même volume), sinon lien symbolique."""
+    def alias(path: Path, count: int) -> Path:
+        folder = work_dir / "lignes" / str(count)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / path.name
+        if target.exists() or target.is_symlink():
+            return target
+        try:
+            os.link(path, target)
+        except OSError:
+            try:
+                os.symlink(Path(path).resolve(), target)
+            except OSError as exc:
+                raise EncodeError(f"Deux lignes lisent la même piste de {path.name} : alias impossible dans le dossier "
+                                  f"de travail ({exc}).") from exc
+        return target
+    return alias
+
+
+__all__ = ["duplicate_lines", "split_duplicate_lines", "work_dir_alias"]

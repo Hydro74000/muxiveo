@@ -12502,5 +12502,25 @@
   "BL brute de {name} absente de l'artefact Dolby Vision.": {
     "fra": "BL brute de {name} absente de l'artefact Dolby Vision.",
     "eng": "Raw base layer of {name} missing from the Dolby Vision artifact."
+  },
+  "Départ de la vidéo Dolby Vision illisible dans {name}.": {
+    "fra": "Départ de la vidéo Dolby Vision illisible dans {name}.",
+    "eng": "Dolby Vision video start unreadable in {name}."
+  },
+  "{name} : une piste de la playlist démarre {ms} ms avant la vidéo Dolby Vision ; encodage non pris en charge. Remuxez d'abord la playlist (chaque piste y garde sa place), puis encodez le remux.": {
+    "fra": "{name} : une piste de la playlist démarre {ms} ms avant la vidéo Dolby Vision ; encodage non pris en charge. Remuxez d'abord la playlist (chaque piste y garde sa place), puis encodez le remux.",
+    "eng": "{name}: a playlist track starts {ms} ms before the Dolby Vision video; encoding not supported. Remux the playlist first (every track keeps its place), then encode the remux."
+  },
+  "Deux lignes lisent la même piste de {name} : alias impossible dans le dossier de travail ({error}).": {
+    "fra": "Deux lignes lisent la même piste de {name} : alias impossible dans le dossier de travail ({error}).",
+    "eng": "Two lines read the same track of {name}: alias impossible in the work folder ({error})."
+  },
+  "Dolby Vision P7 Blu-ray : type FEL/MEL illisible sur la vidéo reconstituée ({name}).": {
+    "fra": "Dolby Vision P7 Blu-ray : type FEL/MEL illisible sur la vidéo reconstituée ({name}).",
+    "eng": "Dolby Vision P7 Blu-ray: FEL/MEL type unreadable on the rebuilt video ({name})."
+  },
+  "{name} : vidéo Dolby Vision en avance de {ms} ms sur la lecture de la playlist ; encodage avec d'autres fichiers ou des calibrations non pris en charge. Remuxez d'abord la playlist, puis encodez le remux.": {
+    "fra": "{name} : vidéo Dolby Vision en avance de {ms} ms sur la lecture de la playlist ; encodage avec d'autres fichiers ou des calibrations non pris en charge. Remuxez d'abord la playlist, puis encodez le remux.",
+    "eng": "{name}: Dolby Vision video {ms} ms ahead of the playlist reading; encoding with other files or calibrations not supported. Remux the playlist first, then encode the remux."
   }
 }

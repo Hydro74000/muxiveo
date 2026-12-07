@@ -3194,21 +3194,71 @@ class EncodeWorkflow(QObject):
                 f"Backend natif indisponible : {reason}."
                 for reason in mux_decision.diagnostics
             )
+        errors.extend(self._planned_p7_errors(config))
         return errors
 
-    def _p7_subtitle_shift_errors(self, config: EncodeConfig, artifacts: list[Path], selected_backend: str,
-                                  signals: TaskSignals | None = None) -> list[str]:
-        """D2 : sous-titre PGS d'un artefact P7 dont la première image passerait sous zéro avec son délai effectif —
-        l'assemblage natif garde l'image qui chevauche le début, le muxage FFmpeg la perdrait : refus explicite. Piste
-        vide, ou qui commence après la coupe : rien n'est perdu."""
-        if selected_backend == "native" or not artifacts:
+    def _planned_p7_errors(self, config: EncodeConfig) -> list[str]:
+        """Refus de la substitution prévue (vidéo supplémentaire du titre, EL physique…), dès la validation."""
+        from core.workflows.encode.bluray_p7 import planned_substitution
+
+        chosen = [video for video in self._video_tracks(config)
+                  if video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video)]
+        if not chosen:
             return []
+        try:
+            planned_substitution(config, chosen)
+        except ValueError as exc:
+            return [str(exc)]
+        return []
+
+    @staticmethod
+    def _depends_on_playlist_timeline(config: EncodeConfig, playlist: Path) -> bool:
+        """Le job place autre chose que la playlist sur sa chronologie : piste d'un autre fichier, calibration."""
+        from core.workflows.remux_bluray_dovi import playlist_key
+
+        key = playlist_key(playlist)
+        paths = [config.source, *(video.source_path or config.source for video in (
+            list(config.video_tracks) or ([config.video] if config.video is not None else []))),
+                 *(audio.source_path or config.source for audio in config.audio_tracks),
+                 *(path for path, _index in config.subtitle_tracks)]
+        return (any(playlist_key(path) != key for path in paths)
+                or any(offset.calibration for offset in config.track_time_offsets))
+
+    def _require_video_first(self, artifact: Path, source: Path, signals: TaskSignals | None) -> None:
+        """L'encodage exige la vidéo P7 en tête de l'artefact (décision de l'utilisateur, 2026-12-07) : une piste qui
+        la précède ferait recaler la sortie par FFmpeg et les étapes vidéo seules sur un autre départ. Le remux, lui,
+        garde chaque piste à sa place : refus explicite qui l'indique."""
         from core.i18n import translate_text
         from core.subprocess_utils import ProbeCancelledError
 
+        try:
+            payload = self._hdr_metadata_service.ffprobe_streams_payload(
+                artifact, cancel_event=signals._cancel_event if signals is not None else None) or {}
+        except ProbeCancelledError as exc:
+            raise TaskCancelledError() from exc
+        video = next((stream for stream in self._ffprobe_stream_dicts(payload) if stream.get("index") == 0), {})
+        if video.get("start_time") in (None, "N/A"):
+            raise EncodeError(translate_text("Départ de la vidéo Dolby Vision illisible dans {name}.", name=artifact.name))
+        late_ms = round(timestamp_seconds(video["start_time"]) * 1000)
+        if late_ms > 1:
+            raise EncodeError(translate_text(
+                "{name} : une piste de la playlist démarre {ms} ms avant la vidéo Dolby Vision ; encodage non pris en "
+                "charge. Remuxez d'abord la playlist (chaque piste y garde sa place), puis encodez le remux.",
+                name=source.name, ms=late_ms))
+
+    def _p7_subtitle_shift_errors(self, config: EncodeConfig, artifacts: list[Path], selected_backend: str,
+                                  signals: TaskSignals | None = None) -> list[str]:
+        """D2 : sous-titre PGS d'un artefact P7 avancé avant zéro dont une image est encore affichée à zéro (décodeur
+        PGS indépendant, ``Chronology``, sur les jeux passés sous zéro) — l'assemblage natif la reprend, le muxage
+        FFmpeg la perdrait : refus explicite. Rien d'affiché à zéro (piste vide, tardive, image déjà effacée) : admis."""
+        if selected_backend == "native" or not artifacts:
+            return []
+        from core.bluray_p7.pgs import Chronology, PgsDecodeError, split_segments
+        from core.i18n import translate_text
+        from core.matroska.reader import MatroskaReader
+
         retained = {(Path(path), int(index)) for path, index in config.subtitle_tracks}
         errors = []
-        starts: dict[Path, dict[int, float]] = {}
         for offset in config.track_time_offsets:
             key = (Path(offset.source_path), int(offset.stream_index))
             if offset.track_type.strip().lower() != "subtitle" or key[0] not in artifacts or key not in retained:
@@ -3219,18 +3269,21 @@ class EncodeWorkflow(QObject):
                 shift = float(segments[0].get("shift_ms", 0) or 0)
             if shift >= 0:
                 continue
-            if key[0] not in starts:
-                try:
-                    payload = self._hdr_metadata_service.ffprobe_streams_payload(
-                        key[0], cancel_event=signals._cancel_event if signals is not None else None) or {}
-                except ProbeCancelledError as exc:
-                    raise TaskCancelledError() from exc
-                starts[key[0]] = {index: timestamp_seconds(stream["start_time"]) * 1000
-                                  for stream in self._ffprobe_stream_dicts(payload)
-                                  if stream.get("start_time") not in (None, "N/A")
-                                  and isinstance(index := stream.get("index"), int)}
-            first = starts[key[0]].get(key[1])
-            if first is not None and first + shift < 0:
+            self._check_cancelled(signals)
+            reader = MatroskaReader(key[0])
+            number = reader.tracks()[key[1]].number
+            built = Chronology()
+            visible = True  # charge illisible : perte non exclue
+            try:
+                for block in reader.blocks(track_numbers={number}):
+                    time_ms = round(block.timestamp_ms + shift)
+                    if time_ms >= 0:
+                        break
+                    built.add(time_ms, split_segments(block.payload), block.duration_ms)
+                visible = built.state_at(0)[0]
+            except (PgsDecodeError, ValueError, IndexError):
+                pass
+            if visible:
                 errors.append(translate_text(
                     "Sous-titre PGS #{index} de la playlist avancé de {ms} ms : muxage natif requis (le muxage FFmpeg "
                     "perdrait l'image qui chevauche le début).", index=key[1], ms=round(-shift)))
@@ -3549,7 +3602,10 @@ class EncodeWorkflow(QObject):
         self._check_cancelled(signals)
         if found.profile == 7 and found.el_type in {"FEL", "MEL"}:
             return found.el_type
-        raise EncodeError(f"Dolby Vision P7 Blu-ray : type FEL/MEL illisible sur la vidéo reconstituée ({artifact.name}).")
+        from core.i18n import translate_text
+
+        raise EncodeError(translate_text(
+            "Dolby Vision P7 Blu-ray : type FEL/MEL illisible sur la vidéo reconstituée ({name}).", name=artifact.name))
 
     def _with_planned_p7(self, config: EncodeConfig, converted: Callable[[VideoEncodeSettings], bool]) -> EncodeConfig:
         """Configuration prévue : playlists des vidéos ``converted`` lues dans leur artefact (vidéo, BL brute, audio,
@@ -3587,6 +3643,7 @@ class EncodeWorkflow(QObject):
         """
         from core.bluray_p7.confirm import PassCheckError
         from core.bluray_p7.prepare import inspect_playlist, prepare_bluray_playlist
+        from core.i18n import translate_text
         from core.workflows.encode.bluray_p7 import (
             EncodePlaylistArtifact, explicit_references, plan_playlists, substitute,
         )
@@ -3665,10 +3722,14 @@ class EncodeWorkflow(QObject):
                     raise
                 raise EncodeError(f"Préparation Dolby Vision de {plan.source.name} impossible : {exc}") from exc
             self._check_cancelled(signals)
-            if prepared.advance_ms:
-                self.log_message.emit(
-                    "WARN", f"Vidéo Dolby Vision de {plan.source.name} en avance de {prepared.advance_ms} ms sur la "
-                            "lecture de la playlist : pistes des autres fichiers placées d'après l'artefact.")
+            self._require_video_first(prepared.path, plan.source, signals)
+            if prepared.advance_ms and self._depends_on_playlist_timeline(config, plan.source):
+                # Images vidéo antérieures au départ de la playlist : l'artefact la suit avec cette avance ; d'autres
+                # fichiers ou des calibrations, placés sur la playlist, seraient décalés d'autant.
+                raise EncodeError(translate_text(
+                    "{name} : vidéo Dolby Vision en avance de {ms} ms sur la lecture de la playlist ; encodage avec "
+                    "d'autres fichiers ou des calibrations non pris en charge. Remuxez d'abord la playlist, puis "
+                    "encodez le remux.", name=plan.source.name, ms=prepared.advance_ms))
             artifacts[playlist_key(plan.source)] = (plan, EncodePlaylistArtifact(
                 prepared.path, dict(prepared.tracks), prepared.raw_base_track,
                 self._prepared_p7_el_type(prepared.path, plan.pair, signals)))
@@ -3702,6 +3763,10 @@ class EncodeWorkflow(QObject):
         (``complete_rpu``, sans objet pour les aperçus image).
         """
         config = self._prepare_bluray_dolby_vision(config, work_dir, signals)
+        from core.workflows.encode.line_aliases import split_duplicate_lines, work_dir_alias
+
+        # Lignes du même flux (occurrences, clones, copies BACKUP) : chacune son chemin, ses réglages.
+        config = split_duplicate_lines(config, work_dir_alias(work_dir))
         config = self.resolve_dovi_sources(config, allow_tool_fallback=True)
         primary = self._primary_video_settings(config)
         if primary.p5_to_hdr10 and _is_nvencc_codec_runtime(primary.codec):

@@ -32,6 +32,8 @@ class TrackOffset:
     sync_rewrite_mode: str = ""
     # Calibration multi-segments/cadence (SyncCalibration.to_dict) ; offset_ms = 1er segment.
     calibration: dict | None = field(default=None, repr=False)
+    #: Ligne de sortie visée (``TrackEntry.entry_id``) : deux lignes du même flux gardent chacune leur réglage.
+    track_entry_id: str | None = field(default=None, repr=False)
 
 
 @dataclass
