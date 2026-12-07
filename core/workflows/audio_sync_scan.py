@@ -211,9 +211,19 @@ class AudioSyncScanner:
             raise AudioSyncError(str(exc)) from exc
         if title is None:
             return args
-        stream = self._stream(track)
-        shift = origin_shift_s(stream.get("stream_start_s"), stream.get("format_start_s"), seek_s)
+        shift = max(0.0, self.playlist_lead_s(track) - max(0.0, seek_s))
         return [*(["-itsoffset", f"{shift:.6f}"] if shift > 0 else []), *args]
+
+    def playlist_lead_s(self, track) -> float:
+        """Playlist Blu-ray : retard du départ de la piste sur celui de la playlist (``origin_shift_s`` sans
+        recherche) ; 0 pour un fichier ordinaire."""
+        try:
+            if analysis_title(track.source_path) is None:
+                return 0.0
+        except ValueError as exc:
+            raise AudioSyncError(str(exc)) from exc
+        stream = self._stream(track)
+        return origin_shift_s(stream.get("stream_start_s"), stream.get("format_start_s"))
 
     @staticmethod
     def _probe_input(track) -> list[str]:

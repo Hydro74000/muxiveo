@@ -143,11 +143,11 @@ _PGS_PCS = 0x16
 _PGS_FULL_STATES = (0x80, 0x40)
 
 
-def _pgs_composition(payload: bytes) -> tuple[int, int] | None:
-    """(état de composition, nombre d'objets affichés) du PCS en tête d'un jeu PGS ; ``None`` sans PCS."""
-    if len(payload) < 14 or payload[0] != _PGS_PCS:
+def _pgs_composition_state(payload: bytes) -> int | None:
+    """État de composition du PCS en tête d'un jeu PGS ; ``None`` sans PCS."""
+    if len(payload) < 11 or payload[0] != _PGS_PCS:
         return None
-    return payload[10], payload[13]
+    return payload[10]
 
 
 def _at_zero(block: MatroskaBlock, end_ns: int | None) -> MatroskaBlock:
@@ -164,10 +164,12 @@ class _Route:
 
     Décalage négatif : un bloc passé sous zéro est écarté, sauf l'état d'un sous-titre encore affiché à zéro
     (comme le décode un lecteur à l'instant 0) : réplique à durée raccourcie à zéro ; PGS, jeux depuis le dernier
-    début d'époque ou point d'acquisition placés à zéro si l'image est encore affichée."""
+    début d'époque ou point d'acquisition placés à zéro (image affichée, ressources réutilisées ensuite)."""
 
     def __init__(self, track_number: int, output_index: int, offset_ns: int, scale_ns: int,
                  codec_id: str = "", subtitle: bool = False) -> None:
+        #: Paquets repris à zéro déjà émis en file au détachement (leurs blocs précèdent le point de reprise).
+        self.carried_prefix: list[MatroskaMuxPacket] = []
         self.track_number = track_number
         self.output_index = output_index
         self.offset_ns = offset_ns
@@ -178,9 +180,8 @@ class _Route:
         self.own: Iterator[MatroskaMuxPacket] | None = None
         self._pgs = codec_id == _PGS_CODEC
         self._subtitle = subtitle or self._pgs
-        # PGS sous zéro : (rang, bloc décalé) depuis le dernier jeu complet, affichage en cours.
+        # PGS sous zéro : (rang, bloc décalé) depuis le dernier jeu complet.
         self._carried: list[tuple[int, MatroskaBlock]] = []
-        self._shown = False
 
     def packets(self, sequence: int, block: MatroskaBlock) -> list[MatroskaMuxPacket]:
         block = quantize_block(block, self.scale_ns)
@@ -198,12 +199,9 @@ class _Route:
     def _below_zero(self, sequence: int, block: MatroskaBlock, timestamp_ns: int) -> None:
         if not self._pgs:
             return
-        composition = _pgs_composition(block.payload)
-        if composition is not None and composition[0] in _PGS_FULL_STATES:
+        if _pgs_composition_state(block.payload) in _PGS_FULL_STATES:
             self._carried = []
         self._carried.append((sequence, block))
-        if composition is not None:
-            self._shown = composition[1] > 0
 
     def _text_at_zero(self, sequence: int, block: MatroskaBlock, timestamp_ns: int) -> list[MatroskaMuxPacket]:
         """Réplique (hors PGS) dont la fin dépasse zéro : à zéro, durée raccourcie."""
@@ -216,11 +214,11 @@ class _Route:
         return [MatroskaMuxPacket(self.output_index, _at_zero(block, timestamp_ns + duration_ns), sequence)]
 
     def flush(self) -> list[MatroskaMuxPacket]:
-        """État PGS encore affiché à zéro (premier bloc au-delà de zéro, ou fin de piste) : jeux placés à zéro."""
-        carried, shown = self._carried, self._shown
-        self._carried, self._shown = [], False
-        if not shown:
-            return []
+        """État PGS à zéro (premier bloc au-delà de zéro, ou fin de piste) : jeux depuis le dernier jeu complet placés
+        à zéro, même écran vide (objets et palettes que les jeux suivants réutilisent), durées Matroska ramenées à
+        leur fin (une fin avant zéro efface l'image à zéro)."""
+        carried = self._carried
+        self._carried = []
         packets = []
         for sequence, block in carried:
             timestamp_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
@@ -359,12 +357,17 @@ class _SharedArtifactRead:
     def _detach(self, route: _Route) -> None:
         """La route lit désormais sa piste elle-même, à partir de son premier bloc non consommé."""
         start = route.queue[0][0] if route.queue else self._dispatched[route.track_number]
+        # Paquets repris à zéro (état d'un sous-titre) : leurs blocs précèdent le point de reprise, la lecture
+        # détachée ne les reproduirait pas.
+        route.carried_prefix = [packet for rank, packet, _size in route.queue if packet.source_sequence < rank]
         self._queued -= route.queued_bytes
         route.queue.clear()
         route.queued_bytes = 0
         route.own = self._own_stream(route, start)
 
     def _own_stream(self, route: _Route, start: int) -> Iterator[MatroskaMuxPacket]:
+        prefix, route.carried_prefix = route.carried_prefix, []
+        yield from prefix
         reader = self._reopen() if self._reopen is not None else self._reader
         blocks = reader.blocks(track_numbers={route.track_number}, first_lace_only=True)
         try:

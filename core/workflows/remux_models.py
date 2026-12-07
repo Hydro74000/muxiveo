@@ -111,6 +111,9 @@ class TrackEntry:
     file_title: str | None = field(default=None, repr=False)
     bluray_dolby_vision: BluRayDolbyVision | None = field(default=None, repr=False)
     bluray_base_only: bool | None = None
+    #: PID MPEG-TS lu à l'inspection (``id`` de FFprobe) ; ``None`` hors transport MPEG-TS. Une playlist Blu-ray
+    #: préparée le confronte au flux du même index au lancement.
+    stream_pid: int | None = field(default=None, repr=False)
 
     @property
     def physical_language(self) -> str:
@@ -274,6 +277,9 @@ class SourceInput:
     has_chapters:            bool                   = False
     #: Identité stable de la source d'origine, conservée lors des matérialisations temporaires.
     origin_identity:         str                    = field(default="", repr=False)
+    #: Clé stable de flux par piste (index → clé), à la place de l'UID de l'artefact dans l'UID de sortie (pistes de
+    #: l'artefact P7 : index du flux dans la playlist, indépendant du rang écrit).
+    stream_keys:             dict[int, str]         = field(default_factory=dict, repr=False)
 
 
 # =============================================================================
@@ -411,7 +417,12 @@ def tracks_from_file_info(info: FileInfo, file_id: str = "") -> list[TrackEntry]
     def _flags_from_disp(raw: dict, stream_index: int) -> dict:
         disp = raw.get("disposition", {})
         enabled = enabled_by_index.get(int(stream_index), True)
+        try:
+            pid: int | None = int(str(raw.get("id")), 0) if raw.get("id") is not None else None
+        except ValueError:
+            pid = None
         return dict(
+            stream_pid            = pid,
             flag_enabled          = enabled,
             flag_default          = bool(disp.get("default",          0)),
             flag_forced           = bool(disp.get("forced",           0)),

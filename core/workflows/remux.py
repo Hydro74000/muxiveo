@@ -235,15 +235,22 @@ class RemuxWorkflow(QObject):
         )
 
     def validate(self, config: RemuxConfig, *, plan: MuxExecutionPlan | None = None) -> list[str]:
-        from core.workflows.remux_bluray_dovi import P7_NATIVE_MUX_REQUIRED, bluray_dovi_video_positions
+        from core.workflows.remux_bluray_dovi import (
+            P7_NATIVE_MUX_REQUIRED, bluray_dovi_video_positions, readable_projection,
+        )
 
         if plan is None:
             try:
                 plan = self.compile_plan(config)
             except RemuxError as exc:
                 return [str(exc)]  # mapping impossible à compiler (synchro physique) : diagnostic, pas d'exception
+        try:
+            # Codecs jugés comme l'exécution les lira (LPCM d'une playlist P7 en FLAC, D8) ; chemins inchangés.
+            checked = readable_projection(config)
+        except RemuxError as exc:
+            return [str(exc)]
         errors = _validate_remux_config(
-            config,
+            checked,
             track_order_parts=self._track_order_parts,
             dir_writable=self._is_dir_writable,
             plan=plan,
@@ -429,12 +436,11 @@ class RemuxWorkflow(QObject):
             raise RemuxError(str(exc)) from exc
         from core.bluray import disc_write_conflict
 
-        # Revérifiée sous la réservation (lien changé depuis la validation).
-        conflict = disc_write_conflict(config.output, [source.path for source in config.sources])
-        if conflict:
-            reservation.release()
-            raise RemuxError(conflict)
         try:
+            # Revérifiée sous la réservation (lien ou destination changés depuis la validation).
+            conflict = disc_write_conflict(config.output, [source.path for source in config.sources])
+            if conflict:
+                raise RemuxError(conflict)
             signals = backend.execute(config)
         except BaseException:
             reservation.release()

@@ -72,6 +72,9 @@ class PreparedPlaylist:
     #: source (format de :func:`core.bluray_p7.survey.iter_pes_payloads`).
     pgs_references: dict[int, Path]
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    #: Avance de l'artefact sur la lecture ``bluray:`` (ms) : premier contenu antérieur au départ du format. Les
+    #: pistes de l'artefact y sont ``advance_ms`` plus tard que dans la lecture de la playlist.
+    advance_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -551,7 +554,8 @@ def _prepare(
         path=p7, tracks={index: playlist_ranks[index] for index in retained},
         raw_base_track=1 if raw_base else None, signatures=signatures,
         readable=readable, origin_90k=final_origin, in_90k=clip.in_90k, out_90k=clip.out_90k,
-        pgs_references={index: planned.reference for index, planned in pgs_plans.items()}, warnings=tuple(warnings))
+        pgs_references={index: planned.reference for index, planned in pgs_plans.items()}, warnings=tuple(warnings),
+        advance_ms=PASS_LEAD_90K // 90 - shift_ms)
 
 
 def _flac_observer(verifier: FlacVerifier) -> Callable[[MatroskaBlock], None]:

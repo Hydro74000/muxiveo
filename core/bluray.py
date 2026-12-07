@@ -477,6 +477,56 @@ def disc_write_conflict(output: Path | str, sources) -> str | None:
             roots = {Path(os.path.abspath(tree)), tree.resolve()}
             if any(place == root or place.is_relative_to(root) for place in places for root in roots):
                 return f"{output} désigne un fichier du disque Blu-ray ({tree}) ; rien n'a été écrit."
+    if any(source is not None and is_bluray_playlist(source) for source in sources):
+        # Même disque vu par un autre chemin (montage réseau, autre point de montage) : structure de disque.
+        parts = [part.upper() for part in output.parent.parts]
+        structural = any(parts[index] == "BDMV" and parts[index + 1] in _DISC_DATA_FOLDERS
+                         for index in range(len(parts) - 1))
+        if structural or output.suffix.lower() in _DISC_DATA_SUFFIXES:
+            return f"{output} désigne un fichier de structure Blu-ray ; rien n'a été écrit."
+    for source in sources:
+        if source is None:
+            continue
+        for protected in playlist_disc_files(source):
+            reason = _protected_alias(protected, output)
+            if reason:
+                return reason
+    return None
+
+
+_DISC_DATA_FOLDERS = frozenset({"STREAM", "CLIPINF", "PLAYLIST", "BACKUP"})
+_DISC_DATA_SUFFIXES = frozenset({".m2ts", ".clpi", ".mpls", ".bdmv"})
+_ALIAS_EDGE = 64 * 1024
+
+
+def _protected_alias(protected: Path, output: Path) -> str | None:
+    """Fichier du disque lu par la playlist et destination : même fichier (chemin, lien, lien physique, montage
+    lié), ou destination existante de même taille et mêmes extrémités (64 Kio), alias plausible par un montage
+    réseau ; comparaison impossible → refus."""
+    from core.workflows.common.path_safety import same_filesystem_target
+
+    if not protected.exists():
+        return None
+    if same_filesystem_target(protected, output):
+        return f"{output} est un fichier lu sur le disque Blu-ray ({protected.name}) ; rien n'a été écrit."
+    if not output.exists():
+        return None
+    try:
+        if not output.is_file() or output.stat().st_size != protected.stat().st_size:
+            return None
+        with protected.open("rb") as left, output.open("rb") as right:
+            size = protected.stat().st_size
+            same = left.read(_ALIAS_EDGE) == right.read(_ALIAS_EDGE)
+            if same and size > _ALIAS_EDGE:
+                left.seek(max(0, size - _ALIAS_EDGE))
+                right.seek(max(0, size - _ALIAS_EDGE))
+                same = left.read(_ALIAS_EDGE) == right.read(_ALIAS_EDGE)
+    except OSError:
+        return (f"{output} : comparaison impossible avec {protected.name} du disque Blu-ray ; choisir un autre nom. "
+                "Rien n'a été écrit.")
+    if same:
+        return (f"{output} peut-être identique à {protected.name} du disque Blu-ray ; choisir un autre nom. "
+                "Rien n'a été écrit.")
     return None
 
 

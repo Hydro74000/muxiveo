@@ -68,7 +68,7 @@ def _prepared(monkeypatch, artifact, *, tracks, raw_base_track=None, codecs=None
 
     def prepare(source, pair, work_dir, **kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(path=artifact, tracks=tracks, raw_base_track=raw_base_track, readable={})
+        return SimpleNamespace(path=artifact, tracks=tracks, raw_base_track=raw_base_track, readable={}, advance_ms=0)
 
     monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(**(codecs or {})))
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", prepare)
@@ -106,6 +106,8 @@ def test_remux_reads_every_playlist_line_from_the_single_pass_artifact(tmp_path,
                                   (0, 3, subtitle.entry_id), (0, 1, raw.entry_id)]
     by_id = {track.entry_id: track for track in playlist.tracks}
     assert unused.entry_id not in by_id and by_id[audio.entry_id].time_shift_ms == 40  # réglages conservés
+    # UID de sortie dérivés du flux de la playlist, pas du rang dans l'artefact.
+    assert playlist.stream_keys == {0: "bluray:p7", 1: "bluray:bl", 2: "bluray:2", 3: "bluray:6"}
     assert all(track.bluray_dolby_vision is None for track in playlist.tracks)
     assert remux_bluray_dovi.bluray_dovi_video_positions(result) == ()
     base.bluray_base_only = alternate.bluray_base_only = True
@@ -126,7 +128,7 @@ def test_two_occurrences_of_a_playlist_share_one_pass_and_keep_their_settings(tm
     monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(f2="pcm_bluray"))
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", lambda *_a, **kwargs: calls.append(kwargs) or
                         SimpleNamespace(path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None,
-                                        readable={2: SimpleNamespace(codec="flac")}))
+                                        readable={2: SimpleNamespace(codec="flac")}, advance_ms=0))
     result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
     assert len(calls) == 1 and calls[0]["retained"] == (2,)
     copied, variant = result.sources[0].tracks[1], result.sources[1].tracks[0]
@@ -152,7 +154,7 @@ def test_playlist_and_its_backup_copy_are_one_title_prepared_once(tmp_path, monk
     calls = []
     monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(f2="ac3"))
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", lambda *_a, **kwargs: calls.append(kwargs) or
-                        SimpleNamespace(path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None, readable={}))
+                        SimpleNamespace(path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None, readable={}, advance_ms=0))
     assert remux_bluray_dovi.playlist_key(playlist) == remux_bluray_dovi.playlist_key(backup)
     result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
     assert len(calls) == 1 and calls[0]["retained"] == (2,)
@@ -177,12 +179,20 @@ def test_physical_sync_of_a_playlist_lpcm_is_judged_on_its_flac_reading(tmp_path
     assert (planned.codec, planned.mkv_tid) == ("FLAC", 1)
     plan = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").compile_plan(config)
     assert plan is not None
+    # Calibration à deux segments, muxage natif : validation jugée sur le FLAC lu, comme l'exécution.
+    lpcm.sync_calibration = {"segments": [{"start_ms": 0, "shift_ms": 50.0}, {"start_ms": 60000, "shift_ms": 90.0}],
+                             "confidence": 1.0}
+    config.mux_backend = "native"
+    errors = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(config)
+    assert not [error for error in errors if "codec" in error.lower()], errors
 
 
 @pytest.mark.parametrize("inventory,message", [
     (lambda: {**_inventory(f2="ac3"), 4: SimpleNamespace(signature=(0x1016, None, "hevc"))}, "vidéo Dolby Vision"),
     (lambda: _inventory(f2="truehd"), "flux 2 : AC3 inspecté"),
     (lambda: {index: entry for index, entry in _inventory(f2="ac3").items() if index != 2}, "flux 2 absent"),
+    (lambda: {**_inventory(f2="ac3"), 2: SimpleNamespace(signature=())}, "flux 2 absent"),
+    (lambda: {**_inventory(f2="ac3"), 2: SimpleNamespace(signature=(0x1105, None, "ac3"))}, "PID 0x1102 inspecté"),
 ])
 def test_playlist_changed_since_its_inspection_is_refused_before_the_pass(tmp_path, monkeypatch, inventory, message):
     """Index inspectés qui désignent d'autres flux au lancement (couche Dolby Vision, codec, flux disparu) : refus
@@ -193,7 +203,7 @@ def test_playlist_changed_since_its_inspection_is_refused_before_the_pass(tmp_pa
     source = tmp_path / "00800.mpls"
     source.touch()
     video = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
-    audio = TrackEntry(2, "audio", "AC3", "", "", "", orig_codec="AC3")
+    audio = TrackEntry(2, "audio", "AC3", "", "", "", orig_codec="AC3", stream_pid=0x1102)
     config = RemuxConfig([SourceInput(source, 0, [video, audio])], tmp_path / "out.mkv",
                          [(0, 0, video.entry_id), (0, 2, audio.entry_id)])
     prepare = Mock()
@@ -202,6 +212,32 @@ def test_playlist_changed_since_its_inspection_is_refused_before_the_pass(tmp_pa
     with pytest.raises(RemuxError, match="modifiée depuis son inspection") as raised:
         remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
     assert message in str(raised.value) and not prepare.called
+
+
+def test_artifact_ahead_of_the_playlist_reading_keeps_every_track_in_place(tmp_path, monkeypatch):
+    """Artefact en avance de 12 ms sur la lecture de la playlist : les autres sources suivent (décalage et calibration
+    + 12 ms), la calibration d'une piste de l'artefact est translatée côté donneur (segments + 12 ms, même écart)."""
+    from core.bluray_p7 import prepare as prepare_module
+
+    source = tmp_path / "00800.mpls"
+    source.touch()
+    cuts = {"segments": [{"start_ms": 0, "shift_ms": 40.0}, {"start_ms": 60000, "shift_ms": 90.0}], "confidence": 1.0}
+    video = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
+    audio = TrackEntry(2, "audio", "AC3", "", "", "", time_shift_ms=40, sync_calibration=cuts)
+    donor = TrackEntry(0, "audio", "AAC", "", "", "", time_shift_ms=5)
+    config = RemuxConfig([SourceInput(source, 0, [video, audio]), SourceInput(tmp_path / "donneur.mkv", 1, [donor])],
+                         tmp_path / "out.mkv", [(0, 0, video.entry_id), (0, 2, audio.entry_id), (1, 0, donor.entry_id)],
+                         sync_calibrations={"1": {"segments": [{"start_ms": 0, "shift_ms": 100.0}], "confidence": 1.0}})
+    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(f2="ac3"))
+    monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", lambda *_a, **_k: SimpleNamespace(
+        path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None, readable={}, advance_ms=12))
+    result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
+    moved_video, moved_audio = result.sources[0].tracks
+    assert (moved_video.time_shift_ms, moved_audio.time_shift_ms, result.sources[1].tracks[0].time_shift_ms) == (0, 40, 17)
+    assert [(segment["start_ms"], segment["shift_ms"]) for segment in moved_audio.sync_calibration["segments"]] == [
+        (0.0, 40.0), (60012.0, 90.0)]
+    assert result.sync_calibrations["1"]["segments"][0]["shift_ms"] == 112.0
+    assert config.sync_calibrations["1"]["segments"][0]["shift_ms"] == 100.0  # configuration d'entrée intacte
 
 
 def test_remux_refuses_an_extra_playlist_video_and_reports_preparation_refusals(tmp_path, monkeypatch):

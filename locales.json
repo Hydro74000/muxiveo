@@ -12438,5 +12438,37 @@
   "Espace de travail juste pour préparer la vidéo Dolby Vision : environ {needed} Gio nécessaires, {free} Gio libres.": {
     "fra": "Espace de travail juste pour préparer la vidéo Dolby Vision : environ {needed} Gio nécessaires, {free} Gio libres.",
     "eng": "Working space is tight for preparing the Dolby Vision video: about {needed} GiB needed, {free} GiB free."
+  },
+  "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la (flux {index} : PID {pid} inspecté).": {
+    "fra": "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la (flux {index} : PID {pid} inspecté).",
+    "eng": "Blu-ray playlist changed since it was inspected; reload it (stream {index}: PID {pid} inspected)."
+  },
+  "{output} désigne un fichier du disque Blu-ray ({tree}) ; rien n'a été écrit.": {
+    "fra": "{output} désigne un fichier du disque Blu-ray ({tree}) ; rien n'a été écrit.",
+    "eng": "{output} points to a file of the Blu-ray disc ({tree}); nothing was written."
+  },
+  "{output} désigne un fichier de structure Blu-ray ; rien n'a été écrit.": {
+    "fra": "{output} désigne un fichier de structure Blu-ray ; rien n'a été écrit.",
+    "eng": "{output} points to a Blu-ray structure file; nothing was written."
+  },
+  "{output} est un fichier lu sur le disque Blu-ray ({name}) ; rien n'a été écrit.": {
+    "fra": "{output} est un fichier lu sur le disque Blu-ray ({name}) ; rien n'a été écrit.",
+    "eng": "{output} is a file read from the Blu-ray disc ({name}); nothing was written."
+  },
+  "{output} : comparaison impossible avec {name} du disque Blu-ray ; choisir un autre nom. Rien n'a été écrit.": {
+    "fra": "{output} : comparaison impossible avec {name} du disque Blu-ray ; choisir un autre nom. Rien n'a été écrit.",
+    "eng": "{output}: cannot be compared with {name} of the Blu-ray disc; choose another name. Nothing was written."
+  },
+  "{output} peut-être identique à {name} du disque Blu-ray ; choisir un autre nom. Rien n'a été écrit.": {
+    "fra": "{output} peut-être identique à {name} du disque Blu-ray ; choisir un autre nom. Rien n'a été écrit.",
+    "eng": "{output} may be identical to {name} of the Blu-ray disc; choose another name. Nothing was written."
+  },
+  "Origine de la vidéo Dolby Vision avancée de {ms} ms sur la lecture de la playlist ({name}).": {
+    "fra": "Origine de la vidéo Dolby Vision avancée de {ms} ms sur la lecture de la playlist ({name}).",
+    "eng": "Dolby Vision video origin moved {ms} ms ahead of the playlist reading ({name})."
+  },
+  "Synchronisation physique : sous-titre image décalé de {shift} ms par l'assemblage.": {
+    "fra": "Synchronisation physique : sous-titre image décalé de {shift} ms par l'assemblage.",
+    "eng": "Physical sync: image subtitle shifted by {shift} ms at assembly."
   }
 }

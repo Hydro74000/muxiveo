@@ -131,10 +131,14 @@ def _origin_fold(calibration: SyncCalibration, origin_ms: float) -> float:
     return min(float(origin_ms), max(0.0, -earliest))
 
 
+_TEXT_SUBTITLE_CODECS = frozenset({"ass", "ssa", "subrip", "srt", "webvtt", "mov_text", "text"})
+
+
 def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, float] | None = None,
                          sample_rates: Mapping[tuple[Path, int], int] | None = None,
                          restore_origins: Mapping[Path, Mapping[str, float]] | None = None,
-                         restored: dict[Path, int] | None = None):
+                         restored: dict[Path, int] | None = None,
+                         kept_offsets: dict[tuple[int, str], int] | None = None):
     """Décrit chaque piste transformée ; le même contrat sert à la preview.
 
     ``sample_rates`` : débits des pistes audio (source, index), connus après la sonde du lancement.
@@ -142,6 +146,8 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
     piste préparée (assemblage natif) : sous-titre, intégrée au recalage avant l'écrêtage à zéro ;
     audio, intégrée pour la part qui serait coupée, le reste noté dans ``restored`` (sortie → ms,
     décalage d'assemblage).
+    ``kept_offsets`` : sous-titres image à décalage constant (explicite ou hérité en miroir), laissés en décalage
+    d'assemblage ((source, ligne) → ms) : aucune transformation n'est nécessaire, l'assemblage les place.
     """
     result: list[tuple[Any, Path, list[str], SyncCalibration]] = []
     root = Path(root)
@@ -173,6 +179,11 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
         if track.track_type == "subtitle" and config.sync_subtitles == "none" and not (track.time_shift_ms or calibrated):
             continue
         calibration = SyncCalibration.linear(mirror_offset) if mirror_offset else track_calibration(config, mapped)
+        if (track.track_type == "subtitle" and track.codec.casefold() not in _TEXT_SUBTITLE_CODECS
+                and len(calibration.segments) == 1 and calibration.active_cadence is None):
+            if kept_offsets is not None:
+                kept_offsets[(mapped.source_file_index, track.entry_id)] = round(calibration.segments[0].shift_ms)
+            continue
         # Copie décidée sur le recalage demandé : la part d'origine intégrée ne la rend jamais possible
         # (la copie remettrait le premier paquet à zéro, retard propre de la piste perdu) ; jamais
         # pour une variante réencodée.
@@ -294,9 +305,10 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
                 "subtitle": (timestamp_seconds(fmt.get("start_time")) if isinstance(fmt, dict) else 0.0) * 1000,
             }
     restored: dict[Path, int] = {}
+    kept: dict[tuple[int, str], int] = {}
     for mapped, output, command, calibration in preparation_commands(
             config, root, ffmpeg, source_origins=origins, sample_rates=sample_rates,
-            restore_origins=restore_origins, restored=restored):
+            restore_origins=restore_origins, restored=restored, kept_offsets=kept):
         if log is not None:
             track = mapped.track
             # Recalage affiché tel que demandé (sans la part d'origine intégrée).
@@ -351,5 +363,14 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
         for index, item in enumerate(order):
             if item[0] == mapped.source_file_index and item[1] == mapped.stream_index and (len(item) < 3 or item[2] == track.entry_id):
                 order[index] = (source_index, 0, track.entry_id)
+    if kept:
+        if log is not None:
+            for (_index, _entry), shift in kept.items():
+                log("INFO", f"Synchronisation physique : sous-titre image décalé de {shift:+d} ms par l'assemblage.")
+        sources = [replace(source, tracks=[
+            replace(track, time_shift_ms=kept[(source.file_index, track.entry_id)], sync_calibration=None,
+                    sync_rewrite_mode=SYNC_REWRITE_MODE_OFFSET)
+            if (source.file_index, track.entry_id) in kept else track
+            for track in source.tracks]) for source in sources]
     return replace(config, sources=sources, track_order=order, sync_mode="container", sync_calibrations={},
                    input_timestamp_offsets=timestamp_offsets)

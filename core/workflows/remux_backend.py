@@ -431,10 +431,12 @@ def build_native_plan(
         from core.matroska.assembly import assembly_output_contract
         output_contract = assembly_output_contract(assembly)
     assembly = replace(assembly, expected_output_contract=output_contract)
+    keys = {(Path(source.path), int(index)): key for source in config.sources
+            for index, key in source.stream_keys.items()}
     if streams is None:
-        return compile_assembly_plan(assembly)
+        return compile_assembly_plan(assembly, stream_keys=keys or None)
     return compile_assembly_plan(assembly, readers=streams.readers, reopen=streams.reopen,
-                                 stream_keys=streams.stream_keys)
+                                 stream_keys={**streams.stream_keys, **keys})
 
 
 def run_native_remux(

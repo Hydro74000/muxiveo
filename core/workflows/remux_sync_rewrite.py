@@ -166,6 +166,7 @@ def materialize_sync_rewrites(
     first_input_idx: int,
     cancel_cb: Callable[[], bool] | None = None,
     allow_empty_subtitles: bool = False,
+    native: bool = False,
 ) -> list[MaterializedRewrite]:
     """Décision définitive (sonde) et artefacts, sur les références d'origine des pistes.
 
@@ -196,6 +197,7 @@ def materialize_sync_rewrites(
                 cancel_cb=cancel_cb,
                 calibration=intent.calibration,
                 crossfade_ms=config.crossfade_ms,
+                native=native,
             )
         except EmptySubtitleRewrite:
             if not allow_empty_subtitles or track.track_type != "subtitle":
@@ -371,7 +373,7 @@ def prepare_native_sync_rewrites(
         return config, []
     materialized = materialize_sync_rewrites(
         config, intents, service=service, tmp_dir=tmp_dir, first_input_idx=0,
-        cancel_cb=cancel_cb, allow_empty_subtitles=True,
+        cancel_cb=cancel_cb, allow_empty_subtitles=True, native=True,
     )
     if not materialized:
         return config, []

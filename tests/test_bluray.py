@@ -1103,3 +1103,47 @@ def test_remux_never_writes_into_the_disc_tree_even_when_forced(tmp_path: Path) 
     with pytest.raises(RemuxError, match="disque Blu-ray"):
         workflow.run(config, existing=ExistingPolicy("allow"))
     assert not output.exists()
+
+
+def test_disc_guard_refuses_aliases_of_the_files_read_by_the_playlist(tmp_path: Path) -> None:
+    """Fichiers lus par la playlist protégés hors de l'arborescence : lien physique, copie vue par un autre montage
+    (même taille, mêmes extrémités), structure de disque par un autre chemin ; un fichier sans rapport passe."""
+    import os
+
+    from core.bluray import disc_write_conflict
+
+    root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
+    clip = root / "BDMV" / "STREAM" / "00001.m2ts"
+    clip.write_bytes(bytes(range(256)) * 600)
+    outside = tmp_path / "out"
+    outside.mkdir()
+    hard = outside / "lien.mkv"
+    os.link(clip, hard)
+    assert "lu sur le disque" in (disc_write_conflict(hard, [playlist]) or "")
+    copy = outside / "copie.mkv"
+    copy.write_bytes(clip.read_bytes())
+    assert "peut-être identique" in (disc_write_conflict(copy, [playlist]) or "")
+    mounted = tmp_path / "smb" / "Disque" / "BDMV" / "STREAM" / "film.mkv"
+    assert "structure Blu-ray" in (disc_write_conflict(mounted, [playlist]) or "")
+    other = outside / "autre.mkv"
+    other.write_bytes(bytes(len(clip.read_bytes())))
+    assert disc_write_conflict(other, [playlist]) is None
+    assert disc_write_conflict(outside / "neuf.mkv", [playlist]) is None
+    assert disc_write_conflict(mounted, [tmp_path / "film.mkv"]) is None  # aucune playlist : garde sans objet
+
+
+def test_listen_command_restores_the_playlist_origin_of_a_late_track(tmp_path: Path) -> None:
+    """Écoute recalée d'une piste qui démarre 0,5 s après la playlist : ``-itsoffset`` rend l'origine de la
+    playlist (décodage depuis le début), rien quand l'extrait commence après le départ de la piste."""
+    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import _aligned_listen_command
+
+    calibration = SyncCalibration((SyncSegment(0, 300),))
+    full = _aligned_listen_command("ffmpeg", ["-i", "bluray:x"], 2, calibration, 0.2, 80, tmp_path / "a.wav",
+                                   excerpt=False, lead_s=0.5)
+    assert full[full.index("-itsoffset") + 1] == "0.500000" and full.index("-itsoffset") < full.index("-i")
+    late = _aligned_listen_command("ffmpeg", ["-i", "bluray:x"], 2, calibration, 600.0, 80, tmp_path / "b.wav",
+                                   lead_s=0.5)
+    assert "-ss" in late and "-itsoffset" not in late
+    assert "-itsoffset" not in _aligned_listen_command("ffmpeg", ["-i", "f.mkv"], 2, calibration, 0.2, 80,
+                                                       tmp_path / "c.wav", excerpt=False)

@@ -75,6 +75,8 @@ class PlaylistArtifact:
     raw_base_rank: int | None
     #: Flux convertis à la passe (LPCM → FLAC, D8) : index démultiplexé → codec lisible.
     readable: dict[int, str] = field(default_factory=dict)
+    #: Avance de l'artefact sur la lecture de la playlist (ms, ``PreparedPlaylist.advance_ms``).
+    advance_ms: int = 0
 
 
 PlaylistKey = tuple[Path, int] | Path
@@ -138,18 +140,23 @@ def substitute(config: RemuxConfig,
             continue
         plan, artifact = found
         tracks: list[TrackEntry] = []
+        keys: dict[int, str] = {}
         for track in source.tracks:
             rank = _rank(track, plan, artifact)
             if rank is None:
                 continue  # flux non retenu : absent de l'artefact
+            # UID de sortie dérivé du flux de la playlist (index démultiplexé), jamais du rang dans l'artefact.
+            keys[rank] = ("bluray:bl" if track.bluray_base_only else "bluray:p7") if rank in (0, artifact.raw_base_rank) \
+                and track.track_type == "video" else f"bluray:{track.mkv_tid}"
             renumbered[(source.file_index, track.entry_id)] = rank
             first_rank.setdefault((source.file_index, track.mkv_tid), rank)
             tracks.append(_readable(replace(track, mkv_tid=rank, bluray_dolby_vision=None, bluray_base_only=None),
                                     artifact.readable.get(track.mkv_tid)))
         sources.append(replace(
-            source, path=artifact.path, tracks=tracks, has_chapters=False, copy_tags=False,
+            source, path=artifact.path, tracks=tracks, has_chapters=False, copy_tags=False, stream_keys=keys,
             origin_identity=source.origin_identity or deterministic_source_identity(Path(source.path)),
         ))
+    sources, calibrations = _realigned(config, sources, artifacts)
     order = []
     for item in config.track_order:
         file_index, mkv_tid, entry_id = track_order_parts(item)
@@ -161,7 +168,48 @@ def substitute(config: RemuxConfig,
         if rank is None:
             raise RemuxError(f"Piste {mkv_tid} de la playlist absente de l'artefact Dolby Vision.")
         order.append((file_index, rank, entry_id) if entry_id else (file_index, rank))
-    return replace(config, sources=sources, track_order=order)
+    return replace(config, sources=sources, track_order=order, sync_calibrations=calibrations)
+
+
+def translated_calibration(payload: dict, donor_ms: int, output_ms: int) -> dict:
+    """Calibration (donneur → sortie) dont la chronologie du donneur avance de ``donor_ms`` et celle de la sortie de
+    ``output_ms`` : ``o = d × r + s`` donne ``s' = s + output − donor × r``, débuts de segment + ``donor``."""
+    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+
+    calibration = SyncCalibration.from_dict(payload)
+    ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
+    segments = tuple(SyncSegment(segment.start_ms + donor_ms if index else 0.0,
+                                 segment.shift_ms + output_ms - donor_ms * ratio)
+                     for index, segment in enumerate(calibration.segments))
+    return replace(calibration, segments=segments).to_dict()
+
+
+def _realigned(config: RemuxConfig, sources: list[SourceInput],
+               artifacts: dict[PlaylistKey, tuple[PlaylistPlan, PlaylistArtifact]],
+               ) -> tuple[list[SourceInput], dict]:
+    """Artefact en avance sur la lecture de sa playlist (premier contenu antérieur au départ du format, au plus une
+    demi-image) : toute la sortie suit, pour que chaque piste garde la place vue sur la playlist — décalages et
+    calibrations des autres sources, et calibrations des pistes de l'artefact (donneur translaté)."""
+    advances = {key: artifact.advance_ms for key, (_plan, artifact) in artifacts.items()}
+    total = max(advances.values(), default=0)
+    if total <= 0:
+        return sources, config.sync_calibrations
+    own = {source.file_index: advances.get(playlist_key(source.path), 0) for source in config.sources}
+
+    def track_payload(track: TrackEntry, donor: int) -> TrackEntry:
+        moved = replace(track, time_shift_ms=int(track.time_shift_ms or 0) + total - donor)
+        if track.sync_calibration is not None:
+            moved = replace(moved, sync_calibration=translated_calibration(track.sync_calibration, donor, total))
+        return moved
+
+    realigned = [replace(source, tracks=[track_payload(track, own.get(source.file_index, 0))
+                                         for track in source.tracks]) for source in sources]
+    calibrations = {
+        key: translated_calibration(payload, own.get(int(key), 0) if str(key).isdigit() else 0, total)
+        if payload else payload
+        for key, payload in config.sync_calibrations.items()
+    }
+    return realigned, calibrations
 
 
 def _readable(track: TrackEntry, codec: str | None) -> TrackEntry:
@@ -211,26 +259,29 @@ def planned_remux_bluray_dovi(config: RemuxConfig) -> RemuxConfig:
 
 
 def _check_inspected(config: RemuxConfig, plan: PlaylistPlan, inventory: dict) -> None:
-    """Lignes inspectées face à l'inventaire du lancement : PID des couches Dolby Vision, codec de chaque flux retenu
-    (une playlist modifiée depuis l'inspection désignerait d'autres flux sous les mêmes index)."""
+    """Lignes inspectées face à l'inventaire du lancement : PID des couches Dolby Vision, PID et codec de chaque flux
+    retenu par une ligne de sortie (une playlist modifiée depuis l'inspection désignerait d'autres flux sous les
+    mêmes index)."""
     def signature(index: int) -> tuple:
         entry = inventory.get(index)
-        if entry is None:
+        found = tuple(entry.signature) if entry is not None else ()
+        if len(found) < 3:
             raise RemuxError(f"{_CHANGED} (flux {index} absent).")
-        return tuple(entry.signature)
+        return found
 
     for index, pid in ((plan.pair.base_index, plan.pair.base_pid), (plan.pair.enhancement_index, plan.pair.enhancement_pid)):
         if signature(index)[0] != pid:
             raise RemuxError(f"{_CHANGED} (vidéo Dolby Vision, flux {index}).")
     key = playlist_key(plan.source)
-    for source in config.sources:
-        if playlist_key(source.path) != key:
+    for item in resolve_mapped_tracks(config):
+        track = item.track
+        if playlist_key(item.source_path) != key or track.track_type not in ("audio", "subtitle"):
             continue
-        for track in source.tracks:
-            if track.mkv_tid not in plan.retained or not track.orig_codec:
-                continue
-            if str(signature(track.mkv_tid)[2] or "").upper() != track.orig_codec.upper():
-                raise RemuxError(f"{_CHANGED} (flux {track.mkv_tid} : {track.orig_codec} inspecté).")
+        found = signature(int(item.stream_index))
+        if track.stream_pid is not None and found[0] != track.stream_pid:
+            raise RemuxError(f"{_CHANGED} (flux {item.stream_index} : PID {track.stream_pid:#x} inspecté).")
+        if track.orig_codec and str(found[2] or "").upper() != track.orig_codec.upper():
+            raise RemuxError(f"{_CHANGED} (flux {item.stream_index} : {track.orig_codec} inspecté).")
 
 
 _CHANGED = "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la"
@@ -263,5 +314,5 @@ def prepare_remux_bluray_dovi(
             raise RemuxError(f"Préparation Dolby Vision de {plan.source.name} impossible : {exc}") from exc
         artifacts[playlist_key(plan.source)] = (plan, PlaylistArtifact(
             prepared.path, dict(prepared.tracks), prepared.raw_base_track,
-            {index: codec.codec for index, codec in prepared.readable.items()}))
+            {index: codec.codec for index, codec in prepared.readable.items()}, prepared.advance_ms))
     return substitute(config, artifacts)

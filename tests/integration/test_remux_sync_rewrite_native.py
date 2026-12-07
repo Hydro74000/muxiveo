@@ -372,7 +372,8 @@ def test_delayed_dts_advanced_keeps_its_own_delay(tmp_path: Path, backend: str) 
         track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
         mux_backend=backend, work_dir=tmp_path / "work")), timeout=180.0)
     assert state["failed"] is None, state["failed"]
-    assert any("démarre après le début de sa source" in message for message in logs)
+    expected = "assemblage natif d'un Matroska" if backend == "native" else "démarre après le début de sa source"
+    assert any(expected in message for message in logs)
     starts = {stream["codec_type"]: float(stream["start_time"]) for stream in json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "json", str(output)],
         check=True, capture_output=True, text=True).stdout)["streams"]}
@@ -381,9 +382,9 @@ def test_delayed_dts_advanced_keeps_its_own_delay(tmp_path: Path, backend: str) 
 
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])
 def test_dts_of_a_source_starting_late_advanced_keeps_its_content(tmp_path: Path, backend: str) -> None:
-    """Source entière (vidéo et DTS) à +500 ms, DTS avancé de 200 ms : coupe commune aux deux backends (FFmpeg
-    recale la source à 0, le recul ne peut y tenir), contenu avancé de 200 ms face à la vidéo, rien d'autre perdu.
-    Hors P7 : un artefact P7 commence toujours à 0 (piste la plus précoce), la coupe y est la seule possible."""
+    """Source entière (vidéo et DTS) à +500 ms, DTS avancé de 200 ms. Natif : horodatages du Matroska gardés,
+    décalage simple (DTS 200 ms avant la vidéo, rien perdu). FFmpeg : source recalée à 0, le recul n'y tient pas,
+    coupe de 200 ms (DTS avec la vidéo, contenu avancé de 200 ms)."""
     base = tmp_path / "base.mkv"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-f", "lavfi", "-i",
             "sine=frequency=440:sample_rate=48000:duration=3", "-map", "0:v", "-map", "1:a", "-c:v", "ffv1",
@@ -409,24 +410,28 @@ def test_dts_of_a_source_starting_late_advanced_keeps_its_content(tmp_path: Path
     starts = {stream["codec_type"]: float(stream["start_time"]) for stream in json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "json", str(output)],
         check=True, capture_output=True, text=True).stdout)["streams"]}
-    assert abs(starts["audio"] - starts["video"]) < 0.002
     frame_s = 512 / 48000
-    assert audio_packets(source) - audio_packets(output) == round(0.2 / frame_s)
+    if backend == "native":
+        assert abs(starts["audio"] - starts["video"] + 0.2) < 0.002
+        assert audio_packets(output) == audio_packets(source)
+    else:
+        assert abs(starts["audio"] - starts["video"]) < 0.002
+        assert audio_packets(source) - audio_packets(output) == round(0.2 / frame_s)
 
 
 def test_rewritten_track_of_a_second_occurrence_keeps_the_shared_file_origin(tmp_path: Path) -> None:
-    """Même MKV (départ +500 ms) en deux occurrences : vidéo directe par la première, DTS réécrit (avancé de 200 ms)
-    par la seconde. Le MKV garde ses PTS (route directe de la première) : la piste réécrite s'y place, comme si
-    une seule occurrence portait les deux pistes."""
+    """Même MKV (départ +500 ms) en deux occurrences : vidéo directe par la première, AC-3 réécrit (retard de 200 ms
+    réencodé, silence en tête) par la seconde. Le MKV garde ses PTS (route directe de la première) : la piste réécrite
+    part avec la vidéo, comme si une seule occurrence portait les deux pistes (sans le correctif : à 0)."""
     base = tmp_path / "base.mkv"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-f", "lavfi", "-i",
             "sine=frequency=440:sample_rate=48000:duration=3", "-map", "0:v", "-map", "1:a", "-c:v", "ffv1",
-            "-c:a", "dca", "-strict", "-2", "-ac", "2", str(base))
+            "-c:a", "ac3", "-ac", "2", str(base))
     source = tmp_path / "shared.mkv"
     _ffmpeg("-itsoffset", "0.5", "-i", str(base), "-map", "0", "-c", "copy", str(source))
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="shared")
     video = [track for track in tracks if track.track_type == "video"]
-    audio = [replace(track, time_shift_ms=-200) for track in tracks if track.track_type == "audio"]
+    audio = [replace(track, time_shift_ms=200) for track in tracks if track.track_type == "audio"]
     output = tmp_path / "shared_native.mkv"
     workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True,
                              sync_advanced_audio_rewrite_enabled=True)
@@ -495,31 +500,55 @@ def _shown(path: Path, times_ms: tuple[int, ...]) -> list[bool]:
     return shown
 
 
-@pytest.mark.parametrize("prepared", [False, True])
-def test_native_negative_delay_keeps_a_pgs_display_that_overlaps_zero(tmp_path: Path, prepared: bool) -> None:
-    """PGS affiché de 600 à 1 200 ms (jeu de préparation sans changement à 700 ms), décalé de −800 ms : visible de 0
-    à 400 ms (état à zéro repris depuis le début d'époque), plus rien ensuite (D2)."""
-    from tests._bluray_ts import end, erase, pcs, subtitle, wds
-
-    sets = [(600, subtitle(1))]
-    if prepared:
-        sets.append((700, [pcs([(0, 0, False, 100, 900)], state=0), wds([(0, 100, 900, 4, 2)]), end()]))
-    sets.append((1200, erase()))
+def _pgs_remux(tmp_path: Path, sets: list[tuple[int, list[bytes]]], shift_ms: int,
+               sync_mode: str = "container") -> tuple[Path, Path]:
     sup = tmp_path / "in.sup"
     sup.write_bytes(_sup(sets))
     source = tmp_path / "pgs.mkv"
     _ffmpeg("-copyts", "-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-i", str(sup), "-map", "0:v", "-map", "1:s",
             "-c:v", "ffv1", "-c:s", "copy", str(source))
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="pgs")
-    tracks = [replace(track, time_shift_ms=-800) if track.track_type == "subtitle" else track for track in tracks]
+    tracks = [replace(track, time_shift_ms=shift_ms) if track.track_type == "subtitle" else track for track in tracks]
     output = tmp_path / "pgs_native.mkv"
     state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(RemuxConfig(
         sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
         track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
-        mux_backend="native", work_dir=tmp_path / "work")), timeout=180.0)
+        mux_backend="native", sync_mode=sync_mode, work_dir=tmp_path / "work")), timeout=180.0)
     assert state["failed"] is None, state["failed"]
+    return source, output
+
+
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_native_negative_delay_keeps_a_pgs_display_that_overlaps_zero(tmp_path: Path, monkeypatch, prepared: bool,
+                                                                      detached: bool) -> None:
+    """PGS affiché de 600 à 1 200 ms (jeu de préparation sans changement à 700 ms), décalé de −800 ms : visible de 0
+    à 400 ms (état à zéro repris depuis le début d'époque), plus rien ensuite (D2) ; aussi quand la route du
+    sous-titre quitte la lecture partagée (file au-delà du budget)."""
+    from core.matroska import assembly
+    from tests._bluray_ts import end, erase, pcs, subtitle, wds
+
+    if detached:
+        monkeypatch.setattr(assembly, "SHARED_READ_QUEUE_BYTES", 0)
+    sets = [(600, subtitle(1))]
+    if prepared:
+        sets.append((700, [pcs([(0, 0, False, 100, 900)], state=0), wds([(0, 100, 900, 4, 2)]), end()]))
+    sets.append((1200, erase()))
+    source, output = _pgs_remux(tmp_path, sets, -800)
     assert _shown(source, (200, 600, 800, 1199, 1200)) == [False, True, True, True, False]  # source telle que lue
     assert _shown(output, (0, 200, 399, 400, 800)) == [True, True, True, False, False]
+
+
+def test_native_negative_delay_keeps_pgs_resources_reused_after_a_blank_screen(tmp_path: Path) -> None:
+    """Composition à 500 ms, effacement à 700 ms, objet réaffiché à 1 000 ms sans être renvoyé, décalés de −800 ms :
+    écran vide à 0, objet affiché de 200 à 500 ms (ressources de l'époque reprises à zéro)."""
+    from tests._bluray_ts import end, erase, pcs, subtitle, wds
+
+    sets = [(500, subtitle(1)), (700, erase()),
+            (1000, [pcs([(0, 0, False, 100, 900)], state=0), wds([(0, 100, 900, 4, 2)]), end()]), (1300, erase())]
+    source, output = _pgs_remux(tmp_path, sets, -800)
+    assert _shown(source, (500, 700, 1000, 1300)) == [True, False, True, False]
+    assert _shown(output, (0, 199, 200, 499, 500)) == [False, False, True, True, False]
 
 
 def test_native_negative_delay_shortens_a_text_cue_that_overlaps_zero(tmp_path: Path) -> None:
@@ -542,3 +571,12 @@ def test_native_negative_delay_shortens_a_text_cue_that_overlaps_zero(tmp_path: 
         ["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries", "packet=pts_time,duration_time", "-of", "json",
          str(output)], check=True, capture_output=True, text=True).stdout)["packets"]
     assert [(float(cue["pts_time"]), float(cue["duration_time"])) for cue in cues] == [(0.0, 0.4), (0.7, 0.3)]
+
+
+def test_physical_sync_keeps_a_constant_pgs_delay_as_an_assembly_offset(tmp_path: Path) -> None:
+    """Synchro physique, PGS décalé de −800 ms (constant) : aucune transformation nécessaire, l'assemblage natif le
+    place (visible de 0 à 400 ms) au lieu d'un refus « bitmap non pris en charge »."""
+    from tests._bluray_ts import erase, subtitle
+
+    _source, output = _pgs_remux(tmp_path, [(600, subtitle(1)), (1200, erase())], -800, sync_mode="physical")
+    assert _shown(output, (0, 399, 400)) == [True, True, False]

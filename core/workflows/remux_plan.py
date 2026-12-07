@@ -397,7 +397,8 @@ def build_canonicalization_command(
         if codec_arg != "copy":
             command.extend([f"-c:s:{subtitle_index}", codec_arg])
         subtitle_index += 1
-    command.extend(matroska_output_args(ffmpeg_bin, target))
+    # bitexact : UID des pistes canonicalisées déterministes, l'UID de sortie en dérive.
+    command.extend(["-fflags", "+bitexact", *matroska_output_args(ffmpeg_bin, target)])
     command.append(str(target))
     return command
 

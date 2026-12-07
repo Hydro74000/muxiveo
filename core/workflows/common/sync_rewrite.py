@@ -238,6 +238,7 @@ def planned_rewrite_codec(
     )
 
 
+_MATROSKA_SUFFIXES = frozenset({".mkv", ".mka", ".mks", ".mk3d", ".webm"})
 #: Codecs réécrits par copie avec coupe (sans réencodage) : seulement pour avancer la piste.
 _COPY_TRIM_KINDS = frozenset({"eac3_joc", "dts", "dts_object", "truehd_object"})
 
@@ -572,7 +573,10 @@ class SyncRewriteService:
         cancel_cb: Callable[[], bool] | None = None,
         calibration: SyncCalibration | dict | None = None,
         crossfade_ms: int = 80,
+        native: bool = False,
     ) -> SyncRewritePreparedInput | None:
+        """``native`` : assemblage natif, qui garde les horodatages d'un Matroska et écarte lui-même les blocs passés
+        sous zéro (la copie avec coupe n'y sert jamais : décalage simple, exact)."""
         from core.workflows.sync_calibration import resolve_track_sync
         # Calibration multi-segments/cadence : seule une réécriture physique la respecte.
         offset_ms, calib = resolve_track_sync(calibration, int(offset_ms or 0), str(track_type or ""))
@@ -729,6 +733,12 @@ class SyncRewriteService:
                 return None
 
             kind = _advanced_audio_kind(source_codec_key, object_audio=object_audio)
+            if kind in _COPY_TRIM_KINDS and native and source.suffix.lower() in _MATROSKA_SUFFIXES:
+                self._log(
+                    "Sync réelle audio avancée écartée : assemblage natif d'un Matroska, décalage simple exact "
+                    f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index})."
+                )
+                return None
             if kind in _COPY_TRIM_KINDS and _starts_late(probe):
                 # La copie avec coupe repart à 0 : le retard propre de la piste dans sa source serait perdu
                 # (ex. piste décalée d'une playlist Blu-ray lue dans son artefact). Décalage simple, placement exact.

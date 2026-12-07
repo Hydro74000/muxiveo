@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 from core.bluray import analysis_input_args, analysis_title, require_bluray_opens
 from core.i18n import translate_text
 from core.subprocess_utils import subprocess_text_kwargs, subprocess_windows_no_window_kwargs
-from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
+from core.workflows.audio_sync import SYNC_AUDIO_ORIGIN_FILTER, AudioSyncReviewRequired, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner
 from core.workflows.cadence import CadenceMismatch, active_cadence
 from core.workflows.physical_sync import audio_filter
@@ -174,11 +174,12 @@ def _listen_excerpt(calibration: SyncCalibration, start_s: float,
 
 def _aligned_listen_command(ffmpeg: str, input_args: list[str], stream_index, calibration: SyncCalibration,
                             start_s: float, crossfade_ms: int, out_path: Path, *, excerpt: bool = True,
-                            sample_rate: int | None = None) -> list[str]:
+                            sample_rate: int | None = None, lead_s: float = 0.0) -> list[str]:
     """Commande de l'écoute recalée (15 s à ``start_s`` sur l'axe de sortie). ``excerpt`` : extrait lu par recherche
     en entrée quand c'est possible (``_listen_excerpt``), sinon décodage depuis le début. ``sample_rate`` : débit
-    réel de la piste (conversion ``asetrate`` arrondie comme la réécriture physique)."""
-    from core.workflows.common.sync_rewrite import SYNC_AUDIO_ORIGIN_FILTER
+    réel de la piste (conversion ``asetrate`` arrondie comme la réécriture physique). ``lead_s`` : retard de la piste
+    sur le départ d'une playlist Blu-ray (``AudioSyncScanner.playlist_lead_s``), que FFmpeg effacerait en recalant
+    l'origine sur la piste décodée seule."""
 
     plan = _listen_excerpt(calibration, start_s, sample_rate) if excerpt else None
     if plan is None:
@@ -186,7 +187,7 @@ def _aligned_listen_command(ffmpeg: str, input_args: list[str], stream_index, ca
         output_seek = max(0.0, start_s)
         # Origine du conteneur ramenée à 0 : le filtre d'origine comblerait sinon de silence tout ce qui précède le
         # départ de la source (M2TS à 600 s : extrait entièrement muet).
-        timeline = ["-copyts", "-start_at_zero"]
+        timeline = ["-copyts", "-start_at_zero", *(["-itsoffset", f"{lead_s:.6f}"] if lead_s > 0 else [])]
     else:
         graph = audio_filter(plan.calibration, crossfade_ms=crossfade_ms, sample_rate=sample_rate,
                              first_fade_in=plan.first_fade_in)
@@ -195,7 +196,8 @@ def _aligned_listen_command(ffmpeg: str, input_args: list[str], stream_index, ca
         output_seek = max(0.0, plan.output_seek)
         # Recherche en entrée, horodatages rebasés à son début (fin de titre UHD : 46 s en décodant depuis le début,
         # au-delà du délai).
-        timeline = ["-ss", f"{plan.input_seek:.3f}"]
+        shift = max(0.0, lead_s - plan.input_seek)
+        timeline = ["-ss", f"{plan.input_seek:.3f}", *(["-itsoffset", f"{shift:.6f}"] if shift > 0 else [])]
     graph = graph.replace("[0:a:0]", f"[0:{stream_index}]{SYNC_AUDIO_ORIGIN_FILTER},")
     return [ffmpeg, "-nostdin", "-v", "error", *timeline, *input_args, "-filter_complex", graph, "-map", "[out]",
             "-ss", f"{output_seek:.6f}", "-t", "15", "-ac", "2", "-c:a", "pcm_s16le", str(out_path)]
@@ -1830,6 +1832,9 @@ class SyncStudioDialog(QDialog):
                     # Pour les sous-titres, extraire l'audio de référence à écouter
                     audio_source = self.reference_source_path or self.target_source_path
                     audio_stream = self.reference_stream_index if (self.reference_entry and not self.reference_entry.is_subtitle) else "a:0"
+                    lead = scanner.playlist_lead_s(AudioSyncTrack(audio_source, audio_stream if audio_stream is not None
+                                                                  else "a:0"))
+                    shift = max(0.0, lead - max(0.0, start_s))
                     cmd = [
                         self.ffmpeg_bin,
                         "-nostdin",
@@ -1837,9 +1842,12 @@ class SyncStudioDialog(QDialog):
                         "error",
                         "-ss",
                         str(max(0.0, start_s)),
+                        *(["-itsoffset", f"{shift:.6f}"] if shift > 0 else []),
                         *analysis_input_args(audio_source),
                         "-map",
                         f"0:{audio_stream}?",
+                        "-af",
+                        SYNC_AUDIO_ORIGIN_FILTER,
                         "-t",
                         "15",
                         "-ac",
@@ -1857,6 +1865,8 @@ class SyncStudioDialog(QDialog):
                     cmd = _aligned_listen_command(
                         self.ffmpeg_bin, analysis_input_args(self.target_source_path), self.target_stream_index,
                         calibration, start_s, self.crossfade_ms, out_path, sample_rate=rate,
+                        lead_s=scanner.playlist_lead_s(AudioSyncTrack(self.target_source_path,
+                                                                      self.target_stream_index)),
                     )
                 res = scanner._run(cmd, timeout=30, **subprocess_text_kwargs())
                 if res.returncode != 0:

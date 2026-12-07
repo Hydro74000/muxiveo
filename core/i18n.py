@@ -177,7 +177,8 @@ def _compiled_pattern(template: str) -> re.Pattern[str] | None:
         seen.add(name)
         cursor = match.end()
     parts.append(re.escape(template[cursor:]))
-    return re.compile("^" + "".join(parts) + "$")
+    # DOTALL : un paramètre peut porter un détail sur plusieurs lignes (sortie d'outil).
+    return re.compile("^" + "".join(parts) + "$", re.DOTALL)
 
 
 @lru_cache(maxsize=1)

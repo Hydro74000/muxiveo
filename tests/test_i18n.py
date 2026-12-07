@@ -221,3 +221,14 @@ def test_catalog_patterns_are_compiled_once(monkeypatch) -> None:
     for _ in range(3):
         i18n.translate_text("Texte absent du catalogue 1234")
     assert calls == []
+
+
+def test_parameter_templates_prefer_the_most_specific_and_accept_multiline_details() -> None:
+    """Un gabarit fait surtout de paramètres ne masque pas un gabarit précis ; un détail sur plusieurs lignes (sortie
+    d'outil) se traduit aussi."""
+    from core.i18n import translate_text
+
+    assert translate_text("Playlist Blu-ray modifiée depuis son inspection ; rechargez-la (flux 2 : AC3 inspecté).",
+                          language="eng") == "Blu-ray playlist changed since it was inspected; reload it (stream 2: AC3 inspected)."
+    assert translate_text("Préparation Dolby Vision de a.mpls impossible : un\ndeux", language="eng") == \
+        "Dolby Vision preparation of a.mpls failed: un\ndeux"
