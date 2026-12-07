@@ -38,8 +38,6 @@ class EncodePlaylistArtifact:
     ranks: dict[int, int]
     raw_base_rank: int | None
     el_type: str | None = None
-    #: Départ de la vidéo P7 dans l'artefact (s), restauré après une étape vidéo seule.
-    video_start_s: float = 0.0
 
 
 def _videos(config: EncodeConfig) -> list[VideoEncodeSettings]:
@@ -89,7 +87,9 @@ def substitute(config: EncodeConfig,
             return settings
         plan, artifact = found
         if int(settings.stream_index or 0) != plan.pair.base_index:
-            return settings  # refusée par la validation (vidéo hors couple)
+            # EL physique ou autre vidéo du titre préparé : la P7 contient déjà l'EL (D6), aucune relecture du disque.
+            raise ValueError(f"Vidéo supplémentaire de {plan.source.name} retenue avec la P7 : non prise en charge ; "
+                             "retirez-la ou choisissez « Remux HDR10, base seule ».")
         if settings.bluray_base_only:
             if artifact.raw_base_rank is None:
                 raise ValueError(f"BL brute de {plan.source.name} absente de l'artefact Dolby Vision.")
@@ -98,7 +98,9 @@ def substitute(config: EncodeConfig,
         return dataclasses.replace(
             settings, source_path=artifact.path, stream_index=0,
             dovi_source_profile=f"p7_{el_type.lower()}" if el_type else settings.dovi_source_profile,
-            bluray_dovi_el_type=el_type, bluray_dovi_start_offset_s=artifact.video_start_s or None,
+            # Artefact Matroska ordinaire : ses paquets portent le départ de chaque piste, les règles génériques
+            # (départ d'un flux dans sa source) le restaurent après une étape vidéo seule.
+            bluray_dovi_el_type=el_type, bluray_dovi_start_offset_s=None,
         )
 
     def stream(path: Path, index: int) -> tuple[Path, int]:

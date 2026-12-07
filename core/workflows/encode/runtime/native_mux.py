@@ -580,6 +580,8 @@ def rewrite_native_sync_tracks(
                 token=sync_rewrite_output_token(source, int(stream_index), track_type),
                 cancel_cb=cancel_cb,
                 calibration=calibration,
+                # Assemblage natif : un Matroska garde ses horodatages, décalage simple exact (pas de copie coupée).
+                native=True,
                 **audio_kwargs,
             )
         except EmptySubtitleRewrite:

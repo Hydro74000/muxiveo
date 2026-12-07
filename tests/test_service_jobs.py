@@ -396,6 +396,9 @@ class _Wf:
     def build_command(self, _config):
         return ["ffmpeg", "-i", "a.mkv"]
 
+    def planned_command(self, _config):
+        return ["ffmpeg", "-i", "a.mkv"]
+
     def preview_command(self, _config):
         return "ffmpeg -i a.mkv"
 

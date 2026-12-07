@@ -173,6 +173,9 @@ def test_profile_preview_operation_returns_tracks_and_commands(tmp_path, monkeyp
         def build_command(self, _c):
             return ["ffmpeg"]
 
+        def planned_command(self, _c):
+            return ["ffmpeg"]
+
         def preview_command(self, _c):
             return "ffmpeg"
 

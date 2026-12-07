@@ -134,10 +134,19 @@ def validate_encode_config(
     name_error = windows_filename_error(config.output.name)
     if name_error:
         errors.append(name_error)
+    from core.bluray import disc_write_conflict
+    from core.sidecar_output import encode_input_paths
+
+    # Sortie dans l'arborescence d'un disque lu (playlist, clips, copie BACKUP, alias) : refus, même avec --force.
+    disc_conflict = disc_write_conflict(config.output, encode_input_paths(config))
+    if disc_conflict:
+        errors.append(disc_conflict)
     output_dir = config.output.parent
     length_error = windows_path_length_error(config.output)
     if length_error:
         errors.append(length_error)
+    elif disc_conflict:
+        pass  # dossier protégé : aucune sonde d'écriture n'y est tentée
     elif not output_dir.exists():
         if not bool(getattr(config, "allow_missing_output_dir", False)):
             errors.append(f"Dossier de sortie inexistant : {output_dir}")

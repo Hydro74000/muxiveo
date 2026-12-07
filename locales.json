@@ -12486,5 +12486,21 @@
   "Sous-titre PGS #{index} de la playlist avancé de {ms} ms : muxage natif requis (le muxage FFmpeg perdrait l'image qui chevauche le début).": {
     "fra": "Sous-titre PGS #{index} de la playlist avancé de {ms} ms : muxage natif requis (le muxage FFmpeg perdrait l'image qui chevauche le début).",
     "eng": "PGS subtitle #{index} of the playlist advanced by {ms} ms: native muxing required (FFmpeg muxing would lose the image overlapping the start)."
+  },
+  "Sous-titres des sources illisibles : impossible de préparer la vidéo Dolby Vision.": {
+    "fra": "Sous-titres des sources illisibles : impossible de préparer la vidéo Dolby Vision.",
+    "eng": "Source subtitles unreadable: cannot prepare the Dolby Vision video."
+  },
+  "Vidéo Dolby Vision de {name} en avance de {ms} ms sur la lecture de la playlist : pistes des autres fichiers placées d'après l'artefact.": {
+    "fra": "Vidéo Dolby Vision de {name} en avance de {ms} ms sur la lecture de la playlist : pistes des autres fichiers placées d'après l'artefact.",
+    "eng": "Dolby Vision video of {name} is {ms} ms ahead of the playlist reading: tracks from other files placed after the artifact."
+  },
+  "Piste {index} de {name} absente de l'artefact Dolby Vision.": {
+    "fra": "Piste {index} de {name} absente de l'artefact Dolby Vision.",
+    "eng": "Track {index} of {name} missing from the Dolby Vision artifact."
+  },
+  "BL brute de {name} absente de l'artefact Dolby Vision.": {
+    "fra": "BL brute de {name} absente de l'artefact Dolby Vision.",
+    "eng": "Raw base layer of {name} missing from the Dolby Vision artifact."
   }
 }

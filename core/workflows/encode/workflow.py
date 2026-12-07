@@ -2265,6 +2265,9 @@ class EncodeWorkflow(QObject):
 
     def preview_command(self, config: EncodeConfig) -> str:
         # Préparation « à blanc » : mêmes décisions que le lancement (V38).
+        # Playlists P7 lues dans leur artefact prévu : même plan qu'au lancement, aucune lecture ``bluray:`` annoncée.
+        config = self._with_planned_p7(
+            config, lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video))
         config = self._preparation_runner().dry_run(config)
         mux_decision = self.select_mux_backend(config)
         commands = self._backend_for_config(config).build_preview(
@@ -3191,35 +3194,47 @@ class EncodeWorkflow(QObject):
                 f"Backend natif indisponible : {reason}."
                 for reason in mux_decision.diagnostics
             )
-        errors.extend(self._p7_subtitle_shift_errors(config, mux_decision.selected))
         return errors
 
-    def _p7_subtitle_shift_errors(self, config: EncodeConfig, selected_backend: str) -> list[str]:
-        """D2 : sous-titre PGS d'une playlist P7 avancé avant zéro — l'assemblage natif garde l'image qui chevauche
-        le début, le muxage FFmpeg la perdrait : refus explicite plutôt qu'une sortie sans ce sous-titre."""
-        if selected_backend == "native":
+    def _p7_subtitle_shift_errors(self, config: EncodeConfig, artifacts: list[Path], selected_backend: str,
+                                  signals: TaskSignals | None = None) -> list[str]:
+        """D2 : sous-titre PGS d'un artefact P7 dont la première image passerait sous zéro avec son délai effectif —
+        l'assemblage natif garde l'image qui chevauche le début, le muxage FFmpeg la perdrait : refus explicite. Piste
+        vide, ou qui commence après la coupe : rien n'est perdu."""
+        if selected_backend == "native" or not artifacts:
             return []
         from core.i18n import translate_text
-        from core.workflows.remux_bluray_dovi import playlist_key
+        from core.subprocess_utils import ProbeCancelledError
 
-        playlists = {playlist_key(self._video_source_from_settings(config, video))
-                     for video in self._video_tracks(config)
-                     if video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video)}
-        if not playlists:
-            return []
+        retained = {(Path(path), int(index)) for path, index in config.subtitle_tracks}
         errors = []
+        starts: dict[Path, dict[int, float]] = {}
         for offset in config.track_time_offsets:
+            key = (Path(offset.source_path), int(offset.stream_index))
+            if offset.track_type.strip().lower() != "subtitle" or key[0] not in artifacts or key not in retained:
+                continue
             shift: float = offset.offset_ms
             if offset.calibration:
                 segments = offset.calibration.get("segments") or [{}]
-                shift = min(float(segment.get("shift_ms", 0) or 0) for segment in segments)
-            if (offset.track_type.strip().lower() == "subtitle" and shift < 0
-                    and playlist_key(offset.source_path) in playlists):
+                shift = float(segments[0].get("shift_ms", 0) or 0)
+            if shift >= 0:
+                continue
+            if key[0] not in starts:
+                try:
+                    payload = self._hdr_metadata_service.ffprobe_streams_payload(
+                        key[0], cancel_event=signals._cancel_event if signals is not None else None) or {}
+                except ProbeCancelledError as exc:
+                    raise TaskCancelledError() from exc
+                starts[key[0]] = {index: timestamp_seconds(stream["start_time"]) * 1000
+                                  for stream in self._ffprobe_stream_dicts(payload)
+                                  if stream.get("start_time") not in (None, "N/A")
+                                  and isinstance(index := stream.get("index"), int)}
+            first = starts[key[0]].get(key[1])
+            if first is not None and first + shift < 0:
                 errors.append(translate_text(
                     "Sous-titre PGS #{index} de la playlist avancé de {ms} ms : muxage natif requis (le muxage FFmpeg "
-                    "perdrait l'image qui chevauche le début).", index=offset.stream_index, ms=round(-shift)))
+                    "perdrait l'image qui chevauche le début).", index=key[1], ms=round(-shift)))
         return errors
-
     def _backends_for_config(self, config: EncodeConfig) -> list[Any]:
         """Backends distincts des pistes vidéo (backend de la piste principale en tête)."""
         backends = [self._backend_for_config(config)]
@@ -3544,6 +3559,12 @@ class EncodeWorkflow(QObject):
         chosen = [video for video in self._video_tracks(config) if converted(video)]
         if not chosen:
             return config
+        if config.copy_subtitles and not config.subtitle_tracks:
+            # Copie générique résolue comme au lancement (liste explicite, même ordre) : même plan, même muxage.
+            subtitles, complete = self._resolved_subtitle_tracks_for_encode(
+                config, list(_resolve_source_layout(config).sources))
+            if complete:
+                config = dataclasses.replace(config, subtitle_tracks=subtitles)
         try:
             return planned_substitution(config, chosen)
         except ValueError:
@@ -3603,6 +3624,13 @@ class EncodeWorkflow(QObject):
                     raise EncodeError(f"Deux vidéos Dolby Vision différentes retenues dans {source.name}.")
         if not retained_pairs:
             return config
+        for video in self._video_tracks(config):
+            source = self._video_source_from_settings(config, video)
+            found = retained_pairs.get(playlist_key(source))
+            if found is not None and self._video_stream_from_settings(video) != found[1].base_index:
+                # EL physique ou autre vidéo du titre : la P7 contient déjà l'EL (D6), aucune relecture du disque.
+                raise EncodeError(f"Vidéo supplémentaire de {source.name} retenue avec la P7 : non prise en charge ; "
+                                  "retirez-la ou choisissez « Remux HDR10, base seule ».")
 
         # Références explicites : chaque piste audio nomme sa source, copie générique des sous-titres résolue.
         subtitles, complete = self._resolved_subtitle_tracks_for_encode(
@@ -3643,25 +3671,17 @@ class EncodeWorkflow(QObject):
                             "lecture de la playlist : pistes des autres fichiers placées d'après l'artefact.")
             artifacts[playlist_key(plan.source)] = (plan, EncodePlaylistArtifact(
                 prepared.path, dict(prepared.tracks), prepared.raw_base_track,
-                self._prepared_p7_el_type(prepared.path, plan.pair, signals),
-                self._video_start_in(prepared.path, signals)))
+                self._prepared_p7_el_type(prepared.path, plan.pair, signals)))
         try:
-            return substitute(config, artifacts)
+            substituted = substitute(config, artifacts)
         except ValueError as exc:
             raise EncodeError(str(exc)) from exc
-
-    def _video_start_in(self, artifact: Path, signals: TaskSignals | None) -> float:
-        """Départ de la vidéo P7 (piste 0) sur l'origine de l'artefact (s) : règle générique du départ d'un flux dans
-        sa source, restaurée après une étape vidéo seule."""
-        payload = self._hdr_metadata_service.ffprobe_streams_payload(
-            artifact, cancel_event=signals._cancel_event if signals is not None else None) or {}
-        streams = self._ffprobe_stream_dicts(payload)
-        video = next((stream for stream in streams if stream.get("index") == 0), {})
-        container = payload.get("format")
-        origin = timestamp_seconds(container.get("start_time") if isinstance(container, dict) else None)
-        if video.get("start_time") in (None, "N/A"):
-            return 0.0
-        return max(0.0, timestamp_seconds(video["start_time"]) - origin)
+        errors = self._p7_subtitle_shift_errors(
+            substituted, [artifact.path for _plan, artifact in artifacts.values()],
+            self.select_mux_backend(substituted).selected, signals)
+        if errors:
+            raise EncodeError("\n".join(errors))
+        return substituted
 
     def prepare_dovi_sources(
         self,
@@ -4649,6 +4669,13 @@ class EncodeWorkflow(QObject):
         except OutputBusyError as exc:
             raise EncodeError(str(exc)) from exc
         try:
+            from core.bluray import disc_write_conflict
+            from core.sidecar_output import encode_input_paths
+
+            # Revérifiée sous la réservation (lien ou destination changés depuis la validation).
+            conflict = disc_write_conflict(config.output, encode_input_paths(config))
+            if conflict:
+                raise EncodeError(conflict)
             leases = self._engine_leases(config)
         except BaseException:
             reservation.release()

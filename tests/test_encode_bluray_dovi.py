@@ -325,13 +325,45 @@ def test_implicit_subtitle_copy_from_the_playlist_is_checked_even_when_another_f
     assert actual.source == main and actual.subtitle_tracks[-2:] == [(artifact, 2), (artifact, 3)]
 
 
-def test_pgs_of_the_playlist_advanced_before_zero_needs_native_muxing(bluray_encode):
-    """D2 : sous-titre de la playlist avancé avant zéro — refusé en muxage FFmpeg (image du début perdue), admis en
-    natif (l'assemblage reprend l'état à zéro)."""
+def test_pgs_of_the_playlist_advanced_before_zero_needs_native_muxing(bluray_encode, monkeypatch):
+    """D2 : sous-titre de l'artefact dont la première image passerait sous zéro — refusé en muxage FFmpeg (image du
+    début perdue), admis en natif ; sous-titre qui commence après la coupe : admis."""
+    workflow, config, _, prepare = bluray_encode
+    config = replace(config, subtitle_tracks=[(config.source, 6)],
+                     track_time_offsets=[*config.track_time_offsets, TrackOffset("subtitle", config.source, 6, -800)])
+    actual = workflow._prepare_bluray_dolby_vision(replace(config, mux_backend="native"), config.work_dir, None)
+    artifact = prepare.return_value
+    for first, refused in (("0.600000", True), ("1.200000", False)):
+        monkeypatch.setattr(workflow._hdr_metadata_service, "ffprobe_streams_payload", lambda _source, **_k: {
+            "format": {"start_time": "0"}, "streams": [{"index": 2, "codec_type": "subtitle", "start_time": first}]})
+        errors = workflow._p7_subtitle_shift_errors(actual, [artifact], "ffmpeg")
+        assert bool(errors) is refused and (not errors or "#2" in errors[0])
+        assert not workflow._p7_subtitle_shift_errors(actual, [artifact], "native")
+
+
+def test_encode_never_writes_into_the_disc_tree(bluray_encode, tmp_path):
+    """Sortie d'encodage dans ``BDMV/STREAM`` d'une playlist lue : refusée à la validation."""
+    workflow, config, _, _ = bluray_encode
+    (tmp_path / "BDMV" / "index.bdmv").write_bytes(b"x")
+    (tmp_path / "BDMV" / "STREAM").mkdir(exist_ok=True)
+    errors = workflow.validate(replace(config, output=tmp_path / "BDMV" / "STREAM" / "film.mkv"))
+    assert any("Blu-ray" in error for error in errors), errors
+
+
+def test_physical_enhancement_line_selected_with_its_p7_is_refused_before_the_pass(bluray_encode):
+    """EL physique retenue avec sa P7 : la P7 la contient déjà (D6) ; refus avant toute lecture du disque."""
+    workflow, config, _, prepare = bluray_encode
+    el = replace(config.video, stream_index=4)
+    config = replace(config, video_tracks=[config.video, el])
+    with pytest.raises(EncodeError, match="Vidéo supplémentaire"):
+        workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    prepare.assert_not_called()
+
+
+def test_command_preview_reads_the_planned_artifact(bluray_encode):
+    """Aperçu de commande (repris par le CLI et l'API) sur le plan de lancement : vidéo P7 et audio lus dans
+    l'artefact prévu, aucune lecture ``bluray:`` annoncée."""
     workflow, config, _, _ = bluray_encode
     video = replace(config.video, bluray_dolby_vision_pair=True)
-    config = replace(config, video=video, video_tracks=[video], subtitle_tracks=[(config.source, 6)],
-                     track_time_offsets=[*config.track_time_offsets, TrackOffset("subtitle", config.source, 6, -800)])
-    assert workflow._p7_subtitle_shift_errors(config, "ffmpeg")
-    assert "#6" in workflow._p7_subtitle_shift_errors(config, "ffmpeg")[0]
-    assert not workflow._p7_subtitle_shift_errors(config, "native")
+    preview = workflow.preview_command(replace(config, video=video, video_tracks=[video]))
+    assert "bluray:" not in preview and "p7.mkv" in preview
