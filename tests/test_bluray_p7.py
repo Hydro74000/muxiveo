@@ -1417,3 +1417,18 @@ def test_failed_reference_write_releases_its_source(tmp_path):
     with pytest.raises(TypeError):
         write_pes_payloads(tmp_path / "ref", source)
     assert closed
+
+
+def test_track_identifier_starting_with_a_zero_byte_is_not_a_difference():
+    """FFmpeg tire l'identifiant de piste au hasard et l'écrit sur 8 octets : une fois sur 256, il commence par 0."""
+    from core.bluray_p7.assemble import _entry_fields
+    from core.matroska.ebml import ascii_element, element, uint_element
+    from core.matroska.ids import CODEC_ID_ID, TRACK_NUMBER_ID, TRACK_UID_ID
+
+    def entry(uid: bytes, codec: str = "A_AC3") -> bytes:
+        return uint_element(TRACK_NUMBER_ID, 4) + element(TRACK_UID_ID, uid) + ascii_element(CODEC_ID_ID, codec)
+
+    uid = bytes([0, 1, 2, 3, 4, 5, 6, 7])
+    assert _entry_fields(entry(uid)) == _entry_fields(entry(uid[1:]))
+    assert _entry_fields(entry(uid)) != _entry_fields(entry(bytes([1]) + uid[1:]))
+    assert _entry_fields(entry(uid)) != _entry_fields(entry(uid, "A_EAC3"))

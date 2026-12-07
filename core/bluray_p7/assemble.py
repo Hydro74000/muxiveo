@@ -328,11 +328,17 @@ def _expected_hvcc(original: bytes, parameter_sets: list[bytes]) -> bytes:
     return bytes(out)
 
 
-def _video_entry_fields(raw_entry: bytes) -> list[tuple[bytes, bytes]]:
+#: Entiers réécrits par le writer (numéro et identifiant de piste) : comparés par valeur. FFmpeg écrit l'identifiant,
+#: tiré au hasard, sur 8 octets ; le writer au plus court (un octet de moins quand le premier vaut 0).
+_INTEGER_FIELDS = (b"\xd7", b"\x73\xc5")
+
+
+def _entry_fields(raw_entry: bytes, *, ignored: tuple[bytes, ...] = ()) -> list[tuple[bytes, object]]:
+    """Champs d'un TrackEntry, dans l'ordre : charge exacte, valeur pour le numéro et l'identifiant."""
     from core.matroska.reader import payload_children
 
-    return [(element, payload) for element, payload in payload_children(raw_entry)
-            if element not in _REWRITTEN_VIDEO_FIELDS]
+    return [(element, int.from_bytes(payload, "big") if element in _INTEGER_FIELDS else payload)
+            for element, payload in payload_children(raw_entry) if element not in ignored]
 
 
 def _normalized_tags(raw_tags: tuple[bytes, ...]) -> list[bytes]:
@@ -383,10 +389,11 @@ def verify_p7(output: Path, playlist: Path, trace: StrictTrace, expectation: Ran
     if len(tracks) != len(source_tracks):
         raise PassCheckError(f"p7.mkv : {len(tracks)} pistes pour {len(source_tracks)} attendues ({name}).")
     for track, source in zip(tracks[1:], source_tracks[1:]):
-        if track.raw_entry != source.raw_entry:
+        if _entry_fields(track.raw_entry) != _entry_fields(source.raw_entry):
             raise PassCheckError(f"p7.mkv : piste {track.number} modifiée par la réécriture ({name}).")
     video = tracks[0]
-    if _video_entry_fields(video.raw_entry) != _video_entry_fields(source_tracks[0].raw_entry):
+    if _entry_fields(video.raw_entry, ignored=_REWRITTEN_VIDEO_FIELDS) != _entry_fields(
+            source_tracks[0].raw_entry, ignored=_REWRITTEN_VIDEO_FIELDS):
         raise PassCheckError(f"p7.mkv : piste vidéo modifiée hors CodecPrivate et record Dolby Vision ({name}).")
     if dovi_record_of(video.raw_entry) != expected_record:
         raise PassCheckError(f"p7.mkv : record Dolby Vision P7 absent ou différent sur la piste vidéo ({name}).")
