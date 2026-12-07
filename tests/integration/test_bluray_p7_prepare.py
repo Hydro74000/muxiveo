@@ -661,3 +661,176 @@ def test_real_playlist_extraction_reads_the_disc_once_for_a_mixed_request(tmp_pa
         light_source.close()
     assert light_outputs[0].read_bytes() == outputs[4].read_bytes()
     assert light_outputs[1].read_bytes() == outputs[7].read_bytes()
+
+
+@pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
+@pytest.mark.parametrize("mode", ["x265_dv", "fel_nvenc"])
+def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, monkeypatch, mode):
+    """Réencodage réel d'une playlist P7 (A5) : x265 avec copie Dolby Vision, ou FEL intégré (mvo-fel) encodé par
+    NVENC avec copie DV ; audio et PGS de la playlist lus dans l'artefact, aucune lecture ``bluray:`` après la passe ;
+    sortie P8.1 (RPU à chaque image), autant d'images que la playlist, audio identique à la lecture ``bluray:``."""
+    import os
+    import unittest.mock
+
+    from core.inspector import FileInspector
+    from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, VideoEncodeSettings
+    from tests.integration._synth import wait_task
+
+    library = os.environ.get("MUXIVEO_TEST_FEL_LIBRARY", "")
+    if mode == "fel_nvenc":
+        if not library:
+            pytest.skip("MUXIVEO_TEST_FEL_LIBRARY absent")
+        from core.fel.engine import FelEngine
+
+        engine = FelEngine(Path(library))
+        monkeypatch.setattr(FelEngine, "installed", classmethod(lambda cls: engine))
+    playlist = Path(str(PLAYLIST))
+    info = FileInspector().inspect(playlist)
+    pair = info.bluray_dolby_vision
+    assert pair is not None
+    audio = info.audio_tracks[0].index
+    subtitle = info.subtitle_tracks[0].index
+    output = tmp_path / f"{mode}.mkv"
+    codec = "libx265" if mode == "x265_dv" else "hevc_nvenc"
+    video = VideoEncodeSettings(
+        codec=codec, stream_index=pair.base_index, bluray_dolby_vision_pair=True,
+        preset="ultrafast" if codec == "libx265" else "p1", crf=26, copy_dv=True, bit_depth="10",
+        bake_dovi_fel=mode == "fel_nvenc", source_bit_depth=10, source_color_transfer="smpte2084")
+    config = EncodeConfig(
+        playlist, output, work_dir=tmp_path / "work", video=video,
+        audio_tracks=[AudioTrackSettings(audio, source_path=playlist)],
+        subtitle_tracks=[(playlist, subtitle)], copy_subtitles=False, keep_chapters=False, mux_backend="auto",
+        duration_s=info.duration_s)
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False)
+    logs: list[str] = []
+    workflow.log_message.connect(lambda level, message: logs.append(f"{level} {message}"))
+    commands: list[list[str]] = []
+    original = subprocess.Popen
+
+    def spy(command, *args, **kwargs):
+        commands.append([str(part) for part in command])
+        return original(command, *args, **kwargs)
+
+    with unittest.mock.patch("subprocess.Popen", spy):
+        state = wait_task(workflow.run(config), timeout=1800.0)
+    assert state["failed"] is None, (state["failed"], logs[-12:])
+    if mode == "fel_nvenc":  # FEL classé, confirmé et intégré : aucun repli sur la BL
+        everything = logs + state["progress"]
+        assert any("FEL confirmé" in line for line in everything), everything[-20:]
+        assert not [line for line in everything if "repli BL" in line or "sur le BL" in line]
+    after = commands[next(rank for rank, command in enumerate(commands) if "pipe:0" in command) + 1:]
+    assert not [command for command in after if any("bluray:" in part or part.endswith(".m2ts") for part in command)]
+    probe = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name:stream_side_data=dv_profile,dv_bl_signal_compatibility_id",
+         "-of", "json", str(output)], check=True, capture_output=True, text=True, timeout=120).stdout)["streams"]
+    assert [stream["codec_name"] for stream in probe] == ["hevc", info.audio_tracks[0].codec, "hdmv_pgs_subtitle"]
+    record = probe[0]["side_data_list"][0]
+    assert (record["dv_profile"], record["dv_bl_signal_compatibility_id"]) == (8, 1)
+
+    def count(source_args: list[str], index: int) -> int:
+        return int(json.loads(subprocess.run(
+            ["ffprobe", "-v", "error", *source_args, "-select_streams", str(index), "-count_packets",
+             "-show_entries", "stream=nb_read_packets", "-of", "json"], check=True, capture_output=True, text=True,
+            timeout=900).stdout)["streams"][0]["nb_read_packets"])
+
+    reading = ["-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}"]
+    assert count(["-i", str(output)], 0) == count(reading, pair.base_index)
+    rpu = tmp_path / "sortie.rpu.bin"
+    subprocess.run(["dovi_tool", "extract-rpu", "-i", str(output), "-o", str(rpu)], check=True, capture_output=True,
+                   timeout=900)
+    summary = subprocess.run(["dovi_tool", "info", "-i", str(rpu), "--summary"], check=True, capture_output=True,
+                             text=True, timeout=300).stdout
+    assert f"Frames: {count(['-i', str(output)], 0)}" in summary and "Profile: 8" in summary
+    hashes = [subprocess.run(["ffmpeg", "-v", "error", *source, "-map", f"0:{index}", "-c", "copy", "-f", "streamhash",
+                              "-hash", "md5", "-"], check=True, capture_output=True, text=True,
+                             timeout=600).stdout.split("=")[-1]
+              for source, index in ((["-i", str(output)], 1), (reading, audio))]
+    assert hashes[0] == hashes[1]
+
+
+def _l1_sequence(rpu_source: Path, work: Path) -> list[tuple]:
+    """L1 (min, max, moyenne) de chaque image du RPU de ``rpu_source`` (HEVC ou Matroska), ordre d'affichage."""
+    rpu, export = work / f"{rpu_source.stem}-l1.bin", work / f"{rpu_source.stem}-l1.json"
+    subprocess.run(["dovi_tool", "-m", "0", "extract-rpu", "-i", str(rpu_source), "-o", str(rpu)], check=True,
+                   capture_output=True, timeout=900)
+    subprocess.run(["dovi_tool", "export", "-i", str(rpu), "-d", f"all={export}"], check=True, capture_output=True,
+                   timeout=900)
+
+    def level1(node):
+        if isinstance(node, dict):
+            if "Level1" in node:
+                return tuple(sorted(node["Level1"].items()))
+            return next((found for value in node.values() if (found := level1(value)) is not None), None)
+        if isinstance(node, list):
+            return next((found for value in node if (found := level1(value)) is not None), None)
+        return None
+
+    return [level1(frame) for frame in json.loads(export.read_text(encoding="utf-8"))]
+
+
+@pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
+def test_real_playlist_previews_rebuild_p7_aligned_with_the_source(tmp_path, qt_app, monkeypatch):
+    """Aperçus d'une playlist P7 (A5, découpe BL / EL réunies, décision de l'utilisateur) : aperçu image juste avant
+    une coupe de plan, RPU du clip encodé = tranche unique et contiguë du RPU de la playlist, image livrée au rang
+    attendu ; aperçu vidéo : clip Dolby Vision P8.1, un RPU par image."""
+    from fractions import Fraction
+
+    from core.inspector import FileInspector
+    from core.workflows.encode import EncodeConfig, EncodePreviewRequest, EncodeWorkflow, VideoEncodeSettings
+    from tests.integration._synth import wait_task
+
+    playlist = Path(str(PLAYLIST))
+    info = FileInspector().inspect(playlist)
+    pair = info.bluray_dolby_vision
+    assert pair is not None
+    reading = ["-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}"]
+    enhancement = tmp_path / "playlist-el.hevc"
+    subprocess.run(["ffmpeg", "-v", "error", *reading, "-map", f"0:{pair.enhancement_index}", "-c", "copy",
+                    "-f", "hevc", str(enhancement)], check=True, capture_output=True, timeout=900)
+    source_l1 = _l1_sequence(enhancement, tmp_path)
+    rate = Fraction(pair.frame_rate)
+    # Coupe de plan après 30 s : l'aperçu demandé 0,1 s avant englobe la fin du plan et le début du suivant.
+    cut = next(rank for rank in range(int(30 * rate), len(source_l1)) if source_l1[rank] != source_l1[rank - 1])
+    instant = float(Fraction(cut) / rate) - 0.1
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False)
+    kept: list[Path] = []
+    original_remove = workflow._remove_preview_temp
+
+    def keep_clip(path: Path) -> None:
+        if path.suffix == ".mkv" and not path.name.endswith("_source.mkv"):
+            kept.append(path)
+            return
+        original_remove(path)
+
+    monkeypatch.setattr(workflow, "_remove_preview_temp", keep_clip)
+    video = VideoEncodeSettings(codec="libx265", stream_index=pair.base_index, bluray_dolby_vision_pair=True,
+                                preset="ultrafast", crf=28, copy_dv=True, bit_depth="10", source_bit_depth=10,
+                                source_color_transfer="smpte2084")
+    config = EncodeConfig(playlist, tmp_path / "sortie.mkv", work_dir=tmp_path / "work", video=video,
+                          audio_tracks=[], copy_subtitles=False, keep_chapters=False, duration_s=info.duration_s)
+    state = wait_task(workflow.run_preview(config, EncodePreviewRequest(mode="image", timecode_s=instant)),
+                      timeout=600)
+    assert state["failed"] is None, state["failed"]
+    capture = json.loads(state["finished"])["captures"][0]
+    assert Path(capture["image_path"]).is_file()
+    clip_l1 = _l1_sequence(kept[0], tmp_path)
+    offsets = [o for o in range(len(source_l1) - len(clip_l1) + 1) if source_l1[o:o + len(clip_l1)] == clip_l1]
+    assert len(offsets) == 1, "RPU du clip : tranche unique et contiguë de celui de la playlist"
+    expected = next(rank for rank in range(len(source_l1)) if Fraction(rank) / rate >= Fraction(instant) - Fraction(1, 2000))
+    rank = round((float(capture["scene_time_s"]) - offsets[0] / float(rate)) * float(rate))
+    assert offsets[0] + rank == expected
+    kept.clear()
+    state = wait_task(workflow.run_preview(config, EncodePreviewRequest(mode="video", timecode_s=instant,
+                                                                         duration_s=2.0)), timeout=600)
+    assert state["failed"] is None, state["failed"]
+    clip = Path(json.loads(state["finished"])["video_path"])
+    record = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream_side_data=dv_profile,dv_bl_signal_compatibility_id", "-of", "json", str(clip)],
+        check=True, capture_output=True, text=True, timeout=120).stdout)["streams"][0]["side_data_list"][0]
+    assert (record["dv_profile"], record["dv_bl_signal_compatibility_id"]) == (8, 1)
+    frames = int(json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
+         "stream=nb_read_packets", "-of", "json", str(clip)], check=True, capture_output=True, text=True,
+        timeout=120).stdout)["streams"][0]["nb_read_packets"])
+    assert len(_l1_sequence(clip, tmp_path)) == frames > 0
