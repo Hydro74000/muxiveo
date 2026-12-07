@@ -181,6 +181,18 @@ def _pgs_composition_state(payload: bytes) -> int | None:
     return payload[10]
 
 
+def _pgs_last_objects(payloads: list[bytes]) -> bytes:
+    """Nombre et entrées d'objets du dernier PCS qui en compose (``b""`` sans composition)."""
+    from core.bluray_p7.pgs import split_segments
+
+    found = b""
+    for payload in payloads:
+        for segment in split_segments(payload):
+            if segment[0] == _PGS_PCS and len(segment) > 13 and segment[13]:
+                found = segment[3 + 10:]
+    return found
+
+
 def _pgs_clear(payloads: list[bytes]) -> bytes | None:
     """Jeu d'effacement après ``payloads`` : PCS du dernier jeu sans objet (état normal, numéro de composition
     suivant), fenêtres du dernier WDS (un effacement sans fenêtre peut être ignoré), fin de jeu."""
@@ -237,6 +249,9 @@ class _Route:
         # Effacement ajouté à zéro : le premier jeu suivant, s'il ne met à jour que la palette, redevient une
         # composition (il réaffichait celle que l'effacement a vidée).
         self._composition_cleared = False
+        # Objets de composition (nombre + entrées du PCS) effacés par ce jeu ajouté : rendus à une mise à jour de
+        # palette qui suit sans les répéter.
+        self._cleared_objects = b""
 
     def packets(self, sequence: int, block: MatroskaBlock) -> list[MatroskaMuxPacket]:
         block = quantize_block(block, self.scale_ns)
@@ -253,8 +268,13 @@ class _Route:
         if self._composition_cleared:
             self._composition_cleared = False
             plain = _pgs_plain(block.payload)
-            if plain is not None and len(plain[0]) >= 12 and plain[0][0] == _PGS_PCS and plain[0][11] & 0x80:
-                data = plain[0][:11] + bytes([plain[0][11] & 0x7F]) + plain[0][12:]
+            if plain is not None and len(plain[0]) >= 14 and plain[0][0] == _PGS_PCS and plain[0][11] & 0x80:
+                # Mise à jour de palette seule : redevient la composition effacée (ses objets, sinon les siens).
+                size = int.from_bytes(plain[0][1:3], "big")
+                body, rest = plain[0][3:3 + size], plain[0][3 + size:]
+                objects = body[10:] if body[10] else (self._cleared_objects or body[10:])
+                body = body[:8] + bytes([body[8] & 0x7F]) + body[9:10] + objects
+                data = bytes([_PGS_PCS]) + len(body).to_bytes(2, "big") + body + rest
                 payload = _pgs_payload(data, plain[1])
                 block = replace(block, payload=payload, payload_bytes=len(payload) if block.payload_bytes else 0)
         return [*flushed, MatroskaMuxPacket(self.output_index, block, sequence)]
@@ -329,6 +349,7 @@ class _Route:
                     at_zero(block, None), payload=payload, payload_bytes=len(payload) if block.payload_bytes else 0),
                     sequence))
                 self._composition_cleared = True
+                self._cleared_objects = _pgs_last_objects([view[0] for view in views if view is not None])
         return packets
 
 

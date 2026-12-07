@@ -474,3 +474,11 @@ def test_stream_changed_since_selection_is_refused_before_the_pass(bluray_encode
     workflow._prepare_bluray_dolby_vision(replace(config, inspected_streams={f"{config.source}|2": (0x1105, "AC3")}),
                                           config.work_dir, None)
     prepare.assert_called_once()
+
+
+def test_previews_never_write_into_the_disc_tree(bluray_encode, tmp_path):
+    """Sortie proposée à côté de la MPLS, sans dossier de travail : aperçus hors du disque."""
+    workflow, config, _, _ = bluray_encode
+    (tmp_path / "BDMV" / "index.bdmv").write_bytes(b"x")
+    folder = workflow._preview_output_dir(replace(config, work_dir=None, output=config.source.with_suffix(".mkv")))
+    assert "BDMV" not in folder.parts

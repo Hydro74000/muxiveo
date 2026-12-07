@@ -2926,8 +2926,16 @@ class EncodeWorkflow(QObject):
         return has_dv, has_hdr10plus
 
     def _preview_output_dir(self, config: EncodeConfig) -> Path:
+        from core.bluray import disc_write_conflict
+        from core.sidecar_output import encode_input_paths
+
         base = config.work_dir or config.output.parent or config.source.parent
-        return Path(base) / "previews"
+        folder = Path(base) / "previews"
+        if disc_write_conflict(folder / "apercu.mkv", encode_input_paths(config)):
+            # Dossier de base dans l'arborescence d'un disque lu (sortie proposée à côté d'une MPLS) : aperçus écrits
+            # dans le dossier temporaire du système, jamais sur le disque.
+            folder = Path(tempfile.gettempdir()) / "muxiveo-previews"
+        return folder
 
     @staticmethod
     def _preview_token(config: EncodeConfig) -> str:
@@ -3222,7 +3230,8 @@ class EncodeWorkflow(QObject):
         changed = "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la"
         for text, (pid, codec) in config.inspected_streams.items():
             path, _sep, index = text.rpartition("|")
-            if playlist_key(path) != key or not index.isdigit() or int(index) not in plan.retained:
+            if playlist_key(path) != key or not index.isdigit() or (
+                    int(index) not in plan.retained and int(index) != plan.pair.base_index):
                 continue
             entry = inventory.get(int(index))
             found = tuple(entry.signature) if entry is not None else ()
@@ -3261,9 +3270,12 @@ class EncodeWorkflow(QObject):
         except ProbeCancelledError as exc:
             raise TaskCancelledError() from exc
         video = next((stream for stream in self._ffprobe_stream_dicts(payload) if stream.get("index") == 0), {})
-        if video.get("start_time") in (None, "N/A"):
+        try:
+            late_s = float(video.get("start_time"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            late_s = math.nan
+        if video.get("codec_type") != "video" or not math.isfinite(late_s):
             raise EncodeError(translate_text("Départ de la vidéo Dolby Vision illisible dans {name}.", name=artifact.name))
-        late_s = timestamp_seconds(video["start_time"])
         late_ms = max(1, round(late_s * 1000))
         if late_s > 0.0005:  # premier tick (1 ms) exigé
             raise EncodeError(translate_text(
@@ -3299,7 +3311,7 @@ class EncodeWorkflow(QObject):
             reader = MatroskaReader(key[0])
             number = reader.tracks()[key[1]].number
             expected, kept = Chronology(), Chronology()
-            lost = True  # charge illisible ou jeu conservé indécodable : perte non exclue
+            lost = True  # jeu conservé indécodable sans les jeux coupés : perte
             try:
                 horizon = None
                 for block in reader.blocks(track_numbers={number}):
@@ -3309,9 +3321,15 @@ class EncodeWorkflow(QObject):
                             and segments[0][0] == 0x16 and segments[0][10] == 0x80:
                         horizon = time_ms
                         break
-                    expected.add(time_ms, segments, block.duration_ms)
+                    try:
+                        expected.add(time_ms, segments, block.duration_ms)
+                    except PgsDecodeError:
+                        lost = False  # source déjà indécodable : copiée telle quelle (r54), rien à comparer
+                        break
                     if time_ms >= 0:
                         kept.add(time_ms, segments, block.duration_ms)
+                if not lost:
+                    continue
 
                 def shown(built: Chronology) -> list:
                     changes = [change for change in built.finish() if horizon is None or change.time < horizon]

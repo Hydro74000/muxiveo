@@ -511,3 +511,17 @@ def test_pgs_acquisition_point_reusing_an_earlier_palette_keeps_it_at_zero() -> 
     visible, at_zero, expected, expected_at_zero = _route_chronology(blocks, -800)
     assert at_zero is expected_at_zero is True
     assert [change for change in visible if change[0] > 0] == [change for change in expected if change[0] > 0]
+
+
+def test_palette_update_without_objects_after_an_expired_display_shows_the_composition_again() -> None:
+    """Image de 500 à 600 ms (durée Matroska), mise à jour de palette sans objet à 1 000 ms, effacement à 1 300 ms,
+    décalés de −800 ms : écran vide à zéro, image rendue de 200 à 500 ms (composition effacée restituée)."""
+    from core.matroska.reader import MatroskaBlock
+    from tests._bluray_ts import end, erase, pcs, pds, subtitle
+
+    palette = b"".join([pcs([], state=0, palette_update=True), pds([(1, 90, 128, 128, 255)], version=1), end()])
+    blocks = [MatroskaBlock(1, 500, 0x80, b"".join(subtitle(1)), duration_ms=100),
+              MatroskaBlock(1, 1000, 0x80, palette), MatroskaBlock(1, 1300, 0x80, b"".join(erase()))]
+    visible, at_zero, expected, expected_at_zero = _route_chronology(blocks, -800)
+    assert at_zero is expected_at_zero is False
+    assert [change for change in visible if change[0] > 0] == [change for change in expected if change[0] > 0]

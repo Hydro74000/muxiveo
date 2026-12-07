@@ -696,6 +696,8 @@ def build_encode_assembly_plan(
             source_identity=_identity(ref.path),
             time_shift_ms=int(ref.offset_ms or 0),
             static_hdr=track_static_hdr(artifact, track_index) if ref.reencoded else None,
+            # Vidéo copiée d'une ligne aliasée : tags de piste du fichier d'origine.
+            origin=None if ref.reencoded else _line_origin(config, ref.path, ref.track_index),
         ))
 
     for audio_index, audio in enumerate(config.audio_tracks):
@@ -713,7 +715,8 @@ def build_encode_assembly_plan(
                     else _offset_ms(config, "audio", source, audio.stream_index)
                 ),
                 provenance=f"audio:{audio.stream_index}:{audio.codec}",
-                origin=_matroska_origin(preparation, source, audio.stream_index),
+                origin=_line_origin(config, source, audio.stream_index)
+                or _matroska_origin(preparation, source, audio.stream_index),
             ))
         else:
             track_artifact, track_index = preparation.artifact_for_track(source, audio.stream_index)
@@ -732,7 +735,8 @@ def build_encode_assembly_plan(
                 artifact=rewritten,
                 artifact_track_index=0,
                 source_identity=_identity(subtitle_path),
-                origin=_matroska_origin(preparation, subtitle_path, subtitle_index),
+                origin=_line_origin(config, subtitle_path, subtitle_index)
+                or _matroska_origin(preparation, subtitle_path, subtitle_index),
             ))
             continue
         track_artifact, track_index = preparation.artifact_for_track(subtitle_path, subtitle_index)

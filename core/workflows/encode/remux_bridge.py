@@ -116,8 +116,8 @@ def merge_remux_into_encode_config(
         measured = calibration is not None
         offset_ms, projected = resolve_track_sync(calibration, offset_ms, track_type)
         calibration = projected.to_dict() if projected is not None else None
-        if offset_ms == 0 and calibration is None:
-            return
+        if offset_ms == 0 and calibration is None and not measured:
+            return  # aucun réglage ; une mesure à 0 ms est gardée (provenance de la synchro)
         track_time_offsets.append(TrackOffset(
             track_type=track_type,
             source_path=src_path,

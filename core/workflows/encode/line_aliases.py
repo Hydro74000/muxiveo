@@ -49,15 +49,14 @@ def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Pat
         seen[(path, index)] = count + 1
         if count:
             moved[(kind, rank)] = alias(path, count)
-    if not moved:
-        return config
+    # Sans doublon aussi : un délai propre à la ligne prime sur un délai générique du même flux.
     by_entry = {entry: (kind, rank) for kind, rank, _path, _index, entry in _lines(config) if entry}
     keys = {(kind, rank): (path, index) for kind, rank, path, index, _entry in _lines(config)}
 
     videos = list(config.video_tracks) or ([config.video] if config.video is not None else [])
-    videos = [dataclasses.replace(video, source_path=moved.get(("video", rank), video.source_path or config.source))
+    videos = [dataclasses.replace(video, source_path=moved[("video", rank)]) if ("video", rank) in moved else video
               for rank, video in enumerate(videos)]
-    audio = [dataclasses.replace(track, source_path=moved.get(("audio", rank), track.source_path or config.source))
+    audio = [dataclasses.replace(track, source_path=moved[("audio", rank)]) if ("audio", rank) in moved else track
              for rank, track in enumerate(config.audio_tracks)]
     subtitles = [(moved.get(("subtitle", rank), Path(path)), index)
                  for rank, (path, index) in enumerate(config.subtitle_tracks)]
@@ -80,9 +79,10 @@ def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Pat
         # Délai sans ligne désignée : lignes du flux sans délai propre (première comprise, sur le chemin d'origine).
         kind = offset.track_type.strip().lower()
         stream = (Path(offset.source_path), int(offset.stream_index))
-        same = [line for line, key in keys.items() if line[0] == kind and key == stream and line not in owned]
-        if any(line not in moved for line in same):
-            offsets.append(offset)
+        lines = [line for line, key in keys.items() if line[0] == kind and key == stream]
+        same = [line for line in lines if line not in owned]
+        if not lines or any(line not in moved for line in same):
+            offsets.append(offset)  # flux sans ligne (repli du planificateur) ou première ligne sans délai propre
         offsets += [dataclasses.replace(offset, source_path=moved[line]) for line in same if line in moved]
     origins = dict(config.line_origins)
     origins.update({str(target): str(keys[line][0]) for line, target in moved.items()})
