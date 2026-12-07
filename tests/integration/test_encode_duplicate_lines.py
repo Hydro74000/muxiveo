@@ -46,15 +46,19 @@ def test_two_lines_of_one_audio_stream_keep_their_own_delay(tmp_path: Path, back
 @pytest.mark.parametrize("sets,refused", [
     ([(600, "show"), (1200, "erase")], True),                    # image affichée à zéro après −800 ms
     ([(400, "show"), (600, "erase"), (1000, "show")], False),     # rien à zéro : seule l'image de +200 ms compte
+    ([(300, "show"), (800, "erase"), (1300, "reuse")], True),     # jeu après zéro qui réutilise l'objet écarté
+    ([(600, "show"), (800, "erase")], False),                     # effacement exactement à zéro : rien de perdu
 ])
 def test_ffmpeg_muxing_refuses_only_a_pgs_image_shown_at_zero(tmp_path: Path, sets, refused) -> None:
     """D2 encodage : sous-titre d'un artefact P7 avancé de 800 ms — refus en muxage FFmpeg seulement si une image est
     encore affichée à zéro (décodeur PGS indépendant) ; jamais en natif."""
-    from tests._bluray_ts import erase, subtitle
+    from tests._bluray_ts import end, erase, pcs, subtitle, wds
     from tests.integration.test_remux_sync_rewrite_native import _sup
 
+    kinds = {"show": subtitle(1), "erase": erase(),
+             "reuse": [pcs([(0, 0, False, 100, 900)], state=0), wds([(0, 100, 900, 4, 2)]), end()]}
     sup = tmp_path / "in.sup"
-    sup.write_bytes(_sup([(time, subtitle(1) if kind == "show" else erase()) for time, kind in sets]))
+    sup.write_bytes(_sup([(time, kinds[kind]) for time, kind in sets]))
     artifact = tmp_path / "p7.mkv"
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-copyts", "-f", "lavfi", "-i",
                     "color=s=64x64:r=25:d=2", "-i", str(sup), "-map", "0:v", "-map", "1:s", "-c:v", "ffv1",

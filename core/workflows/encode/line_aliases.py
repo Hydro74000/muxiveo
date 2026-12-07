@@ -89,10 +89,16 @@ def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Pat
 def work_dir_alias(work_dir: Path) -> Callable[[Path, int], Path]:
     """Alias d'un fichier dans le dossier de travail : lien physique (même volume), sinon lien symbolique."""
     def alias(path: Path, count: int) -> Path:
-        folder = work_dir / "lignes" / str(count)
+        import hashlib
+
+        # Un dossier par fichier source et par occurrence : deux sources de même nom n'ont jamais le même alias.
+        digest = hashlib.sha256(str(Path(path).resolve()).encode("utf-8")).hexdigest()[:16]
+        folder = work_dir / "lignes" / digest / str(count)
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / path.name
         if target.exists() or target.is_symlink():
+            if not target.exists() or not os.path.samefile(target, path):
+                raise EncodeError(f"Alias de ligne {target} occupé par un autre fichier que {path.name}.")
             return target
         try:
             os.link(path, target)

@@ -393,3 +393,34 @@ def test_duplicate_lines_of_one_stream_keep_their_own_delays(tmp_path):
                   for offset in actual.track_time_offsets) == sorted([
         (str(source), "audio", 100), (str(second), "audio", 450),
         (str(source), "subtitle", -50), (str(second), "subtitle", -50)])
+
+
+def test_aliases_never_mix_two_sources_of_the_same_name(tmp_path):
+    """Deux fichiers de même nom, deux lignes chacun : chaque doublon lit son propre fichier."""
+    import os
+
+    from core.workflows.encode.line_aliases import split_duplicate_lines, work_dir_alias
+
+    first, second = tmp_path / "A" / "film.mkv", tmp_path / "B" / "film.mkv"
+    for path, content in ((first, b"A"), (second, b"B")):
+        path.parent.mkdir()
+        path.write_bytes(content)
+    config = EncodeConfig(first, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy", stream_index=0),
+                          audio_tracks=[AudioTrackSettings(1, source_path=path) for path in (first, first, second, second)],
+                          copy_subtitles=False)
+    actual = split_duplicate_lines(config, work_dir_alias(tmp_path / "work"))
+    assert [Path(track.source_path).read_bytes() for track in actual.audio_tracks] == [b"A", b"A", b"B", b"B"]
+    paths = [track.source_path for track in actual.audio_tracks]
+    assert os.path.samefile(paths[1], first) and os.path.samefile(paths[3], second)
+    assert len({str(track.source_path) for track in actual.audio_tracks}) == 4
+
+
+def test_explicit_subtitle_list_keeps_its_duplicates_through_the_p7_preparation(bluray_encode):
+    """Liste explicite [S1, clone de S1, S2] : gardée telle quelle avec ses identifiants (aucune déduplication)."""
+    workflow, config, _, prepare = bluray_encode
+    config = replace(config, subtitle_tracks=[(config.source, 6), (config.source, 6), (config.source, 7)],
+                     subtitle_entry_ids=["s1", "clone", "s2"], copy_subtitles=False)
+    actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    artifact = prepare.return_value
+    assert actual.subtitle_tracks == [(artifact, 2), (artifact, 2), (artifact, 3)]
+    assert actual.subtitle_entry_ids == ["s1", "clone", "s2"]

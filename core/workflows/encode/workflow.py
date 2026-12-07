@@ -1292,10 +1292,10 @@ class EncodeWorkflow(QObject):
                     Path(prepared.path), int(spec.stream_index), int(spec.offset_ms or 0),
                 ))
             else:
-                offset_ms = 0
-                if spec.video.bluray_dovi_start_offset_s is not None:
-                    artifact_start_s = _stream_start_time(self._ffprobe_path(), Path(prepared.path), 0)
-                    offset_ms = round(1000 * (prepared.start_offset_s - artifact_start_s))
+                # Départ voulu (départ du flux dans sa source + délai) moins celui que l'intermédiaire livre : appliqué
+                # une fois, pour toute vidéo réencodée (l'intermédiaire peut repartir de zéro).
+                artifact_start_s = _stream_start_time(self._ffprobe_path(), Path(prepared.path), 0)
+                offset_ms = round(1000 * (prepared.start_offset_s - artifact_start_s))
                 refs.append(_NativeVideoArtifactRef(Path(prepared.path), 0, offset_ms, reencoded=True))
         _assemble_encode_output_native(
             config,
@@ -3239,8 +3239,9 @@ class EncodeWorkflow(QObject):
         video = next((stream for stream in self._ffprobe_stream_dicts(payload) if stream.get("index") == 0), {})
         if video.get("start_time") in (None, "N/A"):
             raise EncodeError(translate_text("Départ de la vidéo Dolby Vision illisible dans {name}.", name=artifact.name))
-        late_ms = round(timestamp_seconds(video["start_time"]) * 1000)
-        if late_ms > 1:
+        late_s = timestamp_seconds(video["start_time"])
+        late_ms = max(1, round(late_s * 1000))
+        if late_s > 0.0005:  # premier tick (1 ms) exigé
             raise EncodeError(translate_text(
                 "{name} : une piste de la playlist démarre {ms} ms avant la vidéo Dolby Vision ; encodage non pris en "
                 "charge. Remuxez d'abord la playlist (chaque piste y garde sa place), puis encodez le remux.",
@@ -3248,9 +3249,10 @@ class EncodeWorkflow(QObject):
 
     def _p7_subtitle_shift_errors(self, config: EncodeConfig, artifacts: list[Path], selected_backend: str,
                                   signals: TaskSignals | None = None) -> list[str]:
-        """D2 : sous-titre PGS d'un artefact P7 avancé avant zéro dont une image est encore affichée à zéro (décodeur
-        PGS indépendant, ``Chronology``, sur les jeux passés sous zéro) — l'assemblage natif la reprend, le muxage
-        FFmpeg la perdrait : refus explicite. Rien d'affiché à zéro (piste vide, tardive, image déjà effacée) : admis."""
+        """D2 : sous-titre PGS d'un artefact P7 avancé avant zéro, en muxage FFmpeg (qui écarte les jeux passés sous
+        zéro, l'assemblage natif les reprend). Rien n'est perdu seulement si aucune image n'est affichée à zéro
+        (décodeur PGS indépendant, ``Chronology``, jeux à zéro compris) et si le premier jeu après zéro ouvre une
+        époque (ou un point d'acquisition) : il ne réutilise alors aucune ressource d'un jeu écarté. Sinon refus."""
         if selected_backend == "native" or not artifacts:
             return []
         from core.bluray_p7.pgs import Chronology, PgsDecodeError, split_segments
@@ -3273,17 +3275,24 @@ class EncodeWorkflow(QObject):
             reader = MatroskaReader(key[0])
             number = reader.tracks()[key[1]].number
             built = Chronology()
-            visible = True  # charge illisible : perte non exclue
+            lost = True  # charge illisible : perte non exclue
             try:
+                dropped = False
+                following: bytes | None = None
                 for block in reader.blocks(track_numbers={number}):
                     time_ms = round(block.timestamp_ms + shift)
-                    if time_ms >= 0:
+                    if time_ms > 0:
+                        following = block.payload
                         break
+                    dropped = dropped or time_ms < 0
                     built.add(time_ms, split_segments(block.payload), block.duration_ms)
                 visible = built.state_at(0)[0]
+                reopens = following is None or (len(following) > 10 and following[0] == 0x16
+                                                 and following[10] in (0x80, 0x40))
+                lost = visible or (dropped and not reopens)
             except (PgsDecodeError, ValueError, IndexError):
                 pass
-            if visible:
+            if lost:
                 errors.append(translate_text(
                     "Sous-titre PGS #{index} de la playlist avancé de {ms} ms : muxage natif requis (le muxage FFmpeg "
                     "perdrait l'image qui chevauche le début).", index=key[1], ms=round(-shift)))
@@ -3689,11 +3698,15 @@ class EncodeWorkflow(QObject):
                 raise EncodeError(f"Vidéo supplémentaire de {source.name} retenue avec la P7 : non prise en charge ; "
                                   "retirez-la ou choisissez « Remux HDR10, base seule ».")
 
-        # Références explicites : chaque piste audio nomme sa source, copie générique des sous-titres résolue.
-        subtitles, complete = self._resolved_subtitle_tracks_for_encode(
-            config, list(_resolve_source_layout(config).sources))
-        if not complete:
-            raise EncodeError("Sous-titres des sources illisibles : impossible de préparer la vidéo Dolby Vision.")
+        # Références explicites : chaque piste audio nomme sa source ; copie générique des sous-titres résolue (une
+        # liste explicite est gardée telle quelle, doublons et identifiants de ligne compris).
+        subtitles = list(config.subtitle_tracks)
+        if config.copy_subtitles and not subtitles:
+            subtitles, complete = self._resolved_subtitle_tracks_for_encode(
+                config, list(_resolve_source_layout(config).sources))
+            if not complete:
+                raise EncodeError(translate_text(
+                    "Sous-titres des sources illisibles : impossible de préparer la vidéo Dolby Vision."))
         config = explicit_references(config, subtitles)
 
         def run(command, label):
@@ -3765,7 +3778,15 @@ class EncodeWorkflow(QObject):
         config = self._prepare_bluray_dolby_vision(config, work_dir, signals)
         from core.workflows.encode.line_aliases import split_duplicate_lines, work_dir_alias
 
-        # Lignes du même flux (occurrences, clones, copies BACKUP) : chacune son chemin, ses réglages.
+        # Lignes du même flux (occurrences, clones, copies BACKUP) : chacune son chemin, ses réglages. Copie générique
+        # des sous-titres figée d'abord sur les sources d'origine (un alias n'en ajoute aucune).
+        from core.workflows.encode.line_aliases import duplicate_lines
+
+        if duplicate_lines(config) and config.copy_subtitles and not config.subtitle_tracks:
+            subtitles, complete = self._resolved_subtitle_tracks_for_encode(
+                config, list(_resolve_source_layout(config).sources))
+            if complete:
+                config = dataclasses.replace(config, subtitle_tracks=subtitles)
         config = split_duplicate_lines(config, work_dir_alias(work_dir))
         config = self.resolve_dovi_sources(config, allow_tool_fallback=True)
         primary = self._primary_video_settings(config)

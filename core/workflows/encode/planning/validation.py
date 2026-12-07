@@ -141,6 +141,11 @@ def validate_encode_config(
     disc_conflict = disc_write_conflict(config.output, encode_input_paths(config))
     if disc_conflict:
         errors.append(disc_conflict)
+    if config.work_dir is not None:
+        # Dossier de travail (préparation P7, alias, intermédiaires) : jamais dans l'arborescence d'un disque lu.
+        work_conflict = disc_write_conflict(Path(config.work_dir) / ".muxiveo-work", encode_input_paths(config))
+        if work_conflict:
+            errors.append(work_conflict)
     output_dir = config.output.parent
     length_error = windows_path_length_error(config.output)
     if length_error:

@@ -44,10 +44,12 @@ def merge_remux_into_encode_config(
         ordered_source = source_by_index.get(file_index)
         if ordered_source is None:
             continue
+        # Ancien format sans identifiant : piste cherchée dans l'occurrence désignée (deux occurrences du même
+        # fichier ont chacune leurs lignes).
         ordered_track = (
             remux_track_map_by_id.get(entry_id)
             if entry_id
-            else remux_track_map.get((ordered_source.path, mkv_tid))
+            else next((track for track in ordered_source.tracks if track.mkv_tid == mkv_tid), None)
         )
         if ordered_track is None:
             continue
