@@ -426,7 +426,8 @@ class VideoEncodeSettings:
     # le confirme par sa propre détection, la validation s'en sert sans sonder la playlist.
     bluray_dolby_vision_pair: bool = field(default=False, repr=False, compare=False)
     bluray_dovi_el_type: str | None = field(default=None, repr=False, compare=False)
-    # Départ de la BL relativement à la playlist complète, avant séparation audio/vidéo.
+    # Départ de la vidéo P7 dans l'artefact de la lecture unique (s), restauré après une étape vidéo seule ;
+    # None : départ nul (vidéo en tête de l'artefact).
     bluray_dovi_start_offset_s: float | None = field(default=None, repr=False, compare=False)
     # Restauration en HDR10 : statistiques de l'image restaurée écrites par le moteur (MaxCLL/MaxFALL exacts).
     restore_statistics: Path | None = field(default=None, repr=False, compare=False)

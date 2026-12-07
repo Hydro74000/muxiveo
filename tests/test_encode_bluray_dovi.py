@@ -27,10 +27,19 @@ def bluray_encode(tmp_path, monkeypatch):
     })
     pair = BluRayDolbyVision(3, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
     detect = Mock(return_value=pair)
-    prepare = Mock(return_value=tmp_path / "p7.mkv")
     monkeypatch.setattr(bluray_dovi, "detect_bluray_dolby_vision", detect)
-    monkeypatch.setattr(bluray_dovi, "prepare_bluray_dolby_vision", prepare)
-    monkeypatch.setattr(bluray_dovi, "require_common_origin", Mock())
+    from core.bluray_p7 import prepare as prepare_module
+
+    def prepared(_source, _pair, _folder, *, retained, raw_base, **_kwargs):
+        """Lecture unique simulée : P7, BL brute éventuelle, puis flux retenus dans l'ordre."""
+        first = 2 if raw_base else 1
+        return SimpleNamespace(path=tmp_path / "p7.mkv", tracks={index: first + rank for rank, index in enumerate(retained)},
+                               raw_base_track=1 if raw_base else None, advance_ms=0, signatures={})
+
+    prepare = Mock(side_effect=prepared)
+    prepare.return_value = tmp_path / "p7.mkv"  # chemin de l'artefact (assertions)
+    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: {})
+    monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", prepare)
     config = EncodeConfig(
         source, tmp_path / "out.mkv", work_dir=tmp_path,
         video=VideoEncodeSettings(codec="copy", stream_index=3),
@@ -41,19 +50,21 @@ def bluray_encode(tmp_path, monkeypatch):
     return workflow, config, detect, prepare
 
 
-def test_prepared_p7_retains_playlist_relative_offset_and_remaps_only_video(bluray_encode):
+def test_every_playlist_track_is_read_from_the_single_pass_artifact(bluray_encode):
+    """Vidéo P7, audio et décalages lus dans ``p7.mkv`` (même chronologie : plus de compensation du départ des
+    couches) ; la source principale, la playlist, devient l'artefact."""
     workflow, config, _, prepare = bluray_encode
     actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
     prepared_source = prepare.return_value
-    assert actual.video.source_path == prepared_source
-    assert actual.video.stream_index == 0
-    assert actual.video.bluray_dovi_start_offset_s == 1.0
-    assert actual.source == config.source
-    assert actual.audio_tracks == config.audio_tracks
+    assert (actual.video.source_path, actual.video.stream_index) == (prepared_source, 0)
+    assert actual.video.bluray_dovi_start_offset_s is None
+    assert actual.source == prepared_source
+    assert [(audio.source_path, audio.stream_index) for audio in actual.audio_tracks] == [(prepared_source, 1)]
     assert actual.track_time_offsets == [
         TrackOffset("video", prepared_source, 0, 125),
-        TrackOffset("audio", config.source, 2, 250),
+        TrackOffset("audio", prepared_source, 1, 250),
     ]
+    assert prepare.call_args.kwargs["retained"] == (2,) and prepare.call_args.kwargs["raw_base"] is False
     assert prepare.call_args.kwargs["ffprobe"] == workflow._ffprobe_path()
 
 
@@ -154,14 +165,15 @@ def test_cancelled_p7_probe_emits_cancelled(bluray_encode, qt_app, monkeypatch, 
     prepare.assert_not_called()
 
 
-def test_ffmpeg_copy_combines_user_delay_and_p7_start_on_video_input(bluray_encode):
+def test_ffmpeg_copy_applies_only_the_user_delay_on_the_artifact_video(bluray_encode):
     workflow, config, _, prepare = bluray_encode
     actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
     command = workflow._build_runtime_single_pass_with_sync(actual)
+    assert "bluray:" not in " ".join(command)
     source = str(prepare.return_value)
-    video_input = next(i for i, value in enumerate(command) if value == source and command[i - 1] == "-i"
-                       and command[i - 3] == "-itsoffset")
-    assert float(command[video_input - 2]) == pytest.approx(1.125)
+    shifts = sorted(float(command[i - 2]) for i, value in enumerate(command)
+                    if value == source and command[i - 1] == "-i" and command[i - 3] == "-itsoffset")
+    assert shifts == [pytest.approx(0.125), pytest.approx(0.25)]
 
 
 def test_multipiste_p7_copy_preserves_seek_separately_from_source_delay():
@@ -201,16 +213,19 @@ def test_encode_job_preserves_base_only_and_refuses_explicit_dolby_vision(tmp_pa
         resolve_encode(incompatible, remux, **kwargs)
 
 
-def test_p7_and_base_only_clones_keep_the_video_delay(bluray_encode):
+def test_p7_and_base_only_clones_read_the_artifact_and_keep_the_video_delay(bluray_encode):
+    """P7 + BL seule du même couple (D6) : BL brute en seconde piste de l'artefact, chacune garde le délai vidéo."""
     workflow, config, _, prepare = bluray_encode
     base_only = replace(config.video, bluray_base_only=True)
     config = replace(config, video_tracks=[config.video, base_only])
     actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
-    assert actual.video_tracks[1] is base_only
+    artifact = prepare.return_value
+    assert [(video.source_path, video.stream_index) for video in actual.video_tracks] == [(artifact, 0), (artifact, 1)]
+    assert prepare.call_args.kwargs["raw_base"] is True
     assert actual.track_time_offsets == [
-        TrackOffset("video", config.source, 3, 125),
-        TrackOffset("video", prepare.return_value, 0, 125),
-        TrackOffset("audio", config.source, 2, 250),
+        TrackOffset("video", artifact, 0, 125),
+        TrackOffset("video", artifact, 1, 125),
+        TrackOffset("audio", artifact, 2, 250),
     ]
 
 
@@ -236,22 +251,22 @@ def test_layer_type_relecture_is_cancellable(bluray_encode, monkeypatch):
     assert DoviProfileDetector._run_tool(["true"], None).returncode == 0  # sans jeton : comportement inchangé
 
 
-def test_p7_encode_checks_the_origin_of_every_playlist_track_it_reads(bluray_encode, monkeypatch):
+def test_p7_encode_reads_every_playlist_track_it_needs_in_one_pass(bluray_encode, monkeypatch):
+    """Audio et sous-titres lus dans la playlist retenus dans la passe ; refus motivé de la préparation traduit."""
+    from core.bluray_p7.confirm import PassCheckError
+
     workflow, config, _, prepare = bluray_encode
     config = replace(config, subtitle_tracks=[(config.source, 6)], copy_subtitles=False)
-    workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
-    assert bluray_dovi.require_common_origin.call_args.kwargs["retained_streams"] == [2, 6]
-
-    monkeypatch.setattr(bluray_dovi, "require_common_origin",
-                        Mock(side_effect=RuntimeError("pistes décalées ; base seule")))
-    prepare.reset_mock()
+    actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    assert prepare.call_args.kwargs["retained"] == (2, 6)
+    assert actual.subtitle_tracks == [(prepare.return_value, 2)]
+    prepare.side_effect = PassCheckError("piste 6 refusée ; base seule")
     with pytest.raises(EncodeError, match="base seule"):
         workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
-    prepare.assert_not_called()
 
 
 def test_p7_encode_also_runs_with_ffmpeg_muxing(bluray_encode):
-    # Pistes de la playlist lues directement par FFmpeg, à l'origine commune exigée : muxage FFmpeg admis.
+    # Pistes de la playlist lues dans l'artefact Matroska : muxage FFmpeg admis.
     workflow, config, _, prepare = bluray_encode
     for variant in (replace(config, mux_backend="ffmpeg"), replace(config, output=config.output.with_suffix(".mp4"))):
         prepare.reset_mock()
@@ -291,7 +306,7 @@ def test_strict_native_validation_plans_the_rebuilt_p7_inputs(bluray_encode):
 
 def test_implicit_subtitle_copy_from_the_playlist_is_checked_even_when_another_file_is_the_main_source(
         bluray_encode, monkeypatch, tmp_path):
-    workflow, config, _, _ = bluray_encode
+    workflow, config, _, prepare = bluray_encode
     playlist = config.source
     main = tmp_path / "main.mkv"
     main.touch()
@@ -303,4 +318,20 @@ def test_implicit_subtitle_copy_from_the_playlist_is_checked_even_when_another_f
     # Source principale MKV ; vidéo P7 et audio lus dans la playlist ; sous-titres copiés sans sélection.
     video = replace(config.video, source_path=playlist)
     config = replace(config, source=main, video=video, video_tracks=[video], copy_subtitles=True, subtitle_tracks=[])
-    assert workflow._playlist_streams(config, playlist) == [2, 6, 7]
+    actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    # Copie générique résolue en liste explicite (ordre conservé), tous les sous-titres de la playlist retenus.
+    assert prepare.call_args.kwargs["retained"] == (2, 6, 7)
+    artifact = prepare.return_value
+    assert actual.source == main and actual.subtitle_tracks[-2:] == [(artifact, 2), (artifact, 3)]
+
+
+def test_pgs_of_the_playlist_advanced_before_zero_needs_native_muxing(bluray_encode):
+    """D2 : sous-titre de la playlist avancé avant zéro — refusé en muxage FFmpeg (image du début perdue), admis en
+    natif (l'assemblage reprend l'état à zéro)."""
+    workflow, config, _, _ = bluray_encode
+    video = replace(config.video, bluray_dolby_vision_pair=True)
+    config = replace(config, video=video, video_tracks=[video], subtitle_tracks=[(config.source, 6)],
+                     track_time_offsets=[*config.track_time_offsets, TrackOffset("subtitle", config.source, 6, -800)])
+    assert workflow._p7_subtitle_shift_errors(config, "ffmpeg")
+    assert "#6" in workflow._p7_subtitle_shift_errors(config, "ffmpeg")[0]
+    assert not workflow._p7_subtitle_shift_errors(config, "native")

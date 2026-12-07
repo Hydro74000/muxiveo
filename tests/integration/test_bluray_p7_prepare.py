@@ -517,3 +517,67 @@ def test_real_playlist_remux_gives_the_same_track_identifiers_twice(tmp_path, qt
         identifiers.append([track.uid for track in MatroskaReader(output).tracks()])
         output.unlink()
     assert identifiers[0] == identifiers[1]
+
+
+@pytest.mark.skipif(not PLAYLIST, reason="MUXIVEO_TEST_BLURAY_P7_PLAYLIST absent")
+def test_real_playlist_encode_reads_the_disc_once_and_keeps_every_track_in_place(tmp_path, qt_app):
+    """Encodage réel (copie P7, deux audio dont un décalé, un PGS) : toutes les pistes lues dans l'artefact de la
+    passe unique, aucune lecture de la playlist ensuite, P7 conservée, audio identique à la lecture ``bluray:`` et
+    placé comme elle (décalage compris)."""
+    import unittest.mock
+
+    from core.inspector import FileInspector
+    from core.workflows.common.track_types import TrackOffset
+    from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, VideoEncodeSettings
+    from tests.integration._synth import wait_task
+
+    playlist = Path(str(PLAYLIST))
+    info = FileInspector().inspect(playlist)
+    pair = info.bluray_dolby_vision
+    assert pair is not None
+    audio = [track.index for track in info.audio_tracks][:2]
+    subtitle = info.subtitle_tracks[0].index
+    output = tmp_path / "encode.mkv"
+    config = EncodeConfig(
+        playlist, output, work_dir=tmp_path / "work",
+        video=VideoEncodeSettings(codec="copy", stream_index=pair.base_index, bluray_dolby_vision_pair=True),
+        audio_tracks=[AudioTrackSettings(index, source_path=playlist) for index in audio],
+        subtitle_tracks=[(playlist, subtitle)], copy_subtitles=False, keep_chapters=False, mux_backend="auto",
+        track_time_offsets=[TrackOffset("audio", playlist, audio[1], 250)],
+    )
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False)
+    logs: list[str] = []
+    workflow.log_message.connect(lambda level, message: logs.append(f"{level} {message}"))
+    commands: list[list[str]] = []
+    original = subprocess.Popen
+
+    def spy(command, *args, **kwargs):
+        commands.append([str(part) for part in command])
+        return original(command, *args, **kwargs)
+
+    with unittest.mock.patch("subprocess.Popen", spy):
+        state = wait_task(workflow.run(config), timeout=900.0)
+    assert state["failed"] is None, (state["failed"], logs[-10:])
+    after = commands[next(rank for rank, command in enumerate(commands) if "pipe:0" in command) + 1:]
+    assert not [command for command in after if any("bluray:" in part or part.endswith(".m2ts") for part in command)]
+    probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                       "stream=index,codec_name,start_time:stream_side_data=dv_profile",
+                                       "-of", "json", str(output)],
+                                      check=True, capture_output=True, text=True, timeout=120).stdout)["streams"]
+    assert [stream["codec_name"] for stream in probe] == ["hevc", "dts", "dts", "hdmv_pgs_subtitle"]
+    assert probe[0]["side_data_list"][0]["dv_profile"] == 7
+    reading = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}",
+         "-show_entries", "stream=index,start_time:format=start_time", "-of", "json"],
+        check=True, capture_output=True, text=True, timeout=300).stdout)
+    origin = float(reading["format"]["start_time"])
+    starts = {stream["index"]: float(stream["start_time"]) - origin for stream in reading["streams"]}
+    for position, index, shift in ((1, audio[0], 0), (2, audio[1], 0.25)):
+        assert abs(float(probe[position]["start_time"]) - starts[index] - shift) < 0.002
+    hashes = [subprocess.run(["ffmpeg", "-v", "error", *source, "-map", f"0:{index}", "-c", "copy", "-f", "streamhash",
+                              "-hash", "md5", "-"], check=True, capture_output=True, text=True,
+                             timeout=600).stdout.split("=")[-1]
+              for source, index in ((["-i", str(output)], 1),
+                                    (["-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}"],
+                                     audio[0]))]
+    assert hashes[0] == hashes[1]

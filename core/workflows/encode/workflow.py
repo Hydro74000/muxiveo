@@ -3191,6 +3191,33 @@ class EncodeWorkflow(QObject):
                 f"Backend natif indisponible : {reason}."
                 for reason in mux_decision.diagnostics
             )
+        errors.extend(self._p7_subtitle_shift_errors(config, mux_decision.selected))
+        return errors
+
+    def _p7_subtitle_shift_errors(self, config: EncodeConfig, selected_backend: str) -> list[str]:
+        """D2 : sous-titre PGS d'une playlist P7 avancé avant zéro — l'assemblage natif garde l'image qui chevauche
+        le début, le muxage FFmpeg la perdrait : refus explicite plutôt qu'une sortie sans ce sous-titre."""
+        if selected_backend == "native":
+            return []
+        from core.i18n import translate_text
+        from core.workflows.remux_bluray_dovi import playlist_key
+
+        playlists = {playlist_key(self._video_source_from_settings(config, video))
+                     for video in self._video_tracks(config)
+                     if video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video)}
+        if not playlists:
+            return []
+        errors = []
+        for offset in config.track_time_offsets:
+            shift: float = offset.offset_ms
+            if offset.calibration:
+                segments = offset.calibration.get("segments") or [{}]
+                shift = min(float(segment.get("shift_ms", 0) or 0) for segment in segments)
+            if (offset.track_type.strip().lower() == "subtitle" and shift < 0
+                    and playlist_key(offset.source_path) in playlists):
+                errors.append(translate_text(
+                    "Sous-titre PGS #{index} de la playlist avancé de {ms} ms : muxage natif requis (le muxage FFmpeg "
+                    "perdrait l'image qui chevauche le début).", index=offset.stream_index, ms=round(-shift)))
         return errors
 
     def _backends_for_config(self, config: EncodeConfig) -> list[Any]:
@@ -3509,35 +3536,18 @@ class EncodeWorkflow(QObject):
             return found.el_type
         raise EncodeError(f"Dolby Vision P7 Blu-ray : type FEL/MEL illisible sur la vidéo reconstituée ({artifact.name}).")
 
-    def _playlist_streams(self, config: EncodeConfig, playlist: Path) -> list[int]:
-        """Flux audio et sous-titres que l'encodage lit dans ``playlist`` (copie générique des sous-titres comprise)."""
-        streams = [int(audio.stream_index) for audio in config.audio_tracks
-                   if Path(audio.source_path or config.source) == playlist]
-        streams += [int(index) for path, index in config.subtitle_tracks if Path(path) == playlist]
-        # Copie générique des sous-titres : TOUTES les sources du layout (vidéo, audio…), pas seulement la source
-        # principale — mêmes sources que la résolution du plan.
-        from core.workflows.encode.planning.sources import resolve_source_layout
-
-        swept = {Path(source) for source in resolve_source_layout(config).sources}
-        if config.copy_subtitles and not config.subtitle_tracks and playlist in swept:
-            payload = self._hdr_metadata_service.ffprobe_streams_payload(playlist) or {}
-            streams += [index for stream in self._ffprobe_stream_dicts(payload)
-                        if stream.get("codec_type") == "subtitle" and isinstance(index := stream.get("index"), int)]
-        return streams
-
     def _with_planned_p7(self, config: EncodeConfig, converted: Callable[[VideoEncodeSettings], bool]) -> EncodeConfig:
-        """Configuration prévue : vidéos ``converted`` lues dans leur P7 Matroska (une par vidéo, rien n'est lu)."""
-        videos = self._video_tracks(config)
-        planned = [
-            dataclasses.replace(video, source_path=Path("<P7>") / f"bluray-dovi-{rank}" / "p7.mkv", stream_index=0)
-            if converted(video) else video
-            for rank, video in enumerate(videos)
-        ]
-        if not videos or planned == videos:
+        """Configuration prévue : playlists des vidéos ``converted`` lues dans leur artefact (vidéo, BL brute, audio,
+        sous-titres explicites ; rien n'est lu) — même substitution qu'à l'exécution."""
+        from core.workflows.encode.bluray_p7 import planned_substitution
+
+        chosen = [video for video in self._video_tracks(config) if converted(video)]
+        if not chosen:
             return config
-        if not config.video_tracks:
-            return dataclasses.replace(config, video=planned[0])
-        return dataclasses.replace(config, video=planned[0], video_tracks=planned)
+        try:
+            return planned_substitution(config, chosen)
+        except ValueError:
+            return config  # piste absente du plan : signalée par la validation
 
     def _requests_bluray_layers(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
         """Vidéo d'une playlist Blu-ray à lire en P7 si la playlist porte un couple (détection à la préparation)."""
@@ -3548,20 +3558,23 @@ class EncodeWorkflow(QObject):
     def _prepare_bluray_dolby_vision(
         self, config: EncodeConfig, work_dir: Path, signals: TaskSignals | None,
     ) -> EncodeConfig:
-        """Vidéos Blu-ray Dolby Vision lues en P7 : couches réunies une fois par playlist, sources remplacées.
+        """Playlists Blu-ray Dolby Vision lues une seule fois (lot A3) : P7, BL brute (D6), audio et sous-titres que
+        l'encodage y lit, réunis dans ``p7.mkv`` sur la chronologie de la playlist ; configuration substituée.
 
-        Couples détectés d'abord (tous, avant tout démuxage), puis préparation. Couple annoncé par l'inspection
-        mais introuvable ici (dovi_tool en échec…) : refus, jamais une sortie HDR10 seule à la place.
+        Couples détectés d'abord (tous, avant toute lecture). Couple annoncé par l'inspection mais introuvable ici
+        (dovi_tool en échec…) : refus, jamais une sortie HDR10 seule à la place.
         """
-        from core.bluray_dovi import prepare_bluray_dolby_vision, require_common_origin
-        from core.matroska.hevc.access_units import HevcStreamCancelled
-        from core.matroska.writer import MatroskaWriteCancelled
-        from core.subprocess_utils import ProbeCancelledError
+        from core.bluray_p7.confirm import PassCheckError
+        from core.bluray_p7.prepare import inspect_playlist, prepare_bluray_playlist
+        from core.workflows.encode.bluray_p7 import (
+            EncodePlaylistArtifact, explicit_references, plan_playlists, substitute,
+        )
+        from core.workflows.remux_bluray_dovi import playlist_key
 
         cancel_event = signals._cancel_event if signals is not None else None
         dovi_tool = self._bins.get("dovi_tool") or "dovi_tool"
         pairs: dict[Path, tuple[BluRayDolbyVision | None, float]] = {}
-        planned: list[tuple[VideoEncodeSettings, Path, int, BluRayDolbyVision | None, float]] = []
+        retained_pairs: dict = {}
         for video in self._video_tracks(config):
             source = self._video_source_from_settings(config, video)
             stream_index = self._video_stream_from_settings(video)
@@ -3571,80 +3584,84 @@ class EncodeWorkflow(QObject):
                     f"{source.name} : les options Dolby Vision exigent la piste P7 complète, "
                     "base et couche d’amélioration."
                 )
-            pair, start_offset_s = None, 0.0
-            if self._requests_bluray_layers(config, video):
-                self._check_cancelled(signals)
-                if source not in pairs:
-                    pairs[source] = self._bluray_dolby_vision_pair(source, signals)
-                pair, start_offset_s = pairs[source]
-                if pair is not None and pair.base_index != stream_index:
-                    pair = None
-                if pair is None and video.bluray_dolby_vision_pair:
-                    raise EncodeError(
-                        f"{source.name} : couple Dolby Vision Blu-ray reconnu à l'inspection mais introuvable à la "
-                        "préparation (dovi_tool indisponible ou en échec ?) ; P7 non reconstituée. Vérifiez dovi_tool "
-                        "ou choisissez « Remux HDR10, base seule »."
-                    )
-            planned.append((video, source, stream_index, pair, start_offset_s))
-        if not any(pair is not None for _video, _source, _index, pair, _start in planned):
+            if not self._requests_bluray_layers(config, video):
+                continue
+            self._check_cancelled(signals)
+            if source not in pairs:
+                pairs[source] = self._bluray_dolby_vision_pair(source, signals)
+            pair = pairs[source][0]
+            if pair is not None and pair.base_index != stream_index:
+                pair = None
+            if pair is None and video.bluray_dolby_vision_pair:
+                raise EncodeError(
+                    f"{source.name} : couple Dolby Vision Blu-ray reconnu à l'inspection mais introuvable à la "
+                    "préparation (dovi_tool indisponible ou en échec ?) ; P7 non reconstituée. Vérifiez dovi_tool "
+                    "ou choisissez « Remux HDR10, base seule »."
+                )
+            if pair is not None:
+                if retained_pairs.setdefault(playlist_key(source), (source, pair))[1] != pair:
+                    raise EncodeError(f"Deux vidéos Dolby Vision différentes retenues dans {source.name}.")
+        if not retained_pairs:
             return config
+
+        # Références explicites : chaque piste audio nomme sa source, copie générique des sous-titres résolue.
+        subtitles, complete = self._resolved_subtitle_tracks_for_encode(
+            config, list(_resolve_source_layout(config).sources))
+        if not complete:
+            raise EncodeError("Sous-titres des sources illisibles : impossible de préparer la vidéo Dolby Vision.")
+        config = explicit_references(config, subtitles)
 
         def run(command, label):
             self._check_cancelled(signals)
             self._runner._run_cmd(command, cwd=work_dir, label=label, signals=signals)
 
-        resolved: list[VideoEncodeSettings] = []
-        artifacts: dict[Path, tuple[Path, str]] = {}
-        source_remap: dict[tuple[Path, int], Path] = {}
-        unchanged_inputs: set[tuple[Path, int]] = set()
-        for video, source, stream_index, pair, start_offset_s in planned:
-            if pair is None:
-                unchanged_inputs.add((source, stream_index))
-                resolved.append(video)
-                continue
-            if source not in artifacts:
-                kind = f"P7 {pair.el_type}" if pair.el_type else "P7"
-                self.log_message.emit("INFO", f"Préparation Dolby Vision {kind} : {source.name}")
-                cancelled = cancel_event.is_set if cancel_event is not None else None
-                try:
-                    # Pistes de la playlist relues à part : même origine exigée avant tout démuxage.
-                    require_common_origin(
-                        source, pair, self._ffprobe_path(),
-                        retained_streams=self._playlist_streams(config, source), cancelled=cancelled,
-                    )
-                    # Départ rapporté à l'origine du conteneur, comme bluray_dovi_start_offset_s.
-                    artifact = prepare_bluray_dolby_vision(
-                        source, pair, work_dir / f"bluray-dovi-{len(artifacts)}",
-                        ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), dovi_tool=dovi_tool, run=run,
-                        cancelled=cancelled,
-                    )
-                except (ProbeCancelledError, HevcStreamCancelled, MatroskaWriteCancelled) as exc:
-                    raise TaskCancelledError() from exc
-                except RuntimeError as exc:
-                    if isinstance(exc, EncodeError):
-                        raise
-                    raise EncodeError(str(exc)) from exc
-                self._check_cancelled(signals)
-                artifacts[source] = artifact, self._prepared_p7_el_type(artifact, pair, signals)
-            artifact, el_type = artifacts[source]
-            source_remap[(source, stream_index)] = artifact
-            resolved.append(dataclasses.replace(
-                video, source_path=artifact, stream_index=0,
-                dovi_source_profile=f"p7_{el_type.lower()}",
-                bluray_dovi_el_type=el_type,
-                bluray_dovi_start_offset_s=start_offset_s,
-            ))
-        offsets = []
-        for offset in config.track_time_offsets:
-            key = (Path(offset.source_path), offset.stream_index)
-            prepared = source_remap.get(key)
-            if prepared is None or offset.track_type.strip().lower() != "video":
-                offsets.append(offset)
-                continue
-            if key in unchanged_inputs:
-                offsets.append(offset)
-            offsets.append(dataclasses.replace(offset, source_path=prepared, stream_index=0))
-        return dataclasses.replace(config, video=resolved[0], video_tracks=resolved, track_time_offsets=offsets)
+        cancelled = cancel_event.is_set if cancel_event is not None else (lambda: False)
+        artifacts = {}
+        for rank, plan in enumerate(plan_playlists(config, retained_pairs)):
+            kind = f"P7 {plan.pair.el_type}" if plan.pair.el_type else "P7"
+            self.log_message.emit("INFO", f"Préparation Dolby Vision {kind} : {plan.source.name}")
+            try:
+                inventory = inspect_playlist(plan.source, work_dir / f"bluray-dovi-{rank}-sondage",
+                                             ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), cancelled=cancelled,
+                                             warn=lambda message: self.log_message.emit("WARN", message))
+                prepared = prepare_bluray_playlist(
+                    plan.source, plan.pair, work_dir / f"bluray-dovi-{rank}", retained=plan.retained,
+                    raw_base=plan.raw_base,
+                    expected_signatures={index: entry.signature for index, entry in inventory.items()},
+                    ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), dovi_tool=dovi_tool, run=run,
+                    cancelled=cancelled, warn=lambda message: self.log_message.emit("WARN", message))
+            except TaskCancelledError:
+                raise
+            except (PassCheckError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, EncodeError):
+                    raise
+                raise EncodeError(f"Préparation Dolby Vision de {plan.source.name} impossible : {exc}") from exc
+            self._check_cancelled(signals)
+            if prepared.advance_ms:
+                self.log_message.emit(
+                    "WARN", f"Vidéo Dolby Vision de {plan.source.name} en avance de {prepared.advance_ms} ms sur la "
+                            "lecture de la playlist : pistes des autres fichiers placées d'après l'artefact.")
+            artifacts[playlist_key(plan.source)] = (plan, EncodePlaylistArtifact(
+                prepared.path, dict(prepared.tracks), prepared.raw_base_track,
+                self._prepared_p7_el_type(prepared.path, plan.pair, signals),
+                self._video_start_in(prepared.path, signals)))
+        try:
+            return substitute(config, artifacts)
+        except ValueError as exc:
+            raise EncodeError(str(exc)) from exc
+
+    def _video_start_in(self, artifact: Path, signals: TaskSignals | None) -> float:
+        """Départ de la vidéo P7 (piste 0) sur l'origine de l'artefact (s) : règle générique du départ d'un flux dans
+        sa source, restaurée après une étape vidéo seule."""
+        payload = self._hdr_metadata_service.ffprobe_streams_payload(
+            artifact, cancel_event=signals._cancel_event if signals is not None else None) or {}
+        streams = self._ffprobe_stream_dicts(payload)
+        video = next((stream for stream in streams if stream.get("index") == 0), {})
+        container = payload.get("format")
+        origin = timestamp_seconds(container.get("start_time") if isinstance(container, dict) else None)
+        if video.get("start_time") in (None, "N/A"):
+            return 0.0
+        return max(0.0, timestamp_seconds(video["start_time"]) - origin)
 
     def prepare_dovi_sources(
         self,

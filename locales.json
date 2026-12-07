@@ -12482,5 +12482,9 @@
   "Départ de la piste illisible sur la playlist Blu-ray.": {
     "fra": "Départ de la piste illisible sur la playlist Blu-ray.",
     "eng": "Track start unreadable on the Blu-ray playlist."
+  },
+  "Sous-titre PGS #{index} de la playlist avancé de {ms} ms : muxage natif requis (le muxage FFmpeg perdrait l'image qui chevauche le début).": {
+    "fra": "Sous-titre PGS #{index} de la playlist avancé de {ms} ms : muxage natif requis (le muxage FFmpeg perdrait l'image qui chevauche le début).",
+    "eng": "PGS subtitle #{index} of the playlist advanced by {ms} ms: native muxing required (FFmpeg muxing would lose the image overlapping the start)."
   }
 }
