@@ -300,8 +300,10 @@ def _prepare(
         split_pids={pids[index] for index in retained if probe.streams[index].codec_name == "truehd"},
         filter_pids=set(filtered),
         keep_enhancement=keep_enhancement, cancelled=cancelled)
+    check_cancel()
     if (tight := check_estimate(work_dir, estimate_)) is not None:
         note(tight)
+    check_cancel()
 
     # -- passe unique ---------------------------------------------------------------------------------------
     pass_start = probe.firsts[pair.base_index] - PASS_LEAD_90K
