@@ -1169,3 +1169,18 @@ def test_disc_guard_resolves_parent_segments_and_preview_knows_object_audio(tmp_
     assert disc_write_conflict(root / "BDMV" / "STREAM" / ".." / ".." / "test.json", [playlist]) is None
     assert planned_rewrite_codec("TRUEHD", "TRUEHD", preserve_source=True, advanced_audio=True, offset_ms=-200,
                                  native=True, source="film.mkv", object_audio=True) is None
+
+
+def test_disc_guard_survives_a_symlink_loop_and_preview_knows_eac3_atmos(tmp_path: Path) -> None:
+    """Lien en boucle dans ``BDMV`` : garde rendue sans erreur ; E-AC-3 Atmos avancé en natif : aucune réécriture
+    annoncée (décalage simple, comme l'exécution)."""
+    import os
+
+    from core.bluray import disc_write_conflict
+    from core.workflows.common.sync_rewrite import planned_rewrite_codec
+
+    root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
+    os.symlink("boucle", root / "BDMV" / "boucle")
+    assert disc_write_conflict(tmp_path / "sortie.mkv", [playlist]) is None
+    assert planned_rewrite_codec("EAC3", "AAC", preserve_source=False, advanced_audio=True, offset_ms=-200,
+                                 native=True, source="film.mkv", object_audio=True) is None

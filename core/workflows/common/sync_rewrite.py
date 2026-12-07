@@ -231,7 +231,7 @@ def planned_rewrite_codec(
     """
     source_key = normalized_rewrite_codec(source_codec)
     target_key = normalized_rewrite_codec(target_codec)
-    if source_key in REWRITE_AUDIO_CODECS:
+    if source_key in REWRITE_AUDIO_CODECS and not object_audio:  # même critère que l'exécution (E-AC-3 JOC)
         if preserve_source:
             return source_key
         return target_key if target_key in REWRITE_AUDIO_CODECS else None

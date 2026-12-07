@@ -453,14 +453,20 @@ def disc_tree_of(path: Path | str) -> list[Path]:
         for current, directories, files in os.walk(folder):
             for name in directories:
                 entry = Path(current) / name
-                if entry.is_symlink():
-                    target = entry.resolve()
-                    places.append(target)
-                    pending.append(target)
+                try:
+                    if entry.is_symlink():
+                        target = entry.resolve()
+                        places.append(target)
+                        pending.append(target)
+                except (OSError, RuntimeError):  # lien en boucle ou illisible : sans cible à protéger
+                    continue
             for name in files:
                 entry = Path(current) / name
-                if entry.is_symlink():
-                    places.append(entry.resolve())
+                try:
+                    if entry.is_symlink():
+                        places.append(entry.resolve())
+                except (OSError, RuntimeError):
+                    continue
     return list(dict.fromkeys(places))
 
 

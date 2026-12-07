@@ -295,3 +295,21 @@ def test_remapped_chapters_never_keep_a_stale_crc():
     remapped, removed = remap_chapter_tracks(payload, {11: [99]})
     assert removed == 0 and _uids(remapped) == [(1, [99])]
     assert _invalid_crcs(MatroskaReader._raw_payload(remapped), frozenset({EDITION, ATOM, TRACK})) == []
+
+
+def test_chapter_shift_moves_local_chapters_but_not_linked_ones() -> None:
+    """Translation des chapitres copiés : un chapitre local suit, un chapitre lié à un autre segment garde ses bornes."""
+    from core.matroska.chapter_tracks import _remap_atom
+    from core.matroska.ebml import element, uint_element
+    from core.matroska.reader import payload_children
+
+    local = uint_element(bytes.fromhex("91"), 1_000_000_000) + uint_element(bytes.fromhex("92"), 2_000_000_000)
+    linked = local + element(bytes.fromhex("6e67"), bytes(16))
+
+    def bounds(atom: bytes) -> list[int]:
+        payload = next(value for element_id, value in payload_children(atom))
+        return [int.from_bytes(value, "big") for element_id, value in payload_children(payload)
+                if element_id in (bytes.fromhex("91"), bytes.fromhex("92"))]
+
+    assert bounds(_remap_atom(local, {}, 12_000_000)[0]) == [1_012_000_000, 2_012_000_000]
+    assert bounds(_remap_atom(linked, {}, 12_000_000)[0]) == [1_000_000_000, 2_000_000_000]

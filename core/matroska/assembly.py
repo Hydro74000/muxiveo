@@ -150,21 +150,24 @@ def _pgs_composition_state(payload: bytes) -> int | None:
     return payload[10]
 
 
-def _pgs_without_display(payload: bytes) -> bytes | None:
-    """Jeu PGS dont la composition n'affiche plus rien (aucun objet) : fenêtres, palettes et objets restent chargés
-    pour les jeux suivants. ``None`` si le jeu ne commence pas par un PCS lisible (charge compressée…)."""
-    if len(payload) < 14 or payload[0] != _PGS_PCS:
-        return None
-    size = int.from_bytes(payload[1:3], "big")
-    if size < 11 or len(payload) < 3 + size:
-        return None
-    data = payload[3:3 + size]
-    return bytes([_PGS_PCS]) + (11).to_bytes(2, "big") + data[:10] + b"\x00" + payload[3 + size:]
+def _pgs_clear(payloads: list[bytes]) -> bytes | None:
+    """Jeu d'effacement après ``payloads`` : PCS du dernier jeu sans objet (état normal, numéro de composition
+    suivant), fenêtres du dernier WDS (un effacement sans fenêtre peut être ignoré), fin de jeu."""
+    from core.bluray_p7.pgs import split_segments
 
-
-def _pgs_palette_update(payload: bytes) -> bool:
-    """PCS en tête du jeu marqué « mise à jour de palette seule » (composition affichée conservée)."""
-    return len(payload) >= 12 and payload[0] == _PGS_PCS and bool(payload[11] & 0x80)
+    pcs = wds = None
+    for payload in payloads:
+        for segment in split_segments(payload):
+            if segment[0] == _PGS_PCS:
+                pcs = segment
+            elif segment[0] == 0x17:
+                wds = segment
+    if pcs is None or len(pcs) < 14:
+        return None
+    data = pcs[3:]
+    number = (int.from_bytes(data[5:7], "big") + 1) % 65536
+    body = data[:5] + number.to_bytes(2, "big") + b"\x00\x00" + data[9:10] + b"\x00"
+    return bytes([_PGS_PCS]) + len(body).to_bytes(2, "big") + body + (wds or b"") + b"\x80\x00\x00"
 
 
 def _at_zero(block: MatroskaBlock, end_ns: int | None) -> MatroskaBlock:
@@ -196,7 +199,8 @@ class _Route:
         self.queued_bytes = 0
         self.own: Iterator[MatroskaMuxPacket] | None = None
         self._pgs = codec_id == _PGS_CODEC
-        self._subtitle = subtitle or self._pgs
+        # Répliques texte : durée Matroska seule porteuse de la fin (VobSub : durée interne au paquet, bloc écarté).
+        self._subtitle = subtitle and codec_id.startswith("S_TEXT/")
         # PGS sous zéro : (rang, bloc décalé) depuis le dernier jeu complet.
         self._carried: list[tuple[int, MatroskaBlock]] = []
 
@@ -221,8 +225,8 @@ class _Route:
         self._carried.append((sequence, block))
 
     def _text_at_zero(self, sequence: int, block: MatroskaBlock, timestamp_ns: int) -> list[MatroskaMuxPacket]:
-        """Réplique (hors PGS) dont la fin dépasse zéro : à zéro, durée raccourcie."""
-        if not self._subtitle or self._pgs:
+        """Réplique texte dont la fin dépasse zéro : à zéro, durée raccourcie."""
+        if not self._subtitle:
             return []
         duration_ns = block.duration_ns if block.duration_ns is not None else (
             None if block.duration_ms is None else block.duration_ms * 1_000_000)
@@ -231,11 +235,12 @@ class _Route:
         return [MatroskaMuxPacket(self.output_index, _at_zero(block, timestamp_ns + duration_ns), sequence)]
 
     def flush(self) -> list[MatroskaMuxPacket]:
-        """État PGS à zéro (premier bloc au-delà de zéro, ou fin de piste), reconstruit par le décodeur PGS
-        indépendant (``core.bluray_p7.pgs.Chronology`` : palettes, objets, échéances Matroska) : jeux depuis le dernier
-        jeu complet rejoués à zéro sans rien afficher (fenêtres, palettes et objets chargés pour la suite), puis le jeu
-        qui produit l'image encore visible à zéro, avec son échéance. Jeu illisible (charge compressée…) : jeux placés
-        à zéro tels quels, durées ramenées à leur fin."""
+        """État PGS à zéro (premier bloc au-delà de zéro, ou fin de piste) : jeux depuis le dernier jeu complet
+        rejoués à zéro dans leur ordre (le décodeur y retrouve composition, palettes et objets tels qu'à zéro), sans
+        durée sauf le dernier, qui porte l'échéance Matroska encore à venir. Échéance déjà passée (décodeur PGS
+        indépendant, ``Chronology``) alors que les jeux affichent encore : effacement ajouté (composition sans objet,
+        fenêtres du dernier jeu). Charge illisible (compressée) : jeux rejoués sans durée, ou écartés si le dernier
+        a expiré."""
         carried = self._carried
         self._carried = []
         if not carried:
@@ -248,44 +253,34 @@ class _Route:
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
             return time_ns, duration_ns
 
-        hidden: list[bytes] = []
-        producer: int | None = None
-        built = Chronology()
+        def at_zero(block: MatroskaBlock, end_ns: int | None) -> MatroskaBlock:
+            return replace(_at_zero(block, None), duration_ns=end_ns,
+                           duration_ms=None if end_ns is None else round(end_ns / 1_000_000))
+
+        timed, plain = Chronology(), Chronology()
         try:
-            for rank, (_sequence, block) in enumerate(carried):
+            for _sequence, block in carried:
                 time_ns, duration_ns = timing(block)
-                before = len(built.changes)
-                built.add(time_ns, split_segments(block.payload), duration_ns)
-                if len(built.changes) > before and not built.changes[-1].empty and built.changes[-1].time == time_ns:
-                    producer = rank
-                payload = _pgs_without_display(block.payload)
-                if payload is None:
-                    raise PgsDecodeError("jeu sans PCS")
-                hidden.append(payload)
-            visible, end_ns = built.state_at(0)
+                segments = split_segments(block.payload)
+                timed.add(time_ns, segments, duration_ns)
+                plain.add(time_ns, segments)
+            visible, end_ns = timed.state_at(0)
+            shown_by_sets = plain.state_at(0)[0]
         except (PgsDecodeError, ValueError, IndexError):
-            packets = []
-            for sequence, block in carried:
-                time_ns, duration_ns = timing(block)
-                end = None if duration_ns is None else max(self.scale_ns, time_ns + duration_ns)
-                packets.append(MatroskaMuxPacket(self.output_index, _at_zero(block, end), sequence))
-            return packets
-        packets = [MatroskaMuxPacket(self.output_index, replace(
-            _at_zero(block, None), payload=payload, duration_ns=None, duration_ms=None,
-            payload_bytes=len(payload) if block.payload_bytes else 0), sequence)
-            for (sequence, block), payload in zip(carried, hidden)]
-        if visible and producer is not None:
-            # Une mise à jour de palette s'applique à la composition affichée : suite rejouée depuis le dernier jeu
-            # de composition, jusqu'au jeu qui produit l'image ; ce dernier porte l'échéance.
-            base = producer
-            while base > 0 and _pgs_palette_update(carried[base][1].payload):
-                base -= 1
-            for rank in range(base, producer + 1):
-                sequence, block = carried[rank]
-                last = rank == producer
-                shown = replace(_at_zero(block, None), duration_ns=end_ns if last else None,
-                                duration_ms=None if not last or end_ns is None else round(end_ns / 1_000_000))
-                packets.append(MatroskaMuxPacket(self.output_index, shown, sequence))
+            time_ns, duration_ns = timing(carried[-1][1])
+            if duration_ns is not None and time_ns + duration_ns <= 0:
+                return []
+            return [MatroskaMuxPacket(self.output_index, at_zero(block, None), sequence) for sequence, block in carried]
+        packets = [MatroskaMuxPacket(self.output_index, at_zero(block, end_ns if rank == len(carried) - 1 and visible
+                                                                else None), sequence)
+                   for rank, (sequence, block) in enumerate(carried)]
+        if shown_by_sets and not visible:
+            sequence, block = carried[-1]
+            cleared = _pgs_clear([payload for _sequence, item in carried for payload in (item.payload,)])
+            if cleared is not None:
+                packets.append(MatroskaMuxPacket(self.output_index, replace(
+                    at_zero(block, None), payload=cleared, payload_bytes=len(cleared) if block.payload_bytes else 0),
+                    sequence))
         return packets
 
 

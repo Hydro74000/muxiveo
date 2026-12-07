@@ -23,11 +23,15 @@ CHAPTER_ATOM_ID = bytes.fromhex("b6")
 CHAPTER_TRACK_ID = bytes.fromhex("8f")
 CHAPTER_TRACK_UID_ID = bytes.fromhex("89")
 CHAPTER_TIME_IDS = (bytes.fromhex("91"), bytes.fromhex("92"))  # ChapterTimeStart, ChapterTimeEnd (ns)
+CHAPTER_SEGMENT_UUID_ID = bytes.fromhex("6e67")  # chapitre lié : bornes dans l'horloge d'un autre segment
 
 
 def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: int = 0) -> tuple[bytes | None, int]:
     """Chapitre réécrit (``None`` : retiré) et nombre de chapitres retirés (lui-même et ses enfants compris) ;
-    ``shift_ns`` : début et fin translatés (jamais sous zéro)."""
+    ``shift_ns`` : début et fin translatés (jamais sous zéro), sauf chapitre lié à un autre segment (RFC 9559
+    § 17.2.1 : ses bornes suivent l'horloge de ce segment)."""
+    if any(element_id == CHAPTER_SEGMENT_UUID_ID for element_id, _value in payload_children(payload)):
+        shift_ns = 0
     parts: list[bytes] = []
     removed = 0
     for element_id, value in payload_children(payload):

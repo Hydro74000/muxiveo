@@ -441,3 +441,20 @@ def test_pgs_state_at_zero_follows_palette_updates_and_matroska_deadlines() -> N
     visible, at_zero, expected, expected_at_zero = _route_chronology(expired, -800)
     assert at_zero is expected_at_zero is False
     assert not any(shown for _time, shown in visible)
+
+
+def test_pgs_object_loaded_before_zero_is_still_decodable_after_it() -> None:
+    """Affichage à 500 ms, objet 1 chargé sans être affiché à 600 ms, affiché à 1 000 ms sans être renvoyé, effacé à
+    1 300 ms ; décalé de −800 ms : même chronologie que la source décalée (objet décodable à 200 ms)."""
+    from core.matroska.reader import MatroskaBlock
+    from tests._bluray_ts import end, erase, ods, pcs, pds, subtitle, wds
+
+    load = b"".join([pcs([(0, 0, False, 100, 900)], state=0), wds([(0, 100, 900, 4, 2)]),
+                     pds([(2, 60, 128, 128, 255)]), ods(1, [[2] * 4, [2] * 4]), end()])
+    show = b"".join([pcs([(1, 0, False, 100, 900)], state=0), wds([(0, 100, 900, 4, 2)]), end()])
+    blocks = [MatroskaBlock(1, 500, 0x80, b"".join(subtitle(1))), MatroskaBlock(1, 600, 0x80, load),
+              MatroskaBlock(1, 1000, 0x80, show), MatroskaBlock(1, 1300, 0x80, b"".join(erase()))]
+    visible, at_zero, expected, expected_at_zero = _route_chronology(blocks, -800)
+    assert at_zero is expected_at_zero is True
+    assert [change for change in visible if change[0] > 0] == [change for change in expected if change[0] > 0] \
+        == [(200, True), (500, False)]
