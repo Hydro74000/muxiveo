@@ -712,7 +712,7 @@ def _attached_picture_actions(
     return actions
 
 
-def _planned_rewrite_codecs(intents, settings) -> dict[tuple[int, str], str | None]:
+def _planned_rewrite_codecs(intents, settings, *, native: bool = False) -> dict[tuple[int, str], str | None]:
     """Codec prévu de l'artefact de chaque piste audio réécrite (aperçu des variantes)."""
     from core.workflows.common.sync_rewrite import planned_rewrite_codec
     from core.workflows.remux_sync_rewrite import audio_rewrite_preserve_source
@@ -726,7 +726,7 @@ def _planned_rewrite_codecs(intents, settings) -> dict[tuple[int, str], str | No
             track.orig_codec or track.codec, track.codec,
             preserve_source=audio_rewrite_preserve_source(track),
             advanced_audio=bool(settings is not None and settings.advanced_audio),
-            offset_ms=intent.offset_ms,
+            offset_ms=intent.offset_ms, native=native, source=intent.mapped_track.source_path,
         )
     return planned
 
@@ -1042,7 +1042,8 @@ def plan_remux(
         raise RemuxError("Options de synchronisation invalides")
     # En mode container, les calibrations sont appliquées par la réécriture sync réelle (remux_runtime).
     from core.workflows.physical_sync import preparation_commands
-    for mapped, output, command, calibration in preparation_commands(config, PREVIEW_TEMPORARY_DIR, ffmpeg_bin):
+    for mapped, output, command, calibration in preparation_commands(
+            config, PREVIEW_TEMPORARY_DIR, ffmpeg_bin, native=decision.selected == "native"):
         preparation_actions.append(RemuxPreparationAction(
             kind="physical_sync", description="Synchronisation physique", command=tuple(command),
             source_file_index=mapped.source_file_index, target_name=output.name,
@@ -1090,7 +1091,7 @@ def plan_remux(
         audio_variants = plan_native_audio_variants(config)
         preparation_actions.extend(_audio_variant_actions(
             config, ffmpeg_bin, audio_variants,
-            _planned_rewrite_codecs(rewrite_intents, sync_rewrite),
+            _planned_rewrite_codecs(rewrite_intents, sync_rewrite, native=decision.selected == "native"),
         ))
     else:
         if config.chapter_overrides:

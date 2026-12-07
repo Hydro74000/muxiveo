@@ -372,3 +372,26 @@ def test_dropped_packets_are_not_queued(tmp_path: Path, monkeypatch) -> None:
     # 5 000 paquets audio écartés (avant zéro) : aucun n'occupe la file.
     assert max(longest) < 100
     assert [ms for track, ms in _file_order(output) if track == 2] == list(range(0, 20_000, 20))
+
+
+def test_pgs_display_expired_before_zero_stays_hidden_but_keeps_its_resources() -> None:
+    """Jeu PGS affiché de 600 à 700 ms (durée Matroska), objet réaffiché à 1 000 ms sans être renvoyé, décalé de
+    −800 ms : écran vide à 0 (aucune durée nulle, relue indéfinie), objet affiché à 200 ms."""
+    from core.bluray_p7.pgs import Chronology, split_segments
+    from core.matroska.assembly import _Route
+    from core.matroska.reader import MatroskaBlock
+    from tests._bluray_ts import end, pcs, subtitle, wds
+
+    route = _Route(1, 0, -800 * 1_000_000, 1_000_000, "S_HDMV/PGS", True)
+    shown = b"".join(subtitle(1))
+    again = b"".join([pcs([(0, 0, False, 100, 900)], state=0), wds([(0, 100, 900, 4, 2)]), end()])
+    packets = [*route.packets(0, MatroskaBlock(1, 600, 0x80, shown, duration_ms=100)),
+               *route.packets(1, MatroskaBlock(1, 1000, 0x80, again, duration_ms=300))]
+    assert all(packet.block.duration_ms != 0 for packet in packets)
+    built = Chronology()
+    for packet in packets:
+        block = packet.block
+        built.add(block.timestamp_ms, split_segments(block.payload), block.duration_ms)
+    changes = built.finish()
+    visible = [(change.time, not change.empty) for change in changes]
+    assert visible == [(200, True), (500, False)]

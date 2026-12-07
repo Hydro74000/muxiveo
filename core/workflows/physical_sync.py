@@ -138,7 +138,7 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
                          sample_rates: Mapping[tuple[Path, int], int] | None = None,
                          restore_origins: Mapping[Path, Mapping[str, float]] | None = None,
                          restored: dict[Path, int] | None = None,
-                         kept_offsets: dict[tuple[int, str], int] | None = None):
+                         kept_offsets: dict[tuple[int, str], int] | None = None, native: bool = False):
     """Décrit chaque piste transformée ; le même contrat sert à la preview.
 
     ``sample_rates`` : débits des pistes audio (source, index), connus après la sonde du lancement.
@@ -147,7 +147,8 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
     audio, intégrée pour la part qui serait coupée, le reste noté dans ``restored`` (sortie → ms,
     décalage d'assemblage).
     ``kept_offsets`` : sous-titres image à décalage constant (explicite ou hérité en miroir), laissés en décalage
-    d'assemblage ((source, ligne) → ms) : aucune transformation n'est nécessaire, l'assemblage les place.
+    d'assemblage ((source, ligne) → ms) : aucune transformation n'est nécessaire, l'assemblage natif (``native``) les
+    place, image qui chevauche zéro comprise ; le muxage FFmpeg la perdrait (D2) : refus inchangé.
     """
     result: list[tuple[Any, Path, list[str], SyncCalibration]] = []
     root = Path(root)
@@ -179,7 +180,7 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
         if track.track_type == "subtitle" and config.sync_subtitles == "none" and not (track.time_shift_ms or calibrated):
             continue
         calibration = SyncCalibration.linear(mirror_offset) if mirror_offset else track_calibration(config, mapped)
-        if (track.track_type == "subtitle" and track.codec.casefold() not in _TEXT_SUBTITLE_CODECS
+        if (native and track.track_type == "subtitle" and track.codec.casefold() not in _TEXT_SUBTITLE_CODECS
                 and len(calibration.segments) == 1 and calibration.active_cadence is None):
             if kept_offsets is not None:
                 kept_offsets[(mapped.source_file_index, track.entry_id)] = round(calibration.segments[0].shift_ms)
@@ -276,7 +277,8 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
     sources = [replace(s, tracks=[replace(t) for t in s.tracks]) for s in config.sources]
     order = list(config.track_order)
     # La description/preview reste sans processus ; les origines sont résolues une fois au lancement.
-    preparation_commands(config, root, ffmpeg)  # Valider les transformations avant les sondes.
+    # Valider les transformations avant les sondes.
+    preparation_commands(config, root, ffmpeg, native=restore_matroska_origin)
     payloads = {path: probe_timestamp_payload(path, ffprobe, cancel_cb=cancel_cb)
                 for path in dict.fromkeys(Path(source.path) for source in config.sources)}
     origins = {path: common_timestamp_origin(payload) for path, payload in payloads.items()}
@@ -308,7 +310,8 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
     kept: dict[tuple[int, str], int] = {}
     for mapped, output, command, calibration in preparation_commands(
             config, root, ffmpeg, source_origins=origins, sample_rates=sample_rates,
-            restore_origins=restore_origins, restored=restored, kept_offsets=kept):
+            restore_origins=restore_origins, restored=restored, kept_offsets=kept,
+            native=restore_matroska_origin):
         if log is not None:
             track = mapped.track
             # Recalage affiché tel que demandé (sans la part d'origine intégrée).
@@ -358,8 +361,10 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
         origin = next(s for s in config.sources if s.file_index == mapped.source_file_index)
         # UID de sortie stable d'une exécution à l'autre : identité de la source d'origine (artefact P7, flux), sinon
         # contenu de l'intermédiaire (écrit en bitexact).
+        key = origin.stream_keys.get(int(mapped.stream_index), mapped.stream_index)
         sources.append(SourceInput(output, source_index, [track], origin_identity=(
-            f"{origin.origin_identity}:physical:{mapped.stream_index}:{output.name}" if origin.origin_identity else "")))
+            f"{origin.origin_identity}:physical:{key}" if origin.origin_identity else ""),
+            timeline_shift_ms=origin.timeline_shift_ms))
         for index, item in enumerate(order):
             if item[0] == mapped.source_file_index and item[1] == mapped.stream_index and (len(item) < 3 or item[2] == track.entry_id):
                 order[index] = (source_index, 0, track.entry_id)

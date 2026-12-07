@@ -156,7 +156,7 @@ def substitute(config: RemuxConfig,
             source, path=artifact.path, tracks=tracks, has_chapters=False, copy_tags=False, stream_keys=keys,
             origin_identity=source.origin_identity or deterministic_source_identity(Path(source.path)),
         ))
-    sources, calibrations = _realigned(config, sources, artifacts)
+    sources, calibrations, chapters = _realigned(config, sources, artifacts)
     order = []
     for item in config.track_order:
         file_index, mkv_tid, entry_id = track_order_parts(item)
@@ -168,7 +168,8 @@ def substitute(config: RemuxConfig,
         if rank is None:
             raise RemuxError(f"Piste {mkv_tid} de la playlist absente de l'artefact Dolby Vision.")
         order.append((file_index, rank, entry_id) if entry_id else (file_index, rank))
-    return replace(config, sources=sources, track_order=order, sync_calibrations=calibrations)
+    return replace(config, sources=sources, track_order=order, sync_calibrations=calibrations,
+                   chapter_overrides=chapters)
 
 
 def translated_calibration(payload: dict, donor_ms: int, output_ms: int) -> dict:
@@ -186,30 +187,31 @@ def translated_calibration(payload: dict, donor_ms: int, output_ms: int) -> dict
 
 def _realigned(config: RemuxConfig, sources: list[SourceInput],
                artifacts: dict[PlaylistKey, tuple[PlaylistPlan, PlaylistArtifact]],
-               ) -> tuple[list[SourceInput], dict]:
-    """Artefact en avance sur la lecture de sa playlist (premier contenu antérieur au départ du format, au plus une
-    demi-image) : toute la sortie suit, pour que chaque piste garde la place vue sur la playlist — décalages et
-    calibrations des autres sources, et calibrations des pistes de l'artefact (donneur translaté)."""
+               ) -> tuple[list[SourceInput], dict, list | None]:
+    """Artefact en avance sur la lecture de sa playlist (premier PTS vidéo antérieur au départ du format) : toute la
+    sortie suit, comme ``avoid_negative_ts`` de FFmpeg — décalage global d'assemblage des autres sources (jamais un
+    réglage de synchro : ni réécriture ni miroir déclenchés), chapitres personnalisés décalés d'autant ; calibrations
+    à coupures ou cadence des pistes de l'artefact ramenées à sa chronologie (décalages simples inchangés)."""
     advances = {key: artifact.advance_ms for key, (_plan, artifact) in artifacts.items()}
     total = max(advances.values(), default=0)
     if total <= 0:
-        return sources, config.sync_calibrations
+        return sources, config.sync_calibrations, config.chapter_overrides
     own = {source.file_index: advances.get(playlist_key(source.path), 0) for source in config.sources}
 
-    def track_payload(track: TrackEntry, donor: int) -> TrackEntry:
-        moved = replace(track, time_shift_ms=int(track.time_shift_ms or 0) + total - donor)
-        if track.sync_calibration is not None:
-            moved = replace(moved, sync_calibration=translated_calibration(track.sync_calibration, donor, total))
-        return moved
+    def moved(source: SourceInput) -> SourceInput:
+        advance = own.get(source.file_index, 0)
+        tracks = [replace(track, sync_calibration=translated_calibration(track.sync_calibration, advance, advance))
+                  if advance and track.sync_calibration is not None else track for track in source.tracks]
+        return replace(source, tracks=tracks, timeline_shift_ms=source.timeline_shift_ms + total - advance)
 
-    realigned = [replace(source, tracks=[track_payload(track, own.get(source.file_index, 0))
-                                         for track in source.tracks]) for source in sources]
     calibrations = {
-        key: translated_calibration(payload, own.get(int(key), 0) if str(key).isdigit() else 0, total)
-        if payload else payload
+        key: translated_calibration(payload, own.get(int(key), 0), own.get(int(key), 0))
+        if payload and str(key).isdigit() and own.get(int(key), 0) else payload
         for key, payload in config.sync_calibrations.items()
     }
-    return realigned, calibrations
+    chapters = None if config.chapter_overrides is None else [
+        replace(chapter, timecode_s=chapter.timecode_s + total / 1000) for chapter in config.chapter_overrides]
+    return [moved(source) for source in sources], calibrations, chapters
 
 
 def _readable(track: TrackEntry, codec: str | None) -> TrackEntry:

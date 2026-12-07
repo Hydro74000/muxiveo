@@ -247,7 +247,7 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
                 original=track.flag_original,
                 commentary=track.flag_commentary,
             ),
-            time_shift_ms=int(track.time_shift_ms or 0),
+            time_shift_ms=int(track.time_shift_ms or 0) + source_by_index[item.source_file_index].timeline_shift_ms,
             remove_closed_captions=bool(track.remove_closed_captions) if track.is_video else False,
             # Piste réécrite : tags et TrackEntry de la piste d'origine suivent la sortie.
             origin=track.rewrite_origin,
@@ -793,7 +793,10 @@ def run_native_remux(
                         ))
                     new_source = SourceInput(
                         target_path, next_source_index, [materialized_track],
-                        origin_identity=f"{source.origin_identity}:audio:{variant.stream_index}:{variant.target_codec}",
+                        origin_identity=f"{source.origin_identity}:audio:"
+                                        f"{source.stream_keys.get(variant.stream_index, variant.stream_index)}"
+                                        f":{variant.target_codec}",
+                        timeline_shift_ms=source.timeline_shift_ms,
                     )
                     new_sources.append(new_source)
                     variant_order.append((next_source_index, 0, materialized_track.entry_id))

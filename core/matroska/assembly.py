@@ -150,6 +150,18 @@ def _pgs_composition_state(payload: bytes) -> int | None:
     return payload[10]
 
 
+def _pgs_without_display(payload: bytes) -> bytes | None:
+    """Jeu PGS dont la composition n'affiche plus rien (aucun objet) : fenêtres, palettes et objets restent chargés
+    pour les jeux suivants. ``None`` si le jeu ne commence pas par un PCS lisible (charge compressée…)."""
+    if len(payload) < 14 or payload[0] != _PGS_PCS:
+        return None
+    size = int.from_bytes(payload[1:3], "big")
+    if size < 11 or len(payload) < 3 + size:
+        return None
+    data = payload[3:3 + size]
+    return bytes([_PGS_PCS]) + (11).to_bytes(2, "big") + data[:10] + b"\x00" + payload[3 + size:]
+
+
 def _at_zero(block: MatroskaBlock, end_ns: int | None) -> MatroskaBlock:
     """Bloc placé à zéro, sa fin conservée (durée raccourcie)."""
     duration_ns = None if end_ns is None else max(0, end_ns)
@@ -216,7 +228,8 @@ class _Route:
     def flush(self) -> list[MatroskaMuxPacket]:
         """État PGS à zéro (premier bloc au-delà de zéro, ou fin de piste) : jeux depuis le dernier jeu complet placés
         à zéro, même écran vide (objets et palettes que les jeux suivants réutilisent), durées Matroska ramenées à
-        leur fin (une fin avant zéro efface l'image à zéro)."""
+        leur fin. Jeu déjà expiré (durée finie avant zéro) : rien affiché, ressources chargées (composition sans
+        objet, sans durée — une durée nulle se relit indéfinie) ; charge illisible : un tick d'affichage."""
         carried = self._carried
         self._carried = []
         packets = []
@@ -224,9 +237,16 @@ class _Route:
             timestamp_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
-            packets.append(MatroskaMuxPacket(
-                self.output_index, _at_zero(block, None if duration_ns is None else timestamp_ns + duration_ns),
-                sequence))
+            end_ns = None if duration_ns is None else timestamp_ns + duration_ns
+            if end_ns is not None and end_ns <= 0:
+                hidden = _pgs_without_display(block.payload)
+                if hidden is not None:
+                    block = replace(_at_zero(block, None), payload=hidden, duration_ns=None, duration_ms=None,
+                                    payload_bytes=len(hidden) if block.payload_bytes else 0)
+                    packets.append(MatroskaMuxPacket(self.output_index, block, sequence))
+                    continue
+                end_ns = self.scale_ns
+            packets.append(MatroskaMuxPacket(self.output_index, _at_zero(block, end_ns), sequence))
         return packets
 
 

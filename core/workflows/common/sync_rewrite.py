@@ -214,8 +214,15 @@ def advanced_rewrite_output_codec(
     return output
 
 
+def native_keeps_copy_offset(kind: str, *, native: bool, source: Path | str) -> bool:
+    """Copie avec coupe inutile : assemblage natif d'un Matroska (horodatages gardés, blocs sous zéro écartés par
+    l'assembleur, décalage simple exact). Critère commun à l'aperçu et à l'exécution."""
+    return kind in _COPY_TRIM_KINDS and native and Path(str(source)).suffix.lower() in _MATROSKA_SUFFIXES
+
+
 def planned_rewrite_codec(
     source_codec: str, target_codec: str, *, preserve_source: bool, advanced_audio: bool, offset_ms: int,
+    native: bool = False, source: Path | str = "",
 ) -> str | None:
     """Codec de l'artefact d'une réécriture audio, prévu sans sonde (aperçu) ; ``None`` : non réécrite.
 
@@ -232,6 +239,8 @@ def planned_rewrite_codec(
         return None
     kind = _advanced_audio_kind(source_key, object_audio=False)
     if not kind or not _advanced_audio_kind_supports_offset(kind, int(offset_ms)):
+        return None
+    if native_keeps_copy_offset(kind, native=native, source=source):
         return None
     return advanced_rewrite_output_codec(
         source_key, kind, target_codec=target_codec, preserve_source=preserve_source,
@@ -733,7 +742,7 @@ class SyncRewriteService:
                 return None
 
             kind = _advanced_audio_kind(source_codec_key, object_audio=object_audio)
-            if kind in _COPY_TRIM_KINDS and native and source.suffix.lower() in _MATROSKA_SUFFIXES:
+            if native_keeps_copy_offset(kind, native=native, source=source):
                 self._log(
                     "Sync réelle audio avancée écartée : assemblage natif d'un Matroska, décalage simple exact "
                     f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index})."

@@ -232,3 +232,19 @@ def test_parameter_templates_prefer_the_most_specific_and_accept_multiline_detai
                           language="eng") == "Blu-ray playlist changed since it was inspected; reload it (stream 2: AC3 inspected)."
     assert translate_text("Préparation Dolby Vision de a.mpls impossible : un\ndeux", language="eng") == \
         "Dolby Vision preparation of a.mpls failed: un\ndeux"
+
+
+def test_blu_ray_remux_messages_are_translated() -> None:
+    """Messages émis par le lot A2 (repli de la synchro avancée, garde du disque, sonde de forme d'onde)."""
+    from core.bluray_p7.space import _shortage
+    from core.i18n import translate_text
+
+    for message in (
+        "Sync réelle audio avancée écartée : assemblage natif d'un Matroska, décalage simple exact (codec=dts, stream=2).",
+        "Sync réelle audio avancée écartée : piste qui démarre après le début de sa source (codec=dts, stream=2) ; "
+        "fallback offset.",
+        "Départ de la piste illisible sur la playlist Blu-ray.",
+        "/x/BDMV/STREAM/a.mkv désigne un fichier de structure Blu-ray ; rien n'a été écrit.",
+        _shortage("passe", 3 * 1024**3, 1024**3),
+    ):
+        assert translate_text(message, language="eng") != message, message

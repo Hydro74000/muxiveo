@@ -580,3 +580,22 @@ def test_physical_sync_keeps_a_constant_pgs_delay_as_an_assembly_offset(tmp_path
 
     _source, output = _pgs_remux(tmp_path, [(600, subtitle(1)), (1200, erase())], -800, sync_mode="physical")
     assert _shown(output, (0, 399, 400)) == [True, True, False]
+
+
+def test_physical_sync_with_ffmpeg_still_refuses_a_shifted_pgs(tmp_path: Path) -> None:
+    """Muxage FFmpeg : une image PGS qui chevauche zéro y serait perdue (D2) ; la synchro physique d'un PGS reste
+    refusée explicitement, au lieu d'une sortie sans sous-titre."""
+    from tests._bluray_ts import erase, subtitle
+
+    sup = tmp_path / "in.sup"
+    sup.write_bytes(_sup([(600, subtitle(1)), (1200, erase())]))
+    source = tmp_path / "pgs.mkv"
+    _ffmpeg("-copyts", "-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-i", str(sup), "-map", "0:v", "-map", "1:s",
+            "-c:v", "ffv1", "-c:s", "copy", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="pgs")
+    tracks = [replace(track, time_shift_ms=-800) if track.track_type == "subtitle" else track for track in tracks]
+    errors = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=tmp_path / "out.mkv",
+        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+        mux_backend="ffmpeg", sync_mode="physical", work_dir=tmp_path / "work"))
+    assert any("bitmap" in error for error in errors), errors

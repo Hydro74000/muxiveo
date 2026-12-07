@@ -12470,5 +12470,17 @@
   "Synchronisation physique : sous-titre image décalé de {shift} ms par l'assemblage.": {
     "fra": "Synchronisation physique : sous-titre image décalé de {shift} ms par l'assemblage.",
     "eng": "Physical sync: image subtitle shifted by {shift} ms at assembly."
+  },
+  "Sync réelle audio avancée écartée : assemblage natif d'un Matroska, décalage simple exact (codec={codec}, stream={stream}).": {
+    "fra": "Sync réelle audio avancée écartée : assemblage natif d'un Matroska, décalage simple exact (codec={codec}, stream={stream}).",
+    "eng": "Advanced audio sync rewrite skipped: native assembly of a Matroska file, exact plain offset (codec={codec}, stream={stream})."
+  },
+  "Sync réelle audio avancée écartée : piste qui démarre après le début de sa source (codec={codec}, stream={stream}) ; fallback offset.": {
+    "fra": "Sync réelle audio avancée écartée : piste qui démarre après le début de sa source (codec={codec}, stream={stream}) ; fallback offset.",
+    "eng": "Advanced audio sync rewrite skipped: track starts after the beginning of its source (codec={codec}, stream={stream}); offset fallback."
+  },
+  "Départ de la piste illisible sur la playlist Blu-ray.": {
+    "fra": "Départ de la piste illisible sur la playlist Blu-ray.",
+    "eng": "Track start unreadable on the Blu-ray playlist."
   }
 }

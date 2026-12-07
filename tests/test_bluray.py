@@ -1147,3 +1147,13 @@ def test_listen_command_restores_the_playlist_origin_of_a_late_track(tmp_path: P
     assert "-ss" in late and "-itsoffset" not in late
     assert "-itsoffset" not in _aligned_listen_command("ffmpeg", ["-i", "f.mkv"], 2, calibration, 0.2, 80,
                                                        tmp_path / "c.wav", excerpt=False)
+
+
+def test_disc_guard_follows_directory_aliases(tmp_path: Path) -> None:
+    """Dossier ``BDMV/STREAM`` vu par un lien de répertoire sous un nom ordinaire : refusé pour un fichier neuf."""
+    from core.bluray import disc_write_conflict
+
+    root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
+    alias = tmp_path / "alias"
+    alias.symlink_to(root / "BDMV" / "STREAM", target_is_directory=True)
+    assert "Blu-ray" in (disc_write_conflict(alias / "film.mkv", [playlist]) or "")

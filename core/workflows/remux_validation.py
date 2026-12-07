@@ -131,6 +131,8 @@ def validate_remux_config(
     elif not output_dir.exists():
         if not bool(getattr(config, "allow_missing_output_dir", False)):
             errors.append(f"Dossier de sortie inexistant : {output_dir}")
+    elif conflict:
+        pass  # dossier protégé : aucune sonde d'écriture n'y est tentée
     elif not dir_writable(output_dir):
         errors.append(
             "Dossier de sortie non inscriptible : "

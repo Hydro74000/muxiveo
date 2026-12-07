@@ -280,6 +280,10 @@ class SourceInput:
     #: Clé stable de flux par piste (index → clé), à la place de l'UID de l'artefact dans l'UID de sortie (pistes de
     #: l'artefact P7 : index du flux dans la playlist, indépendant du rang écrit).
     stream_keys:             dict[int, str]         = field(default_factory=dict, repr=False)
+    #: Décalage de toute la source à l'assemblage natif (ms), hors réglages de synchro : chronologie de sortie qui suit
+    #: un artefact P7 en avance sur la lecture de sa playlist (comme ``avoid_negative_ts`` de FFmpeg). Suit la source
+    #: dans ses intermédiaires (réécriture, synchro physique, variantes).
+    timeline_shift_ms:       int                    = field(default=0, repr=False)
 
 
 # =============================================================================

@@ -478,12 +478,29 @@ def disc_write_conflict(output: Path | str, sources) -> str | None:
             if any(place == root or place.is_relative_to(root) for place in places for root in roots):
                 return f"{output} désigne un fichier du disque Blu-ray ({tree}) ; rien n'a été écrit."
     if any(source is not None and is_bluray_playlist(source) for source in sources):
-        # Même disque vu par un autre chemin (montage réseau, autre point de montage) : structure de disque.
-        parts = [part.upper() for part in output.parent.parts]
-        structural = any(parts[index] == "BDMV" and parts[index + 1] in _DISC_DATA_FOLDERS
-                         for index in range(len(parts) - 1))
-        if structural or output.suffix.lower() in _DISC_DATA_SUFFIXES:
+        # Même disque vu par un autre chemin (montage réseau, autre point de montage) : structure de disque, sur le
+        # chemin tel qu'écrit et résolu (alias de répertoire).
+        parents: list[Path] = [output.parent]
+        try:
+            parents.append(output.parent.resolve())
+        except OSError:
+            pass
+        for parent in parents:
+            parts = [part.upper() for part in parent.parts]
+            if any(parts[index] == "BDMV" and parts[index + 1] in _DISC_DATA_FOLDERS for index in range(len(parts) - 1)):
+                return f"{output} désigne un fichier de structure Blu-ray ; rien n'a été écrit."
+        if output.suffix.lower() in _DISC_DATA_SUFFIXES:
             return f"{output} désigne un fichier de structure Blu-ray ; rien n'a été écrit."
+        # Répertoire du disque monté sous un autre nom (bind mount, lien physique de répertoire) : même identité.
+        folders = _tree_directory_identities([tree for source in sources if source is not None
+                                              for tree in disc_tree_of(source)])
+        for folder in (output.parent, *output.parent.parents):
+            try:
+                stat = folder.stat()
+            except OSError:
+                continue
+            if (stat.st_dev, stat.st_ino) in folders:
+                return f"{output} désigne un fichier de structure Blu-ray ; rien n'a été écrit."
     for source in sources:
         if source is None:
             continue
@@ -495,6 +512,21 @@ def disc_write_conflict(output: Path | str, sources) -> str | None:
 
 
 _DISC_DATA_FOLDERS = frozenset({"STREAM", "CLIPINF", "PLAYLIST", "BACKUP"})
+
+
+def _tree_directory_identities(trees: list[Path]) -> set[tuple[int, int]]:
+    """(périphérique, inode) des répertoires de l'arborescence protégée (``BDMV``, ``CERTIFICATE`` et dessous)."""
+    found: set[tuple[int, int]] = set()
+    for tree in trees:
+        try:
+            if not tree.is_dir():
+                continue
+            for folder, _dirs, _files in os.walk(tree, followlinks=False):
+                stat = os.stat(folder)
+                found.add((stat.st_dev, stat.st_ino))
+        except OSError:
+            continue
+    return found
 _DISC_DATA_SUFFIXES = frozenset({".m2ts", ".clpi", ".mpls", ".bdmv"})
 _ALIAS_EDGE = 64 * 1024
 

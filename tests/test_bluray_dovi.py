@@ -215,29 +215,39 @@ def test_playlist_changed_since_its_inspection_is_refused_before_the_pass(tmp_pa
 
 
 def test_artifact_ahead_of_the_playlist_reading_keeps_every_track_in_place(tmp_path, monkeypatch):
-    """Artefact en avance de 12 ms sur la lecture de la playlist : les autres sources suivent (décalage et calibration
-    + 12 ms), la calibration d'une piste de l'artefact est translatée côté donneur (segments + 12 ms, même écart)."""
+    """Artefact en avance de 12 ms sur la lecture de la playlist (premier PTS vidéo antérieur au départ du format) :
+    toute la sortie suit, comme ``avoid_negative_ts`` de FFmpeg — décalage global d'assemblage du donneur (ses
+    réglages de synchro inchangés), chapitres personnalisés + 12 ms ; calibration à coupures d'une piste de l'artefact
+    ramenée à sa chronologie (segments + 12 ms, même écart)."""
     from core.bluray_p7 import prepare as prepare_module
+    from core.inspector import ChapterEntry
+    from core.workflows.remux_backend import remux_assembly_plan
 
     source = tmp_path / "00800.mpls"
     source.touch()
+    donor_file = tmp_path / "donneur.mkv"
+    donor_file.write_bytes(b"x")
     cuts = {"segments": [{"start_ms": 0, "shift_ms": 40.0}, {"start_ms": 60000, "shift_ms": 90.0}], "confidence": 1.0}
     video = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
     audio = TrackEntry(2, "audio", "AC3", "", "", "", time_shift_ms=40, sync_calibration=cuts)
     donor = TrackEntry(0, "audio", "AAC", "", "", "", time_shift_ms=5)
-    config = RemuxConfig([SourceInput(source, 0, [video, audio]), SourceInput(tmp_path / "donneur.mkv", 1, [donor])],
+    config = RemuxConfig([SourceInput(source, 0, [video, audio]), SourceInput(donor_file, 1, [donor])],
                          tmp_path / "out.mkv", [(0, 0, video.entry_id), (0, 2, audio.entry_id), (1, 0, donor.entry_id)],
-                         sync_calibrations={"1": {"segments": [{"start_ms": 0, "shift_ms": 100.0}], "confidence": 1.0}})
+                         sync_calibrations={"1": {"segments": [{"start_ms": 0, "shift_ms": 100.0}], "confidence": 1.0}},
+                         chapter_overrides=[ChapterEntry(1.0, "Un")])
     monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(f2="ac3"))
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", lambda *_a, **_k: SimpleNamespace(
         path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None, readable={}, advance_ms=12))
     result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
-    moved_video, moved_audio = result.sources[0].tracks
-    assert (moved_video.time_shift_ms, moved_audio.time_shift_ms, result.sources[1].tracks[0].time_shift_ms) == (0, 40, 17)
-    assert [(segment["start_ms"], segment["shift_ms"]) for segment in moved_audio.sync_calibration["segments"]] == [
+    playlist, other = result.sources
+    assert (playlist.timeline_shift_ms, other.timeline_shift_ms) == (0, 12)
+    assert [track.time_shift_ms for track in (*playlist.tracks, *other.tracks)] == [0, 40, 5]  # réglages intacts
+    assert [(segment["start_ms"], segment["shift_ms"]) for segment in playlist.tracks[1].sync_calibration["segments"]] == [
         (0.0, 40.0), (60012.0, 90.0)]
-    assert result.sync_calibrations["1"]["segments"][0]["shift_ms"] == 112.0
-    assert config.sync_calibrations["1"]["segments"][0]["shift_ms"] == 100.0  # configuration d'entrée intacte
+    assert result.sync_calibrations["1"]["segments"][0]["shift_ms"] == 100.0
+    assert result.chapter_overrides[0].timecode_s == pytest.approx(1.012)
+    assembled = {track.artifact: track.time_shift_ms for track in remux_assembly_plan(result).ordered_tracks}
+    assert assembled[donor_file] == 112  # calibration constante de la source (100 ms) + 12 ms
 
 
 def test_remux_refuses_an_extra_playlist_video_and_reports_preparation_refusals(tmp_path, monkeypatch):

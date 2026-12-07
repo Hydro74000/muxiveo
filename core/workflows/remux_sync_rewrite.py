@@ -433,6 +433,7 @@ def prepare_native_sync_rewrites(
         sources.append(SourceInput(
             artifact, next_index, [new_track],
             origin_identity=origin_source.origin_identity or deterministic_source_identity(origin_source.path),
+            timeline_shift_ms=origin_source.timeline_shift_ms,
         ))
         for position, entry in enumerate(order):
             if (
