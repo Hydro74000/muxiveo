@@ -1502,3 +1502,22 @@ def test_sup_epoch_opened_by_two_sets_before_in_is_cleared_at_out(tmp_path):
     assert [time for time, _segments in sets] == [0, 0, 2_000]
     changes = pgs.chronology(sets)
     assert [(change.time, change.empty) for change in changes] == [(0, False), (2_000, True)]
+
+
+def test_sup_broken_preamble_before_in_does_not_drop_the_clear_at_out(tmp_path):
+    """Jeu défectueux avant ``IN`` (sans END) puis nouvelle époque après ``IN`` : le jeu défectueux est écarté, le
+    sous-titre suivant est effacé à ``OUT`` (le décodage abandonné au premier défaut publiait sans effacement)."""
+    from core.bluray_p7 import pgs
+    from core.bluray_p7.subtitles import read_sup, write_sup
+    from core.bluray_p7.survey import write_pes_payloads
+    from tests._bluray_ts import subtitle
+
+    in_90k, out_90k = 1_000, 3_000
+    reference = tmp_path / "pgs.ref"
+    write_pes_payloads(reference, [(1, 900, 900, b"".join(subtitle(2)[:-1])),
+                                   (2, 1_100, 1_100, b"".join(subtitle(1)))])
+    output = tmp_path / "piste.sup"
+    write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k)
+    sets = read_sup(output)
+    assert [time for time, _segments in sets] == [100, 2_000]
+    assert [(change.time, change.empty) for change in pgs.chronology(sets)] == [(100, False), (2_000, True)]

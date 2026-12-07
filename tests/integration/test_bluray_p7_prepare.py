@@ -603,7 +603,8 @@ def test_real_playlist_extraction_reads_the_disc_once_for_a_mixed_request(tmp_pa
     subtitle = info.subtitle_tracks[0].index
     plans = [jobs.plan_track(info, pair.base_index, container=True), jobs.plan_track(info, audio),
              jobs.plan_track(info, subtitle), jobs.plan_track(info, pair.base_index, layer="bl"),
-             jobs.plan_track(info, pair.base_index, layer="rpu"), jobs.plan_track(info, subtitle, container=True)]
+             jobs.plan_track(info, pair.base_index, layer="rpu"), jobs.plan_track(info, subtitle, container=True),
+             jobs.plan_track(info, pair.enhancement_index, container=True)]
     tools = jobs.ExtractTools("ffmpeg", "dovi_tool", ffprobe="ffprobe")
     run = jobs.tool_runner(CancelToken())
     outputs = [tmp_path / plan.default_name for plan in plans]
@@ -638,6 +639,14 @@ def test_real_playlist_extraction_reads_the_disc_once_for_a_mixed_request(tmp_pa
                                           audio))]
     assert hashes[0] == hashes[1]
     assert read_sup(outputs[2]) is not None
+
+    def first_pts(path: Path) -> str:
+        return subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+                               "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(path)], check=True,
+                              capture_output=True, text=True, timeout=120).stdout.split()[0]
+
+    # EL en Matroska et P7 extraites sur le même repère que l'artefact (premier instant identique).
+    assert first_pts(outputs[6]) == first_pts(outputs[0])
     light = tmp_path / "seul.rpu.bin"
     rpu_plan = jobs.plan_track(info, pair.base_index, layer="rpu")
     jobs.extract(info, rpu_plan, light, tools=tools, run=run, work_root=tmp_path / "work")

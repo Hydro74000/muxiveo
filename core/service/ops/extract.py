@@ -151,7 +151,8 @@ def media_extract(request: ExtractRequest, ctx: ExecutionContext) -> ExtractResu
                 ctx.events.progress(pct=(done + pct / 100.0) * 100.0 / total)
 
             extract(info, plan, target, tools=tools, run=tool_runner(ctx.cancel, stage_pct), force=request.force,
-                    work_root=work_root, cancelled=ctx.cancel.event.is_set, source=source)
+                    work_root=work_root, cancelled=ctx.cancel.event.is_set, source=source,
+                    warn=lambda message: ctx.events.warning(message, code="bluray_p7"))
             ctx.events.artifact("output", str(target))
     finally:
         if source is not None:

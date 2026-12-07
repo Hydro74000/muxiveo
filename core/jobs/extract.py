@@ -113,11 +113,14 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
     codec = str(getattr(track, "codec", "") or "")
     found = getattr(info, "bluray_dolby_vision", None)
     if kind == "video" and found is not None and index == found.enhancement_index and layer == "stream":
-        # Flux physique de l'EL (``--all``, sélection explicite) : couche EL, tirée de la lecture unique.
-        layer = "el"
-        selector = found.base_index
-        kind, track = resolve_track(info, selector)
-        index, codec = int(track.index), str(getattr(track, "codec", "") or "")
+        # Flux physique de l'EL (``--all``, sélection explicite) : couche EL tirée de la lecture unique, index et
+        # format demandés gardés (Matroska : EL de la passe sur la chronologie de l'artefact).
+        plan = TrackExtractor.plan_video("hevc", container=container)
+        label = LAYER_LABELS["el"] + (f" ({found.el_type})" if found.el_type else "")
+        name = (f"{info.path.stem}.t{index}{_LAYER_SUFFIX['el']}" if plan.extension != ".mkv"
+                else f"{info.path.stem}.t{index}.el.mkv")
+        return ExtractionPlan(kind, index, "el", plan if plan.extension == ".mkv" else None, name, label,
+                              physical_layer_index=found.enhancement_index)
     if layer != "stream":
         if kind != "video" or codec.lower() != "hevc":
             raise JobError("Extraction : couches Dolby Vision / HDR10+ réservées aux pistes vidéo HEVC.",
@@ -230,6 +233,8 @@ def check_outputs(outputs: Sequence[Path], *, source: Path, force: bool) -> None
             raise JobError(f"Extraction : deux éléments écriraient {output}.", EXIT_EXISTS)
         seen.add(resolved)
     for output in seen:  # destination dont un dossier parent est une autre sortie ou un fichier existant
+        if output.is_dir():
+            raise JobError(f"Extraction : la sortie {output} est un dossier.", EXIT_EXISTS)
         for parent in output.parents:
             if parent in seen or parent.is_file():
                 raise JobError(f"Extraction : {output} se trouverait sous le fichier {parent}.", EXIT_EXISTS)
@@ -398,7 +403,8 @@ def start_extraction(info: FileInfo, targets: Sequence[tuple[ExtractionPlan, Pat
             try:
                 done = [str(extract(info, plan, output, tools=tools, run=run, force=force, existing=existing,
                                     progress_args=progress_args, work_root=work_root,
-                                    cancelled=signals._cancel_event.is_set, source=source))
+                                    cancelled=signals._cancel_event.is_set, source=source,
+                                    warn=lambda message: signals.progress.emit(f"WARN {message}")))
                         for plan, output in targets]
             finally:
                 if source is not None:
@@ -471,7 +477,9 @@ def prepare_bluray_extraction(info: FileInfo, plans: Sequence[ExtractionPlan], *
     try:
         inventory = inspect_playlist(Path(info.path), owned.path / "sondage", ffmpeg=tools.ffmpeg,
                                      ffprobe=tools.ffprobe, cancelled=cancelled, warn=warn)
-        keep_el = not light and any(plan.layer == "el" for plan in plans)
+        # EL conservée : annexe B tirée de l'EL de la passe (mode complet), ou EL en Matroska (tout mode).
+        keep_el = any(plan.layer == "el" and (not light or (plan.plan is not None and plan.plan.extension == ".mkv"))
+                      for plan in plans)
         prepared = prepare_bluray_playlist(
             Path(info.path), pair, owned.path / "p7", retained=retained,
             raw_base=not light and any(plan.layer == "bl" for plan in plans),
@@ -509,22 +517,46 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
     if plan.kind == "attachment":
         return False
 
-    def room(reference: Path | None, what: str) -> None:
+    def room(size: int | None, what: str) -> None:
         """Espace du volume de destination avant une écriture lourde, relu sur place (sorties déjà publiées
-        comprises) ; borne : taille du flux d'où la sortie est tirée."""
-        if reference is None or not Path(reference).exists():
+        comprises) : taille à écrire (flux copié, statistiques de la piste de l'artefact), sans marge."""
+        if size is None:
             return
-        from core.bluray_p7.space import InsufficientSpace, MARGIN_BYTES, require_space
+        from core.bluray_p7.space import InsufficientSpace, require_space
 
         try:
-            require_space(candidate.parent, Path(reference).stat().st_size + MARGIN_BYTES, what, cancelled=cancelled)
+            require_space(candidate.parent, size, what, cancelled=cancelled)
         except InsufficientSpace as exc:
             raise JobError(str(exc), EXIT_WORKFLOW) from exc
+
+    def size_of(path: Path | None) -> int | None:
+        return Path(path).stat().st_size if path is not None and Path(path).exists() else None
+
+    def track_bytes(path: Path, position: int) -> int | None:
+        from core.workflows.common.track_statistics import source_statistics_by_position
+
+        found = source_statistics_by_position(path).get(position)
+        return None if found is None else found[1]
+
+    if plan.layer == "el" and plan.plan is not None and plan.plan.extension == ".mkv":
+        # EL physique en Matroska : EL de la passe, instants de la P7 (passe − avance retirée de l'artefact).
+        if source.enhancement_mkv is None:
+            raise ValueError("Couche EL non conservée par la passe.")
+        room(size_of(source.enhancement_mkv), "extraction EL")
+        from core.bluray_p7.prepare import PASS_LEAD_90K
+        from core.workflows.common.ffmpeg_runtime import matroska_output_args
+
+        shift_ms = PASS_LEAD_90K // 90 - prepared.advance_ms
+        run([tools.ffmpeg, "-nostdin", "-y", "-v", "error", "-copyts", "-itsoffset", f"{-shift_ms / 1000:.3f}",
+             "-i", str(source.enhancement_mkv), "-map", "0:0", "-c", "copy",
+             *matroska_output_args(tools.ffmpeg, candidate), "-f", "matroska", str(candidate)], "extract-el")
+        _require_first_instant(source.enhancement_mkv, candidate, shift_ms * 1_000_000, "couche EL")
+        return True
     if plan.layer in ("bl", "el", "rpu", "hdr10plus"):
         if source.light:
             base, enhancement = prepared.base_hevc, prepared.enhancement_hevc
             if plan.layer in ("bl", "el"):
-                room(base if plan.layer == "bl" else enhancement, f"extraction {plan.layer.upper()}")
+                room(size_of(base if plan.layer == "bl" else enhancement), f"extraction {plan.layer.upper()}")
                 _copy_cancellable(base if plan.layer == "bl" else enhancement, candidate, cancelled)
             elif plan.layer == "rpu":
                 run([tools.dovi_tool, "extract-rpu", "-i", str(enhancement), "-o", str(candidate)], "extract-rpu")
@@ -533,11 +565,12 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
             return True
         p7 = prepared.path
         if plan.layer == "bl":
+            room(track_bytes(p7, int(prepared.raw_base_track)), "extraction BL")
             run(_annexb_of(tools.ffmpeg, p7, int(prepared.raw_base_track), str(candidate)), "extract-bl")
         elif plan.layer == "el":
             if source.enhancement_mkv is None:
                 raise ValueError("Couche EL non conservée par la passe.")
-            room(source.enhancement_mkv, "extraction EL")
+            room(size_of(source.enhancement_mkv), "extraction EL")
             run(_annexb_of(tools.ffmpeg, source.enhancement_mkv, 0, str(candidate)), "extract-el")
         elif plan.layer == "rpu":
             run(PipelineCommand([tools.dovi_tool, "extract-rpu", "-", "-o", str(candidate)],
@@ -552,12 +585,15 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
     if plan.bluray_layers is not None:
         if plan.plan is None:
             raise ValueError("Extraction P7 sans plan.")
+        room(track_bytes(p7, 0), "extraction P7")
         if plan.plan.extension == ".mkv":
             from core.workflows.common.ffmpeg_runtime import matroska_output_args
 
-            run([tools.ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(p7), "-map", "0:0", "-c", "copy",
+            # Repère de l'artefact conservé (-copyts) : mêmes instants que les pistes audio / sous-titres extraites.
+            run([tools.ffmpeg, "-nostdin", "-y", "-v", "error", "-copyts", "-i", str(p7), "-map", "0:0", "-c", "copy",
                  *matroska_output_args(tools.ffmpeg, candidate), "-f", "matroska", str(candidate)], "extract-p7")
             _require_p7_signal(candidate)
+            _require_first_instant(p7, candidate, 0, "vidéo P7")
         else:
             run([tools.ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(p7), "-map", "0:0", "-c:v", "copy",
                  "-f", "hevc", str(candidate)], "extract-p7")
@@ -612,6 +648,24 @@ def _require_same_blocks(artifact: Path, rank: int, candidate: Path, *, duration
     written = MatroskaReader(candidate).tracks()[0].number
     if expected != blocks(candidate, written):
         raise JobError("Extraction des sous-titres : blocs écrits différents de ceux de la playlist.", EXIT_WORKFLOW)
+
+
+def _require_first_instant(source: Path, candidate: Path, shift_ns: int, what: str) -> None:
+    """Premier bloc de la sortie (piste unique) au même instant que celui de la piste 0 de ``source`` moins
+    ``shift_ns`` (à la milliseconde) ; sinon refus. Seuls les premiers blocs sont lus."""
+    from core.matroska.reader import MatroskaReader
+
+    def first(path: Path) -> int | None:
+        reader = MatroskaReader(path)
+        number = reader.tracks()[0].number
+        block = next(iter(reader.blocks(track_numbers={number}, read_payload=False)), None)
+        if block is None:
+            return None
+        return block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+
+    expected, written = first(source), first(candidate)
+    if expected is not None and (written is None or abs(written - (expected - shift_ns)) >= 1_000_000):
+        raise JobError(f"Extraction {what} : premier instant écrit différent de celui de la playlist.", EXIT_WORKFLOW)
 
 
 def _write_empty_track(raw_entry: bytes, output: Path, *, duration_ms: float) -> None:
@@ -689,6 +743,7 @@ def extract(
     work_root: Path | None = None,
     cancelled: Callable[[], bool] | None = None,
     source: BlurayExtractionSource | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> Path:
     """Extrait ``plan`` vers ``output`` (candidat ``.partial`` publié à la fin).
 
@@ -705,11 +760,11 @@ def extract(
         if conflict:
             raise JobError(conflict, EXIT_ARGS)
         own = prepare_bluray_extraction(info, [plan], tools=tools, run=run, work_root=work_root, output_path=output,
-                                        cancelled=cancelled)
+                                        cancelled=cancelled, warn=warn)
         try:
             return extract(info, plan, output, tools=tools, run=run, force=force, existing=existing,
                            progress_args=progress_args, attachment_reader=attachment_reader, cancelled=cancelled,
-                           source=own)
+                           source=own, warn=warn)
         finally:
             if own is not None:
                 own.close()
@@ -778,10 +833,19 @@ def extract(
         raise
     except BaseException:
         if candidate is not None:
-            candidate.unlink(missing_ok=True)
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError as cleanup:  # l'issue initiale (annulation, échec) reste celle signalée
+                if warn is not None:
+                    warn(f"Extraction : candidat {candidate} non supprimé ({cleanup}).")
         raise
     finally:
-        if scratch is not None:
-            scratch.unlink(missing_ok=True)
-        reservation.release()
+        try:
+            if scratch is not None:
+                scratch.unlink(missing_ok=True)
+        except OSError as cleanup:
+            if warn is not None:
+                warn(f"Extraction : fichier temporaire {scratch} non supprimé ({cleanup}).")
+        finally:
+            reservation.release()
     return output

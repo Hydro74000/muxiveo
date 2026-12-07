@@ -319,57 +319,82 @@ def read_sup(path: Path) -> list[tuple[int, list[bytes]]]:
 def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origin_90k: int,
               cancelled: Callable[[], bool] | None = None) -> None:
     """``.sup`` de la piste telle que la playlist la présente, depuis la référence de la passe, à 90 kHz (PTS / DTS
-    d'origine, segments recopiés tels quels, repère ``origin_90k``, jamais négatif) : état d'avant ``IN`` repris à
-    ``IN`` par tous les jeux de l'époque ouverte (octets d'origine, même un remplacement quelques ticks après ``IN``
-    garde son état initial), jeux présentés de ``IN`` à ``OUT`` exclu, effacement écrit à ``OUT`` si une image y est
-    encore affichée. Vérifié par décodage du fichier écrit : même chronologie que celle attendue."""
-    origin = origin_90k  # repère de l'artefact, comme les autres sorties ; un instant antérieur est ramené à zéro
-    epoch: list[list[tuple[int, int, bytes]]] = []  # jeux de l'époque ouverte avant IN, chacun à part
-    groups: list[tuple[int, list[tuple[int, int, bytes]]]] = []
-    with closing(_entries(reference, cancelled)) as entries:
-        current: list[tuple[int, int, bytes]] | None = None
-        before = False
+    d'origine, segments recopiés tels quels, repère ``origin_90k`` de l'artefact, instant antérieur ramené à zéro) :
+    jeux de l'époque ouverte avant ``IN`` repris à ``IN``, chacun à part (octets d'origine), jeux présentés de ``IN`` à
+    ``OUT`` exclu, effacement écrit à ``OUT`` si une image y est encore affichée. Jeu défectueux d'avant ``IN`` :
+    écarté avec les jeux qui en dépendent, jusqu'au prochain début d'époque (règle de l'oracle de la passe). Vérifié
+    par décodage du fichier écrit : chronologie de la référence bornée à ``IN`` – ``OUT``. Jeu indécodable à partir
+    de ``IN`` : piste copiée telle quelle (r54), rien de déduit."""
+    Item = tuple[int, int, bytes]
+    built: pgs.Chronology | None = pgs.Chronology()
+    epoch: list[list[Item]] = []
+    kept: list[list[Item]] = []
+    broken = False
+
+    def display_sets(entries: Iterable[Entry]) -> Generator[tuple[int, list[Item]], None, None]:
+        time = 0
+        current: list[Item] = []
         for _spn, pts, dts, payload in entries:
             if payload[:1] == bytes([pgs.PCS]):
-                before = pts < in_90k
-                if before:
-                    if len(payload) > 10 and payload[10] & pgs.EPOCH_START:
-                        epoch = []  # début d'époque : rien d'antérieur ne sert plus
-                    current = []
-                    epoch.append(current)
-                else:
-                    current = [] if pts < out_90k else None
-                    if current is not None:
-                        groups.append((pts, current))
-            elif current is None and pts < in_90k:
-                current = []  # segments sans PCS en tête de référence : gardés avec l'époque
-                epoch.append(current)
-                before = True
-            if current is not None:
-                current.append((in_90k, in_90k, payload) if before else (pts, dts, payload))
-    groups[:0] = [(in_90k, items) for items in epoch]
-    sets = [(time, [segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)])
-            for time, items in groups]
-    try:
-        expected = pgs.Chronology()
-        for time, display_set in sets:
-            expected.add(max(0, time - origin), display_set)
-        open_at_out = not expected.empty
-        decodable = True
-    except pgs.PgsDecodeError:
-        open_at_out, decodable = False, False  # source atypique : copiée telle quelle (r54), rien de déduit
-    clear = clear_set(display_set for _time, display_set in sets) if open_at_out else None
+                if current:
+                    yield time, current
+                time, current = pts, []
+            current.append((pts, dts, payload))
+        if current:
+            yield time, current
+
+    with closing(_entries(reference, cancelled)) as entries:
+        for time, items in display_sets(entries):
+            if time >= out_90k:
+                continue
+            if time >= in_90k:
+                kept.append(items)
+            if built is None:
+                continue
+            try:
+                display_set = [segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)]
+                fresh = pgs.starts_epoch(display_set)
+                if broken and not fresh:
+                    if time < in_90k:
+                        continue
+                    raise pgs.PgsDecodeError("jeu dépendant d'un jeu défectueux")
+                broken = False
+                built.add(time, display_set)
+            except pgs.PgsDecodeError:
+                if time >= in_90k:
+                    built = None  # source atypique à partir de IN : copiée telle quelle
+                    continue
+                built, epoch, broken = pgs.Chronology(), [], True
+                continue
+            if time < in_90k:
+                epoch = [items] if fresh else [*epoch, items]
+
+    def at(time: int) -> int:
+        return max(0, time - origin_90k)
+
+    wanted = None
+    clear = None
+    if built is not None:
+        reference_changes = built.finish(start=in_90k, end=out_90k)
+        wanted = pgs.normalized(pgs.Change(at(change.time), change.image, change.forced, change.forced_flags)
+                                for change in reference_changes)
+        if reference_changes and reference_changes[-1].time == out_90k:  # encore affiché à OUT
+            clear = clear_set([segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)]
+                              for items in [*epoch, *kept])
     with output.open("wb") as handle:
-        for _time, items in groups:
+        for items in epoch:
+            for _pts, _dts, payload in items:
+                for segment in pgs.split_segments(payload):
+                    handle.write(_sup_entry(at(in_90k), at(in_90k), segment))
+        for items in kept:
             for pts, dts, payload in items:
                 for segment in pgs.split_segments(payload):
-                    handle.write(_sup_entry(max(0, pts - origin), max(0, dts - origin), segment))
+                    handle.write(_sup_entry(at(pts), at(dts), segment))
         if clear is not None:
             for segment in clear:
-                handle.write(_sup_entry(max(0, out_90k - origin), max(0, out_90k - origin), segment))
-    if not decodable:
+                handle.write(_sup_entry(at(out_90k), at(out_90k), segment))
+    if wanted is None:
         return
-    wanted = expected.finish(end=max(0, out_90k - origin) if clear is not None else None)
     decoded = pgs.Chronology()
     for time, display_set in read_sup(output):
         decoded.add(time, display_set)

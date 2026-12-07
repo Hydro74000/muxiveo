@@ -206,6 +206,8 @@ def test_logical_bluray_video_is_extracted_from_the_single_pass_artifact(tmp_pat
     monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: {})
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", prepared)
     monkeypatch.setattr(extract, "_require_p7_signal", lambda *_a: None)
+    firsts = []
+    monkeypatch.setattr(extract, "_require_first_instant", lambda *args: firsts.append(args))
     commands = []
 
     def run(command, label):
@@ -219,6 +221,8 @@ def test_logical_bluray_video_is_extracted_from_the_single_pass_artifact(tmp_pat
     assert output.read_bytes() == b"p7"
     assert calls[0]["layers_only"] is False and calls[0]["retained"] == ()
     assert [label for _command, label in commands] == ["extract-p7"]
+    # Matroska : repère de l'artefact conservé et premier instant contrôlé.
+    assert ("-copyts" in commands[0][0]) == container and len(firsts) == int(container)
     assert not [entry for entry in work_root.iterdir() if entry.is_dir()]  # dossier process supprimé
     assert extract.plan_track(info, 0, layer="bl").bluray_layers is None
 
@@ -302,7 +306,10 @@ def test_p7_playlist_plans_lpcm_as_flac_and_its_physical_el_as_the_el_layer(tmp_
     assert lpcm.via_pass and lpcm.default_name.endswith(".flac") and extract.needs_single_pass(lpcm)
     assert extract.plan_track(info, 2, container=True).default_name.endswith(".mka")
     el = extract.plan_track(info, 4)
-    assert (el.layer, el.physical_layer_index) == ("el", 4) and extract.needs_single_pass(el)
+    assert (el.layer, el.stream_index, el.physical_layer_index) == ("el", 4, 4) and extract.needs_single_pass(el)
+    assert el.default_name.endswith(".t4.el.hevc") and el.plan is None
+    el_mkv = extract.plan_track(info, 4, container=True)
+    assert el_mkv.default_name.endswith(".t4.el.mkv") and el_mkv.plan.extension == ".mkv"
 
 
 def test_nested_outputs_and_a_work_dir_inside_the_disc_are_refused_before_the_pass(tmp_path):
@@ -312,6 +319,9 @@ def test_nested_outputs_and_a_work_dir_inside_the_disc_are_refused_before_the_pa
     from core.jobs.errors import JobError
 
     source = tmp_path / "film.mkv"
+    (tmp_path / "dossier.mkv").mkdir()
+    with pytest.raises(JobError, match="est un dossier"):
+        extract.check_outputs([tmp_path / "dossier.mkv"], source=source, force=True)
     with pytest.raises(JobError, match="sous le fichier"):
         extract.check_outputs([tmp_path / "sortie.mkv", tmp_path / "sortie.mkv" / "audio.ac3"], source=source,
                               force=True)
@@ -352,3 +362,36 @@ def test_mks_of_a_subtitle_track_without_blocks_is_written_natively(tmp_path):
     reader = MatroskaReader(candidate)
     assert [(item.codec_id, item.uid) for item in reader.tracks()] == [("S_HDMV/PGS", 7)]
     assert list(reader.blocks()) == []
+
+
+def test_cancellation_survives_a_candidate_that_cannot_be_removed(tmp_path, monkeypatch):
+    """Annulation pendant l'extraction, suppression du candidat refusée : l'annulation reste l'issue signalée, le
+    candidat résiduel est signalé et la réservation libérée."""
+    from core.jobs import extract
+    from core.runner import TaskCancelledError
+
+    source = tmp_path / "film.mkv"
+    info = FileInfo(source, "matroska", 1, None, None)
+    info.audio_tracks = [SimpleNamespace(index=1, codec="ac3", language="fra")]
+    plan = extract.plan_track(info, 1)
+    released, warnings = [], []
+    original_unlink = Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if self.name.endswith(".partial"):
+            raise PermissionError("verrou")
+        return original_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    original_release = extract.OutputReservation.release
+    monkeypatch.setattr(extract.OutputReservation, "release",
+                        lambda self: (released.append(True), original_release(self))[1])
+
+    def run(command, _label):
+        Path(command[-1]).write_bytes(b"x")
+        raise TaskCancelledError()
+
+    with pytest.raises(TaskCancelledError):
+        extract.extract(info, plan, tmp_path / "audio.ac3", tools=extract.ExtractTools("ffmpeg"), run=run,
+                        warn=warnings.append)
+    assert released and warnings and "non supprimé" in warnings[0]
