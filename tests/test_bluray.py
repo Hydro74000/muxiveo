@@ -1141,8 +1141,18 @@ def test_remux_disc_guards_keep_output_and_work_dir_results_apart(tmp_path: Path
                          [(0, 0, track.entry_id)], work_dir=tmp_path / "travail")
     assert any("désigne un fichier du disque" in error for error in workflow.validate(inside))
     assert not [path for path in probed if "BDMV" in path.parts]
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(root / "BDMV" / "STREAM"))
+    # Premier appel de ``gettempdir`` (cache vide) : il écrirait une sonde dans ses candidats ; ``TMPDIR`` sous
+    # ``BDMV`` est refusé avant, rien n'y est écrit.
+    stream = root / "BDMV" / "STREAM"
+    before = sorted(stream.iterdir())
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.setenv("TMPDIR", str(stream))
     default = RemuxConfig([SourceInput(playlist, 0, [track])], tmp_path / "remux.mkv", [(0, 0, track.entry_id)])
+    assert any(error.startswith("Dossier de travail") for error in workflow.validate(default))
+    assert sorted(stream.iterdir()) == before
+    assert tempfile.tempdir is None
+    # Dossier temporaire déjà retenu par le processus : contrôlé tel quel.
+    monkeypatch.setattr(tempfile, "tempdir", str(stream))
     assert any(error.startswith("Dossier de travail") for error in workflow.validate(default))
 
 
@@ -1236,3 +1246,33 @@ def test_disc_guard_survives_a_looping_disc_root_folder(tmp_path: Path) -> None:
     root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
     os.symlink("CERTIFICATE", root / "CERTIFICATE")
     assert disc_write_conflict(tmp_path / "sortie.mkv", [playlist]) is None
+
+
+def test_batch_never_creates_a_generated_output_folder_inside_the_disc_tree(tmp_path: Path, monkeypatch) -> None:
+    """Lot dont la sortie générée tombe sous ``BDMV`` : aucun dossier créé avant le refus du remux."""
+    import json
+    from types import SimpleNamespace
+
+    import cli.batch as cli_batch
+
+    root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
+    target = root / "BDMV" / "STREAM" / "sorties"
+    seen: list[Path] = []
+    monkeypatch.setattr(cli_batch, "build_remux_config", lambda job, config, options, logger: SimpleNamespace(
+        output=Path(job["output"]), sources=[SimpleNamespace(path=playlist)], allow_missing_output_dir=False))
+
+    def run(config, options, logger, remux_config, **kwargs):  # remux refusé : dossier jamais créé avant
+        seen.append(remux_config.output)
+        assert not target.exists()
+        return 4
+
+    monkeypatch.setattr(cli_batch, "run_remux_config", run)
+    template = tmp_path / "t.json"
+    template.write_text(json.dumps({"version": 1}), encoding="utf-8")
+    batch = tmp_path / "b.json"
+    batch.write_text(json.dumps({"jobs": [{"sources": [str(playlist)]}]}), encoding="utf-8")
+    cli_batch.run_batch(template_path=str(template), batch_path=str(batch), cli_inputs=None, input_dirs=None,
+                        recursive=False, include_patterns=None, exclude_patterns=None, output_dir=str(target),
+                        dry_run=False, force=False, continue_on_error=False, summary_path=None, config=None,
+                        options=None, logger=SimpleNamespace(emit=lambda *a, **k: None))
+    assert seen and seen[0].parent == target and not target.exists()

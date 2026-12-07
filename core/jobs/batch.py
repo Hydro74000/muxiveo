@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from core.config import AppConfig
-from core.bluray import discover_titles, find_disc_root
+from core.bluray import disc_write_conflict, discover_titles, find_disc_root
 from core.file_types import is_accepted
 from core.json_documents import document_path_errors, resolve_document_paths, without_internal_keys
 from core.output_commit import destination_key
@@ -610,7 +610,9 @@ def run_batch(
             remux_config = entry.remux_config
             if remux_config is None:
                 raise ValueError("Configuration remux absente du job planifié")
-            if not dry_run and entry.generated_output:
+            if not dry_run and entry.generated_output and not disc_write_conflict(
+                    Path(output_label).expanduser(), [source.path for source in remux_config.sources]):
+                # Sortie dans un disque Blu-ray lu : aucun dossier créé, le remux la refuse.
                 Path(output_label).expanduser().parent.mkdir(parents=True, exist_ok=True)
             rc = execute_job(steps, entry, config, options, job_log, dry_run=dry_run, force=force)
             if rc != EXIT_OK:
