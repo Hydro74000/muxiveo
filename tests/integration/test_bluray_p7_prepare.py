@@ -736,11 +736,11 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
     if mode == "fel_nvenc":  # images reconstruites par le plugin (NUT sur pipe:0 ; transport direct non configuré)
         assert any(any(command[rank:rank + 4] == ["-f", "nut", "-i", "pipe:0"] for rank in range(len(command)))
                    for command in encoders)
-    # Lecture complète = dernière lecture de la playlist en octets bruts (-f data), lancée par le relais compté.
-    passes = [rank for rank, command in enumerate(commands)
-              if any("bluray:" in part for part in command) and "data" in command]
-    assert passes and passes[-1] >= relays[0]
-    after = commands[passes[-1] + 1:]
+    # Lecture complète = commande lancée par le relais compté (première lecture en octets bruts après son appel) ;
+    # plus aucun accès au disque ensuite, pas même une seconde lecture complète.
+    relay_command = next(rank for rank, command in enumerate(commands) if rank >= relays[0]
+                         and any("bluray:" in part for part in command) and "data" in command)
+    after = commands[relay_command + 1:]
     assert not [command for command in after if any("bluray:" in part or part.endswith(".m2ts") for part in command)]
     probe = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name:stream_side_data=dv_profile,dv_bl_signal_compatibility_id",
@@ -779,6 +779,20 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
     for written, read in ((1, audio), (2, subtitle)):
         assert abs((first_pts(["-i", str(output)], written) - first_pts(["-i", str(output)], 0))
                    - (first_pts(reading, read) - first_pts(reading, pair.base_index))) < 0.002
+
+    def packet_times(source_args: list[str], index: int) -> list[float]:
+        lines = subprocess.run(["ffprobe", "-v", "error", *source_args, "-select_streams", str(index),
+                                "-show_entries", "packet=pts_time", "-of", "csv=p=0"], check=True,
+                               capture_output=True, text=True, timeout=900).stdout.split()
+        return [float(line.split(",")[0]) for line in lines if line.split(",")[0] not in ("", "N/A")]
+
+    # Audio placé comme à la lecture sur toute la piste (chaque paquet, rapporté au départ vidéo, tolérance 1 ms
+    # du Matroska).
+    written_origin, read_origin = first_pts(["-i", str(output)], 0), first_pts(reading, pair.base_index)
+    written_audio = [time - written_origin for time in packet_times(["-i", str(output)], 1)]
+    read_audio = [time - read_origin for time in packet_times(reading, audio)]
+    assert len(written_audio) == len(read_audio)
+    assert max(abs(left - right) for left, right in zip(written_audio, read_audio)) < 0.002
     if mode == "fel_nvenc":
         # Apport du FEL : mêmes réglages sans intégration (BL seule) → images différentes à plusieurs instants.
         base_only = tmp_path / "bl_seule.mkv"
@@ -910,7 +924,8 @@ def test_real_playlist_previews_rebuild_p7_aligned_with_the_source(tmp_path, qt_
         check=True, capture_output=True, text=True, timeout=120).stdout)["streams"][0]["side_data_list"][0]
     assert (record["dv_profile"], record["dv_bl_signal_compatibility_id"]) == (8, 1)
     frames = int(json.loads(subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
-         "stream=nb_read_packets", "-of", "json", str(clip)], check=True, capture_output=True, text=True,
-        timeout=120).stdout)["streams"][0]["nb_read_packets"])
-    assert len(_l1_sequence(clip, tmp_path)) == frames > 0
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+         "stream=nb_read_frames", "-of", "json", str(clip)], check=True, capture_output=True, text=True,
+        timeout=300).stdout)["streams"][0]["nb_read_frames"])
+    clip_rpu = _l1_sequence(clip, tmp_path)
+    assert len(clip_rpu) == frames > 0 and None not in clip_rpu  # un RPU (L1 compris) par image décodée
