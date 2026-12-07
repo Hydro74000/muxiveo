@@ -718,7 +718,19 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
         everything = logs + state["progress"]
         assert any("FEL confirmé" in line for line in everything), everything[-20:]
         assert not [line for line in everything if "repli BL" in line or "sur le BL" in line]
-    after = commands[next(rank for rank, command in enumerate(commands) if "pipe:0" in command) + 1:]
+    # Encodeur réellement lancé ; FEL : il lit les images reconstruites par le plugin (NUT sur pipe:0).
+    encoders = [command for command in commands if codec in command]
+    assert encoders, "encodeur attendu absent des commandes"
+    if mode == "fel_nvenc":  # images du plugin : NUT sur pipe:0, ou transport direct ffmpeg-fel (P010 final)
+        def nut_input(command: list[str]) -> bool:
+            return any(command[rank:rank + 4] == ["-f", "nut", "-i", "pipe:0"] for rank in range(len(command)))
+
+        assert any(nut_input(command) or Path(command[0]).name == "ffmpeg-fel" for command in encoders)
+    # Passe = dernière lecture de la playlist en octets bruts (-f data) ; plus aucune lecture du disque après elle.
+    passes = [rank for rank, command in enumerate(commands)
+              if any("bluray:" in part for part in command) and "data" in command]
+    assert passes
+    after = commands[passes[-1] + 1:]
     assert not [command for command in after if any("bluray:" in part or part.endswith(".m2ts") for part in command)]
     probe = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name:stream_side_data=dv_profile,dv_bl_signal_compatibility_id",
@@ -734,13 +746,17 @@ def test_real_playlist_reencode_keeps_dolby_vision_and_tracks(tmp_path, qt_app, 
             timeout=900).stdout)["streams"][0]["nb_read_packets"])
 
     reading = ["-playlist", str(int(playlist.stem)), "-i", f"bluray:{playlist.parents[2]}"]
-    assert count(["-i", str(output)], 0) == count(reading, pair.base_index)
-    rpu = tmp_path / "sortie.rpu.bin"
-    subprocess.run(["dovi_tool", "extract-rpu", "-i", str(output), "-o", str(rpu)], check=True, capture_output=True,
-                   timeout=900)
-    summary = subprocess.run(["dovi_tool", "info", "-i", str(rpu), "--summary"], check=True, capture_output=True,
-                             text=True, timeout=300).stdout
-    assert f"Frames: {count(['-i', str(output)], 0)}" in summary and "Profile: 8" in summary
+    frames = count(["-i", str(output)], 0)
+    assert frames == count(reading, pair.base_index) > 0
+    # RPU image par image : L1 de chaque image de la sortie = L1 de la même image de la playlist (EL d'origine).
+    enhancement = tmp_path / "playlist-el.hevc"
+    subprocess.run(["ffmpeg", "-v", "error", *reading, "-map", f"0:{pair.enhancement_index}", "-c", "copy",
+                    "-f", "hevc", str(enhancement)], check=True, capture_output=True, timeout=900)
+    written_l1 = _l1_sequence(output, tmp_path)
+    assert len(written_l1) == frames and written_l1 == _l1_sequence(enhancement, tmp_path)
+    # Audio et PGS non vides, audio identique à la lecture de la playlist.
+    assert count(["-i", str(output)], 1) == count(reading, audio) > 0
+    assert count(["-i", str(output)], 2) > 0
     hashes = [subprocess.run(["ffmpeg", "-v", "error", *source, "-map", f"0:{index}", "-c", "copy", "-f", "streamhash",
                               "-hash", "md5", "-"], check=True, capture_output=True, text=True,
                              timeout=600).stdout.split("=")[-1]
@@ -789,7 +805,8 @@ def test_real_playlist_previews_rebuild_p7_aligned_with_the_source(tmp_path, qt_
                     "-f", "hevc", str(enhancement)], check=True, capture_output=True, timeout=900)
     source_l1 = _l1_sequence(enhancement, tmp_path)
     rate = Fraction(pair.frame_rate)
-    # Coupe de plan après 30 s : l'aperçu demandé 0,1 s avant englobe la fin du plan et le début du suivant.
+    # Changement de L1 après 30 s (début de plan, ou de réglage) : l'aperçu demandé 0,1 s avant englobe les deux
+    # côtés, sa tranche de RPU est donc localisable sans ambiguïté.
     cut = next(rank for rank in range(int(30 * rate), len(source_l1)) if source_l1[rank] != source_l1[rank - 1])
     instant = float(Fraction(cut) / rate) - 0.1
     workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False)
@@ -816,9 +833,23 @@ def test_real_playlist_previews_rebuild_p7_aligned_with_the_source(tmp_path, qt_
     clip_l1 = _l1_sequence(kept[0], tmp_path)
     offsets = [o for o in range(len(source_l1) - len(clip_l1) + 1) if source_l1[o:o + len(clip_l1)] == clip_l1]
     assert len(offsets) == 1, "RPU du clip : tranche unique et contiguë de celui de la playlist"
+    start = offsets[0]
+    assert start <= cut < start + len(clip_l1), "le clip couvre la coupe demandée"
     expected = next(rank for rank in range(len(source_l1)) if Fraction(rank) / rate >= Fraction(instant) - Fraction(1, 2000))
-    rank = round((float(capture["scene_time_s"]) - offsets[0] / float(rate)) * float(rate))
-    assert offsets[0] + rank == expected
+    # Image livrée : rang dans le clip déduit de son instant source, borné au clip, puis pixels comparés à cette
+    # image du clip rendue par la même commande.
+    in_clip = round(float(capture["scene_time_s"]) * float(rate)) - start
+    assert 0 <= in_clip < len(clip_l1) and start + in_clip == expected
+    hdr_kind = workflow._encoded_preview_hdr_kind(kept[0], video, playlist, pair.base_index)
+    reference = tmp_path / "attendue.png"
+    subprocess.run(workflow._build_preview_frame_by_rank_cmd(kept[0], reference, in_clip, hdr_kind), check=True,
+                   capture_output=True, timeout=300)
+
+    def pixels(path: Path) -> str:
+        return subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "framemd5", "-"], check=True,
+                              capture_output=True, text=True, timeout=120).stdout.splitlines()[-1].split(",")[-1]
+
+    assert pixels(Path(capture["image_path"])) == pixels(reference)
     kept.clear()
     state = wait_task(workflow.run_preview(config, EncodePreviewRequest(mode="video", timecode_s=instant,
                                                                          duration_s=2.0)), timeout=600)
