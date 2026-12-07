@@ -614,7 +614,8 @@ def test_studio_retries_the_failed_cue_role_only(qt_app, tmp_path, monkeypatch):
             time.sleep(0.01)
 
     try:
-        wait(lambda: attempts.count("ref") >= 1 and dialog.cue_status.isVisibleTo(dialog))
+        # Échec de la référence affiché et répliques de la cible chargées (fils distincts : ordre non garanti).
+        wait(lambda: attempts.count("ref") >= 1 and dialog.cue_status.isVisibleTo(dialog) and bool(dialog._tgt_cues))
         assert "Échec transitoire" in dialog.cue_status.text() and dialog._tgt_cues and not dialog._ref_cues
         dialog._audio_cache.clear()
         dialog._load_segment_audio_async(0, 30.0, None)  # nouvelle fenêtre : seule la référence est retentée

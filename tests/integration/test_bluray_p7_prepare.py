@@ -47,8 +47,9 @@ def test_lpcm_flac_conversion_is_bit_exact_against_the_independent_reference(tmp
     survey = StreamSurvey(tmp_path, {0x1100: "audio"}, lpcm_pids={0x1100})
     _feed(survey, source.read_bytes())
     converted = tmp_path / "flac.mkv"
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(source), "-map", "0:a", "-c:a", "flac", str(converted)],
-                   check=True, timeout=120)
+    # Repère Matroska à 1 ms, comme toute écriture de Muxiveo (FFmpeg master choisit 10 µs par défaut).
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(source), "-map", "0:a", "-c:a", "flac",
+                    *matroska_output_args("ffmpeg", converted), str(converted)], check=True, timeout=120)
     reader = MatroskaReader(converted)
     reference = survey.lpcm[0x1100]
     blocks = list(reader.blocks())

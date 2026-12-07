@@ -60,7 +60,8 @@ class TestHardwareEncoderDetector:
         def fake_run(cmd, **_kwargs):
             if cmd == ["ffmpeg.exe", "-hide_banner", "-encoders"]:
                 return _completed(stdout=encoders)
-            probe_cmds.append(list(cmd))
+            if cmd[0] == "ffmpeg.exe":  # ``subprocess.run`` remplacé pour tout le processus : autres fils ignorés
+                probe_cmds.append(list(cmd))
             return _completed(returncode=0)
 
         with patch("core.workflows.encode.hardware.subprocess.run", side_effect=fake_run), \
