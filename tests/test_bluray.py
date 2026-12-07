@@ -1124,6 +1124,28 @@ def test_remux_work_dir_inside_the_disc_tree_is_refused_before_creation(tmp_path
     assert not work.exists()
 
 
+def test_remux_disc_guards_keep_output_and_work_dir_results_apart(tmp_path: Path, monkeypatch) -> None:
+    """Sortie dans ``BDMV`` et dossier de travail hors du disque : aucune sonde d'écriture dans ``BDMV`` ; dossier de
+    travail par défaut (dossier temporaire du système) sous ``BDMV`` : refusé lui aussi."""
+    import tempfile
+
+    from core.workflows.remux import RemuxWorkflow
+    from core.workflows.remux_models import RemuxConfig, SourceInput
+
+    root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
+    track = _track(0)
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    probed: list[Path] = []
+    monkeypatch.setattr(workflow, "_is_dir_writable", lambda path: probed.append(Path(path)) or True)
+    inside = RemuxConfig([SourceInput(playlist, 0, [track])], root / "BDMV" / "STREAM" / "remux.mkv",
+                         [(0, 0, track.entry_id)], work_dir=tmp_path / "travail")
+    assert any("désigne un fichier du disque" in error for error in workflow.validate(inside))
+    assert not [path for path in probed if "BDMV" in path.parts]
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(root / "BDMV" / "STREAM"))
+    default = RemuxConfig([SourceInput(playlist, 0, [track])], tmp_path / "remux.mkv", [(0, 0, track.entry_id)])
+    assert any(error.startswith("Dossier de travail") for error in workflow.validate(default))
+
+
 def test_disc_guard_refuses_aliases_of_the_files_read_by_the_playlist(tmp_path: Path) -> None:
     """Fichiers lus par la playlist protégés hors de l'arborescence : lien physique, copie vue par un autre montage
     (même taille, mêmes extrémités), structure de disque par un autre chemin ; un fichier sans rapport passe."""

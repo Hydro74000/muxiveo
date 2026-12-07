@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import shutil as _shutil
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable
@@ -80,11 +81,12 @@ def validate_remux_config(
     conflict = disc_write_conflict(config.output, [src.path for src in config.sources])
     if conflict:
         errors.append(conflict)
-    if config.work_dir is not None:
-        # Dossier de travail (intermédiaires, passe Blu-ray) : jamais sous l'arborescence du disque lu.
-        conflict = disc_write_conflict(Path(config.work_dir) / ".muxiveo-work", [src.path for src in config.sources])
-        if conflict:
-            errors.append(f"Dossier de travail : {conflict}")
+    # Dossier de travail effectif (intermédiaires, passe Blu-ray ; défaut compris : dossier temporaire du système,
+    # comme les backends) : jamais sous l'arborescence du disque lu. Résultat distinct de celui de la sortie.
+    work_root = Path(config.work_dir) if config.work_dir is not None else Path(tempfile.gettempdir())
+    work_conflict = disc_write_conflict(work_root / ".muxiveo-work", [src.path for src in config.sources])
+    if work_conflict:
+        errors.append(f"Dossier de travail : {work_conflict}")
 
     file_indexes = [src.file_index for src in config.sources]
     if len(set(file_indexes)) != len(file_indexes):
