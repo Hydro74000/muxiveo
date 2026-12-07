@@ -480,7 +480,7 @@ def disc_write_conflict(output: Path | str, sources) -> str | None:
     if any(source is not None and is_bluray_playlist(source) for source in sources):
         # Même disque vu par un autre chemin (montage réseau, autre point de montage) : structure de disque, sur le
         # chemin tel qu'écrit et résolu (alias de répertoire).
-        parents: list[Path] = [output.parent]
+        parents: list[Path] = [Path(os.path.normpath(output.parent))]  # « .. » lexicaux résolus
         try:
             parents.append(output.parent.resolve())
         except OSError:
@@ -494,7 +494,7 @@ def disc_write_conflict(output: Path | str, sources) -> str | None:
         # Répertoire du disque monté sous un autre nom (bind mount, lien physique de répertoire) : même identité.
         folders = _tree_directory_identities([tree for source in sources if source is not None
                                               for tree in disc_tree_of(source)])
-        for folder in (output.parent, *output.parent.parents):
+        for folder in {ancestor for parent in parents for ancestor in (parent, *parent.parents)}:
             try:
                 stat = folder.stat()
             except OSError:

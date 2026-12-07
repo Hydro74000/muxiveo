@@ -1157,3 +1157,15 @@ def test_disc_guard_follows_directory_aliases(tmp_path: Path) -> None:
     alias = tmp_path / "alias"
     alias.symlink_to(root / "BDMV" / "STREAM", target_is_directory=True)
     assert "Blu-ray" in (disc_write_conflict(alias / "film.mkv", [playlist]) or "")
+
+
+def test_disc_guard_resolves_parent_segments_and_preview_knows_object_audio(tmp_path: Path) -> None:
+    """``BDMV/STREAM/../../x.json`` désigne la racine du disque (acceptée) ; aperçu natif : un TrueHD Atmos avancé
+    n'est pas annoncé réécrit (décalage simple, comme l'exécution)."""
+    from core.bluray import disc_write_conflict
+    from core.workflows.common.sync_rewrite import planned_rewrite_codec
+
+    root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
+    assert disc_write_conflict(root / "BDMV" / "STREAM" / ".." / ".." / "test.json", [playlist]) is None
+    assert planned_rewrite_codec("TRUEHD", "TRUEHD", preserve_source=True, advanced_audio=True, offset_ms=-200,
+                                 native=True, source="film.mkv", object_audio=True) is None

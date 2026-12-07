@@ -395,3 +395,49 @@ def test_pgs_display_expired_before_zero_stays_hidden_but_keeps_its_resources() 
     changes = built.finish()
     visible = [(change.time, not change.empty) for change in changes]
     assert visible == [(200, True), (500, False)]
+
+
+def _route_chronology(blocks, shift_ms: int):
+    """Chronologie décodée de la sortie d'une route PGS décalée, et celle de la source décalée (oracle)."""
+    from core.bluray_p7.pgs import Chronology, split_segments
+    from core.matroska.assembly import _Route
+
+    route = _Route(1, 0, shift_ms * 1_000_000, 1_000_000, "S_HDMV/PGS", True)
+    packets = [packet for rank, block in enumerate(blocks) for packet in route.packets(rank, block)]
+    packets += route.flush()
+    out, expected = Chronology(), Chronology()
+    for packet in packets:
+        out.add(packet.block.timestamp_ms, split_segments(packet.block.payload), packet.block.duration_ms)
+    for block in blocks:
+        expected.add(block.timestamp_ms + shift_ms, split_segments(block.payload), block.duration_ms)
+
+    def visible(built):
+        return [(change.time, not change.empty) for change in built.finish() if change.time >= 0] or []
+
+    def at_zero(built):
+        current = [change for change in built.finish() if change.time <= 0]
+        return bool(current) and not current[-1].empty
+
+    return visible(out), at_zero(out), [(max(0, time), shown) for time, shown in
+                                        [(c.time, not c.empty) for c in expected.finish()] if time >= 0], \
+        at_zero(expected)
+
+
+def test_pgs_state_at_zero_follows_palette_updates_and_matroska_deadlines() -> None:
+    """Mise à jour de palette qui garde l'objet affiché ; jeu de préparation sans durée avant l'échéance Matroska
+    d'un affichage : à zéro, l'image est celle que la source décalée montre (visible, ou effacée à l'échéance)."""
+    from core.matroska.reader import MatroskaBlock
+    from tests._bluray_ts import end, erase, pcs, pds, subtitle, wds
+
+    palette = b"".join([pcs([(0, 0, False, 100, 900)], state=0, palette_update=True),
+                        pds([(1, 90, 128, 128, 255)], version=1), end()])
+    prep = b"".join([pcs([(0, 0, False, 100, 900)], state=0), wds([(0, 100, 900, 4, 2)]), end()])
+    updated = [MatroskaBlock(1, 500, 0x80, b"".join(subtitle(1))), MatroskaBlock(1, 600, 0x80, palette),
+               MatroskaBlock(1, 1200, 0x80, b"".join(erase()))]
+    visible, at_zero, expected, expected_at_zero = _route_chronology(updated, -800)
+    assert at_zero is expected_at_zero is True and visible[-1] == (400, False)
+    expired = [MatroskaBlock(1, 500, 0x80, b"".join(subtitle(1)), duration_ms=200),
+               MatroskaBlock(1, 600, 0x80, prep), MatroskaBlock(1, 1300, 0x80, b"".join(erase()))]
+    visible, at_zero, expected, expected_at_zero = _route_chronology(expired, -800)
+    assert at_zero is expected_at_zero is False
+    assert not any(shown for _time, shown in visible)

@@ -132,6 +132,8 @@ def _origin_fold(calibration: SyncCalibration, origin_ms: float) -> float:
 
 
 _TEXT_SUBTITLE_CODECS = frozenset({"ass", "ssa", "subrip", "srt", "webvtt", "mov_text", "text"})
+#: Sous-titres image dont l'état à zéro est repris par l'assembleur natif (VobSub : durée interne au paquet, non).
+_NATIVE_OFFSET_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "pgs", "s_hdmv/pgs"})
 
 
 def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, float] | None = None,
@@ -180,11 +182,18 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
         if track.track_type == "subtitle" and config.sync_subtitles == "none" and not (track.time_shift_ms or calibrated):
             continue
         calibration = SyncCalibration.linear(mirror_offset) if mirror_offset else track_calibration(config, mapped)
-        if (native and track.track_type == "subtitle" and track.codec.casefold() not in _TEXT_SUBTITLE_CODECS
+        if (native and track.track_type == "subtitle"
+                and (track.orig_codec or track.codec).casefold() in _NATIVE_OFFSET_SUBTITLE_CODECS
                 and len(calibration.segments) == 1 and calibration.active_cadence is None):
             if kept_offsets is not None:
                 kept_offsets[(mapped.source_file_index, track.entry_id)] = round(calibration.segments[0].shift_ms)
             continue
+        # Décalage global d'assemblage de la source (artefact P7 en avance) : intégré au recalage, qui décide seul de
+        # ce qui passe sous zéro ; la piste préparée n'en porte plus.
+        timeline_shift = next((source.timeline_shift_ms for source in config.sources
+                               if source.file_index == mapped.source_file_index), 0)
+        if timeline_shift:
+            calibration = calibration.with_start_offset(calibration.segments[0].shift_ms + timeline_shift)
         # Copie décidée sur le recalage demandé : la part d'origine intégrée ne la rend jamais possible
         # (la copie remettrait le premier paquet à zéro, retard propre de la piste perdu) ; jamais
         # pour une variante réencodée.
@@ -363,8 +372,7 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
         # contenu de l'intermédiaire (écrit en bitexact).
         key = origin.stream_keys.get(int(mapped.stream_index), mapped.stream_index)
         sources.append(SourceInput(output, source_index, [track], origin_identity=(
-            f"{origin.origin_identity}:physical:{key}" if origin.origin_identity else ""),
-            timeline_shift_ms=origin.timeline_shift_ms))
+            f"{origin.origin_identity}:physical:{key}" if origin.origin_identity else "")))
         for index, item in enumerate(order):
             if item[0] == mapped.source_file_index and item[1] == mapped.stream_index and (len(item) < 3 or item[2] == track.entry_id):
                 order[index] = (source_index, 0, track.entry_id)

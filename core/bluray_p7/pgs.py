@@ -364,6 +364,13 @@ class Chronology:
         elif duration is not None:
             self._pending_end = time + duration
 
+    def state_at(self, time: int) -> tuple[bool, int | None]:
+        """Affichage à ``time`` (postérieur au dernier jeu ajouté) : image visible, et son échéance Matroska encore à
+        venir (``None`` : jusqu'au prochain jeu)."""
+        if self._pending_end is not None and self._pending_end <= time:
+            return False, None
+        return not self._shown.empty, self._pending_end
+
     def finish(self, *, start: int | None = None, end: int | None = None) -> list[Change]:
         """Changements ; ``end`` : effacement final (``OUT``), rien au-delà ; ``start`` : état antérieur ramené à cet
         instant (affichage hérité d'avant ``IN``)."""

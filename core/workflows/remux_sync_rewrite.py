@@ -369,6 +369,7 @@ def prepare_native_sync_rewrites(
     mapped_tracks = resolve_mapped_tracks(config)
     resolved, intents = plan_sync_rewrites(config, mapped_tracks, settings)
     config = _with_resolved_offsets(config, resolved)
+    intents = _with_timeline_shifts(config, intents)
     if not intents:
         return config, []
     materialized = materialize_sync_rewrites(
@@ -433,7 +434,7 @@ def prepare_native_sync_rewrites(
         sources.append(SourceInput(
             artifact, next_index, [new_track],
             origin_identity=origin_source.origin_identity or deterministic_source_identity(origin_source.path),
-            timeline_shift_ms=origin_source.timeline_shift_ms,
+            # Décalage global déjà intégré à la réécriture (avant tout écrêtage à zéro).
         ))
         for position, entry in enumerate(order):
             if (
@@ -445,6 +446,25 @@ def prepare_native_sync_rewrites(
         next_index += 1
     # Mode container conservé, calibrations consommées par la réécriture.
     return replace(config, sources=sources, track_order=order), rewrites
+
+
+def _with_timeline_shifts(config: RemuxConfig, intents: list[SyncRewriteIntent]) -> list[SyncRewriteIntent]:
+    """Décalage global d'assemblage d'une source (``SourceInput.timeline_shift_ms``) intégré à la réécriture de ses
+    pistes, qui décide seule de ce qui passe sous zéro : appliqué après, il arriverait trop tard (réplique déjà
+    écrêtée). Les intentions restent celles des réglages de synchro (la translation n'en crée aucune)."""
+    from dataclasses import replace as replace_intent
+
+    shifts = {source.file_index: source.timeline_shift_ms for source in config.sources}
+    moved: list[SyncRewriteIntent] = []
+    for intent in intents:
+        shift = shifts.get(intent.mapped_track.source_file_index, 0)
+        if shift:
+            intent = replace_intent(
+                intent, offset_ms=int(intent.offset_ms) + shift,
+                calibration=None if intent.calibration is None else intent.calibration.with_start_offset(
+                    intent.calibration.segments[0].shift_ms + shift))
+        moved.append(intent)
+    return moved
 
 
 def finalize_native_rewrite_shifts(

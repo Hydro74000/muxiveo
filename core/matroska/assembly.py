@@ -162,6 +162,11 @@ def _pgs_without_display(payload: bytes) -> bytes | None:
     return bytes([_PGS_PCS]) + (11).to_bytes(2, "big") + data[:10] + b"\x00" + payload[3 + size:]
 
 
+def _pgs_palette_update(payload: bytes) -> bool:
+    """PCS en tête du jeu marqué « mise à jour de palette seule » (composition affichée conservée)."""
+    return len(payload) >= 12 and payload[0] == _PGS_PCS and bool(payload[11] & 0x80)
+
+
 def _at_zero(block: MatroskaBlock, end_ns: int | None) -> MatroskaBlock:
     """Bloc placé à zéro, sa fin conservée (durée raccourcie)."""
     duration_ns = None if end_ns is None else max(0, end_ns)
@@ -226,27 +231,61 @@ class _Route:
         return [MatroskaMuxPacket(self.output_index, _at_zero(block, timestamp_ns + duration_ns), sequence)]
 
     def flush(self) -> list[MatroskaMuxPacket]:
-        """État PGS à zéro (premier bloc au-delà de zéro, ou fin de piste) : jeux depuis le dernier jeu complet placés
-        à zéro, même écran vide (objets et palettes que les jeux suivants réutilisent), durées Matroska ramenées à
-        leur fin. Jeu déjà expiré (durée finie avant zéro) : rien affiché, ressources chargées (composition sans
-        objet, sans durée — une durée nulle se relit indéfinie) ; charge illisible : un tick d'affichage."""
+        """État PGS à zéro (premier bloc au-delà de zéro, ou fin de piste), reconstruit par le décodeur PGS
+        indépendant (``core.bluray_p7.pgs.Chronology`` : palettes, objets, échéances Matroska) : jeux depuis le dernier
+        jeu complet rejoués à zéro sans rien afficher (fenêtres, palettes et objets chargés pour la suite), puis le jeu
+        qui produit l'image encore visible à zéro, avec son échéance. Jeu illisible (charge compressée…) : jeux placés
+        à zéro tels quels, durées ramenées à leur fin."""
         carried = self._carried
         self._carried = []
-        packets = []
-        for sequence, block in carried:
-            timestamp_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+        if not carried:
+            return []
+        from core.bluray_p7.pgs import Chronology, PgsDecodeError, split_segments
+
+        def timing(block: MatroskaBlock) -> tuple[int, int | None]:
+            time_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
-            end_ns = None if duration_ns is None else timestamp_ns + duration_ns
-            if end_ns is not None and end_ns <= 0:
-                hidden = _pgs_without_display(block.payload)
-                if hidden is not None:
-                    block = replace(_at_zero(block, None), payload=hidden, duration_ns=None, duration_ms=None,
-                                    payload_bytes=len(hidden) if block.payload_bytes else 0)
-                    packets.append(MatroskaMuxPacket(self.output_index, block, sequence))
-                    continue
-                end_ns = self.scale_ns
-            packets.append(MatroskaMuxPacket(self.output_index, _at_zero(block, end_ns), sequence))
+            return time_ns, duration_ns
+
+        hidden: list[bytes] = []
+        producer: int | None = None
+        built = Chronology()
+        try:
+            for rank, (_sequence, block) in enumerate(carried):
+                time_ns, duration_ns = timing(block)
+                before = len(built.changes)
+                built.add(time_ns, split_segments(block.payload), duration_ns)
+                if len(built.changes) > before and not built.changes[-1].empty and built.changes[-1].time == time_ns:
+                    producer = rank
+                payload = _pgs_without_display(block.payload)
+                if payload is None:
+                    raise PgsDecodeError("jeu sans PCS")
+                hidden.append(payload)
+            visible, end_ns = built.state_at(0)
+        except (PgsDecodeError, ValueError, IndexError):
+            packets = []
+            for sequence, block in carried:
+                time_ns, duration_ns = timing(block)
+                end = None if duration_ns is None else max(self.scale_ns, time_ns + duration_ns)
+                packets.append(MatroskaMuxPacket(self.output_index, _at_zero(block, end), sequence))
+            return packets
+        packets = [MatroskaMuxPacket(self.output_index, replace(
+            _at_zero(block, None), payload=payload, duration_ns=None, duration_ms=None,
+            payload_bytes=len(payload) if block.payload_bytes else 0), sequence)
+            for (sequence, block), payload in zip(carried, hidden)]
+        if visible and producer is not None:
+            # Une mise à jour de palette s'applique à la composition affichée : suite rejouée depuis le dernier jeu
+            # de composition, jusqu'au jeu qui produit l'image ; ce dernier porte l'échéance.
+            base = producer
+            while base > 0 and _pgs_palette_update(carried[base][1].payload):
+                base -= 1
+            for rank in range(base, producer + 1):
+                sequence, block = carried[rank]
+                last = rank == producer
+                shown = replace(_at_zero(block, None), duration_ns=end_ns if last else None,
+                                duration_ms=None if not last or end_ns is None else round(end_ns / 1_000_000))
+                packets.append(MatroskaMuxPacket(self.output_index, shown, sequence))
         return packets
 
 
@@ -624,6 +663,8 @@ class MatroskaAssemblyPlan:
     #: (EditionFlagHidden, EditionFlagDefault) de l'édition de ``chapter_entries`` (chapitres projetés).
     chapter_edition_flags: tuple[bool, bool] = (False, False)
     chapter_source: Path | None = None
+    #: Translation des chapitres copiés (ms) : décalage global d'assemblage de leur source.
+    chapter_shift_ms: int = 0
     tag_overrides: dict[str, str] | None = None
     tag_copy_sources: tuple[Path, ...] = ()
     #: Sources dont seuls les tags ciblant une piste retenue sont copiés (en-têtes de
@@ -657,7 +698,8 @@ def copied_chapters(plan: MatroskaAssemblyPlan, reader: MatroskaReader | None,
     parts: list[bytes] = []
     removed = 0
     for raw in reader.raw_top_level(CHAPTERS_ID):
-        rewritten, count = remap_chapter_tracks(MatroskaReader._raw_payload(raw), uid_map)
+        rewritten, count = remap_chapter_tracks(MatroskaReader._raw_payload(raw), uid_map,
+                                                plan.chapter_shift_ms * 1_000_000)
         removed += count
         if rewritten:
             parts.append(rewritten)

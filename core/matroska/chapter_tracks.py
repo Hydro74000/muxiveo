@@ -22,10 +22,12 @@ EDITION_ENTRY_ID = bytes.fromhex("45b9")
 CHAPTER_ATOM_ID = bytes.fromhex("b6")
 CHAPTER_TRACK_ID = bytes.fromhex("8f")
 CHAPTER_TRACK_UID_ID = bytes.fromhex("89")
+CHAPTER_TIME_IDS = (bytes.fromhex("91"), bytes.fromhex("92"))  # ChapterTimeStart, ChapterTimeEnd (ns)
 
 
-def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]]) -> tuple[bytes | None, int]:
-    """Chapitre réécrit (``None`` : retiré) et nombre de chapitres retirés (lui-même et ses enfants compris)."""
+def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: int = 0) -> tuple[bytes | None, int]:
+    """Chapitre réécrit (``None`` : retiré) et nombre de chapitres retirés (lui-même et ses enfants compris) ;
+    ``shift_ns`` : début et fin translatés (jamais sous zéro)."""
     parts: list[bytes] = []
     removed = 0
     for element_id, value in payload_children(payload):
@@ -41,8 +43,10 @@ def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]]) -> tuple[b
                 return None, 1 + _count_atoms(payload)
             parts.append(element(CHAPTER_TRACK_ID, b"".join(uint_element(CHAPTER_TRACK_UID_ID, uid)
                                                              for uid in dict.fromkeys(targets))))
+        elif element_id in CHAPTER_TIME_IDS and shift_ns:
+            parts.append(uint_element(element_id, max(0, int.from_bytes(value, "big") + shift_ns)))
         elif element_id == CHAPTER_ATOM_ID:
-            child, count = _remap_atom(value, uid_map)
+            child, count = _remap_atom(value, uid_map, shift_ns)
             removed += count
             if child is not None:
                 parts.append(child)
@@ -57,7 +61,8 @@ def _count_atoms(payload: bytes) -> int:
                if element_id == CHAPTER_ATOM_ID)
 
 
-def remap_chapter_tracks(chapters_payload: bytes, uid_map: Mapping[int, Sequence[int]]) -> tuple[bytes, int]:
+def remap_chapter_tracks(chapters_payload: bytes, uid_map: Mapping[int, Sequence[int]],
+                         shift_ns: int = 0) -> tuple[bytes, int]:
     """Élément ``Chapters`` complet (charge utile ``chapters_payload``) réécrit pour la sortie : ``ChapterTrackUID``
     remappés par ``uid_map`` (UID source → UID de sortie), chapitres sans cible retirés. Renvoie (élément, ``b""`` si
     plus aucun chapitre ; nombre de chapitres retirés)."""
@@ -75,7 +80,7 @@ def remap_chapter_tracks(chapters_payload: bytes, uid_map: Mapping[int, Sequence
             if edition_id == CRC32_ID:
                 continue
             if edition_id == CHAPTER_ATOM_ID:
-                atom, count = _remap_atom(edition_value, uid_map)
+                atom, count = _remap_atom(edition_value, uid_map, shift_ns)
                 removed += count
                 if atom is not None:
                     parts.append(atom)

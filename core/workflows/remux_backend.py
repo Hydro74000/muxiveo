@@ -265,6 +265,7 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
 
     chapter_entries = tuple(config.chapter_overrides) if config.chapter_overrides is not None else None
     chapter_source: Path | None = None
+    chapter_shift_ms = 0
     if chapter_entries is None and config.keep_chapters:
         chapter_index = config.chapter_source_index
         if chapter_index is None or chapter_index not in participating:
@@ -275,6 +276,7 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
         if chapter_index not in participating:
             chapter_index = config.sources[0].file_index
         chapter_source = source_by_index[chapter_index].path
+        chapter_shift_ms = source_by_index[chapter_index].timeline_shift_ms
 
     return MatroskaAssemblyPlan(
         output=config.output,
@@ -283,6 +285,7 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
         extra_attachment_files=tuple(Path(path) for path in config.extra_attachments),
         chapter_entries=chapter_entries,
         chapter_source=chapter_source,
+        chapter_shift_ms=chapter_shift_ms,
         tag_overrides=resolved_global_tags(config) if config.tag_overrides is not None else None,
         tag_copy_sources=tuple(source.path for source in config.sources if source.copy_tags),
         segment_title=(

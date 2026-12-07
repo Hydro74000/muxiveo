@@ -714,7 +714,7 @@ def _attached_picture_actions(
 
 def _planned_rewrite_codecs(intents, settings, *, native: bool = False) -> dict[tuple[int, str], str | None]:
     """Codec prévu de l'artefact de chaque piste audio réécrite (aperçu des variantes)."""
-    from core.workflows.common.sync_rewrite import planned_rewrite_codec
+    from core.workflows.common.sync_rewrite import planned_rewrite_codec, track_has_object_audio_metadata
     from core.workflows.remux_sync_rewrite import audio_rewrite_preserve_source
 
     planned: dict[tuple[int, str], str | None] = {}
@@ -727,6 +727,9 @@ def _planned_rewrite_codecs(intents, settings, *, native: bool = False) -> dict[
             preserve_source=audio_rewrite_preserve_source(track),
             advanced_audio=bool(settings is not None and settings.advanced_audio),
             offset_ms=intent.offset_ms, native=native, source=intent.mapped_track.source_path,
+            # Audio objet déjà connu à l'inspection (Atmos, DTS:X) : même stratégie qu'à l'exécution.
+            object_audio=track_has_object_audio_metadata(codec=track.orig_codec or track.codec, title=track.title,
+                                                         display_info=track.orig_display_info or track.display_info),
         )
     return planned
 

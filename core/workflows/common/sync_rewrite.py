@@ -222,7 +222,7 @@ def native_keeps_copy_offset(kind: str, *, native: bool, source: Path | str) -> 
 
 def planned_rewrite_codec(
     source_codec: str, target_codec: str, *, preserve_source: bool, advanced_audio: bool, offset_ms: int,
-    native: bool = False, source: Path | str = "",
+    native: bool = False, source: Path | str = "", object_audio: bool = False,
 ) -> str | None:
     """Codec de l'artefact d'une réécriture audio, prévu sans sonde (aperçu) ; ``None`` : non réécrite.
 
@@ -237,7 +237,7 @@ def planned_rewrite_codec(
         return target_key if target_key in REWRITE_AUDIO_CODECS else None
     if not advanced_audio:
         return None
-    kind = _advanced_audio_kind(source_key, object_audio=False)
+    kind = _advanced_audio_kind(source_key, object_audio=object_audio)
     if not kind or not _advanced_audio_kind_supports_offset(kind, int(offset_ms)):
         return None
     if native_keeps_copy_offset(kind, native=native, source=source):

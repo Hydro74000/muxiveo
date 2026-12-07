@@ -599,3 +599,45 @@ def test_physical_sync_with_ffmpeg_still_refuses_a_shifted_pgs(tmp_path: Path) -
         track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
         mux_backend="ffmpeg", sync_mode="physical", work_dir=tmp_path / "work"))
     assert any("bitmap" in error for error in errors), errors
+
+
+@pytest.mark.parametrize("sync_mode", ["container", "physical"])
+def test_global_timeline_shift_is_applied_before_a_rewrite_clips_at_zero(tmp_path: Path, sync_mode: str) -> None:
+    """Source décalée en bloc de 12 ms (artefact P7 en avance), réplique de 990 à 1 995 ms avancée de 1 000 ms : la
+    translation entre dans la réécriture avant l'écrêtage à zéro — réplique de 2 à 1 007 ms, rien de perdu."""
+    srt = tmp_path / "in.srt"
+    srt.write_text("1\n00:00:00,990 --> 00:00:01,995\nBonjour\n", encoding="utf-8")
+    source = tmp_path / "srt.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=3", "-i", str(srt), "-map", "0:v", "-map", "1:s", "-c:v", "ffv1",
+            "-c:s", "srt", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="srt")
+    tracks = [replace(track, time_shift_ms=-1000) if track.track_type == "subtitle" else track for track in tracks]
+    output = tmp_path / f"shifted_{sync_mode}.mkv"
+    state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks, timeline_shift_ms=12)], output=output,
+        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+        mux_backend="native", sync_mode=sync_mode, work_dir=tmp_path / "work")), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    cues = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries", "packet=pts_time,duration_time", "-of", "json",
+         str(output)], check=True, capture_output=True, text=True).stdout)["packets"]
+    assert [(round(float(cue["pts_time"]), 3), round(float(cue["duration_time"]), 3)) for cue in cues] == [(0.002, 1.005)]
+
+
+def test_copied_chapters_follow_the_global_timeline_shift_of_their_source(tmp_path: Path) -> None:
+    """Chapitres copiés d'une source décalée en bloc de 12 ms : début et fin translatés comme ses pistes."""
+    meta = tmp_path / "meta.txt"
+    meta.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Un\n", encoding="utf-8")
+    source = tmp_path / "chap.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=3", "-i", str(meta), "-map", "0:v", "-map_chapters", "1",
+            "-c:v", "ffv1", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="chap")
+    output = tmp_path / "chap_native.mkv"
+    state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks, has_chapters=True, timeline_shift_ms=12)],
+        output=output, track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=True,
+        mux_backend="native", work_dir=tmp_path / "work")), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    chapters = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_chapters", "-of", "json", str(output)],
+                                         check=True, capture_output=True, text=True).stdout)["chapters"]
+    assert [(float(chapter["start_time"]), float(chapter["end_time"])) for chapter in chapters] == [(1.012, 2.012)]
