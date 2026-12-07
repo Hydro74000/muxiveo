@@ -323,35 +323,37 @@ def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origi
     ``IN`` par tous les jeux de l'époque ouverte (octets d'origine, même un remplacement quelques ticks après ``IN``
     garde son état initial), jeux présentés de ``IN`` à ``OUT`` exclu, effacement écrit à ``OUT`` si une image y est
     encore affichée. Vérifié par décodage du fichier écrit : même chronologie que celle attendue."""
-    origin = min(origin_90k, in_90k)
-    epoch: list[tuple[int, int, bytes]] = []
+    origin = origin_90k  # repère de l'artefact, comme les autres sorties ; un instant antérieur est ramené à zéro
+    epoch: list[list[tuple[int, int, bytes]]] = []  # jeux de l'époque ouverte avant IN, chacun à part
     groups: list[tuple[int, list[tuple[int, int, bytes]]]] = []
     with closing(_entries(reference, cancelled)) as entries:
         current: list[tuple[int, int, bytes]] | None = None
-        before = True
+        before = False
         for _spn, pts, dts, payload in entries:
             if payload[:1] == bytes([pgs.PCS]):
                 before = pts < in_90k
                 if before:
                     if len(payload) > 10 and payload[10] & pgs.EPOCH_START:
                         epoch = []  # début d'époque : rien d'antérieur ne sert plus
-                    current = None
+                    current = []
+                    epoch.append(current)
                 else:
                     current = [] if pts < out_90k else None
                     if current is not None:
                         groups.append((pts, current))
-            if before and pts < in_90k:
-                epoch.append((in_90k, in_90k, payload))
-            elif current is not None:
-                current.append((pts, dts, payload))
-    if epoch:
-        groups.insert(0, (in_90k, epoch))
+            elif current is None and pts < in_90k:
+                current = []  # segments sans PCS en tête de référence : gardés avec l'époque
+                epoch.append(current)
+                before = True
+            if current is not None:
+                current.append((in_90k, in_90k, payload) if before else (pts, dts, payload))
+    groups[:0] = [(in_90k, items) for items in epoch]
     sets = [(time, [segment for _pts, _dts, payload in items for segment in pgs.split_segments(payload)])
             for time, items in groups]
     try:
         expected = pgs.Chronology()
         for time, display_set in sets:
-            expected.add(time - origin, display_set)
+            expected.add(max(0, time - origin), display_set)
         open_at_out = not expected.empty
         decodable = True
     except pgs.PgsDecodeError:
@@ -364,10 +366,10 @@ def write_sup(reference: Path, output: Path, *, in_90k: int, out_90k: int, origi
                     handle.write(_sup_entry(max(0, pts - origin), max(0, dts - origin), segment))
         if clear is not None:
             for segment in clear:
-                handle.write(_sup_entry(out_90k - origin, out_90k - origin, segment))
+                handle.write(_sup_entry(max(0, out_90k - origin), max(0, out_90k - origin), segment))
     if not decodable:
         return
-    wanted = expected.finish(end=out_90k - origin if clear is not None else None)
+    wanted = expected.finish(end=max(0, out_90k - origin) if clear is not None else None)
     decoded = pgs.Chronology()
     for time, display_set in read_sup(output):
         decoded.add(time, display_set)

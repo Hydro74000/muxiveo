@@ -1460,8 +1460,8 @@ def test_sup_extraction_keeps_exact_times_and_clears_a_display_still_shown_at_ou
 
 
 def test_sup_keeps_the_state_shown_at_in_even_when_replaced_a_few_ticks_later(tmp_path):
-    """Sous-titre forcé visible à ``IN``, remplacé 5 ticks après : son état initial reste dans le ``.sup`` ; PTS
-    antérieur à l'origine jamais écrit négatif."""
+    """Sous-titre forcé visible à ``IN``, remplacé 5 ticks après : son état initial reste dans le ``.sup`` ; origine
+    de l'artefact 20 ticks après ``IN`` : repère conservé (effacement à ``OUT − origine``), aucun PTS négatif."""
     from core.bluray_p7 import pgs
     from core.bluray_p7.subtitles import read_sup, write_sup
     from core.bluray_p7.survey import write_pes_payloads
@@ -1472,10 +1472,33 @@ def test_sup_keeps_the_state_shown_at_in_even_when_replaced_a_few_ticks_later(tm
     write_pes_payloads(reference, [(1, in_90k - 900, in_90k - 900, b"".join(subtitle(2, forced=True))),
                                    (2, in_90k + 5, in_90k + 5, b"".join(subtitle(1)))])
     output = tmp_path / "piste.sup"
-    write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k + 20)
+    write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k)
     sets = read_sup(output)
     assert [time for time, _segments in sets] == [0, 5, out_90k - in_90k]
     built = pgs.Chronology()
     for time, display_set in sets:
         built.add(time, display_set)
     assert [change.time for change in built.finish()][:2] == [0, 5]
+    write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k + 20)
+    assert [time for time, _segments in read_sup(output)] == [0, 0, out_90k - in_90k - 20]
+
+
+def test_sup_epoch_opened_by_two_sets_before_in_is_cleared_at_out(tmp_path):
+    """Époque ouverte avant ``IN`` par deux jeux (affichage puis composition sans WDS) : deux jeux distincts repris à
+    ``IN``, effacement écrit à ``OUT`` (fusionnés, le décodage échouait et le sous-titre restait affiché)."""
+    from core.bluray_p7 import pgs
+    from core.bluray_p7.subtitles import read_sup, write_sup
+    from core.bluray_p7.survey import write_pes_payloads
+    from tests._bluray_ts import pcs, segment, subtitle
+
+    in_90k, out_90k = 1_000, 3_000
+    reference = tmp_path / "pgs.ref"
+    write_pes_payloads(reference, [(1, 900, 900, b"".join(subtitle(2))),
+                                   (2, 950, 950, pcs([(0, 0, True, 100, 900)], state=0, number=1)
+                                    + segment(pgs.END))])
+    output = tmp_path / "piste.sup"
+    write_sup(reference, output, in_90k=in_90k, out_90k=out_90k, origin_90k=in_90k)
+    sets = read_sup(output)
+    assert [time for time, _segments in sets] == [0, 0, 2_000]
+    changes = pgs.chronology(sets)
+    assert [(change.time, change.empty) for change in changes] == [(0, False), (2_000, True)]

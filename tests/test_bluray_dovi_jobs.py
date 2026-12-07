@@ -326,3 +326,29 @@ def test_nested_outputs_and_a_work_dir_inside_the_disc_are_refused_before_the_pa
     with pytest.raises(JobError, match="Blu-ray"):
         extract.prepare_bluray_extraction(info, [plan], tools=extract.ExtractTools("ffmpeg"), run=lambda *_a: None,
                                           work_root=tmp_path / "disc" / "BDMV" / "STREAM", output_path=tmp_path / "x")
+
+
+def test_mks_of_a_subtitle_track_without_blocks_is_written_natively(tmp_path):
+    """Piste PGS sans bloc dans la playlist : le ``.mks`` FFmpeg (illisible) est remplacé par un Matroska natif qui
+    garde l'en-tête de la piste et la durée de la playlist."""
+    from core.jobs.extract import _require_same_blocks
+    from core.matroska.ebml import ascii_element, element, string_element, uint_element
+    from core.matroska.ids import (CLUSTER_ID, CODEC_ID_ID, INFO_ID, MUXING_APP_ID, SEGMENT_ID, TIMESTAMP_ID,
+                                   TIMESTAMP_SCALE_ID, TRACK_ENTRY_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID,
+                                   TRACKS_ID, WRITING_APP_ID)
+    from core.matroska.reader import MatroskaReader
+    from core.matroska.writer import _build_ebml_header
+
+    info = element(INFO_ID, uint_element(TIMESTAMP_SCALE_ID, 1_000_000) + string_element(MUXING_APP_ID, "t")
+                   + string_element(WRITING_APP_ID, "t"))
+    track = element(TRACK_ENTRY_ID, uint_element(TRACK_NUMBER_ID, 3) + uint_element(TRACK_UID_ID, 7)
+                    + uint_element(TRACK_TYPE_ID, 17) + ascii_element(CODEC_ID_ID, "S_HDMV/PGS"))
+    artifact = tmp_path / "p7.mkv"
+    artifact.write_bytes(_build_ebml_header() + element(SEGMENT_ID, info + element(TRACKS_ID, track)
+                                                        + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 0))))
+    candidate = tmp_path / "sortie.mks"
+    candidate.write_bytes(b"\x1a\x45\xdf\xa3 illisible")
+    _require_same_blocks(artifact, 0, candidate, duration_ms=1234.0)
+    reader = MatroskaReader(candidate)
+    assert [(item.codec_id, item.uid) for item in reader.tracks()] == [("S_HDMV/PGS", 7)]
+    assert list(reader.blocks()) == []

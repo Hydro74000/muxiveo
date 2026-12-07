@@ -587,13 +587,15 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
                                      progress_args=progress_args, input_args=["-copyts", "-i", str(p7)]),
         f"extract-{plan.kind}-{plan.stream_index}")
     if plan.kind == "subtitle" and track_plan.extension == ".mks":
-        _require_same_blocks(p7, rank, candidate)
+        _require_same_blocks(p7, rank, candidate,
+                             duration_ms=max(0, prepared.out_90k - prepared.in_90k) / 90)
     return True
 
 
-def _require_same_blocks(artifact: Path, rank: int, candidate: Path) -> None:
+def _require_same_blocks(artifact: Path, rank: int, candidate: Path, *, duration_ms: float) -> None:
     """Sous-titres Matroska extraits : mêmes blocs que la piste de l'artefact (instants, durées, octets), fin à
-    ``OUT`` comprise ; sinon refus."""
+    ``OUT`` comprise ; sinon refus. Piste sans bloc dans la playlist : FFmpeg écrit un fichier illisible, remplacé
+    par un ``.mks`` natif (en-tête de la piste, aucun bloc)."""
     from core.matroska.reader import MatroskaReader
 
     def blocks(path: Path, number: int) -> list[tuple]:
@@ -602,10 +604,27 @@ def _require_same_blocks(artifact: Path, rank: int, candidate: Path) -> None:
                      None if block.duration_ms is None else block.duration_ms * 1_000_000), block.payload)
                 for block in MatroskaReader(path).blocks(track_numbers={number})]
 
-    source = MatroskaReader(artifact).tracks()[rank].number
+    track = MatroskaReader(artifact).tracks()[rank]
+    expected = blocks(artifact, track.number)
+    if not expected:
+        _write_empty_track(track.raw_entry, candidate, duration_ms=duration_ms)
+        return
     written = MatroskaReader(candidate).tracks()[0].number
-    if blocks(artifact, source) != blocks(candidate, written):
+    if expected != blocks(candidate, written):
         raise JobError("Extraction des sous-titres : blocs écrits différents de ceux de la playlist.", EXIT_WORKFLOW)
+
+
+def _write_empty_track(raw_entry: bytes, output: Path, *, duration_ms: float) -> None:
+    """Matroska d'une seule piste sans bloc : TrackEntry recopié, durée de la playlist, un Cluster vide."""
+    from core.matroska.ebml import element, uint_element
+    from core.matroska.ids import CLUSTER_ID, SEGMENT_ID, TIMESTAMP_ID, TRACK_ENTRY_ID
+    from core.matroska.native_muxer import _build_ebml_header, _build_info, _build_tracks
+    from core.version import WRITING_APPLICATION_TAG
+
+    segment = (_build_info(duration_ms=duration_ms, muxing_app="Muxiveo native muxer",
+                           writing_app=WRITING_APPLICATION_TAG)
+               + _build_tracks(element(TRACK_ENTRY_ID, raw_entry)) + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 0)))
+    output.write_bytes(_build_ebml_header() + element(SEGMENT_ID, segment))
 
 
 def _require_p7_signal(path: Path) -> None:
