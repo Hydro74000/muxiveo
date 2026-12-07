@@ -502,6 +502,15 @@ def _matroska_origin(preparation: NativeEncodePreparation, source: Path, stream_
     return (artifact, index) if _is_matroska(artifact) and artifact.is_file() else None
 
 
+def _line_origin(config: EncodeConfig, source: Path, stream_index: int) -> tuple[Path, int] | None:
+    """Ligne aliasée (``EncodeConfig.line_origins``) d'un Matroska : sa piste dans le fichier d'origine, dont les tags
+    la ciblent aussi."""
+    original = config.line_origins.get(str(source))
+    if original is None or not _is_matroska(Path(original)):
+        return None
+    return Path(original), int(stream_index)
+
+
 def _assembly_subtitles(
     config: EncodeConfig,
     resolved_subtitles: list[tuple[Path, int]] | None,
@@ -713,6 +722,7 @@ def build_encode_assembly_plan(
                 artifact_track_index=track_index,
                 source_identity=_identity(source),
                 time_shift_ms=_offset_ms(config, "audio", source, audio.stream_index),
+                origin=_line_origin(config, source, audio.stream_index),
             ))
 
     for subtitle_path, subtitle_index in subtitles:
@@ -731,6 +741,7 @@ def build_encode_assembly_plan(
             artifact_track_index=track_index,
             source_identity=_identity(subtitle_path),
             time_shift_ms=_offset_ms(config, "subtitle", subtitle_path, subtitle_index),
+            origin=_line_origin(config, subtitle_path, subtitle_index),
         ))
 
     if track_metadata is None:

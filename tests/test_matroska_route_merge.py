@@ -496,3 +496,18 @@ def test_webvtt_cue_overlapping_zero_is_shortened_like_other_text() -> None:
     route = _Route(1, 0, -800 * 1_000_000, 1_000_000, "D_WEBVTT/SUBTITLES", True)
     packets = route.packets(0, MatroskaBlock(1, 600, 0x80, b"Bonjour", duration_ms=500))
     assert [(packet.block.timestamp_ms, packet.block.duration_ms) for packet in packets] == [(0, 300)]
+
+
+def test_pgs_acquisition_point_reusing_an_earlier_palette_keeps_it_at_zero() -> None:
+    """Point d'acquisition qui s'appuie sur la palette d'un début d'époque antérieur, décalés de −800 ms : la reprise
+    ne coupe pas au point d'acquisition, l'image est décodable et visible comme dans la source décalée."""
+    from core.matroska.reader import MatroskaBlock
+    from tests._bluray_ts import end, erase, ods, pcs, subtitle, wds
+
+    acquisition = b"".join([pcs([(0, 0, False, 100, 900)], state=0x40), wds([(0, 100, 900, 4, 2)]),
+                            ods(0, [[1] * 4, [0, 1, 1, 0]]), end()])
+    blocks = [MatroskaBlock(1, 300, 0x80, b"".join(subtitle(1))), MatroskaBlock(1, 600, 0x80, acquisition),
+              MatroskaBlock(1, 1200, 0x80, b"".join(erase()))]
+    visible, at_zero, expected, expected_at_zero = _route_chronology(blocks, -800)
+    assert at_zero is expected_at_zero is True
+    assert [change for change in visible if change[0] > 0] == [change for change in expected if change[0] > 0]

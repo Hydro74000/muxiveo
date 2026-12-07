@@ -39,17 +39,15 @@ def duplicate_lines(config: EncodeConfig) -> bool:
 
 
 def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Path]) -> EncodeConfig:
-    """Chaque ligne en double (au-delà de la première du flux) lit ``alias(chemin, n)`` ; ses délais (identifiant de
-    ligne, sinon tous ceux du flux) et sa place dans la liste des sous-titres la suivent. Playlist Blu-ray : jamais
-    aliasée (``bluray:`` lit le disque d'après le chemin)."""
-    from core.bluray import is_bluray_playlist
-
+    """Chaque ligne en double (au-delà de la première du flux) lit ``alias(chemin, n)`` ; sa place dans la liste des
+    sous-titres la suit. Délais : celui qui désigne la ligne (identifiant) prime ; un délai sans ligne désignée vaut
+    pour les lignes du flux qui n'en ont pas de propre."""
     seen: dict[tuple[Path, int], int] = {}
     moved: dict[tuple[str, int], Path] = {}
     for kind, rank, path, index, _entry in _lines(config):
         count = seen.get((path, index), 0)
         seen[(path, index)] = count + 1
-        if count and not is_bluray_playlist(path):
+        if count:
             moved[(kind, rank)] = alias(path, count)
     if not moved:
         return config
@@ -63,33 +61,61 @@ def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Pat
              for rank, track in enumerate(config.audio_tracks)]
     subtitles = [(moved.get(("subtitle", rank), Path(path)), index)
                  for rank, (path, index) in enumerate(config.subtitle_tracks)]
-    offsets = []
-    for offset in config.track_time_offsets:
-        kind = offset.track_type.strip().lower()
+    def designated(offset) -> tuple[str, int] | None:
         line = by_entry.get(offset.track_entry_id or "")
+        kind = offset.track_type.strip().lower()
         if line is not None and line[0] == kind and keys.get(line) == (Path(offset.source_path),
                                                                        int(offset.stream_index)):
+            return line
+        return None
+
+    owned = {line for offset in config.track_time_offsets if (line := designated(offset)) is not None}
+    offsets = []
+    for offset in config.track_time_offsets:
+        line = designated(offset)
+        if line is not None:
             target = moved.get(line)
             offsets.append(offset if target is None else dataclasses.replace(offset, source_path=target))
             continue
-        offsets.append(offset)
-        # Délai sans ligne désignée : il vaut pour toutes les lignes du flux.
-        offsets += [dataclasses.replace(offset, source_path=target)
-                    for (line_kind, rank), target in moved.items()
-                    if line_kind == kind and keys[(line_kind, rank)] == (Path(offset.source_path),
-                                                                         int(offset.stream_index))]
+        # Délai sans ligne désignée : lignes du flux sans délai propre (première comprise, sur le chemin d'origine).
+        kind = offset.track_type.strip().lower()
+        stream = (Path(offset.source_path), int(offset.stream_index))
+        same = [line for line, key in keys.items() if line[0] == kind and key == stream and line not in owned]
+        if any(line not in moved for line in same):
+            offsets.append(offset)
+        offsets += [dataclasses.replace(offset, source_path=moved[line]) for line in same if line in moved]
+    origins = dict(config.line_origins)
+    origins.update({str(target): str(keys[line][0]) for line, target in moved.items()})
     return dataclasses.replace(
         config,
         video=videos[0] if videos else config.video,
         video_tracks=videos if config.video_tracks else [],
-        audio_tracks=audio, subtitle_tracks=subtitles, track_time_offsets=offsets,
+        audio_tracks=audio, subtitle_tracks=subtitles, track_time_offsets=offsets, line_origins=origins,
     )
 
 
 def work_dir_alias(work_dir: Path) -> Callable[[Path, int], Path]:
-    """Alias d'un fichier dans le dossier de travail : lien physique (même volume), sinon lien symbolique."""
+    """Alias d'un fichier dans le dossier de travail : lien physique (même volume), sinon lien symbolique ; playlist
+    Blu-ray : lien symbolique vers la racine du disque (``bluray:`` lit le disque d'après le chemin)."""
     def alias(path: Path, count: int) -> Path:
         import hashlib
+
+        from core.bluray import find_disc_root, is_bluray_playlist
+
+        root = find_disc_root(path) if is_bluray_playlist(path) else None
+        if root is not None:
+            digest = hashlib.sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()[:16]
+            linked = work_dir / "lignes" / digest / str(count) / Path(root).name
+            if not linked.is_symlink():
+                linked.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.symlink(Path(root).resolve(), linked, target_is_directory=True)
+                except OSError as exc:
+                    raise EncodeError(f"Deux lignes lisent la même piste de {path.name} : alias impossible dans le "
+                                      f"dossier de travail ({exc}).") from exc
+            elif not os.path.samefile(linked, root):
+                raise EncodeError(f"Alias de ligne {linked} occupé par un autre disque que {Path(root).name}.")
+            return linked / Path(path).relative_to(root)
 
         # Un dossier par fichier source et par occurrence : deux sources de même nom n'ont jamais le même alias.
         digest = hashlib.sha256(str(Path(path).resolve()).encode("utf-8")).hexdigest()[:16]

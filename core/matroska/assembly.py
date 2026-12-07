@@ -142,8 +142,9 @@ _PGS_CODEC = "S_HDMV/PGS"
 _TEXT_SUBTITLE_CODEC_IDS = frozenset({"D_WEBVTT/SUBTITLES", "D_WEBVTT/CAPTIONS", "D_WEBVTT/DESCRIPTIONS",
                                       "D_WEBVTT/METADATA", "S_ASS", "S_SSA"})
 _PGS_PCS = 0x16
-#: États de composition PGS qui portent tout l'affichage (début d'époque, point d'acquisition).
-_PGS_FULL_STATES = (0x80, 0x40)
+#: État de composition PGS qui remet le décodeur à zéro (début d'époque) : rien d'antérieur ne lui sert. Un point
+#: d'acquisition peut encore s'appuyer sur des palettes ou objets antérieurs : il ne coupe pas la reprise.
+_PGS_FULL_STATES = (0x80,)
 
 
 def _pgs_plain(payload: bytes) -> tuple[bytes, bool] | None:

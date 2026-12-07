@@ -113,6 +113,7 @@ def merge_remux_into_encode_config(
             return
         offset_ms = int(getattr(track, "time_shift_ms", 0) or 0)
         calibration = track_sync_payload(remux_cfg, track, source_index_by_entry[track.entry_id])
+        measured = calibration is not None
         offset_ms, projected = resolve_track_sync(calibration, offset_ms, track_type)
         calibration = projected.to_dict() if projected is not None else None
         if offset_ms == 0 and calibration is None:
@@ -125,6 +126,7 @@ def merge_remux_into_encode_config(
             sync_rewrite_mode=str(getattr(track, "sync_rewrite_mode", "") or ""),
             calibration=calibration,
             track_entry_id=track.entry_id,
+            measured=measured,
         ))
 
     def _find_track(src_path: Path, stream_index: int, track_type: str) -> TrackEntry | None:
@@ -198,6 +200,8 @@ def merge_remux_into_encode_config(
         copy_subtitles=False,
         subtitle_tracks=sub_tracks,
         subtitle_entry_ids=[track.entry_id for _path, track in sub_lines],
+        inspected_streams={f"{path}|{track.mkv_tid}": (track.stream_pid, track.orig_codec or track.codec)
+                           for path, track in ordered_tracks},
         keep_chapters=remux_cfg.keep_chapters,
         chapter_overrides=chapter_overrides,
         attachment_streams=attachment_streams,

@@ -34,6 +34,8 @@ class TrackOffset:
     calibration: dict | None = field(default=None, repr=False)
     #: Ligne de sortie visée (``TrackEntry.entry_id``) : deux lignes du même flux gardent chacune leur réglage.
     track_entry_id: str | None = field(default=None, repr=False)
+    #: Délai issu d'une calibration mesurée (même réduite à un décalage simple) : repère de la mesure à respecter.
+    measured: bool = field(default=False, repr=False)
 
 
 @dataclass

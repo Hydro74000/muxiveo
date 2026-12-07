@@ -153,6 +153,14 @@ class EncodePreparationRunner:
         cb.log_step(2, "Préparation workspace et attachments")
         cb.check_cancelled(prep_signals)
         work_root = config.work_dir or Path(tempfile.gettempdir())
+        from core.bluray import disc_write_conflict
+        from core.sidecar_output import encode_input_paths
+
+        # Racine de travail effective (défaut compris) : jamais dans l'arborescence d'un disque lu, même sans
+        # validation préalable.
+        conflict = disc_write_conflict(Path(work_root) / ".muxiveo-work", encode_input_paths(config))
+        if conflict:
+            raise EncodeError(conflict)
         process_work_dir = cb.prepare_process_work_dir(
             work_root,
             output_path=config.output,

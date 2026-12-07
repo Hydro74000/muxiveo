@@ -203,6 +203,9 @@ def encode_input_paths(config: Any) -> list[Path]:
     source = getattr(config, "source", None)
     if source:
         paths.append(Path(source))
+    video = getattr(config, "video", None)  # vidéo unique (``video_tracks`` vide) : sa source peut être un autre fichier
+    if video is not None and getattr(video, "source_path", None):
+        paths.append(Path(video.source_path))
     for name in ("video_tracks", "audio_tracks", "subtitle_tracks", "attachment_streams"):
         for item in getattr(config, name, ()) or ():
             value = item[0] if isinstance(item, tuple) else getattr(item, "source_path", None)

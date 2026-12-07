@@ -3212,6 +3212,30 @@ class EncodeWorkflow(QObject):
         return []
 
     @staticmethod
+    def _check_inspected_streams(config: EncodeConfig, plan, inventory: dict) -> None:
+        """Flux retenus face à l'inventaire du lancement : PID et codec relevés à la sélection (une playlist modifiée
+        depuis désignerait d'autres flux sous les mêmes index). Sans relevé (job écrit à la main) : rien à confronter."""
+        from core.i18n import translate_text
+        from core.workflows.remux_bluray_dovi import playlist_key
+
+        key = playlist_key(plan.source)
+        changed = "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la"
+        for text, (pid, codec) in config.inspected_streams.items():
+            path, _sep, index = text.rpartition("|")
+            if playlist_key(path) != key or not index.isdigit() or int(index) not in plan.retained:
+                continue
+            entry = inventory.get(int(index))
+            found = tuple(entry.signature) if entry is not None else ()
+            if len(found) < 3:
+                raise EncodeError(translate_text(changed + " (flux {index} absent).", index=index))
+            if pid is not None and found[0] != pid:
+                raise EncodeError(translate_text(changed + " (flux {index} : PID {pid} inspecté).", index=index,
+                                                 pid=f"{pid:#x}"))
+            if codec and str(found[2] or "").upper() != codec.upper():
+                raise EncodeError(translate_text(changed + " (flux {index} : {codec} inspecté).", index=index,
+                                                 codec=codec))
+
+    @staticmethod
     def _depends_on_playlist_timeline(config: EncodeConfig, playlist: Path) -> bool:
         """Le job place autre chose que la playlist sur sa chronologie : piste d'un autre fichier, calibration."""
         from core.workflows.remux_bluray_dovi import playlist_key
@@ -3222,7 +3246,7 @@ class EncodeWorkflow(QObject):
                  *(audio.source_path or config.source for audio in config.audio_tracks),
                  *(path for path, _index in config.subtitle_tracks)]
         return (any(playlist_key(path) != key for path in paths)
-                or any(offset.calibration for offset in config.track_time_offsets))
+                or any(offset.calibration or offset.measured for offset in config.track_time_offsets))
 
     def _require_video_first(self, artifact: Path, source: Path, signals: TaskSignals | None) -> None:
         """L'encodage exige la vidéo P7 en tête de l'artefact (décision de l'utilisateur, 2026-12-07) : une piste qui
@@ -3250,12 +3274,12 @@ class EncodeWorkflow(QObject):
     def _p7_subtitle_shift_errors(self, config: EncodeConfig, artifacts: list[Path], selected_backend: str,
                                   signals: TaskSignals | None = None) -> list[str]:
         """D2 : sous-titre PGS d'un artefact P7 avancé avant zéro, en muxage FFmpeg (qui écarte les jeux passés sous
-        zéro, l'assemblage natif les reprend). Rien n'est perdu seulement si aucune image n'est affichée à zéro
-        (décodeur PGS indépendant, ``Chronology``, jeux à zéro compris) et si le premier jeu après zéro ouvre une
-        époque (ou un point d'acquisition) : il ne réutilise alors aucune ressource d'un jeu écarté. Sinon refus."""
+        zéro ; l'assemblage natif reprend l'état à zéro). Chronologie décodée attendue (tous les jeux, décalés)
+        comparée à celle des seuls jeux conservés, jusqu'au premier début d'époque après zéro (au-delà, les deux
+        décodeurs repartent du même état) : différence ou jeu indécodable → refus."""
         if selected_backend == "native" or not artifacts:
             return []
-        from core.bluray_p7.pgs import Chronology, PgsDecodeError, split_segments
+        from core.bluray_p7.pgs import Chronology, PgsDecodeError, normalized, split_segments
         from core.i18n import translate_text
         from core.matroska.reader import MatroskaReader
 
@@ -3274,22 +3298,32 @@ class EncodeWorkflow(QObject):
             self._check_cancelled(signals)
             reader = MatroskaReader(key[0])
             number = reader.tracks()[key[1]].number
-            built = Chronology()
-            lost = True  # charge illisible : perte non exclue
+            expected, kept = Chronology(), Chronology()
+            lost = True  # charge illisible ou jeu conservé indécodable : perte non exclue
             try:
-                dropped = False
-                following: bytes | None = None
+                horizon = None
                 for block in reader.blocks(track_numbers={number}):
                     time_ms = round(block.timestamp_ms + shift)
-                    if time_ms > 0:
-                        following = block.payload
+                    segments = split_segments(block.payload)
+                    if time_ms > 0 and horizon is None and segments and len(segments[0]) > 10 \
+                            and segments[0][0] == 0x16 and segments[0][10] == 0x80:
+                        horizon = time_ms
                         break
-                    dropped = dropped or time_ms < 0
-                    built.add(time_ms, split_segments(block.payload), block.duration_ms)
-                visible = built.state_at(0)[0]
-                reopens = following is None or (len(following) > 10 and following[0] == 0x16
-                                                 and following[10] in (0x80, 0x40))
-                lost = visible or (dropped and not reopens)
+                    expected.add(time_ms, segments, block.duration_ms)
+                    if time_ms >= 0:
+                        kept.add(time_ms, segments, block.duration_ms)
+
+                def shown(built: Chronology) -> list:
+                    changes = [change for change in built.finish() if horizon is None or change.time < horizon]
+                    before = [change for change in changes if change.time <= 0]
+                    head = [replace_change(before[-1], 0)] if before and not before[-1].empty else []
+                    return normalized([*head, *(change for change in changes if change.time > 0)])
+
+                def replace_change(change, time):
+                    return dataclasses.replace(change, time=time)
+
+                lost = [(c.time, c.image, c.forced) for c in shown(expected)] != \
+                    [(c.time, c.image, c.forced) for c in shown(kept)]
             except (PgsDecodeError, ValueError, IndexError):
                 pass
             if lost:
@@ -3715,6 +3749,7 @@ class EncodeWorkflow(QObject):
 
         cancelled = cancel_event.is_set if cancel_event is not None else (lambda: False)
         artifacts = {}
+        advance_ms = 0
         for rank, plan in enumerate(plan_playlists(config, retained_pairs)):
             kind = f"P7 {plan.pair.el_type}" if plan.pair.el_type else "P7"
             self.log_message.emit("INFO", f"Préparation Dolby Vision {kind} : {plan.source.name}")
@@ -3722,6 +3757,7 @@ class EncodeWorkflow(QObject):
                 inventory = inspect_playlist(plan.source, work_dir / f"bluray-dovi-{rank}-sondage",
                                              ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), cancelled=cancelled,
                                              warn=lambda message: self.log_message.emit("WARN", message))
+                self._check_inspected_streams(config, plan, inventory)
                 prepared = prepare_bluray_playlist(
                     plan.source, plan.pair, work_dir / f"bluray-dovi-{rank}", retained=plan.retained,
                     raw_base=plan.raw_base,
@@ -3743,6 +3779,7 @@ class EncodeWorkflow(QObject):
                     "{name} : vidéo Dolby Vision en avance de {ms} ms sur la lecture de la playlist ; encodage avec "
                     "d'autres fichiers ou des calibrations non pris en charge. Remuxez d'abord la playlist, puis "
                     "encodez le remux.", name=plan.source.name, ms=prepared.advance_ms))
+            advance_ms = max(advance_ms, prepared.advance_ms)
             artifacts[playlist_key(plan.source)] = (plan, EncodePlaylistArtifact(
                 prepared.path, dict(prepared.tracks), prepared.raw_base_track,
                 self._prepared_p7_el_type(prepared.path, plan.pair, signals)))
@@ -3750,6 +3787,13 @@ class EncodeWorkflow(QObject):
             substituted = substitute(config, artifacts)
         except ValueError as exc:
             raise EncodeError(str(exc)) from exc
+        if advance_ms and substituted.chapter_overrides:
+            # Artefact en avance sur la playlist (job sans autre fichier ni calibration) : chapitres personnalisés,
+            # placés sur la playlist, décalés d'autant.
+            substituted = dataclasses.replace(substituted, chapter_overrides=[
+                dataclasses.replace(chapter, timecode_s=chapter.timecode_s + advance_ms / 1000)
+                if dataclasses.is_dataclass(chapter) else chapter
+                for chapter in substituted.chapter_overrides])
         errors = self._p7_subtitle_shift_errors(
             substituted, [artifact.path for _plan, artifact in artifacts.values()],
             self.select_mux_backend(substituted).selected, signals)

@@ -424,3 +424,53 @@ def test_explicit_subtitle_list_keeps_its_duplicates_through_the_p7_preparation(
     artifact = prepare.return_value
     assert actual.subtitle_tracks == [(artifact, 2), (artifact, 2), (artifact, 3)]
     assert actual.subtitle_entry_ids == ["s1", "clone", "s2"]
+
+
+def test_line_delay_wins_over_a_generic_delay_of_the_same_stream(tmp_path):
+    """Délai propre à une ligne (+100 ms) et délai générique du flux (+500 ms) : la ligne garde le sien, l'autre
+    ligne reçoit le générique ; un seul délai par chemin."""
+    from core.workflows.encode.line_aliases import split_duplicate_lines
+
+    source = tmp_path / "film.mkv"
+    source.write_bytes(b"x")
+    config = EncodeConfig(
+        source, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy", stream_index=0), copy_subtitles=False,
+        audio_tracks=[AudioTrackSettings(1, source_path=source, track_entry_id="a1"),
+                      AudioTrackSettings(1, source_path=source, track_entry_id="a2")],
+        track_time_offsets=[TrackOffset("audio", source, 1, 500), TrackOffset("audio", source, 1, 100,
+                                                                             track_entry_id="a1")])
+    actual = split_duplicate_lines(config, lambda path, count: tmp_path / f"alias{count}" / path.name)
+    second = tmp_path / "alias1" / "film.mkv"
+    assert sorted((str(offset.source_path), offset.offset_ms) for offset in actual.track_time_offsets) == sorted(
+        [(str(source), 100), (str(second), 500)])
+
+
+def test_duplicate_lines_of_a_directly_read_playlist_get_a_disc_alias(tmp_path):
+    """Playlist lue directement (base seule) en deux lignes : la seconde lit le même disque par un lien de sa racine,
+    toujours reconnu comme playlist Blu-ray."""
+    from core.bluray import is_bluray_playlist
+    from core.workflows.encode.line_aliases import work_dir_alias
+
+    playlist = tmp_path / "disc" / "BDMV" / "PLAYLIST" / "00800.mpls"
+    playlist.parent.mkdir(parents=True)
+    playlist.write_bytes(b"MPLS")
+    (tmp_path / "disc" / "BDMV" / "index.bdmv").write_bytes(b"x")
+    alias = work_dir_alias(tmp_path / "work")(playlist, 1)
+    assert alias != playlist and alias.name == "00800.mpls" and is_bluray_playlist(alias)
+    assert alias.read_bytes() == b"MPLS"
+
+
+def test_stream_changed_since_selection_is_refused_before_the_pass(bluray_encode, monkeypatch):
+    """PID relevé à la sélection différent de celui du lancement pour le même index : refus avant la passe."""
+    from core.bluray_p7 import prepare as prepare_module
+
+    workflow, config, _, prepare = bluray_encode
+    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: {
+        2: SimpleNamespace(signature=(0x1105, None, "ac3"))})
+    config = replace(config, inspected_streams={f"{config.source}|2": (0x1102, "AC3")})
+    with pytest.raises(EncodeError, match="0x1102"):
+        workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    prepare.assert_not_called()
+    workflow._prepare_bluray_dolby_vision(replace(config, inspected_streams={f"{config.source}|2": (0x1105, "AC3")}),
+                                          config.work_dir, None)
+    prepare.assert_called_once()
