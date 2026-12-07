@@ -482,3 +482,42 @@ def test_previews_never_write_into_the_disc_tree(bluray_encode, tmp_path):
     (tmp_path / "BDMV" / "index.bdmv").write_bytes(b"x")
     folder = workflow._preview_output_dir(replace(config, work_dir=None, output=config.source.with_suffix(".mkv")))
     assert "BDMV" not in folder.parts
+
+
+def test_historic_positional_encode_config_keeps_its_fields(tmp_path):
+    """Appel positionnel historique (source, sortie, vidéo, vidéos, audio, copie des sous-titres, sous-titres,
+    chapitres) : les champs ajoutés en fin ne décalent rien."""
+    config = EncodeConfig(tmp_path / "a.mkv", tmp_path / "b.mkv", VideoEncodeSettings(), [], [], True, [], False)
+    assert config.keep_chapters is False and config.subtitle_entry_ids == []
+
+
+def test_impossible_alias_keeps_the_job_running_with_merged_lines(tmp_path):
+    """Alias impossible (autre volume sans lien symbolique) : avertissement, lignes fusionnées comme avant."""
+    from core.workflows.encode.line_aliases import split_duplicate_lines
+
+    source = tmp_path / "film.mkv"
+    source.write_bytes(b"x")
+    config = EncodeConfig(source, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy", stream_index=0),
+                          audio_tracks=[AudioTrackSettings(1, source_path=source), AudioTrackSettings(1, source_path=source)],
+                          copy_subtitles=False)
+    actual = split_duplicate_lines(config, lambda _path, _count: None)
+    assert [track.source_path for track in actual.audio_tracks] == [source, source]
+
+
+def test_bridge_keeps_each_occurrence_delay_in_the_historic_track_order(tmp_path):
+    """Deux occurrences du même fichier (ancien ``track_order`` sans identifiant), audio à +100 et +450 ms : chaque
+    ligne d'encodage reçoit l'identifiant et le délai de son occurrence."""
+    from core.workflows.encode.remux_bridge import merge_remux_into_encode_config
+    from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+
+    source = tmp_path / "film.mkv"
+    first = TrackEntry(1, "audio", "AC3", "", "fra", "", time_shift_ms=100)
+    second = TrackEntry(1, "audio", "AC3", "", "fra", "", time_shift_ms=450)
+    remux = RemuxConfig([SourceInput(source, 0, [first]), SourceInput(source, 1, [second])], tmp_path / "out.mkv",
+                        [(0, 1), (1, 1)])
+    encode = EncodeConfig(source, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy", stream_index=0),
+                          audio_tracks=[AudioTrackSettings(1, source_path=source), AudioTrackSettings(1, source_path=source)])
+    merged = merge_remux_into_encode_config(encode, remux)
+    assert [track.track_entry_id for track in merged.audio_tracks] == [first.entry_id, second.entry_id]
+    assert sorted((offset.track_entry_id, offset.offset_ms) for offset in merged.track_time_offsets
+                  if offset.track_type == "audio") == sorted([(first.entry_id, 100), (second.entry_id, 450)])

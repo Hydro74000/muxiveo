@@ -38,7 +38,7 @@ def duplicate_lines(config: EncodeConfig) -> bool:
     return len(keys) != len(set(keys))
 
 
-def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Path]) -> EncodeConfig:
+def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Path | None]) -> EncodeConfig:
     """Chaque ligne en double (au-delà de la première du flux) lit ``alias(chemin, n)`` ; sa place dans la liste des
     sous-titres la suit. Délais : celui qui désigne la ligne (identifiant) prime ; un délai sans ligne désignée vaut
     pour les lignes du flux qui n'en ont pas de propre."""
@@ -48,7 +48,9 @@ def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Pat
         count = seen.get((path, index), 0)
         seen[(path, index)] = count + 1
         if count:
-            moved[(kind, rank)] = alias(path, count)
+            target = alias(path, count)
+            if target is not None:  # alias impossible : lignes fusionnées comme avant (avertissement émis)
+                moved[(kind, rank)] = target
     # Sans doublon aussi : un délai propre à la ligne prime sur un délai générique du même flux.
     by_entry = {entry: (kind, rank) for kind, rank, _path, _index, entry in _lines(config) if entry}
     keys = {(kind, rank): (path, index) for kind, rank, path, index, _entry in _lines(config)}
@@ -94,10 +96,19 @@ def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Pat
     )
 
 
-def work_dir_alias(work_dir: Path) -> Callable[[Path, int], Path]:
+def work_dir_alias(work_dir: Path, warn: Callable[[str], None] | None = None) -> Callable[[Path, int], Path | None]:
     """Alias d'un fichier dans le dossier de travail : lien physique (même volume), sinon lien symbolique ; playlist
     Blu-ray : lien symbolique vers la racine du disque (``bluray:`` lit le disque d'après le chemin)."""
-    def alias(path: Path, count: int) -> Path:
+    def alias(path: Path, count: int) -> Path | None:
+        try:
+            return _alias(path, count)
+        except EncodeError as exc:
+            # Volume différent sans lien symbolique (Windows sans droit) : le job continue, lignes fusionnées.
+            if warn is not None:
+                warn(f"{exc} Les lignes de cette piste partagent son réglage.")
+            return None
+
+    def _alias(path: Path, count: int) -> Path:
         import hashlib
 
         from core.bluray import find_disc_root, is_bluray_playlist

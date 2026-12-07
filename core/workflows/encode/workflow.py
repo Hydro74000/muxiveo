@@ -3231,7 +3231,8 @@ class EncodeWorkflow(QObject):
         for text, (pid, codec) in config.inspected_streams.items():
             path, _sep, index = text.rpartition("|")
             if playlist_key(path) != key or not index.isdigit() or (
-                    int(index) not in plan.retained and int(index) != plan.pair.base_index):
+                    int(index) not in plan.retained and int(index) not in (plan.pair.base_index,
+                                                                            plan.pair.enhancement_index)):
                 continue
             entry = inventory.get(int(index))
             found = tuple(entry.signature) if entry is not None else ()
@@ -3254,8 +3255,14 @@ class EncodeWorkflow(QObject):
             list(config.video_tracks) or ([config.video] if config.video is not None else []))),
                  *(audio.source_path or config.source for audio in config.audio_tracks),
                  *(path for path, _index in config.subtitle_tracks)]
+        lines = {(Path(path), int(index)) for path, index in config.subtitle_tracks}
+        lines |= {(Path(audio.source_path or config.source), int(audio.stream_index)) for audio in config.audio_tracks}
+        lines |= {(Path(video.source_path or config.source), int(video.stream_index or 0)) for video in (
+            list(config.video_tracks) or ([config.video] if config.video is not None else []))}
         return (any(playlist_key(path) != key for path in paths)
-                or any(offset.calibration or offset.measured for offset in config.track_time_offsets))
+                or any((offset.calibration or offset.measured)
+                       and (Path(offset.source_path), int(offset.stream_index)) in lines  # mesure d'une ligne retenue
+                       for offset in config.track_time_offsets))
 
     def _require_video_first(self, artifact: Path, source: Path, signals: TaskSignals | None) -> None:
         """L'encodage exige la vidéo P7 en tête de l'artefact (décision de l'utilisateur, 2026-12-07) : une piste qui
@@ -3812,8 +3819,12 @@ class EncodeWorkflow(QObject):
                 dataclasses.replace(chapter, timecode_s=chapter.timecode_s + advance_ms / 1000)
                 if dataclasses.is_dataclass(chapter) else chapter
                 for chapter in substituted.chapter_overrides])
+        from core.workflows.encode.line_aliases import split_duplicate_lines
+
+        # Réglages effectifs des lignes (délai propre prioritaire) : ceux que le muxage appliquera.
+        effective = split_duplicate_lines(substituted, lambda _path, _count: None)
         errors = self._p7_subtitle_shift_errors(
-            substituted, [artifact.path for _plan, artifact in artifacts.values()],
+            effective, [artifact.path for _plan, artifact in artifacts.values()],
             self.select_mux_backend(substituted).selected, signals)
         if errors:
             raise EncodeError("\n".join(errors))
@@ -3849,7 +3860,8 @@ class EncodeWorkflow(QObject):
                 config, list(_resolve_source_layout(config).sources))
             if complete:
                 config = dataclasses.replace(config, subtitle_tracks=subtitles)
-        config = split_duplicate_lines(config, work_dir_alias(work_dir))
+        config = split_duplicate_lines(config, work_dir_alias(
+            work_dir, warn=lambda message: self.log_message.emit("WARN", message)))
         config = self.resolve_dovi_sources(config, allow_tool_fallback=True)
         primary = self._primary_video_settings(config)
         if primary.p5_to_hdr10 and _is_nvencc_codec_runtime(primary.codec):

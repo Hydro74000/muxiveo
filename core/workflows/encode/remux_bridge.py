@@ -135,12 +135,26 @@ def merge_remux_into_encode_config(
             return track
         return None
 
+    # Lignes sans identifiant : appariées dans l'ordre des lignes du job conteneur (k-ième piste du même flux ↔ k-ième
+    # ligne), jamais à la dernière piste indexée par chemin ; l'identifiant trouvé leur est rendu.
+    pending: dict[tuple[str, Path, int], list[TrackEntry]] = {}
+    for src_path, track in ordered_tracks:
+        pending.setdefault((track.track_type, Path(src_path), int(track.mkv_tid)), []).append(track)
+
+    def _next_line(track_type: str, src_path: Path, stream_index: int) -> TrackEntry | None:
+        queue = pending.get((track_type, Path(src_path), int(stream_index)))
+        return queue.pop(0) if queue else _find_track(Path(src_path), int(stream_index), track_type)
+
+    resolved_videos = []
     for video_order, video_settings in enumerate(video_tracks, start=1):
         video_src = Path(video_settings.source_path or encode_cfg.source)
         if video_settings.track_entry_id:
             video_entry = remux_track_map_by_id.get(video_settings.track_entry_id)
         else:
-            video_entry = _find_track(video_src, int(video_settings.stream_index), "video")
+            video_entry = _next_line("video", video_src, int(video_settings.stream_index))
+            if video_entry is not None:
+                video_settings = dataclasses_replace(video_settings, track_entry_id=video_entry.entry_id)
+        resolved_videos.append(video_settings)
         if video_entry is None:
             continue
         edit = _make_edit(video_order, video_entry)
@@ -148,13 +162,18 @@ def merge_remux_into_encode_config(
             track_meta_edits.append(edit)
         _append_track_offset(TrackType.VIDEO.value, video_src, int(video_settings.stream_index), video_entry)
 
+    video_tracks = resolved_videos
     audio_offset = len(video_tracks) + 1
+    resolved_audio = []
     for audio_order, audio_settings in enumerate(encode_cfg.audio_tracks):
         src_path = audio_settings.source_path or encode_cfg.source
         if audio_settings.track_entry_id:
             audio_entry = remux_track_map_by_id.get(audio_settings.track_entry_id)
         else:
-            audio_entry = _find_track(src_path, audio_settings.stream_index, "audio")
+            audio_entry = _next_line("audio", Path(src_path), int(audio_settings.stream_index))
+            if audio_entry is not None:
+                audio_settings = dataclasses_replace(audio_settings, track_entry_id=audio_entry.entry_id)
+        resolved_audio.append(audio_settings)
         if audio_entry is None:
             continue
         edit = _make_edit(audio_offset + audio_order, audio_entry)
@@ -183,25 +202,27 @@ def merge_remux_into_encode_config(
     ):
         # Le backend de muxage et l'absence de sous-titres du job conteneur
         # restent propagés, sans reconstruire l'objet quand rien ne change.
+        inspected = _inspected_streams(ordered_tracks)
         if (
             encode_cfg.mux_backend == remux_cfg.mux_backend
             and not encode_cfg.copy_subtitles
             and not encode_cfg.subtitle_tracks
+            and encode_cfg.inspected_streams == inspected
         ):
             return encode_cfg
         return dataclasses_replace(
             encode_cfg, mux_backend=remux_cfg.mux_backend, copy_subtitles=False, subtitle_tracks=[],
+            inspected_streams=inspected,  # identité inspectée transmise même sans autre réglage
         )
 
     return dataclasses_replace(
         encode_cfg,
         video_tracks=video_tracks,
-        audio_tracks=encode_cfg.audio_tracks,
+        audio_tracks=resolved_audio,
         copy_subtitles=False,
         subtitle_tracks=sub_tracks,
         subtitle_entry_ids=[track.entry_id for _path, track in sub_lines],
-        inspected_streams={f"{path}|{track.mkv_tid}": (track.stream_pid, track.orig_codec or track.codec)
-                           for path, track in ordered_tracks},
+        inspected_streams=_inspected_streams(ordered_tracks),
         keep_chapters=remux_cfg.keep_chapters,
         chapter_overrides=chapter_overrides,
         attachment_streams=attachment_streams,
@@ -211,3 +232,15 @@ def merge_remux_into_encode_config(
         track_time_offsets=track_time_offsets,
         mux_backend=remux_cfg.mux_backend,
     )
+
+
+def _inspected_streams(ordered_tracks) -> dict[str, tuple[int | None, str]]:
+    """Identité inspectée de chaque ligne (``"chemin|index"`` → (PID, codec)) ; couche EL implicite d'un couple
+    Dolby Vision Blu-ray sélectionné comprise."""
+    found: dict[str, tuple[int | None, str]] = {}
+    for path, track in ordered_tracks:
+        found[f"{path}|{track.mkv_tid}"] = (track.stream_pid, track.orig_codec or track.codec)
+        pair = getattr(track, "bluray_dolby_vision", None)
+        if pair is not None and not getattr(track, "bluray_base_only", False):
+            found[f"{path}|{pair.enhancement_index}"] = (pair.enhancement_pid, "HEVC")
+    return found

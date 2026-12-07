@@ -642,15 +642,6 @@ class EncodeConfig:
     # Pistes de sous-titres multi-sources : (chemin_source, stream_index_ffprobe)
     # Si non vide, remplace le copy_subtitles générique.
     subtitle_tracks:  list[SubtitleTrackRef] = field(default_factory=list)
-    #: Ligne de sortie de chaque sous-titre (``TrackEntry.entry_id``, même ordre que ``subtitle_tracks``) ; vide :
-    #: lignes anonymes.
-    subtitle_entry_ids: list[str] = field(default_factory=list)
-    #: Alias de ligne (chemin de l'alias → fichier d'origine), posés au lancement (``line_aliases``) : les tags de
-    #: piste du fichier d'origine suivent aussi ses lignes aliasées.
-    line_origins: dict[str, str] = field(default_factory=dict)
-    #: Flux inspectés au moment de la sélection (``"chemin|index"`` → (PID MPEG-TS ou None, codec)) : une playlist
-    #: préparée les confronte à son inventaire du lancement.
-    inspected_streams: dict[str, tuple[int | None, str]] = field(default_factory=dict)
     keep_chapters:    bool         = True
     #: Chapitres personnalisés à appliquer en post-traitement FFmpeg.
     #: None  → comportement keep_chapters (copie depuis la source ou rien).
@@ -702,6 +693,17 @@ class EncodeConfig:
     #: Les previews restent automatiques ; un job GUI peut demander une
     #: décision explicite sur le résultat du contrôle final.
     allow_validation_override: bool = True
+
+    # -- champs ajoutés en fin (appels positionnels historiques inchangés) --
+    #: Ligne de sortie de chaque sous-titre (``TrackEntry.entry_id``, même ordre que ``subtitle_tracks``) ; vide :
+    #: lignes anonymes.
+    subtitle_entry_ids: list[str] = field(default_factory=list)
+    #: Alias de ligne (chemin de l'alias → fichier d'origine), posés au lancement (``line_aliases``) : les tags de
+    #: piste du fichier d'origine suivent aussi ses lignes aliasées.
+    line_origins: dict[str, str] = field(default_factory=dict)
+    #: Flux inspectés au moment de la sélection (``"chemin|index"`` → (PID MPEG-TS ou None, codec)) : une playlist
+    #: préparée les confronte à son inventaire du lancement.
+    inspected_streams: dict[str, tuple[int | None, str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.video_tracks and self.video is not None:
