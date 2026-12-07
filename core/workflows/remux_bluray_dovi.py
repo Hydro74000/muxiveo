@@ -77,6 +77,8 @@ class PlaylistArtifact:
     readable: dict[int, str] = field(default_factory=dict)
     #: Avance de l'artefact sur la lecture de la playlist (ms, ``PreparedPlaylist.advance_ms``).
     advance_ms: int = 0
+    #: Signature validée de chaque flux (index démultiplexé → signature) : entre dans la clé d'UID.
+    signatures: dict[int, tuple] = field(default_factory=dict)
 
 
 PlaylistKey = tuple[Path, int] | Path
@@ -145,9 +147,14 @@ def substitute(config: RemuxConfig,
             rank = _rank(track, plan, artifact)
             if rank is None:
                 continue  # flux non retenu : absent de l'artefact
-            # UID de sortie dérivé du flux de la playlist (index démultiplexé), jamais du rang dans l'artefact.
-            keys[rank] = ("bluray:bl" if track.bluray_base_only else "bluray:p7") if rank in (0, artifact.raw_base_rank) \
-                and track.track_type == "video" else f"bluray:{track.mkv_tid}"
+            # UID de sortie dérivé du flux de la playlist (index démultiplexé et signature validée), jamais du rang
+            # dans l'artefact.
+            stream = (("bluray:bl" if track.bluray_base_only else "bluray:p7")
+                      if rank in (0, artifact.raw_base_rank) and track.track_type == "video"
+                      else f"bluray:{track.mkv_tid}")
+            signature = artifact.signatures.get(plan.pair.base_index if stream.startswith("bluray:bl")
+                                                or stream == "bluray:p7" else track.mkv_tid)
+            keys[rank] = stream if signature is None else f"{stream}:{_signature_digest(signature)}"
             renumbered[(source.file_index, track.entry_id)] = rank
             first_rank.setdefault((source.file_index, track.mkv_tid), rank)
             tracks.append(_readable(replace(track, mkv_tid=rank, bluray_dolby_vision=None, bluray_base_only=None),
@@ -170,6 +177,12 @@ def substitute(config: RemuxConfig,
         order.append((file_index, rank, entry_id) if entry_id else (file_index, rank))
     return replace(config, sources=sources, track_order=order, sync_calibrations=calibrations,
                    chapter_overrides=chapters)
+
+
+def _signature_digest(signature: tuple) -> str:
+    import hashlib
+
+    return hashlib.sha256(repr(tuple(signature)).encode("utf-8")).hexdigest()[:16]
 
 
 def translated_calibration(payload: dict, donor_ms: int, output_ms: int) -> dict:
@@ -316,5 +329,6 @@ def prepare_remux_bluray_dovi(
             raise RemuxError(f"Préparation Dolby Vision de {plan.source.name} impossible : {exc}") from exc
         artifacts[playlist_key(plan.source)] = (plan, PlaylistArtifact(
             prepared.path, dict(prepared.tracks), prepared.raw_base_track,
-            {index: codec.codec for index, codec in prepared.readable.items()}, prepared.advance_ms))
+            {index: codec.codec for index, codec in prepared.readable.items()}, prepared.advance_ms,
+            dict(prepared.signatures)))
     return substitute(config, artifacts)

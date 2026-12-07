@@ -68,7 +68,7 @@ def _prepared(monkeypatch, artifact, *, tracks, raw_base_track=None, codecs=None
 
     def prepare(source, pair, work_dir, **kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(path=artifact, tracks=tracks, raw_base_track=raw_base_track, readable={}, advance_ms=0)
+        return SimpleNamespace(path=artifact, tracks=tracks, raw_base_track=raw_base_track, readable={}, advance_ms=0, signatures={})
 
     monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(**(codecs or {})))
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", prepare)
@@ -108,6 +108,14 @@ def test_remux_reads_every_playlist_line_from_the_single_pass_artifact(tmp_path,
     assert unused.entry_id not in by_id and by_id[audio.entry_id].time_shift_ms == 40  # réglages conservés
     # UID de sortie dérivés du flux de la playlist, pas du rang dans l'artefact.
     assert playlist.stream_keys == {0: "bluray:p7", 1: "bluray:bl", 2: "bluray:2", 3: "bluray:6"}
+    # Signature validée : entre dans la clé (même index, autres paramètres → autre UID).
+    from core.workflows.remux_bluray_dovi import PlaylistArtifact, PlaylistPlan, substitute
+
+    plan = PlaylistPlan(source, PAIR, (2, 6), True)
+    keyed = [substitute(config, {remux_bluray_dovi.playlist_key(source): (plan, PlaylistArtifact(
+        artifact, {2: 2, 6: 3}, 1, signatures={2: (0x1100, None, "dts", rate)}))}).sources[0].stream_keys[2]
+        for rate in ("48000", "96000")]
+    assert keyed[0].startswith("bluray:2:") and keyed[0] != keyed[1]
     assert all(track.bluray_dolby_vision is None for track in playlist.tracks)
     assert remux_bluray_dovi.bluray_dovi_video_positions(result) == ()
     base.bluray_base_only = alternate.bluray_base_only = True
@@ -128,7 +136,7 @@ def test_two_occurrences_of_a_playlist_share_one_pass_and_keep_their_settings(tm
     monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(f2="pcm_bluray"))
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", lambda *_a, **kwargs: calls.append(kwargs) or
                         SimpleNamespace(path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None,
-                                        readable={2: SimpleNamespace(codec="flac")}, advance_ms=0))
+                                        readable={2: SimpleNamespace(codec="flac")}, advance_ms=0, signatures={}))
     result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
     assert len(calls) == 1 and calls[0]["retained"] == (2,)
     copied, variant = result.sources[0].tracks[1], result.sources[1].tracks[0]
@@ -154,7 +162,7 @@ def test_playlist_and_its_backup_copy_are_one_title_prepared_once(tmp_path, monk
     calls = []
     monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(f2="ac3"))
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", lambda *_a, **kwargs: calls.append(kwargs) or
-                        SimpleNamespace(path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None, readable={}, advance_ms=0))
+                        SimpleNamespace(path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None, readable={}, advance_ms=0, signatures={}))
     assert remux_bluray_dovi.playlist_key(playlist) == remux_bluray_dovi.playlist_key(backup)
     result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
     assert len(calls) == 1 and calls[0]["retained"] == (2,)
@@ -237,7 +245,7 @@ def test_artifact_ahead_of_the_playlist_reading_keeps_every_track_in_place(tmp_p
                          chapter_overrides=[ChapterEntry(1.0, "Un")])
     monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(f2="ac3"))
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", lambda *_a, **_k: SimpleNamespace(
-        path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None, readable={}, advance_ms=12))
+        path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None, readable={}, advance_ms=12, signatures={}))
     result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
     playlist, other = result.sources
     assert (playlist.timeline_shift_ms, other.timeline_shift_ms) == (0, 12)

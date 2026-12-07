@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+
+import pytest
 from pathlib import Path
 
 from core.matroska import ebml
@@ -406,10 +408,16 @@ def _route_chronology(blocks, shift_ms: int):
     packets = [packet for rank, block in enumerate(blocks) for packet in route.packets(rank, block)]
     packets += route.flush()
     out, expected = Chronology(), Chronology()
+
+    def plain(payload: bytes) -> bytes:
+        import zlib
+
+        return payload if payload[:1] == b"\x16" else zlib.decompress(payload)
+
     for packet in packets:
-        out.add(packet.block.timestamp_ms, split_segments(packet.block.payload), packet.block.duration_ms)
+        out.add(packet.block.timestamp_ms, split_segments(plain(packet.block.payload)), packet.block.duration_ms)
     for block in blocks:
-        expected.add(block.timestamp_ms + shift_ms, split_segments(block.payload), block.duration_ms)
+        expected.add(block.timestamp_ms + shift_ms, split_segments(plain(block.payload)), block.duration_ms)
 
     def visible(built):
         return [(change.time, not change.empty) for change in built.finish() if change.time >= 0] or []
@@ -458,3 +466,33 @@ def test_pgs_object_loaded_before_zero_is_still_decodable_after_it() -> None:
     assert at_zero is expected_at_zero is True
     assert [change for change in visible if change[0] > 0] == [change for change in expected if change[0] > 0] \
         == [(200, True), (500, False)]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_pgs_palette_update_after_an_expired_display_shows_again(compressed: bool) -> None:
+    """Affichage de 500 à 600 ms (durée Matroska), mise à jour de palette à 1 000 ms, effacement à 1 300 ms, décalés
+    de −800 ms (charges brutes ou compressées zlib) : écran vide à zéro, image de 200 à 500 ms comme la source."""
+    import zlib
+
+    from core.matroska.reader import MatroskaBlock
+    from tests._bluray_ts import end, erase, pcs, pds, subtitle
+
+    pack = zlib.compress if compressed else (lambda data: data)
+    palette = b"".join([pcs([(0, 0, False, 100, 900)], state=0, palette_update=True),
+                        pds([(1, 90, 128, 128, 255)], version=1), end()])
+    blocks = [MatroskaBlock(1, 500, 0x80, pack(b"".join(subtitle(1))), duration_ms=100),
+              MatroskaBlock(1, 1000, 0x80, pack(palette)), MatroskaBlock(1, 1300, 0x80, pack(b"".join(erase())))]
+    visible, at_zero, expected, expected_at_zero = _route_chronology(blocks, -800)
+    assert at_zero is expected_at_zero is False
+    assert [change for change in visible if change[0] > 0] == [change for change in expected if change[0] > 0] \
+        == [(200, True), (500, False)]
+
+
+def test_webvtt_cue_overlapping_zero_is_shortened_like_other_text() -> None:
+    """Réplique WebVTT de 600 à 1 100 ms avancée de 800 ms : gardée de 0 à 300 ms."""
+    from core.matroska.assembly import _Route
+    from core.matroska.reader import MatroskaBlock
+
+    route = _Route(1, 0, -800 * 1_000_000, 1_000_000, "D_WEBVTT/SUBTITLES", True)
+    packets = route.packets(0, MatroskaBlock(1, 600, 0x80, b"Bonjour", duration_ms=500))
+    assert [(packet.block.timestamp_ms, packet.block.duration_ms) for packet in packets] == [(0, 300)]

@@ -28,10 +28,7 @@ CHAPTER_SEGMENT_UUID_ID = bytes.fromhex("6e67")  # chapitre lié : bornes dans l
 
 def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: int = 0) -> tuple[bytes | None, int]:
     """Chapitre réécrit (``None`` : retiré) et nombre de chapitres retirés (lui-même et ses enfants compris) ;
-    ``shift_ns`` : début et fin translatés (jamais sous zéro), sauf chapitre lié à un autre segment (RFC 9559
-    § 17.2.1 : ses bornes suivent l'horloge de ce segment)."""
-    if any(element_id == CHAPTER_SEGMENT_UUID_ID for element_id, _value in payload_children(payload)):
-        shift_ns = 0
+    ``shift_ns`` : début et fin translatés (jamais sous zéro)."""
     parts: list[bytes] = []
     removed = 0
     for element_id, value in payload_children(payload):
@@ -59,6 +56,13 @@ def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: 
     return element(CHAPTER_ATOM_ID, b"".join(parts)), removed
 
 
+def _links_segments(payload: bytes) -> bool:
+    """Un chapitre (à toute profondeur) vise un autre segment (``ChapterSegmentUUID``)."""
+    return any(element_id == CHAPTER_SEGMENT_UUID_ID
+               or (element_id == CHAPTER_ATOM_ID and _links_segments(value))
+               for element_id, value in payload_children(payload))
+
+
 def _count_atoms(payload: bytes) -> int:
     """Chapitres imbriqués d'un chapitre (récursif)."""
     return sum(1 + _count_atoms(value) for element_id, value in payload_children(payload)
@@ -80,11 +84,14 @@ def remap_chapter_tracks(chapters_payload: bytes, uid_map: Mapping[int, Sequence
             continue
         parts: list[bytes] = []
         atoms = 0
+        # Édition liée à d'autres segments (RFC 9559 § 17.2.1) : bornes dans l'horloge de chaque segment, et
+        # chapitres imbriqués contraints par leur parent → édition laissée telle quelle.
+        edition_shift = 0 if _links_segments(value) else shift_ns
         for edition_id, edition_value in payload_children(value):
             if edition_id == CRC32_ID:
                 continue
             if edition_id == CHAPTER_ATOM_ID:
-                atom, count = _remap_atom(edition_value, uid_map, shift_ns)
+                atom, count = _remap_atom(edition_value, uid_map, edition_shift)
                 removed += count
                 if atom is not None:
                     parts.append(atom)

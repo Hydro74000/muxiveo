@@ -445,7 +445,7 @@ def disc_tree_of(path: Path | str) -> list[Path]:
         folder = pending.pop()
         try:
             real = folder.resolve()
-        except OSError:
+        except (OSError, RuntimeError):  # racine en boucle : son chemin lexical reste protégé
             continue
         if real in visited:
             continue

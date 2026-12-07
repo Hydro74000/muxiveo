@@ -138,9 +138,39 @@ class _IteratorSource:
 
 
 _PGS_CODEC = "S_HDMV/PGS"
+#: Sous-titres texte hors « S_TEXT/ » : WebVTT (Matroska et WebM), anciens identifiants ASS / SSA.
+_TEXT_SUBTITLE_CODEC_IDS = frozenset({"D_WEBVTT/SUBTITLES", "D_WEBVTT/CAPTIONS", "D_WEBVTT/DESCRIPTIONS",
+                                      "D_WEBVTT/METADATA", "S_ASS", "S_SSA"})
 _PGS_PCS = 0x16
 #: États de composition PGS qui portent tout l'affichage (début d'époque, point d'acquisition).
 _PGS_FULL_STATES = (0x80, 0x40)
+
+
+def _pgs_plain(payload: bytes) -> tuple[bytes, bool] | None:
+    """Charge PGS lisible (segments) d'un bloc, et ``True`` si le bloc est compressé zlib (ContentCompAlgo 0, la
+    compression Matroska usuelle des sous-titres) ; ``None`` si illisible (suppression d'en-tête…)."""
+    import zlib
+
+    from core.bluray_p7.pgs import PgsDecodeError, split_segments
+
+    for data, compressed in ((payload, False), (None, True)):
+        if data is None:
+            try:
+                data = zlib.decompress(payload)
+            except zlib.error:
+                return None
+        try:
+            if data and data[0] in (_PGS_PCS, 0x14, 0x15, 0x17, 0x80) and split_segments(data):
+                return data, compressed
+        except PgsDecodeError:
+            pass
+    return None
+
+
+def _pgs_payload(data: bytes, compressed: bool) -> bytes:
+    import zlib
+
+    return zlib.compress(data) if compressed else data
 
 
 def _pgs_composition_state(payload: bytes) -> int | None:
@@ -200,9 +230,12 @@ class _Route:
         self.own: Iterator[MatroskaMuxPacket] | None = None
         self._pgs = codec_id == _PGS_CODEC
         # Répliques texte : durée Matroska seule porteuse de la fin (VobSub : durée interne au paquet, bloc écarté).
-        self._subtitle = subtitle and codec_id.startswith("S_TEXT/")
+        self._subtitle = subtitle and (codec_id.startswith("S_TEXT/") or codec_id in _TEXT_SUBTITLE_CODEC_IDS)
         # PGS sous zéro : (rang, bloc décalé) depuis le dernier jeu complet.
         self._carried: list[tuple[int, MatroskaBlock]] = []
+        # Effacement ajouté à zéro : le premier jeu suivant, s'il ne met à jour que la palette, redevient une
+        # composition (il réaffichait celle que l'effacement a vidée).
+        self._composition_cleared = False
 
     def packets(self, sequence: int, block: MatroskaBlock) -> list[MatroskaMuxPacket]:
         block = quantize_block(block, self.scale_ns)
@@ -215,12 +248,21 @@ class _Route:
         if shifted_timestamp_ns < 0:
             self._below_zero(sequence, block, shifted_timestamp_ns)
             return self._text_at_zero(sequence, block, shifted_timestamp_ns)
-        return [*self.flush(), MatroskaMuxPacket(self.output_index, block, sequence)]
+        flushed = self.flush()
+        if self._composition_cleared:
+            self._composition_cleared = False
+            plain = _pgs_plain(block.payload)
+            if plain is not None and len(plain[0]) >= 12 and plain[0][0] == _PGS_PCS and plain[0][11] & 0x80:
+                data = plain[0][:11] + bytes([plain[0][11] & 0x7F]) + plain[0][12:]
+                payload = _pgs_payload(data, plain[1])
+                block = replace(block, payload=payload, payload_bytes=len(payload) if block.payload_bytes else 0)
+        return [*flushed, MatroskaMuxPacket(self.output_index, block, sequence)]
 
     def _below_zero(self, sequence: int, block: MatroskaBlock, timestamp_ns: int) -> None:
         if not self._pgs:
             return
-        if _pgs_composition_state(block.payload) in _PGS_FULL_STATES:
+        plain = _pgs_plain(block.payload)
+        if plain is not None and _pgs_composition_state(plain[0]) in _PGS_FULL_STATES:
             self._carried = []
         self._carried.append((sequence, block))
 
@@ -257,15 +299,18 @@ class _Route:
             return replace(_at_zero(block, None), duration_ns=end_ns,
                            duration_ms=None if end_ns is None else round(end_ns / 1_000_000))
 
-        timed, plain = Chronology(), Chronology()
+        timed, untimed = Chronology(), Chronology()
+        views = [_pgs_plain(block.payload) for _sequence, block in carried]
         try:
-            for _sequence, block in carried:
+            for (_sequence, block), view in zip(carried, views):
+                if view is None:
+                    raise PgsDecodeError("charge PGS illisible")
                 time_ns, duration_ns = timing(block)
-                segments = split_segments(block.payload)
+                segments = split_segments(view[0])
                 timed.add(time_ns, segments, duration_ns)
-                plain.add(time_ns, segments)
+                untimed.add(time_ns, segments)
             visible, end_ns = timed.state_at(0)
-            shown_by_sets = plain.state_at(0)[0]
+            shown_by_sets = untimed.state_at(0)[0]
         except (PgsDecodeError, ValueError, IndexError):
             time_ns, duration_ns = timing(carried[-1][1])
             if duration_ns is not None and time_ns + duration_ns <= 0:
@@ -276,11 +321,13 @@ class _Route:
                    for rank, (sequence, block) in enumerate(carried)]
         if shown_by_sets and not visible:
             sequence, block = carried[-1]
-            cleared = _pgs_clear([payload for _sequence, item in carried for payload in (item.payload,)])
+            cleared = _pgs_clear([view[0] for view in views if view is not None])
             if cleared is not None:
+                payload = _pgs_payload(cleared, any(view[1] for view in views if view is not None))
                 packets.append(MatroskaMuxPacket(self.output_index, replace(
-                    at_zero(block, None), payload=cleared, payload_bytes=len(cleared) if block.payload_bytes else 0),
+                    at_zero(block, None), payload=payload, payload_bytes=len(payload) if block.payload_bytes else 0),
                     sequence))
+                self._composition_cleared = True
         return packets
 
 

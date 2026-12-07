@@ -297,19 +297,29 @@ def test_remapped_chapters_never_keep_a_stale_crc():
     assert _invalid_crcs(MatroskaReader._raw_payload(remapped), frozenset({EDITION, ATOM, TRACK})) == []
 
 
-def test_chapter_shift_moves_local_chapters_but_not_linked_ones() -> None:
-    """Translation des chapitres copiés : un chapitre local suit, un chapitre lié à un autre segment garde ses bornes."""
-    from core.matroska.chapter_tracks import _remap_atom
+def test_chapter_shift_moves_local_editions_but_not_linked_ones() -> None:
+    """Translation des chapitres copiés : une édition locale suit ; une édition dont un chapitre (même imbriqué) vise
+    un autre segment garde toutes ses bornes (parent et enfant restent cohérents)."""
+    from core.matroska.chapter_tracks import remap_chapter_tracks
     from core.matroska.ebml import element, uint_element
     from core.matroska.reader import payload_children
 
-    local = uint_element(bytes.fromhex("91"), 1_000_000_000) + uint_element(bytes.fromhex("92"), 2_000_000_000)
-    linked = local + element(bytes.fromhex("6e67"), bytes(16))
+    times = uint_element(bytes.fromhex("91"), 1_000_000_000) + uint_element(bytes.fromhex("92"), 2_000_000_000)
+    child = element(bytes.fromhex("b6"), times + element(bytes.fromhex("6e67"), bytes(16)))
 
-    def bounds(atom: bytes) -> list[int]:
-        payload = next(value for element_id, value in payload_children(atom))
-        return [int.from_bytes(value, "big") for element_id, value in payload_children(payload)
-                if element_id in (bytes.fromhex("91"), bytes.fromhex("92"))]
+    def starts(chapters: bytes) -> list[int]:
+        found: list[int] = []
 
-    assert bounds(_remap_atom(local, {}, 12_000_000)[0]) == [1_012_000_000, 2_012_000_000]
-    assert bounds(_remap_atom(linked, {}, 12_000_000)[0]) == [1_000_000_000, 2_000_000_000]
+        def walk(payload: bytes) -> None:
+            for element_id, value in payload_children(payload):
+                if element_id == bytes.fromhex("91"):
+                    found.append(int.from_bytes(value, "big"))
+                elif element_id in (bytes.fromhex("45b9"), bytes.fromhex("b6")):
+                    walk(value)
+        walk(next(value for _id, value in payload_children(chapters)))
+        return found
+
+    local = element(bytes.fromhex("45b9"), element(bytes.fromhex("b6"), times))
+    linked = element(bytes.fromhex("45b9"), element(bytes.fromhex("b6"), times + child))
+    assert starts(remap_chapter_tracks(local, {}, 12_000_000)[0]) == [1_012_000_000]
+    assert starts(remap_chapter_tracks(linked, {}, 12_000_000)[0]) == [1_000_000_000, 1_000_000_000]

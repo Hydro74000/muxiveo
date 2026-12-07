@@ -1184,3 +1184,14 @@ def test_disc_guard_survives_a_symlink_loop_and_preview_knows_eac3_atmos(tmp_pat
     assert disc_write_conflict(tmp_path / "sortie.mkv", [playlist]) is None
     assert planned_rewrite_codec("EAC3", "AAC", preserve_source=False, advanced_audio=True, offset_ms=-200,
                                  native=True, source="film.mkv", object_audio=True) is None
+
+
+def test_disc_guard_survives_a_looping_disc_root_folder(tmp_path: Path) -> None:
+    """``CERTIFICATE`` lien vers lui-même : la garde d'une sortie extérieure au disque répond sans erreur."""
+    import os
+
+    from core.bluray import disc_write_conflict
+
+    root, playlist = _make_bluray_tree(tmp_path, items=[("00001", 10.0)])
+    os.symlink("CERTIFICATE", root / "CERTIFICATE")
+    assert disc_write_conflict(tmp_path / "sortie.mkv", [playlist]) is None
