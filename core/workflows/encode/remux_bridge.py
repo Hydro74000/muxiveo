@@ -243,10 +243,15 @@ def merge_remux_into_encode_config(
 
 
 def _inspected_streams(ordered_tracks) -> dict[str, tuple[int | None, str]]:
-    """Identité inspectée de chaque ligne (``"chemin|index"`` → (PID, codec)) ; couche EL implicite d'un couple
-    Dolby Vision Blu-ray sélectionné comprise."""
+    """Identité inspectée de chaque ligne d'une playlist Blu-ray (``"chemin|index"`` → (PID, codec)) ; couche EL
+    implicite d'un couple Dolby Vision Blu-ray sélectionné comprise. Seul le contrôle des playlists la lit
+    (``EncodeWorkflow._check_inspected_streams``) : rien pour les autres fichiers."""
+    from core.bluray import is_bluray_playlist
+
     found: dict[str, tuple[int | None, str]] = {}
     for path, track in ordered_tracks:
+        if not is_bluray_playlist(Path(path)):
+            continue
         found[f"{path}|{track.mkv_tid}"] = (track.stream_pid, track.orig_codec or track.codec)
         pair = getattr(track, "bluray_dolby_vision", None)
         if pair is not None and not getattr(track, "bluray_base_only", False):

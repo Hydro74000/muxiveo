@@ -470,17 +470,30 @@ def disc_tree_of(path: Path | str) -> list[Path]:
     return list(dict.fromkeys(places))
 
 
+def _resolved(path: Path) -> Path | None:
+    """Chemin résolu, ou ``None`` pour un lien en boucle ou illisible (``RuntimeError`` avant Python 3.13)."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def disc_write_conflict(output: Path | str, sources) -> str | None:
     """Motif de refus si ``output`` désigne un emplacement d'un disque Blu-ray lu (``disc_tree_of``) : chemin tel
     qu'écrit, entrée que le remplacement modifiera (parent résolu + dernier composant) et cible résolue ; ``None``
     sinon."""
     output = Path(output)
-    places = {Path(os.path.abspath(output)), output.parent.resolve() / output.name, output.resolve()}
+    # Python < 3.13 : boucle de liens = RuntimeError (OSError ensuite) ; chemin lexical seul dans ce cas.
+    places = {Path(os.path.abspath(output))}
+    if (parent := _resolved(output.parent)) is not None:
+        places.add(parent / output.name)
+    if (target := _resolved(output)) is not None:
+        places.add(target)
     for source in sources:
         if source is None:
             continue
         for tree in disc_tree_of(source):
-            roots = {Path(os.path.abspath(tree)), tree.resolve()}
+            roots = {Path(os.path.abspath(tree)), *((real,) if (real := _resolved(tree)) is not None else ())}
             if any(place == root or place.is_relative_to(root) for place in places for root in roots):
                 return f"{output} désigne un fichier du disque Blu-ray ({tree}) ; rien n'a été écrit."
     if any(source is not None and is_bluray_playlist(source) for source in sources):
@@ -489,7 +502,7 @@ def disc_write_conflict(output: Path | str, sources) -> str | None:
         parents: list[Path] = [Path(os.path.normpath(output.parent))]  # « .. » lexicaux résolus
         try:
             parents.append(output.parent.resolve())
-        except OSError:
+        except (OSError, RuntimeError):
             pass
         for parent in parents:
             parts = [part.upper() for part in parent.parts]
