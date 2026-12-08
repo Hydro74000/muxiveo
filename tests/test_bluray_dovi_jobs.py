@@ -194,6 +194,10 @@ def test_logical_bluray_video_is_extracted_from_the_single_pass_artifact(tmp_pat
     info.video_tracks = [SimpleNamespace(index=0, codec="hevc", dovi_profile=7, language=None)]
     plan = extract.plan_track(info, 0, container=container)
     assert plan.bluray_layers == pair and "P7" in plan.label
+    # P7 composée par Muxiveo : dovi_tool introuvable n'empêche pas l'extraction (FFmpeg et FFprobe suffisent).
+    with monkeypatch.context() as scoped:
+        scoped.setattr(extract.shutil, "which", lambda tool: None if tool == "missing-dovi-tool" else f"/bin/{tool}")
+        extract.required_tools([plan], extract.ExtractTools("ffmpeg", "missing-dovi-tool", ffprobe="ffprobe"))
     work_root = tmp_path / "work"
     calls = []
 

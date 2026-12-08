@@ -321,8 +321,8 @@ def required_tools(plans: Sequence[ExtractionPlan], tools: ExtractTools) -> None
     """Refus avant toute extraction si un outil nécessaire est introuvable."""
     needed = {tools.ffmpeg}
     for plan in plans:
-        if plan.bluray_layers is not None:
-            needed.update((tools.dovi_tool, tools.ffprobe))
+        if plan.bluray_layers is not None:  # P7 composée par Muxiveo : FFmpeg et FFprobe seulement
+            needed.add(tools.ffprobe)
         elif plan.layer == "rpu" or (plan.layer in ("el", "bl") and plan.physical_layer_index is None):
             needed.add(tools.dovi_tool)
         elif plan.layer == "hdr10plus":

@@ -431,7 +431,8 @@ def test_layers_are_paired_by_instant_and_rpu(tmp_path, monkeypatch, base_ms, en
     assert not timed.exists() and not timed_enhancement.exists()
 
 
-def test_p7_remux_requires_dovi_tool_but_not_a_known_layer_type(tmp_path):
+def test_p7_remux_needs_neither_dovi_tool_nor_a_known_layer_type(tmp_path):
+    """P7 composée par Muxiveo (lecture unique, composition en mémoire) : dovi_tool n'est plus exigé."""
     from core.workflows.remux import RemuxWorkflow
 
     source = tmp_path / "00800.mpls"
@@ -442,10 +443,9 @@ def test_p7_remux_requires_dovi_tool_but_not_a_known_layer_type(tmp_path):
                          [(0, 0, base.entry_id), (0, 2, audio.entry_id)])
     workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", dovi_tool_bin="missing-dovi-tool-test")
     plan = workflow.compile_plan(config)
-    assert "dovi_tool" in plan.required_tools
+    assert "dovi_tool" not in plan.required_tools
     errors = workflow.validate(config, plan=plan)
-    assert "Outil requis indisponible : dovi_tool (missing-dovi-tool-test)" in errors
-    assert not any("FEL/MEL" in error for error in errors)
+    assert not any("dovi_tool" in error or "FEL/MEL" in error for error in errors)
     base.bluray_base_only = True
     assert "dovi_tool" not in workflow.compile_plan(config).required_tools
 
@@ -466,7 +466,8 @@ def test_previews_read_the_planned_artifact_for_every_playlist_track(tmp_path):
     assert planned in command and str(source) not in " ".join(command)  # la playlist n'est plus une entrée
     maps = [command[index + 1] for index, arg in enumerate(command) if arg == "-map"]
     assert maps[:2] == ["0:0", "0:1"]
-    assert "dovi_tool mux" in workflow.preview_command(config)
+    preview = workflow.preview_command(config)
+    assert "(BL+EL+RPU)" in preview and "dovi_tool" not in preview
     execution = workflow.execution_preview(config)
     assert execution["selected_backend"] == "native" and execution["bluray_dovi_video_positions"] == [0]
     assert not execution["preparation_commands"]  # artefact Matroska : aucune canonicalisation de la playlist

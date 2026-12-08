@@ -1117,8 +1117,34 @@ def _annexb_units(data: bytes) -> list[list[bytes]]:
     return units
 
 
+def test_both_readers_flag_block_group_elements_the_writer_cannot_reproduce(tmp_path):
+    """BlockGroup portant un ReferencePriority : signalé par le lecteur fenêtré comme par le lecteur séquentiel
+    (repli), avec ou sans charge ; l'assemblage P7 refuse alors le bloc au lieu de le perdre."""
+    from core.matroska.ebml import ascii_element, uint_element
+    from core.matroska.ids import CODEC_ID_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID
+    from core.matroska.reader import MatroskaTrack
+
+    raw = b"".join((uint_element(TRACK_NUMBER_ID, 1), uint_element(TRACK_UID_ID, 1), uint_element(TRACK_TYPE_ID, 17),
+                    ascii_element(CODEC_ID_ID, "S_HDMV/PGS")))
+    track = MatroskaTrack(number=1, uid=1, track_type=17, codec_id="S_HDMV/PGS", codec_private=b"",
+                          language_bcp47="", language="und", name="", raw_entry=raw)
+    path = tmp_path / "group.mkv"
+    _write_mkv(path, (track,), [MatroskaBlock(track_number=1, timestamp_ms=0, flags=0x80, payload=b"x" * 8,
+                                              timestamp_ns=0, codec_state=b"MUXV")])
+    data = path.read_bytes()
+    assert data.count(b"\xa4\x84MUXV") == 1
+    path.write_bytes(data.replace(b"\xa4\x84MUXV", b"\xfa\x84MUXV"))  # CodecState → ReferencePriority, même taille
+    reader = MatroskaReader(path)
+    assert [block.unrepresented_group_elements for block in reader.blocks()] == [True]
+    for read_payload in (True, False):
+        assert [block.unrepresented_group_elements
+                for block in reader._blocks_stream(track_numbers=None, read_payload=read_payload,
+                                                   first_lace_only=False)] == [True]
+
+
 @pytest.mark.parametrize("defect", [None, "late_el", "short_el", "no_rpu", "bl_rpu", "two_pictures",
-                                    "no_first_slice", "el_bad_header", "unrepresented"])
+                                    "no_first_slice", "el_bad_header", "unrepresented",
+                                    "aud_no_first_slice", "el_no_first_slice"])
 def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, defect):
     """P7 composée en mémoire, une lecture et une écriture : chaque image = BL puis EL enveloppée (RPU nu), comme
     ``dovi_tool mux`` suivi du réécrivain (oracle indépendant ci-dessous) ; refus qui tiennent lieu de l'ancienne
@@ -1163,6 +1189,8 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, d
             nals.append(frame(2))  # second premier slice : deux images dans un bloc
         if k == 1 and defect == "no_first_slice":
             nals = [bytes([1 << 1, 1, 0x00, 7])]  # slice sans premier segment, sans NAL préfixe
+        if k == 1 and defect == "aud_no_first_slice":
+            nals = [aud, bytes([1 << 1, 1, 0x00, 7])]  # AUD puis slice sans premier segment
         return nals
 
     base_blocks = [MatroskaBlock(track_number=1, timestamp_ms=42 * k, flags=0x80 if k == 0 else 0,
@@ -1176,6 +1204,8 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, d
     eos = [bytes([36 << 1, 1])]  # marqueur de fin sur la dernière image, comme un film
     el_frames = [bytes([(19 if k == 0 else 1) << 1, 0 if defect == "el_bad_header" and k == 2 else 1, 0x80, 0x40 + k])
                  + bytes(6) for k in range(count)]
+    if defect == "el_no_first_slice":
+        el_frames[1] = bytes([1 << 1, 1, 0x00, 0x41]) + bytes(6)  # EL : AUD puis slice sans premier segment
     el_units = [[aud, *([vps, sps, pps] if k == 0 else []), el_frames[k],
                  *([] if defect == "no_rpu" and k == 1 else [rpu[k]]), *(eos if k == count - 1 else [])]
                 for k in range(count)]
@@ -1196,6 +1226,8 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, d
                    "bl_rpu": "porteuse d'un RPU ou d'une NAL 63 à l'image 2",
                    "two_pictures": "pas exactement une image à l'image 2",
                    "no_first_slice": "pas exactement une image à l'image 2",
+                   "aud_no_first_slice": "Couche BL : bloc qui n'est pas exactement une image à l'image 2",
+                   "el_no_first_slice": "Couche EL : bloc qui n'est pas exactement une image à l'image 2",
                    "el_bad_header": "en-tête invalide dans la couche EL à l'image 3",
                    "unrepresented": "élément non reproductible"}[defect]
         if defect == "unrepresented":

@@ -314,7 +314,7 @@ class RemuxWorkflow(QObject):
             reference = "\n".join((
                 preview_comment(translate_text(
                     "Préparation Dolby Vision P7 par Muxiveo avant le muxage : playlist lue une seule fois, BL, EL "
-                    "et pistes retenues vérifiées, couches réunies par dovi_tool mux (BL+EL+RPU).")),
+                    "et pistes retenues vérifiées, couches réunies image par image (BL+EL+RPU).")),
                 preview_comment(translate_text(
                     "Pistes de la playlist lues dans {path}, créé au lancement, au repère de la lecture de la "
                     "playlist.", path=f"{PLANNED_WORK_DIR}/bluray-dovi-N/p7.mkv")),

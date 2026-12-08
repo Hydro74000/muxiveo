@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 import mmap
 import os
@@ -1455,6 +1455,9 @@ class MatroskaReader:
                         discard_padding_ns = (sint_values(self.DISCARD_PADDING_ID) or (0,))[0]
                         codec_state = (values.get(self.CODEC_STATE_ID) or [b""])[0]
                         block_additions = (values.get(self.BLOCK_ADDITIONS_ID) or [b""])[0]
+                        # Même signalement que le lecteur fenêtré : élément de BlockGroup non représenté ici.
+                        unrepresented = any(int.from_bytes(key, "big") not in _REPRESENTED_GROUP_IDS
+                                            for key in values)
 
                         if read_payload:
                             fh.seek(block_elem.payload_offset)
@@ -1470,6 +1473,7 @@ class MatroskaReader:
                                 discard_padding_ns=discard_padding_ns,
                                 codec_state=codec_state,
                                 block_additions=block_additions,
+                                unrepresented_group_elements=unrepresented,
                             )
                         else:
                             decoded = self._decode_block_header_only_stream(
@@ -1485,6 +1489,8 @@ class MatroskaReader:
                                 codec_state=codec_state,
                                 block_additions=block_additions,
                             )
+                            if unrepresented:
+                                decoded = tuple(replace(item, unrepresented_group_elements=True) for item in decoded)
                         yield from decoded
 
     def simple_blocks(self) -> Iterator["MatroskaBlock"]:

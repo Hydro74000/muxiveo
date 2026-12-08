@@ -7515,9 +7515,9 @@
     "fra": "Remux HDR10, base seule",
     "eng": "HDR10 remux, base layer only"
   },
-  "Préparation Dolby Vision P7 par Muxiveo avant le muxage : playlist lue une seule fois, BL, EL et pistes retenues vérifiées, couches réunies par dovi_tool mux (BL+EL+RPU).": {
-    "fra": "Préparation Dolby Vision P7 par Muxiveo avant le muxage : playlist lue une seule fois, BL, EL et pistes retenues vérifiées, couches réunies par dovi_tool mux (BL+EL+RPU).",
-    "eng": "Dolby Vision P7 preparation by Muxiveo before muxing: the playlist is read once, BL, EL and selected tracks are checked, layers joined by dovi_tool mux (BL+EL+RPU)."
+  "Préparation Dolby Vision P7 par Muxiveo avant le muxage : playlist lue une seule fois, BL, EL et pistes retenues vérifiées, couches réunies image par image (BL+EL+RPU).": {
+    "fra": "Préparation Dolby Vision P7 par Muxiveo avant le muxage : playlist lue une seule fois, BL, EL et pistes retenues vérifiées, couches réunies image par image (BL+EL+RPU).",
+    "eng": "Dolby Vision P7 preparation by Muxiveo before muxing: the playlist is read once, BL, EL and selected tracks are checked, layers joined frame by frame (BL+EL+RPU)."
   },
   "Pistes de la playlist lues dans {path}, créé au lancement, au repère de la lecture de la playlist.": {
     "fra": "Pistes de la playlist lues dans {path}, créé au lancement, au repère de la lecture de la playlist.",

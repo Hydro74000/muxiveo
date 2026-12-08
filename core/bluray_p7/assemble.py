@@ -346,8 +346,11 @@ def _check_unit(nals: list[bytes], rank: int, name: str, layer: str) -> None:
         is_slice = 0 <= kind < 32
         if len(nal) < (3 if is_slice else 2) or nal[0] & 0x80 or not nal[1] & 0x07:
             raise PassCheckError(f"NAL d'en-tête invalide dans la couche {layer} à l'image {rank} ({name}).")
-        opens = (is_slice and bool(nal[2] & 0x80)) or kind in _UNIT_PREFIXES
-        if (position == 0 and not opens) or (has_slice and opens):
+        first_slice = is_slice and bool(nal[2] & 0x80)
+        opens = first_slice or kind in _UNIT_PREFIXES
+        # Le premier slice du bloc porte first_slice_segment_in_pic_flag, même derrière un AUD ou des jeux de
+        # paramètres (sinon image sans début) ; après un slice, ni premier slice ni NAL préfixe (image suivante).
+        if (position == 0 and not opens) or (has_slice and opens) or (is_slice and not has_slice and not first_slice):
             raise PassCheckError(f"Couche {layer} : bloc qui n'est pas exactement une image à l'image {rank} "
                                  f"({name}).")
         has_slice = has_slice or is_slice
