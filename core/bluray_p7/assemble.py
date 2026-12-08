@@ -10,7 +10,7 @@ de l'EL seuls.
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Sequence
@@ -306,6 +306,9 @@ class _Layers:
     base_sets: list[bytes]
     enhancement_length: int
     enhancement_sets: list[bytes]
+    #: PPS connus de chaque couche (``hvcC`` puis jeux en bande, au fil du flux) : un slice n'en référence pas d'autre.
+    base_pps: set[int] = field(default_factory=set)
+    enhancement_pps: set[int] = field(default_factory=set)
 
 
 def _open_layers(playlist: Path, enhancement: Path, *, base_track: int, written: dict[int, WrittenTrack],
@@ -327,6 +330,8 @@ def _open_layers(playlist: Path, enhancement: Path, *, base_track: int, written:
         [nal for nal in _hvcc_parameter_sets(base_private) if _nal_type(nal) in _PARAMETER_SETS],
         _length_size(enhancement_private),
         [nal for nal in _hvcc_parameter_sets(enhancement_private) if _nal_type(nal) in _PARAMETER_SETS])
+    layers.base_pps = {_pps_id(nal, name) for nal in layers.base_sets if _nal_type(nal) == 34}
+    layers.enhancement_pps = {_pps_id(nal, name) for nal in layers.enhancement_sets if _nal_type(nal) == 34}
     enhancement_written.length_size = layers.enhancement_length
     for number, track in written.items():
         if track.video:
@@ -334,12 +339,31 @@ def _open_layers(playlist: Path, enhancement: Path, *, base_track: int, written:
     return layers
 
 
-def _check_unit(nals: list[bytes], rank: int, name: str, layer: str) -> None:
+def _pps_id(nal: bytes, name: str) -> int:
+    """Identifiant de PPS d'une NAL : le sien pour un PPS (premier champ), celui qu'un slice référence (après
+    ``first_slice_segment_in_pic_flag`` et, pour une IRAP, ``no_output_of_prior_pics_flag``)."""
+    from core.matroska.hevc.poc import PocError, _Bits, _rbsp
+
+    kind = _nal_type(nal)
+    bits = _Bits(_rbsp(nal, 16))
+    try:
+        if kind < 32:
+            bits.u(2 if kind in _IRAP else 1)
+        value = bits.ue()
+    except PocError as exc:
+        raise PassCheckError(f"En-tête HEVC illisible ({exc}) ({name}).") from exc
+    if value > 63:
+        raise PassCheckError(f"Identifiant de PPS {value} hors limites ({name}).")
+    return value
+
+
+def _check_unit(nals: list[bytes], rank: int, name: str, layer: str, known_pps: set[int]) -> None:
     """Bloc d'une couche = exactement une unité d'accès, selon les frontières du découpeur annexe B
     (:func:`core.matroska.hevc.access_units.iter_hevc_access_units`) qui relisait la sortie de ``dovi_tool mux`` :
     le bloc ouvre une image (NAL préfixe ou premier slice), porte un slice, et aucun premier slice ni NAL préfixe ne
     suit un slice. En-têtes conformes (bit interdit nul, ``temporal_id`` non nul) : une NAL invalide, retirée par le
-    découpeur, faisait échouer la relecture."""
+    découpeur, faisait échouer la relecture. Chaque slice référence un PPS connu de sa couche (``known_pps``, complété
+    par les PPS en bande) : ``dovi_tool mux`` refusait un PPS absent (« Invalid PPS index »)."""
     has_slice = False
     for position, nal in enumerate(nals):
         kind = _nal_type(nal) if nal else -1
@@ -353,6 +377,10 @@ def _check_unit(nals: list[bytes], rank: int, name: str, layer: str) -> None:
         if (position == 0 and not opens) or (has_slice and opens) or (is_slice and not has_slice and not first_slice):
             raise PassCheckError(f"Couche {layer} : bloc qui n'est pas exactement une image à l'image {rank} "
                                  f"({name}).")
+        if kind == 34:
+            known_pps.add(_pps_id(nal, name))
+        elif is_slice and _pps_id(nal, name) not in known_pps:
+            raise PassCheckError(f"Couche {layer} : slice qui référence un PPS absent à l'image {rank} ({name}).")
         has_slice = has_slice or is_slice
     if not has_slice:
         raise PassCheckError(f"Couche {layer} : bloc sans image à l'image {rank} ({name}).")
@@ -371,8 +399,8 @@ def _rank_nals(layers: _Layers, base_payload: bytes, enhancement_payload: bytes,
         raise PassCheckError(f"Couche de base porteuse d'un RPU ou d'une NAL 63 à l'image {rank} ({name}).")
     if sum(_nal_type(nal) == _RPU for nal in el_nals) != 1:
         raise PassCheckError(f"Couche d'amélioration sans RPU Dolby Vision unique à l'image {rank} ({name}).")
-    _check_unit(base_nals, rank, name, "BL")
-    _check_unit(el_nals, rank, name, "EL")
+    _check_unit(base_nals, rank, name, "BL", layers.base_pps)
+    _check_unit(el_nals, rank, name, "EL", layers.enhancement_pps)
     return written_sequence(base_nals, el_nals)
 
 

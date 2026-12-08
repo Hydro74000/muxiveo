@@ -1144,7 +1144,7 @@ def test_both_readers_flag_block_group_elements_the_writer_cannot_reproduce(tmp_
 
 @pytest.mark.parametrize("defect", [None, "late_el", "short_el", "no_rpu", "bl_rpu", "two_pictures",
                                     "no_first_slice", "el_bad_header", "unrepresented",
-                                    "aud_no_first_slice", "el_no_first_slice"])
+                                    "aud_no_first_slice", "el_no_first_slice", "missing_pps"])
 def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, defect):
     """P7 composée en mémoire, une lecture et une écriture : chaque image = BL puis EL enveloppée (RPU nu), comme
     ``dovi_tool mux`` suivi du réécrivain (oracle indépendant ci-dessous) ; refus qui tiennent lieu de l'ancienne
@@ -1160,7 +1160,8 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, d
     aud = bytes([35 << 1, 1, 0x50])
 
     def frame(k: int) -> bytes:
-        return bytes([(19 if k == 0 else 1) << 1, 1, 0x80, k + 1]) + bytes(12)
+        # En-tête de slice : premier segment (1), no_output_of_prior_pics (IRAP : 0), PPS 0 (ue « 1 »).
+        return bytes([(19 if k == 0 else 1) << 1, 1, 0xA0 if k == 0 else 0xC0, k + 1]) + bytes(12)
 
     def length_prefixed(nals: list[bytes]) -> bytes:
         return b"".join(len(nal).to_bytes(4, "big") + nal for nal in nals)
@@ -1189,6 +1190,8 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, d
             nals.append(frame(2))  # second premier slice : deux images dans un bloc
         if k == 1 and defect == "no_first_slice":
             nals = [bytes([1 << 1, 1, 0x00, 7])]  # slice sans premier segment, sans NAL préfixe
+        if k == 1 and defect == "missing_pps":
+            nals.append(bytes([1 << 1, 1, 0x0C, 7]))  # slice secondaire : PPS 11 (ue « 0001100 »), jamais transmis
         if k == 1 and defect == "aud_no_first_slice":
             nals = [aud, bytes([1 << 1, 1, 0x00, 7])]  # AUD puis slice sans premier segment
         return nals
@@ -1202,8 +1205,8 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, d
     _write_mkv(playlist, (track(1, 1, "V_MPEGH/ISO/HEVC", base_private), track(2, 17, "S_HDMV/PGS")),
                [block for pair in zip(base_blocks, pgs_blocks) for block in pair])
     eos = [bytes([36 << 1, 1])]  # marqueur de fin sur la dernière image, comme un film
-    el_frames = [bytes([(19 if k == 0 else 1) << 1, 0 if defect == "el_bad_header" and k == 2 else 1, 0x80, 0x40 + k])
-                 + bytes(6) for k in range(count)]
+    el_frames = [bytes([(19 if k == 0 else 1) << 1, 0 if defect == "el_bad_header" and k == 2 else 1,
+                        0xA0 if k == 0 else 0xC0, 0x40 + k]) + bytes(6) for k in range(count)]
     if defect == "el_no_first_slice":
         el_frames[1] = bytes([1 << 1, 1, 0x00, 0x41]) + bytes(6)  # EL : AUD puis slice sans premier segment
     el_units = [[aud, *([vps, sps, pps] if k == 0 else []), el_frames[k],
@@ -1228,6 +1231,7 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, d
                    "no_first_slice": "pas exactement une image à l'image 2",
                    "aud_no_first_slice": "Couche BL : bloc qui n'est pas exactement une image à l'image 2",
                    "el_no_first_slice": "Couche EL : bloc qui n'est pas exactement une image à l'image 2",
+                   "missing_pps": "Couche BL : slice qui référence un PPS absent à l'image 2",
                    "el_bad_header": "en-tête invalide dans la couche EL à l'image 3",
                    "unrepresented": "élément non reproductible"}[defect]
         if defect == "unrepresented":
