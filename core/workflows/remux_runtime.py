@@ -128,8 +128,6 @@ class RemuxRuntimeRunner:
                     cb.log("INFO", "Préparation des couches Dolby Vision Blu-ray.")
                     run_config = prepare_remux_bluray_dovi(
                         run_config, tmp_dir, ffmpeg=cb.ffmpeg_bin, ffprobe=cb.ffprobe_bin,
-                        dovi_tool=cb.dovi_tool_bin,
-                        run=lambda command, label: cb.run_cmd(command, cwd, label, signals.progress.emit, signals),
                         cancelled=signals._cancel_event.is_set, warn=lambda message: cb.log("WARN", message),
                         progress=signals.progress.emit, log=lambda message: cb.log("INFO", message),
                     )

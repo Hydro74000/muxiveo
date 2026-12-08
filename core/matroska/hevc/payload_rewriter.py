@@ -378,7 +378,7 @@ def rewrite_file_video_payloads(
     *,
     source: Path,
     track_index: int,
-    injected_hevc: Path,
+    injected_hevc: Path | None = None,
     output: Path,
     light_levels: tuple[int, int] | None = None,
     mastering: MasteringColour | None = None,
@@ -390,6 +390,9 @@ def rewrite_file_video_payloads(
     observe: Callable[[MatroskaBlock, MatroskaBlock | None], None] | None = None,
     shift_ms: int = 0,
     leading: Sequence[MatroskaBlock] = (),
+    compose: Callable[[MatroskaBlock], HevcAccessUnit] | None = None,
+    first_access_unit: HevcAccessUnit | None = None,
+    written: Callable[[MatroskaBlock], None] | None = None,
 ) -> HevcPayloadRewriteResult:
     """Fichier complet : payloads de la piste vidéo ``track_index`` (rang dans Tracks) remplacés.
 
@@ -401,7 +404,12 @@ def rewrite_file_video_payloads(
     autres pistes remplacés par ceux qu'il rend (liste vide : bloc retiré ; réservé aux corrections d'appelant
     contrôlées ensuite). ``observe`` : chaque bloc lu (avant transformation) et le bloc vidéo écrit en regard.
     ``shift_ms`` : avance retirée à tous les blocs (avant ``transform``) ; ``leading`` : blocs écrits avant eux.
+    ``compose`` (à la place de ``injected_hevc``) : access unit de chaque bloc vidéo, composé à partir du bloc lu
+    (avance retirée) ; ``first_access_unit`` : celui du premier bloc (jeux de paramètres du ``hvcC``). ``written`` :
+    chaque bloc transmis à l'écriture, dans l'ordre du fichier.
     """
+    if (injected_hevc is None) == (compose is None) or (compose is not None and first_access_unit is None):
+        raise ValueError("rewrite_file_video_payloads : injected_hevc, ou compose avec first_access_unit")
     reader = MatroskaReader(source)
     reader.segment()
     muxing_app, writing_app = reader.segment_info_apps()
@@ -409,9 +417,11 @@ def rewrite_file_video_payloads(
     if not 0 <= track_index < len(tracks) or tracks[track_index].track_type != _TRACK_TYPE_VIDEO:
         raise HevcPayloadAlignmentError(f"Piste vidéo #{track_index} absente du fichier source.")
     video = tracks[track_index]
-    first_au = _first_access_unit(injected_hevc, max(64 * 1024, int(chunk_size)))
+    first_au = (first_access_unit if injected_hevc is None
+                else _first_access_unit(injected_hevc, max(64 * 1024, int(chunk_size))))
     if first_au is None:
-        raise HevcPayloadAlignmentError(f"Aucun access unit HEVC dans le flux injecté {injected_hevc.name}.")
+        raise HevcPayloadAlignmentError(
+            f"Aucun access unit HEVC dans le flux injecté {getattr(injected_hevc, 'name', '')}.")
     components = _extract_hvcc_components(first_au)
     length_size = _hvcc_length_size(video.codec_private)
     codec_private: bytes | None = None
@@ -436,9 +446,16 @@ def rewrite_file_video_payloads(
 
     def _packets() -> Iterator[MatroskaMuxPacket]:
         # Itérateurs fermés quoi qu'il arrive : fichiers relâchés même quand une exception garde sa trace.
-        with _closed(iter_hevc_access_units(injected_hevc, max(64 * 1024, int(chunk_size)), cancel_cb=cancel_cb)
-                     ) as au_iter, _closed(reader.blocks(first_lace_only=True)) as blocks:
-            yield from _rewritten(au_iter, blocks)
+        units: Iterator[HevcAccessUnit] = (
+            iter(()) if injected_hevc is None
+            else iter_hevc_access_units(injected_hevc, max(64 * 1024, int(chunk_size)), cancel_cb=cancel_cb))
+        with _closed(units) as au_iter, _closed(reader.blocks(first_lace_only=True)) as blocks:
+            if written is None:
+                yield from _rewritten(au_iter, blocks)
+                return
+            for packet in _rewritten(au_iter, blocks):
+                written(packet.block)
+                yield packet
 
     def _rewritten(au_iter: Iterator[HevcAccessUnit], blocks: Iterator[MatroskaBlock]) -> Iterator[MatroskaMuxPacket]:
         index = 0
@@ -461,7 +478,7 @@ def rewrite_file_video_payloads(
             if block.track_number == video.number:
                 if block.lace_count > 1 or block.lacing_mode:
                     raise HevcPayloadAlignmentError(f"Bloc vidéo lacé non pris en charge (bloc #{frames['count'] + 1}).")
-                access_unit = next(au_iter, None)
+                access_unit = compose(block) if compose is not None else next(au_iter, None)
                 if access_unit is None:
                     raise HevcPayloadAlignmentError(
                         f"Désalignement : plus de blocs vidéo que d'access units injectés (bloc #{frames['count'] + 1}).")

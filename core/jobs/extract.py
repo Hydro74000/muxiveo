@@ -490,7 +490,7 @@ def prepare_bluray_extraction(info: FileInfo, plans: Sequence[ExtractionPlan], *
             Path(info.path), pair, owned.path / "p7", retained=retained,
             raw_base=not light and any(plan.layer == "bl" for plan in plans),
             expected_signatures={index: entry.signature for index, entry in inventory.items()},
-            ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe, dovi_tool=tools.dovi_tool, run=run, cancelled=cancelled,
+            ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe, cancelled=cancelled,
             warn=warn, keep_enhancement=keep_el, layers_only=light, keep_enhancement_hevc=keep_el_hevc,
             progress=None if progress is None else throttled(progress))
         return BlurayExtractionSource(prepared, Path(info.path), owned,

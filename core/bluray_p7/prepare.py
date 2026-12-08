@@ -180,8 +180,8 @@ def inspect_playlist(source: Path, work_dir: Path, *, ffmpeg: str, ffprobe: str,
 
 def prepare_bluray_playlist(
     source: Path, pair: BluRayDolbyVision, work_dir: Path, *, retained: Sequence[int], raw_base: bool = False,
-    expected_signatures: dict[int, tuple], ffmpeg: str, ffprobe: str, dovi_tool: str,
-    run: Callable[[list[str], str], object], cancelled: Callable[[], bool] | None = None,
+    expected_signatures: dict[int, tuple], ffmpeg: str, ffprobe: str,
+    cancelled: Callable[[], bool] | None = None,
     warn: Callable[[str], None] | None = None, keep_enhancement: bool = False, layers_only: bool = False,
     keep_enhancement_hevc: bool = False, progress: Progress | None = None,
 ) -> PreparedPlaylist:
@@ -201,8 +201,8 @@ def prepare_bluray_playlist(
     try:
         try:
             return _prepare(Path(source), pair, work_dir, retained=tuple(retained), raw_base=raw_base,
-                            expected=expected_signatures, ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool,
-                            run=run, cancelled=cancelled, warn=warn, keep_enhancement=keep_enhancement,
+                            expected=expected_signatures, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                            cancelled=cancelled, warn=warn, keep_enhancement=keep_enhancement,
                             layers_only=layers_only, keep_enhancement_hevc=keep_enhancement_hevc,
                             progress=progress)
         except PassCheckError as exc:
@@ -238,7 +238,7 @@ def _remove_tree(path: Path) -> list[str]:
 
 def _prepare(
     source: Path, pair: BluRayDolbyVision, work_dir: Path, *, retained: tuple[int, ...], raw_base: bool,
-    expected: dict[int, tuple], ffmpeg: str, ffprobe: str, dovi_tool: str, run: Callable[[list[str], str], object],
+    expected: dict[int, tuple], ffmpeg: str, ffprobe: str,
     cancelled: Callable[[], bool] | None, warn: Callable[[str], None] | None, keep_enhancement: bool,
     layers_only: bool = False, keep_enhancement_hevc: bool = False, progress: Progress | None = None,
 ) -> PreparedPlaylist:
@@ -541,8 +541,7 @@ def _prepare(
                                             default_ns=_default_duration_ns(written_tracks[track].raw_entry))
         p7 = assemble_p7(
             work_dir, playlist=work_dir / "playlist.mkv", enhancement=work_dir / "enhancement.mkv",
-            width=pair.width, height=pair.height, frame_rate=pair.frame_rate, dovi_tool=dovi_tool,
-            run=run, cancelled=cancelled, name=name, written=written, enhancement_written=enhancement_written,
+            width=pair.width, height=pair.height, frame_rate=pair.frame_rate, cancelled=cancelled, name=name, written=written, enhancement_written=enhancement_written,
             layer_bytes=sum(int(window["size"].astype(np.int64).sum()) for index in layers
                             for window in _windows(records[pids[index]])),
             transform=transform, leading=leading, shift_ms=shift_ms, keep_enhancement=keep_enhancement,

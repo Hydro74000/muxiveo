@@ -534,7 +534,7 @@ def run_native_remux(
                 log("INFO", "Préparation des couches Dolby Vision Blu-ray.")
                 prepared_config = prepare_remux_bluray_dovi(
                     runtime_config, process_work_dir, ffmpeg=ffmpeg_bin, ffprobe=ffprobe_bin,
-                    dovi_tool=dovi_tool_bin, run=_run_external, cancelled=signals._cancel_event.is_set,
+                    cancelled=signals._cancel_event.is_set,
                     native=True, warn=lambda message: log("WARN", message),
                     progress=signals.progress.emit, log=lambda message: log("INFO", message),
                 )

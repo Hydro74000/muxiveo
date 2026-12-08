@@ -3,7 +3,7 @@
 Parts des flux et nombre de débuts de PES mesurés sur des fenêtres réparties du clip (lecture bornée, annulable) :
 volumes des pistes, puis relevés (indépendant, débuts de PES du filtre, unités audio, ``framecrc`` texte et
 binaire) d'après les PES et paquets attendus. Relevés comptés de la passe jusqu'à la fin de l'écriture confirmée,
-référence PGS jusqu'à sa dernière utilisation. Pic ordinaire : réécriture (``playlist.mkv`` + ``combined.hevc`` +
+référence PGS jusqu'à sa dernière utilisation. Pic ordinaire : assemblage (``playlist.mkv`` + ``enhancement.mkv`` +
 ``p7.mkv``).
 """
 from __future__ import annotations
@@ -115,20 +115,17 @@ def estimate(clip: EligibleClip, *, base_pid: int, enhancement_pid: int, retaine
     surveys = pes(surveyed) * _RECORD + pes(filter_pids) * _PUSI + split * _AUDIO_SPLIT * _UNIT_BYTES \
         + ffmpeg_packets * _CRC_LINE
     playlist = base + retained + (base if raw_base else 0)
-    combined = base + enhancement
     steps = {
         "passe": playlist + enhancement + surveys + pgs,
+        # Mode léger : flux annexe B de la BL et de l'EL écrits depuis les MKV de la passe.
         "annexe B": playlist + enhancement + base + enhancement + surveys + pgs,
-        "dovi_tool mux": playlist + (enhancement if keep_enhancement else 0) + base + enhancement + combined
-        + surveys + pgs,
-        # EL gardées : Matroska de la passe (``keep_enhancement``) et annexe B (``keep_enhancement_hevc``), chacune.
-        "réécriture": playlist + (enhancement if keep_enhancement else 0) + (enhancement if keep_enhancement_hevc
-                                                                            else 0) + combined + (combined + retained
-                                                                                         + (base if raw_base else 0))
-        + surveys + pgs,
+        # Assemblage en une écriture : MKV de la passe lus pendant que ``p7.mkv`` (BL + EL + pistes) s'écrit ; EL
+        # annexe B en plus si gardée (``keep_enhancement_hevc``).
+        "assemblage": playlist + enhancement + (enhancement if keep_enhancement_hevc else 0)
+        + (base + enhancement + retained + (base if raw_base else 0)) + surveys + pgs,
     }
-    if layers_only:  # mode léger : ni mux P7 ni réécriture
-        steps = {name: value for name, value in steps.items() if name in ("passe", "annexe B")}
+    steps = {name: value for name, value in steps.items() if name in (
+        ("passe", "annexe B") if layers_only else ("passe", "assemblage"))}
     steps = {name: value + max(value // 100, MARGIN_BYTES) for name, value in steps.items()}
     return SpaceEstimate(base, enhancement, retained, surveys, pgs, steps)
 

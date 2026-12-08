@@ -11,8 +11,7 @@ import pytest
 
 from core.bluray_p7 import clip as clip_module
 from core.bluray_p7 import confirm, pgs
-from core.bluray_p7.assemble import TrackEdit, _annexb_access_unit, _block_key, _expected_hvcc, track_transform, \
-    written_sequence
+from core.bluray_p7.assemble import TrackEdit, _annexb_access_unit, _expected_hvcc, track_transform, written_sequence
 from core.bluray_p7.audio_frames import SplitState, split_units
 from core.bluray_p7.clip import IneligiblePlaylist, check_eligibility, parse_clpi, parse_entry_points, \
     parse_single_play_item
@@ -24,7 +23,7 @@ from core.bluray_p7.passe import PassPlan, pass_command
 from core.bluray_p7.relay import Diagnostics
 from core.bluray_p7.survey import COMPOSITION, MALFORMED, PUSI_SKIPPED, StreamSurvey, iter_units, libbluray_pts, \
     parse_pes_header
-from core.matroska.reader import MatroskaBlock
+from core.matroska.reader import MatroskaBlock, MatroskaReader
 from tests import _bluray_ts as ts
 
 IN, OUT = 1_000_000, 2_000_000  # 45 kHz
@@ -672,16 +671,6 @@ def test_written_p7_sequence_follows_dovi_tool_and_the_rewriter():
     assert len(written_sequence([vps, bytes([0x40, 0x01, 9]), slice_], [rpu])) == 4
 
 
-def test_strict_block_key_separates_references_from_payload():
-    without = MatroskaBlock(track_number=2, timestamp_ms=0, flags=0x80, payload=bytes(9) + b"x", timestamp_ns=0)
-    referenced = MatroskaBlock(track_number=2, timestamp_ms=0, flags=0x80, payload=b"x", timestamp_ns=0,
-                               references_ns=(0,))
-    assert _block_key(without) != _block_key(referenced)
-    invisible = MatroskaBlock(track_number=2, timestamp_ms=0, flags=0x88, payload=b"x", timestamp_ns=0)
-    assert _block_key(invisible) != _block_key(MatroskaBlock(track_number=2, timestamp_ms=0, flags=0x80,
-                                                             payload=b"x", timestamp_ns=0))
-
-
 def test_irap_without_parameter_sets_gets_those_of_the_hvcc(tmp_path):
     vps, sps, pps = bytes([0x40, 1, 1]), bytes([0x42, 1, 2]), bytes([0x44, 1, 3])
     idr, trail = bytes([19 << 1, 1, 9]), bytes([1 << 1, 1, 9])
@@ -789,7 +778,7 @@ def test_rewrite_writes_the_p7_record_applies_the_caller_transform_and_keeps_one
     from core.matroska.hevc.payload_rewriter import rewrite_file_video_payloads
     from core.matroska.ids import CODEC_ID_ID, TAGS_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID, VIDEO_ID
     from core.matroska.mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaMuxTrack
-    from core.matroska.reader import MatroskaReader, MatroskaTrack
+    from core.matroska.reader import MatroskaTrack
     from core.matroska.writer import MatroskaWriter, build_track_statistics_tags_element
 
     aud, idr = bytes([35 << 1, 1, 0x50]), bytes([19 << 1, 1, 0x80]) + bytes(24)
@@ -961,15 +950,16 @@ def test_space_estimate_counts_surveys_from_sampled_pes_and_refuses_early(tmp_pa
     clip = check_eligibility(playlist, ffprobe="ffprobe")
     estimate = space.estimate(clip, base_pid=0x1011, enhancement_pid=0x1015, retained_pids=set(), raw_base=False,
                               pgs_pids=set(), split_pids=set(), filter_pids={0x1011})
-    assert estimate.peak == estimate.steps["réécriture"] and estimate.base > estimate.enhancement > 0
+    assert estimate.peak == estimate.steps["assemblage"] and estimate.base > estimate.enhancement > 0
+    assert set(estimate.steps) == {"passe", "assemblage"}  # ni annexe B, ni combined.hevc
     assert estimate.surveys > 120 * 50  # PES relevés, débuts du filtre et lignes du relevé FFmpeg comptés
     both = space.estimate(clip, base_pid=0x1011, enhancement_pid=0x1015, retained_pids=set(), raw_base=False,
                           pgs_pids=set(), split_pids=set(), filter_pids={0x1011}, keep_enhancement=True,
                           keep_enhancement_hevc=True)
     one = space.estimate(clip, base_pid=0x1011, enhancement_pid=0x1015, retained_pids=set(), raw_base=False,
                          pgs_pids=set(), split_pids=set(), filter_pids={0x1011}, keep_enhancement=True)
-    # EL gardée en Matroska et en annexe B : les deux présentes pendant la réécriture.
-    assert both.steps["réécriture"] - one.steps["réécriture"] >= both.enhancement
+    # EL gardée en Matroska et en annexe B : les deux présentes pendant l'assemblage.
+    assert both.steps["assemblage"] - one.steps["assemblage"] >= both.enhancement
     monkeypatch.setattr(space, "disk_usage", lambda _path: type("U", (), {"free": estimate.peak - 1})())
     monkeypatch.setattr(space, "RELEASE_WAIT_S", 0.0)
     with pytest.raises(space.InsufficientSpace, match="insuffisant"):
@@ -1073,8 +1063,7 @@ def test_selection_is_validated_before_any_reading(tmp_path, retained, message):
                              width=3840, height=2160, frame_rate="24000/1001")
     with pytest.raises(confirm.PassCheckError, match=message):
         prepare_bluray_playlist(tmp_path / "00800.mpls", pair, tmp_path / "work", retained=retained,
-                                expected_signatures={}, ffmpeg="ffmpeg", ffprobe="ffprobe", dovi_tool="dovi_tool",
-                                run=lambda _command, _label: None)
+                                expected_signatures={}, ffmpeg="ffmpeg", ffprobe="ffprobe")
     assert not (tmp_path / "work").exists()
 
 
@@ -1127,8 +1116,10 @@ def _annexb_units(data: bytes) -> list[list[bytes]]:
     return units
 
 
-@pytest.mark.parametrize("permute", [False, True])
-def test_p7_assembly_checks_each_rank_against_the_layers(tmp_path, permute):
+@pytest.mark.parametrize("defect", [None, "late_el", "short_el", "no_rpu"])
+def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, defect):
+    """P7 composée en mémoire, une lecture et une écriture : chaque image = BL puis EL enveloppée (RPU nu), comme
+    ``dovi_tool mux`` suivi du réécrivain (oracle indépendant ci-dessous) ; couches désalignées refusées."""
     from core.bluray_p7.assemble import assemble_p7
     from core.matroska.ebml import ascii_element, binary_element, element, uint_element
     from core.matroska.ids import CODEC_ID_ID, CODEC_PRIVATE_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID, \
@@ -1167,38 +1158,51 @@ def test_p7_assembly_checks_each_rank_against_the_layers(tmp_path, permute):
     _write_mkv(playlist, (track(1, 1, "V_MPEGH/ISO/HEVC", base_private), track(2, 17, "S_HDMV/PGS")),
                [block for pair in zip(base_blocks, pgs_blocks) for block in pair])
     rpu = [bytes([62 << 1, 1, 0x19, k]) for k in range(count)]
-    eos = [bytes([36 << 1, 1])] if not permute else []  # marqueur de fin sur la dernière image, comme un film
+    eos = [bytes([36 << 1, 1])]  # marqueur de fin sur la dernière image, comme un film
     el_frames = [bytes([(19 if k == 0 else 1) << 1, 1, 0x80, 0x40 + k]) + bytes(6) for k in range(count)]
+    el_units = [[aud, *([vps, sps, pps] if k == 0 else []), el_frames[k],
+                 *([] if defect == "no_rpu" and k == 1 else [rpu[k]]), *(eos if k == count - 1 else [])]
+                for k in range(count)]
+    late = 1 if defect == "late_el" else 0
     _write_mkv(enhancement, (track(1, 1, "V_MPEGH/ISO/HEVC", el_private),), [
-        MatroskaBlock(track_number=1, timestamp_ms=42 * k, flags=0x80 if k == 0 else 0,
-                      payload=length_prefixed([aud, *([vps, sps, pps] if k == 0 else []), el_frames[k], rpu[k],
-                                               *(eos if k == count - 1 else [])]),
-                      timestamp_ns=42_000_000 * k, is_keyframe=k == 0) for k in range(count)])
-
-    def fake_mux(command: list[str], _label: str) -> None:
-        base_units = _annexb_units(Path(command[command.index("--bl") + 1]).read_bytes())
-        el_units = _annexb_units(Path(command[command.index("--el") + 1]).read_bytes())
-        if permute:
-            el_units[1], el_units[2] = el_units[2], el_units[1]
-        out = bytearray()
-        for bl, el in zip(base_units, el_units):
-            added = [nal if (nal[0] >> 1) & 0x3F == 62 else bytes([0x7E, 0x01]) + nal for nal in el]  # comme dovi_tool
-            for nal in bl + added:
-                out += b"\0\0\0\1" + nal
-        Path(command[command.index("-o") + 1]).write_bytes(bytes(out))
+        MatroskaBlock(track_number=1, timestamp_ms=42 * k + late * (k == 2), flags=0x80 if k == 0 else 0,
+                      payload=length_prefixed(el_units[k]), timestamp_ns=(42 * k + late * (k == 2)) * 1_000_000,
+                      is_keyframe=k == 0) for k in range(count - (defect == "short_el"))])
 
     written = {1: confirm.WrittenTrack(True), 2: confirm.WrittenTrack(False)}
     collected: list[MatroskaBlock] = []
     kwargs = dict(playlist=playlist, enhancement=enhancement, width=3840, height=2160, frame_rate="24000/1001",
-                  dovi_tool="dovi_tool", run=fake_mux, cancelled=None, name="essai", written=written,
-                  enhancement_written=confirm.WrittenTrack(True), collect={2: collected.append})
-    if permute:
-        with pytest.raises(confirm.PassCheckError, match="différente des couches du même rang"):
+                  cancelled=None, name="essai", written=written, enhancement_written=confirm.WrittenTrack(True),
+                  collect={2: collected.append})
+    if defect is not None:
+        message = {"late_el": "désalignées à l'image 3", "short_el": "désalignées à l'image 3",
+                   "no_rpu": "sans RPU Dolby Vision unique à l'image 2"}[defect]
+        with pytest.raises(confirm.PassCheckError, match=message):
             assemble_p7(tmp_path, **kwargs)
         return
     output = assemble_p7(tmp_path, **kwargs)
     assert output.name == "p7.mkv" and len(collected) == count and written[1].count == count
     assert sorted(path.name for path in tmp_path.iterdir()) == ["p7.mkv", "playlist.mkv"]
+
+    # Oracle indépendant : ce qu'écrivaient dovi_tool mux (EL enveloppée en NAL 63, RPU nu) puis le réécrivain
+    # (doublons exacts de jeux de paramètres retirés, ordre H.265 stable).
+    def oracle(k: int) -> list[bytes]:
+        base = [aud, *([vps, sps, pps] if k == 0 else []), frame(k)]
+        added = [nal if (nal[0] >> 1) & 0x3F == 62 else bytes([0x7E, 0x01]) + nal for nal in el_units[k]]
+        order = {35: 0, 32: 10, 33: 10, 34: 10, 39: 20, 40: 40, 62: 50, 63: 50}
+        kept: list[bytes] = []
+        for nal in base + added:
+            nal = nal.rstrip(b"\0")  # l'annexe B de l'outil perdait les octets nuls de fin (code de début suivant)
+            if (nal[0] >> 1) & 0x3F in (32, 33, 34, 39) and nal in kept:
+                continue
+            kept.append(nal)
+        return sorted(kept, key=lambda nal: order.get((nal[0] >> 1) & 0x3F, 30 if (nal[0] >> 1) & 0x3F < 32 else 35))
+
+    reader = MatroskaReader(output)
+    video = [block for block in reader.blocks() if block.track_number == 1]
+    assert [block.payload for block in video] == [length_prefixed(oracle(k)) for k in range(count)]
+    assert [block.timestamp_ns for block in video] == [42_000_000 * k for k in range(count)]
+    assert reader.tracks()[0].codec_private == _expected_hvcc(base_private, [vps, sps, pps])
 
 
 def test_pgs_payloads_survive_survey_windows_cutting_a_pes(tmp_path):
@@ -1212,15 +1216,6 @@ def test_pgs_payloads_survive_survey_windows_cutting_a_pes(tmp_path):
     survey.close()
     assert [payload for _spn, _pts, _dts, payload in iter_pes_payloads(tmp_path / "pes-1200.bin")] == \
         [segment * 3 for segment in sets]
-
-
-def test_p7_comparison_is_exact_even_for_a_trailing_zero(tmp_path):
-    """Octet nul ajouté à une NAL du MKV (préfixe de longueur ajusté) : partie de la NAL, donc différence."""
-    from core.bluray_p7.assemble import _rank_digest
-
-    rpu = bytes([62 << 1, 1, 0x19, 8])
-    assert _rank_digest(written_sequence([bytes([2, 1, 9])], [rpu])) != _rank_digest(
-        [bytes([2, 1, 9]), rpu + b"\0"])
 
 
 # -- défauts de la seconde relecture ---------------------------------------------------------------------------------

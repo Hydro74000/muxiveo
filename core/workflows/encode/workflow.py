@@ -3719,7 +3719,6 @@ class EncodeWorkflow(QObject):
         from core.workflows.remux_bluray_dovi import playlist_key
 
         cancel_event = signals._cancel_event if signals is not None else None
-        dovi_tool = self._bins.get("dovi_tool") or "dovi_tool"
         pairs: dict[Path, tuple[BluRayDolbyVision | None, float]] = {}
         retained_pairs: dict = {}
         for video in self._video_tracks(config):
@@ -3769,10 +3768,6 @@ class EncodeWorkflow(QObject):
                     "Sous-titres des sources illisibles : impossible de préparer la vidéo Dolby Vision."))
         config = explicit_references(config, subtitles)
 
-        def run(command, label):
-            self._check_cancelled(signals)
-            self._runner._run_cmd(command, cwd=work_dir, label=label, signals=signals)
-
         cancelled = cancel_event.is_set if cancel_event is not None else (lambda: False)
         artifacts = {}
         advance_ms = 0
@@ -3788,7 +3783,7 @@ class EncodeWorkflow(QObject):
                     plan.source, plan.pair, work_dir / f"bluray-dovi-{rank}", retained=plan.retained,
                     raw_base=plan.raw_base,
                     expected_signatures={index: entry.signature for index, entry in inventory.items()},
-                    ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), dovi_tool=dovi_tool, run=run,
+                    ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(),
                     cancelled=cancelled, warn=lambda message: self.log_message.emit("WARN", message),
                     progress=None if signals is None else throttled(
                         signals.progress.emit,

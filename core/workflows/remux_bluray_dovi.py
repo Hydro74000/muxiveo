@@ -303,8 +303,8 @@ _CHANGED = "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la"
 
 
 def prepare_remux_bluray_dovi(
-    config: RemuxConfig, work_dir: Path, *, ffmpeg: str, ffprobe: str, dovi_tool: str,
-    run: Callable[[list[str], str], object], cancelled: Callable[[], bool], native: bool = False,
+    config: RemuxConfig, work_dir: Path, *, ffmpeg: str, ffprobe: str,
+    cancelled: Callable[[], bool], native: bool = False,
     warn: Callable[[str], None] | None = None, progress: Callable[[str], None] | None = None,
     log: Callable[[str], None] | None = None,
 ) -> RemuxConfig:
@@ -325,7 +325,7 @@ def prepare_remux_bluray_dovi(
             prepared = prepare_bluray_playlist(
                 plan.source, plan.pair, folder, retained=plan.retained, raw_base=plan.raw_base,
                 expected_signatures={index: entry.signature for index, entry in inventory.items()},
-                ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run, cancelled=cancelled, warn=warn,
+                ffmpeg=ffmpeg, ffprobe=ffprobe, cancelled=cancelled, warn=warn,
                 progress=None if progress is None else throttled(
                     progress, started=None if log is None else (lambda phase: log(f"Blu-ray P7 : {phase}…"))))
         except (PassCheckError, ValueError, RuntimeError) as exc:  # refus motivé (annulation : non interceptée)

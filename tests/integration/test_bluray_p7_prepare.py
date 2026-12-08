@@ -163,13 +163,10 @@ def test_real_playlist_prepares_a_verified_p7_artifact(tmp_path):
             first_of.setdefault(str(stream.get("codec_name")), stream["index"])
     retained = list(first_of.values())
 
-    def run(command: list[str], _label: str) -> None:
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, timeout=3600)
-
     inventory = inspect_playlist(playlist, tmp_path / "inventory", ffmpeg="ffmpeg", ffprobe="ffprobe")
     signatures = {index: entry.signature for index, entry in inventory.items()}
     prepared = prepare_bluray_playlist(playlist, pair, tmp_path / "p7", retained=retained, ffmpeg="ffmpeg",
-                                       ffprobe="ffprobe", dovi_tool="dovi_tool", run=run,
+                                       ffprobe="ffprobe",
                                        expected_signatures=signatures, raw_base=True)
     streams = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=index,start_time:stream_side_data=dv_profile,"
@@ -263,7 +260,6 @@ def test_real_playlist_defects_are_refused_by_the_production_path(tmp_path, monk
     with pytest.raises(PassCheckError, match=message):
         prepare_module.prepare_bluray_playlist(
             playlist, pair, tmp_path / "p7", retained=retained, ffmpeg="ffmpeg", ffprobe="ffprobe",
-            dovi_tool="dovi_tool", run=lambda command, _label: subprocess.run(command, check=True, timeout=3600),
             expected_signatures={index: entry.signature for index, entry in inventory.items()})
     assert not (tmp_path / "p7").exists()
 
@@ -299,8 +295,7 @@ def test_real_pgs_sets_cut_by_libbluray_at_both_bounds(tmp_path, monkeypatch):
     def prepare(folder: str):
         return prepare_module.prepare_bluray_playlist(
             playlist, pair, tmp_path / folder, retained=[by_pid[0x1100], *ending, *opening], ffmpeg="ffmpeg",
-            ffprobe="ffprobe", dovi_tool="dovi_tool", warn=warnings.append,
-            run=lambda command, _label: subprocess.run(command, check=True, stdout=subprocess.DEVNULL, timeout=3600),
+            ffprobe="ffprobe", warn=warnings.append,
             expected_signatures={index: entry.signature for index, entry in inventory.items()})
 
     prepared = prepare("p7")

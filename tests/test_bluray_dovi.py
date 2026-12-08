@@ -75,7 +75,7 @@ def _prepared(monkeypatch, artifact, *, tracks, raw_base_track=None, codecs=None
     return calls
 
 
-_KWARGS = {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "dovi_tool": "dovi_tool", "run": Mock(), "cancelled": lambda: False}
+_KWARGS = {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "cancelled": lambda: False}
 
 
 def test_remux_reads_every_playlist_line_from_the_single_pass_artifact(tmp_path, monkeypatch):
