@@ -232,6 +232,7 @@ class _Hasher:
         self._failure: BaseException | None = None
 
     def submit(self, digest: Any, parts: tuple, size: int) -> None:
+        size += _HASH_PART_OVERHEAD  # élément de file compté, même pour une charge minuscule
         with self._condition:
             while (self._queued and self._queued + size > _HASH_QUEUE_BYTES and self._failure is None
                    and not self._discard):
@@ -628,7 +629,7 @@ class StreamSurvey:
             if parts:
                 self._submit_parts(digest, parts, size, len(payload))
                 csize += size
-        else:
+        elif payload:
             self._hasher.submit(digest, (payload,), len(payload))
         units, samples, rate = 0, 0, 0
         codec = self.codecs.get(survey.pid, {}).get(group)

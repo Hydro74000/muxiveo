@@ -362,3 +362,28 @@ def test_digest_queue_counts_the_whole_pes_a_kept_view_retains(monkeypatch):
     (small, small_size), (whole, whole_size) = submitted
     assert small == (b"\0\0\0\2\x26\x01",) and small_size == 6
     assert isinstance(whole[1], memoryview) and whole_size >= len(payload)
+
+
+def test_digest_queue_counts_each_item_even_for_tiny_payloads(monkeypatch):
+    """Cent mille PES minuscules en attente : chaque élément de file compte, la file reste bornée."""
+    import threading
+
+    from core.bluray_p7 import survey as sv
+
+    monkeypatch.setattr(sv, "_HASH_QUEUE_BYTES", 1 << 20)
+    hasher = sv._Hasher(threading.Event())
+    gate = threading.Event()
+
+    class Waiting:
+        def update(self, _data):
+            gate.wait()
+
+    blocked = threading.Thread(target=lambda: [hasher.submit(Waiting(), (b"x",), 1) for _ in range(100_000)],
+                               daemon=True)
+    blocked.start()
+    blocked.join(2)
+    assert blocked.is_alive()  # file pleine : la soumission attend
+    assert len(hasher._items) * sv._HASH_PART_OVERHEAD <= sv._HASH_QUEUE_BYTES
+    gate.set()
+    blocked.join(30)
+    hasher.stop()
