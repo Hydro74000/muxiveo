@@ -25,8 +25,11 @@ _RPU = 62
 _EL = 63
 _PARAMETER_SETS = (32, 33, 34)
 _IRAP = range(16, 24)
-#: NAL qui ouvrent une unité d'accès (VPS, SPS, PPS, AUD, SEI préfixe) : frontière quand elles suivent un slice.
+#: NAL qui ouvrent une unité d'accès (VPS, SPS, PPS, AUD, SEI préfixe) : frontière quand elles suivent un slice,
+#: pour le découpeur qui relisait la P7 (BL nue). L'EL, enveloppée, était découpée par ``dovi_tool`` selon H.265
+#: (§ 7.4.2.4.4 : types réservés 41–44 et 48–55 aussi).
 _UNIT_PREFIXES = (32, 33, 34, 35, 39)
+_EL_UNIT_PREFIXES = (*_UNIT_PREFIXES, *range(41, 45), *range(48, 56))
 #: Tags statistiques régénérés par le réécrivain (seule exception aux tags conservés).
 STATISTICS_TAGS = frozenset({"BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_WRITING_APP",
                              "_STATISTICS_WRITING_DATE_UTC", "_STATISTICS_TAGS"})
@@ -361,17 +364,20 @@ def _check_unit(nals: list[bytes], rank: int, name: str, layer: str, known_pps: 
     """Bloc d'une couche = exactement une unité d'accès, selon les frontières du découpeur annexe B
     (:func:`core.matroska.hevc.access_units.iter_hevc_access_units`) qui relisait la sortie de ``dovi_tool mux`` :
     le bloc ouvre une image (NAL préfixe ou premier slice), porte un slice, et aucun premier slice ni NAL préfixe ne
-    suit un slice. En-têtes conformes (bit interdit nul, ``temporal_id`` non nul) : une NAL invalide, retirée par le
-    découpeur, faisait échouer la relecture. Chaque slice référence un PPS connu de sa couche (``known_pps``, complété
+    suit un slice. En-têtes conformes (bit interdit nul, ``temporal_id`` non nul) : une NAL invalide de la BL, retirée
+    par le découpeur, faisait échouer la relecture ; dans l'EL (enveloppée en NAL 63 valide), seuls slices et jeux de
+    paramètres, que ``dovi_tool`` analyse, sont contrôlés. Chaque slice référence un PPS connu de sa couche (``known_pps``, complété
     par les PPS en bande) : ``dovi_tool mux`` refusait un PPS absent (« Invalid PPS index »)."""
+    prefixes = _UNIT_PREFIXES if layer == "BL" else _EL_UNIT_PREFIXES
     has_slice = False
     for position, nal in enumerate(nals):
         kind = _nal_type(nal) if nal else -1
         is_slice = 0 <= kind < 32
-        if len(nal) < (3 if is_slice else 2) or nal[0] & 0x80 or not nal[1] & 0x07:
+        checked = layer == "BL" or is_slice or kind in _PARAMETER_SETS
+        if len(nal) < (3 if is_slice else 2) or (checked and (nal[0] & 0x80 or not nal[1] & 0x07)):
             raise PassCheckError(f"NAL d'en-tête invalide dans la couche {layer} à l'image {rank} ({name}).")
         first_slice = is_slice and bool(nal[2] & 0x80)
-        opens = first_slice or kind in _UNIT_PREFIXES
+        opens = first_slice or kind in prefixes
         # Le premier slice du bloc porte first_slice_segment_in_pic_flag, même derrière un AUD ou des jeux de
         # paramètres (sinon image sans début) ; après un slice, ni premier slice ni NAL préfixe (image suivante).
         if (position == 0 and not opens) or (has_slice and opens) or (is_slice and not has_slice and not first_slice):

@@ -1144,7 +1144,8 @@ def test_both_readers_flag_block_group_elements_the_writer_cannot_reproduce(tmp_
 
 @pytest.mark.parametrize("defect", [None, "late_el", "short_el", "no_rpu", "bl_rpu", "two_pictures",
                                     "no_first_slice", "el_bad_header", "unrepresented",
-                                    "aud_no_first_slice", "el_no_first_slice", "missing_pps"])
+                                    "aud_no_first_slice", "el_no_first_slice", "missing_pps", "el_sei_tid0",
+                                    "el_reserved_prefix"])
 def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, defect):
     """P7 composée en mémoire, une lecture et une écriture : chaque image = BL puis EL enveloppée (RPU nu), comme
     ``dovi_tool mux`` suivi du réécrivain (oracle indépendant ci-dessous) ; refus qui tiennent lieu de l'ancienne
@@ -1212,6 +1213,10 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, d
     el_units = [[aud, *([vps, sps, pps] if k == 0 else []), el_frames[k],
                  *([] if defect == "no_rpu" and k == 1 else [rpu[k]]), *(eos if k == count - 1 else [])]
                 for k in range(count)]
+    if defect == "el_sei_tid0":
+        el_units[1].insert(-1, bytes([40 << 1, 0, 0x80]))  # SEI suffixe à temporal_id nul : enveloppé, gardé
+    if defect == "el_reserved_prefix":
+        el_units[2][0] = bytes([41 << 1, 1, 0x80])  # NAL réservée 41 en tête de l'image EL (au lieu de l'AUD)
     late = 1 if defect == "late_el" else 0
     _write_mkv(enhancement, (track(1, 1, "V_MPEGH/ISO/HEVC", el_private),), [
         MatroskaBlock(track_number=1, timestamp_ms=42 * k + late * (k == 2), flags=0x80 if k == 0 else 0,
@@ -1223,7 +1228,7 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, d
     kwargs = dict(playlist=playlist, enhancement=enhancement, width=3840, height=2160, frame_rate="24000/1001",
                   cancelled=None, name="essai", written=written, enhancement_written=confirm.WrittenTrack(True),
                   collect={2: collected.append})
-    if defect is not None:
+    if defect is not None and defect not in ("el_sei_tid0", "el_reserved_prefix"):
         message = {"late_el": "désalignées à l'image 3", "short_el": "désalignées à l'image 3",
                    "no_rpu": "sans RPU Dolby Vision unique à l'image 2",
                    "bl_rpu": "porteuse d'un RPU ou d'une NAL 63 à l'image 2",
