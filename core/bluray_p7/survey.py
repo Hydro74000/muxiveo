@@ -8,12 +8,13 @@ neutralisations, :mod:`core.bluray_p7.neutralized`).
 from __future__ import annotations
 
 from collections import deque
+import copy
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
 import struct
 import threading
-from typing import Any, BinaryIO, Callable, Iterable, Iterator
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, NoReturn
 import zlib
 
 import numpy as np
@@ -244,7 +245,7 @@ class _Hasher:
                    and not self._discard):
                 self._condition.wait()
             if self._failure is not None:
-                raise self._failure
+                self._raise_failure()
             if self._discard:
                 return
             if self._thread is None:
@@ -279,13 +280,24 @@ class _Hasher:
                     self._queued -= size
                     self._condition.notify_all()
 
+    def _raise_failure(self) -> NoReturn:
+        """Lève une copie de l'erreur de hachage (même type, même message) : l'originale, gardée sans pile, ne se
+        voit jamais rattacher les cadres de l'appelant, qui retiendraient le PES en cours."""
+        failure = self._failure
+        assert failure is not None
+        try:
+            copied = copy.copy(failure)
+        except Exception:  # noqa: BLE001 — exception non copiable : message conservé
+            copied = RuntimeError(str(failure))
+        raise copied from None
+
     def drain(self) -> None:
         """Attend que tous les morceaux remis soient hachés (lecture d'une empreinte)."""
         with self._condition:
             while self._queued and self._failure is None:
                 self._condition.wait()
             if self._failure is not None:
-                raise self._failure
+                self._raise_failure()
 
     def abandon(self) -> None:
         """Relevé abandonné (annulation, échec) : morceaux en attente écartés, empreintes inutilisables."""
@@ -303,7 +315,7 @@ class _Hasher:
             self._thread.join()
             self._thread = None
         if self._failure is not None:
-            raise self._failure
+            self._raise_failure()
 
 
 class DiskArray:

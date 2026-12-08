@@ -440,3 +440,35 @@ def test_digest_failure_does_not_keep_the_failed_pes_alive():
     assert watched() is None and hasher.failed.is_set()
     with pytest.raises(OSError):
         hasher.stop()
+
+
+def test_propagated_digest_failure_never_attaches_the_caller_frames_to_the_stored_error():
+    import gc
+    import threading
+    import weakref
+
+    from core.bluray_p7 import survey as sv
+
+    class Payload(bytearray):
+        pass
+
+    class Broken:
+        def update(self, _data):
+            raise OSError("hachage impossible")
+
+    hasher = sv._Hasher(threading.Event())
+    hasher.submit(Broken(), (b"x",), 1)
+    assert hasher.failed.wait(5)
+    watched: list[weakref.ref] = []
+
+    def finish_pes() -> None:  # cadre du relevé qui garde le PES
+        payload = Payload(48 << 10)
+        watched.append(weakref.ref(payload))
+        hasher.submit(Broken(), (memoryview(payload)[:16],), len(payload))
+
+    with pytest.raises(OSError, match="hachage impossible"):
+        finish_pes()
+    gc.collect()
+    assert watched[0]() is None and hasher._failure.__traceback__ is None
+    with pytest.raises(OSError, match="hachage impossible"):
+        hasher.stop()
