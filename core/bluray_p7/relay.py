@@ -21,11 +21,6 @@ from core.bluray_p7.clip import EligibleClip
 from core.bluray_p7.survey import WINDOW, StreamSurvey
 from core.subprocess_utils import kill_process_tree, subprocess_windows_no_window_kwargs
 
-try:
-    import fcntl
-except ImportError:  # Windows
-    fcntl = None  # type: ignore[assignment]
-
 #: Taille des paquets du lecteur ``-f data`` (octets) : découpe seulement, sans effet sur les octets livrés.
 READER_PACKET_BYTES = 64 * 1024
 #: Exemples gardés par clé (le décompte, lui, est exact : verdict calculé sur tout le journal).
@@ -282,7 +277,11 @@ PIPE_BYTES = 1 << 20
 
 def _widen_pipe(stream: Any) -> None:
     """Agrandit le pipe (Linux) ; ailleurs, ou refus du système, capacité par défaut conservée."""
-    setsize = getattr(fcntl, "F_SETPIPE_SZ", None) if fcntl is not None else None
+    if sys.platform == "win32":
+        return
+    import fcntl
+
+    setsize = getattr(fcntl, "F_SETPIPE_SZ", None)  # Linux seulement
     if setsize is None:
         return
     try:
@@ -358,6 +357,8 @@ def relay(
         while not finished.wait(0.1):
             if cancelled is not None and cancelled():
                 halt()
+            elif survey.failed.is_set():  # empreinte impossible : inutile de lire plus loin
+                halt()
             elif feeding.is_set() and passe.poll() is not None and not early.is_set():
                 early.set()
                 kill_process_tree(reader, timeout=0.2)
@@ -377,6 +378,8 @@ def relay(
             while filled < WINDOW and (count := source.readinto(view[filled:])):
                 filled += count
             view.release()
+            if stop.is_set():
+                break
             if filled == WINDOW:
                 _write_all(passe.stdin, window)
                 windows.put(window)
@@ -416,6 +419,8 @@ def relay(
         pass_diag.finish()
         close_process(reader)
         close_process(passe)
+        if stop.is_set():
+            survey.abandon()
         survey.close()
     if failure:
         raise failure[0]

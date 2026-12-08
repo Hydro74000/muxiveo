@@ -147,7 +147,7 @@ def probe_head(
 
     def watch() -> None:
         while not stop.wait(0.1):
-            if cancelled is not None and cancelled():
+            if (cancelled is not None and cancelled()) or survey.failed.is_set():
                 kill_process_tree(reader, timeout=0.2)
                 return
 

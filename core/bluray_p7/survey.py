@@ -7,9 +7,9 @@ neutralisations, :mod:`core.bluray_p7.neutralized`).
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import hashlib
-import queue
 from pathlib import Path
 import struct
 import threading
@@ -150,17 +150,25 @@ def libbluray_pts(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return pts, flags.astype(np.uint8)
 
 
-def annexb_nal_spans(data: bytes) -> list[tuple[int, int]]:
+#: Taille des blocs de la recherche des codes de début.
+_SCAN_BYTES = 4 * 1024 * 1024
+#: Octets de charge en attente de hachage, travail en cours compris (mémoire bornée).
+_HASH_QUEUE_BYTES = 64 * 1024 * 1024
+
+
+def annexb_nal_spans(data: bytes | bytearray) -> list[tuple[int, int]]:
     """Bornes ``(début, fin)`` des NAL d'un flux annexe B, séparées aux codes de début, zéros de fin retirés, NAL vides
     écartées. Codes de début cherchés par numpy (GIL libéré : le relais et la passe avancent pendant ce temps) ;
     deux codes ``00 00 01`` ne se chevauchent jamais, la recherche vectorielle trouve donc ceux de ``bytes.find``."""
     array = np.frombuffer(data, dtype=np.uint8)
-    if array.size < 3:
-        return []
-    candidates = np.flatnonzero(array[2:] == 1)
-    if candidates.size:
-        candidates = candidates[(array[candidates] == 0) & (array[candidates + 1] == 0)]
-    starts = (candidates + 3).tolist()
+    starts: list[int] = []
+    # Par blocs : la mémoire de travail reste bornée quel que soit le PES (octets 0x01 en masse compris).
+    for offset in range(0, max(0, array.size - 2), _SCAN_BYTES):
+        part = array[offset:offset + _SCAN_BYTES + 2]
+        candidates = np.flatnonzero(part[2:] == 1)
+        if candidates.size:
+            candidates = candidates[(part[candidates] == 0) & (part[candidates + 1] == 0)]
+            starts += (candidates + (offset + 3)).tolist()
     spans = []
     for rank, start in enumerate(starts):
         end = starts[rank + 1] - 3 if rank + 1 < len(starts) else len(data)
@@ -192,45 +200,80 @@ def update_nal_digest(digest: Any, nal: bytes) -> None:
 
 class _Hasher:
     """Fil des empreintes : SHA-1 libère le GIL, le relevé découpe les PES suivants pendant le hachage (un quart de son
-    temps sur un film). Une seule file : chaque empreinte reçoit ses morceaux dans l'ordre. Démarré au premier
-    morceau, arrêté par :meth:`stop` ; une erreur de hachage est rendue au morceau suivant ou à l'arrêt."""
+    temps sur un film). Une seule file : chaque empreinte reçoit ses morceaux dans l'ordre. File bornée en octets
+    (travail en cours compris). Démarré au premier morceau, arrêté par :meth:`stop` ; une erreur de hachage lève
+    ``failed`` aussitôt (le relais arrête alors les processus) et est rendue au morceau suivant, à la lecture d'une
+    empreinte ou à l'arrêt."""
 
-    def __init__(self) -> None:
-        self._queue: queue.Queue[tuple[Any, tuple] | None] = queue.Queue(maxsize=64)
+    def __init__(self, failed: threading.Event) -> None:
+        self.failed = failed
+        self._items: deque[tuple[Any, tuple, int]] = deque()
+        self._condition = threading.Condition()
+        self._queued = 0
+        self._closing = False
+        self._discard = False
         self._thread: threading.Thread | None = None
         self._failure: BaseException | None = None
 
-    def submit(self, digest: Any, parts: tuple) -> None:
-        if self._failure is not None:
-            raise self._failure
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._run, name="bluray-survey-digest", daemon=True)
-            self._thread.start()
-        self._queue.put((digest, parts))
+    def submit(self, digest: Any, parts: tuple, size: int) -> None:
+        with self._condition:
+            while (self._queued and self._queued + size > _HASH_QUEUE_BYTES and self._failure is None
+                   and not self._discard):
+                self._condition.wait()
+            if self._failure is not None:
+                raise self._failure
+            if self._discard:
+                return
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="bluray-survey-digest", daemon=True)
+                self._thread.start()
+            self._items.append((digest, parts, size))
+            self._queued += size
+            self._condition.notify_all()
 
     def _run(self) -> None:
-        while (item := self._queue.get()) is not None:
+        while True:
+            with self._condition:
+                while not self._items and not self._closing:
+                    self._condition.wait()
+                if not self._items:
+                    return
+                digest, parts, size = self._items.popleft()
+                skip = self._failure is not None or self._discard
             try:
-                if self._failure is None:
-                    digest, parts = item
+                if not skip:
                     for part in parts:
                         digest.update(part)
             except BaseException as exc:  # noqa: BLE001 — rendue au fil du relevé
-                self._failure = exc
+                with self._condition:
+                    self._failure = self._failure or exc
+                self.failed.set()
             finally:
-                self._queue.task_done()
-        self._queue.task_done()
+                with self._condition:
+                    self._queued -= size
+                    self._condition.notify_all()
 
     def drain(self) -> None:
         """Attend que tous les morceaux remis soient hachés (lecture d'une empreinte)."""
-        if self._thread is not None:
-            self._queue.join()
-        if self._failure is not None:
-            raise self._failure
+        with self._condition:
+            while self._queued and self._failure is None:
+                self._condition.wait()
+            if self._failure is not None:
+                raise self._failure
+
+    def abandon(self) -> None:
+        """Relevé abandonné (annulation, échec) : morceaux en attente écartés, empreintes inutilisables."""
+        with self._condition:
+            self._discard = True
+            while self._items:
+                self._queued -= self._items.popleft()[2]
+            self._condition.notify_all()
 
     def stop(self) -> None:
+        with self._condition:
+            self._closing = True
+            self._condition.notify_all()
         if self._thread is not None:
-            self._queue.put(None)
             self._thread.join()
             self._thread = None
         if self._failure is not None:
@@ -403,7 +446,9 @@ class StreamSurvey:
             pid: PidSurvey(pid, work_dir / f"survey-{pid:04x}.bin", kind, pid in keep)
             for pid, kind in pids.items()
         }
-        self._hasher = _Hasher()
+        #: Levé dès qu'une empreinte ne peut être calculée (fil des empreintes) : arrêt de la lecture sans attendre.
+        self.failed = threading.Event()
+        self._hasher = _Hasher(self.failed)
         for survey in self.pids.values():
             survey._drain = self._hasher.drain
         self._pid_array = np.array(sorted(pids), dtype=np.int32)
@@ -559,9 +604,9 @@ class StreamSurvey:
             for start, end in annexb_nal_spans(payload):
                 parts += ((end - start).to_bytes(4, "big"), view[start:end])
                 csize += 4 + end - start
-            self._hasher.submit(digest, tuple(parts))
+            self._hasher.submit(digest, tuple(parts), len(payload))
         else:
-            self._hasher.submit(digest, (payload,))
+            self._hasher.submit(digest, (payload,), len(payload))
         units, samples, rate = 0, 0, 0
         codec = self.codecs.get(survey.pid, {}).get(group)
         if survey.kind == "audio" and codec and not defect:
@@ -602,6 +647,10 @@ class StreamSurvey:
             survey._handle = survey.records_path.open("wb")
         np.array(survey._pending, dtype=RECORD).tofile(survey._handle)
         survey._pending.clear()
+
+    def abandon(self) -> None:
+        """Lecture abandonnée : le hachage en attente est écarté (fermeture immédiate, empreintes inutilisables)."""
+        self._hasher.abandon()
 
     def close(self) -> None:
         """Termine les PES en cours et ferme les fichiers du relevé."""

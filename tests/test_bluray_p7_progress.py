@@ -83,10 +83,16 @@ def _reference_nals(data: bytes) -> list[bytes]:
     return nals
 
 
-def test_vectorised_nal_split_matches_the_sequential_start_code_search():
+@pytest.mark.parametrize("block", [None, 1, 2, 3, 7])
+def test_vectorised_nal_split_matches_the_sequential_start_code_search(monkeypatch, block):
+    """Équivalence avec ``bytes.find`` ; blocs de recherche minuscules : codes de début à cheval sur deux blocs."""
     import random
 
+    from core.bluray_p7 import survey as sv
     from core.bluray_p7.survey import annexb_nal_spans, annexb_nals
+
+    if block is not None:
+        monkeypatch.setattr(sv, "_SCAN_BYTES", block)
 
     rng = random.Random(3)
     cases = [b"", b"\0", b"\0\0\1", b"\0\0\0\1", b"\0\0\1\0\0\1", b"\0\0\1\x40\0\0\0", b"xx\0\0\1\x26\x01\0\0\1",
@@ -171,3 +177,59 @@ def test_survey_digests_wait_for_the_digest_thread_and_its_failures_surface(tmp_
     with contextlib.suppress(OSError):
         failing.close()  # fermeture après l'erreur : le fil des empreintes est arrêté
     assert failing._hasher._thread is None
+
+
+def test_digest_queue_stays_within_its_byte_budget(monkeypatch):
+    import threading
+    import time
+
+    from core.bluray_p7 import survey as sv
+
+    monkeypatch.setattr(sv, "_HASH_QUEUE_BYTES", 10_000)
+    peak, lock = [0], threading.Lock()
+
+    class Slow:
+        def update(self, _data):
+            time.sleep(0.001)
+
+    hasher = sv._Hasher(threading.Event())
+    original_run = hasher._run
+
+    def watched_submit(digest, parts, size, submit=hasher.submit):
+        submit(digest, parts, size)
+        with lock:
+            peak[0] = max(peak[0], hasher._queued)
+
+    digest = Slow()
+    for _ in range(50):
+        watched_submit(digest, (b"x" * 3000,), 3000)
+    hasher.stop()
+    assert 0 < peak[0] <= 10_000 and original_run is not None
+    single = sv._Hasher(threading.Event())
+    single.submit(digest, (b"x" * 50_000,), 50_000)  # plus grand que la file : admis seul, jamais bloqué
+    single.stop()
+
+
+def test_relay_stops_at_once_when_a_digest_fails_even_if_the_reader_goes_silent(tmp_path, monkeypatch):
+    import sys
+    import time
+
+    from core.bluray_p7 import survey as sv
+    from core.bluray_p7.relay import relay
+    from tests import _bluray_ts as ts
+
+    class Broken:
+        def update(self, _data):
+            raise OSError("hachage impossible")
+
+    monkeypatch.setattr(sv, "stream_digest", Broken)
+    data = ts.join(ts.stream(0x1100, [ts.pes(bytes(3000), pts=9000 * k) for k in range(4000)]))
+    source = tmp_path / "clip.bin"
+    source.write_bytes(data[:sv.WINDOW + 192 * 64])
+    reader = [sys.executable, "-c", f"import sys, time; sys.stdout.buffer.write(open({str(source)!r}, 'rb').read()); "
+              "sys.stdout.flush(); time.sleep(60)"]
+    passe = [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"]
+    start = time.monotonic()
+    with pytest.raises(OSError, match="hachage impossible"):
+        relay(reader, passe, sv.StreamSurvey(tmp_path, {0x1100: "audio"}))
+    assert time.monotonic() - start < 20
