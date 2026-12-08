@@ -340,3 +340,25 @@ print("ok")
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
     assert result.returncode == 0 and result.stdout.strip() == "ok", result.stderr[-2000:]
+
+
+def test_digest_queue_counts_the_whole_pes_a_kept_view_retains(monkeypatch):
+    """Une vue sur une petite NAL garde tout le PES en vie : soit le lot est copié à sa taille, soit le PES entier
+    est compté dans le budget de la file."""
+    from core.bluray_p7 import survey as sv
+
+    submitted: list[tuple[tuple, int]] = []
+
+    class Recorder:
+        def submit(self, _digest, parts, size):
+            submitted.append((parts, size))
+
+    survey = sv.StreamSurvey.__new__(sv.StreamSurvey)
+    survey._hasher = Recorder()
+    payload = bytes(4 << 20) + b"\0\0\1\x26\x01"
+    view = memoryview(payload)
+    survey._submit_parts(None, [b"\0\0\0\2", view[-2:]], 6, len(payload))  # NAL minoritaire : copiée
+    survey._submit_parts(None, [b"\0\0\0\2", view], len(payload) + 4, len(payload))  # PES couvert : vue gardée
+    (small, small_size), (whole, whole_size) = submitted
+    assert small == (b"\0\0\0\2\x26\x01",) and small_size == 6
+    assert isinstance(whole[1], memoryview) and whole_size >= len(payload)

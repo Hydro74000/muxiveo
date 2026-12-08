@@ -622,11 +622,11 @@ class StreamSurvey:
                 parts += ((end - start).to_bytes(4, "big"), view[start:end])
                 size += 4 + end - start
                 if len(parts) >= _HASH_BATCH_PARTS or size >= _HASH_BATCH_BYTES:
-                    self._submit_parts(digest, parts, size)
+                    self._submit_parts(digest, parts, size, len(payload))
                     csize += size
                     parts, size = [], 0
             if parts:
-                self._submit_parts(digest, parts, size)
+                self._submit_parts(digest, parts, size, len(payload))
                 csize += size
         else:
             self._hasher.submit(digest, (payload,), len(payload))
@@ -662,14 +662,15 @@ class StreamSurvey:
         if len(survey._pending) >= 4096:
             self._flush(survey)
 
-    def _submit_parts(self, digest: Any, parts: list[bytes | memoryview], size: int) -> None:
-        """Remet un lot au fil des empreintes : quelques NAL retenues par vues (sans copie), un lot de nombreuses
-        petites NAL réuni en un tampon (objets retenus bornés) ; le budget de la file compte ce qui est retenu."""
-        if len(parts) > _HASH_JOIN_PARTS:
+    def _submit_parts(self, digest: Any, parts: list[bytes | memoryview], size: int, source_size: int) -> None:
+        """Remet un lot au fil des empreintes, le budget de la file comptant ce qui reste en mémoire. Vues gardées (sans
+        copie) pour quelques NAL couvrant au moins la moitié du PES : elles retiennent tout le PES, compté en entier.
+        Sinon (nombreuses petites NAL, lot minoritaire d'un grand PES) le lot est réuni en un tampon à sa taille."""
+        if len(parts) > _HASH_JOIN_PARTS or 2 * size < source_size:
             joined = b"".join(parts)
             self._hasher.submit(digest, (joined,), len(joined))
         else:
-            self._hasher.submit(digest, tuple(parts), size + _HASH_PART_OVERHEAD * len(parts))
+            self._hasher.submit(digest, tuple(parts), source_size + _HASH_PART_OVERHEAD * len(parts))
 
     @staticmethod
     def _flush(survey: PidSurvey) -> None:
