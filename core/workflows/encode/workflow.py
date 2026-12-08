@@ -3711,6 +3711,7 @@ class EncodeWorkflow(QObject):
         """
         from core.bluray_p7.confirm import PassCheckError
         from core.bluray_p7.prepare import inspect_playlist, prepare_bluray_playlist
+        from core.bluray_p7.progress import throttled
         from core.i18n import translate_text
         from core.workflows.encode.bluray_p7 import (
             EncodePlaylistArtifact, explicit_references, plan_playlists, substitute,
@@ -3788,7 +3789,10 @@ class EncodeWorkflow(QObject):
                     raw_base=plan.raw_base,
                     expected_signatures={index: entry.signature for index, entry in inventory.items()},
                     ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(), dovi_tool=dovi_tool, run=run,
-                    cancelled=cancelled, warn=lambda message: self.log_message.emit("WARN", message))
+                    cancelled=cancelled, warn=lambda message: self.log_message.emit("WARN", message),
+                    progress=None if signals is None else throttled(
+                        signals.progress.emit,
+                        started=lambda phase: self.log_message.emit("INFO", f"Blu-ray P7 : {phase}…")))
             except TaskCancelledError:
                 raise
             except (PassCheckError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:

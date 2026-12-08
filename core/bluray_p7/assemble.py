@@ -148,7 +148,7 @@ def scan_layers(
     playlist: Path, enhancement: Path, *, base_track: int, written: dict[int, WrittenTrack],
     enhancement_written: WrittenTrack, cancelled: Callable[[], bool] | None, name: str,
     base_out: Path, enhancement_out: Path, observers: dict[int, Callable[[MatroskaBlock], None]] | None = None,
-    shift_ms: int = 0,
+    shift_ms: int = 0, progress: Callable[[float | None], None] | None = None,
 ) -> RankExpectation:
     """Lecture unique des deux MKV : couches au rang (même instant, RPU présent), flux annexe B écrits, attente
     de chaque rang de la piste P7, écriture confirmée de chaque piste (blocs passés à ``written``).
@@ -179,6 +179,7 @@ def scan_layers(
             track.length_size = _length_size(next(t for t in tracks if t.number == number).codec_private)
     expectation = RankExpectation()
     rank = 0
+    duration_ns = reader.segment_duration_ns() or 0
     # Itérateurs fermés explicitement (fichiers relâchés même après une erreur : dossier supprimable sous Windows).
     with base_out.open("wb") as base_handle, enhancement_out.open("wb") as enhancement_handle, \
             _closed(reader.blocks()) as source_blocks, _closed(enhancement_reader.blocks()) as enhancement_blocks:
@@ -196,6 +197,8 @@ def scan_layers(
             if block.track_number != base_number:
                 continue
             rank += 1
+            if progress is not None and duration_ns and rank % 256 == 0:
+                progress(min(1.0, _block_ns(block) / duration_ns))
             enhancement_block = next(enhancement_blocks, None)
             if enhancement_block is None or _block_ns(enhancement_block) != _block_ns(block):
                 raise PassCheckError(f"BL et EL Dolby Vision désalignées à l'image {rank} ({name}).")
@@ -251,6 +254,7 @@ def assemble_p7(
     collect: dict[int, Callable[[MatroskaBlock], None]] | None = None,
     observers: dict[int, Callable[[MatroskaBlock], None]] | None = None,
     layers_only: bool = False, keep_enhancement_hevc: bool = False,
+    progress: Callable[[float | None], None] | None = None,
 ) -> Path:
     """``work_dir/p7.mkv`` : BL de ``playlist.mkv`` (piste 0) remplacée par la P7, autres pistes recopiées.
 
@@ -259,6 +263,7 @@ def assemble_p7(
     ``shift_ms`` : avance de la passe retirée à tous les blocs ; ``transform`` / ``leading`` : contenu hors de la
     playlist retiré, fins à ``OUT``, jeux PGS repris d'avant ``IN`` (seules transformations admises). ``collect`` :
     piste → observateur de ses blocs pendant la relecture de ``p7.mkv`` (oracle PGS en flux, sans autre lecture).
+    ``progress`` : fraction de la durée de ``playlist.mkv`` parcourue (``None`` : étape sans mesure).
     """
     from core.matroska.editors.dovi import DolbyVisionConfigRecord, minimum_dovi_level
     from core.matroska.hevc.payload_rewriter import rewrite_file_video_payloads
@@ -273,7 +278,7 @@ def assemble_p7(
     expectation = scan_layers(
         playlist, enhancement, base_track=0, written=written, enhancement_written=enhancement_written,
         cancelled=cancelled, name=name, base_out=base, enhancement_out=enhanced, observers=observers,
-        shift_ms=shift_ms)
+        shift_ms=shift_ms, progress=progress)
     if not keep_enhancement:
         enhancement.unlink()
     if layers_only:
@@ -281,6 +286,8 @@ def assemble_p7(
         return base
     if require_space is not None:
         require_space(base.stat().st_size + enhanced.stat().st_size + 8 * 1024**2, "flux P7")
+    if progress is not None:
+        progress(None)
     run(mux_command(dovi_tool, base, enhanced, combined), "Blu-ray Dolby Vision P7")
     base_size = base.stat().st_size
     base.unlink()

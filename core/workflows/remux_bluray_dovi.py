@@ -305,12 +305,15 @@ _CHANGED = "Playlist Blu-ray modifiée depuis son inspection ; rechargez-la"
 def prepare_remux_bluray_dovi(
     config: RemuxConfig, work_dir: Path, *, ffmpeg: str, ffprobe: str, dovi_tool: str,
     run: Callable[[list[str], str], object], cancelled: Callable[[], bool], native: bool = False,
-    warn: Callable[[str], None] | None = None,
+    warn: Callable[[str], None] | None = None, progress: Callable[[str], None] | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> RemuxConfig:
     """Prépare chaque playlist (une lecture) et rend la configuration qui lit les artefacts (``native`` : sans effet
-    sur la préparation)."""
+    sur la préparation). ``progress`` reçoit les lignes de progression (:mod:`core.bluray_p7.progress`), ``log`` le
+    début de chaque phase."""
     from core.bluray_p7.confirm import PassCheckError
     from core.bluray_p7.prepare import inspect_playlist, prepare_bluray_playlist
+    from core.bluray_p7.progress import throttled
 
     artifacts: dict[PlaylistKey, tuple[PlaylistPlan, PlaylistArtifact]] = {}
     for rank, plan in enumerate(plan_playlists(config)):
@@ -322,7 +325,9 @@ def prepare_remux_bluray_dovi(
             prepared = prepare_bluray_playlist(
                 plan.source, plan.pair, folder, retained=plan.retained, raw_base=plan.raw_base,
                 expected_signatures={index: entry.signature for index, entry in inventory.items()},
-                ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run, cancelled=cancelled, warn=warn)
+                ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run, cancelled=cancelled, warn=warn,
+                progress=None if progress is None else throttled(
+                    progress, started=None if log is None else (lambda phase: log(f"Blu-ray P7 : {phase}…"))))
         except (PassCheckError, ValueError, RuntimeError) as exc:  # refus motivé (annulation : non interceptée)
             raise RemuxError(str(exc)) from exc
         except (OSError, subprocess.SubprocessError) as exc:  # incident technique : playlist et étape nommées

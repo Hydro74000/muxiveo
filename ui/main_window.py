@@ -61,6 +61,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.config import AppConfig, write_ini_settings
+from core.bluray_p7.progress import progress_label as bluray_progress_label
 from core.matroska.progress import native_mux_progress_label
 from core.bluray import discover_titles, find_disc_root
 from core.file_types import is_accepted
@@ -2883,6 +2884,18 @@ class MainWindow(QMainWindow):
     def _on_op_progress(self, line: str) -> None:
         """Gère la progression selon le mode (remux ou encode)."""
         self._capture_verbose_progress_line(line)
+        bluray = bluray_progress_label(line)
+        if bluray is not None:
+            phase, pct = bluray
+            self._stop_prep_progress()
+            if pct is None:
+                self._prog_bar.setRange(0, 0)
+            else:
+                self._prog_bar.setRange(0, 100)
+                self._prog_bar.setValue(pct)
+            label = translate_text("Blu-ray P7 — {phase}", phase=translate_text(phase))
+            self._prog_lbl.setText(label if pct is None else f"{label}  ·  {pct}%")
+            return
         native_label = native_mux_progress_label(line)
         if native_label is not None:
             self._stop_prep_progress()

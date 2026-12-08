@@ -31,6 +31,7 @@ from core.bluray_p7.neutralized import (
     NeutralizationError, NeutralizationReport, check_neutralized, explained_break, filter_list,
 )
 from core.bluray_p7.passe import PassPlan, pass_command
+from core.bluray_p7.progress import ASSEMBLY, CHECKS, LAYERS, READING, Progress
 from core.bluray_p7.relay import Diagnostics, RelayCancelled, cancel_event, reader_command, relay
 from core.bluray_p7.space import MARGIN_BYTES, check_estimate, estimate, require_space
 from core.bluray_p7.subtitles import PgsPlan, PgsTrack, WrittenSubtitles, leading_blocks, plan_track
@@ -182,7 +183,7 @@ def prepare_bluray_playlist(
     expected_signatures: dict[int, tuple], ffmpeg: str, ffprobe: str, dovi_tool: str,
     run: Callable[[list[str], str], object], cancelled: Callable[[], bool] | None = None,
     warn: Callable[[str], None] | None = None, keep_enhancement: bool = False, layers_only: bool = False,
-    keep_enhancement_hevc: bool = False,
+    keep_enhancement_hevc: bool = False, progress: Progress | None = None,
 ) -> PreparedPlaylist:
     """Prépare ``work_dir/p7.mkv`` (``work_dir`` créé ici, supprimé en cas d'échec).
 
@@ -194,6 +195,7 @@ def prepare_bluray_playlist(
     ``retained`` : index démultiplexés des pistes retenues (ordre des pistes de l'artefact après la vidéo, et après
     la BL brute en seconde piste si ``raw_base``, D6) ; ``expected_signatures`` : signatures de l'inventaire
     (:func:`inspect_playlist`) pour **chaque** couche et piste retenue, confrontées à celles des octets livrés.
+    ``progress`` : phase (:mod:`core.bluray_p7.progress`) et fraction accomplie, ``None`` pour une phase sans mesure.
     """
     work_dir.mkdir()
     try:
@@ -201,7 +203,8 @@ def prepare_bluray_playlist(
             return _prepare(Path(source), pair, work_dir, retained=tuple(retained), raw_base=raw_base,
                             expected=expected_signatures, ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool,
                             run=run, cancelled=cancelled, warn=warn, keep_enhancement=keep_enhancement,
-                            layers_only=layers_only, keep_enhancement_hevc=keep_enhancement_hevc)
+                            layers_only=layers_only, keep_enhancement_hevc=keep_enhancement_hevc,
+                            progress=progress)
         except PassCheckError as exc:
             # D3 : tout refus de confrontation propose la base seule.
             if "base seule" in str(exc):
@@ -237,7 +240,7 @@ def _prepare(
     source: Path, pair: BluRayDolbyVision, work_dir: Path, *, retained: tuple[int, ...], raw_base: bool,
     expected: dict[int, tuple], ffmpeg: str, ffprobe: str, dovi_tool: str, run: Callable[[list[str], str], object],
     cancelled: Callable[[], bool] | None, warn: Callable[[str], None] | None, keep_enhancement: bool,
-    layers_only: bool = False, keep_enhancement_hevc: bool = False,
+    layers_only: bool = False, keep_enhancement_hevc: bool = False, progress: Progress | None = None,
 ) -> PreparedPlaylist:
     from core.runner import TaskCancelledError
     from core.workflows.common.ffmpeg_runtime import matroska_output_args
@@ -350,8 +353,12 @@ def _prepare(
         filter_pids=frozenset(filtered))
     command = pass_command(ffmpeg, plan, work_dir, timestamp_args=matroska_output_args(ffmpeg, work_dir / "x.mkv"))
 
+    if progress is not None:
+        progress(READING, 0.0)
     try:
-        result = relay(reader_command(ffmpeg, clip), command, survey, cancelled=cancelled)
+        result = relay(reader_command(ffmpeg, clip), command, survey, cancelled=cancelled,
+                       on_progress=None if progress is None else
+                       (lambda delivered: progress(READING, delivered / max(1, clip.size_bytes))))
     except RelayCancelled as exc:
         raise TaskCancelledError() from exc
     except LpcmCheckError as exc:
@@ -373,6 +380,8 @@ def _prepare(
     if survey.encrypted_units or survey.sync_losses:
         raise PassCheckError(f"Clip {clip.m2ts.name} chiffré ou désynchronisé pendant la lecture ; {BASE_ONLY}.")
     check_cancel()
+    if progress is not None:
+        progress(CHECKS, None)
     # Conversion : le relevé binaire coexiste avec le texte ; majorant = lignes de longueur minimale.
     require_space(work_dir, (work_dir / "releve.crc").stat().st_size // CRC_LINE_MIN * CRC.itemsize + MARGIN_BYTES,
                   "relevé de la passe", cancelled=cancelled)
@@ -540,7 +549,9 @@ def _prepare(
             keep_enhancement_hevc=keep_enhancement_hevc,
             require_space=space, collect={track: oracle.feed for track, oracle in subtitles.items()},
             observers={track: _flac_observer(verifier) for track, verifier in verifiers.items()},
-            layers_only=layers_only)
+            layers_only=layers_only,
+            progress=None if progress is None else (
+                lambda fraction: progress(LAYERS if layers_only else ASSEMBLY, fraction)))
         for index in sorted(flac):
             spec = by_index[index]
             decoded = verifiers.pop(playlist_ranks[index] + 1).finish()

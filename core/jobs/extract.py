@@ -401,7 +401,8 @@ def start_extraction(info: FileInfo, targets: Sequence[tuple[ExtractionPlan, Pat
             source = prepare_bluray_extraction(info, [plan for plan, _output in targets], tools=tools, run=run,
                                                work_root=work_root, output_path=Path(targets[0][1]),
                                                cancelled=signals._cancel_event.is_set,
-                                               warn=lambda message: signals.progress.emit(f"WARN {message}"))
+                                               warn=lambda message: signals.progress.emit(f"WARN {message}"),
+                                               progress=signals.progress.emit)
             try:
                 done = [str(extract(info, plan, output, tools=tools, run=run, force=force, existing=existing,
                                     progress_args=progress_args, work_root=work_root,
@@ -454,14 +455,17 @@ def needs_single_pass(plan: ExtractionPlan) -> bool:
 def prepare_bluray_extraction(info: FileInfo, plans: Sequence[ExtractionPlan], *, tools: ExtractTools,
                               run: RunCommand, work_root: Path | None, output_path: Path,
                               cancelled: Callable[[], bool] | None = None,
-                              warn: Callable[[str], None] | None = None) -> BlurayExtractionSource | None:
+                              warn: Callable[[str], None] | None = None,
+                              progress: Callable[[str], None] | None = None) -> BlurayExtractionSource | None:
     """Prépare la lecture unique quand la demande touche le couple Dolby Vision d'une playlist (P7, BL, EL, RPU) ;
-    ``None`` sinon (pistes lues directement). Pistes audio / sous-titres de la demande retenues dans la même passe."""
+    ``None`` sinon (pistes lues directement). Pistes audio / sous-titres de la demande retenues dans la même passe.
+    ``progress`` : lignes de progression de la lecture unique (:mod:`core.bluray_p7.progress`)."""
     pair = getattr(info, "bluray_dolby_vision", None)
     if pair is None or not any(needs_single_pass(plan) for plan in plans):
         return None
     from core.bluray_p7.confirm import PassCheckError
     from core.bluray_p7.prepare import inspect_playlist, prepare_bluray_playlist
+    from core.bluray_p7.progress import throttled
     from core.runner import TaskCancelledError
     from core.workdir import create_process_work_dir
 
@@ -487,7 +491,8 @@ def prepare_bluray_extraction(info: FileInfo, plans: Sequence[ExtractionPlan], *
             raw_base=not light and any(plan.layer == "bl" for plan in plans),
             expected_signatures={index: entry.signature for index, entry in inventory.items()},
             ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe, dovi_tool=tools.dovi_tool, run=run, cancelled=cancelled,
-            warn=warn, keep_enhancement=keep_el, layers_only=light, keep_enhancement_hevc=keep_el_hevc)
+            warn=warn, keep_enhancement=keep_el, layers_only=light, keep_enhancement_hevc=keep_el_hevc,
+            progress=None if progress is None else throttled(progress))
         return BlurayExtractionSource(prepared, Path(info.path), owned,
                                       owned.path / "p7" / "enhancement.mkv" if keep_el else None)
     except TaskCancelledError:

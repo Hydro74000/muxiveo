@@ -12522,5 +12522,25 @@
   "{name} : vidéo Dolby Vision en avance de {ms} ms sur la lecture de la playlist ; encodage avec d'autres fichiers ou des calibrations non pris en charge. Remuxez d'abord la playlist, puis encodez le remux.": {
     "fra": "{name} : vidéo Dolby Vision en avance de {ms} ms sur la lecture de la playlist ; encodage avec d'autres fichiers ou des calibrations non pris en charge. Remuxez d'abord la playlist, puis encodez le remux.",
     "eng": "{name}: Dolby Vision video {ms} ms ahead of the playlist reading; encoding with other files or calibrations not supported. Remux the playlist first, then encode the remux."
+  },
+  "Blu-ray P7 — {phase}": {
+    "fra": "Blu-ray P7 — {phase}",
+    "eng": "Blu-ray P7 — {phase}"
+  },
+  "lecture du disque": {
+    "fra": "lecture du disque",
+    "eng": "reading the disc"
+  },
+  "contrôles de la lecture": {
+    "fra": "contrôles de la lecture",
+    "eng": "checking the read"
+  },
+  "assemblage P7": {
+    "fra": "assemblage P7",
+    "eng": "assembling P7"
+  },
+  "couches BL et EL": {
+    "fra": "couches BL et EL",
+    "eng": "BL and EL layers"
   }
 }
