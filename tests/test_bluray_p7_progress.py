@@ -1,6 +1,8 @@
 """Progression de la lecture unique Blu-ray P7 : format des lignes, limitation, raccord de la préparation."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from core.bluray_p7 import progress as bp
@@ -305,3 +307,36 @@ def test_relay_reports_the_survey_failure_before_a_failure_of_its_closing(tmp_pa
 
     with pytest.raises(ValueError, match="défaut à la fermeture"):
         relay(reader, passe, ClosingOnly(other, {}))
+
+
+def test_survey_of_a_video_pes_made_of_countless_tiny_nals_stays_within_bounded_memory(tmp_path):
+    """PES vidéo de 10 Mio fait de deux millions de NAL minuscules, relevé sous une limite d'espace d'adressage
+    (base + 384 Mio) : aucun objet n'est retenu NAL par NAL ; empreinte et taille égales à l'oracle séquentiel."""
+    import subprocess
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("RLIMIT_AS et /proc : Linux")
+    code = f"""
+import hashlib, resource, sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
+from pathlib import Path
+from core.bluray_p7.survey import StreamSurvey
+from tests import _bluray_ts as ts
+payload = b"\\0\\0\\1\\x26\\x01" * 2_000_000
+data = ts.join(ts.stream(0x1011, [ts.pes(payload, pts=0, stream_id=0xE0), ts.pes(b"\\0\\0\\1\\x26", pts=9000, stream_id=0xE0)]))
+expected = hashlib.sha1(b"\\0\\0\\0\\x02\\x26\\x01" * 2_000_000)
+size = int(next(line.split()[1] for line in open("/proc/self/status") if line.startswith("VmSize:"))) * 1024
+resource.setrlimit(resource.RLIMIT_AS, (size + (384 << 20), resource.RLIM_INFINITY))
+survey = StreamSurvey(Path({str(tmp_path)!r}), {{0x1011: "video"}})
+for at in range(0, len(data), 192 * 1365):
+    survey.feed(data[at:at + 192 * 1365])
+survey.close()
+records = survey.pids[0x1011].records()
+assert records["csize"].tolist()[0] == 6 * 2_000_000, records["csize"].tolist()
+expected.update(b"\\0\\0\\0\\x01\\x26")
+assert survey.pids[0x1011].digest() == expected.hexdigest()
+print("ok")
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0 and result.stdout.strip() == "ok", result.stderr[-2000:]

@@ -151,37 +151,53 @@ def libbluray_pts(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 #: Taille des blocs de la recherche des codes de début.
-_SCAN_BYTES = 4 * 1024 * 1024
-#: Octets de charge en attente de hachage, travail en cours compris (mémoire bornée).
+_SCAN_BYTES = 1024 * 1024
+#: Octets en attente de hachage, travail en cours et objets retenus compris (mémoire bornée).
 _HASH_QUEUE_BYTES = 64 * 1024 * 1024
+#: Lot de morceaux remis au fil des empreintes : au plus tant de morceaux ou d'octets (PES à NAL innombrables).
+_HASH_BATCH_PARTS = 2048
+_HASH_BATCH_BYTES = 4 * 1024 * 1024
+#: Au-delà de tant de morceaux, un lot est réuni en un seul tampon (copie) plutôt que retenu NAL par NAL.
+_HASH_JOIN_PARTS = 64
+#: Octets comptés pour chaque morceau retenu (vue mémoire, préfixe de longueur).
+_HASH_PART_OVERHEAD = 256
 
 
-def annexb_nal_spans(data: bytes | bytearray) -> list[tuple[int, int]]:
+def iter_annexb_nal_spans(data: bytes | bytearray) -> Iterator[tuple[int, int]]:
     """Bornes ``(début, fin)`` des NAL d'un flux annexe B, séparées aux codes de début, zéros de fin retirés, NAL vides
-    écartées. Codes de début cherchés par numpy (GIL libéré : le relais et la passe avancent pendant ce temps) ;
-    deux codes ``00 00 01`` ne se chevauchent jamais, la recherche vectorielle trouve donc ceux de ``bytes.find``."""
+    écartées, produites au fil du balayage. Codes de début cherchés par numpy, par blocs (GIL libéré, mémoire de
+    travail bornée quel que soit le PES) ; deux codes ``00 00 01`` ne se chevauchent jamais, la recherche vectorielle
+    trouve donc ceux de ``bytes.find``."""
     array = np.frombuffer(data, dtype=np.uint8)
-    starts: list[int] = []
-    # Par blocs : la mémoire de travail reste bornée quel que soit le PES (octets 0x01 en masse compris).
+    previous = -1
+
+    def span(start: int, end: int) -> tuple[int, int] | None:
+        while end > start and data[end - 1] == 0:
+            end -= 1
+        return (start, end) if end > start else None
+
     for offset in range(0, max(0, array.size - 2), _SCAN_BYTES):
         part = array[offset:offset + _SCAN_BYTES + 2]
         candidates = np.flatnonzero(part[2:] == 1)
-        if candidates.size:
-            candidates = candidates[(part[candidates] == 0) & (part[candidates + 1] == 0)]
-            starts += (candidates + (offset + 3)).tolist()
-    spans = []
-    for rank, start in enumerate(starts):
-        end = starts[rank + 1] - 3 if rank + 1 < len(starts) else len(data)
-        while end > start and data[end - 1] == 0:
-            end -= 1
-        if end > start:
-            spans.append((start, end))
-    return spans
+        if not candidates.size:
+            continue
+        candidates = candidates[(part[candidates] == 0) & (part[candidates + 1] == 0)]
+        for start in (candidates + (offset + 3)).tolist():
+            if previous >= 0 and (found := span(previous, start - 3)) is not None:
+                yield found
+            previous = start
+    if previous >= 0 and (found := span(previous, len(data))) is not None:
+        yield found
+
+
+def annexb_nal_spans(data: bytes | bytearray) -> list[tuple[int, int]]:
+    """Liste des bornes de :func:`iter_annexb_nal_spans`."""
+    return list(iter_annexb_nal_spans(data))
 
 
 def annexb_nals(data: bytes) -> Iterator[bytes]:
     """NAL d'un flux annexe B, séparées aux codes de début, zéros de fin retirés."""
-    for start, end in annexb_nal_spans(data):
+    for start, end in iter_annexb_nal_spans(data):
         yield data[start:end]
 
 
@@ -601,10 +617,17 @@ class StreamSurvey:
             csize = 0
             view = memoryview(payload)  # NAL hachées sans copie
             parts: list[bytes | memoryview] = []
-            for start, end in annexb_nal_spans(payload):
+            size = 0
+            for start, end in iter_annexb_nal_spans(payload):
                 parts += ((end - start).to_bytes(4, "big"), view[start:end])
-                csize += 4 + end - start
-            self._hasher.submit(digest, tuple(parts), len(payload))
+                size += 4 + end - start
+                if len(parts) >= _HASH_BATCH_PARTS or size >= _HASH_BATCH_BYTES:
+                    self._submit_parts(digest, parts, size)
+                    csize += size
+                    parts, size = [], 0
+            if parts:
+                self._submit_parts(digest, parts, size)
+                csize += size
         else:
             self._hasher.submit(digest, (payload,), len(payload))
         units, samples, rate = 0, 0, 0
@@ -638,6 +661,15 @@ class StreamSurvey:
         survey.count += 1
         if len(survey._pending) >= 4096:
             self._flush(survey)
+
+    def _submit_parts(self, digest: Any, parts: list[bytes | memoryview], size: int) -> None:
+        """Remet un lot au fil des empreintes : quelques NAL retenues par vues (sans copie), un lot de nombreuses
+        petites NAL réuni en un tampon (objets retenus bornés) ; le budget de la file compte ce qui est retenu."""
+        if len(parts) > _HASH_JOIN_PARTS:
+            joined = b"".join(parts)
+            self._hasher.submit(digest, (joined,), len(joined))
+        else:
+            self._hasher.submit(digest, tuple(parts), size + _HASH_PART_OVERHEAD * len(parts))
 
     @staticmethod
     def _flush(survey: PidSurvey) -> None:
