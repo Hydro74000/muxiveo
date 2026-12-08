@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import queue
 from pathlib import Path
 import struct
-from typing import Any, BinaryIO, Iterable, Iterator
+import threading
+from typing import Any, BinaryIO, Callable, Iterable, Iterator
 import zlib
 
 import numpy as np
@@ -41,7 +43,6 @@ PUSI = np.dtype([("spn", "<u8"), ("pid", "<u2"), ("pts", "<i8"), ("flags", "<u1"
 PUSI_SKIPPED = 1
 #: Instant que libbluray lirait au-delà du paquet (en-tête PES coupé) : neutralisation non vérifiable.
 PUSI_INDETERMINATE = 2
-_COLUMNS = np.arange(M2TS_PACKET, dtype=np.int16)
 _VALID_STREAM_IDS = frozenset({0xBD, 0xBE, 0xBF, 0xFD, *range(0xC0, 0xF0)})
 
 
@@ -149,18 +150,31 @@ def libbluray_pts(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return pts, flags.astype(np.uint8)
 
 
-def annexb_nals(data: bytes) -> Iterator[bytes]:
-    """NAL d'un flux annexe B, séparées aux codes de début, zéros de fin retirés."""
-    starts = []
-    index = data.find(b"\0\0\1")
-    while index >= 0:
-        starts.append(index + 3)
-        index = data.find(b"\0\0\1", index + 3)
+def annexb_nal_spans(data: bytes) -> list[tuple[int, int]]:
+    """Bornes ``(début, fin)`` des NAL d'un flux annexe B, séparées aux codes de début, zéros de fin retirés, NAL vides
+    écartées. Codes de début cherchés par numpy (GIL libéré : le relais et la passe avancent pendant ce temps) ;
+    deux codes ``00 00 01`` ne se chevauchent jamais, la recherche vectorielle trouve donc ceux de ``bytes.find``."""
+    array = np.frombuffer(data, dtype=np.uint8)
+    if array.size < 3:
+        return []
+    candidates = np.flatnonzero(array[2:] == 1)
+    if candidates.size:
+        candidates = candidates[(array[candidates] == 0) & (array[candidates + 1] == 0)]
+    starts = (candidates + 3).tolist()
+    spans = []
     for rank, start in enumerate(starts):
         end = starts[rank + 1] - 3 if rank + 1 < len(starts) else len(data)
-        nal = data[start:end].rstrip(b"\0")
-        if nal:
-            yield nal
+        while end > start and data[end - 1] == 0:
+            end -= 1
+        if end > start:
+            spans.append((start, end))
+    return spans
+
+
+def annexb_nals(data: bytes) -> Iterator[bytes]:
+    """NAL d'un flux annexe B, séparées aux codes de début, zéros de fin retirés."""
+    for start, end in annexb_nal_spans(data):
+        yield data[start:end]
 
 
 def stream_digest() -> Any:
@@ -174,6 +188,53 @@ def update_nal_digest(digest: Any, nal: bytes) -> None:
     """Représentation commune des NAL : longueur sur 4 octets puis NAL (comme un MKV à préfixes de 4)."""
     digest.update(len(nal).to_bytes(4, "big"))
     digest.update(nal)
+
+
+class _Hasher:
+    """Fil des empreintes : SHA-1 libère le GIL, le relevé découpe les PES suivants pendant le hachage (un quart de son
+    temps sur un film). Une seule file : chaque empreinte reçoit ses morceaux dans l'ordre. Démarré au premier
+    morceau, arrêté par :meth:`stop` ; une erreur de hachage est rendue au morceau suivant ou à l'arrêt."""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[tuple[Any, tuple] | None] = queue.Queue(maxsize=64)
+        self._thread: threading.Thread | None = None
+        self._failure: BaseException | None = None
+
+    def submit(self, digest: Any, parts: tuple) -> None:
+        if self._failure is not None:
+            raise self._failure
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="bluray-survey-digest", daemon=True)
+            self._thread.start()
+        self._queue.put((digest, parts))
+
+    def _run(self) -> None:
+        while (item := self._queue.get()) is not None:
+            try:
+                if self._failure is None:
+                    digest, parts = item
+                    for part in parts:
+                        digest.update(part)
+            except BaseException as exc:  # noqa: BLE001 — rendue au fil du relevé
+                self._failure = exc
+            finally:
+                self._queue.task_done()
+        self._queue.task_done()
+
+    def drain(self) -> None:
+        """Attend que tous les morceaux remis soient hachés (lecture d'une empreinte)."""
+        if self._thread is not None:
+            self._queue.join()
+        if self._failure is not None:
+            raise self._failure
+
+    def stop(self) -> None:
+        if self._thread is not None:
+            self._queue.put(None)
+            self._thread.join()
+            self._thread = None
+        if self._failure is not None:
+            raise self._failure
 
 
 class DiskArray:
@@ -262,6 +323,8 @@ class PidSurvey:
     _payloads: BinaryIO | None = None
     _units: BinaryIO | None = None
     _split: dict[int, SplitState] = field(default_factory=dict)
+    #: Attente des morceaux encore à hacher (fil des empreintes du relevé).
+    _drain: Callable[[], None] | None = None
 
     @property
     def video(self) -> bool:
@@ -276,6 +339,8 @@ class PidSurvey:
         return DiskArray(self.records_path, RECORD)
 
     def digest(self, group: int = 0) -> str:
+        if self._drain is not None:
+            self._drain()
         found = self.digests.get(group)
         return found.hexdigest() if found is not None else stream_digest().hexdigest()
 
@@ -293,6 +358,23 @@ def _close(handle: BinaryIO | None) -> BaseException | None:
     except OSError as exc:
         return exc
     return None
+
+
+def _payload_bytes(header: np.ndarray, offset: np.ndarray) -> bytes:
+    """Charges des paquets bout à bout : colonnes 8 et suivantes par tranches contiguës, seuls les paquets à champ
+    d'adaptation (rares : début de PES, bourrage) découpés à leur propre décalage. Corps rendu contigu d'abord : sur
+    une tranche non contiguë, ``tobytes`` de numpy < 2 copie octet par octet (dix fois plus lent)."""
+    body = np.ascontiguousarray(header[:, 8:])
+    special = np.flatnonzero(offset != 8).tolist()
+    if not special:
+        return body.tobytes()
+    pieces, previous = [], 0
+    for row in special:
+        pieces.append(body[previous:row].tobytes())
+        pieces.append(header[row, int(offset[row]):].tobytes())
+        previous = row + 1
+    pieces.append(body[previous:].tobytes())
+    return b"".join(pieces)
 
 
 class StreamSurvey:
@@ -321,6 +403,9 @@ class StreamSurvey:
             pid: PidSurvey(pid, work_dir / f"survey-{pid:04x}.bin", kind, pid in keep)
             for pid, kind in pids.items()
         }
+        self._hasher = _Hasher()
+        for survey in self.pids.values():
+            survey._drain = self._hasher.drain
         self._pid_array = np.array(sorted(pids), dtype=np.int32)
         self._filter_array = np.array(sorted(filter_pids), dtype=np.int32)
         self.pusi_path = work_dir / "pusi.bin"
@@ -332,18 +417,18 @@ class StreamSurvey:
         self.null_count = 0
         self._nulls: BinaryIO | None = None
         self.head = b""
-        self._tail: list[bytes] = []
+        self._tail: list[bytes | bytearray] = []
         self._closed = False
 
     # -- alimentation -------------------------------------------------------------------------------------
-    def feed(self, raw: bytes) -> None:
+    def feed(self, raw: bytes | bytearray) -> None:
         if len(raw) % M2TS_PACKET:
             raise ValueError("fenêtre non alignée sur les paquets")
         count = len(raw) // M2TS_PACKET
         if not count:
             return
         if not self.head:
-            self.head = raw[:WINDOW]
+            self.head = bytes(raw[:WINDOW])
         self._tail.append(raw)
         while sum(len(part) for part in self._tail) - len(self._tail[0]) >= WINDOW:
             self._tail.pop(0)
@@ -413,7 +498,7 @@ class StreamSurvey:
         rows, header, offset = kept_rows, header[keep], offset[keep]
         if not rows.size:
             return
-        payload = header[_COLUMNS[None, :] >= offset[:, None]].tobytes()
+        payload = _payload_bytes(header, offset)
         lengths = (M2TS_PACKET - offset).astype(np.int64)
         starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
         unit_start = (header[:, 5] & 0x40) != 0
@@ -469,11 +554,14 @@ class StreamSurvey:
         csize = len(payload)
         if survey.video:
             csize = 0
-            for nal in annexb_nals(payload):
-                update_nal_digest(digest, nal)
-                csize += 4 + len(nal)
+            view = memoryview(payload)  # NAL hachées sans copie
+            parts: list[bytes | memoryview] = []
+            for start, end in annexb_nal_spans(payload):
+                parts += ((end - start).to_bytes(4, "big"), view[start:end])
+                csize += 4 + end - start
+            self._hasher.submit(digest, tuple(parts))
         else:
-            digest.update(payload)
+            self._hasher.submit(digest, (payload,))
         units, samples, rate = 0, 0, 0
         codec = self.codecs.get(survey.pid, {}).get(group)
         if survey.kind == "audio" and codec and not defect:
@@ -531,6 +619,10 @@ class StreamSurvey:
                 failure = _close(handle) or failure
         failure = _close(self._pusi) or failure
         failure = _close(self._nulls) or failure
+        try:
+            self._hasher.stop()
+        except BaseException as exc:  # noqa: BLE001
+            failure = failure or exc
         if failure is not None:
             raise failure
 

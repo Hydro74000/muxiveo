@@ -1,6 +1,8 @@
 """Progression de la lecture unique Blu-ray P7 : format des lignes, limitation, raccord de la préparation."""
 from __future__ import annotations
 
+import pytest
+
 from core.bluray_p7 import progress as bp
 
 
@@ -64,3 +66,108 @@ def test_log_prefilter_keeps_every_line_a_diagnostic_pattern_retains():
     diagnostics.finish()
     kinds = {kind for kind, _key in diagnostics.counts}
     assert {"correction", "continuity", "transport", "muxer", "error"} <= kinds
+
+
+def _reference_nals(data: bytes) -> list[bytes]:
+    """Découpage d'origine (``bytes.find`` séquentiel), oracle du découpage vectoriel."""
+    starts, index = [], data.find(b"\0\0\1")
+    while index >= 0:
+        starts.append(index + 3)
+        index = data.find(b"\0\0\1", index + 3)
+    nals = []
+    for rank, start in enumerate(starts):
+        end = starts[rank + 1] - 3 if rank + 1 < len(starts) else len(data)
+        nal = data[start:end].rstrip(b"\0")
+        if nal:
+            nals.append(nal)
+    return nals
+
+
+def test_vectorised_nal_split_matches_the_sequential_start_code_search():
+    import random
+
+    from core.bluray_p7.survey import annexb_nal_spans, annexb_nals
+
+    rng = random.Random(3)
+    cases = [b"", b"\0", b"\0\0\1", b"\0\0\0\1", b"\0\0\1\0\0\1", b"\0\0\1\x40\0\0\0", b"xx\0\0\1\x26\x01\0\0\1",
+             b"\0\0\0\1\x40\x01\0\0\1\0\0\0\1\x42"]
+    alphabet = b"\0\0\0\0\1\1\x40\x26\xff"
+    cases += [bytes(rng.choice(alphabet) for _ in range(rng.randrange(1, 400))) for _ in range(2000)]
+    for data in cases:
+        assert list(annexb_nals(data)) == _reference_nals(data), data
+        assert [data[a:b] for a, b in annexb_nal_spans(bytearray(data))] == _reference_nals(data), data
+
+
+def test_payload_bytes_match_the_column_mask_for_every_adaptation_layout():
+    import numpy as np
+
+    from core.bluray_p7.survey import M2TS_PACKET, _payload_bytes
+
+    rng = np.random.default_rng(5)
+    columns = np.arange(M2TS_PACKET)
+    for rows in (1, 2, 7, 64):
+        for special in (0.0, 0.1, 1.0):
+            packets = rng.integers(0, 256, size=(rows, M2TS_PACKET), dtype=np.uint8)
+            offset = np.where(rng.random(rows) < special, rng.integers(9, M2TS_PACKET, rows), 8).astype(np.int16)
+            for header in (packets, np.asfortranarray(packets)):  # contigu ou non
+                expected = header[columns[None, :] >= offset[:, None]].tobytes()
+                assert _payload_bytes(header, offset) == expected
+
+
+def test_relay_delivers_every_byte_of_a_slow_irregular_reader_across_windows(tmp_path):
+    """Support lent (disque dur, SATA) : le lecteur livre des morceaux irréguliers ; chaque fenêtre est complétée
+    avant d'être transmise, la queue hors paquet entier passe à la passe et reste hors du relevé."""
+    import sys
+
+    from core.bluray_p7.relay import relay
+    from core.bluray_p7.survey import WINDOW, StreamSurvey
+
+    source, received = tmp_path / "clip.bin", tmp_path / "received.bin"
+    data = bytes(range(256)) * ((2 * WINDOW + WINDOW // 2) // 256) + b"tail!"
+    source.write_bytes(data)
+    reader = [sys.executable, "-c",
+              "import random, sys, time\n"
+              f"data = open({str(source)!r}, 'rb').read(); out = sys.stdout.buffer; rng = random.Random(1); at = 0\n"
+              "while at < len(data):\n"
+              "    size = rng.choice((1, 191, 4096, 65536, 1048576)); out.write(data[at:at + size]); out.flush()\n"
+              "    at += size\n"
+              "    if rng.random() < 0.02: time.sleep(0.005)\n"]
+    passe = [sys.executable, "-c", f"import sys; open({str(received)!r}, 'wb').write(sys.stdin.buffer.read())"]
+    survey = StreamSurvey(tmp_path, {})
+    result = relay(reader, passe, survey)
+    assert (result.delivered_bytes, result.reader_code, result.pass_code) == (len(data), 0, 0)
+    assert received.read_bytes() == data
+    assert survey.delivered_bytes == len(data) - len(data) % 192
+
+
+def test_survey_digests_wait_for_the_digest_thread_and_its_failures_surface(tmp_path, monkeypatch):
+    """Empreintes calculées par un fil dédié : lues avant la fermeture, elles attendent le hachage ; une erreur de
+    hachage est rendue au relevé (morceau suivant ou fermeture), jamais perdue."""
+    import contextlib
+    import hashlib
+
+    from core.bluray_p7 import survey as sv
+    from tests import _bluray_ts as ts
+
+    payloads = [bytes([k]) * 3000 for k in range(40)]
+    data = ts.join(ts.stream(0x1100, [ts.pes(p, pts=9000 * k) for k, p in enumerate(payloads)]))
+    survey = sv.StreamSurvey(tmp_path, {0x1100: "audio"})
+    survey.feed(data)
+    assert survey.pids[0x1100].digest() == hashlib.sha1(b"".join(payloads[:-1])).hexdigest()  # dernier PES ouvert
+    survey.close()
+    assert survey.pids[0x1100].digest() == hashlib.sha1(b"".join(payloads)).hexdigest()
+
+    class Broken:
+        def update(self, _data):
+            raise OSError("hachage impossible")
+
+    monkeypatch.setattr(sv, "stream_digest", Broken)
+    other = tmp_path / "broken"
+    other.mkdir()
+    failing = sv.StreamSurvey(other, {0x1100: "audio"})
+    with pytest.raises(OSError, match="hachage impossible"):
+        failing.feed(data)
+        failing.close()
+    with contextlib.suppress(OSError):
+        failing.close()  # fermeture après l'erreur : le fil des empreintes est arrêté
+    assert failing._hasher._thread is None

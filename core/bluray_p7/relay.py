@@ -21,6 +21,11 @@ from core.bluray_p7.clip import EligibleClip
 from core.bluray_p7.survey import WINDOW, StreamSurvey
 from core.subprocess_utils import kill_process_tree, subprocess_windows_no_window_kwargs
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
 #: Taille des paquets du lecteur ``-f data`` (octets) : découpe seulement, sans effet sur les octets livrés.
 READER_PACKET_BYTES = 64 * 1024
 #: Exemples gardés par clé (le décompte, lui, est exact : verdict calculé sur tout le journal).
@@ -269,7 +274,24 @@ class RelayResult:
     pass_left_early: bool = False
 
 
-def _write_all(stream: Any, data: bytes) -> None:
+#: Capacité demandée aux pipes lecteur → relais → passe (Linux ; plafond système ``fs/pipe-max-size``, 1 Mio par
+#: défaut). Avec 64 Kio, chaque écriture vers la passe rend la main au système puis attend le GIL, tenu par le relevé :
+#: ces reprises répétées ralentissaient la lecture d'un quart.
+PIPE_BYTES = 1 << 20
+
+
+def _widen_pipe(stream: Any) -> None:
+    """Agrandit le pipe (Linux) ; ailleurs, ou refus du système, capacité par défaut conservée."""
+    setsize = getattr(fcntl, "F_SETPIPE_SZ", None) if fcntl is not None else None
+    if setsize is None:
+        return
+    try:
+        fcntl.fcntl(stream.fileno(), setsize, PIPE_BYTES)
+    except (OSError, ValueError):
+        pass
+
+
+def _write_all(stream: Any, data: bytes | bytearray) -> None:
     """Écriture complète sur un pipe non tamponné (une écriture brute peut être partielle)."""
     view = memoryview(data)
     while view:
@@ -277,11 +299,6 @@ def _write_all(stream: Any, data: bytes) -> None:
         if written is None:
             raise BrokenPipeError("pipe de la passe fermé")
         view = view[written:]
-
-
-def _read(stream: Any, size: int) -> bytes:
-    read1 = getattr(stream, "read1", None)
-    return read1(size) if read1 is not None else stream.read(size)
 
 
 def relay(
@@ -305,8 +322,10 @@ def relay(
         close_process(reader)
         raise
     assert reader.stdout is not None and passe.stdin is not None
+    _widen_pipe(reader.stdout)
+    _widen_pipe(passe.stdin)
     drains = [drain_stderr(reader, reader_diag), drain_stderr(passe, pass_diag)]
-    windows: queue.Queue[bytes | None] = queue.Queue(maxsize=8)
+    windows: queue.Queue[bytearray | None] = queue.Queue(maxsize=8)
     failure: list[BaseException] = []
     stop = threading.Event()
 
@@ -345,29 +364,33 @@ def relay(
 
     watcher = threading.Thread(target=watch, name="bluray-relay-watch", daemon=True)
     watcher.start()
+    source: Any = reader.stdout  # BufferedReader : ``readinto`` sans tampon intermédiaire pour les grandes lectures
     delivered = 0
-    pending = bytearray()
     left_early = False
     try:
         while not stop.is_set():
-            chunk = _read(reader.stdout, 4 * 1024 * 1024)
-            if not chunk:
-                break
-            pending += chunk
-            while len(pending) >= WINDOW and not stop.is_set():
-                window = bytes(pending[:WINDOW])
-                del pending[:WINDOW]
+            # Chaque fenêtre est lue directement dans son propre tampon (aucune copie intermédiaire) ; le relevé la
+            # garde telle quelle, elle n'est plus jamais modifiée.
+            window = bytearray(WINDOW)
+            view = memoryview(window)
+            filled = 0
+            while filled < WINDOW and (count := source.readinto(view[filled:])):
+                filled += count
+            view.release()
+            if filled == WINDOW:
                 _write_all(passe.stdin, window)
                 windows.put(window)
-                delivered += len(window)
+                delivered += WINDOW
                 if on_progress is not None:
                     on_progress(delivered)
-        if pending and not stop.is_set():
-            # Fin du clip : une queue hors paquet entier est transmise telle quelle (le compte d'octets la refuse).
-            window = bytes(pending)
-            _write_all(passe.stdin, window)
-            windows.put(window[:len(window) - len(window) % 192])
-            delivered += len(window)
+                continue
+            if filled and not stop.is_set():
+                # Fin du clip : une queue hors paquet entier est transmise telle quelle (le compte d'octets la refuse).
+                del window[filled:]
+                _write_all(passe.stdin, window)
+                windows.put(window[:filled - filled % 192])
+                delivered += filled
+            break
     except BrokenPipeError:
         # Passe sortie avant la fin : le lecteur, dont plus personne ne vide la sortie, est arrêté.
         left_early = True
