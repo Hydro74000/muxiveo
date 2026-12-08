@@ -249,8 +249,9 @@ class _Hasher:
             if self._discard:
                 return
             if self._thread is None:
-                self._thread = threading.Thread(target=self._run, name="bluray-survey-digest", daemon=True)
-                self._thread.start()
+                thread = threading.Thread(target=self._run, name="bluray-survey-digest", daemon=True)
+                thread.start()  # refus du système : rien n'est retenu, l'erreur remonte telle quelle
+                self._thread = thread
             self._items.append((digest, parts, size))
             self._queued += size
             self._condition.notify_all()

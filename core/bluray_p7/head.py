@@ -157,6 +157,7 @@ def probe_head(
     found: dict[int, tuple[int, int]] = {}
     margin_from: tuple[int, int] | None = None
     assert reader.stdout is not None
+    primary: BaseException | None = None
     try:
         with head.open("wb") as target:
             pending = bytearray()
@@ -189,6 +190,9 @@ def probe_head(
                 tail = bytes(pending[:len(pending) - len(pending) % M2TS_PACKET])
                 target.write(tail)
                 delivered += len(tail)
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
         stop.set()
         kill_process_tree(reader)
@@ -196,8 +200,13 @@ def probe_head(
         watcher.join()
         drain.join()
         close_process(reader)
-        survey.close()
-        shutil.rmtree(survey_dir, ignore_errors=True)
+        try:
+            survey.close()
+        except BaseException:
+            if primary is None:  # sinon l'erreur de la lecture, première en date, reste celle rendue
+                raise
+        finally:
+            shutil.rmtree(survey_dir, ignore_errors=True)
     if cancelled is not None and cancelled():
         head.unlink(missing_ok=True)
         raise TaskCancelledError()

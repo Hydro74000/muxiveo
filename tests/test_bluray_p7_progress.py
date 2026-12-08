@@ -472,3 +472,42 @@ def test_propagated_digest_failure_never_attaches_the_caller_frames_to_the_store
     assert watched[0]() is None and hasher._failure.__traceback__ is None
     with pytest.raises(OSError, match="hachage impossible"):
         hasher.stop()
+
+
+def test_digest_thread_refused_by_the_system_leaves_nothing_to_join(monkeypatch):
+    import threading
+
+    from core.bluray_p7 import survey as sv
+
+    class Refused(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(sv.threading, "Thread", Refused)
+    hasher = sv._Hasher(threading.Event())
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        hasher.submit(object(), (b"x",), 1)
+    hasher.stop()  # rien à joindre, aucune erreur de fermeture
+
+
+def test_head_probe_reports_its_read_failure_before_a_failure_of_closing_the_survey(tmp_path, monkeypatch):
+    import sys
+
+    from core.bluray_p7 import head as head_module
+    from core.bluray_p7.survey import WINDOW, StreamSurvey
+
+    class Failing(StreamSurvey):
+        def feed(self, raw):
+            raise ValueError("défaut de lecture")
+
+        def close(self):
+            super().close()
+            raise ValueError("défaut à la fermeture")
+
+    monkeypatch.setattr(head_module, "StreamSurvey", Failing)
+    monkeypatch.setattr(head_module, "reader_command",
+                        lambda *_a, **_k: [sys.executable, "-c", f"import sys; sys.stdout.buffer.write(bytes({2 * WINDOW}))"])
+    with pytest.raises(ValueError, match="défaut de lecture"):
+        head_module.probe_head(None, tmp_path, ffmpeg="ffmpeg", ffprobe="ffprobe",
+                               needed={0: {"codec_type": "video", "codec_name": "hevc", "id": "0x1011"}},
+                               cancelled=None)
