@@ -330,6 +330,7 @@ def relay(
 
     def halt() -> None:
         stop.set()
+        survey.abandon()  # hachage en attente écarté, soumission bloquée réveillée
         kill_process_tree(reader, timeout=0.2)
         kill_process_tree(passe, timeout=0.2)
 
@@ -410,8 +411,6 @@ def relay(
             left_early = True
         reader_code = reader.wait()
         pass_code = passe.wait()
-        finished.set()
-        watcher.join()
         scanner.join()
         for thread in drains:
             thread.join()
@@ -419,9 +418,11 @@ def relay(
         pass_diag.finish()
         close_process(reader)
         close_process(passe)
-        if stop.is_set():
-            survey.abandon()
-        survey.close()
+        try:
+            survey.close()  # surveillance encore active : une annulation écarte le hachage restant
+        finally:
+            finished.set()
+            watcher.join()
     if failure:
         raise failure[0]
     if cancelled is not None and cancelled():

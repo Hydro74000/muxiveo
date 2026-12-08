@@ -233,3 +233,45 @@ def test_relay_stops_at_once_when_a_digest_fails_even_if_the_reader_goes_silent(
     with pytest.raises(OSError, match="hachage impossible"):
         relay(reader, passe, sv.StreamSurvey(tmp_path, {0x1100: "audio"}))
     assert time.monotonic() - start < 20
+
+
+def test_cancellation_drops_pending_hashing_at_once(tmp_path, monkeypatch):
+    """File d'empreintes pleine et hachage lent : à l'annulation, seul le morceau en cours finit, rien d'autre."""
+    import sys
+    import threading
+    import time
+
+    from core.bluray_p7 import survey as sv
+    from core.bluray_p7.relay import RelayCancelled, relay
+    from tests import _bluray_ts as ts
+
+    hashed, lock = [0], threading.Lock()
+
+    class Slow:
+        def update(self, _data):
+            time.sleep(0.05)
+            with lock:
+                hashed[0] += 1
+
+        def hexdigest(self):
+            return ""
+
+    monkeypatch.setattr(sv, "stream_digest", Slow)
+    monkeypatch.setattr(sv, "_HASH_QUEUE_BYTES", 20_000)
+    data = ts.join(ts.stream(0x1100, [ts.pes(bytes(3000), pts=9000 * k) for k in range(4000)]))
+    source = tmp_path / "clip.bin"
+    source.write_bytes(data)
+    reader = [sys.executable, "-c", f"import sys, time; sys.stdout.buffer.write(open({str(source)!r}, 'rb').read()); "
+              "sys.stdout.flush(); time.sleep(60)"]
+    passe = [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"]
+    at_cancel: list[int] = []
+
+    def cancelled() -> bool:
+        with lock:
+            if hashed[0] >= 5 and not at_cancel:
+                at_cancel.append(hashed[0])
+        return bool(at_cancel)
+
+    with pytest.raises(RelayCancelled):
+        relay(reader, passe, sv.StreamSurvey(tmp_path, {0x1100: "audio"}), cancelled=cancelled)
+    assert hashed[0] - at_cancel[0] <= 1
