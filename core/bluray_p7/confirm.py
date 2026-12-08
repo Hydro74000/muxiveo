@@ -9,15 +9,14 @@ forte). Tous les relevés sont lus par fenêtres depuis le disque : mémoire bor
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import hashlib
 from pathlib import Path
 import re
-from typing import BinaryIO, Callable, Iterable, Iterator
+from typing import Any, BinaryIO, Callable, Iterable, Iterator
 
 import numpy as np
 
 from core.bluray_p7.audio_frames import rescale
-from core.bluray_p7.survey import MALFORMED, RECORD, DiskArray, iter_units, update_nal_digest
+from core.bluray_p7.survey import MALFORMED, RECORD, DiskArray, iter_units, stream_digest, update_nal_digest
 
 CRC = np.dtype([("dts", "<i8"), ("pts", "<i8"), ("duration", "<i8"), ("size", "<u4"), ("adler", "<u4"),
                 ("flags", "<u2")])
@@ -582,7 +581,7 @@ class WrittenTrack:
     label: str = ""
     count: int = 0
     first_timestamp_ns: int | None = None
-    digest: "hashlib.blake2b" = field(default_factory=lambda: hashlib.blake2b(digest_size=32))
+    digest: Any = field(default_factory=stream_digest)
     error: str | None = None
 
     def add(self, timestamp_ns: int, duration_ns: int | None, payload: bytes) -> None:

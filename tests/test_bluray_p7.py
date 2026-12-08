@@ -189,8 +189,8 @@ def test_survey_splits_shared_pid_digests_by_extension_and_finds_each_stream(tmp
     truehd, ac3 = b"T" * 300, b"A" * 200
     data = ts.join(ts.stream(0x1100, [ts.pes(ac3, pts=90, extension=0x76), ts.pes(truehd, pts=180, extension=0x72)]))
     survey = _survey(tmp_path, data, {0x1100: "audio"}, groups={0x1100: {0x72: 0, 0x76: 1}})
-    assert survey.pids[0x1100].digest(0) == hashlib.blake2b(truehd, digest_size=32).hexdigest()
-    assert survey.pids[0x1100].digest(1) == hashlib.blake2b(ac3, digest_size=32).hexdigest()
+    assert survey.pids[0x1100].digest(0) == hashlib.sha1(truehd).hexdigest()
+    assert survey.pids[0x1100].digest(1) == hashlib.sha1(ac3).hexdigest()
     assert survey.pids[0x1100].firsts[0][1] == 180 and survey.pids[0x1100].firsts[1][1] == 90
     assert parse_pes_header(ts.pes(b"x", pts=5, extension=0x76))[3] == 0x76
 
@@ -392,7 +392,7 @@ def test_audio_gaps_and_pgs_units():
 def test_written_check_compares_each_block_with_its_unit():
     spec = confirm.StreamSpec(0, 0x1100, 0, "audio")
     packets = _crc([(0, 0, 0, b"a"), (900, 0, 0, b"bc")])
-    digest = hashlib.blake2b(b"abc", digest_size=32).hexdigest()
+    digest = hashlib.sha1(b"abc").hexdigest()
 
     def write(blocks, **kwargs) -> confirm.WrittenTrack:
         written = confirm.WrittenTrack(False, expected=confirm.ExpectedUnits.from_packets(packets, **kwargs))
@@ -1230,7 +1230,7 @@ def test_truehd_kept_alone_on_a_shared_pid_never_mixes_its_ac3_companion(tmp_pat
         folder = tmp_path / label
         folder.mkdir()
         survey = _survey(folder, data, {0x1100: "audio"}, groups=pid_groups(groups, pids))
-        assert survey.pids[0x1100].digest(0) == hashlib.blake2b(truehd, digest_size=32).hexdigest(), label
+        assert survey.pids[0x1100].digest(0) == hashlib.sha1(truehd).hexdigest(), label
 
 
 def test_ig_pes_exactly_at_out_unmasks_the_pg_behind_it(tmp_path):

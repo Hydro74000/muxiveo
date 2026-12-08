@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import io
 import queue
 import re
 import subprocess
@@ -20,6 +21,8 @@ from core.bluray_p7.clip import EligibleClip
 from core.bluray_p7.survey import WINDOW, StreamSurvey
 from core.subprocess_utils import kill_process_tree, subprocess_windows_no_window_kwargs
 
+#: Taille des paquets du lecteur ``-f data`` (octets) : découpe seulement, sans effet sur les octets livrés.
+READER_PACKET_BYTES = 64 * 1024
 #: Exemples gardés par clé (le décompte, lui, est exact : verdict calculé sur tout le journal).
 _EXAMPLES = 3
 #: Préfixe FFmpeg ``[contexte @ 0xadresse] [niveau] message`` (``-loglevel level+…``).
@@ -43,6 +46,22 @@ _OUTPUT_STREAM = re.compile(r"(?:output stream|stream) #?(\d+):(\d+)", re.IGNORE
 _INPUT_STREAM = re.compile(r"Stream #0:(\d+)\[0x([0-9a-f]+)\](?:\([^)]*\))?(?:, \d+, \d+/\d+)?: \w+: (\w+)")
 #: Contexte d'un flux de sortie de fftools (``vost#0:1/copy``, ``aost#…``, ``sost#…``) : sortie et flux nommés.
 _OUTPUT_CONTEXT = re.compile(r"^[avsdt]?ost#(\d+):(\d+)")
+#: Tri préalable (texte en minuscules) : toute ligne retenue par un motif ci-dessus contient l'un de ces mots ; les
+#: autres (l'essentiel du journal ``debug`` : centaines de milliers de lignes par film) ne coûtent qu'une recherche
+#: de sous-chaînes, vingt fois moins qu'une expression régulière.
+_KEYWORDS = (
+    "continuity", "stream #0:", "[error]", "[fatal]", "pes packet size mismatch", "corrupt", "tei flag",
+    "transport error", "invalid data found", "monoton", "application provided invalid", "dropping", "discarding",
+    "too many packets buffered", "timestamps are unset", "did not produce proper pts", "failed to parse pgs",
+)
+
+
+def _relevant(line: str) -> bool:
+    lowered = line.lower()
+    for keyword in _KEYWORDS:
+        if keyword in lowered:
+            return True
+    return False
 
 
 @dataclass
@@ -73,6 +92,8 @@ class Diagnostics:
     def consume(self, line: str) -> None:
         self.lines += 1
         self.tail.append(line)
+        if not _relevant(line):
+            return
         match = _PREFIX.match(line)
         context, address, message = ((match.group("context"), match.group("address"), match.group("message"))
                                      if match else ("", "", line))
@@ -163,9 +184,14 @@ def start_process(command: list[str], *, stdin: Any = subprocess.DEVNULL, stdout
 
 
 def drain_stderr(proc: subprocess.Popen, diagnostics: Diagnostics) -> threading.Thread:
-    """Fil qui vide ``stderr`` ligne à ligne dans ``diagnostics`` (un pipe plein bloquerait le processus)."""
+    """Fil qui vide ``stderr`` ligne à ligne dans ``diagnostics`` (un pipe plein bloquerait le processus).
+
+    Pipe brut (``bufsize=0`` de la passe) : lu à travers un tampon, sinon ``readline`` lit octet par octet (journal
+    ``debug`` de plusieurs centaines de Mo sur un film : autant d'appels système, au détriment du relais)."""
     stream = proc.stderr
     assert stream is not None
+    if isinstance(stream, io.RawIOBase):
+        stream = io.BufferedReader(stream, 1 << 16)
 
     def run() -> None:
         for raw in iter(stream.readline, b""):
@@ -217,10 +243,14 @@ def cancel_event(cancelled: Callable[[], bool] | None) -> Iterator[threading.Eve
 
 
 def reader_command(ffmpeg: str, clip: EligibleClip) -> list[str]:
-    """Octets bruts de la playlist tels que libbluray les livre (filtre aux bornes compris)."""
+    """Octets bruts de la playlist tels que libbluray les livre (filtre aux bornes compris).
+
+    Paquets de 64 Kio (``-raw_packet_size`` ; 1 Kio par défaut) : mêmes octets, un tiers de temps de calcul en moins
+    pour le lecteur."""
     return [
         ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "level+warning", "-playlist", str(clip.playlist_id),
-        "-f", "data", "-i", f"bluray:{clip.disc_root}", "-map", "0", "-c", "copy", "-f", "data", "pipe:1",
+        "-f", "data", "-raw_packet_size", str(READER_PACKET_BYTES), "-i", f"bluray:{clip.disc_root}", "-map", "0",
+        "-c", "copy", "-f", "data", "pipe:1",
     ]
 
 

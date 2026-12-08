@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
 import struct
-from typing import BinaryIO, Iterable, Iterator
+from typing import Any, BinaryIO, Iterable, Iterator
 import zlib
 
 import numpy as np
@@ -163,7 +163,14 @@ def annexb_nals(data: bytes) -> Iterator[bytes]:
             yield nal
 
 
-def update_nal_digest(digest: "hashlib.blake2b", nal: bytes) -> None:
+def stream_digest() -> Any:
+    """Empreinte d'un flux pour l'écriture confirmée (relevé et blocs écrits) : SHA-1, contrôle d'intégrité de nos
+    propres octets sans enjeu cryptographique ; 2,9 Go/s avec les instructions SHA du processeur, jamais moins que
+    BLAKE2b sans elles (la lecture du disque en était limitée)."""
+    return hashlib.sha1(usedforsecurity=False)
+
+
+def update_nal_digest(digest: Any, nal: bytes) -> None:
     """Représentation commune des NAL : longueur sur 4 octets puis NAL (comme un MKV à préfixes de 4)."""
     digest.update(len(nal).to_bytes(4, "big"))
     digest.update(nal)
@@ -236,7 +243,7 @@ class PidSurvey:
     kind: str
     keep_payloads: bool
     count: int = 0
-    digests: dict[int, "hashlib.blake2b"] = field(default_factory=dict)
+    digests: dict[int, Any] = field(default_factory=dict)
     #: Ruptures de continuité : (paquet, paquet livré précédent du PID, compteur attendu, compteur reçu).
     breaks: list[tuple[int, int, int, int]] = field(default_factory=list)
     breaks_overflow: bool = False
@@ -270,7 +277,7 @@ class PidSurvey:
 
     def digest(self, group: int = 0) -> str:
         found = self.digests.get(group)
-        return found.hexdigest() if found is not None else hashlib.blake2b(digest_size=32).hexdigest()
+        return found.hexdigest() if found is not None else stream_digest().hexdigest()
 
     @property
     def units_path(self) -> Path:
@@ -456,7 +463,9 @@ class StreamSurvey:
         # PID partagé (TrueHD + AC-3) : extension hors de la carte du programme → flux écarté (-1), jamais mêlé.
         mapping = self.groups.get(survey.pid)
         group = mapping.get(extension, -1) if mapping else 0
-        digest = survey.digests.setdefault(group, hashlib.blake2b(digest_size=32))
+        digest = survey.digests.get(group)
+        if digest is None:
+            digest = survey.digests[group] = stream_digest()
         csize = len(payload)
         if survey.video:
             csize = 0
