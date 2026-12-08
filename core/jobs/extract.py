@@ -492,7 +492,8 @@ def prepare_bluray_extraction(info: FileInfo, plans: Sequence[ExtractionPlan], *
             expected_signatures={index: entry.signature for index, entry in inventory.items()},
             ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe, cancelled=cancelled,
             warn=warn, keep_enhancement=keep_el, layers_only=light, keep_enhancement_hevc=keep_el_hevc,
-            progress=None if progress is None else throttled(progress))
+            progress=None if progress is None else throttled(
+                progress, started=lambda phase: progress(f"Blu-ray P7 : {phase}…")))
         return BlurayExtractionSource(prepared, Path(info.path), owned,
                                       owned.path / "p7" / "enhancement.mkv" if keep_el else None)
     except TaskCancelledError:

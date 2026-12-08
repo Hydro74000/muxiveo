@@ -1,6 +1,7 @@
 """Lecture unique d'une playlist Blu-ray (lot A1) : éligibilité, relevé, confrontations, neutralisations, PGS, D8."""
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import sys
 import zlib
@@ -1116,10 +1117,13 @@ def _annexb_units(data: bytes) -> list[list[bytes]]:
     return units
 
 
-@pytest.mark.parametrize("defect", [None, "late_el", "short_el", "no_rpu"])
-def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, defect):
+@pytest.mark.parametrize("defect", [None, "late_el", "short_el", "no_rpu", "bl_rpu", "two_pictures",
+                                    "no_first_slice", "el_bad_header", "unrepresented"])
+def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, monkeypatch, defect):
     """P7 composée en mémoire, une lecture et une écriture : chaque image = BL puis EL enveloppée (RPU nu), comme
-    ``dovi_tool mux`` suivi du réécrivain (oracle indépendant ci-dessous) ; couches désalignées refusées."""
+    ``dovi_tool mux`` suivi du réécrivain (oracle indépendant ci-dessous) ; refus qui tiennent lieu de l'ancienne
+    relecture : couches désalignées, RPU absent ou dans la BL, bloc qui n'est pas une image, NAL d'en-tête invalide,
+    élément de bloc que l'écriture ne reproduit pas."""
     from core.bluray_p7.assemble import assemble_p7
     from core.matroska.ebml import ascii_element, binary_element, element, uint_element
     from core.matroska.ids import CODEC_ID_ID, CODEC_PRIVATE_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID, \
@@ -1149,17 +1153,29 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, defect):
 
     base_private, el_private = _hvcc(vps, sps, pps), _hvcc(vps, sps, pps)
     count = 3
+    rpu = [bytes([62 << 1, 1, 0x19, k]) for k in range(count)]
+
+    def base_units(k: int) -> list[bytes]:
+        nals = [aud, *([vps, sps, pps] if k == 0 else []), frame(k)]
+        if k == 1 and defect == "bl_rpu":
+            nals.append(rpu[k])
+        if k == 1 and defect == "two_pictures":
+            nals.append(frame(2))  # second premier slice : deux images dans un bloc
+        if k == 1 and defect == "no_first_slice":
+            nals = [bytes([1 << 1, 1, 0x00, 7])]  # slice sans premier segment, sans NAL préfixe
+        return nals
+
     base_blocks = [MatroskaBlock(track_number=1, timestamp_ms=42 * k, flags=0x80 if k == 0 else 0,
-                                 payload=length_prefixed([aud, *([vps, sps, pps] if k == 0 else []), frame(k)]),
+                                 payload=length_prefixed(base_units(k)),
                                  timestamp_ns=42_000_000 * k, is_keyframe=k == 0) for k in range(count)]
     pgs_blocks = [MatroskaBlock(track_number=2, timestamp_ms=42 * k, flags=0x80, payload=b"".join(ts.subtitle(k + 1)),
                                 timestamp_ns=42_000_000 * k, is_keyframe=True) for k in range(count)]
     playlist, enhancement = tmp_path / "playlist.mkv", tmp_path / "enhancement.mkv"
     _write_mkv(playlist, (track(1, 1, "V_MPEGH/ISO/HEVC", base_private), track(2, 17, "S_HDMV/PGS")),
                [block for pair in zip(base_blocks, pgs_blocks) for block in pair])
-    rpu = [bytes([62 << 1, 1, 0x19, k]) for k in range(count)]
     eos = [bytes([36 << 1, 1])]  # marqueur de fin sur la dernière image, comme un film
-    el_frames = [bytes([(19 if k == 0 else 1) << 1, 1, 0x80, 0x40 + k]) + bytes(6) for k in range(count)]
+    el_frames = [bytes([(19 if k == 0 else 1) << 1, 0 if defect == "el_bad_header" and k == 2 else 1, 0x80, 0x40 + k])
+                 + bytes(6) for k in range(count)]
     el_units = [[aud, *([vps, sps, pps] if k == 0 else []), el_frames[k],
                  *([] if defect == "no_rpu" and k == 1 else [rpu[k]]), *(eos if k == count - 1 else [])]
                 for k in range(count)]
@@ -1176,7 +1192,21 @@ def test_p7_assembly_composes_each_rank_from_the_layers(tmp_path, defect):
                   collect={2: collected.append})
     if defect is not None:
         message = {"late_el": "désalignées à l'image 3", "short_el": "désalignées à l'image 3",
-                   "no_rpu": "sans RPU Dolby Vision unique à l'image 2"}[defect]
+                   "no_rpu": "sans RPU Dolby Vision unique à l'image 2",
+                   "bl_rpu": "porteuse d'un RPU ou d'une NAL 63 à l'image 2",
+                   "two_pictures": "pas exactement une image à l'image 2",
+                   "no_first_slice": "pas exactement une image à l'image 2",
+                   "el_bad_header": "en-tête invalide dans la couche EL à l'image 3",
+                   "unrepresented": "élément non reproductible"}[defect]
+        if defect == "unrepresented":
+            blocks = MatroskaReader.blocks
+
+            def flagged(self, *args, **kwargs):
+                for block in blocks(self, *args, **kwargs):
+                    yield dataclasses.replace(block, unrepresented_group_elements=True) \
+                        if block.track_number == 2 else block
+
+            monkeypatch.setattr(MatroskaReader, "blocks", flagged)
         with pytest.raises(confirm.PassCheckError, match=message):
             assemble_p7(tmp_path, **kwargs)
         return

@@ -25,6 +25,8 @@ _RPU = 62
 _EL = 63
 _PARAMETER_SETS = (32, 33, 34)
 _IRAP = range(16, 24)
+#: NAL qui ouvrent une unité d'accès (VPS, SPS, PPS, AUD, SEI préfixe) : frontière quand elles suivent un slice.
+_UNIT_PREFIXES = (32, 33, 34, 35, 39)
 #: Tags statistiques régénérés par le réécrivain (seule exception aux tags conservés).
 STATISTICS_TAGS = frozenset({"BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_WRITING_APP",
                              "_STATISTICS_WRITING_DATE_UTC", "_STATISTICS_TAGS"})
@@ -192,6 +194,8 @@ def assemble_p7(
     from core.matroska.hevc.payload_rewriter import rewrite_file_video_payloads
     from core.runner import TaskCancelledError
 
+    if progress is not None:
+        progress(0.0)
     if layers_only:
         # Mode léger (extraction de couches seules) : BL et EL annexe B relues et confirmées, rien d'autre écrit.
         base = work_dir / "base.hevc"
@@ -244,6 +248,10 @@ def assemble_p7(
         # Blocs lus (avance retirée) : écriture confirmée et observateurs sur les instants de la passe.
         if block.lace_count > 1 or block.lacing_mode:
             raise PassCheckError(f"Bloc lacé dans {playlist.name} : non pris en charge ({name}).")
+        if block.unrepresented_group_elements:
+            # Élément de BlockGroup que l'écriture ne reproduit pas (ReferencePriority…) : la relecture de l'ancien
+            # chemin refusait la différence.
+            raise PassCheckError(f"Bloc de {playlist.name} à élément non reproductible ({name}).")
         target = written.get(block.track_number)
         observer = (observers or {}).get(block.track_number)
         if target is None and observer is None:
@@ -326,20 +334,43 @@ def _open_layers(playlist: Path, enhancement: Path, *, base_track: int, written:
     return layers
 
 
+def _check_unit(nals: list[bytes], rank: int, name: str, layer: str) -> None:
+    """Bloc d'une couche = exactement une unité d'accès, selon les frontières du découpeur annexe B
+    (:func:`core.matroska.hevc.access_units.iter_hevc_access_units`) qui relisait la sortie de ``dovi_tool mux`` :
+    le bloc ouvre une image (NAL préfixe ou premier slice), porte un slice, et aucun premier slice ni NAL préfixe ne
+    suit un slice. En-têtes conformes (bit interdit nul, ``temporal_id`` non nul) : une NAL invalide, retirée par le
+    découpeur, faisait échouer la relecture."""
+    has_slice = False
+    for position, nal in enumerate(nals):
+        kind = _nal_type(nal) if nal else -1
+        is_slice = 0 <= kind < 32
+        if len(nal) < (3 if is_slice else 2) or nal[0] & 0x80 or not nal[1] & 0x07:
+            raise PassCheckError(f"NAL d'en-tête invalide dans la couche {layer} à l'image {rank} ({name}).")
+        opens = (is_slice and bool(nal[2] & 0x80)) or kind in _UNIT_PREFIXES
+        if (position == 0 and not opens) or (has_slice and opens):
+            raise PassCheckError(f"Couche {layer} : bloc qui n'est pas exactement une image à l'image {rank} "
+                                 f"({name}).")
+        has_slice = has_slice or is_slice
+    if not has_slice:
+        raise PassCheckError(f"Couche {layer} : bloc sans image à l'image {rank} ({name}).")
+
+
 def _rank_nals(layers: _Layers, base_payload: bytes, enhancement_payload: bytes, rank: int, name: str,
                el_handle: BinaryIO | None = None) -> list[bytes]:
-    """NAL de l'image P7 d'un rang (BL puis EL enveloppée, RPU nu) ; EL annexe B écrite dans ``el_handle``."""
+    """NAL de l'image P7 d'un rang (BL puis EL enveloppée, RPU nu) ; EL annexe B écrite dans ``el_handle``.
+
+    Contrôles qui tiennent lieu de la relecture de l'ancien chemin : chaque couche forme une image, la BL ne porte
+    ni RPU ni NAL 63 (``dovi_tool mux`` les écartait), l'EL exactement un RPU — un seul RPU par image P7."""
     base_nals = _annexb_access_unit(None, length_prefixed_nals(base_payload, layers.base_length), layers.base_sets)
     el_nals = _annexb_access_unit(el_handle, length_prefixed_nals(enhancement_payload, layers.enhancement_length),
                                   layers.enhancement_sets)
+    if any(_nal_type(nal) in (_RPU, _EL) for nal in base_nals):
+        raise PassCheckError(f"Couche de base porteuse d'un RPU ou d'une NAL 63 à l'image {rank} ({name}).")
     if sum(_nal_type(nal) == _RPU for nal in el_nals) != 1:
         raise PassCheckError(f"Couche d'amélioration sans RPU Dolby Vision unique à l'image {rank} ({name}).")
-    nals = written_sequence(base_nals, el_nals)
-    for nal in nals:
-        # En-tête conforme (bit interdit nul, temporal_id non nul) : une NAL invalide serait ignorée des décodeurs.
-        if len(nal) < 2 or nal[0] & 0x80 or not nal[1] & 0x07:
-            raise PassCheckError(f"NAL d'en-tête invalide à l'image {rank} ({name}).")
-    return nals
+    _check_unit(base_nals, rank, name, "BL")
+    _check_unit(el_nals, rank, name, "EL")
+    return written_sequence(base_nals, el_nals)
 
 
 def _first_rank(layers: _Layers, name: str) -> list[bytes]:
