@@ -369,6 +369,7 @@ def relay(
     source: Any = reader.stdout  # BufferedReader : ``readinto`` sans tampon intermédiaire pour les grandes lectures
     delivered = 0
     left_early = False
+    close_failure: BaseException | None = None
     try:
         while not stop.is_set():
             # Chaque fenêtre est lue directement dans son propre tampon (aucune copie intermédiaire) ; le relevé la
@@ -420,11 +421,15 @@ def relay(
         close_process(passe)
         try:
             survey.close()  # surveillance encore active : une annulation écarte le hachage restant
+        except BaseException as exc:  # noqa: BLE001 — rendue après l'erreur d'origine du relevé
+            close_failure = exc
         finally:
             finished.set()
             watcher.join()
     if failure:
         raise failure[0]
+    if close_failure is not None:
+        raise close_failure
     if cancelled is not None and cancelled():
         raise RelayCancelled()
     return RelayResult(delivered, reader_code, pass_code, reader_diag, pass_diag, left_early or early.is_set())

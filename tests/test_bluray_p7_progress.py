@@ -275,3 +275,33 @@ def test_cancellation_drops_pending_hashing_at_once(tmp_path, monkeypatch):
     with pytest.raises(RelayCancelled):
         relay(reader, passe, sv.StreamSurvey(tmp_path, {0x1100: "audio"}), cancelled=cancelled)
     assert hashed[0] - at_cancel[0] <= 1
+
+
+def test_relay_reports_the_survey_failure_before_a_failure_of_its_closing(tmp_path):
+    import sys
+
+    from core.bluray_p7.relay import relay
+    from core.bluray_p7.survey import WINDOW, StreamSurvey
+
+    class Failing(StreamSurvey):
+        def feed(self, raw):
+            raise ValueError("défaut d'origine")
+
+        def close(self):
+            super().close()
+            raise ValueError("défaut à la fermeture")
+
+    reader = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write(bytes({2 * WINDOW}))"]
+    passe = [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"]
+    with pytest.raises(ValueError, match="défaut d'origine"):
+        relay(reader, passe, Failing(tmp_path, {}))
+    other = tmp_path / "close"
+    other.mkdir()
+
+    class ClosingOnly(StreamSurvey):
+        def close(self):
+            super().close()
+            raise ValueError("défaut à la fermeture")
+
+    with pytest.raises(ValueError, match="défaut à la fermeture"):
+        relay(reader, passe, ClosingOnly(other, {}))
