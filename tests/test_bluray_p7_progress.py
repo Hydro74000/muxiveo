@@ -387,3 +387,56 @@ def test_digest_queue_counts_each_item_even_for_tiny_payloads(monkeypatch):
     gate.set()
     blocked.join(30)
     hasher.stop()
+
+
+def test_digest_thread_releases_a_hashed_pes_before_returning_its_budget():
+    import gc
+    import threading
+    import weakref
+
+    from core.bluray_p7 import survey as sv
+
+    class Payload(bytearray):
+        pass
+
+    hasher = sv._Hasher(threading.Event())
+    payload = Payload(48 << 10)
+    watched = weakref.ref(payload)
+
+    class Digest:
+        def update(self, _data):
+            pass
+
+    hasher.submit(Digest(), (memoryview(payload)[:16],), len(payload))
+    del payload
+    hasher.drain()
+    gc.collect()
+    assert watched() is None  # plus rien ne retient le PES une fois son budget rendu
+    hasher.stop()
+
+
+def test_digest_failure_does_not_keep_the_failed_pes_alive():
+    import gc
+    import threading
+    import weakref
+
+    from core.bluray_p7 import survey as sv
+
+    class Payload(bytearray):
+        pass
+
+    class Broken:
+        def update(self, _data):
+            raise OSError("hachage impossible")
+
+    hasher = sv._Hasher(threading.Event())
+    payload = Payload(48 << 10)
+    watched = weakref.ref(payload)
+    hasher.submit(Broken(), (memoryview(payload)[:16],), len(payload))
+    del payload
+    with pytest.raises(OSError):
+        hasher.drain()
+    gc.collect()
+    assert watched() is None and hasher.failed.is_set()
+    with pytest.raises(OSError):
+        hasher.stop()

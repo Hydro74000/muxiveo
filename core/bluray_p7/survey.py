@@ -214,6 +214,12 @@ def update_nal_digest(digest: Any, nal: bytes) -> None:
     digest.update(nal)
 
 
+def _hash_parts(digest: Any, parts: tuple) -> None:
+    """Hache les morceaux d'un élément ; aucune référence ne survit au retour."""
+    for part in parts:
+        digest.update(part)
+
+
 class _Hasher:
     """Fil des empreintes : SHA-1 libère le GIL, le relevé découpe les PES suivants pendant le hachage (un quart de son
     temps sur un film). Une seule file : chaque empreinte reçoit ses morceaux dans l'ordre. File bornée en octets
@@ -255,17 +261,20 @@ class _Hasher:
                     self._condition.wait()
                 if not self._items:
                     return
-                digest, parts, size = self._items.popleft()
+                item: tuple[Any, tuple, int] | None = self._items.popleft()
                 skip = self._failure is not None or self._discard
+            assert item is not None
+            size = item[2]
             try:
                 if not skip:
-                    for part in parts:
-                        digest.update(part)
-            except BaseException as exc:  # noqa: BLE001 — rendue au fil du relevé
+                    _hash_parts(item[0], item[1])
+            except BaseException as exc:  # noqa: BLE001 — rendue au fil du relevé, sans la pile (qui garderait le PES)
                 with self._condition:
-                    self._failure = self._failure or exc
+                    self._failure = self._failure or exc.with_traceback(None)
                 self.failed.set()
             finally:
+                # Élément lâché avant de rendre le budget : une vue retiendrait tout le PES jusqu'au morceau suivant.
+                item = None
                 with self._condition:
                     self._queued -= size
                     self._condition.notify_all()
