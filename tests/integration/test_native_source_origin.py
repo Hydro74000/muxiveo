@@ -410,3 +410,62 @@ def test_a_rewritten_subtitle_is_extracted_from_a_safe_base(
         assert state["failed"] is None, state["failed"]
         assert _first_packets(output)[0] == pytest.approx(0.0, abs=0.002), backend
         assert _subtitle_times(output) == pytest.approx([expected], abs=0.002), backend
+
+
+def _late_cluster_cue(path: Path) -> Path:
+    """Son PCM à 2 s ; réplique à 0,1 s portée par le Cluster horodaté à 2,1 s (horodatage relatif négatif), suivie
+    d'une à 4 s : FFprobe n'annonce pas la première comme départ de la piste."""
+    import struct
+
+    from core.matroska.ebml import ascii_element, element, uint_element
+    from core.matroska.ids import (
+        AUDIO_ID, BIT_DEPTH_ID, BLOCK_DURATION_ID, BLOCK_GROUP_ID, BLOCK_ID, CHANNELS_ID, CLUSTER_ID, CODEC_ID_ID,
+        DOC_TYPE_ID, DOC_TYPE_READ_VERSION_ID, DOC_TYPE_VERSION_ID, EBML_HEADER_ID, INFO_ID, SAMPLING_FREQUENCY_ID,
+        SEGMENT_ID, SIMPLE_BLOCK_ID, TIMESTAMP_ID, TIMESTAMP_SCALE_ID, TRACK_ENTRY_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID,
+        TRACK_UID_ID, TRACKS_ID,
+    )
+
+    def head(number: int, relative: int, flags: int) -> bytes:
+        return bytes([0x80 | number]) + relative.to_bytes(2, "big", signed=True) + bytes([flags])
+
+    def pcm(relative: int = 0) -> bytes:
+        return element(SIMPLE_BLOCK_ID, head(1, relative, 0x80) + bytes(9600))  # 100 ms, 48 kHz mono s16
+
+    def cue(relative: int, text: bytes, duration: int) -> bytes:
+        return element(BLOCK_GROUP_ID, element(BLOCK_ID, head(2, relative, 0) + text)
+                       + uint_element(BLOCK_DURATION_ID, duration))
+
+    tracks = (element(TRACK_ENTRY_ID, uint_element(TRACK_NUMBER_ID, 1) + uint_element(TRACK_UID_ID, 1)
+                      + uint_element(TRACK_TYPE_ID, 2) + ascii_element(CODEC_ID_ID, "A_PCM/INT/LIT")
+                      + element(AUDIO_ID, element(SAMPLING_FREQUENCY_ID, struct.pack(">d", 48000.0))
+                                + uint_element(CHANNELS_ID, 1) + uint_element(BIT_DEPTH_ID, 16)))
+              + element(TRACK_ENTRY_ID, uint_element(TRACK_NUMBER_ID, 2) + uint_element(TRACK_UID_ID, 2)
+                        + uint_element(TRACK_TYPE_ID, 17) + ascii_element(CODEC_ID_ID, "S_TEXT/UTF8")))
+    clusters = (element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 2000) + pcm())
+                + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 2100) + cue(-2000, b"Avance", 500) + pcm())
+                + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 4000) + cue(0, b"Suite", 400) + pcm()))
+    header = element(EBML_HEADER_ID, ascii_element(DOC_TYPE_ID, "matroska") + uint_element(DOC_TYPE_VERSION_ID, 4)
+                     + uint_element(DOC_TYPE_READ_VERSION_ID, 2))
+    path.write_bytes(header + SEGMENT_ID + b"\x01\xff\xff\xff\xff\xff\xff\xff"
+                     + element(INFO_ID, uint_element(TIMESTAMP_SCALE_ID, 1_000_000)) + element(TRACKS_ID, tracks)
+                     + clusters)
+    return path
+
+
+@pytest.mark.parametrize(("mode", "rewrite"), [("container", True), ("physical", False)])
+def test_an_early_cue_in_a_later_cluster_sets_the_extraction_base(tmp_path: Path, mode: str, rewrite: bool) -> None:
+    """Départ de piste de FFprobe postérieur à la première réplique : base tirée des blocs, répliques à 0,6 s et
+    4,5 s avec +2,5 s (sinon la première passait sous zéro et FFmpeg décalait toute la piste de 1,9 s)."""
+    source = _late_cluster_cue(tmp_path / "relative.mkv")
+    for backend in ("ffmpeg", "native"):
+        inputs = tracks_from_file_info(FileInspector().inspect(source), file_id="relative")
+        tracks = [replace(track, time_shift_ms=2500) if track.track_type == "subtitle" else track for track in inputs]
+        output = tmp_path / f"{mode}-{backend}.mkv"
+        state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe",
+                                        sync_rewrite_enabled=rewrite).run(RemuxConfig(
+            sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+            track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+            mux_backend=backend, work_dir=tmp_path / f"work-{mode}-{backend}", sync_mode=mode)), timeout=180.0)
+        assert state["failed"] is None, state["failed"]
+        assert _first_packets(output)[0] == pytest.approx(0.0, abs=0.002), backend
+        assert _subtitle_times(output) == pytest.approx([0.6, 4.5], abs=0.002), backend

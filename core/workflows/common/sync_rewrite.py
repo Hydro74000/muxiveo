@@ -24,7 +24,8 @@ from core.workflows.remux_models import RemuxError
 from core.workflows.audio_sync import SYNC_AUDIO_ORIGIN_FILTER  # noqa: F401  (réexport)
 from core.workflows.common.audio_timestamps import (
     common_timestamp_origin, input_timestamp_offset_args, preroll_input_offset,
-    probe_origin_payload, probe_timestamp_payload, subtitle_extraction_base, timestamp_seconds,
+    matroska_early_cue_s, probe_origin_payload, probe_timestamp_payload, subtitle_extraction_base,
+    timestamp_seconds,
 )
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 
@@ -1164,7 +1165,8 @@ class SyncRewriteService:
         # postérieure à la première réplique ; le reste de l'origine que FFmpeg aurait retirée est intégré au
         # recalage, qui décide seul de ce qui passe sous zéro.
         base_s, origin_s = subtitle_extraction_base(
-            probe_origin_payload(source, self._ffprobe, cancel_cb=cancel_cb), stream_index)
+            probe_origin_payload(source, self._ffprobe, cancel_cb=cancel_cb), stream_index,
+            matroska_early_cue_s(source, stream_index, self._ffprobe, cancel_cb=cancel_cb))
         origin_ms = (origin_s - base_s) * 1000
         extract_cmd = [
             self._ffmpeg,

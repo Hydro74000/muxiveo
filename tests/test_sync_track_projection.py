@@ -80,6 +80,7 @@ def test_subtitle_rewrite_keeps_pitch_calibration_offset(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(service, "_run_checked", run)
     monkeypatch.setattr("core.workflows.common.sync_rewrite.probe_origin_payload", lambda *_a, **_k: {})
+    monkeypatch.setattr("core.workflows.common.sync_rewrite.matroska_early_cue_s", lambda *_a, **_k: None)
     prepared = service.maybe_materialize(source_path=tmp_path / "in.mkv", stream_index=1,
                                          track_type="subtitle", codec="subrip", offset_ms=0,
                                          tmp_dir=tmp_path, input_idx=0,

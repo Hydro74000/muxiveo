@@ -9,7 +9,8 @@ from typing import Any, Callable, Mapping
 from core.bluray import append_ffmpeg_input_args
 from core.workflows.common.audio_timestamps import (
     common_timestamp_origin, input_timestamp_offset_args, preroll_input_offset,
-    probe_origin_payload, probe_timestamp_payload, subtitle_extraction_base, timestamp_seconds,
+    matroska_input_origin, probe_origin_payload, probe_timestamp_payload, subtitle_extraction_base,
+    timestamp_seconds,
 )
 
 from core.workflows.remux_models import RemuxError, SourceInput
@@ -333,8 +334,12 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
         indexes = {int(track.mkv_tid) for track in source.tracks if track.track_type == "subtitle"}
         if indexes:
             payload = probe_origin_payload(Path(source.path), ffprobe, cancel_cb=cancel_cb)
+            head = matroska_input_origin(Path(source.path), ffprobe, cancel_cb=cancel_cb) if (
+                Path(source.path).suffix.lower() in _MATROSKA_SUFFIXES) else None
             for index in indexes:
-                subtitle_origins[(Path(source.path), index)] = subtitle_extraction_base(payload, index)
+                early = head.early_subtitles_ns.get(index) if head is not None else None
+                subtitle_origins[(Path(source.path), index)] = subtitle_extraction_base(
+                    payload, index, None if early is None else early / 1_000_000_000)
     for mapped, output, command, calibration in preparation_commands(
             config, root, ffmpeg, source_origins=origins, sample_rates=sample_rates,
             subtitle_bases={key: base for key, (base, _origin) in subtitle_origins.items()},

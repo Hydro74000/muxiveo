@@ -307,17 +307,37 @@ def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequenc
 
 
 
-def subtitle_extraction_base(payload: Mapping[str, object], stream_index: int) -> tuple[float, float]:
+def subtitle_extraction_base(payload: Mapping[str, object], stream_index: int,
+                             early_cue_s: float | None = None) -> tuple[float, float]:
     """(base, origine) en s pour extraire une piste de sous-titres texte sans rien perdre.
 
-    Origine : celle que FFmpeg retire d'une extraction sans ``-copyts`` (:func:`ffmpeg_input_origin`). Base :
-    l'origine, ou le premier horodatage de la piste s'il est antérieur (réplique en avance sur l'image et le son).
-    Extraction en ``-copyts`` décalée de ``-base`` : instants jamais négatifs (un texte n'en porte pas, FFmpeg
-    décalerait toute la piste) ni démesurés (ASS plafonné à 9:59:59.99), origine − base (≥ 0) laissée au recalage."""
+    Origine : celle que FFmpeg retire d'une extraction sans ``-copyts`` (:func:`ffmpeg_input_origin`). Base : la plus
+    petite valeur parmi l'origine, le départ annoncé de la piste et ``early_cue_s`` (première réplique antérieure au
+    départ, relevée dans les blocs d'un Matroska : :func:`matroska_early_cue_s` ; FFprobe annonce parfois un départ
+    de piste postérieur, réplique portée par un Cluster plus tardif). Extraction en ``-copyts`` décalée de ``-base`` :
+    instants jamais négatifs (un texte n'en porte pas, FFmpeg décalerait toute la piste) ni démesurés (ASS plafonné à
+    9:59:59.99), origine − base (≥ 0) laissée au recalage."""
     origin = ffmpeg_input_origin(payload, [stream_index])
+    candidates = [origin]
+    if early_cue_s is not None:
+        candidates.append(early_cue_s)
     streams = payload.get("streams")
     for stream in streams if isinstance(streams, list) else []:
         if (isinstance(stream, dict) and str(stream.get("index", "")) == str(int(stream_index))
                 and stream.get("start_time") not in (None, "", "N/A")):
-            return min(origin, timestamp_seconds(stream.get("start_time"))), origin
-    return origin, origin
+            candidates.append(timestamp_seconds(stream.get("start_time")))
+    return min(candidates), origin
+
+
+_MATROSKA_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks", ".mk3d"})
+
+
+def matroska_early_cue_s(source: Path, stream_index: int, ffprobe: str, *,
+                         cancel_cb: Callable[[], bool] | None = None) -> float | None:
+    """Première réplique (s) d'une piste de sous-titres d'un Matroska antérieure à son départ, lue dans les blocs
+    (:func:`matroska_input_origin` : horodatage relatif signé des Clusters compris) ; ``None`` hors Matroska ou sans
+    réplique en avance."""
+    if Path(source).suffix.lower() not in _MATROSKA_SUFFIXES:
+        return None
+    value = matroska_input_origin(Path(source), ffprobe, cancel_cb=cancel_cb).early_subtitles_ns.get(int(stream_index))
+    return None if value is None else value / 1_000_000_000

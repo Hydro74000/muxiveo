@@ -137,11 +137,12 @@ def test_subtitle_rewrite_uses_calibration(tmp_path, monkeypatch):
         Path(dst).write_text("1\n00:00:01,000 --> 00:00:02,000\nx\n", encoding="utf-8")
 
     monkeypatch.setattr("core.workflows.subtitle_sync.shift_file", fake_shift)
-    # Réplique à 0,1 s, départ à 1,5 s : extraction en -copyts sur la base 0,1 s, reste de l'origine (1,4 s)
-    # intégré au recalage.
+    # Réplique à 0,1 s relevée dans les blocs, départ à 1,5 s, départ de piste annoncé à tort à 1,5 s : extraction en
+    # -copyts sur la base 0,1 s, reste de l'origine (1,4 s) intégré au recalage.
     monkeypatch.setattr("core.workflows.common.sync_rewrite.probe_origin_payload",
                         lambda *_a, **_k: {"format": {"start_time": "1.500000", "format_name": "matroska,webm"},
-                                           "streams": [{"index": 3, "start_time": "0.100000"}]})
+                                           "streams": [{"index": 3, "start_time": "1.500000"}]})
+    monkeypatch.setattr("core.workflows.common.sync_rewrite.matroska_early_cue_s", lambda *_a, **_k: 0.1)
     prepared = service.maybe_materialize(
         source_path=tmp_path / "in.mkv", stream_index=3, track_type="subtitle", codec="subrip",
         offset_ms=256, tmp_dir=tmp_path, input_idx=2, calibration=_CUT,

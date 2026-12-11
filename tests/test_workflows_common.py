@@ -391,6 +391,7 @@ class TestCommonSyncRewrite:
 
         monkeypatch.setattr(service, "_run_checked", fake_run)
         monkeypatch.setattr("core.workflows.common.sync_rewrite.probe_origin_payload", lambda *_a, **_k: {})
+        monkeypatch.setattr("core.workflows.common.sync_rewrite.matroska_early_cue_s", lambda *_a, **_k: None)
 
         prepared = service.maybe_materialize(
             source_path=source,
