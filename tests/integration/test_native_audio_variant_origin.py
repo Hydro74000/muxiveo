@@ -47,7 +47,8 @@ def _first_timestamps(path: Path) -> dict[int, int]:
 @pytest.mark.parametrize("audio_delay_ms", [0, 300])
 @pytest.mark.parametrize("variant_codec", ["copy", "AAC"])
 def test_native_variant_starts_with_its_original_track(tmp_path: Path, variant_codec: str, audio_delay_ms: int) -> None:
-    """Vidéo à 500 ms, audio à 500 ou 800 ms : la variante démarre avec sa piste d'origine."""
+    """Vidéo à 500 ms, audio à 500 ou 800 ms : source recalée sur son départ (vidéo à 0), la variante démarre avec
+    sa piste d'origine, au retard propre de celle-ci."""
     source = _late_source(tmp_path / "late.mkv", audio_delay_ms=audio_delay_ms)
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
     audio = next(track for track in tracks if track.track_type == "audio")
@@ -62,8 +63,8 @@ def test_native_variant_starts_with_its_original_track(tmp_path: Path, variant_c
     assert state["failed"] is None, state["failed"]
     first = _first_timestamps(config.output)
     numbers = sorted(first)
-    original, copied = first[numbers[1]], first[numbers[2]]
-    assert original >= 400 + audio_delay_ms
+    video, original, copied = first[numbers[0]], first[numbers[1]], first[numbers[2]]
+    assert video == 0 and abs(original - audio_delay_ms) <= 40, first
     assert abs(copied - original) <= 40, first
 
 

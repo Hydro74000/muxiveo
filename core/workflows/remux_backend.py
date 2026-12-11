@@ -71,6 +71,7 @@ from core.workdir import (
 )
 from core.workflows.common.ffmpeg_runtime import ffmpeg_progress_args, ffmpeg_version_log_line
 from core.workflows.common.sync_rewrite import SyncRewriteService
+from core.workflows.common.audio_timestamps import matroska_input_origin
 from core.workflows.remux_sync_rewrite import (
     NativeRewrite,
     SyncRewriteSettings,
@@ -218,6 +219,30 @@ class FfmpegRemuxBackend:
         return self.execute_callback(config)
 
 
+def _source_shift_ms(source: SourceInput) -> int:
+    """Décalage d'assemblage de toute la source : décalage global, moins le départ d'un Matroska lu directement."""
+    return source.timeline_shift_ms - round(source.native_origin_s * 1000)
+
+
+def with_native_origins(
+    config: RemuxConfig, ffprobe_bin: str, cancel_cb: Callable[[], bool] | None = None,
+) -> RemuxConfig:
+    """Départ de chaque Matroska participant lu directement (``SourceInput.native_origin_s``), comme FFmpeg recale
+    chaque entrée (:func:`matroska_input_origin` : sans processus pour un départ nul)."""
+    participating = participating_source_indexes(config)
+    payloads: dict[Path, float] = {}
+    sources: list[SourceInput] = []
+    for source in config.sources:
+        path = Path(source.path)
+        if source.file_index not in participating or path.suffix.lower() not in MATROSKA_EXTENSIONS:
+            sources.append(source)
+            continue
+        if path not in payloads:
+            payloads[path] = matroska_input_origin(path, ffprobe_bin, cancel_cb=cancel_cb)
+        sources.append(replace(source, native_origin_s=payloads[path]) if payloads[path] else source)
+    return replace(config, sources=sources)
+
+
 def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
     """Compile la configuration remux vers le contrat d'assemblage partagé."""
     mapped = resolve_mapped_tracks(config)
@@ -247,7 +272,7 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
                 original=track.flag_original,
                 commentary=track.flag_commentary,
             ),
-            time_shift_ms=int(track.time_shift_ms or 0) + source_by_index[item.source_file_index].timeline_shift_ms,
+            time_shift_ms=int(track.time_shift_ms or 0) + _source_shift_ms(source_by_index[item.source_file_index]),
             remove_closed_captions=bool(track.remove_closed_captions) if track.is_video else False,
             # Piste réécrite : tags et TrackEntry de la piste d'origine suivent la sortie.
             origin=track.rewrite_origin,
@@ -276,7 +301,7 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
         if chapter_index not in participating:
             chapter_index = config.sources[0].file_index
         chapter_source = source_by_index[chapter_index].path
-        chapter_shift_ms = source_by_index[chapter_index].timeline_shift_ms
+        chapter_shift_ms = _source_shift_ms(source_by_index[chapter_index])
 
     return MatroskaAssemblyPlan(
         output=config.output,
@@ -524,6 +549,8 @@ def run_native_remux(
                 process_dir=process_work_dir,
             )
             runtime_config = replace(config, extra_attachments=relocated_attachments)
+            # Chaque Matroska lu directement recalé sur son départ (règle du muxage FFmpeg et de l'analyse de synchro).
+            runtime_config = with_native_origins(runtime_config, ffprobe_bin, signals._cancel_event.is_set)
             from core.workflows.remux_bluray_dovi import (
                 bluray_dovi_video_positions, prepare_remux_bluray_dovi, validate_bluray_dovi_output,
             )
@@ -571,8 +598,10 @@ def run_native_remux(
                 prepared_config = prepare_physical(
                     prepared_config, _ensure_canonical_root(), ffmpeg_bin, _run_external, log=log,
                     ffprobe=ffprobe_bin, cancel_cb=signals._cancel_event.is_set,
-                    # Assemblage natif : un Matroska est lu avec ses horodatages bruts.
+                    # Assemblage natif : un Matroska est lu avec ses horodatages bruts, moins son départ.
                     restore_matroska_origin=True, empty_subtitle_artifact=_empty_subtitle,
+                    native_origins={Path(source.path): source.native_origin_s for source in prepared_config.sources
+                                    if source.native_origin_s},
                 )
             native_rewrites: list[NativeRewrite] = []
             if sync_rewrite is not None and prepared_config.sync_mode == "container":
@@ -736,6 +765,8 @@ def run_native_remux(
 
                 def _native_origin(rewrite: NativeRewrite) -> float | None:
                     source = current_sources.get(rewrite.origin_source_index)
+                    if source is not None and source.native_origin_s:
+                        return source.native_origin_s  # Matroska recalé sur son départ, routé ou non
                     if (source is not None and rewrite.origin_path.suffix.lower() in MATROSKA_EXTENSIONS
                             and source.path in routed_paths):
                         return 0.0
@@ -801,6 +832,8 @@ def run_native_remux(
                                         f"{source.stream_keys.get(variant.stream_index, variant.stream_index)}"
                                         f":{variant.target_codec}",
                         timeline_shift_ms=source.timeline_shift_ms,
+                        # Variante d'une piste ordinaire d'un Matroska : horodatages bruts, départ de la source retiré.
+                        native_origin_s=0.0 if rewritten else source.native_origin_s,
                     )
                     new_sources.append(new_source)
                     variant_order.append((next_source_index, 0, materialized_track.entry_id))

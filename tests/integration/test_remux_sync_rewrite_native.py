@@ -382,9 +382,9 @@ def test_delayed_dts_advanced_keeps_its_own_delay(tmp_path: Path, backend: str) 
 
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])
 def test_dts_of_a_source_starting_late_advanced_keeps_its_content(tmp_path: Path, backend: str) -> None:
-    """Source entière (vidéo et DTS) à +500 ms, DTS avancé de 200 ms. Natif : horodatages du Matroska gardés,
-    décalage simple (DTS 200 ms avant la vidéo, rien perdu). FFmpeg : source recalée à 0, le recul n'y tient pas,
-    coupe de 200 ms (DTS avec la vidéo, contenu avancé de 200 ms)."""
+    """Source entière (vidéo et DTS) à +500 ms, DTS avancé de 200 ms. Les deux backends recalent la source sur son
+    départ (vidéo à 0) : les 200 premières millisecondes du DTS passent avant la sortie et sont coupées (FFmpeg :
+    copie avec coupe ; natif : blocs sous zéro écartés, la trame suivante gardée à sa place, moins d'une trame)."""
     base = tmp_path / "base.mkv"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-f", "lavfi", "-i",
             "sine=frequency=440:sample_rate=48000:duration=3", "-map", "0:v", "-map", "1:a", "-c:v", "ffv1",
@@ -411,12 +411,9 @@ def test_dts_of_a_source_starting_late_advanced_keeps_its_content(tmp_path: Path
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "json", str(output)],
         check=True, capture_output=True, text=True).stdout)["streams"]}
     frame_s = 512 / 48000
-    if backend == "native":
-        assert abs(starts["audio"] - starts["video"] + 0.2) < 0.002
-        assert audio_packets(output) == audio_packets(source)
-    else:
-        assert abs(starts["audio"] - starts["video"]) < 0.002
-        assert audio_packets(source) - audio_packets(output) == round(0.2 / frame_s)
+    assert starts["video"] == 0.0
+    assert 0 <= starts["audio"] - starts["video"] < frame_s
+    assert audio_packets(source) - audio_packets(output) == round(0.2 / frame_s)
 
 
 def test_rewritten_track_of_a_second_occurrence_keeps_the_shared_file_origin(tmp_path: Path) -> None:

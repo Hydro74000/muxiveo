@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from collections.abc import Iterable
-from typing import Callable
+from typing import Callable, Mapping
 
 from core.bluray import append_ffmpeg_input_args, ffprobe_input_args
 from core.runner import TaskCancelledError, TaskSignals
@@ -23,6 +23,7 @@ from core.subprocess_utils import subprocess_text_kwargs
 from core.subtitle_codec import plan_subtitle_codec
 from core.workdir import remove_path
 from core.workflows.common.ffmpeg_runtime import ffmpeg_progress_args
+from core.workflows.common.audio_timestamps import matroska_input_origin
 from core.workflows.common.metadata import matroska_video_tag_args
 from core.workflows.common.sync_rewrite import (
     EmptySubtitleRewrite,
@@ -647,6 +648,21 @@ def rewrite_native_sync_tracks(
     return result
 
 
+def matroska_source_origins(
+    paths: Iterable[Path], ffprobe_bin: str, *, cancel_cb: Callable[[], bool] | None = None,
+) -> dict[Path, float]:
+    """Départ (s) de chaque source Matroska que FFmpeg retire d'une entrée lue sans ``-copyts``
+    (:func:`matroska_input_origin` : sans processus pour un départ nul) ; départs nuls omis."""
+    origins: dict[Path, float] = {}
+    for path in dict.fromkeys(Path(item) for item in paths):
+        if not _is_matroska(path) or not path.is_file():
+            continue
+        origin = matroska_input_origin(path, ffprobe_bin, cancel_cb=cancel_cb)
+        if origin:
+            origins[path] = origin
+    return origins
+
+
 def build_encode_assembly_plan(
     config: EncodeConfig,
     *,
@@ -657,6 +673,7 @@ def build_encode_assembly_plan(
     preparation: NativeEncodePreparation | None = None,
     sync_rewrites: NativeSyncRewrites | None = None,
     ffprobe_bin: str = "ffprobe",
+    source_origins: Mapping[Path, float] | None = None,
 ) -> MatroskaAssemblyPlan:
     """Compile la configuration encode vers le contrat d'assemblage partagé.
 
@@ -667,9 +684,16 @@ def build_encode_assembly_plan(
     (toutes sources) ; à ``None``, la résolution native équivalente
     (:func:`resolve_native_subtitle_tracks`) est appliquée.
     ``sync_rewrites`` : pistes réécrites (sync réelle), décalage déjà intégré.
+    ``source_origins`` : départ (s) de chaque Matroska lu directement (:func:`matroska_source_origins`), retiré de
+    ses pistes copiées et de ses chapitres, comme FFmpeg recale chaque entrée (et l'image réencodée).
     """
     preparation = preparation or NativeEncodePreparation()
     sync_rewrites = sync_rewrites or NativeSyncRewrites()
+    origins = {Path(path): float(value) for path, value in (source_origins or {}).items()}
+
+    def _origin_shift(artifact: Path, source: Path) -> int:
+        """Piste lue directement dans sa source Matroska : départ de la source retiré (ms)."""
+        return -round(origins.get(Path(source), 0.0) * 1000) if Path(artifact) == Path(source) else 0
     identities: dict[Path, str] = {}
 
     def _identity(path: Path) -> str:
@@ -694,7 +718,7 @@ def build_encode_assembly_plan(
             artifact=artifact,
             artifact_track_index=track_index,
             source_identity=_identity(ref.path),
-            time_shift_ms=int(ref.offset_ms or 0),
+            time_shift_ms=int(ref.offset_ms or 0) + (0 if ref.reencoded else _origin_shift(artifact, ref.path)),
             static_hdr=track_static_hdr(artifact, track_index) if ref.reencoded else None,
             # Vidéo copiée d'une ligne aliasée : tags de piste du fichier d'origine.
             origin=None if ref.reencoded else _line_origin(config, ref.path, ref.track_index),
@@ -724,7 +748,8 @@ def build_encode_assembly_plan(
                 artifact=track_artifact,
                 artifact_track_index=track_index,
                 source_identity=_identity(source),
-                time_shift_ms=_offset_ms(config, "audio", source, audio.stream_index),
+                time_shift_ms=_offset_ms(config, "audio", source, audio.stream_index)
+                + _origin_shift(track_artifact, source),
                 origin=_line_origin(config, source, audio.stream_index),
             ))
 
@@ -744,7 +769,8 @@ def build_encode_assembly_plan(
             artifact=track_artifact,
             artifact_track_index=track_index,
             source_identity=_identity(subtitle_path),
-            time_shift_ms=_offset_ms(config, "subtitle", subtitle_path, subtitle_index),
+            time_shift_ms=_offset_ms(config, "subtitle", subtitle_path, subtitle_index)
+            + _origin_shift(track_artifact, subtitle_path),
             origin=_line_origin(config, subtitle_path, subtitle_index),
         ))
 
@@ -800,12 +826,14 @@ def build_encode_assembly_plan(
 
     chapter_entries = tuple(config.chapter_overrides) if config.chapter_overrides is not None else None
     chapter_source: Path | None = None
+    chapter_shift_ms = 0
     if (
         chapter_entries is None
         and config.keep_chapters
         and _is_matroska(preparation.artifact_for_container(Path(config.source)))
     ):
         chapter_source = preparation.artifact_for_container(Path(config.source))
+        chapter_shift_ms = _origin_shift(chapter_source, Path(config.source))
 
     # Repli sur l'artefact (déjà redirigé) de la première vidéo : une vidéo
     # copiée depuis un MP4 n'est lisible que via son MKV canonique.
@@ -822,6 +850,7 @@ def build_encode_assembly_plan(
         extra_attachment_files=tuple(Path(path) for path in config.extra_attachments),
         chapter_entries=chapter_entries,
         chapter_source=chapter_source,
+        chapter_shift_ms=chapter_shift_ms,
         tag_overrides=dict(config.tag_overrides) if config.tag_overrides is not None else None,
         tag_copy_sources=tuple(
             preparation.artifact_for_container(Path(path)) for path in config.tag_sources
@@ -989,6 +1018,10 @@ def assemble_encode_output_native(
             preparation=preparation,
             sync_rewrites=sync_rewrites,
             ffprobe_bin=ffprobe_bin,
+            source_origins=matroska_source_origins(
+                [*declared_sources, *(Path(ref.path) for ref in video_artifacts if not ref.reencoded)],
+                ffprobe_bin, cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
+            ),
         )
         dovi_video_indexes = {
             index

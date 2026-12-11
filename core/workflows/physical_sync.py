@@ -272,12 +272,14 @@ def _subtitle_has_events(path: Path) -> bool:
 
 def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffprobe",
                      cancel_cb: Callable[[], bool] | None = None, restore_matroska_origin: bool = False,
-                     empty_subtitle_artifact: Callable[[Any], Path] | None = None):
+                     empty_subtitle_artifact: Callable[[Any], Path] | None = None,
+                     native_origins: Mapping[Path, float] | None = None):
     """Pistes à réécrire préparées une à une (piste préparée = nouvelle source).
 
     `restore_matroska_origin` : assemblage natif, qui lit un Matroska avec ses horodatages bruts ;
     l'origine retirée à la préparation (audio : origine commune, sous-titre : départ du conteneur)
-    est rendue à la piste préparée d'une source Matroska. Le muxage FFmpeg ramène toutes les entrées
+    est rendue à la piste préparée d'une source Matroska, moins le départ que l'assemblage retire lui-même de
+    cette source (`native_origins`, s : `SourceInput.native_origin_s`). Le muxage FFmpeg ramène toutes les entrées
     à leur départ et les sources TS sont rebasées par la canonicalisation : rien à rendre.
     `empty_subtitle_artifact` : sous-titre dont le recalage retire tous les événements → piste vide
     (assemblage natif, en-tête de l'origine) ; sans lui, refus explicite (`EmptySubtitleRewrite`).
@@ -309,11 +311,13 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
             if path.suffix.lower() not in _MATROSKA_SUFFIXES:
                 continue
             fmt = payload.get("format")
+            native_ms = float((native_origins or {}).get(path, 0.0)) * 1000
             # Audio : origine commune retirée (-copyts + -itsoffset) ; sous-titre : départ du format
             # retiré par FFmpeg sans -copyts (un Matroska n'a pas de discontinuités).
             restore_origins[path] = {
-                "audio": origins.get(path, 0.0) * 1000,
-                "subtitle": (timestamp_seconds(fmt.get("start_time")) if isinstance(fmt, dict) else 0.0) * 1000,
+                "audio": origins.get(path, 0.0) * 1000 - native_ms,
+                "subtitle": (timestamp_seconds(fmt.get("start_time")) if isinstance(fmt, dict) else 0.0) * 1000
+                - native_ms,
             }
     restored: dict[Path, int] = {}
     kept: dict[tuple[int, str], int] = {}

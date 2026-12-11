@@ -152,9 +152,10 @@ Plus tard
 """
 
 
-def test_native_physical_subtitle_advanced_before_the_extracted_start_is_kept(tmp_path: Path) -> None:
-    """MKV à +500 ms, réplique à 600–850 ms avancée de 400 ms : 200–450 ms dans la sortie native
-    (l'origine entre dans le recalage avant l'écrêtage à zéro, la réplique n'est pas perdue)."""
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_physical_subtitle_advanced_before_the_output_start(tmp_path: Path, backend: str) -> None:
+    """MKV à +500 ms recalé sur son départ (vidéo à 0) : réplique à 100–350 ms avancée de 400 ms, entièrement avant
+    le départ de la sortie, retirée ; la suivante (2 000 ms) passe à 1 600 ms. Même résultat pour les deux backends."""
     srt = tmp_path / "early.srt"
     srt.write_text(_EARLY_SRT, encoding="utf-8")
     path = tmp_path / "early.mkv"
@@ -170,12 +171,13 @@ def test_native_physical_subtitle_advanced_before_the_extracted_start_is_kept(tm
     target.time_shift_ms = -400
     order = [(0, track.mkv_tid, track.entry_id) for track in tracks]
     config = RemuxConfig(sources=[SourceInput(path, 0, tracks)], output=tmp_path / "out.mkv", track_order=order,
-                         keep_chapters=False, mux_backend="native", sync_mode="physical", sync_subtitles="none",
+                         keep_chapters=False, mux_backend=backend, sync_mode="physical", sync_subtitles="none",
                          work_dir=tmp_path / "work")
     state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(config), timeout=120.0)
     assert state["failed"] is None, state["failed"]
-    _video, reference, shifted = _first_timestamps(config.output)
-    assert reference == pytest.approx(600, abs=5) and shifted == pytest.approx(200, abs=5), (reference, shifted)
+    video, reference, shifted = _first_timestamps(config.output)
+    assert video == 0, video
+    assert reference == pytest.approx(100, abs=5) and shifted == pytest.approx(1600, abs=5), (reference, shifted)
 
 
 def _block_bounds(path: Path) -> dict[int, tuple[int, int]]:
@@ -189,9 +191,9 @@ def _block_bounds(path: Path) -> dict[int, tuple[int, int]]:
     return bounds
 
 
-def test_native_physical_audio_advanced_before_the_extracted_start_is_not_cut(tmp_path: Path) -> None:
-    """MKV à +500 ms, FLAC avancé de 400 ms : départ à +100 ms dans la sortie native, rien de coupé
-    (les 400 premières millisecondes restent, l'origine couvre l'avance)."""
+def test_native_physical_audio_advanced_before_the_output_start_is_cut(tmp_path: Path) -> None:
+    """MKV à +500 ms recalé sur son départ (vidéo à 0, comme FFmpeg), FLAC avancé de 400 ms : ses 400 premières
+    millisecondes passent avant le départ de la sortie et sont coupées ; la suite garde sa place."""
     source = _audio_source(tmp_path)
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
     target = [track for track in tracks if track.track_type == "audio"][1]
@@ -202,9 +204,10 @@ def test_native_physical_audio_advanced_before_the_extracted_start_is_not_cut(tm
                          keep_chapters=False, mux_backend="native", sync_mode="physical", work_dir=tmp_path / "work")
     state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(config), timeout=120.0)
     assert state["failed"] is None, state["failed"]
-    (_v, _vl), (ref_first, ref_last), (first, last) = [_block_bounds(config.output)[n] for n in sorted(_block_bounds(config.output))]
-    assert first == pytest.approx(ref_first - 400, abs=30), (ref_first, first)
-    assert last - first == pytest.approx(ref_last - ref_first, abs=60), (ref_first, ref_last, first, last)
+    (video, _vl), (ref_first, ref_last), (first, last) = [_block_bounds(config.output)[n] for n in sorted(_block_bounds(config.output))]
+    assert video == 0 and ref_first == pytest.approx(0, abs=30), (video, ref_first)
+    assert first == pytest.approx(0, abs=30), (ref_first, first)
+    assert last == pytest.approx(ref_last - 400, abs=60), (ref_first, ref_last, first, last)
 
 
 _LONELY_SRT = """1
@@ -261,9 +264,9 @@ def _late_flac_source(tmp_path: Path) -> Path:
 
 @pytest.mark.parametrize("codec", ["FLAC", "AC3"])
 def test_native_physical_advanced_audio_keeps_its_own_delay_and_codec(tmp_path: Path, codec: str) -> None:
-    """FLAC à +700 ms (vidéo à +500 ms) avancé de 400 ms : son à +300 ms (retard propre gardé, comblé
-    de silence par la réécriture comme toute piste physique, jamais une copie remise à zéro qui le
-    placerait à +100 ms) ; variante AC-3 demandée : sortie en AC-3."""
+    """FLAC à +700 ms (vidéo à +500 ms : source recalée, son à +200 ms de la vidéo) avancé de 400 ms : fin du son
+    avancée d'autant (retard propre gardé, jamais une copie remise à zéro qui décalerait toute la piste) ; variante
+    AC-3 demandée : sortie en AC-3."""
     source = _late_flac_source(tmp_path)
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
     target = [track for track in tracks if track.track_type == "audio"][1]
@@ -278,7 +281,7 @@ def test_native_physical_advanced_audio_keeps_its_own_delay_and_codec(tmp_path: 
     assert state["failed"] is None, state["failed"]
     bounds = _block_bounds(config.output)
     (_v, _vl), (ref_first, ref_last), (_first, last) = [bounds[n] for n in sorted(bounds)]
-    assert ref_first == pytest.approx(700, abs=30), ref_first
+    assert ref_first == pytest.approx(200, abs=30), ref_first
     # Fin du son avancée de 400 ms comme son début : rien de coupé, retard propre conservé.
     assert last == pytest.approx(ref_last - 400, abs=60), (ref_last, last)
     codec_ids = [track.codec_id for track in MatroskaReader(config.output).tracks()]

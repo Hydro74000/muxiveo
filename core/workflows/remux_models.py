@@ -284,6 +284,11 @@ class SourceInput:
     #: un artefact P7 en avance sur la lecture de sa playlist (comme ``avoid_negative_ts`` de FFmpeg). Suit la source
     #: dans ses intermédiaires (réécriture, synchro physique, variantes).
     timeline_shift_ms:       int                    = field(default=0, repr=False)
+    #: Départ (s) d'un Matroska lu directement par l'assemblage natif, retiré de toutes ses routes et de ses chapitres :
+    #: chaque source recalée sur son propre départ, comme le muxage FFmpeg et l'analyse de synchro (sinon une source
+    #: étrangère qui démarre après zéro serait décalée de l'écart des départs). Fixé au lancement du remux natif ; 0
+    #: pour les autres sources et les artefacts produits (déjà sur la chronologie de sortie).
+    native_origin_s:         float                  = field(default=0.0, repr=False)
 
 
 # =============================================================================

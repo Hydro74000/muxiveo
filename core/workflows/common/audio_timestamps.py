@@ -92,6 +92,36 @@ def probe_timestamp_payload(
         raise RemuxError(f"Origine temporelle illisible : {source.name}") from exc
 
 
+#: Blocs examinés en tête d'un Matroska pour reconnaître un départ nul sans processus.
+_HEAD_BLOCKS = 64
+
+
+def matroska_input_origin(source: Path, ffprobe: str, *, cancel_cb: Callable[[], bool] | None = None) -> float:
+    """Départ (s) que FFmpeg retire d'un Matroska lu sans ``-copyts`` : origine commune du conteneur, pré-roll d'un
+    CodecDelay exclu (:func:`common_timestamp_origin`).
+
+    Un bloc à zéro parmi les premiers du fichier (cas courant) : départ nul, lu sans processus. Sinon (départ tardif,
+    bloc négatif, aucun bloc) : valeur exacte de FFmpeg, sondée par FFprobe.
+    """
+    from core.matroska.reader import MatroskaReader
+
+    blocks = MatroskaReader(Path(source)).blocks(read_payload=False)
+    try:
+        for count, block in enumerate(blocks):
+            timestamp = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+            if timestamp == 0:
+                return 0.0
+            if timestamp < 0 or count + 1 >= _HEAD_BLOCKS:
+                break
+    except (OSError, ValueError):
+        pass  # en-tête illisible ici : FFprobe tranche (et signale un fichier vraiment illisible)
+    finally:
+        close = getattr(blocks, "close", None)
+        if close is not None:
+            close()
+    return common_timestamp_origin(probe_timestamp_payload(Path(source), ffprobe, cancel_cb=cancel_cb))
+
+
 def input_timestamp_offset_args(offset_s: float) -> list[str]:
     """Compense le rebasage FFmpeg d'une seule entrée, sans modifier les autres sources."""
     return ["-itsoffset", f"{offset_s:.9f}"] if offset_s else []
