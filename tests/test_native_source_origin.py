@@ -437,3 +437,19 @@ def test_a_p7_rewrite_integrates_the_artifact_origin(tmp_path: Path, monkeypatch
         config, video_artifacts=[NativeVideoArtifactRef(p7)], materialized_audio=dict(rewrites.audio),
         resolved_subtitles=[], sync_rewrites=rewrites, source_origins=origins)
     assert _shifts(plan)[0] == 0 and plan.ordered_tracks[1].time_shift_ns == 0
+
+
+@pytest.mark.parametrize(("start_time", "sub_start", "expected"), [
+    ("2.000000", "0.100000", (0.1, 2.0)),       # réplique en avance : base sur la réplique, reste 1,9 s au recalage
+    ("-0.200000", "0.100000", (-0.2, -0.2)),    # départ négatif : base = origine, rien à recaler (jamais négatif)
+    ("36000.000000", "36000.100000", (36000.0, 36000.0)),  # départ à 10 h : instants extraits petits (ASS)
+    ("1.000000", None, (1.0, 1.0)),             # départ inconnu de la piste : origine du format
+])
+def test_subtitle_extraction_base_never_exceeds_the_first_cue(start_time, sub_start, expected) -> None:
+    from core.workflows.common.audio_timestamps import subtitle_extraction_base
+
+    stream = {"index": 2, **({"start_time": sub_start} if sub_start else {})}
+    payload = {"format": {"start_time": start_time, "format_name": "matroska,webm"}, "streams": [stream]}
+    base, origin = subtitle_extraction_base(payload, 2)
+    assert (base, origin) == pytest.approx(expected)
+    assert origin - base >= 0

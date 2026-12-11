@@ -8,8 +8,8 @@ from typing import Any, Callable, Mapping
 
 from core.bluray import append_ffmpeg_input_args
 from core.workflows.common.audio_timestamps import (
-    common_timestamp_origin, ffmpeg_input_origin, input_timestamp_offset_args, preroll_input_offset,
-    probe_origin_payload, probe_timestamp_payload, timestamp_seconds,
+    common_timestamp_origin, input_timestamp_offset_args, preroll_input_offset,
+    probe_origin_payload, probe_timestamp_payload, subtitle_extraction_base, timestamp_seconds,
 )
 
 from core.workflows.remux_models import RemuxError, SourceInput
@@ -139,12 +139,14 @@ _NATIVE_OFFSET_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "pgs", "s_hdmv/
 
 def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, float] | None = None,
                          sample_rates: Mapping[tuple[Path, int], int] | None = None,
+                         subtitle_bases: Mapping[tuple[Path, int], float] | None = None,
                          restore_origins: Mapping[Path, Mapping[str, float]] | None = None,
                          restored: dict[Path, int] | None = None,
                          kept_offsets: dict[tuple[int, str], int] | None = None, native: bool = False):
     """Décrit chaque piste transformée ; le même contrat sert à la preview.
 
     ``sample_rates`` : débits des pistes audio (source, index), connus après la sonde du lancement.
+    ``subtitle_bases`` : base (s) d'extraction des sous-titres texte (source, index), :func:`subtitle_extraction_base`.
     ``restore_origins`` : origine (ms, par type de piste) retirée à l'extraction et à rendre à la
     piste préparée (assemblage natif) : sous-titre, intégrée au recalage avant l'écrêtage à zéro ;
     audio, intégrée pour la part qui serait coupée, le reste noté dans ``restored`` (sortie → ms,
@@ -208,11 +210,12 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
             if fold:
                 calibration = calibration.with_start_offset(calibration.segments[0].shift_ms + fold)
             restored_ms = round(origin_ms - fold)
-        # Sous-titre extrait avec ses horodatages bruts (origine retirée par le recalage, :func:`prepare_physical`) :
+        # Sous-titre extrait en -copyts sur sa base (reste de l'origine retiré par le recalage, :func:`prepare_physical`) :
         # FFmpeg décalerait sinon toute la piste pour ramener à zéro une réplique antérieure au départ de la source.
         timestamp_args = ["-copyts", *input_timestamp_offset_args(
             -(source_origins or {}).get(Path(mapped.source_path), 0.0),
-        )] if track.track_type == "audio" else ["-copyts"]
+        )] if track.track_type == "audio" else ["-copyts", *input_timestamp_offset_args(
+            -(subtitle_bases or {}).get((Path(mapped.source_path), int(mapped.stream_index)), 0.0))]
         base = [str(ffmpeg), "-y", "-nostdin", "-v", "error", *timestamp_args]
         append_ffmpeg_input_args(base, mapped.source_path)
         base.extend(["-map", f"0:{mapped.stream_index}"])
@@ -324,9 +327,17 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
             }
     restored: dict[Path, int] = {}
     kept: dict[tuple[int, str], int] = {}
-    origin_payloads: dict[Path, dict[str, object]] = {}
+    # Sous-titres texte : (base, origine) d'extraction, une sonde par source qui en porte.
+    subtitle_origins: dict[tuple[Path, int], tuple[float, float]] = {}
+    for source in config.sources:
+        indexes = {int(track.mkv_tid) for track in source.tracks if track.track_type == "subtitle"}
+        if indexes:
+            payload = probe_origin_payload(Path(source.path), ffprobe, cancel_cb=cancel_cb)
+            for index in indexes:
+                subtitle_origins[(Path(source.path), index)] = subtitle_extraction_base(payload, index)
     for mapped, output, command, calibration in preparation_commands(
             config, root, ffmpeg, source_origins=origins, sample_rates=sample_rates,
+            subtitle_bases={key: base for key, (base, _origin) in subtitle_origins.items()},
             restore_origins=restore_origins, restored=restored, kept_offsets=kept,
             native=restore_matroska_origin):
         if log is not None:
@@ -362,12 +373,10 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
             fmt = payload.get("format")
             timestamp_offsets[output] = timestamp_seconds(fmt.get("start_time")) if isinstance(fmt, dict) else 0.0
         if mapped.track.track_type == "subtitle":
-            path = Path(mapped.source_path)
-            if path not in origin_payloads:
-                origin_payloads[path] = probe_origin_payload(path, ffprobe, cancel_cb=cancel_cb)
-            # Origine que FFmpeg retire d'une extraction sans -copyts : chronologie de la piste préparée inchangée.
-            shift_file(output, output, calibration.translated(
-                ffmpeg_input_origin(origin_payloads[path], [int(mapped.stream_index)]) * 1000))
+            # Reste de l'origine que FFmpeg retire d'une extraction sans -copyts : chronologie de la piste préparée
+            # inchangée.
+            base, origin = subtitle_origins.get((Path(mapped.source_path), int(mapped.stream_index)), (0.0, 0.0))
+            shift_file(output, output, calibration.translated((origin - base) * 1000))
             if not _subtitle_has_events(output):
                 if empty_subtitle_artifact is None:
                     raise EmptySubtitleRewrite(

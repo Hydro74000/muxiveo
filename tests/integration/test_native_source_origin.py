@@ -358,3 +358,55 @@ def test_encode_rewritten_early_subtitle_keeps_its_raw_timing(
         assert state["failed"] is None, state["failed"]
         assert _first_packets(output)[0] == pytest.approx(0.0, abs=0.002), backend
         assert _subtitle_times(output) == pytest.approx(expected, abs=0.002), backend
+
+
+_ASS = """[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, \
+StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,Réplique
+"""
+
+
+@pytest.mark.parametrize(("video_s", "kind", "calibration", "expected"), [
+    # Départ à −200 ms, réplique brute à 0,1 s (0,3 s recalée), coupure à 100 ms (+150 ms au-delà) : 0,45 s.
+    (-0.2, "srt", ((0, 0.0), (100, 150.0)), 0.45),
+    # Départ à 10 h, réplique ASS 0,1 s plus tard, +250 ms : 0,35 s (l'ASS plafonne ses instants à 9:59:59.99).
+    (36000.0, "ass", ((0, 250.0),), 0.35),
+])
+@pytest.mark.parametrize(("mode", "rewrite"), [("container", True), ("physical", False)])
+def test_a_rewritten_subtitle_is_extracted_from_a_safe_base(
+        tmp_path: Path, video_s: float, kind: str, calibration: tuple, expected: float, mode: str,
+        rewrite: bool) -> None:
+    """Extraction en -copyts décalée d'une base jamais postérieure à la première réplique : départ négatif (calibration
+    à coupure restée valide) et départ lointain (ASS non plafonné) gardent leurs répliques."""
+    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+
+    base = tmp_path / "base.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-c:v", "ffv1", str(base))
+    text = tmp_path / f"cue.{kind}"
+    text.write_text(_ASS if kind == "ass" else "1\n00:00:00,000 --> 00:00:00,500\nRéplique\n", encoding="utf-8")
+    source = tmp_path / "source.mkv"
+    _ffmpeg("-itsoffset", str(video_s), "-i", str(base), "-itsoffset", str(video_s + 0.3 if video_s < 0 else
+                                                                               video_s + 0.1), "-i", str(text),
+            "-map", "0:v", "-map", "1:s", "-c", "copy", "-copyts", "-avoid_negative_ts", "disabled", str(source))
+    payload = SyncCalibration(tuple(SyncSegment(start, shift) for start, shift in calibration)).to_dict()
+    for backend in ("ffmpeg", "native"):
+        inputs = tracks_from_file_info(FileInspector().inspect(source), file_id="safe")
+        tracks = [replace(track, sync_calibration=payload, time_shift_ms=int(calibration[0][1]))
+                  if track.track_type == "subtitle" else track for track in inputs]
+        output = tmp_path / f"{mode}-{backend}.mkv"
+        state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe",
+                                        sync_rewrite_enabled=rewrite).run(RemuxConfig(
+            sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+            track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+            mux_backend=backend, work_dir=tmp_path / f"work-{mode}-{backend}", sync_mode=mode)), timeout=180.0)
+        assert state["failed"] is None, state["failed"]
+        assert _first_packets(output)[0] == pytest.approx(0.0, abs=0.002), backend
+        assert _subtitle_times(output) == pytest.approx([expected], abs=0.002), backend

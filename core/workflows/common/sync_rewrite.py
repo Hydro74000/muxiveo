@@ -23,8 +23,8 @@ from core.subtitle_codec import CONVERT_TO_SRT
 from core.workflows.remux_models import RemuxError
 from core.workflows.audio_sync import SYNC_AUDIO_ORIGIN_FILTER  # noqa: F401  (réexport)
 from core.workflows.common.audio_timestamps import (
-    common_timestamp_origin, ffmpeg_input_origin, input_timestamp_offset_args, preroll_input_offset,
-    probe_origin_payload, probe_timestamp_payload, timestamp_seconds,
+    common_timestamp_origin, input_timestamp_offset_args, preroll_input_offset,
+    probe_origin_payload, probe_timestamp_payload, subtitle_extraction_base, timestamp_seconds,
 )
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 
@@ -1159,16 +1159,19 @@ class SyncRewriteService:
         extracted = self._unique_path(tmp_dir, f"sync_rewrite_{token}_raw{ext}")
         shifted = self._unique_path(tmp_dir, f"sync_rewrite_{token}_shifted{ext}")
         destination = self._unique_path(tmp_dir, f"sync_rewrite_{token}.mks")
-        # Horodatages bruts (-copyts) : un texte ne porte pas d'instant négatif, et FFmpeg, faute de pouvoir écrire
-        # une réplique antérieure au départ de la source, décalerait toute la piste pour la ramener à zéro. L'origine
-        # que FFmpeg aurait retirée est intégrée au recalage, qui décide seul de ce qui passe sous zéro.
-        origin_ms = ffmpeg_input_origin(
-            probe_origin_payload(source, self._ffprobe, cancel_cb=cancel_cb), [stream_index]) * 1000
+        # Un texte ne porte pas d'instant négatif : FFmpeg, faute de pouvoir écrire une réplique antérieure au départ
+        # de la source, décalerait toute la piste pour la ramener à zéro. Extraction en -copyts sur une base jamais
+        # postérieure à la première réplique ; le reste de l'origine que FFmpeg aurait retirée est intégré au
+        # recalage, qui décide seul de ce qui passe sous zéro.
+        base_s, origin_s = subtitle_extraction_base(
+            probe_origin_payload(source, self._ffprobe, cancel_cb=cancel_cb), stream_index)
+        origin_ms = (origin_s - base_s) * 1000
         extract_cmd = [
             self._ffmpeg,
             "-hide_banner", "-y",
             *self._progress_args,
             "-copyts",
+            *input_timestamp_offset_args(-base_s),
         ]
         append_ffmpeg_input_args(extract_cmd, source)
         extract_cmd.extend([

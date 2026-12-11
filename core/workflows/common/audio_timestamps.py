@@ -305,3 +305,19 @@ def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequenc
     ]
     return min(starts) if starts else start
 
+
+
+def subtitle_extraction_base(payload: Mapping[str, object], stream_index: int) -> tuple[float, float]:
+    """(base, origine) en s pour extraire une piste de sous-titres texte sans rien perdre.
+
+    Origine : celle que FFmpeg retire d'une extraction sans ``-copyts`` (:func:`ffmpeg_input_origin`). Base :
+    l'origine, ou le premier horodatage de la piste s'il est antérieur (réplique en avance sur l'image et le son).
+    Extraction en ``-copyts`` décalée de ``-base`` : instants jamais négatifs (un texte n'en porte pas, FFmpeg
+    décalerait toute la piste) ni démesurés (ASS plafonné à 9:59:59.99), origine − base (≥ 0) laissée au recalage."""
+    origin = ffmpeg_input_origin(payload, [stream_index])
+    streams = payload.get("streams")
+    for stream in streams if isinstance(streams, list) else []:
+        if (isinstance(stream, dict) and str(stream.get("index", "")) == str(int(stream_index))
+                and stream.get("start_time") not in (None, "", "N/A")):
+            return min(origin, timestamp_seconds(stream.get("start_time"))), origin
+    return origin, origin

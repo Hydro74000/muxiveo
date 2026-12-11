@@ -165,7 +165,8 @@ class SyncCalibration:
 
     def translated(self, donor_ms: float, output_ms: float = 0.0) -> SyncCalibration:
         """Même calibration quand la chronologie de la cible avance de ``donor_ms`` et celle de la sortie de
-        ``output_ms`` : ``o = d × r + s`` donne ``s' = s + output − donor × r``, débuts de segment + ``donor``."""
+        ``output_ms`` : ``o = d × r + s`` donne ``s' = s + output − donor × r``, débuts de segment + ``donor``
+        (``donor_ms`` ≥ 0 : un début de segment ne passe jamais avant celui du premier)."""
         ratio = self._stretch_ratio()
         segments = tuple(SyncSegment(segment.start_ms + donor_ms if index else 0.0,
                                      segment.shift_ms + output_ms - donor_ms * ratio)
