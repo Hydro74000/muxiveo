@@ -42,20 +42,39 @@ def _ffmpeg(*args: str) -> None:
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
 
 
-def _source(path: Path, video_s: float, audio_s: float, *, chapters: bool = False) -> Path:
-    """Vidéo à ``video_s``, AC-3 à ``audio_s`` portant un bip de 100 ms à 0,5 s de son début (horodatages gardés)."""
+def _source(path: Path, video_s: float, audio_s: float, *, chapters: bool = False,
+            subtitle_s: float | None = None) -> Path:
+    """Vidéo à ``video_s``, AC-3 à ``audio_s`` portant un bip de 100 ms à 0,5 s de son début, réplique SRT de 0,5 s à
+    ``subtitle_s`` (horodatages gardés)."""
     base = path.with_name(f"{path.stem}.base.mkv")
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=6",
             "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=0.1",
             "-filter_complex", "[1:a]adelay=500:all=1,apad=whole_dur=5[a]",
             "-map", "0:v", "-map", "[a]", "-c:v", "ffv1", "-c:a", "ac3", str(base))
     args = ["-itsoffset", str(video_s), "-i", str(base), "-itsoffset", str(audio_s), "-i", str(base)]
+    maps = ["-map", "0:v", "-map", "1:a"]
+    if subtitle_s is not None:
+        srt = path.with_suffix(".srt")
+        srt.write_text("1\n00:00:00,000 --> 00:00:00,500\nRéplique\n", encoding="utf-8")
+        args += ["-itsoffset", str(subtitle_s), "-i", str(srt)]
+        maps += ["-map", "2:s"]
     if chapters:
         meta = path.with_suffix(".txt")
         meta.write_text(_CHAPTERS, encoding="utf-8")
-        args += ["-i", str(meta), "-map_chapters", "2"]
-    _ffmpeg(*args, "-map", "0:v", "-map", "1:a", "-c", "copy", "-copyts", str(path))
+        args += ["-i", str(meta), "-map_chapters", str(3 if subtitle_s is not None else 2)]
+    _ffmpeg(*args, *maps, "-c", "copy", "-copyts", str(path))
     return path
+
+
+def _first_packets(path: Path) -> list[float]:
+    """Premier horodatage de chaque piste (ordre des pistes)."""
+    payload = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time", "-of", "json", str(path)],
+        check=True, capture_output=True, text=True).stdout)
+    first: dict[int, float] = {}
+    for packet in payload["packets"]:
+        first.setdefault(int(packet["stream_index"]), float(packet["pts_time"]))
+    return [first[index] for index in sorted(first)]
 
 
 def _starts(path: Path) -> tuple[float, list[float]]:
@@ -78,7 +97,8 @@ def _beep_from_video(path: Path) -> float:
 
 
 def _remux(tmp_path: Path, output: Path, sources: list[Path], *, backend: str, audio_shift_ms: int = 0,
-           rewrite: bool = False, mode: str = "container", chapters: bool = False) -> Path:
+           rewrite: bool = False, mode: str = "container", chapters: bool = False,
+           drop: frozenset[str] = frozenset()) -> Path:
     """Vidéo de la première source, audio de la dernière (décalé de ``audio_shift_ms``)."""
     inputs: list[SourceInput] = []
     order: list[tuple[int, int, str]] = []
@@ -87,6 +107,7 @@ def _remux(tmp_path: Path, output: Path, sources: list[Path], *, backend: str, a
         if len(sources) > 1:
             kept = "video" if index == 0 else "audio"
             tracks = [track for track in tracks if track.track_type == kept]
+        tracks = [track for track in tracks if track.track_type not in drop]
         tracks = [replace(track, time_shift_ms=audio_shift_ms) if track.track_type == "audio" else track
                   for track in tracks]
         inputs.append(SourceInput(path=path, file_index=index, tracks=tracks, has_chapters=chapters and index == 0))
@@ -138,7 +159,8 @@ def test_chapters_of_a_matroska_starting_late_follow_its_tracks(tmp_path: Path) 
 
 
 def _encode(tmp_path: Path, output: Path, *, video_source: Path, audio_source: Path, video_codec: str,
-            audio_codec: str, backend: str, extra_video: Path | None = None) -> Path:
+            audio_codec: str, backend: str, extra_video: Path | None = None, subtitles: bool = False,
+            chapters: bool = False) -> Path:
     videos = [VideoEncodeSettings(codec=video_codec, crf=30, preset="ultrafast", source_path=video_source,
                                   stream_index=0)]
     if extra_video is not None:
@@ -148,7 +170,8 @@ def _encode(tmp_path: Path, output: Path, *, video_source: Path, audio_source: P
         video_source, output, work_dir=tmp_path / f"work-{output.stem}", video=videos[0],
         video_tracks=videos if extra_video is not None else [],
         audio_tracks=[AudioTrackSettings(1, codec=audio_codec, source_path=audio_source)],
-        copy_subtitles=False, keep_chapters=False, mux_backend=backend,
+        subtitle_tracks=[(video_source, 2)] if subtitles else [], copy_subtitles=False, keep_chapters=chapters,
+        mux_backend=backend,
     )
     state = wait_task(EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False).run(config), timeout=300.0)
     assert state["failed"] is None, state["failed"]
@@ -176,3 +199,68 @@ def test_encode_tracks_of_a_matroska_starting_late_are_placed_like_ffmpeg(
                          extra_video=other if multi else None)
         # Tolérance : FFmpeg retarde parfois la vidéo d'une trame AC-3 (32 ms) au muxage direct.
         assert _beep_from_video(output) == pytest.approx(expected, abs=0.035), backend
+        if multi:
+            # Seconde vidéo (départ 3 s d'une source à 2,5 s) : 0,5 s ; première : 0,3 s.
+            first = _first_packets(output)
+            assert first[1] - first[0] == pytest.approx(0.2, abs=0.002), backend
+
+
+@pytest.mark.parametrize("subtitle_s", [0.0, 0.1])
+@pytest.mark.parametrize("keep_subtitle", [False, True])
+def test_an_early_subtitle_moves_the_remux_output_like_ffmpeg(
+        tmp_path: Path, subtitle_s: float, keep_subtitle: bool) -> None:
+    """Image et son à 2 s, réplique à ``subtitle_s`` (plus d'une seconde d'avance : hors départ de FFmpeg). Réplique
+    écartée : vidéo à 0 ; retenue : gardée à son instant, toute la sortie avance d'autant (FFmpeg), aussi en natif."""
+    source = _source(tmp_path / "early.mkv", 2.0, 2.0, subtitle_s=subtitle_s)
+    lead = 2.0 - subtitle_s if keep_subtitle else 0.0
+    for backend in ("ffmpeg", "native"):
+        output = _remux(tmp_path, tmp_path / f"{backend}.mkv", [source], backend=backend,
+                        drop=frozenset() if keep_subtitle else frozenset({"subtitle"}))
+        first = _first_packets(output)
+        assert first[0] == pytest.approx(lead, abs=0.002), backend
+        if keep_subtitle:
+            assert first[2] == pytest.approx(0.0, abs=0.002), backend
+        assert _beep_from_video(output) == pytest.approx(0.5, abs=0.005), backend
+
+
+@pytest.mark.parametrize(("video_s", "audio_s", "subtitle_s", "expected"), [
+    (1.0, 0.7, 1.5, (0.3, 0.8)),   # départ 0,7 s : vidéo 0,3 s, réplique 0,8 s
+    (2.0, 2.0, 0.1, (1.9, 0.0)),   # réplique 1,9 s avant le départ : gardée à 0, vidéo à 1,9 s
+])
+def test_encode_subtitles_and_chapters_of_a_matroska_starting_late_follow_ffmpeg(
+        tmp_path: Path, video_s: float, audio_s: float, subtitle_s: float, expected: tuple[float, float]) -> None:
+    """Vidéo réencodée, audio et sous-titre copiés, chapitres (1 s, 2 s) : mêmes instants que le muxage FFmpeg ;
+    chapitres avancés avec les pistes quand une réplique antérieure au départ décale toute la sortie (natif)."""
+    source = _source(tmp_path / "late.mkv", video_s, audio_s, chapters=True, subtitle_s=subtitle_s)
+    origin = expected[0] - video_s
+    for backend in ("ffmpeg", "native"):
+        output = _encode(tmp_path, tmp_path / f"{backend}.mkv", video_source=source, audio_source=source,
+                         video_codec="libx264", audio_codec="copy", backend=backend, subtitles=True, chapters=True)
+        first = _first_packets(output)
+        assert (first[0], first[2]) == pytest.approx(expected, abs=0.035), backend
+        assert _beep_from_video(output) == pytest.approx(audio_s + 0.5 - video_s, abs=0.035), backend
+        if backend == "native" or expected[1] > 0:
+            # Chapitres sur la chronologie des pistes ; FFmpeg ne décale que les paquets pour garder une réplique
+            # antérieure au départ (avoid_negative_ts), pas les chapitres : le natif les garde avec les pistes.
+            assert _starts(output)[1] == pytest.approx([1.0 + origin, 2.0 + origin], abs=0.002), backend
+
+
+def test_encode_aliased_lines_of_a_matroska_starting_late_keep_their_own_delay(tmp_path: Path) -> None:
+    """Deux lignes du même audio (100 ms, 450 ms) d'une source à 0,7 s : recalées sur ce départ comme la vidéo."""
+    from core.workflows.common.track_types import TrackOffset
+
+    source = _source(tmp_path / "late.mkv", 1.0, 0.7)
+    for backend in ("ffmpeg", "native"):
+        output = tmp_path / f"{backend}.mkv"
+        config = EncodeConfig(
+            source, output, work_dir=tmp_path / f"work-{backend}",
+            video=VideoEncodeSettings(codec="copy", stream_index=0),
+            audio_tracks=[AudioTrackSettings(1, source_path=source, track_entry_id="a1"),
+                          AudioTrackSettings(1, source_path=source, track_entry_id="a2")],
+            copy_subtitles=False, keep_chapters=False, mux_backend=backend,
+            track_time_offsets=[TrackOffset("audio", source, 1, 100, track_entry_id="a1"),
+                                TrackOffset("audio", source, 1, 450, track_entry_id="a2")],
+        )
+        state = wait_task(EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False).run(config), timeout=300.0)
+        assert state["failed"] is None, state["failed"]
+        assert _first_packets(output) == pytest.approx([0.3, 0.1, 0.45], abs=0.006), backend

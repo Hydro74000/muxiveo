@@ -154,6 +154,8 @@ def substitute(config: EncodeConfig,
         track_time_offsets=offsets,
         tag_sources=[path for path in config.tag_sources if lookup(path) is None],
         attachment_streams=[(path, index) for path, index in config.attachment_streams if lookup(path) is None],
+        playlist_timeline_sources=[*config.playlist_timeline_sources,
+                                   *(str(artifact.path) for _plan, artifact in artifacts.values())],
     )
     return replaced
 

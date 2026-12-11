@@ -704,6 +704,9 @@ class EncodeConfig:
     #: Flux inspectés au moment de la sélection (``"chemin|index"`` → (PID MPEG-TS ou None, codec)) : une playlist
     #: préparée les confronte à son inventaire du lancement.
     inspected_streams: dict[str, tuple[int | None, str]] = field(default_factory=dict)
+    #: Artefacts P7 substitués à leur playlist (``bluray_p7.substitute``) : sur la chronologie de lecture de la
+    #: playlist, jamais recalés sur leur propre départ à l'assemblage natif (comme au remux).
+    playlist_timeline_sources: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.video_tracks and self.video is not None:

@@ -254,13 +254,15 @@ class _Route:
         self._cleared_objects = b""
 
     def packets(self, sequence: int, block: MatroskaBlock) -> list[MatroskaMuxPacket]:
-        block = quantize_block(block, self.scale_ns)
-        source_timestamp_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
-        shifted_timestamp_ns = source_timestamp_ns + self.offset_ns
+        # Décalage appliqué avant la quantification (départ d'une source plus fin que la milliseconde) : un décalage
+        # en ticks entiers commute avec elle.
         if self.offset_ns:
-            block = replace(
-                block, timestamp_ms=round(shifted_timestamp_ns / 1_000_000), timestamp_ns=shifted_timestamp_ns,
-            )
+            source_timestamp_ns = (block.timestamp_ns if block.timestamp_ns is not None
+                                   else block.timestamp_ms * 1_000_000)
+            shifted = source_timestamp_ns + self.offset_ns
+            block = replace(block, timestamp_ms=round(shifted / 1_000_000), timestamp_ns=shifted)
+        block = quantize_block(block, self.scale_ns)
+        shifted_timestamp_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
         if shifted_timestamp_ns < 0:
             self._below_zero(sequence, block, shifted_timestamp_ns)
             return self._text_at_zero(sequence, block, shifted_timestamp_ns)
@@ -650,6 +652,9 @@ class MatroskaAssemblyTrack:
     name: str | None = None
     flags: MatroskaTrackFlags | None = None
     time_shift_ms: int = 0
+    #: Complément du décalage en ns (départ d'une source Matroska à une échelle plus fine que la milliseconde) :
+    #: appliqué avant la quantification de la sortie, comme FFmpeg retire le départ dans l'échelle de l'entrée.
+    time_shift_ns: int = 0
     #: Provenance complémentaire pour reconstruire les UIDs de façon stable
     #: (ex. ``"audio:2:aac"`` pour une variante matérialisée).
     provenance: str = ""
@@ -661,6 +666,11 @@ class MatroskaAssemblyTrack:
     #: HDR10 statique du flux (SEI MDCV / CLL) posé dans l'élément Colour du TrackEntry : piste réencodée dont
     #: l'artefact ne le déclare pas (images arrivées sans métadonnées à l'encodeur).
     static_hdr: StaticHdrColour | None = None
+
+
+def _track_shift_ns(track: MatroskaAssemblyTrack) -> int:
+    """Décalage total d'une piste d'assemblage (ns)."""
+    return int(track.time_shift_ms or 0) * 1_000_000 + int(track.time_shift_ns or 0)
 
 
 def _origin_identity(origin: tuple[Path, int], stream_keys: Mapping[tuple[Path, int], str] | None) -> tuple:
@@ -730,6 +740,8 @@ class MatroskaAssemblyPlan:
     chapter_source: Path | None = None
     #: Translation des chapitres copiés (ms) : décalage global d'assemblage de leur source.
     chapter_shift_ms: int = 0
+    #: Complément en ns de ``chapter_shift_ms`` (départ de la source des chapitres).
+    chapter_shift_ns: int = 0
     tag_overrides: dict[str, str] | None = None
     tag_copy_sources: tuple[Path, ...] = ()
     #: Sources dont seuls les tags ciblant une piste retenue sont copiés (en-têtes de
@@ -764,7 +776,7 @@ def copied_chapters(plan: MatroskaAssemblyPlan, reader: MatroskaReader | None,
     removed = 0
     for raw in reader.raw_top_level(CHAPTERS_ID):
         rewritten, count = remap_chapter_tracks(MatroskaReader._raw_payload(raw), uid_map,
-                                                plan.chapter_shift_ms * 1_000_000)
+                                                plan.chapter_shift_ms * 1_000_000 + plan.chapter_shift_ns)
         removed += count
         if rewritten:
             parts.append(rewritten)
@@ -1030,7 +1042,7 @@ def compile_assembly_plan(
             patch_flags=track.flags is not None,
             remove_closed_captions=track.remove_closed_captions,
         ))
-        packet_routes.append((track.artifact, source_track.number, output_index, int(track.time_shift_ms or 0),
+        packet_routes.append((track.artifact, source_track.number, output_index, _track_shift_ns(track),
                               source_track.codec_id, source_track.track_type == 17))
 
     # Une route par piste de sortie. Les routes d'un même artefact partagent une
@@ -1040,8 +1052,8 @@ def compile_assembly_plan(
     # disposition des sources.
     routes_by_artifact: dict[Path, list[_Route]] = {}
     ordered_routes: list[tuple[Path, _Route]] = []
-    for artifact, track_number, output_index, offset_ms, codec_id, subtitle in packet_routes:
-        route = _Route(track_number, output_index, offset_ms * 1_000_000, timestamp_scale_ns, codec_id, subtitle)
+    for artifact, track_number, output_index, offset_ns, codec_id, subtitle in packet_routes:
+        route = _Route(track_number, output_index, offset_ns, timestamp_scale_ns, codec_id, subtitle)
         routes_by_artifact.setdefault(artifact, []).append(route)
         ordered_routes.append((artifact, route))
     shared_reads = {
@@ -1145,7 +1157,8 @@ def compile_assembly_plan(
                (track.flag_enabled, track.flag_default, track.flag_forced, track.flag_hearing_impaired,
                 track.flag_visual_impaired, track.flag_original, track.flag_commentary))
               for track in output_tracks),
-        tuple((int(track.time_shift_ms or 0), str(track.provenance or ""),
+        tuple((int(track.time_shift_ms or 0), *((track.time_shift_ns,) if track.time_shift_ns else ()),
+               str(track.provenance or ""),
                None if track.origin is None else _origin_identity(track.origin, stream_keys),
                bool(track.remove_closed_captions),
                *(() if track.static_hdr is None or track.static_hdr.empty else (track.static_hdr,)))
@@ -1158,7 +1171,7 @@ def compile_assembly_plan(
     # la compilation. Le writer calcule la durée et les statistiques exactes
     # dans l'unique passe d'écriture (sélection, lacing et offsets compris).
     max_duration_ns = max((
-        max(0, duration + int(track.time_shift_ms or 0) * 1_000_000)
+        max(0, duration + _track_shift_ns(track))
         for track in plan.ordered_tracks
         if (duration := readers[track.artifact].segment_duration_ns()) is not None
     ), default=0)

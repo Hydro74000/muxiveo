@@ -6,91 +6,172 @@ from pathlib import Path
 
 import pytest
 
+from core.inspector import ChapterEntry
+from core.matroska import reader as matroska_reader
+from core.matroska.assembly import _Route
+from core.matroska.chapter_tracks import remap_chapter_tracks
 from core.matroska.ebml import ascii_element, element, uint_element
 from core.matroska.ids import (
-    CLUSTER_ID, CODEC_ID_ID, EBML_HEADER_ID, SEGMENT_ID, SIMPLE_BLOCK_ID, TIMESTAMP_ID, TRACKS_ID, TRACK_ENTRY_ID,
-    TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID,
+    CLUSTER_ID, CODEC_ID_ID, EBML_HEADER_ID, INFO_ID, SEGMENT_ID, SIMPLE_BLOCK_ID, TIMESTAMP_ID, TIMESTAMP_SCALE_ID,
+    TRACKS_ID, TRACK_ENTRY_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID,
 )
+from core.matroska.reader import MatroskaBlock, payload_children
 from core.workflows import remux_backend
 from core.workflows.common import audio_timestamps
-from core.workflows.common.audio_timestamps import matroska_input_origin
+from core.workflows.common.audio_timestamps import MatroskaInputOrigin, matroska_input_origin
 from core.workflows.encode.models import AudioTrackSettings, EncodeConfig, VideoEncodeSettings
 from core.workflows.encode.runtime.native_mux import NativeVideoArtifactRef, build_encode_assembly_plan
 from core.workflows.remux_backend import remux_assembly_plan, with_native_origins
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 
-_TRACKS = ((1, 1, "V_MPEGH/ISO/HEVC"), (2, 2, "A_AC3"))
+_TRACKS = ((1, 1, "V_MPEGH/ISO/HEVC", 0), (2, 2, "A_AC3", 0))
+_UNKNOWN = b"\x01\xff\xff\xff\xff\xff\xff\xff"
 
 
-def _mkv(path: Path, cluster_ms: int, tracks: tuple[tuple[int, int, str], ...] = _TRACKS) -> Path:
-    """Matroska minimal : un Cluster à ``cluster_ms``, un bloc par piste à son début."""
+def _block(number: int, relative_ms: int) -> bytes:
+    return element(SIMPLE_BLOCK_ID, bytes([0x80 | number]) + relative_ms.to_bytes(2, "big", signed=True)
+                   + b"\x80" + bytes(8))
+
+
+def _mkv(path: Path, cluster_ms: int, tracks: tuple[tuple[int, int, str, int], ...] = _TRACKS, *,
+         unknown_cluster: bool = False, repeat: int = 1) -> Path:
+    """Matroska minimal : un Cluster à ``cluster_ms``, un bloc par piste (instant relatif donné), ``repeat`` fois."""
     entries = b"".join(element(TRACK_ENTRY_ID, uint_element(TRACK_NUMBER_ID, number) + uint_element(TRACK_UID_ID, number)
                                + uint_element(TRACK_TYPE_ID, kind) + ascii_element(CODEC_ID_ID, codec))
-                       for number, kind, codec in tracks)
-    blocks = b"".join(element(SIMPLE_BLOCK_ID, bytes([0x80 | number]) + b"\x00\x00\x80" + bytes(8))
-                      for number, _kind, _codec in tracks)
-    path.write_bytes(element(EBML_HEADER_ID, b"") + SEGMENT_ID + b"\xff" + element(TRACKS_ID, entries)
-                     + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, cluster_ms) + blocks))
+                       for number, kind, codec, _relative in tracks)
+    blocks = b"".join(_block(number, relative) for number, _kind, _codec, relative in tracks) * repeat
+    body = uint_element(TIMESTAMP_ID, cluster_ms) + blocks
+    cluster = CLUSTER_ID + _UNKNOWN + body if unknown_cluster else element(CLUSTER_ID, body)
+    path.write_bytes(element(EBML_HEADER_ID, b"") + SEGMENT_ID + b"\xff"
+                     + element(INFO_ID, uint_element(TIMESTAMP_SCALE_ID, 1_000_000)) + element(TRACKS_ID, entries)
+                     + cluster)
     return path
+
+
+def _probe(start: str, probed: list[Path] | None = None):
+    def probe(path: Path, _ffprobe: str, **_kwargs: object) -> dict[str, object]:
+        if probed is not None:
+            probed.append(path)
+        return {"format": {"start_time": start}, "streams": []}
+    return probe
+
+
+def _no_probe(*_args: object, **_kwargs: object) -> dict[str, object]:
+    pytest.fail("FFprobe lancé pour un départ nul")
 
 
 def test_a_matroska_starting_at_zero_needs_no_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = _mkv(tmp_path / "zero.mkv", 0)
-    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload",
-                        lambda *_args, **_kwargs: pytest.fail("FFprobe lancé pour un départ nul"))
-    assert matroska_input_origin(source, "ffprobe") == 0.0
+    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload", _no_probe)
+    assert matroska_input_origin(source, "ffprobe") == MatroskaInputOrigin()
+
+
+def test_an_unknown_size_cluster_is_never_scanned_to_its_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cluster de taille inconnue de 100 000 blocs : seuls les premiers sont lus, sans chercher sa fin."""
+    source = _mkv(tmp_path / "unknown.mkv", 0, unknown_cluster=True, repeat=50_000)
+    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload", _no_probe)
+    monkeypatch.setattr(matroska_reader.MatroskaReader, "top_level",
+                        lambda *_args: pytest.fail("Clusters parcourus"))
+    assert matroska_input_origin(source, "ffprobe").origin_ns == 0
+
+
+def test_a_subtitle_block_at_zero_does_not_make_a_zero_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Réplique à 0, image à 2 s : FFmpeg ignore la réplique (plus d'une seconde d'avance) et part de 2 s ; elle est
+    relevée comme avance à garder."""
+    source = _mkv(tmp_path / "early.mkv", 0, ((1, 1, "V_MPEG4/ISO/AVC", 2000), (2, 17, "S_TEXT/UTF8", 0)))
+    probed: list[Path] = []
+    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload", _probe("2.000000", probed))
+    origin = matroska_input_origin(source, "ffprobe")
+    assert probed == [source]
+    assert origin == MatroskaInputOrigin(2_000_000_000, {1: 0})
+    assert origin.lead_ns([0, 1]) == 2_000_000_000
+    assert origin.lead_ns([0]) == 0
 
 
 def test_a_matroska_starting_late_takes_the_ffmpeg_origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Départ tardif : origine exacte de FFmpeg (FFprobe), pré-roll d'un CodecDelay exclu."""
+    """Départ tardif : origine exacte de FFmpeg (FFprobe, en ns), pré-roll d'un CodecDelay exclu."""
     source = _mkv(tmp_path / "late.mkv", 1500)
     probed: list[Path] = []
-
-    def probe(path: Path, _ffprobe: str, **_kwargs: object) -> dict[str, object]:
-        probed.append(path)
-        return {"format": {"start_time": "1.480000"}, "streams": []}
-
-    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload", probe)
-    assert matroska_input_origin(source, "ffprobe") == pytest.approx(1.48)
+    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload", _probe("1.480500", probed))
+    assert matroska_input_origin(source, "ffprobe") == MatroskaInputOrigin(1_480_500_000)
     assert probed == [source]
 
 
+def test_the_origin_is_removed_before_quantization() -> None:
+    """Départ à 700,5 ms (échelle 100 µs) : le premier bloc tombe à zéro, pas à +1 ms."""
+    route = _Route(1, 0, -700_500_000, 1_000_000)
+    block = MatroskaBlock(track_number=1, timestamp_ms=701, flags=0x80, payload=b"x", timestamp_ns=700_500_000)
+    assert route.packets(0, block)[0].block.timestamp_ns == 0
+
+
 def _remux_tracks() -> list[TrackEntry]:
-    return [TrackEntry(0, "video", "HEVC", "", "und", ""), TrackEntry(1, "audio", "AC3", "", "und", "")]
+    return [TrackEntry(0, "video", "HEVC", "", "und", ""), TrackEntry(1, "audio", "AC3", "", "und", ""),
+            TrackEntry(2, "subtitle", "SRT", "", "und", "")]
 
 
 def test_only_participating_matroska_sources_get_their_origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    late = tmp_path / "late.mkv"
-    unused = tmp_path / "unused.mkv"
+    late = _mkv(tmp_path / "late.mkv", 1500)
+    alias = tmp_path / "alias.mkv"
+    alias.hardlink_to(late)
+    unused = _mkv(tmp_path / "unused.mkv", 1500)
     asked: list[Path] = []
     monkeypatch.setattr(remux_backend, "matroska_input_origin",
-                        lambda path, _ffprobe, **_kwargs: asked.append(Path(path)) or 1.5)
+                        lambda path, _ffprobe, **_kwargs: asked.append(Path(path)) or MatroskaInputOrigin(1_500_000_000))
     config = RemuxConfig(
         sources=[SourceInput(late, 0, _remux_tracks()), SourceInput(tmp_path / "film.mp4", 1, _remux_tracks()),
-                 SourceInput(unused, 2, _remux_tracks())],
-        output=tmp_path / "out.mkv", track_order=[(0, 0), (1, 1)], keep_chapters=False,
+                 SourceInput(unused, 2, _remux_tracks()), SourceInput(alias, 3, _remux_tracks())],
+        output=tmp_path / "out.mkv", track_order=[(0, 0), (1, 1), (3, 1)], keep_chapters=False,
     )
     sources = with_native_origins(config, "ffprobe").sources
-    assert [source.native_origin_s for source in sources] == [1.5, 0.0, 0.0]
-    assert asked == [late]
+    assert [source.native_origin_ns for source in sources] == [1_500_000_000, 0, 0, 1_500_000_000]
+    assert [source.timeline_shift_ms for source in sources] == [0, 0, 0, 0]
+    assert asked == [late]  # même fichier sous deux chemins : une sonde
+
+
+def test_an_early_subtitle_moves_the_whole_remux_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Réplique retenue 1,9 s avant le départ de sa source : toutes les sources et les chapitres personnalisés avancent
+    de 1,9 s ; non retenue, rien ne bouge."""
+    early = _mkv(tmp_path / "early.mkv", 0)
+    other = _mkv(tmp_path / "other.mkv", 0)
+    origins = {early: MatroskaInputOrigin(2_000_000_000, {2: 100_000_000}), other: MatroskaInputOrigin()}
+    monkeypatch.setattr(remux_backend, "matroska_input_origin", lambda path, _ffprobe, **_kwargs: origins[Path(path)])
+
+    def config(order: list[tuple[int, int]]) -> RemuxConfig:
+        return RemuxConfig(sources=[SourceInput(early, 0, _remux_tracks()), SourceInput(other, 1, _remux_tracks())],
+                           output=tmp_path / "out.mkv", track_order=order, keep_chapters=False,
+                           chapter_overrides=[ChapterEntry(1.0, "A")])
+
+    moved = with_native_origins(config([(0, 0), (0, 2), (1, 1)]), "ffprobe")
+    assert [source.timeline_shift_ms for source in moved.sources] == [1900, 1900]
+    assert [source.native_origin_ns for source in moved.sources] == [2_000_000_000, 0]
+    assert moved.chapter_overrides == [ChapterEntry(2.9, "A")]
+    kept = with_native_origins(config([(0, 0), (1, 1)]), "ffprobe")
+    assert [source.timeline_shift_ms for source in kept.sources] == [0, 0]
+    assert kept.chapter_overrides == [ChapterEntry(1.0, "A")]
 
 
 def test_remux_plan_removes_the_origin_from_routes_and_chapters(tmp_path: Path) -> None:
-    source = SourceInput(_mkv(tmp_path / "late.mkv", 1500), 0, [*_remux_tracks()], has_chapters=True,
-                         timeline_shift_ms=100, native_origin_s=1.5)
+    source = SourceInput(_mkv(tmp_path / "late.mkv", 1500), 0, [*_remux_tracks()[:2]], has_chapters=True,
+                         timeline_shift_ms=100, native_origin_ns=1_500_000_000)
     source.tracks[1].time_shift_ms = 50
     plan = remux_assembly_plan(RemuxConfig(sources=[source], output=tmp_path / "out.mkv",
                                            track_order=[(0, 0), (0, 1)], keep_chapters=True))
-    assert [track.time_shift_ms for track in plan.ordered_tracks] == [100 - 1500, 50 + 100 - 1500]
-    assert plan.chapter_shift_ms == 100 - 1500
+    assert [(track.time_shift_ms, track.time_shift_ns) for track in plan.ordered_tracks] == [
+        (100, -1_500_000_000), (150, -1_500_000_000)]
+    assert (plan.chapter_shift_ms, plan.chapter_shift_ns) == (100, -1_500_000_000)
+
+
+def _shifts(plan) -> list[int]:
+    return [track.time_shift_ms * 1_000_000 + track.time_shift_ns for track in plan.ordered_tracks]
 
 
 def test_encode_plan_removes_the_origin_from_direct_routes_only(tmp_path: Path) -> None:
     """Vidéo et audio copiés lus dans la source : départ retiré ; vidéo réencodée et audio matérialisé (déjà recalés
-    par FFmpeg) : inchangés."""
+    par FFmpeg) : inchangés ; copie patchée placée sur la chronologie brute de sa source : départ de la source."""
     source = _mkv(tmp_path / "late.mkv", 1500)
-    encoded = _mkv(tmp_path / "encoded.mkv", 0, ((1, 1, "V_MPEGH/ISO/HEVC"),))
-    materialized = _mkv(tmp_path / "audio.mka", 0, ((1, 2, "A_AAC"),))
+    encoded = _mkv(tmp_path / "encoded.mkv", 0, ((1, 1, "V_MPEGH/ISO/HEVC", 0),))
+    patched = _mkv(tmp_path / "patched.mkv", 0, ((1, 1, "V_MPEGH/ISO/HEVC", 0),))
+    materialized = _mkv(tmp_path / "audio.mka", 0, ((1, 2, "A_AAC", 0),))
     config = EncodeConfig(
         source, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy"),
         audio_tracks=[AudioTrackSettings(1, codec="copy"), AudioTrackSettings(1, codec="aac")],
@@ -98,8 +179,74 @@ def test_encode_plan_removes_the_origin_from_direct_routes_only(tmp_path: Path) 
     )
     plan = build_encode_assembly_plan(
         config,
-        video_artifacts=[NativeVideoArtifactRef(source), NativeVideoArtifactRef(encoded, reencoded=True)],
-        materialized_audio={1: materialized}, resolved_subtitles=[], source_origins={source: 1.5},
+        video_artifacts=[NativeVideoArtifactRef(source), NativeVideoArtifactRef(encoded, reencoded=True,
+                                                                               timeline_source=source),
+                         NativeVideoArtifactRef(patched, timeline_source=source)],
+        materialized_audio={1: materialized}, resolved_subtitles=[],
+        source_origins={source: MatroskaInputOrigin(1_500_000_000), patched: MatroskaInputOrigin(300_000_000)},
     )
-    assert [track.time_shift_ms for track in plan.ordered_tracks] == [-1500, 0, -1500, 0]
-    assert plan.chapter_shift_ms == -1500
+    assert _shifts(plan) == [-1_500_000_000, 0, -1_500_000_000, -1_500_000_000, 0]
+    assert plan.chapter_shift_ns == -1_500_000_000
+
+
+def test_encode_plan_keeps_a_p7_artifact_on_its_playlist_timeline(tmp_path: Path) -> None:
+    """Artefact P7 (et son alias) : pistes lues telles quelles, vidéo réencodée rendue à son départ."""
+    p7 = _mkv(tmp_path / "p7.mkv", 12)
+    alias = tmp_path / "alias.mkv"
+    alias.hardlink_to(p7)
+    encoded = _mkv(tmp_path / "encoded.mkv", 0, ((1, 1, "V_MPEGH/ISO/HEVC", 0),))
+    config = EncodeConfig(
+        p7, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="libx265"),
+        audio_tracks=[AudioTrackSettings(1, codec="copy"), AudioTrackSettings(1, codec="copy", source_path=alias)],
+        copy_subtitles=False, keep_chapters=True, line_origins={str(alias): str(p7)},
+        playlist_timeline_sources=[str(p7)],
+    )
+    origin = MatroskaInputOrigin(12_000_000)
+    plan = build_encode_assembly_plan(
+        config, video_artifacts=[NativeVideoArtifactRef(encoded, reencoded=True, timeline_source=p7)],
+        materialized_audio={}, resolved_subtitles=[], source_origins={p7: origin, alias: origin},
+    )
+    assert _shifts(plan) == [12_000_000, 0, 0]
+    assert plan.chapter_shift_ns == 0
+
+
+def test_an_early_subtitle_moves_the_whole_encode_output(tmp_path: Path) -> None:
+    source = _mkv(tmp_path / "early.mkv", 0, ((1, 1, "V_MPEG4/ISO/AVC", 2000), (2, 2, "A_AC3", 2000),
+                                              (3, 17, "S_TEXT/UTF8", 0)))
+    encoded = _mkv(tmp_path / "encoded.mkv", 0, ((1, 1, "V_MPEGH/ISO/HEVC", 0),))
+    config = EncodeConfig(
+        source, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="libx265"),
+        audio_tracks=[AudioTrackSettings(1, codec="copy")], keep_chapters=True,
+    )
+    plan = build_encode_assembly_plan(
+        config, video_artifacts=[NativeVideoArtifactRef(encoded, reencoded=True, timeline_source=source)],
+        materialized_audio={}, resolved_subtitles=[(source, 2)],
+        source_origins={source: MatroskaInputOrigin(2_000_000_000, {2: 100_000_000})},
+    )
+    assert _shifts(plan) == [1_900_000_000, -100_000_000, -100_000_000]
+    assert plan.chapter_shift_ns == -100_000_000
+
+
+def _chapters(*atoms: tuple[int, int | None]) -> bytes:
+    def atom(start: int, end: int | None) -> bytes:
+        return element(b"\xb6", uint_element(b"\x73\xc4", start) + uint_element(b"\x91", start)
+                       + (uint_element(b"\x92", end) if end is not None else b""))
+    return element(b"\x45\xb9", b"".join(atom(start, end) for start, end in atoms))
+
+
+def _times(chapters: bytes) -> list[tuple[int, ...]]:
+    (_chapters_id, payload), = payload_children(chapters)
+    (_edition_id, edition), = payload_children(payload)
+    return [tuple(int.from_bytes(value, "big") for key, value in payload_children(atom) if key in (b"\x91", b"\x92"))
+            for key, atom in payload_children(edition) if key == b"\xb6"]
+
+
+def test_a_chapter_ending_before_the_output_start_is_dropped() -> None:
+    """Départ à 700 ms : 100–500 ms retiré (comme FFmpeg), 600–1100 ms ramené à 0–400 ms ; sans fin propre, la fin
+    est le début du chapitre suivant."""
+    ms = 1_000_000
+    rewritten, removed = remap_chapter_tracks(_chapters((100 * ms, 500 * ms), (600 * ms, 1100 * ms)), {}, -700 * ms)
+    assert (_times(rewritten), removed) == ([(0, 400 * ms)], 0)
+    rewritten, removed = remap_chapter_tracks(_chapters((100 * ms, None), (600 * ms, None), (800 * ms, None)), {},
+                                              -700 * ms)
+    assert (_times(rewritten), removed) == ([(0,), (100 * ms,)], 0)

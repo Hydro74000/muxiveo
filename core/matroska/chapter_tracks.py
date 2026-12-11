@@ -26,9 +26,22 @@ CHAPTER_TIME_IDS = (bytes.fromhex("91"), bytes.fromhex("92"))  # ChapterTimeStar
 CHAPTER_SEGMENT_UUID_ID = bytes.fromhex("6e67")  # chapitre lié : bornes dans l'horloge d'un autre segment
 
 
-def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: int = 0) -> tuple[bytes | None, int]:
-    """Chapitre réécrit (``None`` : retiré) et nombre de chapitres retirés (lui-même et ses enfants compris) ;
-    ``shift_ns`` : début et fin translatés (jamais sous zéro)."""
+def _atom_time(payload: bytes, time_id: bytes) -> int | None:
+    """``ChapterTimeStart`` / ``ChapterTimeEnd`` d'un chapitre (ns), ``None`` si absent."""
+    return next((int.from_bytes(value, "big") for element_id, value in payload_children(payload)
+                 if element_id == time_id), None)
+
+
+def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: int = 0,
+                implicit_end_ns: int | None = None) -> tuple[bytes | None, int]:
+    """Chapitre réécrit (``None`` : retiré) et nombre de chapitres retirés faute de piste ciblée (lui-même et ses
+    enfants compris) ; ``shift_ns`` : début et fin translatés (jamais sous zéro). Chapitre fini avant le départ de la
+    sortie (fin, ou début du chapitre suivant ``implicit_end_ns`` sans fin propre, passée sous zéro) : retiré sans être
+    compté, comme FFmpeg écarte un chapitre antérieur au départ de son entrée."""
+    end_ns = _atom_time(payload, CHAPTER_TIME_IDS[1])
+    end_ns = implicit_end_ns if end_ns is None else end_ns
+    if shift_ns < 0 and end_ns is not None and end_ns + shift_ns < 0:
+        return None, 0
     parts: list[bytes] = []
     removed = 0
     for element_id, value in payload_children(payload):
@@ -84,6 +97,9 @@ def remap_chapter_tracks(chapters_payload: bytes, uid_map: Mapping[int, Sequence
             continue
         parts: list[bytes] = []
         atoms = 0
+        starts = sorted(start for edition_id, edition_value in payload_children(value)
+                        if edition_id == CHAPTER_ATOM_ID
+                        and (start := _atom_time(edition_value, CHAPTER_TIME_IDS[0])) is not None)
         # Édition liée à d'autres segments (RFC 9559 § 17.2.1) : bornes dans l'horloge de chaque segment, et
         # chapitres imbriqués contraints par leur parent → édition laissée telle quelle.
         edition_shift = 0 if _links_segments(value) else shift_ns
@@ -91,7 +107,10 @@ def remap_chapter_tracks(chapters_payload: bytes, uid_map: Mapping[int, Sequence
             if edition_id == CRC32_ID:
                 continue
             if edition_id == CHAPTER_ATOM_ID:
-                atom, count = _remap_atom(edition_value, uid_map, edition_shift)
+                start = _atom_time(edition_value, CHAPTER_TIME_IDS[0])
+                # Fin implicite d'un chapitre sans ChapterTimeEnd : début du suivant (FFmpeg la complète ainsi).
+                following = next((item for item in starts if start is not None and item > start), None)
+                atom, count = _remap_atom(edition_value, uid_map, edition_shift, following)
                 removed += count
                 if atom is not None:
                     parts.append(atom)

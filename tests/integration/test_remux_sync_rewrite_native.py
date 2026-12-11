@@ -418,8 +418,8 @@ def test_dts_of_a_source_starting_late_advanced_keeps_its_content(tmp_path: Path
 
 def test_rewritten_track_of_a_second_occurrence_keeps_the_shared_file_origin(tmp_path: Path) -> None:
     """Même MKV (départ +500 ms) en deux occurrences : vidéo directe par la première, AC-3 réécrit (retard de 200 ms
-    réencodé, silence en tête) par la seconde. Le MKV garde ses PTS (route directe de la première) : la piste réécrite
-    part avec la vidéo, comme si une seule occurrence portait les deux pistes (sans le correctif : à 0)."""
+    réencodé, silence en tête) par la seconde. Les deux occurrences sont recalées sur le départ du fichier (comme
+    FFmpeg) : vidéo à 0 et piste réécrite partie avec elle, comme si une seule occurrence portait les deux pistes."""
     base = tmp_path / "base.mkv"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-f", "lavfi", "-i",
             "sine=frequency=440:sample_rate=48000:duration=3", "-map", "0:v", "-map", "1:a", "-c:v", "ffv1",
@@ -440,6 +440,7 @@ def test_rewritten_track_of_a_second_occurrence_keeps_the_shared_file_origin(tmp
     starts = {stream["codec_type"]: float(stream["start_time"]) for stream in json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "json", str(output)],
         check=True, capture_output=True, text=True).stdout)["streams"]}
+    assert starts["video"] == pytest.approx(0.0, abs=0.002)
     assert abs(starts["audio"] - starts["video"]) < 0.002
 
 
@@ -498,12 +499,12 @@ def _shown(path: Path, times_ms: tuple[int, ...]) -> list[bool]:
 
 
 def _pgs_remux(tmp_path: Path, sets: list[tuple[int, list[bytes]]], shift_ms: int,
-               sync_mode: str = "container") -> tuple[Path, Path]:
+               sync_mode: str = "container", video_s: float = 0.0) -> tuple[Path, Path]:
     sup = tmp_path / "in.sup"
     sup.write_bytes(_sup(sets))
     source = tmp_path / "pgs.mkv"
-    _ffmpeg("-copyts", "-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-i", str(sup), "-map", "0:v", "-map", "1:s",
-            "-c:v", "ffv1", "-c:s", "copy", str(source))
+    _ffmpeg("-copyts", "-itsoffset", str(video_s), "-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-i", str(sup),
+            "-map", "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "copy", str(source))
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="pgs")
     tracks = [replace(track, time_shift_ms=shift_ms) if track.track_type == "subtitle" else track for track in tracks]
     output = tmp_path / "pgs_native.mkv"
@@ -577,6 +578,25 @@ def test_physical_sync_keeps_a_constant_pgs_delay_as_an_assembly_offset(tmp_path
 
     _source, output = _pgs_remux(tmp_path, [(600, subtitle(1)), (1200, erase())], -800, sync_mode="physical")
     assert _shown(output, (0, 399, 400)) == [True, True, False]
+
+
+def test_physical_sync_keeps_a_pgs_delay_on_a_matroska_starting_late(tmp_path: Path) -> None:
+    """PGS de 1 100 à 1 700 ms dans un MKV dont la vidéo démarre vers 500 ms : recalé sur ce départ, puis décalé de
+    −800 ms (visible de 0 jusqu'à l'effacement recalé), vidéo à 0."""
+    from tests._bluray_ts import erase, subtitle
+
+    source, output = _pgs_remux(tmp_path, [(1100, subtitle(1)), (1700, erase())], -800, sync_mode="physical",
+                                video_s=0.5)
+
+    def first_video_ms(path: Path) -> int:
+        reader = MatroskaReader(path)
+        video = next(track.number for track in reader.tracks() if track.track_type == 1)
+        return next(reader.blocks(track_numbers={video}, read_payload=False)).timestamp_ms
+
+    origin = first_video_ms(source)  # départ réel de la vidéo (≈ 500 ms)
+    assert first_video_ms(output) == 0
+    end = 1700 - origin - 800
+    assert _shown(output, (0, end - 1, end)) == [True, True, False]
 
 
 def test_physical_sync_with_ffmpeg_still_refuses_a_shifted_pgs(tmp_path: Path) -> None:

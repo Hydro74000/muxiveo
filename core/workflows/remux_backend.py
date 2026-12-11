@@ -71,7 +71,7 @@ from core.workdir import (
 )
 from core.workflows.common.ffmpeg_runtime import ffmpeg_progress_args, ffmpeg_version_log_line
 from core.workflows.common.sync_rewrite import SyncRewriteService
-from core.workflows.common.audio_timestamps import matroska_input_origin
+from core.workflows.common.audio_timestamps import MatroskaInputOrigin, file_identity, matroska_input_origin
 from core.workflows.remux_sync_rewrite import (
     NativeRewrite,
     SyncRewriteSettings,
@@ -219,28 +219,41 @@ class FfmpegRemuxBackend:
         return self.execute_callback(config)
 
 
-def _source_shift_ms(source: SourceInput) -> int:
-    """Décalage d'assemblage de toute la source : décalage global, moins le départ d'un Matroska lu directement."""
-    return source.timeline_shift_ms - round(source.native_origin_s * 1000)
-
-
 def with_native_origins(
     config: RemuxConfig, ffprobe_bin: str, cancel_cb: Callable[[], bool] | None = None,
 ) -> RemuxConfig:
-    """Départ de chaque Matroska participant lu directement (``SourceInput.native_origin_s``), comme FFmpeg recale
-    chaque entrée (:func:`matroska_input_origin` : sans processus pour un départ nul)."""
+    """Départ de chaque Matroska participant lu directement (``SourceInput.native_origin_ns``), comme FFmpeg recale
+    chaque entrée (:func:`matroska_input_origin` : sans processus pour un départ nul, une sonde par fichier).
+
+    Sous-titre retenu antérieur au départ de sa source (de plus d'une seconde : hors ``start_time`` de FFmpeg) :
+    toute la sortie avance d'autant (``timeline_shift_ms`` de chaque source, chapitres personnalisés), comme FFmpeg
+    la décale pour le garder."""
     participating = participating_source_indexes(config)
-    payloads: dict[Path, float] = {}
-    sources: list[SourceInput] = []
+    routed: dict[int, set[int]] = {}
+    for item in resolve_mapped_tracks(config):
+        routed.setdefault(item.source_file_index, set()).add(int(item.stream_index))
+    probed: dict[tuple[int, int], MatroskaInputOrigin] = {}
+    origins: dict[int, MatroskaInputOrigin] = {}
     for source in config.sources:
         path = Path(source.path)
         if source.file_index not in participating or path.suffix.lower() not in MATROSKA_EXTENSIONS:
-            sources.append(source)
             continue
-        if path not in payloads:
-            payloads[path] = matroska_input_origin(path, ffprobe_bin, cancel_cb=cancel_cb)
-        sources.append(replace(source, native_origin_s=payloads[path]) if payloads[path] else source)
-    return replace(config, sources=sources)
+        identity = file_identity(path)
+        if identity not in probed:
+            probed[identity] = matroska_input_origin(path, ffprobe_bin, cancel_cb=cancel_cb)
+        origins[source.file_index] = probed[identity]
+    lead_ms = round(max((origin.lead_ns(routed.get(index, ())) for index, origin in origins.items()), default=0)
+                    / 1_000_000)
+    sources = []
+    for source in config.sources:
+        origin_ns = origins[source.file_index].origin_ns if source.file_index in origins else 0
+        if origin_ns or lead_ms:
+            source = replace(source, native_origin_ns=origin_ns, timeline_shift_ms=source.timeline_shift_ms + lead_ms)
+        sources.append(source)
+    chapters = config.chapter_overrides
+    if lead_ms and chapters is not None:
+        chapters = [replace(chapter, timecode_s=chapter.timecode_s + lead_ms / 1000) for chapter in chapters]
+    return replace(config, sources=sources, chapter_overrides=chapters)
 
 
 def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
@@ -272,7 +285,9 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
                 original=track.flag_original,
                 commentary=track.flag_commentary,
             ),
-            time_shift_ms=int(track.time_shift_ms or 0) + _source_shift_ms(source_by_index[item.source_file_index]),
+            time_shift_ms=int(track.time_shift_ms or 0) + source_by_index[item.source_file_index].timeline_shift_ms,
+            # Matroska lu directement : départ de la source retiré (ns, avant quantification).
+            time_shift_ns=-source_by_index[item.source_file_index].native_origin_ns,
             remove_closed_captions=bool(track.remove_closed_captions) if track.is_video else False,
             # Piste réécrite : tags et TrackEntry de la piste d'origine suivent la sortie.
             origin=track.rewrite_origin,
@@ -290,7 +305,7 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
 
     chapter_entries = tuple(config.chapter_overrides) if config.chapter_overrides is not None else None
     chapter_source: Path | None = None
-    chapter_shift_ms = 0
+    chapter_shift_ms = chapter_shift_ns = 0
     if chapter_entries is None and config.keep_chapters:
         chapter_index = config.chapter_source_index
         if chapter_index is None or chapter_index not in participating:
@@ -301,7 +316,8 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
         if chapter_index not in participating:
             chapter_index = config.sources[0].file_index
         chapter_source = source_by_index[chapter_index].path
-        chapter_shift_ms = _source_shift_ms(source_by_index[chapter_index])
+        chapter_shift_ms = source_by_index[chapter_index].timeline_shift_ms
+        chapter_shift_ns = -source_by_index[chapter_index].native_origin_ns
 
     return MatroskaAssemblyPlan(
         output=config.output,
@@ -311,6 +327,7 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
         chapter_entries=chapter_entries,
         chapter_source=chapter_source,
         chapter_shift_ms=chapter_shift_ms,
+        chapter_shift_ns=chapter_shift_ns,
         tag_overrides=resolved_global_tags(config) if config.tag_overrides is not None else None,
         tag_copy_sources=tuple(source.path for source in config.sources if source.copy_tags),
         segment_title=(
@@ -600,8 +617,8 @@ def run_native_remux(
                     ffprobe=ffprobe_bin, cancel_cb=signals._cancel_event.is_set,
                     # Assemblage natif : un Matroska est lu avec ses horodatages bruts, moins son départ.
                     restore_matroska_origin=True, empty_subtitle_artifact=_empty_subtitle,
-                    native_origins={Path(source.path): source.native_origin_s for source in prepared_config.sources
-                                    if source.native_origin_s},
+                    native_origins={Path(source.path): source.native_origin_ns for source in prepared_config.sources
+                                    if source.native_origin_ns},
                 )
             native_rewrites: list[NativeRewrite] = []
             if sync_rewrite is not None and prepared_config.sync_mode == "container":
@@ -765,8 +782,8 @@ def run_native_remux(
 
                 def _native_origin(rewrite: NativeRewrite) -> float | None:
                     source = current_sources.get(rewrite.origin_source_index)
-                    if source is not None and source.native_origin_s:
-                        return source.native_origin_s  # Matroska recalé sur son départ, routé ou non
+                    if source is not None and source.native_origin_ns:
+                        return source.native_origin_ns / 1e9  # Matroska recalé sur son départ, routé ou non
                     if (source is not None and rewrite.origin_path.suffix.lower() in MATROSKA_EXTENSIONS
                             and source.path in routed_paths):
                         return 0.0
@@ -833,7 +850,7 @@ def run_native_remux(
                                         f":{variant.target_codec}",
                         timeline_shift_ms=source.timeline_shift_ms,
                         # Variante d'une piste ordinaire d'un Matroska : horodatages bruts, départ de la source retiré.
-                        native_origin_s=0.0 if rewritten else source.native_origin_s,
+                        native_origin_ns=0 if rewritten else source.native_origin_ns,
                     )
                     new_sources.append(new_source)
                     variant_order.append((next_source_index, 0, materialized_track.entry_id))

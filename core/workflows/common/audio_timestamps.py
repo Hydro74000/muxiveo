@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -92,34 +94,135 @@ def probe_timestamp_payload(
         raise RemuxError(f"Origine temporelle illisible : {source.name}") from exc
 
 
-#: Blocs examinés en tête d'un Matroska pour reconnaître un départ nul sans processus.
+def file_identity(path: Path) -> tuple[int, int]:
+    """Identité d'un fichier (périphérique, inœud) : un même fichier sous plusieurs chemins (alias de ligne, lien) n'est
+    sondé qu'une fois."""
+    stat = Path(path).stat()
+    return stat.st_dev, stat.st_ino
+
+
+#: Blocs examinés en tête d'un Matroska : départ nul reconnu sans processus, sous-titres antérieurs au départ relevés.
 _HEAD_BLOCKS = 64
+_VIDEO_AUDIO_TYPES = frozenset({1, 2})
+_SUBTITLE_TYPE = 17
 
 
-def matroska_input_origin(source: Path, ffprobe: str, *, cancel_cb: Callable[[], bool] | None = None) -> float:
-    """Départ (s) que FFmpeg retire d'un Matroska lu sans ``-copyts`` : origine commune du conteneur, pré-roll d'un
-    CodecDelay exclu (:func:`common_timestamp_origin`).
+@dataclass(frozen=True)
+class MatroskaInputOrigin:
+    """Départ (ns) que FFmpeg retire d'un Matroska lu sans ``-copyts`` et premier horodatage (ns) de chaque piste de
+    sous-titres (position de la piste) relevé en tête du fichier, avant ce départ."""
 
-    Un bloc à zéro parmi les premiers du fichier (cas courant) : départ nul, lu sans processus. Sinon (départ tardif,
-    bloc négatif, aucun bloc) : valeur exacte de FFmpeg, sondée par FFprobe.
+    origin_ns: int = 0
+    early_subtitles_ns: Mapping[int, int] = field(default_factory=dict)
+
+    def lead_ns(self, track_positions: Iterable[int]) -> int:
+        """Avance (ns) d'un sous-titre retenu sur le départ : FFmpeg ignore dans ``start_time`` un sous-titre antérieur
+        de plus d'une seconde à l'image et au son, puis décale toute la sortie pour le garder (horodatages jamais
+        négatifs)."""
+        first = [self.early_subtitles_ns[position] for position in track_positions
+                 if position in self.early_subtitles_ns]
+        return max(0, self.origin_ns - min(first)) if first else 0
+
+
+def _matroska_head(source: Path) -> tuple[bool, dict[int, int]]:
+    """Premiers blocs d'un Matroska (au plus ``_HEAD_BLOCKS``), lus élément par élément sans chercher la fin d'un
+    Cluster de taille inconnue : (bloc audio ou vidéo à zéro, premier horodatage ns de chaque piste de sous-titres).
+    Info et Tracks lus au passage avant le premier Cluster (sinon par le lecteur, via le SeekHead)."""
+    from core.matroska.reader import MatroskaReader, _read_vint_value, payload_children, read_element
+
+    reader = MatroskaReader(source)
+    segment = reader.segment()
+    end = segment.end if segment.end is not None else source.stat().st_size
+    kinds: dict[int, tuple[int, int]] | None = None
+    scale_ns: int | None = None
+    subtitles: dict[int, int] = {}
+    seen = 0
+
+    def uint(payload: bytes, key: bytes) -> int | None:
+        return next((int.from_bytes(value, "big") for element_id, value in payload_children(payload)
+                     if element_id == key), None)
+
+    def block(header: bytes, cluster_ts: int) -> bool:
+        """Bloc relevé ; vrai si c'est un bloc audio ou vidéo à zéro."""
+        number, length = _read_vint_value(header)
+        position, kind = (kinds or {}).get(number, (-1, 0))
+        timestamp = (cluster_ts + int.from_bytes(header[length:length + 2], "big", signed=True)) * (scale_ns or 0)
+        if kind in _VIDEO_AUDIO_TYPES:
+            return timestamp == 0
+        if kind == _SUBTITLE_TYPE:
+            subtitles.setdefault(position, timestamp)
+        return False
+
+    with source.open("rb") as fh:
+        fh.seek(segment.payload_offset)
+        while seen < _HEAD_BLOCKS and (item := read_element(fh, limit=end)) is not None:
+            if item.element_id != MatroskaReader.CLUSTER_ID:
+                if item.end is None:
+                    break
+                if item.element_id == MatroskaReader.INFO_ID and scale_ns is None:
+                    scale_ns = uint(fh.read(item.size or 0), MatroskaReader.TIMESTAMP_SCALE_ID) or 1_000_000
+                elif item.element_id == MatroskaReader.TRACKS_ID and kinds is None:
+                    entries = [entry for key, entry in payload_children(fh.read(item.size or 0))
+                               if key == MatroskaReader.TRACK_ENTRY_ID]
+                    kinds = {uint(entry, MatroskaReader.TRACK_NUMBER_ID) or 0:
+                             (position, uint(entry, MatroskaReader.TRACK_TYPE_ID) or 0)
+                             for position, entry in enumerate(entries)}
+                fh.seek(item.end)
+                continue
+            if kinds is None:
+                kinds = {track.number: (position, track.track_type)
+                         for position, track in enumerate(reader.tracks())}
+            if scale_ns is None:
+                scale_ns = reader.timestamp_scale_ns()
+            cluster_end = item.end if item.end is not None else end
+            cluster_ts = 0
+            while seen < _HEAD_BLOCKS and (child := read_element(fh, limit=cluster_end)) is not None:
+                if item.end is None and child.element_id in MatroskaReader.LEVEL1_IDS:
+                    fh.seek(child.offset)  # fin d'un Cluster de taille inconnue
+                    break
+                if child.end is None:
+                    return False, subtitles
+                if child.element_id == MatroskaReader.TIMESTAMP_ID:
+                    cluster_ts = int.from_bytes(fh.read(child.size or 0), "big")
+                elif child.element_id == MatroskaReader.SIMPLE_BLOCK_ID:
+                    seen += 1
+                    if block(fh.read(min(child.size or 0, 12)), cluster_ts):
+                        return True, subtitles
+                elif child.element_id == MatroskaReader.BLOCK_GROUP_ID:
+                    while fh.tell() < child.end and (part := read_element(fh, limit=child.end)) is not None:
+                        if part.element_id == MatroskaReader.BLOCK_ID:
+                            seen += 1
+                            if block(fh.read(min(part.size or 0, 12)), cluster_ts):
+                                return True, subtitles
+                            break
+                        if part.end is None:
+                            break
+                        fh.seek(part.end)
+                fh.seek(child.end)
+            else:
+                fh.seek(cluster_end)
+    return False, subtitles
+
+
+def matroska_input_origin(
+    source: Path, ffprobe: str, *, cancel_cb: Callable[[], bool] | None = None,
+) -> MatroskaInputOrigin:
+    """Départ d'un Matroska lu sans ``-copyts`` : origine commune du conteneur, pré-roll d'un CodecDelay exclu
+    (:func:`common_timestamp_origin`), sous-titres antérieurs relevés en tête.
+
+    Bloc audio ou vidéo à zéro parmi les premiers du fichier (cas courant) : départ nul, lu sans processus. Sinon
+    (départ tardif, bloc négatif, aucun bloc, en-tête illisible ici) : valeur de FFmpeg, sondée par FFprobe.
     """
-    from core.matroska.reader import MatroskaReader
-
-    blocks = MatroskaReader(Path(source)).blocks(read_payload=False)
     try:
-        for count, block in enumerate(blocks):
-            timestamp = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
-            if timestamp == 0:
-                return 0.0
-            if timestamp < 0 or count + 1 >= _HEAD_BLOCKS:
-                break
+        zero, subtitles = _matroska_head(Path(source))
     except (OSError, ValueError):
-        pass  # en-tête illisible ici : FFprobe tranche (et signale un fichier vraiment illisible)
-    finally:
-        close = getattr(blocks, "close", None)
-        if close is not None:
-            close()
-    return common_timestamp_origin(probe_timestamp_payload(Path(source), ffprobe, cancel_cb=cancel_cb))
+        zero, subtitles = False, {}  # en-tête illisible ici : FFprobe tranche (et signale un fichier illisible)
+    if zero:
+        return MatroskaInputOrigin()
+    origin_ns = round(common_timestamp_origin(probe_timestamp_payload(Path(source), ffprobe, cancel_cb=cancel_cb))
+                      * 1_000_000_000)
+    return MatroskaInputOrigin(origin_ns, {position: value for position, value in subtitles.items()
+                                           if value < origin_ns})
 
 
 def input_timestamp_offset_args(offset_s: float) -> list[str]:

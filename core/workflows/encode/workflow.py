@@ -1247,7 +1247,8 @@ class EncodeWorkflow(QObject):
         _assemble_encode_output_native(
             config,
             video_artifacts=[
-                _NativeVideoArtifactRef(Path(intermediate), 0, int(video_offset_ms or 0), reencoded=True),
+                _NativeVideoArtifactRef(Path(intermediate), 0, int(video_offset_ms or 0), reencoded=True,
+                                        timeline_source=self._video_source_path(config)),
             ],
             validation_override=self._validation_override_for(config),
             resolved_subtitles=self._plan_resolved_subtitles(plan),
@@ -1286,6 +1287,7 @@ class EncodeWorkflow(QObject):
                            - _stream_start_time(self._ffprobe_path(), Path(prepared.path), 0))
                 refs.append(_NativeVideoArtifactRef(
                     Path(prepared.path), 0, int(spec.offset_ms or 0) + round(1000 * shift_s),
+                    timeline_source=Path(spec.source),
                 ))
             elif str(spec.video.codec or "").strip().lower() == "copy":
                 refs.append(_NativeVideoArtifactRef(
@@ -1296,7 +1298,8 @@ class EncodeWorkflow(QObject):
                 # une fois, pour toute vidéo réencodée (l'intermédiaire peut repartir de zéro).
                 artifact_start_s = _stream_start_time(self._ffprobe_path(), Path(prepared.path), 0)
                 offset_ms = round(1000 * (prepared.start_offset_s - artifact_start_s))
-                refs.append(_NativeVideoArtifactRef(Path(prepared.path), 0, offset_ms, reencoded=True))
+                refs.append(_NativeVideoArtifactRef(Path(prepared.path), 0, offset_ms, reencoded=True,
+                                                    timeline_source=Path(spec.source)))
         _assemble_encode_output_native(
             config,
             video_artifacts=refs,
@@ -5075,7 +5078,7 @@ class EncodeWorkflow(QObject):
             commands = self._build_video_only_mkv_commands(
                 config, video, source, intermediate, offset_ms=video_offset_ms,
             )
-            video_artifacts = [_NativeVideoArtifactRef(intermediate, reencoded=True)]
+            video_artifacts = [_NativeVideoArtifactRef(intermediate, reencoded=True, timeline_source=source)]
 
         def _task() -> None:
             try:
