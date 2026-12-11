@@ -226,8 +226,8 @@ def with_native_origins(
     chaque entrée (:func:`matroska_input_origin` : sans processus pour un départ nul, une sonde par fichier).
 
     Sous-titre retenu antérieur au départ de sa source (de plus d'une seconde : hors ``start_time`` de FFmpeg), délai
-    de la piste compris : toute la sortie avance d'autant (millisecondes dans ``timeline_shift_ms`` de chaque source,
-    reste en ns retranché du départ des Matroska, chapitres personnalisés), comme FFmpeg la décale pour le garder."""
+    de la piste compris : toute la sortie avance d'autant (millisecondes arrondies dans ``timeline_shift_ms`` de chaque
+    source, reste en ns retranché du départ des Matroska, chapitres personnalisés), comme FFmpeg la décale pour le garder."""
     participating = participating_source_indexes(config)
     routed: dict[int, list[tuple[int, int]]] = {}
     for item in resolve_mapped_tracks(config):
@@ -245,7 +245,10 @@ def with_native_origins(
             probed[identity] = matroska_input_origin(path, ffprobe_bin, cancel_cb=cancel_cb)
         origins[source.file_index] = probed[identity]
     lead_ns = max((origin.lead_ns(routed.get(index, ())) for index, origin in origins.items()), default=0)
-    lead_ms, lead_rest_ns = divmod(lead_ns, 1_000_000)
+    # Millisecondes arrondies pour toutes les sources (une entrée non Matroska n'a que cette précision), reste signé
+    # retranché du départ des Matroska.
+    lead_ms = round(lead_ns / 1_000_000)
+    lead_rest_ns = lead_ns - lead_ms * 1_000_000
     sources = []
     for source in config.sources:
         origin_ns = origins[source.file_index].origin_ns - lead_rest_ns if source.file_index in origins else 0

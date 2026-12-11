@@ -539,8 +539,12 @@ def rewrite_native_sync_tracks(
     ffprobe_bin: str,
     cleanup_paths: list[Path],
     cancel_cb: Callable[[], bool] | None = None,
+    source_shift_ms: Mapping[Path, int] | None = None,
 ) -> NativeSyncRewrites:
     """Réécriture sync réelle des pistes audio/sous-titres décalées (miroir du chemin FFmpeg).
+
+    ``source_shift_ms`` : décalage d'assemblage d'une source (artefact P7 : départ rendu, :func:`playlist_shifts_ms`)
+    intégré à la réécriture, qui décide seule de ce qui passe sous zéro ; la piste réécrite n'en reçoit plus.
 
     Pistes en mode « offset » sans calibration : décalage laissé au TimeShift
     de l'assemblage. Une calibration multi-segments exige la réécriture ;
@@ -579,6 +583,14 @@ def rewrite_native_sync_tracks(
             return None
         if modes.get(key) == SYNC_REWRITE_MODE_OFFSET and calibration is None:
             return None
+        shift = int((source_shift_ms or {}).get(Path(source), 0))
+        if shift:
+            offset_ms += shift
+            if calibration is not None:
+                from core.workflows.sync_calibration import SyncCalibration
+
+                parsed = SyncCalibration.from_dict(calibration)
+                calibration = parsed.with_start_offset(parsed.segments[0].shift_ms + shift).to_dict()
         # Entrée lisible par FFmpeg : source Matroska, artefact canonique d'une source
         # non MKV, ou source d'origine d'une piste lue en flux (jamais un en-tête seul).
         artifact, artifact_index = preparation.rewrite_input_for_track(source, stream_index)
@@ -650,6 +662,14 @@ def rewrite_native_sync_tracks(
         if path is not None:
             result.subtitles[(subtitle_path, subtitle_index)] = path
     return result
+
+
+def playlist_shifts_ms(config: EncodeConfig, origins: Mapping[Path, MatroskaInputOrigin]) -> dict[Path, int]:
+    """Départ (ms) rendu aux pistes produites par FFmpeg depuis un artefact P7 (alias compris), qui garde la
+    chronologie de sa playlist : FFmpeg les a recalées sur le départ de l'artefact."""
+    playlist = {Path(path) for path in config.playlist_timeline_sources}
+    return {Path(path): round(origin.origin_ns / 1_000_000) for path, origin in origins.items()
+            if origin.origin_ns and Path(config.line_origins.get(str(path), str(path))) in playlist}
 
 
 def matroska_source_origins(
@@ -772,7 +792,8 @@ def build_encode_assembly_plan(
                     _rewritten_audio_time_shift(audio_artifact) if audio_index in sync_rewrites.audio
                     else _offset_ms(config, "audio", source, audio.stream_index)
                 ),
-                time_shift_ns=_produced_shift_ns(source),
+                # Réécrite : départ P7 déjà intégré à la réécriture.
+                time_shift_ns=0 if audio_index in sync_rewrites.audio else _produced_shift_ns(source),
                 provenance=f"audio:{audio.stream_index}:{audio.codec}",
                 origin=_line_origin(config, source, audio.stream_index)
                 or _matroska_origin(preparation, source, audio.stream_index),
@@ -795,7 +816,6 @@ def build_encode_assembly_plan(
                 artifact=rewritten,
                 artifact_track_index=0,
                 source_identity=_identity(subtitle_path),
-                time_shift_ns=_produced_shift_ns(subtitle_path),
                 origin=_line_origin(config, subtitle_path, subtitle_index)
                 or _matroska_origin(preparation, subtitle_path, subtitle_index),
             ))
@@ -1041,6 +1061,10 @@ def assemble_encode_output_native(
             stream_artifacts=streams,
         )
         preparation_cleanup_paths = preparation.cleanup_paths
+        # Sources déclarées seules : un intermédiaire produit n'est jamais une entrée de FFmpeg à recaler.
+        source_origins = matroska_source_origins(
+            declared_sources, ffprobe_bin, cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
+        )
         sync_rewrites = rewrite_native_sync_tracks(
             config,
             service=sync_rewrite,
@@ -1050,6 +1074,7 @@ def assemble_encode_output_native(
             ffprobe_bin=ffprobe_bin,
             cleanup_paths=audio_cleanup_paths,
             cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
+            source_shift_ms=playlist_shifts_ms(config, source_origins),
         )
         materialized_audio = materialize_audio_artifacts(
             config,
@@ -1068,11 +1093,7 @@ def assemble_encode_output_native(
             preparation=preparation,
             sync_rewrites=sync_rewrites,
             ffprobe_bin=ffprobe_bin,
-            # Sources déclarées seules : un intermédiaire produit n'est jamais une entrée de FFmpeg à recaler.
-            source_origins=matroska_source_origins(
-                declared_sources, ffprobe_bin,
-                cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
-            ),
+            source_origins=source_origins,
         )
         dovi_video_indexes = {
             index

@@ -45,6 +45,7 @@ def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: 
     if end_ns is None and not nested:
         end_ns = implicit_end_ns
     expired = shift_ns < 0 and end_ns is not None and end_ns + shift_ns < 0
+    following = _following_starts(payload) if shift_ns < 0 else {}
     parts: list[bytes] = []
     removed = 0
     kept_children = 0
@@ -64,7 +65,7 @@ def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: 
         elif element_id in CHAPTER_TIME_IDS and shift_ns:
             parts.append(uint_element(element_id, max(0, int.from_bytes(value, "big") + shift_ns)))
         elif element_id == CHAPTER_ATOM_ID:
-            child, count = _remap_atom(value, uid_map, shift_ns)
+            child, count = _remap_atom(value, uid_map, shift_ns, following.get(value))
             removed += count
             if child is not None:
                 parts.append(child)
@@ -74,6 +75,20 @@ def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: 
     if expired and not kept_children:
         return None, removed
     return element(CHAPTER_ATOM_ID, b"".join(parts)), removed
+
+
+def _following_starts(payload: bytes) -> dict[bytes, int]:
+    """Chapitres enfants d'un chapitre ou d'une édition → début du chapitre suivant du même niveau (fin implicite d'un
+    chapitre sans ChapterTimeEnd, comme FFmpeg la complète)."""
+    children = [value for element_id, value in payload_children(payload) if element_id == CHAPTER_ATOM_ID]
+    starts = sorted(start for value in children if (start := _atom_time(value, CHAPTER_TIME_IDS[0])) is not None)
+    result: dict[bytes, int] = {}
+    for value in children:
+        start = _atom_time(value, CHAPTER_TIME_IDS[0])
+        rank = bisect_right(starts, start) if start is not None else len(starts)
+        if rank < len(starts):
+            result[value] = starts[rank]
+    return result
 
 
 def _links_segments(payload: bytes) -> bool:
@@ -104,22 +119,15 @@ def remap_chapter_tracks(chapters_payload: bytes, uid_map: Mapping[int, Sequence
             continue
         parts: list[bytes] = []
         atoms = 0
-        starts = sorted(start for edition_id, edition_value in payload_children(value)
-                        if edition_id == CHAPTER_ATOM_ID
-                        and (start := _atom_time(edition_value, CHAPTER_TIME_IDS[0])) is not None) if shift_ns < 0 else []
         # Édition liée à d'autres segments (RFC 9559 § 17.2.1) : bornes dans l'horloge de chaque segment, et
         # chapitres imbriqués contraints par leur parent → édition laissée telle quelle.
         edition_shift = 0 if _links_segments(value) else shift_ns
+        following = _following_starts(value) if edition_shift < 0 else {}
         for edition_id, edition_value in payload_children(value):
             if edition_id == CRC32_ID:
                 continue
             if edition_id == CHAPTER_ATOM_ID:
-                following = None
-                if edition_shift < 0 and (start := _atom_time(edition_value, CHAPTER_TIME_IDS[0])) is not None:
-                    # Fin implicite d'un chapitre sans ChapterTimeEnd : début du suivant (FFmpeg la complète ainsi).
-                    rank = bisect_right(starts, start)
-                    following = starts[rank] if rank < len(starts) else None
-                atom, count = _remap_atom(edition_value, uid_map, edition_shift, following)
+                atom, count = _remap_atom(edition_value, uid_map, edition_shift, following.get(edition_value))
                 removed += count
                 if atom is not None:
                     parts.append(atom)

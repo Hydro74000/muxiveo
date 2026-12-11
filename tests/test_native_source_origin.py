@@ -323,3 +323,91 @@ def test_a_parent_chapter_is_kept_while_one_of_its_children_is_still_readable() 
     assert removed == 0 and len(atoms) == 2
     assert [_times(element(b"\x10\x43\xa7\x70", element(b"\x45\xb9", element(b"\xb6", child))))
             for child in children] == [[(1000 * ms, 2000 * ms)]]
+
+
+def test_a_negative_video_block_before_zero_leaves_the_start_to_ffprobe(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Image à −40 ms puis à 0 : départ de FFmpeg (−40 ms), jamais le raccourci nul qui écarterait la première image."""
+    source = _mkv(tmp_path / "negative.mkv", 0, ((1, 1, "V_FFV1", 0),))
+    entries = source.read_bytes().split(CLUSTER_ID)[0]
+    source.write_bytes(entries + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 40) + _block(1, -80) + _block(1, -40)))
+    probed: list[Path] = []
+    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload", _probe("-0.040000", probed))
+    assert matroska_input_origin(source, "ffprobe").origin_ns == -40_000_000
+    assert probed == [source]
+
+
+def test_an_early_cue_carried_by_a_later_cluster_is_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cluster horodaté à 2,1 s portant une réplique à 0,1 s (horodatage relatif négatif), image à 2 s."""
+    tracks = ((1, 1, "V_MPEG4/ISO/AVC", 0), (2, 17, "S_TEXT/UTF8", 0))
+    source = _mkv(tmp_path / "relative.mkv", 0, tracks)
+    entries = source.read_bytes().split(CLUSTER_ID)[0]
+    source.write_bytes(entries + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 2000) + _block(1, 0))
+                       + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 2100) + _block(2, -2000) + _block(1, 0)))
+    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload", _probe("2.000000"))
+    assert matroska_input_origin(source, "ffprobe").early_subtitles_ns == {1: 100_000_000}
+
+
+def test_the_second_pass_is_skipped_without_subtitles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = _mkv(tmp_path / "late.mkv", 1500)
+    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload", _probe("1.500000"))
+    calls: list[int | None] = []
+    original = audio_timestamps._matroska_head
+
+    def head(path: Path, until_ns: int | None = None, **kwargs: object):
+        calls.append(until_ns)
+        return original(path, until_ns, **kwargs)
+
+    monkeypatch.setattr(audio_timestamps, "_matroska_head", head)
+    assert matroska_input_origin(source, "ffprobe") == MatroskaInputOrigin(1_500_000_000)
+    assert calls == [None, 1_500_000_000]  # second passage arrêté dès Tracks : aucune piste de sous-titres
+
+
+def test_nested_chapters_without_end_expire_at_the_next_sibling() -> None:
+    """Enfants sans fin à 100, 600 et 800 ms, départ à 700 ms : le premier expire (fin implicite 600 ms)."""
+    ms = 1_000_000
+
+    def atom(start: int, children: bytes = b"") -> bytes:
+        return element(b"\xb6", uint_element(b"\x73\xc4", start + 1) + uint_element(b"\x91", start) + children)
+
+    parent = atom(0, atom(100 * ms) + atom(600 * ms) + atom(800 * ms))
+    rewritten, _removed = remap_chapter_tracks(element(b"\x45\xb9", parent), {}, -700 * ms)
+    (_chapters_id, payload), = payload_children(rewritten)
+    (_edition_id, edition), = payload_children(payload)
+    (kept,) = [value for key, value in payload_children(edition) if key == b"\xb6"]
+    starts = [int.from_bytes(dict(payload_children(child))[b"\x91"], "big")
+              for key, child in payload_children(kept) if key == b"\xb6"]
+    assert starts == [0, 100 * ms]
+
+
+def test_a_p7_rewrite_integrates_the_artifact_origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Réécriture d'un audio P7 (départ 120 ms) décalé de −100 ms : la réécriture reçoit +20 ms (rien de coupé à
+    tort) ; la piste réécrite n'est plus décalée à l'assemblage."""
+    from core.workflows.common.track_types import TrackOffset
+    from core.workflows.encode.runtime import native_mux
+
+    p7 = _mkv(tmp_path / "p7.mkv", 120)
+    rewritten = _mkv(tmp_path / "rewritten.mka", 0, ((1, 2, "A_AC3", 0),))
+    asked: list[int] = []
+
+    class Service:
+        def maybe_materialize(self, **kwargs: object):
+            asked.append(int(kwargs["offset_ms"]))
+            return type("Prepared", (), {"path": rewritten})()
+
+    monkeypatch.setattr(native_mux, "probe_source_streams", lambda *_args: {})
+    config = EncodeConfig(
+        p7, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy"),
+        audio_tracks=[AudioTrackSettings(1, codec="copy", source_path=p7)], copy_subtitles=False, keep_chapters=False,
+        playlist_timeline_sources=[str(p7)], track_time_offsets=[TrackOffset("audio", p7, 1, -100)],
+    )
+    origins = {p7: MatroskaInputOrigin(120_000_000)}
+    rewrites = native_mux.rewrite_native_sync_tracks(
+        config, service=Service(), preparation=native_mux.NativeEncodePreparation(), resolved_subtitles=[],
+        work_dir=tmp_path, ffprobe_bin="ffprobe", cleanup_paths=[],
+        source_shift_ms=native_mux.playlist_shifts_ms(config, origins))
+    assert asked == [20]
+    plan = build_encode_assembly_plan(
+        config, video_artifacts=[NativeVideoArtifactRef(p7)], materialized_audio=dict(rewrites.audio),
+        resolved_subtitles=[], sync_rewrites=rewrites, source_origins=origins)
+    assert _shifts(plan)[0] == 0 and plan.ordered_tracks[1].time_shift_ns == 0
