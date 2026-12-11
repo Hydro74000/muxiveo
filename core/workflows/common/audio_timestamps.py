@@ -115,19 +115,20 @@ class MatroskaInputOrigin:
     origin_ns: int = 0
     early_subtitles_ns: Mapping[int, int] = field(default_factory=dict)
 
-    def lead_ns(self, track_positions: Iterable[int]) -> int:
-        """Avance (ns) d'un sous-titre retenu sur le départ : FFmpeg ignore dans ``start_time`` un sous-titre antérieur
-        de plus d'une seconde à l'image et au son, puis décale toute la sortie pour le garder (horodatages jamais
-        négatifs)."""
-        first = [self.early_subtitles_ns[position] for position in track_positions
-                 if position in self.early_subtitles_ns]
-        return max(0, self.origin_ns - min(first)) if first else 0
+    def lead_ns(self, tracks: Iterable[tuple[int, int]]) -> int:
+        """Avance (ns) que demande un sous-titre retenu (``(position, délai ns)``) antérieur au départ : FFmpeg ignore
+        dans ``start_time`` un sous-titre antérieur de plus d'une seconde à l'image et au son, puis décale toute la
+        sortie pour le garder à son instant, délai de la piste compris (horodatages jamais négatifs). Un sous-titre
+        ordinaire décalé sous zéro reste coupé, comme avant."""
+        return max([0, *(self.origin_ns - self.early_subtitles_ns[position] - delay_ns for position, delay_ns in tracks
+                         if position in self.early_subtitles_ns)])
 
 
-def _matroska_head(source: Path) -> tuple[bool, dict[int, int]]:
+def _matroska_head(source: Path, until_ns: int | None = None) -> tuple[bool, dict[int, int]]:
     """Premiers blocs d'un Matroska (au plus ``_HEAD_BLOCKS``), lus élément par élément sans chercher la fin d'un
     Cluster de taille inconnue : (bloc audio ou vidéo à zéro, premier horodatage ns de chaque piste de sous-titres).
-    Info et Tracks lus au passage avant le premier Cluster (sinon par le lecteur, via le SeekHead)."""
+    Info et Tracks lus au passage avant le premier Cluster (sinon par le lecteur, via le SeekHead). ``until_ns`` :
+    tous les blocs des Clusters antérieurs à cet instant (sous-titres en avance sur le départ), sans limite de nombre."""
     from core.matroska.reader import MatroskaReader, _read_vint_value, payload_children, read_element
 
     reader = MatroskaReader(source)
@@ -142,20 +143,23 @@ def _matroska_head(source: Path) -> tuple[bool, dict[int, int]]:
         return next((int.from_bytes(value, "big") for element_id, value in payload_children(payload)
                      if element_id == key), None)
 
+    def budget() -> bool:
+        return until_ns is not None or seen < _HEAD_BLOCKS
+
     def block(header: bytes, cluster_ts: int) -> bool:
-        """Bloc relevé ; vrai si c'est un bloc audio ou vidéo à zéro."""
+        """Bloc relevé ; vrai si c'est un bloc audio ou vidéo à zéro (premier passage seulement)."""
         number, length = _read_vint_value(header)
         position, kind = (kinds or {}).get(number, (-1, 0))
         timestamp = (cluster_ts + int.from_bytes(header[length:length + 2], "big", signed=True)) * (scale_ns or 0)
         if kind in _VIDEO_AUDIO_TYPES:
-            return timestamp == 0
+            return until_ns is None and timestamp == 0
         if kind == _SUBTITLE_TYPE:
             subtitles.setdefault(position, timestamp)
         return False
 
     with source.open("rb") as fh:
         fh.seek(segment.payload_offset)
-        while seen < _HEAD_BLOCKS and (item := read_element(fh, limit=end)) is not None:
+        while budget() and (item := read_element(fh, limit=end)) is not None:
             if item.element_id != MatroskaReader.CLUSTER_ID:
                 if item.end is None:
                     break
@@ -176,7 +180,7 @@ def _matroska_head(source: Path) -> tuple[bool, dict[int, int]]:
                 scale_ns = reader.timestamp_scale_ns()
             cluster_end = item.end if item.end is not None else end
             cluster_ts = 0
-            while seen < _HEAD_BLOCKS and (child := read_element(fh, limit=cluster_end)) is not None:
+            while budget() and (child := read_element(fh, limit=cluster_end)) is not None:
                 if item.end is None and child.element_id in MatroskaReader.LEVEL1_IDS:
                     fh.seek(child.offset)  # fin d'un Cluster de taille inconnue
                     break
@@ -184,6 +188,8 @@ def _matroska_head(source: Path) -> tuple[bool, dict[int, int]]:
                     return False, subtitles
                 if child.element_id == MatroskaReader.TIMESTAMP_ID:
                     cluster_ts = int.from_bytes(fh.read(child.size or 0), "big")
+                    if until_ns is not None and cluster_ts * (scale_ns or 0) > until_ns:
+                        return False, subtitles  # Clusters suivants : au-delà du départ
                 elif child.element_id == MatroskaReader.SIMPLE_BLOCK_ID:
                     seen += 1
                     if block(fh.read(min(child.size or 0, 12)), cluster_ts):
@@ -221,6 +227,13 @@ def matroska_input_origin(
         return MatroskaInputOrigin()
     origin_ns = round(common_timestamp_origin(probe_timestamp_payload(Path(source), ffprobe, cancel_cb=cancel_cb))
                       * 1_000_000_000)
+    if origin_ns > 0:
+        # Départ tardif : sous-titres antérieurs relevés jusqu'au départ (le budget de tête est partagé par toutes
+        # les pistes ; avant le départ, seules des répliques en avance précèdent l'image et le son).
+        try:
+            _zero, subtitles = _matroska_head(Path(source), until_ns=origin_ns)
+        except (OSError, ValueError):
+            pass
     return MatroskaInputOrigin(origin_ns, {position: value for position, value in subtitles.items()
                                            if value < origin_ns})
 

@@ -11,6 +11,7 @@ compris. Une édition vidée est retirée, ``Chapters`` vidé aussi. Les CRC-32 
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 
 from .ebml import element, uint_element
@@ -36,14 +37,17 @@ def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: 
                 implicit_end_ns: int | None = None) -> tuple[bytes | None, int]:
     """Chapitre réécrit (``None`` : retiré) et nombre de chapitres retirés faute de piste ciblée (lui-même et ses
     enfants compris) ; ``shift_ns`` : début et fin translatés (jamais sous zéro). Chapitre fini avant le départ de la
-    sortie (fin, ou début du chapitre suivant ``implicit_end_ns`` sans fin propre, passée sous zéro) : retiré sans être
-    compté, comme FFmpeg écarte un chapitre antérieur au départ de son entrée."""
+    sortie (fin, ou pour un chapitre sans enfant ni fin propre début du chapitre suivant ``implicit_end_ns``, passée
+    sous zéro) et sans enfant encore lisible : retiré sans être compté, comme FFmpeg écarte un chapitre antérieur au
+    départ de son entrée (dans une édition ordonnée, les bornes de lecture sont portées par les enfants)."""
     end_ns = _atom_time(payload, CHAPTER_TIME_IDS[1])
-    end_ns = implicit_end_ns if end_ns is None else end_ns
-    if shift_ns < 0 and end_ns is not None and end_ns + shift_ns < 0:
-        return None, 0
+    nested = any(element_id == CHAPTER_ATOM_ID for element_id, _value in payload_children(payload))
+    if end_ns is None and not nested:
+        end_ns = implicit_end_ns
+    expired = shift_ns < 0 and end_ns is not None and end_ns + shift_ns < 0
     parts: list[bytes] = []
     removed = 0
+    kept_children = 0
     for element_id, value in payload_children(payload):
         if element_id == CRC32_ID:
             continue  # master réassemblé : CRC recopié invalide
@@ -64,8 +68,11 @@ def _remap_atom(payload: bytes, uid_map: Mapping[int, Sequence[int]], shift_ns: 
             removed += count
             if child is not None:
                 parts.append(child)
+                kept_children += 1
         else:
             parts.append(element(element_id, value))
+    if expired and not kept_children:
+        return None, removed
     return element(CHAPTER_ATOM_ID, b"".join(parts)), removed
 
 
@@ -99,7 +106,7 @@ def remap_chapter_tracks(chapters_payload: bytes, uid_map: Mapping[int, Sequence
         atoms = 0
         starts = sorted(start for edition_id, edition_value in payload_children(value)
                         if edition_id == CHAPTER_ATOM_ID
-                        and (start := _atom_time(edition_value, CHAPTER_TIME_IDS[0])) is not None)
+                        and (start := _atom_time(edition_value, CHAPTER_TIME_IDS[0])) is not None) if shift_ns < 0 else []
         # Édition liée à d'autres segments (RFC 9559 § 17.2.1) : bornes dans l'horloge de chaque segment, et
         # chapitres imbriqués contraints par leur parent → édition laissée telle quelle.
         edition_shift = 0 if _links_segments(value) else shift_ns
@@ -107,9 +114,11 @@ def remap_chapter_tracks(chapters_payload: bytes, uid_map: Mapping[int, Sequence
             if edition_id == CRC32_ID:
                 continue
             if edition_id == CHAPTER_ATOM_ID:
-                start = _atom_time(edition_value, CHAPTER_TIME_IDS[0])
-                # Fin implicite d'un chapitre sans ChapterTimeEnd : début du suivant (FFmpeg la complète ainsi).
-                following = next((item for item in starts if start is not None and item > start), None)
+                following = None
+                if edition_shift < 0 and (start := _atom_time(edition_value, CHAPTER_TIME_IDS[0])) is not None:
+                    # Fin implicite d'un chapitre sans ChapterTimeEnd : début du suivant (FFmpeg la complète ainsi).
+                    rank = bisect_right(starts, start)
+                    following = starts[rank] if rank < len(starts) else None
                 atom, count = _remap_atom(edition_value, uid_map, edition_shift, following)
                 removed += count
                 if atom is not None:

@@ -701,7 +701,7 @@ def build_encode_assembly_plan(
     sync_rewrites = sync_rewrites or NativeSyncRewrites()
     origins = {Path(path): value for path, value in (source_origins or {}).items()}
     playlist_timelines = {Path(path) for path in config.playlist_timeline_sources}
-    direct_positions: dict[Path, set[int]] = {}
+    early_candidates: dict[Path, list[tuple[int, int]]] = {}
 
     def _keeps_playlist(source: Path) -> bool:
         return Path(config.line_origins.get(str(source), str(source))) in playlist_timelines
@@ -710,12 +710,15 @@ def build_encode_assembly_plan(
         origin = origins.get(Path(source))
         return origin.origin_ns if origin is not None else 0
 
-    def _direct_shift_ns(artifact: Path, source: Path, track_index: int) -> int:
+    def _direct_shift_ns(artifact: Path, source: Path) -> int:
         """Piste lue directement dans sa source Matroska : départ de la source retiré (ns), sauf artefact P7."""
         if Path(artifact) != Path(source):
             return 0
-        direct_positions.setdefault(Path(source), set()).add(int(track_index))
         return 0 if _keeps_playlist(source) else -_origin_ns(source)
+
+    def _produced_shift_ns(source: Path | None) -> int:
+        """Piste produite par FFmpeg (recalée sur le départ de sa source) : départ rendu pour un artefact P7."""
+        return _origin_ns(source) if source is not None and _keeps_playlist(source) else 0
     identities: dict[Path, str] = {}
 
     def _identity(path: Path) -> str:
@@ -737,15 +740,13 @@ def build_encode_assembly_plan(
     for ref in video_artifacts:
         artifact, track_index = preparation.artifact_for_track(ref.path, ref.track_index)
         if ref.reencoded:
-            # Recalée par FFmpeg sur le départ de sa source : départ rendu à l'image d'un artefact P7.
-            source = ref.timeline_source
-            video_shift_ns = _origin_ns(source) if source is not None and _keeps_playlist(source) else 0
+            video_shift_ns = _produced_shift_ns(ref.timeline_source)
         elif ref.timeline_source is not None and Path(ref.timeline_source) != Path(artifact):
             # Intermédiaire placé sur la chronologie brute de sa source (copie patchée).
             source = Path(ref.timeline_source)
             video_shift_ns = 0 if _keeps_playlist(source) else -_origin_ns(source)
         else:
-            video_shift_ns = _direct_shift_ns(artifact, Path(ref.path), track_index)
+            video_shift_ns = _direct_shift_ns(artifact, Path(ref.path))
         ordered.append(MatroskaAssemblyTrack(
             artifact=artifact,
             artifact_track_index=track_index,
@@ -771,6 +772,7 @@ def build_encode_assembly_plan(
                     _rewritten_audio_time_shift(audio_artifact) if audio_index in sync_rewrites.audio
                     else _offset_ms(config, "audio", source, audio.stream_index)
                 ),
+                time_shift_ns=_produced_shift_ns(source),
                 provenance=f"audio:{audio.stream_index}:{audio.codec}",
                 origin=_line_origin(config, source, audio.stream_index)
                 or _matroska_origin(preparation, source, audio.stream_index),
@@ -782,7 +784,7 @@ def build_encode_assembly_plan(
                 artifact_track_index=track_index,
                 source_identity=_identity(source),
                 time_shift_ms=_offset_ms(config, "audio", source, audio.stream_index),
-                time_shift_ns=_direct_shift_ns(track_artifact, source, track_index),
+                time_shift_ns=_direct_shift_ns(track_artifact, source),
                 origin=_line_origin(config, source, audio.stream_index),
             ))
 
@@ -793,17 +795,21 @@ def build_encode_assembly_plan(
                 artifact=rewritten,
                 artifact_track_index=0,
                 source_identity=_identity(subtitle_path),
+                time_shift_ns=_produced_shift_ns(subtitle_path),
                 origin=_line_origin(config, subtitle_path, subtitle_index)
                 or _matroska_origin(preparation, subtitle_path, subtitle_index),
             ))
             continue
         track_artifact, track_index = preparation.artifact_for_track(subtitle_path, subtitle_index)
+        if Path(track_artifact) == Path(subtitle_path):
+            early_candidates.setdefault(Path(subtitle_path), []).append(
+                (int(track_index), _offset_ms(config, "subtitle", subtitle_path, subtitle_index) * 1_000_000))
         ordered.append(MatroskaAssemblyTrack(
             artifact=track_artifact,
             artifact_track_index=track_index,
             source_identity=_identity(subtitle_path),
             time_shift_ms=_offset_ms(config, "subtitle", subtitle_path, subtitle_index),
-            time_shift_ns=_direct_shift_ns(track_artifact, subtitle_path, track_index),
+            time_shift_ns=_direct_shift_ns(track_artifact, subtitle_path),
             origin=_line_origin(config, subtitle_path, subtitle_index),
         ))
 
@@ -857,8 +863,9 @@ def build_encode_assembly_plan(
             flags=flags,
         )
 
-    # Sous-titre antérieur au départ de sa source (hors ``start_time`` de FFmpeg) : toute la sortie avance d'autant.
-    lead_ns = max((origins[source].lead_ns(positions) for source, positions in direct_positions.items()
+    # Sous-titre antérieur au départ de sa source (hors ``start_time`` de FFmpeg), délai compris : toute la sortie
+    # avance d'autant.
+    lead_ns = max((origins[source].lead_ns(tracks) for source, tracks in early_candidates.items()
                    if source in origins and not _keeps_playlist(source)), default=0)
     if lead_ns:
         ordered = [replace(track, time_shift_ns=track.time_shift_ns + lead_ns) for track in ordered]

@@ -225,13 +225,15 @@ def with_native_origins(
     """Départ de chaque Matroska participant lu directement (``SourceInput.native_origin_ns``), comme FFmpeg recale
     chaque entrée (:func:`matroska_input_origin` : sans processus pour un départ nul, une sonde par fichier).
 
-    Sous-titre retenu antérieur au départ de sa source (de plus d'une seconde : hors ``start_time`` de FFmpeg) :
-    toute la sortie avance d'autant (``timeline_shift_ms`` de chaque source, chapitres personnalisés), comme FFmpeg
-    la décale pour le garder."""
+    Sous-titre retenu antérieur au départ de sa source (de plus d'une seconde : hors ``start_time`` de FFmpeg), délai
+    de la piste compris : toute la sortie avance d'autant (millisecondes dans ``timeline_shift_ms`` de chaque source,
+    reste en ns retranché du départ des Matroska, chapitres personnalisés), comme FFmpeg la décale pour le garder."""
     participating = participating_source_indexes(config)
-    routed: dict[int, set[int]] = {}
+    routed: dict[int, list[tuple[int, int]]] = {}
     for item in resolve_mapped_tracks(config):
-        routed.setdefault(item.source_file_index, set()).add(int(item.stream_index))
+        if item.track.track_type == "subtitle":
+            routed.setdefault(item.source_file_index, []).append(
+                (int(item.stream_index), int(item.track.time_shift_ms or 0) * 1_000_000))
     probed: dict[tuple[int, int], MatroskaInputOrigin] = {}
     origins: dict[int, MatroskaInputOrigin] = {}
     for source in config.sources:
@@ -242,17 +244,17 @@ def with_native_origins(
         if identity not in probed:
             probed[identity] = matroska_input_origin(path, ffprobe_bin, cancel_cb=cancel_cb)
         origins[source.file_index] = probed[identity]
-    lead_ms = round(max((origin.lead_ns(routed.get(index, ())) for index, origin in origins.items()), default=0)
-                    / 1_000_000)
+    lead_ns = max((origin.lead_ns(routed.get(index, ())) for index, origin in origins.items()), default=0)
+    lead_ms, lead_rest_ns = divmod(lead_ns, 1_000_000)
     sources = []
     for source in config.sources:
-        origin_ns = origins[source.file_index].origin_ns if source.file_index in origins else 0
+        origin_ns = origins[source.file_index].origin_ns - lead_rest_ns if source.file_index in origins else 0
         if origin_ns or lead_ms:
             source = replace(source, native_origin_ns=origin_ns, timeline_shift_ms=source.timeline_shift_ms + lead_ms)
         sources.append(source)
     chapters = config.chapter_overrides
-    if lead_ms and chapters is not None:
-        chapters = [replace(chapter, timecode_s=chapter.timecode_s + lead_ms / 1000) for chapter in chapters]
+    if lead_ns and chapters is not None:
+        chapters = [replace(chapter, timecode_s=chapter.timecode_s + lead_ns / 1e9) for chapter in chapters]
     return replace(config, sources=sources, chapter_overrides=chapters)
 
 

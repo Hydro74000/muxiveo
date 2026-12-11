@@ -84,8 +84,11 @@ def test_a_subtitle_block_at_zero_does_not_make_a_zero_start(tmp_path: Path, mon
     origin = matroska_input_origin(source, "ffprobe")
     assert probed == [source]
     assert origin == MatroskaInputOrigin(2_000_000_000, {1: 0})
-    assert origin.lead_ns([0, 1]) == 2_000_000_000
-    assert origin.lead_ns([0]) == 0
+    assert origin.lead_ns([(0, 0), (1, 0)]) == 2_000_000_000
+    assert origin.lead_ns([(0, 0)]) == 0
+    # Délai de la piste compris : +2,5 s la place après le départ (aucune avance), −300 ms demande 2,3 s.
+    assert origin.lead_ns([(1, 2_500_000_000)]) == 0
+    assert origin.lead_ns([(1, -300_000_000)]) == 2_300_000_000
 
 
 def test_a_matroska_starting_late_takes_the_ffmpeg_origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -250,3 +253,73 @@ def test_a_chapter_ending_before_the_output_start_is_dropped() -> None:
     rewritten, removed = remap_chapter_tracks(_chapters((100 * ms, None), (600 * ms, None), (800 * ms, None)), {},
                                               -700 * ms)
     assert (_times(rewritten), removed) == ([(0,), (100 * ms,)], 0)
+
+
+def test_early_subtitles_beyond_the_head_budget_are_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """65 répliques d'une piste écartée, puis la réplique retenue à 1,2 s, image et son à 3 s : relevée quand même
+    (lecture jusqu'au départ, sans limite de nombre)."""
+    tracks = ((1, 1, "V_MPEG4/ISO/AVC", 0), (2, 17, "S_TEXT/UTF8", 0), (3, 17, "S_TEXT/UTF8", 0))
+    source = _mkv(tmp_path / "many.mkv", 0, tracks)
+    entries = source.read_bytes().split(CLUSTER_ID)[0]
+    blocks = (b"".join(_block(2, 10 * rank) for rank in range(65)) + _block(3, 1200) + _block(1, 3000))
+    source.write_bytes(entries + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 0) + blocks))
+    monkeypatch.setattr(audio_timestamps, "probe_timestamp_payload", _probe("3.000000"))
+    origin = matroska_input_origin(source, "ffprobe")
+    assert origin.early_subtitles_ns == {1: 0, 2: 1_200_000_000}
+    assert origin.lead_ns([(2, 0)]) == 1_800_000_000
+
+
+def test_a_sub_millisecond_lead_stays_exact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avance de 1 900,5 ms : 1 900 ms pour toutes les sources, 0,5 ms retranchée du départ des Matroska, chapitres
+    personnalisés avancés de 1,9005 s ; délai de +2,5 s : aucune avance."""
+    early = _mkv(tmp_path / "early.mkv", 0)
+    other = _mkv(tmp_path / "other.mkv", 0)
+    origins = {early: MatroskaInputOrigin(2_000_500_000, {2: 100_000_000}), other: MatroskaInputOrigin()}
+    monkeypatch.setattr(remux_backend, "matroska_input_origin", lambda path, _ffprobe, **_kwargs: origins[Path(path)])
+    tracks = _remux_tracks()
+    config = RemuxConfig(sources=[SourceInput(early, 0, tracks), SourceInput(other, 1, _remux_tracks())],
+                         output=tmp_path / "out.mkv", track_order=[(0, 0), (0, 2), (1, 1)], keep_chapters=False,
+                         chapter_overrides=[ChapterEntry(1.0, "A")])
+    moved = with_native_origins(config, "ffprobe")
+    assert [(source.timeline_shift_ms, source.native_origin_ns) for source in moved.sources] == [
+        (1900, 2_000_000_000), (1900, -500_000)]
+    assert moved.chapter_overrides[0].timecode_s == pytest.approx(2.9005, abs=1e-9)
+    tracks[2].time_shift_ms = 2500
+    assert [source.timeline_shift_ms for source in with_native_origins(config, "ffprobe").sources] == [0, 0]
+
+
+def test_produced_tracks_of_a_p7_artifact_get_its_origin_back(tmp_path: Path) -> None:
+    """Audio matérialisé (FFmpeg, recalé) d'un artefact P7 : départ de l'artefact rendu, comme sa copie."""
+    p7 = _mkv(tmp_path / "p7.mkv", 120)
+    materialized = _mkv(tmp_path / "audio.mka", 0, ((1, 2, "A_FLAC", 0),))
+    config = EncodeConfig(
+        p7, tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy"),
+        audio_tracks=[AudioTrackSettings(1, codec="copy"), AudioTrackSettings(1, codec="flac")],
+        copy_subtitles=False, keep_chapters=False, playlist_timeline_sources=[str(p7)],
+    )
+    plan = build_encode_assembly_plan(
+        config, video_artifacts=[NativeVideoArtifactRef(p7)], materialized_audio={1: materialized},
+        resolved_subtitles=[], source_origins={p7: MatroskaInputOrigin(120_000_000)},
+    )
+    assert _shifts(plan) == [0, 0, 120_000_000]
+
+
+def test_a_parent_chapter_is_kept_while_one_of_its_children_is_still_readable() -> None:
+    """Parent sans fin (enfants 1–1,5 s et 3–4 s), suivi d'un chapitre 1,8–2,2 s, départ à 2 s : parent gardé avec son
+    enfant 3–4 s ramené à 1–2 s ; enfant expiré retiré."""
+    ms = 1_000_000
+
+    def atom(start: int, end: int | None, children: bytes = b"") -> bytes:
+        return element(b"\xb6", uint_element(b"\x73\xc4", start + 1) + uint_element(b"\x91", start)
+                       + (uint_element(b"\x92", end) if end is not None else b"") + children)
+
+    parent = atom(1000 * ms, None, atom(1000 * ms, 1500 * ms) + atom(3000 * ms, 4000 * ms))
+    rewritten, removed = remap_chapter_tracks(element(b"\x45\xb9", parent + atom(1800 * ms, 2200 * ms)), {},
+                                              -2000 * ms)
+    (_chapters_id, payload), = payload_children(rewritten)
+    (_edition_id, edition), = payload_children(payload)
+    atoms = [value for key, value in payload_children(edition) if key == b"\xb6"]
+    children = [value for key, value in payload_children(atoms[0]) if key == b"\xb6"]
+    assert removed == 0 and len(atoms) == 2
+    assert [_times(element(b"\x10\x43\xa7\x70", element(b"\x45\xb9", element(b"\xb6", child))))
+            for child in children] == [[(1000 * ms, 2000 * ms)]]

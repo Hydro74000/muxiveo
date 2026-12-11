@@ -264,3 +264,27 @@ def test_encode_aliased_lines_of_a_matroska_starting_late_keep_their_own_delay(t
         state = wait_task(EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False).run(config), timeout=300.0)
         assert state["failed"] is None, state["failed"]
         assert _first_packets(output) == pytest.approx([0.3, 0.1, 0.45], abs=0.006), backend
+
+
+@pytest.mark.parametrize(("delay_ms", "expected"), [
+    (2500, (0.0, 0.6)),   # réplique placée après le départ : aucune avance (comme FFmpeg)
+    (-300, (2.2, 0.0)),   # réplique 2,2 s avant l'image : gardée à 0, toute la sortie avance de 2,2 s
+])
+def test_an_early_subtitle_lead_includes_the_track_delay(
+        tmp_path: Path, delay_ms: int, expected: tuple[float, float]) -> None:
+    """Image et son à 2 s, réplique à 0,1 s décalée de ``delay_ms`` : l'avance tient compte du délai de la piste.
+    Le muxage FFmpeg de Muxiveo place l'image à 0 dans les deux cas (réplique à −300 ms : ramenée à 0, hors de sa
+    place) : comparé seulement quand la réplique arrive après le départ."""
+    source = _source(tmp_path / "early.mkv", 2.0, 2.0, subtitle_s=0.1)
+    for backend in ("ffmpeg", "native") if delay_ms > 0 else ("native",):
+        inputs = tracks_from_file_info(FileInspector().inspect(source), file_id="early")
+        tracks = [replace(track, time_shift_ms=delay_ms) if track.track_type == "subtitle" else track
+                  for track in inputs]
+        output = tmp_path / f"{backend}.mkv"
+        state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(RemuxConfig(
+            sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+            track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+            mux_backend=backend, work_dir=tmp_path / "work")), timeout=180.0)
+        assert state["failed"] is None, state["failed"]
+        first = _first_packets(output)
+        assert (first[0], first[2]) == pytest.approx(expected, abs=0.002), backend
