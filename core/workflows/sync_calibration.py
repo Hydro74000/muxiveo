@@ -391,7 +391,9 @@ class SyncCalibration:
         scaled_end = end_ms * ratio
         previous_end = 0.0
         for index, segment in enumerate(self.segments):
-            seg_start = segment.start_ms * ratio
+            # Premier segment ouvert vers le passé : une réplique antérieure au départ de sa source (instant négatif
+            # d'une extraction ASS) est placée par son décalage, rognée à zéro seulement en sortie.
+            seg_start = segment.start_ms * ratio if index else -math.inf
             seg_stop = (self.segments[index + 1].start_ms * ratio) if index + 1 < len(self.segments) else math.inf
             effective_start = max(seg_start, previous_end - segment.shift_ms)
             left, right = max(scaled_start, effective_start), min(scaled_end, seg_stop)

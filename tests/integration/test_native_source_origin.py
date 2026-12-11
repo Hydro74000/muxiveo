@@ -360,7 +360,7 @@ def test_encode_rewritten_early_subtitle_keeps_its_raw_timing(
         assert _subtitle_times(output) == pytest.approx(expected, abs=0.002), backend
 
 
-_ASS = """[Script Info]
+_ASS_HEAD = """[Script Info]
 ScriptType: v4.00+
 
 [V4+ Styles]
@@ -370,32 +370,49 @@ Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,Réplique
 """
 
 
-@pytest.mark.parametrize(("video_s", "kind", "calibration", "expected"), [
+def _cue_text(kind: str, cues: tuple[float, ...]) -> str:
+    """Répliques de 0,5 s aux instants absolus ``cues`` (s)."""
+    def stamp(seconds: float, ass: bool) -> str:
+        ms = round(seconds * 1000)
+        hours, rest = divmod(ms, 3_600_000)
+        minutes, rest = divmod(rest, 60_000)
+        return (f"{hours}:{minutes:02d}:{rest // 1000:02d}.{rest % 1000 // 10:02d}" if ass
+                else f"{hours:02d}:{minutes:02d}:{rest // 1000:02d},{rest % 1000:03d}")
+    if kind == "ass":
+        return _ASS_HEAD + "".join(f"Dialogue: 0,{stamp(cue, True)},{stamp(cue + 0.5, True)},Default,,0,0,0,,R{index}\n"
+                                   for index, cue in enumerate(cues))
+    return "\n".join(f"{index + 1}\n{stamp(cue, False)} --> {stamp(cue + 0.5, False)}\nR{index}\n"
+                     for index, cue in enumerate(cues))
+
+
+@pytest.mark.parametrize(("video_s", "cues", "kind", "calibration", "expected"), [
     # Départ à −200 ms, réplique brute à 0,1 s (0,3 s recalée), coupure à 100 ms (+150 ms au-delà) : 0,45 s.
-    (-0.2, "srt", ((0, 0.0), (100, 150.0)), 0.45),
+    (-0.2, (0.1,), "srt", ((0, 0.0), (100, 150.0)), [0.45]),
     # Départ à 10 h, réplique ASS 0,1 s plus tard, +250 ms : 0,35 s (l'ASS plafonne ses instants à 9:59:59.99).
-    (36000.0, "ass", ((0, 250.0),), 0.35),
+    (36000.0, (36000.1,), "ass", ((0, 250.0),), [0.35]),
+    # Même cas, piste ASS qui couvre plus de dix heures (réplique à 0, coupée par le recalage).
+    (36000.0, (0.0, 36000.1), "ass", ((0, 250.0),), [0.35]),
+    # Réplique ASS 1,9 s avant l'image, +2,5 s : 0,6 s (instant négatif écrit signé par FFmpeg, lu par le recalage).
+    (2.0, (0.1, 3.0), "ass", ((0, 2500.0),), [0.6, 3.5]),
 ])
 @pytest.mark.parametrize(("mode", "rewrite"), [("container", True), ("physical", False)])
 def test_a_rewritten_subtitle_is_extracted_from_a_safe_base(
-        tmp_path: Path, video_s: float, kind: str, calibration: tuple, expected: float, mode: str,
-        rewrite: bool) -> None:
-    """Extraction en -copyts décalée d'une base jamais postérieure à la première réplique : départ négatif (calibration
-    à coupure restée valide) et départ lointain (ASS non plafonné) gardent leurs répliques."""
+        tmp_path: Path, video_s: float, cues: tuple[float, ...], kind: str, calibration: tuple,
+        expected: list[float], mode: str, rewrite: bool) -> None:
+    """Extraction en -copyts décalée d'une base sûre : départ négatif (calibration à coupure restée valide), départ
+    lointain (ASS non plafonné), réplique ASS en avance."""
     from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
     base = tmp_path / "base.mkv"
-    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-c:v", "ffv1", str(base))
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-c:v", "ffv1", str(base))
     text = tmp_path / f"cue.{kind}"
-    text.write_text(_ASS if kind == "ass" else "1\n00:00:00,000 --> 00:00:00,500\nRéplique\n", encoding="utf-8")
+    text.write_text(_cue_text(kind, cues), encoding="utf-8")
     source = tmp_path / "source.mkv"
-    _ffmpeg("-itsoffset", str(video_s), "-i", str(base), "-itsoffset", str(video_s + 0.3 if video_s < 0 else
-                                                                               video_s + 0.1), "-i", str(text),
-            "-map", "0:v", "-map", "1:s", "-c", "copy", "-copyts", "-avoid_negative_ts", "disabled", str(source))
+    _ffmpeg("-itsoffset", str(video_s), "-i", str(base), "-i", str(text), "-map", "0:v", "-map", "1:s", "-c", "copy",
+            "-copyts", "-avoid_negative_ts", "disabled", str(source))
     payload = SyncCalibration(tuple(SyncSegment(start, shift) for start, shift in calibration)).to_dict()
     for backend in ("ffmpeg", "native"):
         inputs = tracks_from_file_info(FileInspector().inspect(source), file_id="safe")
@@ -409,10 +426,10 @@ def test_a_rewritten_subtitle_is_extracted_from_a_safe_base(
             mux_backend=backend, work_dir=tmp_path / f"work-{mode}-{backend}", sync_mode=mode)), timeout=180.0)
         assert state["failed"] is None, state["failed"]
         assert _first_packets(output)[0] == pytest.approx(0.0, abs=0.002), backend
-        assert _subtitle_times(output) == pytest.approx([expected], abs=0.002), backend
+        assert _subtitle_times(output) == pytest.approx(expected, abs=0.002), backend
 
 
-def _late_cluster_cue(path: Path) -> Path:
+def _late_cluster_cue(path: Path, track_scale: float = 1.0) -> Path:
     """Son PCM à 2 s ; réplique à 0,1 s portée par le Cluster horodaté à 2,1 s (horodatage relatif négatif), suivie
     d'une à 4 s : FFprobe n'annonce pas la première comme départ de la piste."""
     import struct
@@ -421,8 +438,8 @@ def _late_cluster_cue(path: Path) -> Path:
     from core.matroska.ids import (
         AUDIO_ID, BIT_DEPTH_ID, BLOCK_DURATION_ID, BLOCK_GROUP_ID, BLOCK_ID, CHANNELS_ID, CLUSTER_ID, CODEC_ID_ID,
         DOC_TYPE_ID, DOC_TYPE_READ_VERSION_ID, DOC_TYPE_VERSION_ID, EBML_HEADER_ID, INFO_ID, SAMPLING_FREQUENCY_ID,
-        SEGMENT_ID, SIMPLE_BLOCK_ID, TIMESTAMP_ID, TIMESTAMP_SCALE_ID, TRACK_ENTRY_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID,
-        TRACK_UID_ID, TRACKS_ID,
+        SEGMENT_ID, SIMPLE_BLOCK_ID, TIMESTAMP_ID, TIMESTAMP_SCALE_ID, TRACK_ENTRY_ID, TRACK_NUMBER_ID,
+        TRACK_TIMESTAMP_SCALE_ID, TRACK_TYPE_ID, TRACK_UID_ID, TRACKS_ID,
     )
 
     def head(number: int, relative: int, flags: int) -> bytes:
@@ -440,11 +457,16 @@ def _late_cluster_cue(path: Path) -> Path:
                       + element(AUDIO_ID, element(SAMPLING_FREQUENCY_ID, struct.pack(">d", 48000.0))
                                 + uint_element(CHANNELS_ID, 1) + uint_element(BIT_DEPTH_ID, 16)))
               + element(TRACK_ENTRY_ID, uint_element(TRACK_NUMBER_ID, 2) + uint_element(TRACK_UID_ID, 2)
-                        + uint_element(TRACK_TYPE_ID, 17) + ascii_element(CODEC_ID_ID, "S_TEXT/UTF8")))
+                        + uint_element(TRACK_TYPE_ID, 17) + ascii_element(CODEC_ID_ID, "S_TEXT/UTF8")
+                        # TrackTimestampScale (Matroska v3) : horodatage relatif des blocs multiplié.
+                        + (element(TRACK_TIMESTAMP_SCALE_ID, struct.pack(">d", track_scale))
+                           if track_scale != 1.0 else b"")))
     clusters = (element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 2000) + pcm())
-                + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 2100) + cue(-2000, b"Avance", 500) + pcm())
+                + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 2100) + cue(round(-2000 / track_scale), b"Avance", 500)
+                          + pcm())
                 + element(CLUSTER_ID, uint_element(TIMESTAMP_ID, 4000) + cue(0, b"Suite", 400) + pcm()))
-    header = element(EBML_HEADER_ID, ascii_element(DOC_TYPE_ID, "matroska") + uint_element(DOC_TYPE_VERSION_ID, 4)
+    header = element(EBML_HEADER_ID, ascii_element(DOC_TYPE_ID, "matroska")
+                     + uint_element(DOC_TYPE_VERSION_ID, 3 if track_scale != 1.0 else 4)
                      + uint_element(DOC_TYPE_READ_VERSION_ID, 2))
     path.write_bytes(header + SEGMENT_ID + b"\x01\xff\xff\xff\xff\xff\xff\xff"
                      + element(INFO_ID, uint_element(TIMESTAMP_SCALE_ID, 1_000_000)) + element(TRACKS_ID, tracks)
@@ -452,11 +474,14 @@ def _late_cluster_cue(path: Path) -> Path:
     return path
 
 
+@pytest.mark.parametrize("track_scale", [1.0, 2.0])
 @pytest.mark.parametrize(("mode", "rewrite"), [("container", True), ("physical", False)])
-def test_an_early_cue_in_a_later_cluster_sets_the_extraction_base(tmp_path: Path, mode: str, rewrite: bool) -> None:
-    """Départ de piste de FFprobe postérieur à la première réplique : base tirée des blocs, répliques à 0,6 s et
-    4,5 s avec +2,5 s (sinon la première passait sous zéro et FFmpeg décalait toute la piste de 1,9 s)."""
-    source = _late_cluster_cue(tmp_path / "relative.mkv")
+def test_an_early_cue_in_a_later_cluster_sets_the_extraction_base(
+        tmp_path: Path, mode: str, rewrite: bool, track_scale: float) -> None:
+    """Départ de piste de FFprobe postérieur à la première réplique : base tirée des blocs (TrackTimestampScale
+    compris), répliques à 0,6 s et 4,5 s avec +2,5 s (sinon la première passait sous zéro et FFmpeg décalait toute
+    la piste)."""
+    source = _late_cluster_cue(tmp_path / "relative.mkv", track_scale)
     for backend in ("ffmpeg", "native"):
         inputs = tracks_from_file_info(FileInspector().inspect(source), file_id="relative")
         tracks = [replace(track, time_shift_ms=2500) if track.track_type == "subtitle" else track for track in inputs]

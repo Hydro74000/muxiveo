@@ -558,6 +558,8 @@ class SyncRewriteService:
         self._log = log_cb or (lambda _message: None)
         self._progress = progress_cb
         self._advanced_audio_enabled = bool(advanced_audio_enabled)
+        #: Réplique en avance de chaque piste texte d'un Matroska (lecture des blocs une fois par piste et par service).
+        self._early_cues: dict[tuple[Path, int], float | None] = {}
         bitrates = dict(audio_bitrate_per_channel or {})
         self._audio_bitrate_per_channel = {
             "aac": int(bitrates.get("aac", 96) or 96),
@@ -1164,9 +1166,16 @@ class SyncRewriteService:
         # de la source, décalerait toute la piste pour la ramener à zéro. Extraction en -copyts sur une base jamais
         # postérieure à la première réplique ; le reste de l'origine que FFmpeg aurait retirée est intégré au
         # recalage, qui décide seul de ce qui passe sous zéro.
+        signed = text_kind == "ass"
+        early = None
+        if not signed:
+            key = (source, int(stream_index))
+            if key not in self._early_cues:
+                self._early_cues[key] = matroska_early_cue_s(source, stream_index, self._ffprobe, cancel_cb=cancel_cb)
+            early = self._early_cues[key]
         base_s, origin_s = subtitle_extraction_base(
-            probe_origin_payload(source, self._ffprobe, cancel_cb=cancel_cb), stream_index,
-            matroska_early_cue_s(source, stream_index, self._ffprobe, cancel_cb=cancel_cb))
+            probe_origin_payload(source, self._ffprobe, cancel_cb=cancel_cb), stream_index, early,
+            signed_text=signed)
         origin_ms = (origin_s - base_s) * 1000
         extract_cmd = [
             self._ffmpeg,

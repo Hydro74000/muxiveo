@@ -331,15 +331,18 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
     # Sous-titres texte : (base, origine) d'extraction, une sonde par source qui en porte.
     subtitle_origins: dict[tuple[Path, int], tuple[float, float]] = {}
     for source in config.sources:
-        indexes = {int(track.mkv_tid) for track in source.tracks if track.track_type == "subtitle"}
-        if indexes:
-            payload = probe_origin_payload(Path(source.path), ffprobe, cancel_cb=cancel_cb)
-            head = matroska_input_origin(Path(source.path), ffprobe, cancel_cb=cancel_cb) if (
-                Path(source.path).suffix.lower() in _MATROSKA_SUFFIXES) else None
-            for index in indexes:
+        # ASS : instants négatifs écrits signés par FFmpeg, base = origine (:func:`subtitle_extraction_base`).
+        signed = {int(track.mkv_tid): track.codec.casefold() in {"ass", "ssa"}
+                  for track in source.tracks if track.track_type == "subtitle"}
+        if signed:
+            path = Path(source.path)
+            payload = probe_origin_payload(path, ffprobe, cancel_cb=cancel_cb)
+            head = matroska_input_origin(path, ffprobe, cancel_cb=cancel_cb, payload=payloads.get(path)) if (
+                path.suffix.lower() in _MATROSKA_SUFFIXES and not all(signed.values())) else None
+            for index, is_signed in signed.items():
                 early = head.early_subtitles_ns.get(index) if head is not None else None
-                subtitle_origins[(Path(source.path), index)] = subtitle_extraction_base(
-                    payload, index, None if early is None else early / 1_000_000_000)
+                subtitle_origins[(path, index)] = subtitle_extraction_base(
+                    payload, index, None if early is None else early / 1_000_000_000, signed_text=is_signed)
     for mapped, output, command, calibration in preparation_commands(
             config, root, ffmpeg, source_origins=origins, sample_rates=sample_rates,
             subtitle_bases={key: base for key, (base, _origin) in subtitle_origins.items()},

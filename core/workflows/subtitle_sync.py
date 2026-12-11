@@ -12,7 +12,15 @@ SOUND_DESCRIPTION = re.compile(
 _TIMING = re.compile(r"(?P<a>(?:\d+:)?\d{2}:\d{2}[,.]\d{3})\s+-->\s+(?P<b>(?:\d+:)?\d{2}:\d{2}[,.]\d{3})(?P<settings>[^\r\n]*)")
 
 
+_SIGNED_ASS_TIME = re.compile(r"\s*(-?\d+):(-?\d+):(-?\d+)\.(-?\d+)\s*")
+
+
 def parse_time(value: str) -> float:
+    if "-" in value and (match := _SIGNED_ASS_TIME.fullmatch(value)):
+        # Instant ASS négatif écrit par FFmpeg composante par composante, toutes du même signe (``0:00:-1.-90``,
+        # ``-10:00:00.00``) : réplique antérieure au départ, placée (ou coupée) par le recalage.
+        hours, minutes, seconds, centiseconds = (int(part) for part in match.groups())
+        return ((hours * 60 + minutes) * 60 + seconds) * 1000 + centiseconds * 10
     parts = value.replace(",", ".").split(":")
     return sum(float(v) * 60 ** i for i, v in enumerate(reversed(parts))) * 1000
 

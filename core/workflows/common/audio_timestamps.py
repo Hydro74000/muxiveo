@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 import subprocess
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -130,14 +131,15 @@ def _matroska_head(source: Path, until_ns: int | None = None, *,
     Cluster de taille inconnue : (bloc audio ou vidéo à zéro, premier horodatage ns de chaque piste de sous-titres).
     Info et Tracks lus au passage avant le premier Cluster (sinon par le lecteur, via le SeekHead). ``until_ns`` :
     tous les blocs des Clusters qui peuvent en contenir un antérieur à cet instant (horodatage relatif signé : jusqu'à
-    32 768 ticks avant celui du Cluster), sans limite de nombre, abandonnés s'il n'y a aucune piste de sous-titres.
+    32 768 ticks avant celui du Cluster, × TrackTimestampScale), sans limite de nombre, abandonnés s'il n'y a aucune piste de sous-titres.
     Un bloc audio ou vidéo négatif avant tout bloc à zéro : départ laissé à FFprobe (pré-roll ou image antérieure)."""
+    from core.matroska.ids import TRACK_TIMESTAMP_SCALE_ID
     from core.matroska.reader import MatroskaReader, _read_vint_value, payload_children, read_element
 
     reader = MatroskaReader(source)
     segment = reader.segment()
     end = segment.end if segment.end is not None else source.stat().st_size
-    kinds: dict[int, tuple[int, int]] | None = None
+    kinds: dict[int, tuple[int, int, float]] | None = None
     scale_ns: int | None = None
     subtitles: dict[int, int] = {}
     seen = 0
@@ -145,6 +147,14 @@ def _matroska_head(source: Path, until_ns: int | None = None, *,
     def uint(payload: bytes, key: bytes) -> int | None:
         return next((int.from_bytes(value, "big") for element_id, value in payload_children(payload)
                      if element_id == key), None)
+
+    def entry_kind(payload: bytes) -> tuple[int, float]:
+        """Type de piste et TrackTimestampScale (RFC 9559 § 11.2 : horodatage relatif du bloc multiplié, 1 par
+        défaut)."""
+        raw = next((value for element_id, value in payload_children(payload)
+                    if element_id == TRACK_TIMESTAMP_SCALE_ID), b"")
+        track_scale = struct.unpack(">f" if len(raw) == 4 else ">d", raw)[0] if len(raw) in (4, 8) else 1.0
+        return uint(payload, MatroskaReader.TRACK_TYPE_ID) or 0, (track_scale if track_scale > 0 else 1.0)
 
     def budget() -> bool:
         return until_ns is not None or seen < _HEAD_BLOCKS
@@ -157,8 +167,9 @@ def _matroska_head(source: Path, until_ns: int | None = None, *,
         if cancel_cb is not None and seen % 4096 == 0 and cancel_cb():
             raise TaskCancelledError()
         number, length = _read_vint_value(header)
-        position, kind = (kinds or {}).get(number, (-1, 0))
-        timestamp = (cluster_ts + int.from_bytes(header[length:length + 2], "big", signed=True)) * (scale_ns or 0)
+        position, kind, track_scale = (kinds or {}).get(number, (-1, 0, 1.0))
+        relative = int.from_bytes(header[length:length + 2], "big", signed=True)
+        timestamp = round((cluster_ts + relative * track_scale) * (scale_ns or 0))
         if kind in _VIDEO_AUDIO_TYPES and until_ns is None:
             return 1 if timestamp == 0 else -1 if timestamp < 0 else 0
         if kind == _SUBTITLE_TYPE:
@@ -176,17 +187,16 @@ def _matroska_head(source: Path, until_ns: int | None = None, *,
                 elif item.element_id == MatroskaReader.TRACKS_ID and kinds is None:
                     entries = [entry for key, entry in payload_children(fh.read(item.size or 0))
                                if key == MatroskaReader.TRACK_ENTRY_ID]
-                    kinds = {uint(entry, MatroskaReader.TRACK_NUMBER_ID) or 0:
-                             (position, uint(entry, MatroskaReader.TRACK_TYPE_ID) or 0)
+                    kinds = {uint(entry, MatroskaReader.TRACK_NUMBER_ID) or 0: (position, *entry_kind(entry))
                              for position, entry in enumerate(entries)}
                 fh.seek(item.end)
                 continue
             if kinds is None:
-                kinds = {track.number: (position, track.track_type)
+                kinds = {track.number: (position, track.track_type, entry_kind(track.raw_entry)[1])
                          for position, track in enumerate(reader.tracks())}
             if scale_ns is None:
                 scale_ns = reader.timestamp_scale_ns()
-            if until_ns is not None and not any(kind == _SUBTITLE_TYPE for _position, kind in kinds.values()):
+            if until_ns is not None and not any(kind == _SUBTITLE_TYPE for _position, kind, _scale in kinds.values()):
                 return False, subtitles
             cluster_end = item.end if item.end is not None else end
             cluster_ts = 0
@@ -198,7 +208,8 @@ def _matroska_head(source: Path, until_ns: int | None = None, *,
                     return False, subtitles
                 if child.element_id == MatroskaReader.TIMESTAMP_ID:
                     cluster_ts = int.from_bytes(fh.read(child.size or 0), "big")
-                    if until_ns is not None and (cluster_ts - 32768) * (scale_ns or 0) > until_ns:
+                    reach = 32768 * max([1.0, *(scale for _position, _kind, scale in kinds.values())])
+                    if until_ns is not None and (cluster_ts - reach) * (scale_ns or 0) > until_ns:
                         return False, subtitles  # Clusters suivants : aucun bloc antérieur au départ possible
                 elif child.element_id == MatroskaReader.SIMPLE_BLOCK_ID:
                     if found := block(fh.read(min(child.size or 0, 12)), cluster_ts):
@@ -220,12 +231,14 @@ def _matroska_head(source: Path, until_ns: int | None = None, *,
 
 def matroska_input_origin(
     source: Path, ffprobe: str, *, cancel_cb: Callable[[], bool] | None = None,
+    payload: Mapping[str, object] | None = None,
 ) -> MatroskaInputOrigin:
     """Départ d'un Matroska lu sans ``-copyts`` : origine commune du conteneur, pré-roll d'un CodecDelay exclu
     (:func:`common_timestamp_origin`), sous-titres antérieurs relevés en tête.
 
     Bloc audio ou vidéo à zéro parmi les premiers du fichier (cas courant) : départ nul, lu sans processus. Sinon
-    (départ tardif, bloc négatif, aucun bloc, en-tête illisible ici) : valeur de FFmpeg, sondée par FFprobe.
+    (départ tardif, bloc négatif, aucun bloc, en-tête illisible ici) : valeur de FFmpeg, sondée par FFprobe
+    (``payload`` : sonde :func:`probe_timestamp_payload` déjà faite, réutilisée).
     """
     try:
         zero, subtitles = _matroska_head(Path(source))
@@ -233,8 +246,9 @@ def matroska_input_origin(
         zero, subtitles = False, {}  # en-tête illisible ici : FFprobe tranche (et signale un fichier illisible)
     if zero:
         return MatroskaInputOrigin()
-    origin_ns = round(common_timestamp_origin(probe_timestamp_payload(Path(source), ffprobe, cancel_cb=cancel_cb))
-                      * 1_000_000_000)
+    if payload is None:
+        payload = probe_timestamp_payload(Path(source), ffprobe, cancel_cb=cancel_cb)
+    origin_ns = round(common_timestamp_origin(payload) * 1_000_000_000)
     if origin_ns > 0:
         # Départ tardif : sous-titres antérieurs relevés jusqu'au départ (le budget de tête est partagé par toutes
         # les pistes ; avant le départ, seules des répliques en avance précèdent l'image et le son).
@@ -308,7 +322,7 @@ def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequenc
 
 
 def subtitle_extraction_base(payload: Mapping[str, object], stream_index: int,
-                             early_cue_s: float | None = None) -> tuple[float, float]:
+                             early_cue_s: float | None = None, *, signed_text: bool = False) -> tuple[float, float]:
     """(base, origine) en s pour extraire une piste de sous-titres texte sans rien perdre.
 
     Origine : celle que FFmpeg retire d'une extraction sans ``-copyts`` (:func:`ffmpeg_input_origin`). Base : la plus
@@ -316,8 +330,12 @@ def subtitle_extraction_base(payload: Mapping[str, object], stream_index: int,
     départ, relevée dans les blocs d'un Matroska : :func:`matroska_early_cue_s` ; FFprobe annonce parfois un départ
     de piste postérieur, réplique portée par un Cluster plus tardif). Extraction en ``-copyts`` décalée de ``-base`` :
     instants jamais négatifs (un texte n'en porte pas, FFmpeg décalerait toute la piste) ni démesurés (ASS plafonné à
-    9:59:59.99), origine − base (≥ 0) laissée au recalage."""
+    9:59:59.99), origine − base (≥ 0) laissée au recalage. ``signed_text`` (ASS) : FFmpeg écrit un instant négatif
+    composante par composante sans décaler la piste (``0:00:-1.-90``), lu par le recalage : base = origine (instants
+    petits même quand la piste couvre plus de dix heures)."""
     origin = ffmpeg_input_origin(payload, [stream_index])
+    if signed_text:
+        return origin, origin
     candidates = [origin]
     if early_cue_s is not None:
         candidates.append(early_cue_s)
@@ -333,11 +351,13 @@ _MATROSKA_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks", ".mk3d"})
 
 
 def matroska_early_cue_s(source: Path, stream_index: int, ffprobe: str, *,
-                         cancel_cb: Callable[[], bool] | None = None) -> float | None:
+                         cancel_cb: Callable[[], bool] | None = None,
+                         payload: Mapping[str, object] | None = None) -> float | None:
     """Première réplique (s) d'une piste de sous-titres d'un Matroska antérieure à son départ, lue dans les blocs
     (:func:`matroska_input_origin` : horodatage relatif signé des Clusters compris) ; ``None`` hors Matroska ou sans
     réplique en avance."""
     if Path(source).suffix.lower() not in _MATROSKA_SUFFIXES:
         return None
-    value = matroska_input_origin(Path(source), ffprobe, cancel_cb=cancel_cb).early_subtitles_ns.get(int(stream_index))
+    value = matroska_input_origin(Path(source), ffprobe, cancel_cb=cancel_cb,
+                                  payload=payload).early_subtitles_ns.get(int(stream_index))
     return None if value is None else value / 1_000_000_000

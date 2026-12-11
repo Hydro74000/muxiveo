@@ -453,3 +453,26 @@ def test_subtitle_extraction_base_never_exceeds_the_first_cue(start_time, sub_st
     base, origin = subtitle_extraction_base(payload, 2)
     assert (base, origin) == pytest.approx(expected)
     assert origin - base >= 0
+
+
+def test_negative_ass_times_written_by_ffmpeg_are_read_signed() -> None:
+    """FFmpeg écrit un instant ASS négatif composante par composante (même signe), sans décaler la piste."""
+    from core.workflows.subtitle_sync import parse_time
+
+    assert parse_time("0:00:-1.-90") == -1900
+    assert parse_time("-10:00:00.00") == -36_000_000
+    assert parse_time("0:00:01.50") == 1500
+
+
+def test_an_early_ass_cue_is_placed_by_the_first_segment() -> None:
+    """Réplique 1,9 s avant le départ, +2,5 s : 0,6 s ; −300 ms : coupée ; à cheval sur zéro : rognée."""
+    from core.workflows.subtitle_sync import shift_text
+    from core.workflows.sync_calibration import SyncCalibration
+
+    head = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    text = head + "Dialogue: 0,0:00:-1.-90,0:00:-1.-40,Default,,0,0,0,,A\nDialogue: 0,0:00:01.00,0:00:01.50,Default,,0,0,0,,B\n"
+    assert "Dialogue: 0,0:00:00.60,0:00:01.10,Default,,0,0,0,,A" in shift_text(text, SyncCalibration.linear(2500),
+                                                                             suffix=".ass")
+    assert ",,A" not in shift_text(text, SyncCalibration.linear(-300), suffix=".ass")
+    assert "Dialogue: 0,0:00:00.00,0:00:00.20,Default,,0,0,0,,A" in shift_text(
+        text, SyncCalibration.linear(1600), suffix=".ass")
