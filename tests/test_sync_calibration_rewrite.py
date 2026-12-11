@@ -137,12 +137,17 @@ def test_subtitle_rewrite_uses_calibration(tmp_path, monkeypatch):
         Path(dst).write_text("1\n00:00:01,000 --> 00:00:02,000\nx\n", encoding="utf-8")
 
     monkeypatch.setattr("core.workflows.subtitle_sync.shift_file", fake_shift)
+    # Extraction aux horodatages bruts : origine que FFmpeg aurait retirée intégrée au recalage.
+    monkeypatch.setattr("core.workflows.common.sync_rewrite.probe_origin_payload",
+                        lambda *_a, **_k: {"format": {"start_time": "1.500000", "format_name": "matroska,webm"}})
     prepared = service.maybe_materialize(
         source_path=tmp_path / "in.mkv", stream_index=3, track_type="subtitle", codec="subrip",
         offset_ms=256, tmp_dir=tmp_path, input_idx=2, calibration=_CUT,
     )
     assert prepared is not None
-    assert captured["calibration"] == _CUT
+    assert captured["calibration"] == _CUT.translated(1500)
+    assert [(s.start_ms, s.shift_ms) for s in captured["calibration"].segments] == [
+        (0.0, _CUT.segments[0].shift_ms - 1500), *((s.start_ms + 1500, s.shift_ms - 1500) for s in _CUT.segments[1:])]
 
 
 def test_bridge_carries_calibration_to_encode(tmp_path):

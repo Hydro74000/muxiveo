@@ -187,15 +187,10 @@ def _signature_digest(signature: tuple) -> str:
 
 def translated_calibration(payload: dict, donor_ms: int, output_ms: int) -> dict:
     """Calibration (donneur → sortie) dont la chronologie du donneur avance de ``donor_ms`` et celle de la sortie de
-    ``output_ms`` : ``o = d × r + s`` donne ``s' = s + output − donor × r``, débuts de segment + ``donor``."""
-    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+    ``output_ms`` (:meth:`SyncCalibration.translated`)."""
+    from core.workflows.sync_calibration import SyncCalibration
 
-    calibration = SyncCalibration.from_dict(payload)
-    ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
-    segments = tuple(SyncSegment(segment.start_ms + donor_ms if index else 0.0,
-                                 segment.shift_ms + output_ms - donor_ms * ratio)
-                     for index, segment in enumerate(calibration.segments))
-    return replace(calibration, segments=segments).to_dict()
+    return SyncCalibration.from_dict(payload).translated(donor_ms, output_ms).to_dict()
 
 
 def _realigned(config: RemuxConfig, sources: list[SourceInput],

@@ -163,6 +163,15 @@ class SyncCalibration:
         """Départ fixé à `offset_ms`, toute la suite décalée d'autant (coupures et cadence conservées)."""
         return self._shifted_from(0, float(offset_ms) - self.segments[0].shift_ms)
 
+    def translated(self, donor_ms: float, output_ms: float = 0.0) -> SyncCalibration:
+        """Même calibration quand la chronologie de la cible avance de ``donor_ms`` et celle de la sortie de
+        ``output_ms`` : ``o = d × r + s`` donne ``s' = s + output − donor × r``, débuts de segment + ``donor``."""
+        ratio = self._stretch_ratio()
+        segments = tuple(SyncSegment(segment.start_ms + donor_ms if index else 0.0,
+                                     segment.shift_ms + output_ms - donor_ms * ratio)
+                         for index, segment in enumerate(self.segments))
+        return replace(self, segments=segments)
+
     @property
     def cuts_count(self) -> int:
         return max(0, len(self.segments) - 1)

@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Mapping, Protocol
 
 from core.runner import TaskCancelledError, TaskSignals
 from core.workflows.common.validation_override import ValidationOverride, accept_validation_override, validate_final_output
@@ -221,44 +221,49 @@ class FfmpegRemuxBackend:
 
 def with_native_origins(
     config: RemuxConfig, ffprobe_bin: str, cancel_cb: Callable[[], bool] | None = None,
-) -> RemuxConfig:
+) -> tuple[RemuxConfig, dict[Path, MatroskaInputOrigin]]:
     """Départ de chaque Matroska participant lu directement (``SourceInput.native_origin_ns``), comme FFmpeg recale
-    chaque entrée (:func:`matroska_input_origin` : sans processus pour un départ nul, une sonde par fichier).
-
-    Sous-titre retenu antérieur au départ de sa source (de plus d'une seconde : hors ``start_time`` de FFmpeg), délai
-    de la piste compris : toute la sortie avance d'autant (millisecondes arrondies dans ``timeline_shift_ms`` de chaque
-    source, reste en ns retranché du départ des Matroska, chapitres personnalisés), comme FFmpeg la décale pour le garder."""
+    chaque entrée (:func:`matroska_input_origin` : sans processus pour un départ nul, une sonde par fichier). Départs
+    relevés par chemin, pour :func:`with_native_lead` une fois les délais résolus."""
     participating = participating_source_indexes(config)
-    routed: dict[int, list[tuple[int, int]]] = {}
-    for item in resolve_mapped_tracks(config):
-        if item.track.track_type == "subtitle":
-            routed.setdefault(item.source_file_index, []).append(
-                (int(item.stream_index), int(item.track.time_shift_ms or 0) * 1_000_000))
     probed: dict[tuple[int, int], MatroskaInputOrigin] = {}
-    origins: dict[int, MatroskaInputOrigin] = {}
-    for source in config.sources:
-        path = Path(source.path)
-        if source.file_index not in participating or path.suffix.lower() not in MATROSKA_EXTENSIONS:
-            continue
-        identity = file_identity(path)
-        if identity not in probed:
-            probed[identity] = matroska_input_origin(path, ffprobe_bin, cancel_cb=cancel_cb)
-        origins[source.file_index] = probed[identity]
-    lead_ns = max((origin.lead_ns(routed.get(index, ())) for index, origin in origins.items()), default=0)
-    # Millisecondes arrondies pour toutes les sources (une entrée non Matroska n'a que cette précision), reste signé
-    # retranché du départ des Matroska.
-    lead_ms = round(lead_ns / 1_000_000)
-    lead_rest_ns = lead_ns - lead_ms * 1_000_000
+    origins: dict[Path, MatroskaInputOrigin] = {}
     sources = []
     for source in config.sources:
-        origin_ns = origins[source.file_index].origin_ns - lead_rest_ns if source.file_index in origins else 0
-        if origin_ns or lead_ms:
-            source = replace(source, native_origin_ns=origin_ns, timeline_shift_ms=source.timeline_shift_ms + lead_ms)
+        path = Path(source.path)
+        if source.file_index in participating and path.suffix.lower() in MATROSKA_EXTENSIONS:
+            identity = file_identity(path)
+            if identity not in probed:
+                probed[identity] = matroska_input_origin(path, ffprobe_bin, cancel_cb=cancel_cb)
+            origins[path] = probed[identity]
+            if probed[identity].origin_ns:
+                source = replace(source, native_origin_ns=probed[identity].origin_ns)
         sources.append(source)
+    return replace(config, sources=sources), origins
+
+
+def with_native_lead(config: RemuxConfig, origins: Mapping[Path, MatroskaInputOrigin]) -> RemuxConfig:
+    """Sous-titre lu directement dans un Matroska recalé, antérieur au départ de sa source (de plus d'une seconde :
+    hors ``start_time`` de FFmpeg), délai final de la piste compris (miroir résolu, décalage d'assemblage de la
+    source) : toute la sortie avance d'autant (``RemuxConfig.native_lead_ns``, chapitres personnalisés compris), comme
+    FFmpeg la décale pour le garder. Une piste réécrite ou préparée (nouvelle source) n'y compte pas : son recalage
+    garde ses horodatages bruts et coupe ce qui passe sous zéro, comme le muxage FFmpeg."""
+    source_by_index = {source.file_index: source for source in config.sources}
+    routed: dict[Path, list[tuple[int, int]]] = {}
+    for item in resolve_mapped_tracks(config):
+        source = source_by_index.get(item.source_file_index)
+        path = Path(item.source_path)
+        if item.track.track_type != "subtitle" or source is None or path not in origins:
+            continue
+        delay_ms = int(item.track.time_shift_ms or 0) + source.timeline_shift_ms
+        routed.setdefault(path, []).append((int(item.stream_index), delay_ms * 1_000_000))
+    lead_ns = max([0, *(origins[path].lead_ns(tracks) for path, tracks in routed.items())])
+    if not lead_ns:
+        return config
     chapters = config.chapter_overrides
-    if lead_ns and chapters is not None:
+    if chapters is not None:
         chapters = [replace(chapter, timecode_s=chapter.timecode_s + lead_ns / 1e9) for chapter in chapters]
-    return replace(config, sources=sources, chapter_overrides=chapters)
+    return replace(config, native_lead_ns=lead_ns, chapter_overrides=chapters)
 
 
 def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
@@ -291,8 +296,8 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
                 commentary=track.flag_commentary,
             ),
             time_shift_ms=int(track.time_shift_ms or 0) + source_by_index[item.source_file_index].timeline_shift_ms,
-            # Matroska lu directement : départ de la source retiré (ns, avant quantification).
-            time_shift_ns=-source_by_index[item.source_file_index].native_origin_ns,
+            # Matroska lu directement : départ de la source retiré (ns, avant quantification) ; avance de la sortie.
+            time_shift_ns=config.native_lead_ns - source_by_index[item.source_file_index].native_origin_ns,
             remove_closed_captions=bool(track.remove_closed_captions) if track.is_video else False,
             # Piste réécrite : tags et TrackEntry de la piste d'origine suivent la sortie.
             origin=track.rewrite_origin,
@@ -322,7 +327,7 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
             chapter_index = config.sources[0].file_index
         chapter_source = source_by_index[chapter_index].path
         chapter_shift_ms = source_by_index[chapter_index].timeline_shift_ms
-        chapter_shift_ns = -source_by_index[chapter_index].native_origin_ns
+        chapter_shift_ns = config.native_lead_ns - source_by_index[chapter_index].native_origin_ns
 
     return MatroskaAssemblyPlan(
         output=config.output,
@@ -572,7 +577,8 @@ def run_native_remux(
             )
             runtime_config = replace(config, extra_attachments=relocated_attachments)
             # Chaque Matroska lu directement recalé sur son départ (règle du muxage FFmpeg et de l'analyse de synchro).
-            runtime_config = with_native_origins(runtime_config, ffprobe_bin, signals._cancel_event.is_set)
+            runtime_config, native_origins = with_native_origins(
+                runtime_config, ffprobe_bin, signals._cancel_event.is_set)
             from core.workflows.remux_bluray_dovi import (
                 bluray_dovi_video_positions, prepare_remux_bluray_dovi, validate_bluray_dovi_output,
             )
@@ -863,6 +869,8 @@ def run_native_remux(
                 run_config = replace(run_config, sources=new_sources, track_order=variant_order)
                 _check_cancel()
 
+            # Avance de la sortie pour un sous-titre antérieur au départ, sur les délais finals (miroir résolu).
+            run_config = with_native_lead(run_config, native_origins)
             log_step(3, "Construction du plan Matroska natif")
             if any(action.kind == "stream_source" for action in execution_plan.preparation_actions):
                 log("INFO", "Lecture en flux des sources MP4/MOV (sans fichier intermédiaire).")

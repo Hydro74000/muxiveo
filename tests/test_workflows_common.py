@@ -390,6 +390,7 @@ class TestCommonSyncRewrite:
                 destination.write_bytes(b"sub")
 
         monkeypatch.setattr(service, "_run_checked", fake_run)
+        monkeypatch.setattr("core.workflows.common.sync_rewrite.probe_origin_payload", lambda *_a, **_k: {})
 
         prepared = service.maybe_materialize(
             source_path=source,
@@ -404,6 +405,7 @@ class TestCommonSyncRewrite:
 
         assert prepared is not None
         assert len(seen) == 2
+        assert "-copyts" in seen[0][:seen[0].index("-i")]  # horodatages bruts : rien ramené à zéro par FFmpeg
         wrap_cmd = seen[1]
         assert wrap_cmd[-3:] == ["-f", "matroska", str(prepared.path)]
 

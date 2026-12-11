@@ -8,7 +8,8 @@ from typing import Any, Callable, Mapping
 
 from core.bluray import append_ffmpeg_input_args
 from core.workflows.common.audio_timestamps import (
-    common_timestamp_origin, input_timestamp_offset_args, preroll_input_offset, probe_timestamp_payload, timestamp_seconds,
+    common_timestamp_origin, ffmpeg_input_origin, input_timestamp_offset_args, preroll_input_offset,
+    probe_origin_payload, probe_timestamp_payload, timestamp_seconds,
 )
 
 from core.workflows.remux_models import RemuxError, SourceInput
@@ -207,9 +208,11 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
             if fold:
                 calibration = calibration.with_start_offset(calibration.segments[0].shift_ms + fold)
             restored_ms = round(origin_ms - fold)
-        timestamp_args = (["-copyts", *input_timestamp_offset_args(
+        # Sous-titre extrait avec ses horodatages bruts (origine retirée par le recalage, :func:`prepare_physical`) :
+        # FFmpeg décalerait sinon toute la piste pour ramener à zéro une réplique antérieure au départ de la source.
+        timestamp_args = ["-copyts", *input_timestamp_offset_args(
             -(source_origins or {}).get(Path(mapped.source_path), 0.0),
-        )] if track.track_type == "audio" else [])
+        )] if track.track_type == "audio" else ["-copyts"]
         base = [str(ffmpeg), "-y", "-nostdin", "-v", "error", *timestamp_args]
         append_ffmpeg_input_args(base, mapped.source_path)
         base.extend(["-map", f"0:{mapped.stream_index}"])
@@ -321,6 +324,7 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
             }
     restored: dict[Path, int] = {}
     kept: dict[tuple[int, str], int] = {}
+    origin_payloads: dict[Path, dict[str, object]] = {}
     for mapped, output, command, calibration in preparation_commands(
             config, root, ffmpeg, source_origins=origins, sample_rates=sample_rates,
             restore_origins=restore_origins, restored=restored, kept_offsets=kept,
@@ -358,7 +362,12 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
             fmt = payload.get("format")
             timestamp_offsets[output] = timestamp_seconds(fmt.get("start_time")) if isinstance(fmt, dict) else 0.0
         if mapped.track.track_type == "subtitle":
-            shift_file(output, output, calibration)
+            path = Path(mapped.source_path)
+            if path not in origin_payloads:
+                origin_payloads[path] = probe_origin_payload(path, ffprobe, cancel_cb=cancel_cb)
+            # Origine que FFmpeg retire d'une extraction sans -copyts : chronologie de la piste préparée inchangée.
+            shift_file(output, output, calibration.translated(
+                ffmpeg_input_origin(origin_payloads[path], [int(mapped.stream_index)]) * 1000))
             if not _subtitle_has_events(output):
                 if empty_subtitle_artifact is None:
                     raise EmptySubtitleRewrite(

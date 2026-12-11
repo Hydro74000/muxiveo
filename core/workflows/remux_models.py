@@ -281,8 +281,7 @@ class SourceInput:
     #: l'artefact P7 : index du flux dans la playlist, indépendant du rang écrit).
     stream_keys:             dict[int, str]         = field(default_factory=dict, repr=False)
     #: Décalage de toute la source à l'assemblage natif (ms), hors réglages de synchro : chronologie de sortie qui suit
-    #: un artefact P7 en avance sur la lecture de sa playlist, ou un sous-titre antérieur au départ de sa source (comme
-    #: ``avoid_negative_ts`` de FFmpeg). Suit la source
+    #: un artefact P7 en avance sur la lecture de sa playlist (comme ``avoid_negative_ts`` de FFmpeg). Suit la source
     #: dans ses intermédiaires (réécriture, synchro physique, variantes).
     timeline_shift_ms:       int                    = field(default=0, repr=False)
     #: Départ (ns) d'un Matroska lu directement par l'assemblage natif, retiré de toutes ses routes et de ses chapitres :
@@ -344,6 +343,9 @@ class RemuxConfig:
     sync_calibrations: dict[str, dict] = field(default_factory=dict)
     #: Compensation des seules entrées matérialisées (état runtime, absent du contrat JSON).
     input_timestamp_offsets: dict[Path, float] = field(default_factory=dict, repr=False)
+    #: Avance (ns) de toute la sortie de l'assemblage natif pour garder un sous-titre lu directement antérieur au départ
+    #: de sa source (comme ``avoid_negative_ts`` de FFmpeg) : état runtime, fixé une fois les délais résolus.
+    native_lead_ns: int = field(default=0, repr=False)
     crossfade_ms: int = 80
     clean_nfo: bool = True
 

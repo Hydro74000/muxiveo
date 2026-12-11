@@ -19,19 +19,16 @@ artefact ; seul le muxage final diffère.
 
 from __future__ import annotations
 
-import json
-import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from core.bluray import ffprobe_input_args
-from core.runner import TaskCancelledError
-from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwargs
 from core.workflows.common.audio_timestamps import (
+    TS_DISCONT_FORMATS,
+    ffmpeg_input_origin,
     preroll_input_offset,
+    probe_origin_payload,
     probe_timestamp_payload,
-    timestamp_seconds,
 )
 
 from core.workflows.common.sync_rewrite import (
@@ -219,61 +216,6 @@ def materialize_sync_rewrites(
 # =============================================================================
 # Placement temporel : celui du muxage final FFmpeg, mesuré
 # =============================================================================
-
-#: Démultiplexeurs FFmpeg à discontinuités (``AVFMT_TS_DISCONT``) : l'origine
-#: retirée par ``ffmpeg`` est recalculée sur les flux retenus
-#: (``correct_input_start_times``), pas celle du format.
-TS_DISCONT_FORMATS = frozenset({"mpegts", "mpegtsraw", "mpeg", "hls", "flv", "live_flv", "rtsp", "sdp", "rtp"})
-
-
-def probe_origin_payload(
-    source: Path, ffprobe: str, *, cancel_cb: Callable[[], bool] | None = None,
-) -> dict[str, object]:
-    """``start_time`` et nom du format, ``start_time`` de chaque flux (sonde annulable, au lancement)."""
-    def check_cancelled() -> None:
-        if cancel_cb is not None and cancel_cb():
-            raise TaskCancelledError()
-
-    command = [
-        ffprobe, "-v", "error", "-show_entries",
-        "format=start_time,format_name:stream=index,start_time", "-of", "json",
-        *ffprobe_input_args(source),
-    ]
-    try:
-        result = run_cancellable_capture(
-            command, cancel_cb=cancel_cb, check_cancelled=check_cancelled,
-            check=True, timeout=20, **subprocess_text_kwargs(),
-        )
-        payload = json.loads(result.stdout)
-        if not isinstance(payload, dict):
-            raise ValueError("réponse ffprobe non objet")
-        return payload
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        raise RemuxError(f"Origine temporelle illisible : {Path(source).name}") from exc
-
-
-def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequence[int] = ()) -> float:
-    """Origine (s) que ``ffmpeg`` retire d'une entrée lue sans ``-copyts``.
-
-    ``start_time`` du format ; format à discontinuités : minimum des
-    ``start_time`` des flux retenus (sans flux retenu lisible : celle du format).
-    """
-    fmt = payload.get("format")
-    fmt = fmt if isinstance(fmt, dict) else {}
-    start = timestamp_seconds(fmt.get("start_time"))
-    names = {name.strip() for name in str(fmt.get("format_name") or "").split(",")}
-    if not names & TS_DISCONT_FORMATS:
-        return start
-    retained = {int(index) for index in retained_streams}
-    streams = payload.get("streams")
-    starts = [
-        timestamp_seconds(stream.get("start_time"))
-        for stream in (streams if isinstance(streams, list) else [])
-        if isinstance(stream, dict) and str(stream.get("index", "")).isdigit()
-        and int(stream["index"]) in retained and stream.get("start_time") not in (None, "", "N/A")
-    ]
-    return min(starts) if starts else start
-
 
 def rewrite_input_offsets(
     base: Mapping[Path, float],

@@ -2,6 +2,7 @@
 départ nul."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ from core.workflows.common import audio_timestamps
 from core.workflows.common.audio_timestamps import MatroskaInputOrigin, matroska_input_origin
 from core.workflows.encode.models import AudioTrackSettings, EncodeConfig, VideoEncodeSettings
 from core.workflows.encode.runtime.native_mux import NativeVideoArtifactRef, build_encode_assembly_plan
-from core.workflows.remux_backend import remux_assembly_plan, with_native_origins
+from core.workflows.remux_backend import remux_assembly_plan, with_native_lead, with_native_origins
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 
 _TRACKS = ((1, 1, "V_MPEGH/ISO/HEVC", 0), (2, 2, "A_AC3", 0))
@@ -125,7 +126,7 @@ def test_only_participating_matroska_sources_get_their_origin(tmp_path: Path, mo
                  SourceInput(unused, 2, _remux_tracks()), SourceInput(alias, 3, _remux_tracks())],
         output=tmp_path / "out.mkv", track_order=[(0, 0), (1, 1), (3, 1)], keep_chapters=False,
     )
-    sources = with_native_origins(config, "ffprobe").sources
+    sources = with_native_origins(config, "ffprobe")[0].sources
     assert [source.native_origin_ns for source in sources] == [1_500_000_000, 0, 0, 1_500_000_000]
     assert [source.timeline_shift_ms for source in sources] == [0, 0, 0, 0]
     assert asked == [late]  # même fichier sous deux chemins : une sonde
@@ -144,12 +145,18 @@ def test_an_early_subtitle_moves_the_whole_remux_output(tmp_path: Path, monkeypa
                            output=tmp_path / "out.mkv", track_order=order, keep_chapters=False,
                            chapter_overrides=[ChapterEntry(1.0, "A")])
 
-    moved = with_native_origins(config([(0, 0), (0, 2), (1, 1)]), "ffprobe")
-    assert [source.timeline_shift_ms for source in moved.sources] == [1900, 1900]
+    def lead(order: list[tuple[int, int]]) -> RemuxConfig:
+        return with_native_lead(*with_native_origins(config(order), "ffprobe"))
+
+    moved = lead([(0, 0), (0, 2), (1, 1)])
+    assert moved.native_lead_ns == 1_900_000_000
+    assert [source.timeline_shift_ms for source in moved.sources] == [0, 0]
     assert [source.native_origin_ns for source in moved.sources] == [2_000_000_000, 0]
     assert moved.chapter_overrides == [ChapterEntry(2.9, "A")]
-    kept = with_native_origins(config([(0, 0), (1, 1)]), "ffprobe")
-    assert [source.timeline_shift_ms for source in kept.sources] == [0, 0]
+    assert [track.time_shift_ns for track in remux_assembly_plan(moved).ordered_tracks] == [
+        -100_000_000, -100_000_000, 1_900_000_000]
+    kept = lead([(0, 0), (1, 1)])
+    assert kept.native_lead_ns == 0
     assert kept.chapter_overrides == [ChapterEntry(1.0, "A")]
 
 
@@ -270,22 +277,41 @@ def test_early_subtitles_beyond_the_head_budget_are_found(tmp_path: Path, monkey
 
 
 def test_a_sub_millisecond_lead_stays_exact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Avance de 1 900,5 ms : 1 900 ms pour toutes les sources, 0,5 ms retranchée du départ des Matroska, chapitres
-    personnalisés avancés de 1,9005 s ; délai de +2,5 s : aucune avance."""
+    """Avance de 1 900,5 ms appliquée en ns à toutes les routes (entrée non Matroska comprise) et aux chapitres
+    personnalisés ; délai final de +2,5 s (décalage d'assemblage de la source compris) : aucune avance."""
     early = _mkv(tmp_path / "early.mkv", 0)
-    other = _mkv(tmp_path / "other.mkv", 0)
-    origins = {early: MatroskaInputOrigin(2_000_500_000, {2: 100_000_000}), other: MatroskaInputOrigin()}
+    origins = {early: MatroskaInputOrigin(2_000_500_000, {2: 100_000_000})}
+    (tmp_path / "film.mp4").write_bytes(b"mp4")
     monkeypatch.setattr(remux_backend, "matroska_input_origin", lambda path, _ffprobe, **_kwargs: origins[Path(path)])
     tracks = _remux_tracks()
-    config = RemuxConfig(sources=[SourceInput(early, 0, tracks), SourceInput(other, 1, _remux_tracks())],
+    config = RemuxConfig(sources=[SourceInput(early, 0, tracks), SourceInput(tmp_path / "film.mp4", 1, _remux_tracks())],
                          output=tmp_path / "out.mkv", track_order=[(0, 0), (0, 2), (1, 1)], keep_chapters=False,
                          chapter_overrides=[ChapterEntry(1.0, "A")])
-    moved = with_native_origins(config, "ffprobe")
-    assert [(source.timeline_shift_ms, source.native_origin_ns) for source in moved.sources] == [
-        (1900, 2_000_000_000), (1900, -500_000)]
+    moved = with_native_lead(*with_native_origins(config, "ffprobe"))
+    assert moved.native_lead_ns == 1_900_500_000
+    assert _shifts(remux_assembly_plan(moved)) == [-100_000_000, -100_000_000, 1_900_500_000]
     assert moved.chapter_overrides[0].timecode_s == pytest.approx(2.9005, abs=1e-9)
+    tracks[2].time_shift_ms = 2000
+    late = with_native_origins(replace(config, sources=[replace(config.sources[0], timeline_shift_ms=500),
+                                                        config.sources[1]]), "ffprobe")
+    assert with_native_lead(*late).native_lead_ns == 0
+
+
+def test_rewritten_or_prepared_subtitles_never_move_the_output(tmp_path: Path) -> None:
+    """Réplique en avance remplacée par une piste réécrite (nouvelle source) : aucune avance ; sous-titre image laissé
+    en décalage d'assemblage avec le délai miroir résolu : avance calculée sur ce délai."""
+    early = _mkv(tmp_path / "early.mkv", 0)
+    origins = {early: MatroskaInputOrigin(2_000_000_000, {2: 100_000_000})}
+    tracks = _remux_tracks()
+    rewritten = SourceInput(_mkv(tmp_path / "rewritten.mks", 0), 1, [replace(tracks[2], mkv_tid=0)])
+    config = RemuxConfig(sources=[SourceInput(early, 0, tracks, native_origin_ns=2_000_000_000), rewritten],
+                         output=tmp_path / "out.mkv", track_order=[(0, 0), (1, 0)], keep_chapters=False)
+    assert with_native_lead(config, origins).native_lead_ns == 0
+    mirrored = replace(config, track_order=[(0, 0), (0, 2)])
     tracks[2].time_shift_ms = 2500
-    assert [source.timeline_shift_ms for source in with_native_origins(config, "ffprobe").sources] == [0, 0]
+    assert with_native_lead(mirrored, origins).native_lead_ns == 0
+    tracks[2].time_shift_ms = -300
+    assert with_native_lead(mirrored, origins).native_lead_ns == 2_200_000_000
 
 
 def test_produced_tracks_of_a_p7_artifact_get_its_origin_back(tmp_path: Path) -> None:

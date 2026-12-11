@@ -43,9 +43,9 @@ def _ffmpeg(*args: str) -> None:
 
 
 def _source(path: Path, video_s: float, audio_s: float, *, chapters: bool = False,
-            subtitle_s: float | None = None) -> Path:
+            subtitle_s: float | None = None, subtitle_gap_s: float | None = None) -> Path:
     """Vidéo à ``video_s``, AC-3 à ``audio_s`` portant un bip de 100 ms à 0,5 s de son début, réplique SRT de 0,5 s à
-    ``subtitle_s`` (horodatages gardés)."""
+    ``subtitle_s`` (horodatages gardés), suivie d'une seconde ``subtitle_gap_s`` plus tard."""
     base = path.with_name(f"{path.stem}.base.mkv")
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=6",
             "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=0.1",
@@ -55,7 +55,11 @@ def _source(path: Path, video_s: float, audio_s: float, *, chapters: bool = Fals
     maps = ["-map", "0:v", "-map", "1:a"]
     if subtitle_s is not None:
         srt = path.with_suffix(".srt")
-        srt.write_text("1\n00:00:00,000 --> 00:00:00,500\nRéplique\n", encoding="utf-8")
+        text = "1\n00:00:00,000 --> 00:00:00,500\nRéplique\n"
+        if subtitle_gap_s is not None:
+            gap_ms = round(subtitle_gap_s * 1000)
+            text += f"\n2\n00:00:{gap_ms // 1000:02d},{gap_ms % 1000:03d} --> 00:00:{gap_ms // 1000:02d},{gap_ms % 1000 + 400:03d}\nSuite\n"
+        srt.write_text(text, encoding="utf-8")
         args += ["-itsoffset", str(subtitle_s), "-i", str(srt)]
         maps += ["-map", "2:s"]
     if chapters:
@@ -75,6 +79,14 @@ def _first_packets(path: Path) -> list[float]:
     for packet in payload["packets"]:
         first.setdefault(int(packet["stream_index"]), float(packet["pts_time"]))
     return [first[index] for index in sorted(first)]
+
+
+def _subtitle_times(path: Path) -> list[float]:
+    """Instants des paquets de la première piste de sous-titres."""
+    payload = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "s:0", "-show_entries", "packet=pts_time", "-of", "json",
+         str(path)], check=True, capture_output=True, text=True).stdout)
+    return [float(packet["pts_time"]) for packet in payload["packets"]]
 
 
 def _starts(path: Path) -> tuple[float, list[float]]:
@@ -288,3 +300,61 @@ def test_an_early_subtitle_lead_includes_the_track_delay(
         assert state["failed"] is None, state["failed"]
         first = _first_packets(output)
         assert (first[0], first[2]) == pytest.approx(expected, abs=0.002), backend
+
+
+@pytest.mark.parametrize(("mode", "rewrite", "mirror"), [
+    ("container", True, False),   # réécriture texte du conteneur
+    ("physical", False, False),   # synchro physique, délai propre
+    ("physical", False, True),    # synchro physique, délai miroir hérité de l'audio
+])
+@pytest.mark.parametrize(("delay_ms", "expected"), [
+    (2500, [0.6, 3.5]),   # répliques à leur place (brut − départ + délai), image à 0
+    (-300, [0.7]),        # réplique antérieure passée sous zéro : coupée (comme FFmpeg), la suivante à sa place
+])
+def test_a_rewritten_early_subtitle_keeps_its_raw_timing(
+        tmp_path: Path, mode: str, rewrite: bool, mirror: bool, delay_ms: int, expected: list[float]) -> None:
+    """Image et son à 2 s, répliques à 0,1 s et 3 s. Une piste réécrite ou préparée est extraite avec ses horodatages
+    bruts : FFmpeg ramenait la réplique antérieure au départ à zéro en décalant toute la piste (+1,9 s), et
+    l'assemblage natif avançait la sortie pour une réplique que le délai (miroir compris) plaçait déjà après zéro."""
+    source = _source(tmp_path / "early.mkv", 2.0, 2.0, subtitle_s=0.1, subtitle_gap_s=2.9)
+    for backend in ("ffmpeg", "native"):
+        inputs = tracks_from_file_info(FileInspector().inspect(source), file_id="early")
+        delayed = "audio" if mirror else "subtitle"
+        tracks = [replace(track, time_shift_ms=delay_ms) if track.track_type == delayed else track
+                  for track in inputs]
+        output = tmp_path / f"{backend}.mkv"
+        state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe",
+                                        sync_rewrite_enabled=rewrite).run(RemuxConfig(
+            sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+            track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+            mux_backend=backend, work_dir=tmp_path / f"work-{backend}", sync_mode=mode)), timeout=180.0)
+        assert state["failed"] is None, state["failed"]
+        assert _first_packets(output)[0] == pytest.approx(0.0, abs=0.002), backend
+        assert _subtitle_times(output) == pytest.approx(expected, abs=0.002), backend
+
+
+@pytest.mark.parametrize(("delay_ms", "expected"), [(2500, [0.6, 3.5]), (-300, [0.7])])
+def test_encode_rewritten_early_subtitle_keeps_its_raw_timing(
+        tmp_path: Path, delay_ms: int, expected: list[float]) -> None:
+    """Sous-titre réécrit à l'encodage (image et son à 2 s, répliques à 0,1 s et 3 s) : extrait avec ses horodatages
+    bruts, comme la lecture directe ; la réplique passée sous zéro est coupée. Calibration à coupure (au-delà des
+    répliques) : réécriture imposée aux deux backends."""
+    from core.workflows.common.track_types import TrackOffset
+    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+
+    calibration = SyncCalibration((SyncSegment(0, delay_ms), SyncSegment(60_000, delay_ms + 500))).to_dict()
+    source = _source(tmp_path / "early.mkv", 2.0, 2.0, subtitle_s=0.1, subtitle_gap_s=2.9)
+    for backend in ("ffmpeg", "native"):
+        output = tmp_path / f"{backend}.mkv"
+        config = EncodeConfig(
+            source, output, work_dir=tmp_path / f"work-{backend}",
+            video=VideoEncodeSettings(codec="copy", stream_index=0),
+            audio_tracks=[AudioTrackSettings(1, source_path=source)], subtitle_tracks=[(source, 2)],
+            copy_subtitles=False, keep_chapters=False, mux_backend=backend,
+            track_time_offsets=[TrackOffset("subtitle", source, 2, delay_ms, calibration=calibration)],
+        )
+        state = wait_task(EncodeWorkflow(ffmpeg_bin="ffmpeg", generate_nfo=False, sync_rewrite_enabled=True)
+                          .run(config), timeout=300.0)
+        assert state["failed"] is None, state["failed"]
+        assert _first_packets(output)[0] == pytest.approx(0.0, abs=0.002), backend
+        assert _subtitle_times(output) == pytest.approx(expected, abs=0.002), backend

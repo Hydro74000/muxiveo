@@ -23,7 +23,8 @@ from core.subtitle_codec import CONVERT_TO_SRT
 from core.workflows.remux_models import RemuxError
 from core.workflows.audio_sync import SYNC_AUDIO_ORIGIN_FILTER  # noqa: F401  (réexport)
 from core.workflows.common.audio_timestamps import (
-    common_timestamp_origin, input_timestamp_offset_args, preroll_input_offset, probe_timestamp_payload, timestamp_seconds,
+    common_timestamp_origin, ffmpeg_input_origin, input_timestamp_offset_args, preroll_input_offset,
+    probe_origin_payload, probe_timestamp_payload, timestamp_seconds,
 )
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 
@@ -1158,10 +1159,16 @@ class SyncRewriteService:
         extracted = self._unique_path(tmp_dir, f"sync_rewrite_{token}_raw{ext}")
         shifted = self._unique_path(tmp_dir, f"sync_rewrite_{token}_shifted{ext}")
         destination = self._unique_path(tmp_dir, f"sync_rewrite_{token}.mks")
+        # Horodatages bruts (-copyts) : un texte ne porte pas d'instant négatif, et FFmpeg, faute de pouvoir écrire
+        # une réplique antérieure au départ de la source, décalerait toute la piste pour la ramener à zéro. L'origine
+        # que FFmpeg aurait retirée est intégrée au recalage, qui décide seul de ce qui passe sous zéro.
+        origin_ms = ffmpeg_input_origin(
+            probe_origin_payload(source, self._ffprobe, cancel_cb=cancel_cb), [stream_index]) * 1000
         extract_cmd = [
             self._ffmpeg,
             "-hide_banner", "-y",
             *self._progress_args,
+            "-copyts",
         ]
         append_ffmpeg_input_args(extract_cmd, source)
         extract_cmd.extend([
@@ -1173,12 +1180,13 @@ class SyncRewriteService:
         from core.workflows.subtitle_sync import shift_file
         from core.workflows.sync_calibration import SyncCalibration
         try:
-            shift_file(extracted, shifted, calibration or SyncCalibration.linear(offset_ms))
+            shift_file(extracted, shifted, (calibration or SyncCalibration.linear(offset_ms)).translated(origin_ms))
         except Exception:
             if calibration is not None:
                 raise
             text = extracted.read_text(encoding="utf-8-sig", errors="replace")
-            shifted.write_text(self._shift_subtitle_text(text, text_kind, offset_ms), encoding="utf-8")
+            shifted.write_text(self._shift_subtitle_text(text, text_kind, round(offset_ms - origin_ms)),
+                               encoding="utf-8")
         shifted_text = shifted.read_text(encoding="utf-8-sig")
         has_events = (
             bool(re.search(r"^Dialogue:", shifted_text, re.MULTILINE | re.IGNORECASE))
