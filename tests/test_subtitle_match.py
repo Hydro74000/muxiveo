@@ -792,3 +792,56 @@ def test_long_overlapping_cues_after_a_cut_stay_within_the_budget() -> None:
     exact = junction_touch(_calibration_of([*segments, segment]), reference, target, 2, set(range(1500)),
                            set(range(1500)))
     assert touch.safe and exact.safe
+
+
+# ── Huitième relecture du lot A2 ────────────────────────────────────────────────────────────────────────────────
+def test_rounded_lower_bound_never_prunes_an_equal_matched_loss() -> None:
+    guard = match_mod._Cancel(None)
+    # Pertes appariées égales (2 000 ms) partout : la position qui épargne la référence non appariée l'emporte.
+    target = [_cue(0.001, 2_000.001), _cue(400, 1_634.564)]
+    reference = [_cue(0, 500)]
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], 300.0, (250.0, 1_900.0), _calibration_of,
+                                               reference, target, set(), {0, 1}, 1.0, guard)
+    assert segment.start_ms == pytest.approx(1_634.564) and touch.unmatched_ms == 0.0
+
+
+def test_lower_bound_is_never_above_the_detailed_loss_at_huge_timestamps() -> None:
+    guard = match_mod._Cancel(None)
+    a = 4e12
+    reference = [_cue(a / 2 + 0.013 * i, a / 2 + 0.013 * i + 0.13) for i in range(1499)]
+    reference.append(_cue(a + 500.3 - 0.6, a + 500.3 + 100))
+    matched = set(range(len(reference)))
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], 500.3, (a, a + 0.02), _calibration_of,
+                                               reference, [], matched, set(), 1.0, guard)
+    for point in (a, a + 0.01, a + 0.02):
+        other = junction_touch(_calibration_of([SyncSegment(0, 0), SyncSegment(point, 500.3)]), reference, [], 1,
+                               matched, set())
+        assert round(touch.matched_ms, 1) <= round(other.matched_ms, 1)
+
+
+def test_equal_losses_everywhere_are_pruned_by_an_exact_bound() -> None:
+    guard = match_mod._Cancel(None)
+    reference = [_cue(10_000 + 10 * i, 10_001 + 10 * i) for i in range(1500)]
+    target = [_cue(8_000 + 0.1 * i, 30_000 + 0.1 * i) for i in range(1500)]
+    started = time.perf_counter()
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], -1_000.0, (10_000.0, 15_000.0),
+                                               _calibration_of, reference, target, set(range(1500)),
+                                               set(range(1500)), 1.0, guard)
+    assert time.perf_counter() - started < 1.0
+    assert segment.start_ms == pytest.approx(12_500.0) and touch.matched_ms == pytest.approx(1_500_000.0)
+
+
+def test_prefilter_keeps_a_rounding_level_overlap_at_the_threshold() -> None:
+    guard = match_mod._Cancel(None)
+    cadence = manual_cadence_choices()[0]
+    ratio = cadence.time_stretch_ratio
+
+    def calibration_of(segments, confidence=1.0):
+        return SyncCalibration(tuple(segments), confidence=confidence, cadence_mismatch=cadence)
+
+    target = [_cue(3_111.5, 3_311.5)]
+    segment, touch = match_mod._place_junction([SyncSegment(0, 10.3)], -2_191.9, (999.0, 1_001.0), calibration_of,
+                                               [], target, set(), {0}, ratio, guard)
+    centre = junction_touch(calibration_of([SyncSegment(0, 10.3), SyncSegment(1_000.0, -2_191.9)]), [], target, 1,
+                            set(), {0})
+    assert centre.safe and touch.safe and segment.start_ms == pytest.approx(1_000.0)

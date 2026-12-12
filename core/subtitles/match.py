@@ -58,6 +58,10 @@ MAX_ACTIVITY_BINS = 1 << 23
 _LOCAL_WINDOW_MS = 120_000.0
 _NEAREST = 5
 _CANCEL_EVERY = 64
+#: Préfiltre des jonctions : perte jugée certaine au-delà de 0,5 ms plus cette marge (erreurs d'arrondi de la
+#: vérification détaillée, cadence comprise).
+_CERTAIN_MARGIN_MS = 1e-3
+_EPSILON = 2.0 ** -52
 _GROUP_PENALTY = 0.05
 #: Groupe 1↔2 / 2↔1 : répliques du groupe rapprochées et durée totale proche de celle de l'autre côté.
 _GROUP_MAX_GAP_MS = 2_000.0
@@ -936,7 +940,8 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
         return removed_range, silence, False, max(0.0, resumed - point)
 
     def certainly_unsafe(point: float) -> bool:
-        """Condition suffisante de perte : une réplique y perd plus de 0,5 ms (arrêt à la première trouvée)."""
+        """Condition suffisante de perte : une réplique y perd nettement plus de 0,5 ms (marge d'arrondi
+        :data:`_CERTAIN_MARGIN_MS` ; arrêt à la première trouvée)."""
         removed_range, silence, split, _reach = regions(point)
         return ((removed_range is not None and target_spans.exceeds(*removed_range))
                 or (silence is not None and reference_spans.exceeds(*silence))
@@ -971,6 +976,11 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
         return _touch_from(losses_after, losses_before, matched_reference, matched_target)
 
     center = (low + high) / 2
+
+    def key_of(matched: float, unmatched: float, point: float) -> tuple[float, float, float]:
+        """Clé de choix au dixième de ms (arrondi monotone : un minorant arrondi reste un minorant de la clé)."""
+        return round(matched, 1), round(unmatched, 1), abs(point - center)
+
     rounded: set[float] = set()
     for point in points:
         cancel.tick()
@@ -992,7 +1002,7 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
             continue
         touch = touch_of(segment)
         verified.add(segment.start_ms)
-        key = (touch.matched_ms, touch.unmatched_ms, abs(segment.start_ms - center))
+        key = key_of(touch.matched_ms, touch.unmatched_ms, segment.start_ms)
         if best is None or key < best[0]:
             best = (key, segment, touch)
         if touch.safe:
@@ -1003,15 +1013,14 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
     for segment in candidates:
         cancel.tick()
         if segment.start_ms not in verified:
-            matched, unmatched = lower_bound(segment.start_ms)
-            bounded.append(((matched, unmatched, abs(segment.start_ms - center)), segment))
+            bounded.append((key_of(*lower_bound(segment.start_ms), segment.start_ms), segment))
     bounded.sort(key=lambda item: item[0])
     for minimum, segment in bounded:
         cancel.tick()
         if best is not None and minimum >= best[0]:
             break
         touch = touch_of(segment)
-        key = (touch.matched_ms, touch.unmatched_ms, abs(segment.start_ms - center))
+        key = key_of(touch.matched_ms, touch.unmatched_ms, segment.start_ms)
         if best is None or key < best[0]:
             best = (key, segment, touch)
     assert best is not None
@@ -1019,14 +1028,21 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
 
 
 class _Coverage:
-    """Somme des chevauchements d'intervalles avec ``[low, high[`` en temps logarithmique : intégrale de la
-    couverture (sommes préfixes des débuts et des fins triés) et nombre de répliques touchées."""
+    """Somme des pertes par réplique sur ``[low, high[`` en temps logarithmique : intégrale de la couverture
+    (sommes préfixes des débuts et des fins triés), chevauchements de 0,5 ms au plus retirés aux bords. Répliques
+    de 0,5 ms au plus exclues (jamais comptées par :func:`_touch_from`)."""
 
-    def __init__(self, spans: Sequence[tuple[float, float]]) -> None:
-        self.starts = sorted(start for start, _end in spans)
-        self.ends = sorted(end for _start, end in spans)
+    def __init__(self, spans: Sequence[tuple[float, float]], cancel: _Cancel) -> None:
+        kept = []
+        for start, end in spans:
+            cancel.tick()
+            if end - start > 0.5:
+                kept.append((start, end))
+        self.starts = sorted(start for start, _end in kept)
+        self.ends = sorted(end for _start, end in kept)
         self.start_sums = [0.0, *itertools.accumulate(self.starts)]
         self.end_sums = [0.0, *itertools.accumulate(self.ends)]
+        self.magnitude = len(kept) * (max((abs(value) for value in self.starts + self.ends), default=0.0) + 1.0)
 
     def _integral(self, x: float) -> float:
         """Durée cumulée des répliques avant ``x``."""
@@ -1035,11 +1051,19 @@ class _Coverage:
         return (started * x - self.start_sums[started]) - (ended * x - self.end_sums[ended])
 
     def lower_bound(self, low: float, high: float) -> float:
-        """Minorant de la somme des pertes par réplique (chevauchement compté au-delà de 0,5 ms)."""
-        if high <= low:
+        """Minorant de la somme des pertes (chevauchement compté s'il dépasse 0,5 ms) : exact à l'arrondi près
+        dès que l'intervalle dépasse 1 ms ; les erreurs d'arrondi des sommes préfixes sont retranchées."""
+        if high - low <= 0.5:
             return 0.0
-        touched = bisect.bisect_left(self.starts, high) - bisect.bisect_right(self.ends, low)
-        return max(0.0, self._integral(high) - self._integral(low) - 0.5 * max(0, touched))
+        total = self._integral(high) - self._integral(low)
+        # Fin dans ]low, low + 0,5] : chevauchement de 0,5 ms au plus, majoré par fin − low.
+        first, last = bisect.bisect_right(self.ends, low), bisect.bisect_right(self.ends, low + 0.5)
+        total -= (self.end_sums[last] - self.end_sums[first]) - (last - first) * low
+        # Début dans [high − 0,5, high[ : chevauchement majoré par high − début.
+        first, last = bisect.bisect_left(self.starts, high - 0.5), bisect.bisect_left(self.starts, high)
+        total -= (last - first) * high - (self.start_sums[last] - self.start_sums[first])
+        error = 64.0 * _EPSILON * (self.magnitude + len(self.starts) * max(abs(low), abs(high)))
+        return max(0.0, total - error)
 
 
 class _Spans:
@@ -1054,17 +1078,17 @@ class _Spans:
         self.matched = [position in matched for position in self.order]
         self.max_end = list(itertools.accumulate(self.ends, max))
         self.longest = max((end - start for start, end in zip(self.starts, self.ends)), default=0.0)
-        self.coverage = tuple(_Coverage([(cues[p].start_ms, cues[p].end_ms) for p in range(len(cues))
-                                         if (p in matched) == side]) for side in (True, False))
+        sides: tuple[list[tuple[float, float]], list[tuple[float, float]]] = ([], [])
+        for position, cue in enumerate(cues):
+            cancel.tick()
+            sides[0 if position in matched else 1].append((cue.start_ms, cue.end_ms))
+        self.coverage = tuple(_Coverage(spans, cancel) for spans in sides)
         # Scissions : durée des répliques (> 0,5 ms) commencées avant / finies avant un instant.
-        long_cues = [(cues[p].start_ms, cues[p].end_ms, p in matched) for p in range(len(cues))
-                     if cues[p].duration_ms > 0.5]
-        self.by_start = [sorted((start, end - start) for start, end, side in long_cues if side == flag)
-                         for flag in (True, False)]
-        self.by_end = [sorted((end, end - start) for start, end, side in long_cues if side == flag)
-                       for flag in (True, False)]
+        self.by_start = [sorted((start, end - start) for start, end in spans if end - start > 0.5) for spans in sides]
+        self.by_end = [sorted((end, end - start) for start, end in spans if end - start > 0.5) for spans in sides]
         self.start_durations = [[0.0, *itertools.accumulate(d for _t, d in rows)] for rows in self.by_start]
         self.end_durations = [[0.0, *itertools.accumulate(d for _t, d in rows)] for rows in self.by_end]
+        self.duration_error = [64.0 * _EPSILON * (1.0 + sum(abs(d) for _t, d in rows)) for rows in self.by_start]
 
     def _around(self, low: float, before: float):
         """Rangs (ordre des débuts, décroissant) des répliques commençant avant ``before`` et finissant après
@@ -1078,13 +1102,16 @@ class _Spans:
             index -= 1
 
     def exceeds(self, low: float, high: float) -> bool:
-        """Une réplique au moins chevauche ``[low, high[`` de plus de 0,5 ms."""
-        return any(min(self.ends[index], high) - max(self.starts[index], low) > 0.5
-                   for index in self._around(low + 0.5, high - 0.5))
+        """Une réplique au moins chevauche ``[low, high[`` nettement plus que 0,5 ms."""
+        limit = 0.5 + _CERTAIN_MARGIN_MS + 64.0 * _EPSILON * max(abs(low), abs(high))
+        return any(min(self.ends[index], high) - max(self.starts[index], low) > limit
+                   for index in self._around(low + limit, high - limit))
 
     def straddles(self, point: float) -> bool:
-        """Une réplique de plus de 0,5 ms au moins est à cheval sur ``point``."""
-        return any(self.ends[index] - self.starts[index] > 0.5 for index in self._around(point, point))
+        """Une réplique de nettement plus de 0,5 ms au moins est nettement à cheval sur ``point``."""
+        margin = _CERTAIN_MARGIN_MS + 64.0 * _EPSILON * abs(point)
+        return any(self.ends[index] - self.starts[index] > 0.5 + margin and self.starts[index] < point - margin
+                   for index in self._around(point + margin, point - margin))
 
     def lower_bound(self, low: float, high: float) -> tuple[float, float]:
         matched, unmatched = (coverage.lower_bound(low, high) for coverage in self.coverage)
@@ -1096,7 +1123,8 @@ class _Spans:
         for side in (0, 1):
             started = bisect.bisect_left(self.by_start[side], (point, -math.inf))
             ended = bisect.bisect_right(self.by_end[side], (point, math.inf))
-            sums.append(self.start_durations[side][started] - self.end_durations[side][ended])
+            sums.append(self.start_durations[side][started] - self.end_durations[side][ended]
+                        - self.duration_error[side])
         return max(0.0, sums[0]), max(0.0, sums[1])
 
     def positions(self, low: float, high: float) -> list[int]:
