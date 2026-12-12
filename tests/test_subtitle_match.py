@@ -898,3 +898,39 @@ def test_equal_losses_under_cadence_at_late_timestamps_stay_within_the_budget() 
     exact = junction_touch(_pal_calibration_of([SyncSegment(0, 0), segment]), reference, target, 1,
                            set(range(1500)), set(range(1500)))
     assert exact.matched_ms == pytest.approx(touch.matched_ms)
+
+
+# ── Dixième relecture du lot A2 ─────────────────────────────────────────────────────────────────────────────────
+def test_mathematically_equal_losses_at_huge_timestamps_are_compared_within_the_cell() -> None:
+    guard = match_mod._Cancel(None)
+    target = [_cue(0.369654, 6e12) for _ in range(200)]
+    matched = set(range(200))
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], -100.3, (1_000.0, 1_000.002), _calibration_of,
+                                               [], target, set(), matched, 1.0, guard)
+    cell = match_mod.loss_cell([], target, 1.0, (1_000.0, 1_000.002, -100.3))
+    losses = [junction_touch(_calibration_of([SyncSegment(0, 0), SyncSegment(point, -100.3)]), [], target, 1, set(),
+                             matched).matched_ms for point in (1_000.0, 1_000.001, 1_000.002)]
+    assert abs(touch.matched_ms - min(losses)) <= cell  # 200 × 100,3 ms partout : écarts d'arrondi seulement
+
+
+def test_near_ties_never_chain_against_the_matched_priority() -> None:
+    guard = match_mod._Cancel(None)
+    reference = [_cue(1_200, 1_400), _cue(950, 1_050.004), _cue(950, 1_050.004)]
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], 300.0, (1_000.0, 1_000.002), _calibration_of,
+                                               reference, [], {0}, set(), 1.0, guard)
+    losses = [junction_touch(_calibration_of([SyncSegment(0, 0), SyncSegment(point, 300.0)]), reference, [], 1, {0},
+                             set()).matched_ms for point in (1_000.0, 1_000.001, 1_000.002)]
+    assert touch.matched_ms == pytest.approx(min(losses), abs=1e-9)
+
+
+def test_equal_losses_at_a_day_long_offset_stay_within_the_budget() -> None:
+    guard = match_mod._Cancel(None)
+    offset = 75_000_000.0
+    reference = [_cue(offset + 10_000 + 10 * i, offset + 10_001 + 10 * i) for i in range(1500)]
+    target = [_cue(offset + 8_000 + 0.1 * i, offset + 30_000 + 0.1 * i) for i in range(1500)]
+    started = time.perf_counter()
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], -100.0, (offset + 10_000, offset + 15_000),
+                                               _calibration_of, reference, target, set(range(1500)),
+                                               set(range(1500)), 1.0, guard)
+    assert time.perf_counter() - started < 1.0
+    assert touch.matched_ms == pytest.approx(150_000.0, abs=0.01)
