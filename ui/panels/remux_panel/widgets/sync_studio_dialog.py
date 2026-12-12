@@ -1568,11 +1568,9 @@ class SyncStudioDialog(QDialog):
                             new_tgt_cues = []
                         role_messages["tgt"] = ("\n".join(tgt_messages), new_tgt_cues)
                     if not self._closing:
-                        # Répliques publiées avant leur diagnostic : un échec concurrent arrivé entre les deux ne
-                        # remplace pas le diagnostic d'un rôle dont les répliques sont chargées.
-                        self._subtitles_ready.emit(new_ref_cues, new_tgt_cues)
-                    if not self._closing:
-                        # Diagnostic de chaque rôle lu à cette tentative ; celui de l'autre rôle est conservé.
+                        # Répliques et diagnostic de chaque rôle lu à cette tentative, publiés ensemble (lectures
+                        # concurrentes : jamais les répliques de l'une avec le diagnostic de l'autre) ; l'autre
+                        # rôle garde les siens.
                         self._cue_role_status.emit(role_messages)
                 if cues_only:
                     return
@@ -1794,8 +1792,11 @@ class SyncStudioDialog(QDialog):
         self.waveform.set_loading("")
 
     def _on_cue_role_status(self, messages: dict) -> None:
-        """``{rôle: (texte, répliques lues)}`` : seul le diagnostic de la lecture dont les répliques sont affichées
-        compte (lectures concurrentes : ni l'échec tardif, ni l'avertissement d'une autre lecture réussie)."""
+        """``{rôle: (texte, répliques lues)}`` : répliques affichées puis diagnostic de la lecture dont les répliques
+        sont affichées (lectures concurrentes : ni l'échec tardif, ni l'avertissement d'une autre lecture réussie)."""
+        ref, tgt = messages.get("ref"), messages.get("tgt")
+        if (ref and ref[1]) or (tgt and tgt[1]):
+            self._on_subtitles_ready(ref[1] if ref else [], tgt[1] if tgt else [])
         current = {"ref": self._ref_cues, "tgt": self._tgt_cues}
         for role, (text, cues) in messages.items():
             if cues is current.get(role) or (not cues and not current.get(role)):

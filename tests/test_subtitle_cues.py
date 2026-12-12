@@ -540,7 +540,7 @@ def test_optional_selector_suffix_is_resolved_and_kept_for_ffmpeg(tmp_path, prob
     assert read_subtitle_cues(film, "0:s:0?", element_count=3, run=_no_ffmpeg).reader == "matroska-cues"
     state, _calls = probe
     state["payload"] = {"format": {"start_time": "0", "format_name": "matroska,webm"}, "streams": []}
-    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda *_a: ([], True))
+    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda *_a: [])
     commands: list[list[str]] = []
 
     def run(command, **_kwargs):
