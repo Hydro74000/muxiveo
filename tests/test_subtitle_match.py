@@ -718,7 +718,8 @@ def test_successive_junction_in_dense_overlaps_stays_within_the_budget() -> None
 
 
 @pytest.mark.parametrize("seed", range(40))
-def test_junction_placement_matches_an_exhaustive_search(seed) -> None:
+@pytest.mark.parametrize("covered", [False, True])
+def test_junction_placement_matches_an_exhaustive_search(seed, covered) -> None:
     guard = match_mod._Cancel(None)
     rng = random.Random(seed)
 
@@ -735,6 +736,8 @@ def test_junction_placement_matches_an_exhaustive_search(seed) -> None:
     ratio = rng.choice([1.0, 25 / 23.976])
     first = rng.uniform(5_000, 12_000)
     segments = [SyncSegment(0, rng.choice([0.0, 400.0])), SyncSegment(round(first, 3), rng.uniform(-6_000, 6_000))]
+    if covered:  # saut négatif marqué avant : la jonction suivante peut tomber dans un segment recouvert
+        segments[-1] = SyncSegment(segments[-1].start_ms, segments[0].shift_ms - rng.uniform(3_000, 9_000))
     shift = segments[-1].shift_ms + rng.choice([-1, 1]) * rng.uniform(200, 7_000)
     gap = (first + rng.uniform(500, 3_000), first + rng.uniform(8_000, 20_000))
     cadence = None if ratio == 1.0 else manual_cadence_choices()[0]
@@ -756,3 +759,36 @@ def test_junction_placement_matches_an_exhaustive_search(seed) -> None:
         assert touch.safe
     else:
         assert touch.matched_ms <= min(item.matched_ms for item in touches) + 5.0
+
+
+# ── Septième relecture du lot A2 ────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("extra", ["none", "silence_refs", "rounded_refs"])
+def test_split_after_a_fully_covered_segment_is_never_chosen(extra) -> None:
+    guard = match_mod._Cancel(None)
+    # (0, 0), (10 s, −5 s) puis −1 s : avant 15 s le segment précédent est recouvert ; à 12 s la cible 9–13 s
+    # serait scindée (morceau 9–10 s puis reprise à 11 s), à 13 s rien n'est touché.
+    reference: list[SubtitleCue] = []
+    if extra == "silence_refs":
+        reference = [_cue(10_000, 16_000)] + [_cue(11_100 + 100 * i, 11_110 + 100 * i) for i in range(8)]
+    elif extra == "rounded_refs":
+        reference = [_cue(11_100.0003 + 100 * i, 11_110.0003 + 100 * i) for i in range(3)]
+    target = [_cue(9_000, 13_000)]
+    segments = [SyncSegment(0, 0), SyncSegment(10_000, -5_000)]
+    segment, touch = match_mod._place_junction(segments, -1_000.0, (12_000.0, 14_000.0), _calibration_of,
+                                               reference, target, set(), {0}, 1.0, guard)
+    exact = junction_touch(_calibration_of([*segments, segment]), reference, target, 2, set(), {0})
+    assert exact.matched_ms == touch.matched_ms == 0.0
+
+
+def test_long_overlapping_cues_after_a_cut_stay_within_the_budget() -> None:
+    guard = match_mod._Cancel(None)
+    reference = [_cue(135_000 + 37.321 * i, 298_000 + 42.113 * i) for i in range(1500)]
+    target = [_cue(200_000 + 37.111 * i, 350_000 + 42.105 * i) for i in range(1500)]
+    segments = [SyncSegment(0, 0), SyncSegment(100_000, -50_000)]
+    started = time.perf_counter()
+    segment, touch = match_mod._place_junction(segments, -35_000.0, (200_001.0, 414_000.0), _calibration_of,
+                                               reference, target, set(range(1500)), set(range(1500)), 1.0, guard)
+    assert time.perf_counter() - started < 1.0
+    exact = junction_touch(_calibration_of([*segments, segment]), reference, target, 2, set(range(1500)),
+                           set(range(1500)))
+    assert touch.safe and exact.safe
