@@ -20,7 +20,11 @@ from typing import Any
 from dataclasses import replace
 
 from core.jobs.constants import SYNC_OWN_VALUES
-from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
+from core.workflows.common.sync_rewrite import (
+    REWRITE_SUBTITLE_CODECS,
+    normalized_rewrite_codec,
+    sync_rewrite_forced_offset,
+)
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 SYNC_OWN_USER = "user"
@@ -146,9 +150,11 @@ def apply_subtitle_measurement(
 
 
 def follows_physical_mirror(track: Any, sync_mode: str, sync_subtitles: str) -> bool:
-    """Sous-titre placé par le miroir de la préparation physique (sans décalage ni calibration propres)."""
+    """Sous-titre placé par le miroir de la préparation physique (sans décalage ni calibration propres ; jamais en
+    mode « offset », dont la piste n'est pas préparée)."""
     return (sync_mode == "physical" and sync_subtitles == "mirror" and track.track_type == "subtitle"
-            and follows_source(track) and not track.time_shift_ms and track.sync_calibration is None)
+            and follows_source(track) and not track.time_shift_ms and track.sync_calibration is None
+            and not sync_rewrite_forced_offset(track))
 
 
 def position_config(config: Any) -> Any:

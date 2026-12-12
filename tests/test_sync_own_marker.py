@@ -821,3 +821,73 @@ def test_hybrid_pair_composes_with_the_reference_position(tmp_path, monkeypatch)
                                  sync_cadence_auto_apply=True, sync_cadence_audio_method="auto"),
                  SimpleNamespace(emit=lambda *a, **k: None), steps)  # type: ignore[arg-type]
     assert donor[0].time_shift_ms == 1000 and donor[0].sync_own == "user"
+
+
+# ── Relecture 9 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_auto_sync_on_a_subtitle_never_makes_the_reference_audio_depend_on_it(tmp_path):
+    """Master sans audio : `tracks[].sync` place son SRT à +300 ms face au FLAC du donneur ; `--auto-sync` mesure le
+    SRT donneur sur ce SRT. La mesure ne déplace que les sous-titres du donneur : aucune boucle, FLAC en place."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_srt = sources[0].tracks[1]
+    sources[0].tracks[:] = [master_srt]
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+
+    def apply(calibration, index):
+        job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+            calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+            sync_calibrations=job.get("sync_calibrations"), source_index=index)
+
+    measured = MeasuredSync(SyncCalibration.linear(0), "subtitle", tracks[1], reference_track=master_srt)
+    pairs = [({"sync": {"reference": 1, "offset_ms": 300}}, master_srt)]
+    nodes = source_sync._sync_nodes(sources, {}, pairs, {1: measured})
+    assert source_sync.sync_order(nodes, sources) == ["t0", "s1"]
+    source_sync.resolve_syncs(job, sources, {}, pairs, config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None), apply=apply,
+                              premeasured={1: measured})
+    assert master_srt.time_shift_ms == 300 and tracks[1].time_shift_ms == 300
+    assert tracks[0].time_shift_ms == 0
+
+
+def test_offset_mode_reference_never_follows_the_mirror(tmp_path):
+    """Physique, miroir : SRT du master sans marqueur à 0 ms en mode « offset » (non préparé, hors miroir) ; donneur
+    calé sur lui, audio du master calé sur le SRT donneur : aucune boucle."""
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    sources[0].tracks[1].sync_rewrite_mode = "offset"
+    nodes = source_sync._sync_nodes(
+        sources, {1: {"reference": 0, "type": "subtitle"}},
+        [({"sync": {"reference": 1, "type": "subtitle"}}, sources[0].tracks[0])])
+    assert source_sync.sync_order(nodes, sources, mirror=True) == ["s1", "t0"]
+
+
+def test_negligible_threshold_applies_to_the_measured_gap(tmp_path, monkeypatch):
+    """Référence placée à +4 ms, écart mesuré nul : la cible suit sa référence (+4 ms), jamais ramenée à zéro."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_srt = sources[0].tracks[1]
+    master_srt.sync_own, master_srt.sync_calibration, master_srt.time_shift_ms = (
+        "user", SyncCalibration.linear(4).to_dict(), 4)
+    monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: SyncCalibration.linear(2))
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+
+    def apply(calibration, index):
+        job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+            calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+            sync_calibrations=job.get("sync_calibrations"), source_index=index)
+
+    source_sync.resolve_syncs(job, sources, {1: {"reference": 0, "type": "subtitle"}}, [], config=None,
+                              options=None, logger=SimpleNamespace(emit=lambda *a, **k: None), apply=apply)
+    assert tracks[1].time_shift_ms == 4

@@ -23,7 +23,7 @@ from core.service.errors import ApiError, ErrorCode
 from core.workflows.audio_sync import AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
-from core.workflows.sync_calibration import SyncCalibration, compose_calibrations
+from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, effective_calibration
 from core.workflows.sync_links import SyncLink, SyncLoopError, dependency_order, is_negligible, measure_track
 from core.workflows.sync_ownership import (
     SYNC_OWN_USER,
@@ -303,6 +303,35 @@ def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[s
     return nodes
 
 
+def _target_track(node: _SyncNode, sources: list[SourceInput]) -> TrackEntry:
+    """Piste mesurée (ou recalée) par une synchro : piste seule, mesure `--auto-sync`, sinon choisie dans la source."""
+    if node.track is not None:
+        return node.track
+    if node.measured is not None:
+        return node.measured.measured_track
+    target = sources[node.target_index]
+    kind = "subtitle" if node.spec.get("type") == "subtitle" else None
+    if (kind is None and node.spec.get("type") in (None, "auto") and node.reference_track.is_subtitle
+            and not _gives_calibration(node.spec)):
+        kind = "subtitle"  # référence sous-titre (source sans audio) : cible sous-titre éligible
+    target_track = pick_track(target, node.spec.get("track"), kind=kind, context=node.context,
+                              measurable=not _gives_calibration(node.spec))
+    if node.spec.get("track") is None and target_track.is_audio and node.reference_track.is_audio:
+        target_track = measure_track(target_track, node.reference_track, target.tracks)
+    return target_track
+
+
+def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput]) -> bool:
+    """La synchro ``node`` peut-elle déplacer ``track`` ? Piste seule : elle-même ; mesure faite sur un sous-titre :
+    les sous-titres de sa source seuls (l'audio reste en place) ; sinon toute sa source."""
+    if node.track is not None:
+        return node.track is track
+    if not any(item is track for item in sources[node.target_index].tracks):
+        return False
+    on_subtitle = not _gives_calibration(node.spec) and _target_track(node, sources).is_subtitle
+    return track.is_subtitle or not on_subtitle
+
+
 def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None = None,
                mirror: bool = False) -> list[str]:
     """Ordre de résolution : chaque synchro après celle de sa piste de référence (synchro propre), sinon de la
@@ -313,7 +342,9 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
     links: dict[str, SyncLink] = {}
     for key, node in nodes.items():
         dependency = track_nodes.get(id(node.reference_track))
-        if dependency is None and f"s{node.reference_index}" in nodes:
+        source_node = nodes.get(f"s{node.reference_index}")
+        if (dependency is None and source_node is not None
+                and (sources is None or _moves(source_node, node.reference_track, sources))):
             dependency = f"s{node.reference_index}"
         if dependency is not None and dependency != key:
             links[key] = SyncLink(dependency, "", SyncCalibration.linear(0))
@@ -369,19 +400,7 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
         node = nodes[key]
         reference = sources[node.reference_index]
         target = sources[node.target_index]
-        if node.measured is not None:
-            target_track = node.measured.measured_track
-        elif node.track is None:
-            kind = "subtitle" if node.spec.get("type") == "subtitle" else None
-            if (kind is None and node.spec.get("type") in (None, "auto") and node.reference_track.is_subtitle
-                    and not _gives_calibration(node.spec)):
-                kind = "subtitle"  # référence sous-titre (source sans audio) : cible sous-titre éligible
-            target_track = pick_track(target, node.spec.get("track"), kind=kind, context=node.context,
-                                      measurable=not _gives_calibration(node.spec))
-            if node.spec.get("track") is None and target_track.is_audio and node.reference_track.is_audio:
-                target_track = measure_track(target_track, node.reference_track, target.tracks)
-        else:
-            target_track = node.track
+        target_track = _target_track(node, sources)
         if node.track is not None and id(node.track) in user_synced and not _gives_calibration(node.spec):
             # Synchro `user` jamais remplacée par une mesure de job (seule la cible du Synchro Studio la remplace) :
             # aucune mesure lancée. Une calibration fournie par le job s'applique.
@@ -404,6 +423,13 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
         if position.segments[0].shift_ms or len(position.segments) > 1 or position.converts_audio:
             logger.emit("info", f"La référence {reference.path.name} #{node.reference_track.mkv_tid} est elle-même "
                                 f"synchronisée : {target.path.name} suit sa position dans la sortie.")
+        # Seuil appliqué à l'écart mesuré, pas à la position composée (une référence à +4 ms reste suivie).
+        negligible = node.track is None and is_negligible(relative)
+        if negligible:
+            # Écart mesuré sous le seuil de perception : la cible suit la position de sa référence, sans ajout.
+            logger.emit("info", f"Synchro de {target.path.name} : décalage {round(relative.segments[0].shift_ms):+d} "
+                                "ms négligeable, non appliqué.")
+            relative = SyncCalibration.linear(0)
         calibration = compose_calibrations(relative, position)
         if node.track is not None:
             # Synchro propre marquée : calibration de la piste (prioritaire à l'exécution), même constante.
@@ -414,11 +440,7 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                                 f"{node.track.time_shift_ms:+d} ms{note}.")
             continue
         on_subtitle = measured and target_track.is_subtitle
-        if is_negligible(calibration):
-            logger.emit("info", f"Synchro de {target.path.name} : décalage {round(calibration.segments[0].shift_ms):+d} "
-                                "ms négligeable, non appliqué.")
-            calibration = SyncCalibration.linear(0)  # le bloc `sync` définit la synchro de la source
-        else:
+        if not negligible or effective_calibration(calibration) is not None or round(calibration.segments[0].shift_ms):
             what = f"des sous-titres de {target.path.name}" if on_subtitle else f"de {target.path.name}"
             logger.emit("info", f"Synchro {what} : {round(calibration.segments[0].shift_ms):+d} ms "
                                 f"(face à {reference.path.name} #{node.reference_track.mkv_tid}).")

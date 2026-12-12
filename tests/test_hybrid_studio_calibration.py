@@ -625,8 +625,10 @@ def test_row_summary_lists_own_tracks(panel, tmp_path):
 # ── Relecture 8 ─────────────────────────────────────────────────────────────────────────────────────────
 
 
-def test_offset_heir_target_from_zero_is_edited_alone(panel, tmp_path):
-    """Physique, source et SRT en mode « offset » à 0 ms : une édition à +100 ms ne déplace que le SRT."""
+def test_offset_heir_target_from_zero_follows_its_source(panel, tmp_path):
+    """Physique, source et SRT en mode « offset » à 0 ms : le SRT hérite du décalage constant de sa source (la
+    projection le porte sur son décalage) ; une édition à +100 ms place la source et le SRT ensemble, jamais l'audio
+    seul."""
     from core.workflows.hybrid_matrix import _output_positions
 
     config = _config(tmp_path, mode="physical")
@@ -637,8 +639,8 @@ def test_offset_heir_target_from_zero_is_edited_alone(panel, tmp_path):
     assert editor.spin_shift.value() == 0
     editor.spin_shift.setValue(100)
     after = _output_positions(config)
-    assert after[(1, srt.entry_id)] == SyncCalibration.linear(100).to_dict()
-    assert SyncCalibration.from_dict(after[(1, audio.entry_id)]).segments[0].shift_ms == 0
+    assert SyncCalibration.from_dict(after[(1, srt.entry_id)]).segments[0].shift_ms == 100
+    assert SyncCalibration.from_dict(after[(1, audio.entry_id)]).segments[0].shift_ms == 100
 
 
 def test_row_summary_of_a_donor_whose_tracks_are_all_own(panel, tmp_path):
@@ -654,3 +656,33 @@ def test_row_summary_of_a_donor_whose_tracks_are_all_own(panel, tmp_path):
     assert panel.table.item(0, 3).text().startswith("+700.0 ms")
     panel._show_row_sync(0, config, None)
     assert panel.table.item(0, 3).text().startswith("+700.0 ms")
+
+
+# ── Relecture 9 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_offset_heir_keeps_a_linear_source_position(tmp_path):
+    """Physique : SRT en mode « offset » héritant d'une source à deux segments (+500 ms d'abord) ; la dernière coupe
+    retirée (source linéaire +500 ms), le SRT reste à +500 ms (la préparation ne lit que son décalage)."""
+    from core.workflows.sync_ownership import output_position, position_config
+
+    config = _config(tmp_path, mode="physical",
+                     donor_calibration=SyncCalibration((SyncSegment(0, 500), SyncSegment(10_000, 1500))))
+    srt = config.sources[1].tracks[1]
+    srt.sync_rewrite_mode = "offset"
+    store_plan_calibration(config, 1, SyncCalibration.linear(500))
+    assert output_position(position_config(config), srt, 1).segments[0].shift_ms == 500
+
+
+def test_row_summary_of_a_mixed_donor_never_shows_a_stale_measurement(panel, tmp_path):
+    """Audio hérité à 0 ms, SRT mesuré à +300 ms puis réédité à +700 ms : la cellule montre la source (0 ms), pas
+    la mesure périmée ; l'info-bulle détaille le SRT."""
+    from core.workflows.hybrid_matrix import store_plan_track_calibration
+
+    config = _config(tmp_path)
+    store_plan_track_calibration(config, 1, config.sources[1].tracks[1], SyncCalibration.linear(700))
+    panel.table.setRowCount(1)
+    panel.table.setItem(0, 3, QTableWidgetItem(""))
+    panel._show_row_sync(0, config, SyncCalibration.linear(300))
+    item = panel.table.item(0, 3)
+    assert item.text().startswith("+0.0 ms") and "+700.0 ms" in item.toolTip()

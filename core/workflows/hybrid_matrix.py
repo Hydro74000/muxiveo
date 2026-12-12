@@ -20,7 +20,8 @@ from core.i18n import translate_text
 from core.lang_tags import Rfc5646LanguageTags, language_key
 from core.workflows.preparation_cache import PreparationCache, PreparationContext
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
-from core.workflows.sync_calibration import SyncCalibration
+from core.workflows.common.sync_rewrite import sync_rewrite_forced_offset
+from core.workflows.sync_calibration import SyncCalibration, effective_calibration
 from core.workflows.sync_ownership import (
     NOT_ELIGIBLE_MESSAGE,
     SYNC_OWN_USER,
@@ -1008,10 +1009,13 @@ def project_plan_sync(config: RemuxConfig, plan: HybridPlanSync) -> None:
                 continue
             if not physical and calibration is not None and not is_linear(calibration):
                 continue  # calibration du plan (réécrite par le backend) : champs de la piste inchangés
-            if physical and calibration is not None:
+            if physical and calibration is not None and not (
+                    sync_rewrite_forced_offset(track) and effective_calibration(calibration, track.track_type) is None):
                 # Calibration complète de la source (hauteur comprise) : projetée sur la piste à la lecture.
                 track.time_shift_ms, track.sync_calibration = 0, calibration.to_dict()
             else:
+                # Conteneur, ou piste en mode « offset » sans coupure ni cadence (la préparation physique ne lit
+                # alors que son décalage) : décalage constant.
                 track.sync_calibration = None
                 track.time_shift_ms = round(calibration.segments[0].shift_ms) if calibration is not None else 0
     stored = plan.copy()

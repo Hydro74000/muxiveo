@@ -2346,8 +2346,13 @@ class HybridStudio(QWidget):
             if active_cadence(calibration.cadence_mismatch) is not None and calibration.cadence_mismatch not in cadences:
                 cadences.append(calibration.cadence_mismatch)
             entries.append((label, source.path.name, calibration))
-        if len(entries) <= 1 and from_source and primary is not None and primary.segments:
-            entries = [("", "", primary)]  # donneur unique suivant sa source : mesure du plan (confiance, cadence)
+        from core.workflows.sync_links import same_applied_sync
+
+        if (len(entries) <= 1 and from_source and primary is not None and primary.segments
+                and (not entries or same_applied_sync(primary, entries[0][2]))):
+            # Donneur unique suivant sa source : mesure du plan (confiance, cadence), si elle place encore la source
+            # (une mesure appliquée aux seuls sous-titres, rééditée ensuite, ne la décrit plus).
+            entries = [("", "", primary)]
         if not entries:
             entries = [("", "", primary or SyncCalibration.linear(0))]
 
