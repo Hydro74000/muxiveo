@@ -139,22 +139,38 @@ def apply_subtitle_measurement(
     return moved
 
 
+def mirror_offset(source_tracks: Iterable[Any], mapped: Callable[[Any], bool]) -> int | None:
+    """Décalage miroir d'une source en mode physique sans calibration de source (règle de la préparation physique) :
+    décalage commun de ses pistes audio **de sortie** (``mapped``) qui la suivent ; aucune : 0 ; ambigu : None."""
+    offsets = {int(other.time_shift_ms or 0) for other in source_tracks
+               if other.track_type == "audio" and mapped(other) and follows_source(other)
+               and other.sync_calibration is None}
+    if len(offsets) > 1:
+        return None
+    return next(iter(offsets), 0)
+
+
+def follows_physical_mirror(track: Any, sync_mode: str, sync_subtitles: str) -> bool:
+    """Sous-titre placé par le miroir de la préparation physique (sans décalage ni calibration propres)."""
+    return (sync_mode == "physical" and sync_subtitles == "mirror" and track.track_type == "subtitle"
+            and follows_source(track) and not track.time_shift_ms and track.sync_calibration is None)
+
+
 def inherited_position(track: Any, source_tracks: Iterable[Any], *, sync_mode: str, sync_subtitles: str,
-                       source_calibration: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+                       source_calibration: Mapping[str, Any] | None,
+                       mapped: Callable[[Any], bool] = lambda other: getattr(other, "enabled", True),
+                       ) -> Mapping[str, Any] | None:
     """Calibration héritée de sa source par une piste (position à conserver) : celle de la source, sinon, en mode
-    physique, le décalage miroir d'un sous-titre sans décalage propre (décalage commun des pistes audio qui suivent
-    la source, règle de la préparation physique)."""
+    physique, le décalage miroir d'un sous-titre sans décalage propre (décalage commun des pistes audio de sortie,
+    ``mapped``, qui suivent la source : règle de la préparation physique)."""
     if not inherits_source_sync(track, sync_subtitles):
         return None
     if source_calibration is not None:
         return source_calibration
-    if (sync_mode == "physical" and track.track_type == "subtitle" and not track.time_shift_ms
-            and track.sync_calibration is None):
-        offsets = {int(other.time_shift_ms or 0) for other in source_tracks
-                   if other.track_type == "audio" and getattr(other, "enabled", True) and follows_source(other)
-                   and other.sync_calibration is None}
-        if len(offsets) == 1:
-            return SyncCalibration.linear(next(iter(offsets))).to_dict()
+    if follows_physical_mirror(track, sync_mode, sync_subtitles):
+        offset = mirror_offset(source_tracks, mapped)
+        if offset:
+            return SyncCalibration.linear(offset).to_dict()
     return None
 
 

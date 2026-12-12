@@ -72,7 +72,11 @@ def media(tmp_path_factory):
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=6", "-i", str(srt), "-copyts", "-i", str(sup),
             "-map", "0:v", "-map", "1:s", "-map", "2:s", "-c:v", "ffv1", "-c:s:0", "srt", "-c:s:1", "copy",
             str(subtitles_only))
-    return SimpleNamespace(master=master, donor=donor, subtitles_only=subtitles_only)
+    master_silent = folder / "master_silent.mkv"
+    # Master sans audio : la mesure automatique d'un donneur audio + SRT passe par les sous-titres.
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=6", "-i", str(srt), "-map", "0:v", "-map", "1:s",
+            "-c:v", "ffv1", "-c:s", "srt", str(master_silent))
+    return SimpleNamespace(master=master, donor=donor, subtitles_only=subtitles_only, master_silent=master_silent)
 
 
 class _Logger:
@@ -177,15 +181,19 @@ def test_profile_auto_sync_measured_on_subtitle(media, tmp_path, monkeypatch, sy
 
     monkeypatch.setattr("core.jobs.dynamic_sync.measure_pair", lambda *a, **k: CUTS)
     profile = {"version": 1, "kind": "decision-profile", "name": "Mesure", "rules": []}
+    # Master sans audio, donneur audio + SRT + PGS : mesure sur le SRT, audio du donneur contrôlé en sortie.
     config, _report = build_profile_remux_config(
-        profile, cli_inputs=[str(media.master), str(media.subtitles_only)], cli_output=str(tmp_path / "out.mkv"),
+        profile, cli_inputs=[str(media.master_silent), str(media.donor)], cli_output=str(tmp_path / "out.mkv"),
         config=_app_config(tmp_path), options=CommonOptions(mediainfo="/bin/false", auto_sync=True,  # type: ignore[arg-type]
                                                             sync_subtitles="none", sync_mode=sync_mode),
         logger=_Logger(),  # type: ignore[arg-type]
     )
-    _video, srt, pgs = config.sources[1].tracks
+    audio, srt, pgs = config.sources[1].tracks
     assert srt.sync_own == "user" and pgs.sync_own == "protected" and not config.sync_calibrations
-    _assert_output(_run(config, backend, tmp_path))
+    assert not audio.sync_own and audio.time_shift_ms == 0
+    output = _run(config, backend, tmp_path)
+    _assert_output(output)
+    assert _audio_starts(output) == [0.0]  # audio du donneur (seul audio de la sortie) non déplacé
 
 
 def test_profile_subtitle_measurement_keeps_other_source_calibrations(media, tmp_path, monkeypatch):
@@ -247,3 +255,29 @@ def test_given_calibration_keeps_the_donor_rule(media, tmp_path):
     with pytest.raises(JobError, match="coupures"):
         build_remux_config({**job, "sync_mode": "container"}, _app_config(tmp_path),  # type: ignore[arg-type]
                            CommonOptions(mediainfo="/bin/false"), _Logger())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("omit_audio", [False, True])
+def test_protected_bitmap_follows_the_mapped_audio_mirror(media, tmp_path, monkeypatch, omit_audio):
+    """Physique, miroir, audio du donneur à +300 ms sans calibration de source : le PGS (miroir) sort à +300 ms ;
+    la mesure SRT à coupes le protège à cette position. Ordre du job sans l'audio : pas de miroir, PGS gardé à 0."""
+    from core.workflows.physical_sync import preparation_commands
+
+    monkeypatch.setattr("core.jobs.source_sync.measure_pair", lambda *a, **k: CUTS)
+    job = {"version": 1, "output": str(tmp_path / "out.mkv"), "sync_subtitles": "mirror", "sync_mode": "physical",
+           "sources": [{"path": str(media.master)},
+                       {"path": str(media.donor), "sync": {"reference": 0, "type": "subtitle", "track": "s:0"}}],
+           "tracks": [{"selector": {"source": 1, "type": "audio", "id": 0}, "time_shift_ms": 300}]}
+    if omit_audio:
+        job["track_order"] = [{"source": 0, "id": 0}, {"source": 0, "id": 1}, {"source": 1, "id": 1},
+                              {"source": 1, "id": 2}]
+    config = build_remux_config(job, _app_config(tmp_path), CommonOptions(mediainfo="/bin/false"),  # type: ignore[arg-type]
+                                _Logger())  # type: ignore[arg-type]
+    audio, srt, pgs = config.sources[1].tracks
+    expected = 0 if omit_audio else 300
+    assert audio.time_shift_ms == 300 and srt.sync_own == "user"
+    assert pgs.sync_own == "protected"
+    assert SyncCalibration.from_dict(pgs.sync_calibration) == SyncCalibration.linear(expected)
+    kept: dict = {}
+    preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
+    assert kept.get((1, pgs.entry_id), 0) == expected

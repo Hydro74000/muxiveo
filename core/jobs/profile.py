@@ -288,6 +288,7 @@ def build_profile_remux_config(
             sync_mode, sync_calibrations = apply_measured_sync(
                 measured, sync_mode=sync_mode, sources=sources, sync_subtitles=sync_subtitles,
                 sync_calibrations=sync_calibrations, warn=lambda message: logger.emit("warning", message),
+                mapped=lambda track: track.entry_id in {item[2] for item in final_track_order},
             )
     elif sync_mode == "container" and sync_calibrations.get("1"):
         calib = SyncCalibration.from_dict(sync_calibrations["1"])

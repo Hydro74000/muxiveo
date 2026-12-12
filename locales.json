@@ -219,6 +219,10 @@
     "fra": "Référence du master recalée : studio en position absolue.",
     "eng": "Master reference is resynced: studio in absolute position."
   },
+  "Sous-titre bitmap non pris en charge par la synchro automatique.": {
+    "fra": "Sous-titre bitmap non pris en charge par la synchro automatique.",
+    "eng": "Bitmap subtitle not supported by automatic sync."
+  },
   "Auto": {
     "fra": "Auto",
     "eng": "Auto"

@@ -472,7 +472,65 @@ def test_container_zero_edit_and_protected_edit_are_user_provenance(chain, tmp_p
     job = remux_config_to_exact_job(config, identity_selectors=True)
     payload = next(item for item in job["tracks"] if item["selector"] == {"source": 1, "type": "subtitle", "id": 2})
     assert payload["sync_own"] == "user" and payload["sync_calibration"] == SyncCalibration.linear(0).to_dict()
+    # Marqueur et calibration écrits dès l'application (pas seulement reconstruits à l'export).
+    assert subtitle.sync_own == "user" and subtitle.sync_calibration == SyncCalibration.linear(0).to_dict()
     # Synchro propre retirée : plus de marqueur.
     panel._release_track_sync(subtitle)
     assert not next(track for source in panel.collect_config().sources for track in source.tracks
                     if track.entry_id == subtitle.entry_id).sync_own
+
+
+def test_given_offset_with_bitmap_only_reference_is_applied(tmp_path):
+    """Calibration fournie (`offset_ms`) avec `type: subtitle` et un master dont le seul sous-titre est un PGS :
+    aucune mesure, aucune piste lue, décalage appliqué (comme avant le lot)."""
+    from types import SimpleNamespace
+
+    from core.jobs.source_sync import resolve_syncs
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    sources[0].tracks[1] = TrackEntry(1, "subtitle", "PGS", "", "fra", "", file_id="src0",
+                                      orig_codec="hdmv_pgs_subtitle")
+    applied: list = []
+    resolve_syncs({"sync_subtitles": "mirror"}, sources, {1: {"reference": 0, "type": "subtitle", "offset_ms": 400}},
+                  [], config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
+                  apply=lambda calibration, index: applied.append(calibration))
+    assert applied == [SyncCalibration.linear(400)]
+
+
+def test_hybrid_pair_without_profile_builds_without_measuring(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from core.jobs.hybrid_pairs import HybridOptions, HybridSteps, prepare_pair
+    from core.jobs.options import CommonOptions
+    from core.workflows.hybrid import HybridPair
+
+    seen: dict = {}
+    master = [TrackEntry(1, "audio", "EAC3", "5.1", "eng", "VO", file_id="src0"),
+              TrackEntry(2, "subtitle", "SUBRIP", "", "eng", "Réf.", file_id="src0", orig_codec="subrip")]
+    donor = [TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "FR", file_id="src1", orig_codec="subrip")]
+
+    def build(job, config, options, logger):
+        seen["options"] = options
+        sources = [SourceInput(tmp_path / "m.mkv", 0, master), SourceInput(tmp_path / "d.mkv", 1, donor)]
+        return RemuxConfig(sources, tmp_path / "o.mkv", [])
+
+    monkeypatch.setattr("core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
+                        lambda self, *a, **k: SyncCalibration.linear(700))
+    steps = HybridSteps(build=build, load_profile=None, build_profile=None, audio_scanner=None,  # type: ignore[arg-type]
+                        run=None, preview=None)  # type: ignore[arg-type]
+    options = HybridOptions(tmp_path, CommonOptions(auto_sync=True, auto_sync_all=True, sync_mode="container"))
+    prepare_pair(HybridPair(tmp_path / "m.mkv", tmp_path / "d.mkv", 1, 1), options,
+                 SimpleNamespace(tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe",  # type: ignore[arg-type]
+                                 sync_cadence_auto_apply=True, sync_cadence_audio_method="auto"),
+                 SimpleNamespace(emit=lambda *a, **k: None), steps)  # type: ignore[arg-type]
+    assert not seen["options"].auto_sync and not seen["options"].auto_sync_all and not seen["options"].calibration
+    assert donor[0].time_shift_ms == 700 and donor[0].sync_own == "user"
+
+
+def test_mapped_tracks_decide_the_physical_mirror_of_a_protected_bitmap(tmp_path):
+    tracks = _donor(mirror_shift=300)
+    apply_measured_sync(MeasuredSync(CUTS, "subtitle", tracks[1]), sync_mode="physical",
+                        sources=_sources(tmp_path, tracks), sync_subtitles="mirror",
+                        mapped=lambda track: track.track_type != "audio")
+    assert SyncCalibration.from_dict(tracks[2].sync_calibration) == SyncCalibration.linear(0)

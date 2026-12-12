@@ -65,13 +65,15 @@ def validate_sync_spec(errors: list[str], path: str, value: Any, *, track_level:
         errors.append(f"{path}.calibration: attendu object ou chemin de fichier")
 
 
-def pick_track(source: SourceInput, selector: Any, *, kind: str | None = None, context: str = "") -> TrackEntry:
+def pick_track(source: SourceInput, selector: Any, *, kind: str | None = None, context: str = "",
+               measurable: bool = True) -> TrackEntry:
     """Piste d'une source : ``mkv_tid`` (entier), ``a:N`` / ``s:N`` (rang par nature), sinon la première de
-    ``kind`` (audio par défaut, puis sous-titres éligibles à la mesure)."""
+    ``kind`` (audio par défaut, puis sous-titres ; éligibles à la mesure si ``measurable`` : une calibration fournie
+    n'en lit aucune)."""
     tracks = [track for track in source.tracks if not track.is_new]
     if selector is None:
         for track_type in ((kind,) if kind else ("audio", "subtitle")):
-            if track_type == "subtitle":
+            if track_type == "subtitle" and measurable:
                 # Choix automatique : sous-titre éligible à la mesure seulement (jamais un sous-titre image).
                 found = first_eligible_subtitle(tracks, enabled_first=False)
             else:
@@ -172,6 +174,11 @@ def _measure_pair(reference: SourceInput, reference_track: TrackEntry, target: S
         detect_cuts=detect_cuts if is_ref_sub else False, log=lambda msg: logger.emit("info", msg))
 
 
+def _gives_calibration(spec: Mapping[str, Any]) -> bool:
+    """Bloc ``sync`` à calibration fournie (``offset_ms``, ``calibration``) : aucune mesure, aucune piste lue."""
+    return "offset_ms" in spec or spec.get("calibration") is not None
+
+
 def _given_calibration(spec: Mapping[str, Any]) -> SyncCalibration | None:
     if "offset_ms" in spec:
         return SyncCalibration.linear(int(spec["offset_ms"]))
@@ -254,7 +261,8 @@ def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[s
         if reference_index == index:
             raise JobError(f"{context}.reference : une source ne se synchronise pas sur elle-même.", EXIT_ARGS)
         kind = "subtitle" if spec.get("type") == "subtitle" else None
-        reference_track = pick_track(sources[reference_index], spec.get("reference_track"), kind=kind, context=context)
+        reference_track = pick_track(sources[reference_index], spec.get("reference_track"), kind=kind, context=context,
+                                     measurable=not _gives_calibration(spec))
         nodes[f"s{index}"] = _SyncNode(f"s{index}", context, spec, index, reference_index, reference_track)
     for position, (spec, track) in enumerate(track_pairs):
         sync = spec.get("sync")
@@ -268,7 +276,8 @@ def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[s
         if source_index is None or reference_index >= len(sources):
             raise JobError(f"{context}.reference : source {reference_index} absente.", EXIT_ARGS)
         kind = "subtitle" if sync.get("type") == "subtitle" else None
-        reference_track = pick_track(sources[reference_index], sync.get("reference_track"), kind=kind, context=context)
+        reference_track = pick_track(sources[reference_index], sync.get("reference_track"), kind=kind, context=context,
+                                     measurable=not _gives_calibration(sync))
         if reference_track is track:
             raise JobError(f"{context} : la piste ne se synchronise pas sur elle-même.", EXIT_ARGS)
         nodes[f"t{position}"] = _SyncNode(f"t{position}", context, sync, source_index, reference_index,
@@ -313,7 +322,8 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
         target = sources[node.target_index]
         if node.track is None:
             kind = "subtitle" if node.spec.get("type") == "subtitle" else None
-            target_track = pick_track(target, node.spec.get("track"), kind=kind, context=node.context)
+            target_track = pick_track(target, node.spec.get("track"), kind=kind, context=node.context,
+                                      measurable=not _gives_calibration(node.spec))
             if node.spec.get("track") is None and target_track.is_audio and node.reference_track.is_audio:
                 target_track = measure_track(target_track, node.reference_track, target.tracks)
         else:

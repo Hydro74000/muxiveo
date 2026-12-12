@@ -26,7 +26,9 @@ from core.workflows.sync_ownership import (
     MeasuredSync,
     apply_subtitle_measurement,
     first_eligible_subtitle,
+    follows_physical_mirror,
     inherited_position,
+    is_linear,
     inherits_source_sync,
     own_track_payload,
 )
@@ -860,12 +862,14 @@ def _sync_fingerprint(config: RemuxConfig) -> tuple:
 
 def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
     """État lu dans un plan qui n'en porte pas (préparation, plan modifié hors de cet état) : calibration de chaque
-    source (physique : la sienne ; sinon décalage le plus courant de ses pistes héritières, activées d'abord) ;
-    synchros propres marquées ; pistes héritières non marquées placées autrement par le muxage (calibration de
-    piste différente de celle de la source, décalage différent) → synchro propre, position conservée."""
+    source (la sienne si le plan en porte une ; sinon décalage le plus courant de ses pistes héritières qui le
+    portent, activées d'abord ; en physique, celui de l'audio, que suivent les sous-titres en miroir) ; synchros
+    propres marquées ; pistes héritières non marquées placées autrement par le muxage (calibration de piste
+    différente de celle de la source, décalage différent) → synchro propre, position conservée."""
     from collections import Counter
 
     plan = HybridPlanSync(config.sync_mode)
+    mapped = _mapped_tracks(config)
     for index, source in enumerate(config.sources):
         payload = config.sync_calibrations.get(str(index))
         source_calibration: SyncCalibration | None = None
@@ -875,9 +879,14 @@ def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
             except ValueError:
                 payload = None
         heirs = [track for track in source.tracks if inherits_source_sync(track, config.sync_subtitles)]
+        # Sous-titres placés par le miroir de la préparation physique : ils suivent la source sans en porter le
+        # décalage (ni vote, ni synchro propre).
+        mirrored = [track for track in heirs
+                    if follows_physical_mirror(track, config.sync_mode, config.sync_subtitles)]
         if source_calibration is None:
-            shifted_heirs = [track for track in heirs if track.sync_calibration is None]
-            pool = [track for track in shifted_heirs if track.enabled] or shifted_heirs
+            shifted_heirs = [track for track in heirs if track.sync_calibration is None
+                             and not any(track is other for other in mirrored)]
+            pool = ([track for track in shifted_heirs if mapped(track)] or shifted_heirs)
             common = Counter(int(track.time_shift_ms or 0) for track in pool).most_common(1)
             if common and common[0][0]:
                 source_calibration = SyncCalibration.linear(common[0][0])
@@ -889,7 +898,7 @@ def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
                                else SyncCalibration.linear(int(track.time_shift_ms or 0)))
                 plan.tracks[(index, track.entry_id)] = (calibration, track.sync_own)
                 continue
-            if not any(track is heir for heir in heirs):
+            if not any(track is heir for heir in heirs) or any(track is other for other in mirrored):
                 continue
             if track.sync_calibration is not None:
                 if payload is None or track.sync_calibration != payload:
@@ -900,6 +909,19 @@ def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
                 if shift != (round(source_calibration.segments[0].shift_ms) if source_calibration else 0):
                     plan.tracks[(index, track.entry_id)] = (SyncCalibration.linear(shift), SYNC_OWN_USER)
     return plan
+
+
+def _mapped_tracks(config: RemuxConfig) -> Callable[[TrackEntry], bool]:
+    """Pistes de sortie du plan : son ordre s'il en porte un, sinon les pistes activées (ordre de la matrice)."""
+    ids = {item[2] for item in config.track_order if len(item) > 2}
+    if ids:
+        return lambda track: track.entry_id in ids
+    return lambda track: bool(track.enabled)
+
+
+def plan_track_is_own(config: RemuxConfig, source_index: int, track: TrackEntry) -> bool:
+    """Piste à synchro propre dans l'état du plan (marquée, ou historique placée autrement que sa source)."""
+    return (source_index, track.entry_id) in plan_sync_of(config).tracks
 
 
 def plan_sync_of(config: RemuxConfig) -> HybridPlanSync:
@@ -913,15 +935,14 @@ def plan_sync_of(config: RemuxConfig) -> HybridPlanSync:
 
 def project_plan_sync(config: RemuxConfig, plan: HybridPlanSync) -> None:
     """Reconstruit tous les champs de synchro du plan depuis ``plan`` (conservé avec lui) : pistes héritières
-    d'abord (calibration de leur source), synchros propres ensuite ; coupures, cadence ou hauteur d'une source
-    imposent la réécriture physique."""
+    d'abord (calibration de leur source), synchros propres ensuite. Mode du plan : celui de l'état (une synchro de
+    source à coupures, cadence ou hauteur l'a rendu physique en l'enregistrant) ; en conteneur, une calibration de
+    source déjà à coupures (job importé) reste celle du plan et ses pistes ne sont pas réécrites."""
     mode = plan.mode
-    if any(calibration.changes_timeline or calibration.converts_audio for calibration in plan.sources.values()):
-        mode = "physical"
     config.sync_mode = mode
     physical = mode == "physical"
-    config.sync_calibrations = ({str(index): calibration.to_dict() for index, calibration in plan.sources.items()}
-                                if physical else {})
+    config.sync_calibrations = {str(index): calibration.to_dict() for index, calibration in plan.sources.items()
+                                if physical or not is_linear(calibration)}
     for index, source in enumerate(config.sources):
         calibration = plan.sources.get(index)
         for track in source.tracks:
@@ -932,6 +953,8 @@ def project_plan_sync(config: RemuxConfig, plan: HybridPlanSync) -> None:
             track.sync_own = ""
             if not inherits_source_sync(track, config.sync_subtitles):
                 continue
+            if not physical and calibration is not None and not is_linear(calibration):
+                continue  # calibration du plan (réécrite par le backend) : champs de la piste inchangés
             if physical and calibration is not None:
                 # Calibration complète de la source (hauteur comprise) : projetée sur la piste à la lecture.
                 track.time_shift_ms, track.sync_calibration = 0, calibration.to_dict()
@@ -948,6 +971,8 @@ def store_plan_calibration(config: RemuxConfig, source_index: int, calibration: 
     ou décalage conteneur de ses pistes audio (et sous-titres en miroir) ; synchros propres conservées."""
     plan = plan_sync_of(config)
     plan.sources[source_index] = calibration
+    if calibration.changes_timeline or calibration.converts_audio:
+        plan.mode = "physical"  # coupures, cadence ou hauteur : seule la réécriture physique les applique
     project_plan_sync(config, plan)
 
 
@@ -975,7 +1000,8 @@ def store_plan_measurement(config: RemuxConfig, source_index: int, measured: Mea
         measured, source.tracks, warn=warn, source_name=source.path.name,
         inherited=lambda track: inherited_position(
             track, source.tracks, sync_mode=config.sync_mode, sync_subtitles=config.sync_subtitles,
-            source_calibration=inherited.to_dict() if inherited is not None else None),
+            source_calibration=inherited.to_dict() if inherited is not None else None,
+            mapped=_mapped_tracks(config)),
     )
     for track in source.tracks:  # champs = état projeté, sauf les pistes que la mesure vient de régler
         if track.track_type == "subtitle" and track.sync_own:
@@ -1163,7 +1189,7 @@ def prepare_matrix_episode(
     # La matrice réalise elle-même la synchro, après la sélection du témoin.
     # Éviter une première analyse implicite dans le constructeur CLI/profil.
     build_options = replace(
-        CommonOptions.from_namespace(options), calibration=None, auto_sync=False,
+        CommonOptions.from_namespace(options), calibration=None, auto_sync=False, auto_sync_all=False,
         sync_mode="container" if recipe.sync_strategy == "none" else recipe.sync_mode,
         sync_subtitles="none" if recipe.sync_strategy == "none" else recipe.sync_subtitles,
         crossfade_ms=recipe.crossfade_ms,

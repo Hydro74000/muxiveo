@@ -329,3 +329,85 @@ def test_pitch_resolution_by_plan_keeps_own_track(tmp_path, monkeypatch):
     assert SyncCalibration.from_dict(config.sync_calibrations["1"]).cadence_audio_method == "asetrate"
     assert srt.sync_own == "user" and SyncCalibration.from_dict(srt.sync_calibration) == SyncCalibration.linear(0)
     assert track_sync_payload(config, srt, 1) == SyncCalibration.linear(0).to_dict()
+
+
+# ── Relecture 2 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_physical_mirror_bitmap_protected_at_its_mirror_position(tmp_path):
+    """Physique, miroir, audio du donneur à +300 ms sans calibration de source : la mesure SRT à coupes protège le
+    PGS à +300 ms (position du miroir), jamais à 0."""
+    from core.workflows.physical_sync import preparation_commands
+
+    config = _config(tmp_path, mode="physical")
+    audio, srt, pgs = config.sources[1].tracks
+    audio.time_shift_ms = 300
+    config.hybrid_sync = None
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -1_600)))
+    store_plan_measurement(config, 1, MeasuredSync(cuts, "subtitle", srt))
+    assert pgs.sync_own == "protected"
+    assert SyncCalibration.from_dict(pgs.sync_calibration).segments == (SyncSegment(0, 300),)
+    kept: dict = {}
+    preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
+    assert kept[(1, pgs.entry_id)] == 300
+    assert _donor_position(config, 0).segments[0].shift_ms == 300  # audio inchangé
+
+
+def test_subtitle_measurement_keeps_container_mode_and_master_cuts(tmp_path):
+    master_cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(30_000, 200)))
+    config = _config(tmp_path, donor_shift=250)
+    config.sync_calibrations["0"] = master_cuts.to_dict()
+    config.hybrid_sync = None
+    store_plan_measurement(config, 1, MeasuredSync(SyncCalibration.linear(-400), "subtitle",
+                                                   config.sources[1].tracks[1]))
+    assert config.sync_mode == "container" and config.sync_calibrations == {"0": master_cuts.to_dict()}
+    assert config.sources[1].tracks[0].time_shift_ms == 250 and config.sources[1].tracks[1].time_shift_ms == -400
+
+
+def test_studio_opens_historic_own_calibration_as_own(panel, tmp_path):
+    """SRT sans marqueur à calibration propre (+120 ms) dans une source à +300 ms : le studio l'ouvre à +120 ms et
+    une édition ne touche que lui."""
+    config = _config(tmp_path, donor_shift=300)
+    srt = config.sources[1].tracks[1]
+    srt.sync_calibration, srt.sync_own, srt.time_shift_ms = SyncCalibration.linear(120).to_dict(), "", 120
+    config.hybrid_sync = None
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    assert editor.spin_shift.value() == 120
+    editor.spin_shift.setValue(150)
+    assert srt.sync_own == "user" and srt.time_shift_ms == 150
+    assert config.sources[1].tracks[0].time_shift_ms == 300
+
+
+def test_bitmap_target_never_proposed_and_subtitle_sync_disabled(panel, tmp_path):
+    config = _config(tmp_path)
+    tracks = config.sources[1].tracks
+    tracks[:] = [tracks[2], tracks[1]]  # PGS avant le SRT, aucun audio
+    config.track_order = [(0, 0), (1, 2), (1, 1)]
+    panel.jobs[0] = (config, None)
+    panel.matrix_episodes = [MatrixEpisode()]
+    panel.table.setRowCount(1)
+    panel.table.setItem(0, 3, QTableWidgetItem("Prêt"))
+    panel.table.selectRow(0)
+    panel._sync_job_key = None
+    panel.select_waveform()
+    assert panel.sync_target.currentData()[1] is tracks[1]
+    pgs_index = next(i for i in range(panel.sync_target.count()) if panel.sync_target.itemData(i)[1] is tracks[0])
+    panel.sync_target.setCurrentIndex(pgs_index)
+    reference = next(i for i in range(panel.sync_reference.count())
+                     if panel.sync_reference.itemData(i).track_type == "subtitle")
+    panel.sync_reference.setCurrentIndex(reference)
+    panel._show_sync_editor()
+    editor = panel._sync_editor
+    assert not editor.btn_auto_sub_sync.isEnabled()
+    editor._set_auto_sync_buttons_enabled(True)
+    assert not editor.btn_auto_sub_sync.isEnabled()
+    editor._run_auto_subtitle_sync()
+    assert not editor._is_sub_sync_running
+
+
+def test_review_range_across_an_added_silence_stays_split(panel, tmp_path):
+    master = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 5000)))
+    config = _config(tmp_path, mode="physical", master_position=master, donor_shift=120)
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    editor._on_auto_sync_review(SyncCalibration.linear(0), ((9_000.0, 11_000.0),))
+    assert editor.review_ranges_ms == ((9_000.0, 10_000.0), (15_000.0, 16_000.0))

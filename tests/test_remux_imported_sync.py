@@ -225,7 +225,8 @@ def test_entered_offset_replaces_imported_linear_own_calibration(chain, tmp_path
             EncodeConfig(config.sources[0].path, config.output, video=VideoEncodeSettings()), config)
         offsets = [item.offset_ms for item in encode.track_time_offsets
                    if item.track_type == "subtitle" and item.source_path == config.sources[1].path]
-        assert offsets == ([offset] if offset else [])
+        # Synchro propre marquée : calibration écrite même à 0 ms (provenance gardée par le pont, sans effet).
+        assert offsets == [offset]
 
 
 def test_zero_start_own_calibration_stays_cancelable_after_table_edit(chain):

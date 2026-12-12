@@ -48,6 +48,7 @@ from core.workflows.sync_ownership import (
     inherits_source_sync,
     is_linear,
     shifted,
+    subtitle_sync_eligible,
 )
 from core.workflows.remux_models import SourceInput, TrackEntry, tracks_from_file_info
 from ui.widgets.content_table import ContentTableWidget
@@ -66,6 +67,7 @@ from core.workflows.hybrid_matrix import (
     default_matrix_output_name,
     matrix_output_context,
     parse_episode_key,
+    plan_track_is_own,
     prepare_matrix_episode,
     witness_track_choices,
 )
@@ -2472,7 +2474,8 @@ class HybridStudio(QWidget):
                         continue
                     label = f"{source.path.name} · {self._sync_track_label(track)}"
                     self.sync_target.addItem(label, (source_index, track))
-                    if preferred is None and track.enabled:
+                    # Cible proposée : jamais un sous-titre image (synchro automatique non prise en charge).
+                    if preferred is None and track.enabled and (track.is_audio or subtitle_sync_eligible(track)):
                         preferred = self.sync_target.count() - 1
                     # Même langue que le Master : le repère acoustique peut être
                     # une VO donneuse décochée dans le plan d'assemblage.
@@ -2571,7 +2574,8 @@ class HybridStudio(QWidget):
         mémorisée du plan si elle concorde : confiance, méthode), sinon sa synchro propre ou son décalage."""
         from core.workflows.hybrid_matrix import plan_sync_of
 
-        if not inherits_source_sync(track, config.sync_subtitles):
+        if not inherits_source_sync(track, config.sync_subtitles) or plan_track_is_own(config, source_index, track):
+            # Synchro propre (marquée, ou calibration historique placée autrement que sa source).
             return effective_track_calibration(config, track, source_index)
         source = plan_sync_of(config).sources.get(source_index) or SyncCalibration.linear(0)
         if (source_index == 1 and primary is not None and str(source_index) not in config.sync_calibrations
@@ -2597,7 +2601,8 @@ class HybridStudio(QWidget):
             store_plan_measurement(config, source_index, MeasuredSync(calibration, "subtitle", track, designated=True),
                                    warn=lambda message: self.log_message.emit("WARN", f"[HYBRID] {name} : {message}"))
             self._refresh_row_sync(row, config)
-        elif inherits_source_sync(track, config.sync_subtitles):
+        elif inherits_source_sync(track, config.sync_subtitles) and not plan_track_is_own(config, source_index,
+                                                                                            track):
             self._store_row_calibration(row, source_index, config, calibration)
         else:
             store_plan_track_calibration(config, source_index, track, calibration)

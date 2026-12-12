@@ -475,10 +475,12 @@ def apply_measured_sync(
     sync_calibrations: Mapping[str, Any] | None = None,
     source_index: int = 1,
     warn: Callable[[str], None] = lambda _message: None,
+    mapped: Callable[[TrackEntry], bool] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Mesure appliquée selon sa nature (jobs, profils, Hybrid par paires) : mesurée sur l'audio, synchro de la
     source (``apply_donor_calibration``) ; mesurée sur un sous-titre, synchro propre des sous-titres de la source
-    seuls (``apply_subtitle_measurement`` : l'audio ne bouge pas, mode du job inchangé)."""
+    seuls (``apply_subtitle_measurement`` : l'audio ne bouge pas, mode du job inchangé). ``mapped`` : pistes de
+    sortie (miroir physique d'un sous-titre protégé ; défaut : pistes activées)."""
     if not measured.on_subtitle:
         return apply_donor_calibration(measured.calibration, sync_mode=sync_mode, sources=sources,
                                        sync_subtitles=sync_subtitles, sync_calibrations=sync_calibrations,
@@ -489,9 +491,10 @@ def apply_measured_sync(
         source_calibration = calibrations.get(str(source_index))
         apply_subtitle_measurement(
             measured, source.tracks, warn=warn, source_name=source.path.name,
-            inherited=lambda track: inherited_position(track, source.tracks, sync_mode=sync_mode,
-                                                       sync_subtitles=sync_subtitles,
-                                                       source_calibration=source_calibration),
+            inherited=lambda track: inherited_position(
+                track, source.tracks, sync_mode=sync_mode, sync_subtitles=sync_subtitles,
+                source_calibration=source_calibration,
+                **({"mapped": mapped} if mapped is not None else {})),
         )
     return sync_mode, calibrations
 
@@ -594,11 +597,21 @@ def build_remux_config(
             calib, sync_mode=job.get("sync_mode", "container"), sources=sources,
             sync_subtitles=job.get("sync_subtitles", "mirror"), sync_calibrations=job.get("sync_calibrations"),
         )
+    mapped_ids: set[str] | None = None
+
+    def mapped(track: TrackEntry) -> bool:
+        """Piste de sortie (ordre du job, indépendant de la synchro) : miroir physique d'un sous-titre protégé."""
+        nonlocal mapped_ids
+        if mapped_ids is None:
+            mapped_ids = {entry_id for _index, _stream, entry_id in track_order(
+                job, tracks, strict_selectors=strict_selectors, relaxed_selectors=relaxed_selectors)}
+        return track.entry_id in mapped_ids
+
     if measured is not None:
         job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
             measured, sync_mode=job.get("sync_mode", "container"), sources=sources,
             sync_subtitles=job.get("sync_subtitles", "mirror"), sync_calibrations=job.get("sync_calibrations"),
-            warn=lambda message: logger.emit("warning", message),
+            warn=lambda message: logger.emit("warning", message), mapped=mapped,
         )
 
     def apply_source_sync(calibration: SyncCalibration | MeasuredSync, source_index: int) -> None:
@@ -606,7 +619,7 @@ def build_remux_config(
             job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
                 calibration, sync_mode=job.get("sync_mode", "container"), sources=sources,
                 sync_subtitles=job.get("sync_subtitles", "mirror"), sync_calibrations=job.get("sync_calibrations"),
-                source_index=source_index, warn=lambda message: logger.emit("warning", message),
+                source_index=source_index, warn=lambda message: logger.emit("warning", message), mapped=mapped,
             )
             return
         job["sync_mode"], job["sync_calibrations"] = apply_donor_calibration(

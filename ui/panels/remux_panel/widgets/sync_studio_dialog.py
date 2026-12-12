@@ -914,6 +914,11 @@ class SyncStudioDialog(QDialog):
             self.btn_auto_sub_sync = _secondary_button(translate_text("Synchro sous-titres"), padding_h=10)
             self.btn_auto_sub_sync.setIcon(_bolt_icon())
             self.btn_auto_sub_sync.setToolTip(translate_text("Lancer l'alignement automatique des sous-titres"))
+            if not self._subtitle_sync_measurable():
+                # Sous-titre image (phase A) : jamais envoyé au lecteur de répliques, raison affichée.
+                self.btn_auto_sub_sync.setEnabled(False)
+                self.btn_auto_sub_sync.setToolTip(translate_text(
+                    "Sous-titre bitmap non pris en charge par la synchro automatique."))
             self.btn_auto_sub_sync.clicked.connect(self._run_auto_subtitle_sync)
             ctrl_row.addWidget(self.btn_auto_sub_sync)
         elif self.reference_entry is not None and not self.reference_entry.is_subtitle:
@@ -1660,16 +1665,22 @@ class SyncStudioDialog(QDialog):
             return tuple(ranges_ms)
         converted: list[tuple[float, float]] = []
         for start, stop in ranges_ms:
-            pieces = list(projection.intervals(float(start), float(stop)))
-            if pieces:
-                converted.append((min(a for a, _b in pieces), max(b for _a, b in pieces)))
+            # Un morceau par plage jouée : un silence ajouté par la référence n'est jamais à relire.
+            converted.extend(projection.intervals(float(start), float(stop)))
         return tuple(converted)
+
+    def _subtitle_sync_measurable(self) -> bool:
+        """Sous-titres de la synchro automatique éligibles (sous-titres texte en phase A)."""
+        from core.workflows.sync_ownership import subtitle_sync_eligible
+
+        return all(subtitle_sync_eligible(entry) for entry in (self.target_entry, self.reference_entry)
+                   if entry is not None and entry.is_subtitle)
 
     def _set_auto_sync_buttons_enabled(self, enabled: bool) -> None:
         for name in ("btn_auto_sub_sync", "btn_quick_audio_sync", "btn_deep_audio_sync"):
             button = getattr(self, name, None)
             if button is not None:
-                button.setEnabled(enabled)
+                button.setEnabled(enabled and (name != "btn_auto_sub_sync" or self._subtitle_sync_measurable()))
 
     def _run_auto_audio_sync(self, deep: bool) -> None:
         """Synchro rapide (bascule seule vers l'analyse continue) ou approfondie, reprise dans le studio."""
@@ -1715,7 +1726,8 @@ class SyncStudioDialog(QDialog):
         self._executor.submit(_worker)
 
     def _run_auto_subtitle_sync(self) -> None:
-        if self._closing or self._is_sub_sync_running or self.reference_entry is None:
+        if (self._closing or self._is_sub_sync_running or self.reference_entry is None
+                or not self._subtitle_sync_measurable()):
             return
         self._is_sub_sync_running = True
         self._set_auto_sync_buttons_enabled(False)

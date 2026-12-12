@@ -109,20 +109,21 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
         if options.tmdb_apikey:
             job["tmdb"]["api_key"] = options.tmdb_apikey
     profile: dict = {}
+    # La paire mesure elle-même son donneur après le filtrage de ses pistes : aucune synchro du constructeur avant
+    # (sinon deux mesures concurrentes, la première marquant des pistes sœurs).
+    unsynced_common = replace(common, auto_sync=False, auto_sync_all=False, calibration=None)
     if options.profile:
         profile = steps.load_profile(options.profile, config)
-        # La paire mesure elle-même son donneur après le filtrage de ses pistes : aucune synchro du profil avant
-        # (sinon deux mesures concurrentes, la première marquant des pistes sœurs).
         unsynced = {key: value for key, value in profile.items() if key not in ("auto_sync", "sync")}
         result, _ = steps.build_profile(unsynced,
                                         cli_inputs=[str(pair.reference), str(pair.donor)], cli_output=job["output"],
-                                        config=config, options=replace(common, auto_sync=False, auto_sync_all=False, calibration=None),
+                                        config=config, options=unsynced_common,
                                         logger=logger, preview=True, metadata_job=job)
         result = replace(result, mux_backend="native", sync_mode=_sync_mode(common),
                          sync_subtitles=_sync_subtitles(common), crossfade_ms=_crossfade_ms(common),
                          clean_nfo=_clean_nfo(common))
     else:
-        result = steps.build(job, config, common, logger)
+        result = steps.build(job, config, unsynced_common, logger)
     # La référence fournit toujours la vidéo et les chapitres. Le profil reste
     # maître de la sélection des pistes audio/sous-titres.
     for track in result.sources[0].tracks:
@@ -231,6 +232,7 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
             MeasuredSync(calibration, "subtitle", measured_track), sync_mode=result.sync_mode,
             sources=result.sources, sync_subtitles=_sync_subtitles(common),
             sync_calibrations=result.sync_calibrations, warn=lambda text: logger.emit("warning", text),
+            mapped=lambda track: track.entry_id in {item[2] for item in result.track_order if len(item) > 2},
         )
     else:
         result.sync_mode, result.sync_calibrations = apply_donor_calibration(

@@ -2187,9 +2187,9 @@ class RemuxPanel(QWidget):
         if not manual and self._negligible_sync_offset(offset, calibration, entry):
             offset = 0
         imported = entry.entry_id in self._own_sync_entry_ids
-        if (imported or entry.entry_id in self._track_sync_links) and stored is None:
-            # Synchro propre importée ou piste recalée dans son fichier : conservée même constante,
-            # sinon la piste suivrait sa source (ou ne serait plus annulable).
+        if stored is None:
+            # Synchro propre (marqueur `user` ci-dessous) : calibration écrite même constante, 0 ms comprise
+            # (sinon une piste importée ou recalée dans son fichier suivrait sa source).
             stored = SyncCalibration.linear(offset)
         entry.sync_calibration = stored.to_dict() if stored is not None else None
         entry.sync_own = "user"  # position voulue par l'utilisateur (mesure, studio, saisie), 0 ms compris
@@ -2649,13 +2649,12 @@ class RemuxPanel(QWidget):
                 # Synchro propre : ni lien ni synchro de source ; ses coupures suivent la saisie.
                 own = projected_calibration(entry.sync_calibration, entry.track_type)
                 if own is not None:
-                    shifted = own.with_start_offset(int(entry.time_shift_ms or 0))
-                    # Décalage constant importé : il primerait sur le champ saisi. Le champ suffit,
-                    # sauf synchro propre d'une piste qui suivrait sinon sa source.
-                    keep = (effective_calibration(shifted, entry.track_type) is not None
-                            or entry.entry_id in self._own_sync_entry_ids)
-                    entry.sync_calibration = shifted.to_dict() if keep else None
+                    # Calibration propre recalée au champ saisi (écrite même constante, avec le marqueur).
+                    entry.sync_calibration = own.with_start_offset(int(entry.time_shift_ms or 0)).to_dict()
                     moved = True
+                else:
+                    # Synchro propre marquée : calibration écrite avec le marqueur, même constante.
+                    entry.sync_calibration = SyncCalibration.linear(int(entry.time_shift_ms or 0)).to_dict()
                 if int(entry.time_shift_ms or 0) and (own is None or own.cadence_mismatch is None):
                     self._warn_offset_without_cadence(entry)
                 continue

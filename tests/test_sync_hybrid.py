@@ -1263,7 +1263,9 @@ def test_remux_panel_subtitle_sync_without_mirror_shifts_subtitle_only(qt_app, t
     panel.log_message.connect(lambda level, msg: logs.append((level, msg)))
 
     panel._on_subtitle_sync_done(tgt_sub.entry_id, ref_sub.entry_id, -420, 0.95, SyncCalibration.linear(-420))
-    assert tgt_sub.time_shift_ms == -420 and tgt_sub.sync_calibration is None
+    # Synchro propre du sous-titre hors miroir : marqueur `user` et calibration écrits dès l'application.
+    assert tgt_sub.time_shift_ms == -420 and tgt_sub.sync_own == "user"
+    assert tgt_sub.sync_calibration == SyncCalibration.linear(-420).to_dict()
     assert tgt_audio.time_shift_ms == 0
     assert "fid_tgt" not in panel._source_sync_offsets_ms and "fid_tgt" not in panel._sync_links
     assert not panel._workflow_options.get("sync_calibrations")
