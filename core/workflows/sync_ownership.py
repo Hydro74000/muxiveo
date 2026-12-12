@@ -163,6 +163,21 @@ def position_config(config: Any) -> Any:
     return replace(config, track_order=order)
 
 
+def compose_with_reference(calibration: SyncCalibration, config: Any, reference_track: Any) -> SyncCalibration:
+    """Mesure relative à une référence **brute** placée sur l'axe de sortie : composée avec la position de sortie
+    de cette référence (``output_position`` sur ``config``) ; inchangée si la référence n'est pas déplacée."""
+    from core.workflows.sync_calibration import compose_calibrations
+
+    reference_index = next((index for index, source in enumerate(config.sources)
+                            if any(track is reference_track for track in source.tracks)), None)
+    if reference_index is None:
+        return calibration
+    position = output_position(position_config(config), reference_track, reference_index)
+    if position.segments[0].shift_ms or len(position.segments) > 1 or position.converts_audio:
+        return compose_calibrations(calibration, position)
+    return calibration
+
+
 def output_position(config: Any, track: Any, source_index: int) -> SyncCalibration:
     """Position actuelle d'une piste dans la sortie, décidée par la route elle-même : préparation physique (miroir
     des pistes audio de sortie, mode « offset », calibrations), sinon règle de ``track_sync_payload`` (conteneur,

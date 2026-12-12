@@ -734,3 +734,90 @@ def test_auto_sync_all_with_a_subtitle_reference_measures_a_subtitle(tmp_path, m
                               [], config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
                               apply=lambda *_a: None)
     assert seen == [tracks[1]]
+
+
+# ── Relecture 8 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_mirror_dependency_only_for_a_reference_placed_by_the_mirror(tmp_path):
+    """Physique, miroir : SRT du master `user` (+300 ms, hors miroir) ; donneur calé sur lui, audio du master calé
+    sur le SRT donneur : aucune boucle (le SRT du master ne dépend pas de cet audio)."""
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_srt = sources[0].tracks[1]
+    master_srt.sync_own, master_srt.sync_calibration, master_srt.time_shift_ms = (
+        "user", SyncCalibration.linear(300).to_dict(), 300)
+    nodes = source_sync._sync_nodes(
+        sources, {1: {"reference": 0, "type": "subtitle"}},
+        [({"sync": {"reference": 1, "type": "subtitle"}}, sources[0].tracks[0])])
+    assert source_sync.sync_order(nodes, sources, mirror=True) == ["s1", "t0"]
+
+
+def test_auto_sync_reads_its_reference_after_the_track_syncs_placing_it(tmp_path):
+    """`--auto-sync` (mesure 0 ms entre deux SRT) et `tracks[].sync` plaçant le SRT du master à +300 ms : la mesure
+    automatique est appliquée après, face à la position finale (donneur à +300 ms)."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio, master_srt = sources[0].tracks
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+
+    def apply(calibration, index):
+        job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+            calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+            sync_calibrations=job.get("sync_calibrations"), source_index=index)
+
+    measured = MeasuredSync(SyncCalibration.linear(0), "subtitle", tracks[1], reference_track=master_srt)
+    source_sync.resolve_syncs(job, sources, {}, [({"sync": {"reference": 0, "offset_ms": 300}}, master_srt)],
+                              config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
+                              apply=apply, premeasured={1: measured})
+    assert master_srt.time_shift_ms == 300 and tracks[1].time_shift_ms == 300
+
+
+def test_hybrid_matrix_composes_with_the_reference_position(tmp_path, monkeypatch):
+    """Matrice : SRT du master placé à +300 ms (profil, synchro propre) ; mesure 40 ms entre SRT → donneur à
+    +340 ms (axe de sortie)."""
+    from tests.test_hybrid_sync_unavailable import _VIDEO, _prepare
+
+    master_srt = TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "", file_id="src0", orig_codec="subrip")
+    master_srt.sync_own, master_srt.sync_calibration, master_srt.time_shift_ms = (
+        "user", SyncCalibration.linear(300).to_dict(), 300)
+    donor = [TrackEntry(0, "subtitle", "SUBRIP", "", "fra", "", file_id="src1", orig_codec="subrip")]
+    config, _primary = _prepare(tmp_path, monkeypatch, [_VIDEO, master_srt], [donor])
+    srt = config.sources[1].tracks[0]
+    assert srt.sync_own == "user" and srt.time_shift_ms == 340
+
+
+def test_hybrid_pair_composes_with_the_reference_position(tmp_path, monkeypatch):
+    """Paire : SRT du master placé à +300 ms (synchro propre) ; mesure 700 ms entre SRT → donneur à +1 000 ms."""
+    from types import SimpleNamespace
+
+    from core.jobs.hybrid_pairs import HybridOptions, HybridSteps, prepare_pair
+    from core.jobs.options import CommonOptions
+    from core.workflows.hybrid import HybridPair
+
+    master_srt = TrackEntry(2, "subtitle", "SUBRIP", "", "eng", "Réf.", file_id="src0", orig_codec="subrip")
+    master_srt.sync_own, master_srt.sync_calibration, master_srt.time_shift_ms = (
+        "user", SyncCalibration.linear(300).to_dict(), 300)
+    master = [TrackEntry(1, "audio", "EAC3", "5.1", "eng", "VO", file_id="src0"), master_srt]
+    donor = [TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "FR", file_id="src1", orig_codec="subrip")]
+
+    def build(job, config, options, logger):
+        sources = [SourceInput(tmp_path / "m.mkv", 0, master), SourceInput(tmp_path / "d.mkv", 1, donor)]
+        return RemuxConfig(sources, tmp_path / "o.mkv", [])
+
+    monkeypatch.setattr("core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
+                        lambda self, *a, **k: SyncCalibration.linear(700))
+    steps = HybridSteps(build=build, load_profile=None, build_profile=None, audio_scanner=None,  # type: ignore[arg-type]
+                        run=None, preview=None)  # type: ignore[arg-type]
+    options = HybridOptions(tmp_path, CommonOptions(auto_sync=True, sync_mode="container"))
+    prepare_pair(HybridPair(tmp_path / "m.mkv", tmp_path / "d.mkv", 1, 1), options,
+                 SimpleNamespace(tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe",  # type: ignore[arg-type]
+                                 sync_cadence_auto_apply=True, sync_cadence_audio_method="auto"),
+                 SimpleNamespace(emit=lambda *a, **k: None), steps)  # type: ignore[arg-type]
+    assert donor[0].time_shift_ms == 1000 and donor[0].sync_own == "user"

@@ -620,3 +620,37 @@ def test_row_summary_lists_own_tracks(panel, tmp_path):
     item = panel.table.item(0, 3)
     assert translate_text("{count} piste(s) à synchro propre", count=1) in item.text()
     assert "+700.0 ms" in item.toolTip()
+
+
+# ── Relecture 8 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_offset_heir_target_from_zero_is_edited_alone(panel, tmp_path):
+    """Physique, source et SRT en mode « offset » à 0 ms : une édition à +100 ms ne déplace que le SRT."""
+    from core.workflows.hybrid_matrix import _output_positions
+
+    config = _config(tmp_path, mode="physical")
+    audio, srt, _pgs = config.sources[1].tracks
+    srt.sync_rewrite_mode = "offset"
+    config.hybrid_sync = None
+    editor = _open(panel, config, target_type="subtitle", reference_type="audio")
+    assert editor.spin_shift.value() == 0
+    editor.spin_shift.setValue(100)
+    after = _output_positions(config)
+    assert after[(1, srt.entry_id)] == SyncCalibration.linear(100).to_dict()
+    assert SyncCalibration.from_dict(after[(1, audio.entry_id)]).segments[0].shift_ms == 0
+
+
+def test_row_summary_of_a_donor_whose_tracks_are_all_own(panel, tmp_path):
+    from core.workflows.hybrid_matrix import store_plan_track_calibration
+
+    config = _config(tmp_path)
+    config.sources[1].tracks[:] = [config.sources[1].tracks[1]]  # SRT seul
+    config.track_order = [(0, 0), (1, 1)]
+    store_plan_track_calibration(config, 1, config.sources[1].tracks[0], SyncCalibration.linear(700))
+    panel.table.setRowCount(1)
+    panel.table.setItem(0, 3, QTableWidgetItem(""))
+    panel._show_row_sync(0, config, SyncCalibration.linear(300))
+    assert panel.table.item(0, 3).text().startswith("+700.0 ms")
+    panel._show_row_sync(0, config, None)
+    assert panel.table.item(0, 3).text().startswith("+700.0 ms")

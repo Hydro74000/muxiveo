@@ -2296,38 +2296,60 @@ class HybridStudio(QWidget):
         self._fill_preparation()
 
     def _show_row_sync(self, row: int, config, primary: SyncCalibration | None, *, no_sync: bool = False) -> None:
-        """Décalage de chaque donneur du plan ; un donneur unique garde l'affichage compact."""
+        """Décalage de chaque donneur du plan ; un donneur unique garde l'affichage compact. Un donneur dont toutes
+        les pistes de sortie ont leur synchro propre affiche la position de la première ; pistes propres comptées
+        dans la cellule et détaillées dans l'info-bulle."""
+        from core.workflows.hybrid_matrix import plan_sync_of
+
         item = self.table.item(row, 3)
         if item is None:
             return
         item.setToolTip("")
-        if not (primary and primary.segments):
+
+        def summary(calibration: SyncCalibration) -> str:
+            return f"{calibration.segments[0].shift_ms:+.1f} ms · {len(calibration.segments)} seg"
+
+        own = sorted(plan_sync_of(config).tracks.items(), key=lambda item: item[0][0])
+        tracks = {(index, track.entry_id): (source, track) for index, source in enumerate(config.sources)
+                  for track in source.tracks}
+        own_tips = [f"{tracks[key][0].path.name} #{tracks[key][1].mkv_tid} : {summary(calibration)}"
+                    for key, (calibration, _provenance) in own if key in tracks]
+        own_text = " · " + translate_text("{count} piste(s) à synchro propre", count=len(own)) if own else ""
+        if not (primary and primary.segments) and not own:
             item.setText(translate_text("Sans synchro") if no_sync else translate_text("Prêt (0 ms)"))
             item.setForeground(QColor(_C.OK))
             return
+        own_keys = {key for key, _value in own}
         donor_files = self.matrix_episodes[row].donor_files if row < len(self.matrix_episodes) else []
         labels = (_donor_labels(donor_files) if len(donor_files) == len(config.sources) - 1
                   else [f"D{index}" for index in range(1, len(config.sources))])
         entries: list[tuple[str, str, SyncCalibration]] = []
-        cadences: list[Any] = [primary.cadence_mismatch] if active_cadence(primary.cadence_mismatch) is not None else []
+        from_source = 0
+        cadences: list[Any] = ([primary.cadence_mismatch] if primary is not None
+                               and active_cadence(primary.cadence_mismatch) is not None else [])
         for index, (label, source) in enumerate(zip(labels, config.sources[1:]), 1):
-            payload = config.sync_calibrations.get(str(index))
-            if payload:
+            synced = [t for t in source.tracks if t.enabled and (t.is_audio or t.is_subtitle)]
+            heirs = [t for t in synced if (index, t.entry_id) not in own_keys]
+            if not heirs and synced:
+                # Toutes les pistes de sortie ont leur synchro propre : position de la première.
+                calibration = dict(own)[(index, synced[0].entry_id)][0]
+            elif payload := config.sync_calibrations.get(str(index)):
                 calibration = SyncCalibration.from_dict(payload)
+                from_source += 1
             else:
                 # Mode conteneur : le décalage est porté par les pistes du donneur.
-                shifts = [t.time_shift_ms for t in source.tracks if t.enabled and (t.is_audio or t.is_subtitle)]
+                shifts = [t.time_shift_ms for t in heirs]
                 if not shifts:
                     continue
                 calibration = SyncCalibration.linear(next((shift for shift in shifts if shift), 0))
+                from_source += 1
             if active_cadence(calibration.cadence_mismatch) is not None and calibration.cadence_mismatch not in cadences:
                 cadences.append(calibration.cadence_mismatch)
             entries.append((label, source.path.name, calibration))
-        if len(entries) <= 1:
-            entries = [("", "", primary)]
-
-        def summary(calibration: SyncCalibration) -> str:
-            return f"{calibration.segments[0].shift_ms:+.1f} ms · {len(calibration.segments)} seg"
+        if len(entries) <= 1 and from_source and primary is not None and primary.segments:
+            entries = [("", "", primary)]  # donneur unique suivant sa source : mesure du plan (confiance, cadence)
+        if not entries:
+            entries = [("", "", primary or SyncCalibration.linear(0))]
 
         text = (summary(entries[0][2]) if len(entries) == 1
                 else "  |  ".join(f"{label} : {summary(calibration)}" for label, _name, calibration in entries))
@@ -2335,18 +2357,8 @@ class HybridStudio(QWidget):
                 if len(entries) > 1 else [])
         tips += [translate_text("Différence de cadence détectée : {desc} — Conversion nécessaire", desc=cadence.description)
                  for cadence in cadences]
-        # Pistes à synchro propre (studio, mesure sur un sous-titre) : placées autrement que leur source.
-        from core.workflows.hybrid_matrix import plan_sync_of
-
-        own = sorted(plan_sync_of(config).tracks.items(), key=lambda item: item[0][0])
-        if own:
-            text += " · " + translate_text("{count} piste(s) à synchro propre", count=len(own))
-            tracks = {(index, track.entry_id): (source, track) for index, source in enumerate(config.sources)
-                      for track in source.tracks}
-            for key, (calibration, _provenance) in own:
-                if key in tracks:
-                    source, track = tracks[key]
-                    tips.append(f"{source.path.name} #{track.mkv_tid} : {summary(calibration)}")
+        text += own_text
+        tips += own_tips
         item.setText(f"⚠️ {text}" if cadences else text)
         item.setToolTip("\n".join(tips))
         cuts = any(len(calibration.segments) > 1 for _label, _name, calibration in entries)
@@ -2587,19 +2599,22 @@ class HybridStudio(QWidget):
 
     @staticmethod
     def _studio_target_follows_source(config, source_index, track) -> bool:
-        """La cible du studio suit-elle la calibration de sa source dans la sortie ? Héritière non propre dont la
-        route applique bien cette calibration (un sous-titre en mode « offset » ignore une calibration à coupes ou
-        une source physique qu'il ne suit pas : il est alors traité comme une synchro propre)."""
-        from core.workflows.hybrid_matrix import plan_sync_of
+        """La cible du studio suit-elle la calibration de sa source dans la sortie ? Vérifié par la route elle-même :
+        la source est déplacée sur une copie du plan et la cible doit se retrouver à cette position (un sous-titre
+        en mode « offset » d'un plan physique, par exemple, ne la suit pas : il est traité comme synchro propre)."""
+        import copy as _copy
+
+        from core.workflows.hybrid_matrix import plan_sync_of, store_plan_calibration
         from core.workflows.sync_links import same_applied_sync
 
         if not inherits_source_sync(track, config.sync_subtitles) or plan_track_is_own(config, source_index, track):
             return False
-        source = plan_sync_of(config).sources.get(source_index)
-        if source is None:
-            return True
-        return same_applied_sync(output_position(position_config(config), track, source_index),
-                                 source.for_track(track.track_type))
+        trial = _copy.deepcopy(config)  # état du plan copié avec lui (même empreinte)
+        probe = shifted(plan_sync_of(config).sources.get(source_index) or SyncCalibration.linear(0), 1000)
+        store_plan_calibration(trial, source_index, probe)
+        copy_track = next(item for item in trial.sources[source_index].tracks if item.entry_id == track.entry_id)
+        return same_applied_sync(output_position(position_config(trial), copy_track, source_index),
+                                 probe.for_track(track.track_type))
 
     @staticmethod
     def _studio_target_position(config, source_index, track, primary) -> SyncCalibration:

@@ -190,9 +190,11 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
 
     calibration: SyncCalibration
     measured_track: Any = None  # sous-titre mesuré : seuls les sous-titres du donneur bougent
+    measured_reference: Any = None  # piste de référence d'une mesure (relative à elle, brute)
     if common.calibration:
         calibration = SyncCalibration.from_dict(json.loads(Path(common.calibration).expanduser().read_text(encoding="utf-8-sig")))
     elif sync_audio is not None and ref_audio is not None:
+        measured_reference = ref_audio
         calibration = steps.audio_scanner().scan(
             AudioSyncTrack(pair.reference, ref_audio.mkv_tid),
             AudioSyncTrack(pair.donor, sync_audio.mkv_tid),
@@ -208,6 +210,7 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
 
         sub_scanner = SubtitleSyncScanner(common.ffmpeg or config.tool_ffmpeg, common.ffprobe or config.tool_ffprobe)
         measured_track = target_sub
+        measured_reference = ref_sub if ref_sub is not None else ref_audio
         if ref_sub is not None:
             calibration = sub_scanner.scan(
                 pair.reference, ref_sub.mkv_tid, pair.donor, target_sub.mkv_tid, is_ref_sub=True,
@@ -225,16 +228,20 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
 
     # Cadence ou hauteur (calibration chaînée importée) : seule la réécriture physique les conserve.
     from core.jobs.remux_config import apply_donor_calibration, apply_measured_sync
-    from core.workflows.sync_ownership import MeasuredSync
+    from core.workflows.sync_ownership import MeasuredSync, compose_with_reference
 
     if measured_track is not None:
         result.sync_mode, result.sync_calibrations = apply_measured_sync(
-            MeasuredSync(calibration, "subtitle", measured_track), sync_mode=result.sync_mode,
+            MeasuredSync(calibration, "subtitle", measured_track, reference_track=measured_reference),
+            sync_mode=result.sync_mode,
             sources=result.sources, sync_subtitles=_sync_subtitles(common),
             sync_calibrations=result.sync_calibrations, warn=lambda text: logger.emit("warning", text),
             track_order=result.track_order,
         )
     else:
+        if measured_reference is not None:
+            # Mesure relative à la référence brute : placée sur l'axe de sortie (position de la référence).
+            calibration = compose_with_reference(calibration, result, measured_reference)
         result.sync_mode, result.sync_calibrations = apply_donor_calibration(
             calibration, sync_mode=result.sync_mode, sources=result.sources, sync_subtitles=_sync_subtitles(common),
             sync_calibrations=result.sync_calibrations,

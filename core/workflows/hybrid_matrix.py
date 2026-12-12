@@ -26,6 +26,7 @@ from core.workflows.sync_ownership import (
     SYNC_OWN_USER,
     MeasuredSync,
     apply_subtitle_measurement,
+    compose_with_reference,
     first_eligible_subtitle,
     follows_physical_mirror,
     is_linear,
@@ -1334,6 +1335,7 @@ def prepare_matrix_episode(
     for donor_idx, donor_source in enumerate(remux_config.sources[1:], start=1):
         donor_calib: SyncCalibration | None = None
         measured_on_subtitle = False
+        measured_reference: TrackEntry | None = None  # référence d'une mesure (relative à elle, brute)
         # Détection de cadence A (métadonnées vidéo entre master et donneur)
         cadence_mismatch = None
         cadence_auto_apply = getattr(recipe, "cadence_auto_apply", True)
@@ -1409,6 +1411,7 @@ def prepare_matrix_episode(
                 f"donneur #{sync_audio.mkv_tid} ({sync_audio.language})…",
             )
             with context.measure("synchro"):
+                measured_reference = ref_audio
                 donor_calib = audio_scanner.scan(
                     AudioSyncTrack(master_source.path, ref_audio.mkv_tid),
                     AudioSyncTrack(donor_source.path, sync_audio.mkv_tid),
@@ -1422,6 +1425,7 @@ def prepare_matrix_episode(
         elif target_sub and sub_scanner is not None:
             logger.emit("info", f"[{episode.display_name}] Synchronisation sous-titre donneur #{donor_idx}…")
             measured_on_subtitle = True
+            measured_reference = ref_sub or ref_audio
             with context.measure("synchro"):
                 if ref_sub:
                     donor_calib = sub_scanner.scan(
@@ -1440,6 +1444,10 @@ def prepare_matrix_episode(
                         log=lambda msg: logger.emit("info", f"[{episode.display_name}] {msg}"),
                     )
 
+        if donor_calib and measured_reference is not None:
+            # Mesure relative à la référence brute du master : placée sur l'axe de sortie (position de la référence,
+            # réglée par un profil par exemple).
+            donor_calib = compose_with_reference(donor_calib, remux_config, measured_reference)
         if donor_calib:
             if primary_calibration is None:
                 primary_calibration = donor_calib

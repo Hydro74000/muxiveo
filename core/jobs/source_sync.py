@@ -30,6 +30,7 @@ from core.workflows.sync_ownership import (
     MeasuredSync,
     ensure_measurable,
     first_eligible_subtitle,
+    follows_physical_mirror,
     own_track_payload,
 )
 
@@ -249,6 +250,7 @@ class _SyncNode:
     reference_index: int
     reference_track: TrackEntry
     track: TrackEntry | None = None  # piste seule (synchro propre)
+    measured: MeasuredSync | None = None  # mesure déjà faite (`--auto-sync`) : relative à ``reference_track``
 
 
 def _source_index_of(sources: list[SourceInput], track: TrackEntry) -> int | None:
@@ -256,9 +258,20 @@ def _source_index_of(sources: list[SourceInput], track: TrackEntry) -> int | Non
 
 
 def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[str, Any]],
-                track_pairs: list[tuple[dict, TrackEntry]]) -> dict[str, _SyncNode]:
+                track_pairs: list[tuple[dict, TrackEntry]],
+                premeasured: Mapping[int, MeasuredSync] | None = None) -> dict[str, _SyncNode]:
     nodes: dict[str, _SyncNode] = {}
+    for index, measured in (premeasured or {}).items():
+        reference = measured.reference_track
+        reference_index = next((position for position, source in enumerate(sources)
+                                if any(track is reference for track in source.tracks)), None)
+        if index in source_specs or reference_index is None:
+            continue
+        nodes[f"s{index}"] = _SyncNode(f"s{index}", f"--auto-sync (source {index})", {"reference": reference_index},
+                                       index, reference_index, reference, measured=measured)
     for index, spec in source_specs.items():
+        if f"s{index}" in nodes:
+            continue
         reference_index = int(spec.get("reference", 0))
         context = f"sources[{index}].sync"
         if index >= len(sources) or reference_index >= len(sources):
@@ -313,7 +326,9 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
         return order
     deps = {key: {links[key].reference_file_id} if key in links else set() for key in nodes}
     for key, node in nodes.items():
-        if node.reference_track.is_subtitle and node.track is not node.reference_track:
+        # Seule une référence placée par le miroir (sans synchro ni décalage propres) dépend des audios de sa source.
+        if (node.reference_track.is_subtitle and id(node.reference_track) not in track_nodes
+                and follows_physical_mirror(node.reference_track, "physical", "mirror")):
             deps[key] |= {other for other, item in nodes.items() if other != key and item.track is not None
                           and item.track.is_audio and _source_index_of(sources, item.track) == node.reference_index}
     ordered: list[str] = []
@@ -331,7 +346,8 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
 def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs: Mapping[int, Mapping[str, Any]],
                   track_pairs: list[tuple[dict, TrackEntry]], *, config: Any, options: Any, logger: Any,
                   apply: Any, cancel_event: threading.Event | None = None, user_synced: set[int] | None = None,
-                  track_order: Callable[[], Sequence[Any]] | None = None) -> None:
+                  track_order: Callable[[], Sequence[Any]] | None = None,
+                  premeasured: Mapping[int, MeasuredSync] | None = None) -> None:
     """Résout les synchros des sources et des pistes dans l'ordre de leurs dépendances.
 
     Source : ``apply(calibration, source_index)`` (``apply_donor_calibration`` : toute la source, met à jour
@@ -342,7 +358,7 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     pistes activées). ``user_synced`` : pistes à synchro `user` reçues avec le job (défaut : relevées ici), seules
     protégées d'une mesure de piste.
     """
-    nodes = _sync_nodes(sources, source_specs, track_pairs)
+    nodes = _sync_nodes(sources, source_specs, track_pairs, premeasured)
     linked_sources = {node.target_index for node in nodes.values() if node.track is None}
     # Synchros `user` reçues avec le job (jamais celles que ses propres blocs `sync` viennent d'écrire).
     if user_synced is None:
@@ -353,7 +369,9 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
         node = nodes[key]
         reference = sources[node.reference_index]
         target = sources[node.target_index]
-        if node.track is None:
+        if node.measured is not None:
+            target_track = node.measured.measured_track
+        elif node.track is None:
             kind = "subtitle" if node.spec.get("type") == "subtitle" else None
             if (kind is None and node.spec.get("type") in (None, "auto") and node.reference_track.is_subtitle
                     and not _gives_calibration(node.spec)):
@@ -371,8 +389,12 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                                    f"propre réglée par l'utilisateur ({node.track.time_shift_ms:+d} ms), conservée ; "
                                    "aucune mesure.")
             continue
-        relative, measured = _relative(node.spec, reference, node.reference_track, target, target_track,
-                                       config=config, options=options, logger=logger, cancel_event=cancel_event)
+        relative: SyncCalibration | None
+        if node.measured is not None:
+            relative, measured = node.measured.calibration, True
+        else:
+            relative, measured = _relative(node.spec, reference, node.reference_track, target, target_track,
+                                           config=config, options=options, logger=logger, cancel_event=cancel_event)
         if relative is None:
             what = f"piste #{target_track.mkv_tid}" if node.track is not None else "source"
             logger.emit("warning", f"{node.context} : aucune mesure exploitable, {what} de {target.path.name} "

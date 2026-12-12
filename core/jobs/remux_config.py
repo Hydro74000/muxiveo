@@ -19,10 +19,11 @@ from core.media_info_fetcher import (
 )
 from core.version import APP_CONFIG_DIR_NAME, APP_ENV_PREFIX
 from core.workflows.preparation_cache import PreparationContext
-from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, effective_calibration
+from core.workflows.sync_calibration import SyncCalibration, effective_calibration
 from core.workflows.sync_ownership import (
     MeasuredSync,
     apply_subtitle_measurement,
+    compose_with_reference,
     inherits_source_sync,
     output_position,
     position_config,
@@ -486,19 +487,12 @@ def apply_measured_sync(
     Mesure relative à une référence brute (``reference_track``) : composée d'abord avec la position de sortie de
     cette référence, lue par la même route (comme ``resolve_syncs``)."""
     if measured.reference_track is not None:
-        reference_index = next((index for index, item in enumerate(sources)
-                                if any(track is measured.reference_track for track in item.tracks)), None)
-        if reference_index is not None:
-            order = track_order() if callable(track_order) else track_order
-            where = position_config(RemuxConfig(
-                sources, Path("position.mkv"), list(order or []), sync_mode=sync_mode, sync_subtitles=sync_subtitles,
-                sync_calibrations=dict(sync_calibrations or {})))
-            reference_position = output_position(where, measured.reference_track, reference_index)
-            if (reference_position.segments[0].shift_ms or len(reference_position.segments) > 1
-                    or reference_position.converts_audio):
-                measured = replace(measured, calibration=compose_calibrations(measured.calibration,
-                                                                              reference_position))
-        measured = replace(measured, reference_track=None)
+        order = track_order() if callable(track_order) else track_order
+        where = RemuxConfig(sources, Path("position.mkv"), list(order or []), sync_mode=sync_mode,
+                            sync_subtitles=sync_subtitles, sync_calibrations=dict(sync_calibrations or {}))
+        measured = replace(measured, calibration=compose_with_reference(measured.calibration, where,
+                                                                        measured.reference_track),
+                           reference_track=None)
     if not measured.on_subtitle:
         return apply_donor_calibration(measured.calibration, sync_mode=sync_mode, sources=sources,
                                        sync_subtitles=sync_subtitles, sync_calibrations=sync_calibrations,
@@ -626,7 +620,12 @@ def build_remux_config(
         """Pistes de sortie (ordre du job, indépendant de la synchro) : position conservée d'un sous-titre protégé."""
         return track_order(job, tracks, strict_selectors=strict_selectors, relaxed_selectors=relaxed_selectors)
 
-    if measured is not None:
+    # Mesure `--auto-sync` : appliquée par le graphe des synchros du job, comme un `sources[1].sync` (après les
+    # synchros qui placent sa référence) ; sans référence ni piste connues, appliquée telle quelle.
+    premeasured: dict[int, MeasuredSync] = {}
+    if measured is not None and measured.reference_track is not None and measured.measured_track is not None:
+        premeasured[1] = measured
+    elif measured is not None:
         job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
             measured, sync_mode=job.get("sync_mode", "container"), sources=sources,
             sync_subtitles=job.get("sync_subtitles", "mirror"), sync_calibrations=job.get("sync_calibrations"),
@@ -647,10 +646,10 @@ def build_remux_config(
             source_index=source_index,
         )
 
-    if source_syncs or any(isinstance(spec.get("sync"), dict) for spec, _track in edited_tracks):
+    if premeasured or source_syncs or any(isinstance(spec.get("sync"), dict) for spec, _track in edited_tracks):
         resolve_syncs(job, sources, source_syncs, edited_tracks, config=config, options=options, logger=logger,
                       apply=apply_source_sync, cancel_event=context.cancel_event, user_synced=received_user,
-                      track_order=mapped)
+                      track_order=mapped, premeasured=premeasured)
 
     from core.workflows.subtitle_heuristics import classify_subtitles
     with context.measure("sous-titres"):
