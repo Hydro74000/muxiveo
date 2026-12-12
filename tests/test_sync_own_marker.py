@@ -1101,3 +1101,74 @@ def test_ignored_track_measurement_never_looks_for_a_reference(tmp_path, monkeyp
                               config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
                               apply=_job_apply(job, sources))
     assert master_srt.time_shift_ms == 200
+
+
+# ── Relecture 13 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _third_source(tmp_path, sources, index=2):
+    track = TrackEntry(0, "audio", "EAC3", "5.1", "deu", "DE", file_id=f"src{index}")
+    sources.append(SourceInput(tmp_path / f"other{index}.mkv", index, [track]))
+    return track
+
+
+def test_track_sync_equal_to_a_replayed_source_measurement_is_kept(tmp_path, monkeypatch):
+    """Physique : mesure de source du donneur (+100 ms du SRT du master, en miroir de son audio à +300 ms) et bloc
+    de piste fixant le SRT donneur à +400 ms face à une autre source ; l'audio du master devient propre (quitte le
+    miroir) : la mesure est recomposée (+100 ms pour l'ASS), le SRT donneur garde son bloc (+400 ms)."""
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio, master_srt = sources[0].tracks
+    master_audio.time_shift_ms = 300
+    _third_source(tmp_path, sources)
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "type": "subtitle"}},
+                           [({"sync": {"reference": 2, "offset_ms": 400}}, tracks[1]),
+                            ({"sync": {"reference": 2, "offset_ms": 0}}, master_audio)], measure=100)
+    assert at(master_srt) == 0 and at(tracks[1]) == 400 and at(tracks[3]) == 100
+
+
+def test_sync_moving_its_own_reference_reaches_the_final_position(tmp_path, monkeypatch):
+    """Physique : SRT du master en miroir de son audio (+300 ms) ; l'audio calé à +50 ms de ce SRT devient propre
+    (le SRT revient à 0 ms) : audio à +50 ms de la position finale du SRT."""
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio, master_srt = sources[0].tracks
+    master_audio.time_shift_ms = 300
+    at = _resolve_physical(monkeypatch, sources, {},
+                           [({"sync": {"reference": 0, "reference_track": 1, "offset_ms": 50}}, master_audio)])
+    assert at(master_srt) == 0 and at(master_audio) == 50
+
+
+def test_independent_syncs_first_so_a_cadence_switches_to_physical_early(tmp_path, monkeypatch):
+    """Conteneur : s1 (coupes) dépend de s2 ; s3 (cadence) impose le physique : ordre s2, s3, s1, accepté."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+    from core.workflows.cadence import detect_cadence_from_metadata
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    _third_source(tmp_path, sources, 2)
+    _third_source(tmp_path, sources, 3)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 500)))
+    cadence = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    specs = {1: {"reference": 2, "calibration": cuts.to_dict()}, 2: {"reference": 0, "offset_ms": 10},
+             3: {"reference": 0, "calibration": cadence.to_dict()}}
+    assert source_sync.sync_order(source_sync._sync_nodes(sources, specs, []), sources) == ["s2", "s3", "s1"]
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    source_sync.resolve_syncs(job, sources, specs, [], config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None), apply=_job_apply(job, sources))
+    assert job["sync_mode"] == "physical" and set(job["sync_calibrations"]) == {"1", "2", "3"}
+
+
+def test_historic_track_calibration_never_moved_by_its_source_sync(tmp_path, monkeypatch):
+    """Physique : SRT du master à calibration de piste historique +500 ms (sans marqueur, prime au muxage) ; donneur
+    calé sur ce SRT, master calé sur l'audio du donneur : aucune boucle."""
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_srt = sources[0].tracks[1]
+    master_srt.sync_calibration = SyncCalibration.linear(500).to_dict()
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "reference_track": 1, "offset_ms": 0},
+                                                  0: {"reference": 1, "offset_ms": 0}}, [])
+    assert at(master_srt) == 500 and at(tracks[0]) == 500

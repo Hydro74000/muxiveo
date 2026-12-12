@@ -632,12 +632,20 @@ def build_remux_config(
             warn=lambda message: logger.emit("warning", message), track_order=mapped,
         )
 
+    warned: set[str] = set()
+
+    def warn_once(message: str) -> None:
+        # Synchros rejouées (passes successives de `resolve_syncs`) : chaque avertissement une seule fois.
+        if message not in warned:
+            warned.add(message)
+            logger.emit("warning", message)
+
     def apply_source_sync(calibration: SyncCalibration | MeasuredSync, source_index: int) -> None:
         if isinstance(calibration, MeasuredSync):
             job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
                 calibration, sync_mode=job.get("sync_mode", "container"), sources=sources,
                 sync_subtitles=job.get("sync_subtitles", "mirror"), sync_calibrations=job.get("sync_calibrations"),
-                source_index=source_index, warn=lambda message: logger.emit("warning", message), track_order=mapped,
+                source_index=source_index, warn=warn_once, track_order=mapped,
             )
             return
         job["sync_mode"], job["sync_calibrations"] = apply_donor_calibration(

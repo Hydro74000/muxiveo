@@ -332,7 +332,8 @@ def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput], sync_
         return False
     if not _gives_calibration(node.spec) and _target_track(node, sources).is_subtitle:
         return track.is_subtitle and track.sync_own != SYNC_OWN_USER
-    return inherits_source_sync(track, sync_subtitles)
+    # Calibration de piste (même sans marqueur, règle historique) : elle prime au muxage, la source ne la déplace pas.
+    return inherits_source_sync(track, sync_subtitles) and track.sync_calibration is None
 
 
 def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None = None, *,
@@ -351,7 +352,8 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
         if dependency is not None and dependency != key:
             deps[key].add(dependency)
     ordered: list[str] = []
-    remaining = list(nodes)
+    # Synchros sans dépendance d'abord (ordre historique : une cadence qui impose le physique passe tôt).
+    remaining = [key for key in nodes if not deps[key]] + [key for key in nodes if deps[key]]
     while remaining:
         ready = next((key for key in remaining if deps[key] <= set(ordered)), None)
         if ready is None:
@@ -405,7 +407,8 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     def position_of(node: _SyncNode) -> SyncCalibration:
         return _track_position(node.reference_track, node.reference_index, job, sources, track_order)
 
-    def resolve(node: _SyncNode, key: str, emit: Callable[..., None]) -> SyncCalibration | None:
+    def resolve(node: _SyncNode, key: str, emit: Callable[..., None],
+                hint: SyncCalibration | None = None) -> SyncCalibration | None:
         reference = sources[node.reference_index]
         target = sources[node.target_index]
         target_track = _target_track(node, sources)
@@ -421,7 +424,7 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
             what = f"piste #{target_track.mkv_tid}" if node.track is not None else "source"
             emit("warning", f"{node.context} : aucune mesure exploitable, {what} de {target.path.name} non déplacée.")
             return None
-        position = position_of(node)
+        position = hint if hint is not None else position_of(node)
         if position.segments[0].shift_ms or len(position.segments) > 1 or position.converts_audio:
             emit("info", f"La référence {reference.path.name} #{node.reference_track.mkv_tid} est elle-même "
                          f"synchronisée : {target.path.name} suit sa position dans la sortie.")
@@ -465,73 +468,50 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     # lecture (miroir de la préparation physique retiré par la synchro propre d'un audio…) est recalculée ; jamais
     # stable → boucle. Un passage en mode physique en cours de route relance la résolution en physique depuis
     # l'état de départ. Journal : dernière résolution de chaque synchro, dans l'ordre final.
-    all_tracks = [track for source in sources for track in source.tracks]
-
-    def snapshot() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        return ([copy.deepcopy(vars(track)) for track in all_tracks],
-                copy.deepcopy(dict(job.get("sync_calibrations") or {})))
-
-    def undo(before: tuple[list[dict[str, Any]], dict[str, Any]],
-             after: tuple[list[dict[str, Any]], dict[str, Any]]) -> None:
-        """Annule l'application précédente d'une synchro (champs qu'elle a changés et que rien n'a touchés depuis)."""
-        for track, old, new in zip(all_tracks, before[0], after[0]):
-            if old != new and vars(track) == new:
-                vars(track).clear()
-                vars(track).update(copy.deepcopy(old))
-        calibrations = dict(job.get("sync_calibrations") or {})
-        for name in set(before[1]) | set(after[1]):
-            if before[1].get(name) != after[1].get(name) and calibrations.get(name) == after[1].get(name):
-                if name in before[1]:
-                    calibrations[name] = copy.deepcopy(before[1][name])
-                else:
-                    calibrations.pop(name, None)
-        if "sync_calibrations" in job or calibrations:
-            job["sync_calibrations"] = calibrations
-
+    # Passes complètes depuis l'état de départ, sur les mêmes mesures (aucune nouvelle analyse) : chaque synchro lit
+    # la position de sa référence ; si, la passe finie, cette position a changé (miroir de la préparation physique
+    # quitté par une synchro propre, référence déplacée par la synchro elle-même…), la passe suivante compose avec
+    # la position finale relevée. Stable : terminé ; jamais stable → boucle. Bascule en physique en cours de passe :
+    # reprise en physique. Journal : la dernière passe.
     initial_mode = start_mode = job.get("sync_mode")
+    hints: dict[str, SyncCalibration] = {}
+    passes = 0
     while True:
-        applied: dict[str, tuple[Any, Any]] = {}
+        passes += 1
+        if passes > 2 * len(nodes) + 4:
+            raise JobError("Synchro en boucle : une synchro déplace la référence d'une autre qui la place elle-même "
+                           "(s = source, t = entrée tracks[]).", EXIT_ARGS)
+        if passes > 1:
+            for track, state in tracks_state:
+                vars(track).clear()
+                vars(track).update(copy.deepcopy(state))
+            for key in ("sync_mode", "sync_calibrations"):
+                job.pop(key, None)
+            job.update(copy.deepcopy(job_state))
+            if start_mode is not None:
+                job["sync_mode"] = start_mode
         events: dict[str, list[tuple[str, str]]] = {}
         used: dict[str, SyncCalibration] = {}
-        pending = sync_order(nodes, sources, sync_subtitles=sync_subtitles)
-        budget = 8 * len(nodes) + 8
         switched = False
-        while pending:
-            key = pending.pop(0)
-            budget -= 1
-            if budget < 0:
-                raise JobError("Synchro en boucle : une synchro déplace la référence d'une autre qui la place "
-                               "elle-même (" + " → ".join([key, *pending]) + " ; s = source, t = entrée tracks[]).",
-                               EXIT_ARGS)
-            events.pop(key, None)
+        for key in sync_order(nodes, sources, sync_subtitles=sync_subtitles):
             log: list[tuple[str, str]] = []
             events[key] = log
-            if key in applied:
-                undo(*applied.pop(key))  # recalcul : l'application précédente est retirée d'abord
-            before = snapshot()
-            position = resolve(nodes[key], key, lambda level, message, log=log: log.append((level, message)))
-            applied[key] = (before, snapshot())
+            position = resolve(nodes[key], key, lambda level, message, log=log: log.append((level, message)),
+                               hints.get(key))
             if start_mode != "physical" and job.get("sync_mode") == "physical":
-                switched = True  # positions déjà lues dans l'autre mode : reprise en physique dès le départ
+                switched = True  # positions lues dans l'autre mode : reprise en physique dès le départ
                 break
-            used.pop(key, None)
-            for done, read in list(used.items()):
-                if not same_applied_sync(position_of(nodes[done]), read):
-                    del used[done]
-                    if done not in pending:
-                        pending.append(done)
             if position is not None:
                 used[key] = position
-        if not switched:
+        if switched:
+            start_mode = "physical"
+            hints.clear()
+            continue
+        moved = {key: final for key, read in used.items()
+                 if not same_applied_sync(final := position_of(nodes[key]), read)}
+        if not moved:
             break
-        start_mode = "physical"
-        for track, state in tracks_state:
-            vars(track).clear()
-            vars(track).update(copy.deepcopy(state))
-        for key in ("sync_mode", "sync_calibrations"):
-            job.pop(key, None)
-        job.update(copy.deepcopy(job_state))
-        job["sync_mode"] = "physical"
+        hints.update(moved)
     if initial_mode != "physical" and job.get("sync_mode") == "physical":
         logger.emit("info", "Synchro en mode physique (coupures, cadence ou hauteur) : positions des références "
                             "relues et synchros recomposées.")
