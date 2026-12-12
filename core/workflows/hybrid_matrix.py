@@ -874,20 +874,22 @@ def _output_positions(config: RemuxConfig) -> dict[tuple[int, str], dict[str, An
 def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
     """État lu dans un plan qui n'en porte pas (``_derive_plan_sync_rules``), vérifié par sa projection : toute
     piste que la projection placerait ailleurs (miroir physique alimenté par une piste devenue héritière, autre
-    donneur, piste absente…) devient synchro propre à sa position actuelle, jusqu'à ce que la projection ne
-    déplace plus rien."""
+    donneur, piste absente, synchro propre dont les champs divergent…) est fixée à sa position actuelle, jusqu'à ce
+    que la projection ne déplace plus rien. Piste non marquée ainsi fixée : synchro propre **sans** marqueur
+    (règle historique : calibration de piste prioritaire), jamais ``user`` — une mesure sur un sous-titre la recale
+    toujours ; piste déjà propre : sa provenance est gardée."""
     plan = _derive_plan_sync_rules(config)
     before = _output_positions(config)
     for _ in range(len(before) + 1):
         trial = copy.deepcopy(replace(config, hybrid_sync=None))
         project_plan_sync(trial, plan)
         after = _output_positions(trial)
-        changed = [key for key, position in before.items()
-                   if after.get(key) != position and key not in plan.tracks]
+        changed = [key for key, position in before.items() if after.get(key) != position]
         if not changed:
             break
         for key in changed:
-            plan.tracks[key] = (SyncCalibration.from_dict(before[key]), SYNC_OWN_USER)
+            provenance = plan.tracks[key][1] if key in plan.tracks else ""
+            plan.tracks[key] = (SyncCalibration.from_dict(before[key]), provenance)
     return plan
 
 
@@ -900,8 +902,11 @@ def _derive_plan_sync_rules(config: RemuxConfig) -> HybridPlanSync:
     from collections import Counter
 
     plan = HybridPlanSync(config.sync_mode)
-    mapped = _mapped_tracks(config)
+    mapped_in = _mapped_tracks(config)
     for index, source in enumerate(config.sources):
+        def mapped(track: TrackEntry, source: SourceInput = source) -> bool:
+            return mapped_in(source, track)
+
         payload = config.sync_calibrations.get(str(index))
         source_calibration: SyncCalibration | None = None
         if payload is not None:
@@ -934,18 +939,18 @@ def _derive_plan_sync_rules(config: RemuxConfig) -> HybridPlanSync:
                 continue
             if not any(track is heir for heir in heirs) or any(track is other for other in mirrored):
                 continue
+            # Non marquée : la synchro propre lue garde l'absence de marqueur (règle historique, jamais `user`).
             if track.sync_calibration is not None:
                 if payload is None or track.sync_calibration != payload:
-                    plan.tracks[(index, track.entry_id)] = (SyncCalibration.from_dict(track.sync_calibration),
-                                                            SYNC_OWN_USER)
+                    plan.tracks[(index, track.entry_id)] = (SyncCalibration.from_dict(track.sync_calibration), "")
             elif payload is None:
                 shift = int(track.time_shift_ms or 0)
                 if shift != (round(source_calibration.segments[0].shift_ms) if source_calibration else 0):
-                    plan.tracks[(index, track.entry_id)] = (SyncCalibration.linear(shift), SYNC_OWN_USER)
+                    plan.tracks[(index, track.entry_id)] = (SyncCalibration.linear(shift), "")
     return plan
 
 
-def _mapped_tracks(config: RemuxConfig) -> Callable[[TrackEntry], bool]:
+def _mapped_tracks(config: RemuxConfig) -> Callable[[SourceInput, TrackEntry], bool]:
     """Pistes de sortie du plan, résolues par le muxage lui-même (``resolve_mapped_tracks`` : identifiants de ligne
     ou couples source / piste) ; sans ordre, les pistes activées (ordre de la matrice)."""
     if config.track_order:
@@ -954,12 +959,12 @@ def _mapped_tracks(config: RemuxConfig) -> Callable[[TrackEntry], bool]:
 
         try:
             # Identifiants de ligne : le muxage conteneur rend une copie des pistes qu'il décale.
-            mapped = {item.track.entry_id for item in resolve_mapped_tracks(config)}
+            mapped = {(item.source_file_index, item.track.entry_id) for item in resolve_mapped_tracks(config)}
         except RemuxError:
             mapped = None
         if mapped is not None:
-            return lambda track: track.entry_id in mapped
-    return lambda track: bool(track.enabled)
+            return lambda source, track: (source.file_index, track.entry_id) in mapped
+    return lambda _source, track: bool(track.enabled)
 
 
 def plan_track_is_own(config: RemuxConfig, source_index: int, track: TrackEntry) -> bool:

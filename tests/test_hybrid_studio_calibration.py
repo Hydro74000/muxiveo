@@ -496,3 +496,71 @@ def test_container_copy_of_a_mapped_track_counts_as_mapped(tmp_path):
     plan = _derive_plan_sync(config)
     assert 1 not in plan.sources
     assert plan.tracks[(1, audio.entry_id)][0] == SyncCalibration.linear(300)
+
+
+# ── Relecture 5 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _second_donor(config, tmp_path, tracks):
+    config.sources.append(SourceInput(tmp_path / "donor_b.mkv", 2, tracks))
+    config.track_order = [*config.track_order, *((2, track.mkv_tid) for track in tracks)]
+    config.hybrid_sync = None
+
+
+def test_own_track_with_divergent_fields_never_moved_by_another_donor(tmp_path):
+    """PGS `user` du donneur B en mode « offset », décalage +100 ms mais calibration +500 ms : sorti à +100 ms,
+    il y reste après une mesure SRT sur le donneur A."""
+    from core.workflows.hybrid_matrix import _output_positions
+
+    config = _config(tmp_path, mode="physical")
+    pgs = TrackEntry(0, "subtitle", "PGS", "", "spa", "Image", file_id="src2", orig_codec="hdmv_pgs_subtitle",
+                     time_shift_ms=100, sync_rewrite_mode="offset")
+    pgs.sync_own, pgs.sync_calibration = "user", SyncCalibration.linear(500).to_dict()
+    _second_donor(config, tmp_path, [pgs])
+    before = _output_positions(config)[(2, pgs.entry_id)]
+    assert before == SyncCalibration.linear(100).to_dict()
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -1_600)))
+    store_plan_measurement(config, 1, MeasuredSync(cuts, "subtitle", config.sources[1].tracks[1]))
+    assert _output_positions(config)[(2, pgs.entry_id)] == before and pgs.sync_own == "user"
+
+
+def test_mirrored_bitmap_fixed_by_projection_stays_recalable(tmp_path):
+    """Donneur B : source à 0 ms, audio de sortie à +300 ms (miroir du PGS), SRT ; l'état dérivé fixe le PGS sans
+    marqueur `user` : une mesure constante sur le SRT de B le recale (décalage conteneur forcé)."""
+    config = _config(tmp_path, mode="physical")
+    donor_b = [TrackEntry(0, "audio", "EAC3", "5.1", "spa", "VE", file_id="src2", time_shift_ms=300),
+               TrackEntry(1, "subtitle", "SUBRIP", "", "spa", "ES", file_id="src2", orig_codec="subrip"),
+               TrackEntry(2, "subtitle", "PGS", "", "spa", "Image", file_id="src2", orig_codec="hdmv_pgs_subtitle")]
+    _second_donor(config, tmp_path, donor_b)
+    config.sync_calibrations = {"2": SyncCalibration.linear(0).to_dict()}
+    store_plan_measurement(config, 2, MeasuredSync(SyncCalibration.linear(650), "subtitle", donor_b[1]))
+    assert donor_b[1].time_shift_ms == 650 and donor_b[1].sync_own == "user"
+    assert donor_b[2].sync_own == "user" and donor_b[2].time_shift_ms == 650
+    assert donor_b[2].sync_rewrite_mode == "offset"
+
+
+def test_unmapped_variant_with_shared_row_id_of_another_source_is_not_mapped(tmp_path):
+    from core.workflows.hybrid_matrix import _derive_plan_sync
+
+    config = _config(tmp_path)
+    audio, srt, _pgs = config.sources[1].tracks
+    audio.time_shift_ms = 300
+    master_audio = config.sources[0].tracks[0]
+    audio.entry_id = master_audio.entry_id  # même identifiant de ligne, autre source
+    config.track_order = [(0, 0, master_audio.entry_id), (1, 1, srt.entry_id)]
+    config.hybrid_sync = None
+    assert 1 not in _derive_plan_sync(config).sources
+
+
+def test_studio_reference_position_includes_the_physical_mirror(panel, tmp_path):
+    """Physique, miroir : audio du master à +300 ms sans calibration, SRT du master (référence) sorti à +300 ms par
+    miroir ; mesure 0 ms entre deux SRT identiques → SRT donneur à +300 ms (avec sa référence)."""
+    config = _config(tmp_path, mode="physical")
+    master_audio = config.sources[0].tracks[0]
+    master_audio.time_shift_ms = 300
+    config.track_order = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2)]
+    config.hybrid_sync = None
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    editor._on_auto_sub_sync_ready(SyncCalibration.linear(0))
+    srt = config.sources[1].tracks[1]
+    assert srt.sync_own == "user" and srt.time_shift_ms == 300

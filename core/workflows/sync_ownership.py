@@ -163,11 +163,14 @@ def position_config(config: Any) -> Any:
 
 def output_position(config: Any, track: Any, source_index: int) -> SyncCalibration:
     """Position actuelle d'une piste dans la sortie, décidée par la route elle-même : préparation physique (miroir
-    des pistes audio de sortie, mode « offset », calibrations), sinon règle de ``track_sync_payload`` (conteneur)."""
+    des pistes audio de sortie, mode « offset », calibrations), sinon règle de ``track_sync_payload`` (conteneur,
+    aussi pour une piste absente de la sortie : position qu'elle y prendrait par sa calibration)."""
     if getattr(config, "sync_mode", "") == "physical":
         from core.workflows.physical_sync import physical_output_position
 
-        return physical_output_position(config, track)
+        position = physical_output_position(config, track)
+        if position is not None:
+            return position
     return effective_track_calibration(config, track, source_index).for_track(track.track_type)
 
 

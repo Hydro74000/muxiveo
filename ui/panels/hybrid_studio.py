@@ -48,6 +48,8 @@ from core.workflows.sync_ownership import (
     first_eligible_subtitle,
     inherits_source_sync,
     is_linear,
+    output_position,
+    position_config,
     shifted,
     subtitle_sync_eligible,
 )
@@ -2528,7 +2530,8 @@ class HybridStudio(QWidget):
         reference = self.sync_reference.currentData()
         # Position de la référence du master : décalage constant → studio relatif (R = C − décalage, calculé une
         # fois) ; coupes, silences ou cadence → studio en position absolue (R = C, mesure convertie une fois).
-        position = (effective_track_calibration(config, reference, 0).for_track("subtitle")
+        # Position lue par la route elle-même (miroir physique de l'audio du master compris).
+        position = (output_position(position_config(config), reference, 0).for_track("subtitle")
                     if reference is not None else SyncCalibration.linear(0))
         absolute = not is_linear(position)
         offset = 0.0 if absolute else position.segments[0].shift_ms
@@ -2580,7 +2583,10 @@ class HybridStudio(QWidget):
         if not inherits_source_sync(track, config.sync_subtitles) or plan_track_is_own(config, source_index, track):
             # Synchro propre (marquée, ou calibration historique placée autrement que sa source).
             return effective_track_calibration(config, track, source_index)
-        source = plan_sync_of(config).sources.get(source_index) or SyncCalibration.linear(0)
+        source = plan_sync_of(config).sources.get(source_index)
+        if source is None:
+            # Source sans calibration : position lue par la route (miroir physique de l'audio de sortie compris).
+            return output_position(position_config(config), track, source_index)
         if (source_index == 1 and primary is not None and str(source_index) not in config.sync_calibrations
                 and is_linear(primary) and is_linear(source)
                 and round(primary.segments[0].shift_ms) == round(source.segments[0].shift_ms)):

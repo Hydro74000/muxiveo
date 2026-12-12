@@ -594,3 +594,27 @@ def test_track_level_measurement_never_replaces_a_user_sync(tmp_path):
                               [({"sync": {"reference": 0, "offset_ms": 300}}, tracks[1])], config=None, options=None,
                               logger=SimpleNamespace(emit=lambda *a, **k: None), apply=lambda *_a: None)
     assert tracks[1].time_shift_ms == 300
+
+
+def test_source_measurement_never_blocks_a_track_level_sync_of_the_same_job(tmp_path, monkeypatch):
+    """`sources[1].sync` (mesure sur un sous-titre : SRT marqués `user`) puis `tracks[].sync` sur l'un d'eux : la
+    mesure de piste s'applique (priorité de `tracks[].sync`)."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    results = iter([SyncCalibration.linear(300), SyncCalibration.linear(700)])
+    monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: next(results))
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+
+    def apply(calibration, index):
+        job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+            calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+            sync_calibrations=job.get("sync_calibrations"), source_index=index)
+
+    source_sync.resolve_syncs(job, sources, {1: {"reference": 0, "type": "subtitle"}},
+                              [({"sync": {"reference": 0, "type": "subtitle"}}, tracks[3])], config=None,
+                              options=None, logger=SimpleNamespace(emit=lambda *a, **k: None), apply=apply)
+    assert tracks[1].time_shift_ms == 300 and tracks[3].time_shift_ms == 700

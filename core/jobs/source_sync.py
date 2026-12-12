@@ -322,6 +322,8 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     """
     nodes = _sync_nodes(sources, source_specs, track_pairs)
     linked_sources = {node.target_index for node in nodes.values() if node.track is None}
+    # Synchros `user` reçues avec le job (jamais celles que ses propres blocs `sync` viennent d'écrire).
+    user_synced = {id(track) for source in sources for track in source.tracks if track.sync_own == SYNC_OWN_USER}
     for key in sync_order(nodes):
         node = nodes[key]
         reference = sources[node.reference_index]
@@ -334,7 +336,7 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                 target_track = measure_track(target_track, node.reference_track, target.tracks)
         else:
             target_track = node.track
-        if node.track is not None and node.track.sync_own == SYNC_OWN_USER and not _gives_calibration(node.spec):
+        if node.track is not None and id(node.track) in user_synced and not _gives_calibration(node.spec):
             # Synchro `user` jamais remplacée par une mesure de job (seule la cible du Synchro Studio la remplace) :
             # aucune mesure lancée. Une calibration fournie par le job s'applique.
             logger.emit("warning", f"{node.context} : piste #{node.track.mkv_tid} de {target.path.name} à synchro "

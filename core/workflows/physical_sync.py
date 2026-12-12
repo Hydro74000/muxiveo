@@ -149,14 +149,16 @@ def _planned_calibration(config, mapped_tracks, mapped) -> SyncCalibration | Non
     return SyncCalibration.linear(mirror_offset) if mirror_offset else track_calibration(config, mapped)
 
 
-def physical_output_position(config, track) -> SyncCalibration:
+def physical_output_position(config, track) -> SyncCalibration | None:
     """Position d'une piste dans la sortie d'un plan physique, décidée par la préparation elle-même (miroir des
     pistes audio de sortie, mode « offset », calibrations) : piste non préparée → son décalage conteneur ;
-    piste absente de la sortie → son décalage. Hors audio, projetée sur la piste."""
+    piste absente de la sortie → None (aucune position de sortie). Hors audio, projetée sur la piste."""
     mapped_tracks = resolve_mapped_tracks(config)
     mapped = next((item for item in mapped_tracks if item.track is track), None)
+    if mapped is None:
+        return None
     try:
-        planned = _planned_calibration(config, mapped_tracks, mapped) if mapped is not None else None
+        planned = _planned_calibration(config, mapped_tracks, mapped)
     except RemuxError:
         planned = None  # miroir ambigu : refusé au lancement, position actuelle = décalage de la piste
     if planned is None:
