@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import bisect
 import difflib
+import itertools
 import math
 import re
 import unicodedata
@@ -64,6 +65,8 @@ _GROUP_MAX_GAP_MS = 2_000.0
 _GROUP_GAIN = 0.02
 #: Préfiltre d'un groupe : recouvrement des trigrammes réunis (avant l'alignement de caractères).
 _GROUP_PREFILTER = 0.15
+#: Positions classées quand aucune n'est possiblement sûre (les plus centrales).
+_RANKED_POSITIONS = 64
 _GROUP_MAX_SPAN_ERROR_MS = 1_500.0
 _MIN_TEXT_SCORE = 0.5
 _MIN_LAYOUT_SCORE = 0.55
@@ -903,16 +906,33 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
                 source = (bound - applied) / ratio
                 if low <= source <= high:
                     points.add(source)
-    # Chaque position n'est jugée que sur les répliques qu'elle peut toucher : cibles à cheval sur l'instant ou dans
-    # la plage retirée, références dans le silence ajouté (recherche exhaustive, coût local par position).
+    # Préfiltre exact et bon marché (nécessaire) : une position sûre n'a aucune réplique cible à cheval sur elle ni
+    # dans la plage retirée nominale, aucune référence dans le silence nominal ; maximum préfixe des fins par début.
+    # La plage réellement retirée (sauts précédents compris) n'est jamais plus courte que la nominale : seules les
+    # positions qui passent sont vérifiées en détail ; à défaut, les plus centrales sont classées.
     target_starts = [cue.start_ms for cue in target]
     reference_starts = [cue.start_ms for cue in reference]
+    target_max_end = list(itertools.accumulate((cue.end_ms for cue in target), max))
+    reference_max_end = list(itertools.accumulate((cue.end_ms for cue in reference), max))
     longest_target = max((cue.duration_ms for cue in target), default=0.0)
     longest_reference = max((cue.duration_ms for cue in reference), default=0.0)
 
-    def local(point: float) -> tuple[list[int], list[int]]:
+    def overlaps(starts: list[float], max_end: list[float], start: float, stop: float) -> bool:
+        """Une réplique au moins chevauche ]start, stop[ (strictement, à 0,5 ms près)."""
+        index = bisect.bisect_left(starts, stop - 0.5) - 1
+        return index >= 0 and max_end[index] > start + 0.5
+
+    def plausible(point: float) -> bool:
+        if overlaps(target_starts, target_max_end, point, point + max(removed, 0.0) + (0.0 if removed else 0.001)):
+            return False
+        if jump > 0:
+            out_low = point * ratio + previous_shift
+            return not overlaps(reference_starts, reference_max_end, out_low, out_low + jump)
+        return True
+
+    def local(point: float, removed_source: float) -> tuple[list[int], list[int]]:
         lo = bisect.bisect_left(target_starts, point - longest_target - 1.0)
-        hi = bisect.bisect_right(target_starts, point + removed + 1.0)
+        hi = bisect.bisect_right(target_starts, point + removed_source + 1.0)
         targets = [position for position in range(lo, hi) if target[position].end_ms > point - 1.0]
         out_low = point * ratio + min(previous_shift, shift) - 1.0
         out_high = point * ratio + max(previous_shift, shift) + 1.0
@@ -922,26 +942,42 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
         return references, targets
 
     def touch_of(candidate: list[SyncSegment], point: float) -> _Touch:
-        references, targets = local(point)
+        calibration = calibration_of(candidate)
+        # Plage source réellement retirée au début du nouveau segment (chevauchement de la sortie déjà jouée).
+        nominal = point * ratio + shift
+        effective = next((start for start, _stop, index in calibration.output_ranges() if index == len(candidate) - 1),
+                         None)
+        removed_source = removed if effective is None else max(removed, (effective - nominal) / ratio)
+        if effective is None:  # segment entièrement recouvert : toute la suite de la cible jusqu'à l'infini
+            removed_source = max(removed, high - point + _GROUP_MAX_GAP_MS)
+        references, targets = local(point, removed_source)
         before = _cue_losses(calibration_of(segments), reference, target, cancel,
                              reference_positions=references, target_positions=targets)
-        after = _cue_losses(calibration_of(candidate), reference, target, cancel,
+        after = _cue_losses(calibration, reference, target, cancel,
                             reference_positions=references, target_positions=targets)
         return _touch_from(after, before, matched_reference, matched_target)
 
     center = (low + high) / 2
-    best: tuple[tuple[float, float, float], SyncSegment, _Touch] | None = None
+    candidates: list[SyncSegment] = []
     for point in sorted(points):
         cancel.tick()
         if point <= segments[-1].start_ms or not (low - removed - 1.0 <= point <= high + 1.0):
             continue
         segment = SyncSegment(round(point, 3), shift)
-        if segment.start_ms <= segments[-1].start_ms:
-            continue  # contrôle de l'ordre après l'arrondi
+        if segment.start_ms > segments[-1].start_ms:  # contrôle de l'ordre après l'arrondi
+            candidates.append(segment)
+    shortlist = [segment for segment in candidates if plausible(segment.start_ms)]
+    if not shortlist:  # aucune position possiblement sûre : les plus centrales sont classées
+        shortlist = sorted(candidates, key=lambda segment: abs(segment.start_ms - center))[:_RANKED_POSITIONS]
+    best: tuple[tuple[float, float, float], SyncSegment, _Touch] | None = None
+    for segment in sorted(shortlist, key=lambda item: abs(item.start_ms - center)):
+        cancel.tick()
         touch = touch_of([*segments, segment], segment.start_ms)
-        key = (touch.matched_ms, touch.unmatched_ms, abs(point - center))
+        key = (touch.matched_ms, touch.unmatched_ms, abs(segment.start_ms - center))
         if best is None or key < best[0]:
             best = (key, segment, touch)
+        if touch.safe:
+            break  # position sûre la plus centrale (liste parcourue du centre vers les bords)
     if best is None:  # aucune position après la jonction précédente : milieu de l'intervalle
         segment = SyncSegment(round(max(center, segments[-1].start_ms + 1.0), 3), shift)
         return segment, touch_of([*segments, segment], segment.start_ms)
@@ -993,6 +1029,46 @@ def _evaluate(aligner: _Aligner, reference: list[_Item], anchors: list[_Anchor],
     return sum(edge.score for edge in chain), chain
 
 
+def _choose_ratio(results: list[_RatioResult], options: CadenceOptions,
+                  duration: float) -> tuple[_RatioResult, str, list[str]]:
+    """Rapport retenu, provenance et avertissements.
+
+    Rapports indiscernables sur la durée commune (écart cumulé < deux bandes d'alignement, 24/25 et 24000/25025 sur
+    un court métrage) : même famille, le meilleur score tranche (égalité : rapport 1). Entre familles, marge de 20 %,
+    sinon rapport 1. Choix explicite imposé ; conversion des vidéos prioritaire si automatique (conflit net : gardée,
+    avertissement).
+    """
+    results = sorted(results, key=lambda result: -result.score)
+    chosen = results[0]
+    warnings: list[str] = []
+    provenance = "none"
+
+    def distinct(a: _RatioResult, b: _RatioResult) -> bool:
+        # Dès deux bandes d'écart cumulé, l'alignement autour d'un écart unique les départage nettement.
+        return abs(a.ratio - b.ratio) * duration >= 2 * ANCHORED_BAND_MS
+
+    rivals_ratio = [result for result in results[1:] if distinct(result, chosen)]
+    unit_family = next((result for result in results if result.ratio == 1.0), None)
+    if options.explicit is None and unit_family is not None:
+        if rivals_ratio and _margin([chosen.score, rivals_ratio[0].score]) < MARGIN:
+            chosen = unit_family  # aucune famille ne se détache nettement des autres : rapport 1 conservé
+        elif not distinct(unit_family, chosen) and unit_family.score >= chosen.score - 1e-9:
+            chosen = unit_family  # même famille, scores égaux : aucune conversion (le meilleur score tranche)
+    if options.explicit is not None:
+        provenance = "explicit"
+    else:
+        video = next((result for result in results if options.video is not None
+                      and abs(result.ratio - _ratio(options.video)) < 1e-6), None)
+        best = results[0]
+        if options.video_auto and video is not None:
+            if distinct(best, video) and _margin([best.score, video.score]) >= MARGIN:
+                warnings.append(CADENCE_CONFLICT_WARNING)
+            chosen = video
+        if chosen.cadence is not None:
+            provenance = "video" if (options.video_auto and chosen is video) else "inferred"
+    return chosen, provenance, warnings
+
+
 def measure_subtitle_sync(
     reference: Sequence[SubtitleCue],
     target: Sequence[SubtitleCue],
@@ -1041,43 +1117,9 @@ def measure_subtitle_sync(
         score = max((_evaluate(aligner, ref_items, anchors, offset, sample, global_only=True)[0]
                      for offset, _w in peaks[:5]), default=0.0)
         results.append(_RatioResult(cadence_value, ratio, score, peaks, anchors, coarse))
-    results.sort(key=lambda result: -result.score)
-    chosen = results[0]
-    warnings: list[str] = []
-    provenance = "none"
-    # Rapports indiscernables sur la durée commune (écart cumulé < deux bandes d'alignement, 24/25 et 24000/25025
-    # sur un court métrage) : même famille, le meilleur score tranche (égalité : rapport 1) ; la marge de 20 % vaut
-    # face aux autres familles, sinon rapport 1.
     ref_span = max(item.end for item in ref_items) - ref_items[0].start
     tgt_span = max(item.end for item in base_targets) - base_targets[0].start
-    duration = max(1.0, min(ref_span, tgt_span))
-
-    def distinct(a: _RatioResult, b: _RatioResult) -> bool:
-        # Au-delà de deux bandes d'écart cumulé, l'alignement autour d'un écart unique les départage nettement.
-        return abs(a.ratio - b.ratio) * duration > 2 * ANCHORED_BAND_MS
-
-    rivals_ratio = [result for result in results[1:] if distinct(result, chosen)]
-    unit_family = next((result for result in results if result.ratio == 1.0), None)
-    if options.explicit is None and unit_family is not None:
-        if not distinct(unit_family, chosen):
-            if unit_family.score >= chosen.score - 1e-9:
-                chosen = unit_family  # même famille, scores égaux : aucune conversion (le meilleur score tranche)
-        elif rivals_ratio and _margin([chosen.score, rivals_ratio[0].score]) < MARGIN:
-            chosen = unit_family  # aucune famille ne se détache nettement : rapport 1 conservé
-    if options.explicit is not None:
-        provenance = "explicit"
-    else:
-        video = next((result for result in results if options.video is not None
-                      and abs(result.ratio - _ratio(options.video)) < 1e-6), None)
-        best = results[0]
-        if options.video_auto and video is not None:
-            # Conflit net : un rapport d'une autre famille l'emporte de plus de 20 % sur celui des vidéos (rapport des
-            # vidéos gardé, avertissement).
-            if distinct(best, video) and _margin([best.score, video.score]) >= MARGIN:
-                warnings.append(CADENCE_CONFLICT_WARNING)
-            chosen = video
-        if chosen.cadence is not None:
-            provenance = "video" if (options.video_auto and chosen is video) else "inferred"
+    chosen, provenance, warnings = _choose_ratio(results, options, max(1.0, min(ref_span, tgt_span)))
     ratio = chosen.ratio
     tgt_items = _scaled(base_targets, ratio)
     aligner = aligners[ratio]

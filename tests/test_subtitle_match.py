@@ -609,3 +609,56 @@ def test_merge_with_misspelled_halves_is_kept() -> None:
     target = match_mod._items([_cue(1_000, 2_200, "Vien vit"), _cue(2_400, 4_000, "Avc moy")], guard)
     edges = match_mod._Aligner(ref, target, True, guard, 1.0).edges([(0.0, 2_000.0)])
     assert any(edge.kind == "group" and (edge.j0, edge.j1) == (0, 1) for edge in edges)
+
+
+# ── Cinquième relecture du lot A2 ───────────────────────────────────────────────────────────────────────────────
+def test_successive_cuts_report_a_cue_removed_beyond_the_nominal_jump() -> None:
+    guard = match_mod._Cancel(None)
+
+    def calibration_of(segments, confidence=1.0):
+        return SyncCalibration(tuple(segments), confidence=confidence)
+
+    # (0, 0), (10 s, −5 s) puis jonction à 12 s vers −6 s : la sortie reprend à 10 s, source 12–16 s retirée
+    # (4 s, bien au-delà du saut nominal d'1 s) ; la réplique 15,2–16,0 s disparaît.
+    target = [_cue(2_000, 3_000), _cue(15_200, 16_000), _cue(20_000, 21_000)]
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0), SyncSegment(10_000, -5_000)], -6_000.0,
+                                               (12_000.0, 12_000.5), calibration_of, [], target, set(), {0, 1, 2},
+                                               1.0, guard)
+    assert not touch.safe and touch.matched_ms >= 800.0
+
+
+def test_ratio_choice_rules() -> None:
+    result = match_mod._RatioResult
+    pal, film, ntsc = manual_cadence_choices()[0], manual_cadence_choices()[1], manual_cadence_choices()[2]
+    unit = result(None, 1.0, 96.0, [], [], False)
+    near_unit = result(pal, 1.001, 100.0, [], [], False)  # même famille que 1 sur 10 min
+    rival = result(ntsc, ntsc.time_stretch_ratio, 94.0, [], [], False)
+    # Meilleur dans la famille du rapport 1, famille rivale à moins de 20 % : rapport 1 (marge entre familles d'abord).
+    chosen, provenance, _w = match_mod._choose_ratio([near_unit, unit, rival], CadenceOptions(), 600_000.0)
+    assert chosen is unit and provenance == "none"
+    # Famille rivale nettement battue : le meilleur score de la famille tranche.
+    rival_low = result(ntsc, ntsc.time_stretch_ratio, 40.0, [], [], False)
+    chosen, _p, _w = match_mod._choose_ratio([near_unit, unit, rival_low], CadenceOptions(), 600_000.0)
+    assert chosen is near_unit
+    # Écart cumulé d'exactement deux bandes (4 s) : familles distinctes.
+    exact = result(film, 1.0 + 4_000.0 / 100_000.0, 100.0, [], [], False)
+    chosen, _p, _w = match_mod._choose_ratio([exact, result(None, 1.0, 99.0, [], [], False)], CadenceOptions(),
+                                             100_000.0)
+    assert chosen.ratio == 1.0  # familles distinctes à moins de 20 % : rapport 1
+
+
+def test_dense_overlaps_stay_within_the_budget() -> None:
+    rng = random.Random(9)
+    reference, t = [], 5_000.0
+    for i in range(1500):
+        text = " ".join(rng.sample(WORDS, rng.randint(3, 8))).capitalize() + "."
+        reference.append(_cue(t, t + rng.uniform(4_000, 9_000), text, cue_id=("r", i)))  # chevauchements denses
+        t += rng.uniform(500, 2_500)
+    cut = reference[750].start_ms - 10
+    target = _target(reference, lambda c: (c.start_ms, c.end_ms) if c.start_ms < cut
+                     else (c.start_ms - 1_500, c.end_ms - 1_500))
+    measure_subtitle_sync(reference[:50], target[:50])
+    started = time.perf_counter()
+    measurement = measure_subtitle_sync(reference, target)
+    assert time.perf_counter() - started < 1.0
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0, 1500.0]
