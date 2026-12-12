@@ -577,6 +577,9 @@ def build_remux_config(
     # Synchronisation explicite via calibration ou dynamique via auto_sync
     from core.jobs.source_sync import resolve_syncs, sync_specs
 
+    # Synchros `user` reçues avec le job, relevées avant toute mesure (`--auto-sync` en écrit aussi).
+    received_user = {id(track) for source in sources for track in source.tracks if track.sync_own == "user"}
+
     source_syncs = sync_specs(job, auto_sync_all=bool(job.get("auto_sync_all") or getattr(options, "auto_sync_all", False)))
     calib_file = job.get("calibration") or getattr(options, "calibration", None)
     if 1 in source_syncs and calib_file:
@@ -630,7 +633,8 @@ def build_remux_config(
 
     if source_syncs or any(isinstance(spec.get("sync"), dict) for spec, _track in edited_tracks):
         resolve_syncs(job, sources, source_syncs, edited_tracks, config=config, options=options, logger=logger,
-                      apply=apply_source_sync, cancel_event=context.cancel_event)
+                      apply=apply_source_sync, cancel_event=context.cancel_event, user_synced=received_user,
+                      track_order=mapped)
 
     from core.workflows.subtitle_heuristics import classify_subtitles
     with context.measure("sous-titres"):

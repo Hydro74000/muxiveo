@@ -44,7 +44,6 @@ from core.workflows.cadence import active_cadence
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations
 from core.workflows.sync_ownership import (
     MeasuredSync,
-    effective_track_calibration,
     first_eligible_subtitle,
     inherits_source_sync,
     is_linear,
@@ -2581,8 +2580,9 @@ class HybridStudio(QWidget):
         from core.workflows.hybrid_matrix import plan_sync_of
 
         if not inherits_source_sync(track, config.sync_subtitles) or plan_track_is_own(config, source_index, track):
-            # Synchro propre (marquée, ou calibration historique placée autrement que sa source).
-            return effective_track_calibration(config, track, source_index)
+            # Synchro propre (marquée, ou calibration historique placée autrement que sa source) : position lue par
+            # la route (mode « offset » : décalage conteneur seul).
+            return output_position(position_config(config), track, source_index)
         source = plan_sync_of(config).sources.get(source_index)
         if source is None:
             # Source sans calibration : position lue par la route (miroir physique de l'audio de sortie compris).

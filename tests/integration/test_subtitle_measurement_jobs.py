@@ -285,3 +285,18 @@ def test_protected_bitmap_follows_the_mapped_audio_mirror(media, tmp_path, monke
     kept: dict = {}
     preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
     assert kept.get((1, pgs.entry_id), 0) == expected
+
+
+def test_auto_sync_never_blocks_a_track_level_sync_of_the_same_job(media, tmp_path, monkeypatch):
+    """`--auto-sync` (master sans audio : mesure sur le SRT, marqué `user`) puis `tracks[].sync` sur ce SRT : la
+    mesure de piste s'applique (seules les synchros `user` reçues avec le job la bloquent)."""
+    monkeypatch.setattr("core.jobs.dynamic_sync.measure_pair", lambda *a, **k: SyncCalibration.linear(300))
+    monkeypatch.setattr("core.jobs.source_sync.measure_pair", lambda *a, **k: SyncCalibration.linear(700))
+    job = {"version": 1, "output": str(tmp_path / "out.mkv"), "sync_subtitles": "mirror",
+           "sources": [{"path": str(media.master_silent)}, {"path": str(media.donor)}],
+           "tracks": [{"selector": {"source": 1, "type": "subtitle", "id": 1},
+                       "sync": {"reference": 0, "type": "subtitle"}}]}
+    config = build_remux_config(job, _app_config(tmp_path), CommonOptions(mediainfo="/bin/false",  # type: ignore[arg-type]
+                                                                         auto_sync=True), _Logger())  # type: ignore[arg-type]
+    _audio, srt, _pgs = config.sources[1].tracks
+    assert srt.sync_own == "user" and srt.time_shift_ms == 700

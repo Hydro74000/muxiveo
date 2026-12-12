@@ -564,3 +564,22 @@ def test_studio_reference_position_includes_the_physical_mirror(panel, tmp_path)
     editor._on_auto_sub_sync_ready(SyncCalibration.linear(0))
     srt = config.sources[1].tracks[1]
     assert srt.sync_own == "user" and srt.time_shift_ms == 300
+
+
+# ── Relecture 6 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_studio_opens_an_own_offset_target_at_its_output_position(panel, tmp_path):
+    """Physique : SRT `user` en mode « offset », décalage +100 ms, calibration +500 ms → sorti à +100 ms ; le studio
+    l'ouvre à +100 ms et +100 ms d'édition le portent à +200 ms."""
+    from core.workflows.hybrid_matrix import _output_positions
+
+    config = _config(tmp_path, mode="physical")
+    srt = config.sources[1].tracks[1]
+    srt.sync_own, srt.sync_calibration, srt.time_shift_ms = "user", SyncCalibration.linear(500).to_dict(), 100
+    srt.sync_rewrite_mode = "offset"
+    config.hybrid_sync = None
+    editor = _open(panel, config, target_type="subtitle", reference_type="audio")
+    assert editor.spin_shift.value() == 100
+    editor.spin_shift.setValue(200)
+    assert _output_positions(config)[(1, srt.entry_id)] == SyncCalibration.linear(200).to_dict()

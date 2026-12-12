@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,8 +22,8 @@ from core.jobs.errors import JobError
 from core.service.errors import ApiError, ErrorCode
 from core.workflows.audio_sync import AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
-from core.workflows.remux_models import SourceInput, TrackEntry
-from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, projected_calibration
+from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+from core.workflows.sync_calibration import SyncCalibration, compose_calibrations
 from core.workflows.sync_links import SyncLink, SyncLoopError, dependency_order, is_negligible, measure_track
 from core.workflows.sync_ownership import (
     SYNC_OWN_USER,
@@ -225,18 +225,17 @@ def sync_specs(job: Mapping[str, Any], *, auto_sync_all: bool = False) -> dict[i
     return specs
 
 
-def _track_position(track: TrackEntry, source_index: int, job: Mapping[str, Any]) -> SyncCalibration:
-    """Position d'une piste dans la sortie : sa synchro propre, sinon celle de sa source (audio, sous-titres en
-    miroir), sinon son décalage."""
-    own = projected_calibration(track.sync_calibration, track.track_type)
-    if own is not None:
-        return own
-    if track.sync_own:
-        return SyncCalibration.linear(int(track.time_shift_ms or 0))
-    inherited = None
-    if track.is_audio or (track.is_subtitle and job.get("sync_subtitles", "mirror") == "mirror"):
-        inherited = projected_calibration((job.get("sync_calibrations") or {}).get(str(source_index)), track.track_type)
-    return inherited or SyncCalibration.linear(int(track.time_shift_ms or 0))
+def _track_position(track: TrackEntry, source_index: int, job: Mapping[str, Any], sources: list[SourceInput],
+                    track_order: Callable[[], Sequence[Any]] | None = None) -> SyncCalibration:
+    """Position d'une piste dans la sortie, lue par la route elle-même (``output_position`` : synchro propre,
+    synchro de la source, miroir physique de l'audio de sortie, mode « offset »)."""
+    from core.workflows.sync_ownership import output_position, position_config
+
+    config = position_config(RemuxConfig(
+        sources, Path("position.mkv"), list(track_order() if track_order is not None else []),
+        sync_mode=job.get("sync_mode", "container"), sync_subtitles=job.get("sync_subtitles", "mirror"),
+        sync_calibrations=dict(job.get("sync_calibrations") or {})))
+    return output_position(config, track, source_index)
 
 
 @dataclass
@@ -311,19 +310,24 @@ def sync_order(nodes: Mapping[str, _SyncNode]) -> list[str]:
 
 def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs: Mapping[int, Mapping[str, Any]],
                   track_pairs: list[tuple[dict, TrackEntry]], *, config: Any, options: Any, logger: Any,
-                  apply: Any, cancel_event: threading.Event | None = None) -> None:
+                  apply: Any, cancel_event: threading.Event | None = None, user_synced: set[int] | None = None,
+                  track_order: Callable[[], Sequence[Any]] | None = None) -> None:
     """Résout les synchros des sources et des pistes dans l'ordre de leurs dépendances.
 
     Source : ``apply(calibration, source_index)`` (``apply_donor_calibration`` : toute la source, met à jour
     ``job["sync_mode"]`` / ``job["sync_calibrations"]``) ; source **mesurée sur un sous-titre** :
     ``apply(MeasuredSync, source_index)`` (``apply_measured_sync`` : sous-titres de la source seuls). Piste :
     synchro propre marquée, prioritaire à l'exécution. Chaque synchro suit la position de sa piste de référence
-    dans la sortie, déjà résolue.
+    dans la sortie, déjà résolue (lue par la route : ``output_position``, pistes de sortie ``track_order``, défaut :
+    pistes activées). ``user_synced`` : pistes à synchro `user` reçues avec le job (défaut : relevées ici), seules
+    protégées d'une mesure de piste.
     """
     nodes = _sync_nodes(sources, source_specs, track_pairs)
     linked_sources = {node.target_index for node in nodes.values() if node.track is None}
     # Synchros `user` reçues avec le job (jamais celles que ses propres blocs `sync` viennent d'écrire).
-    user_synced = {id(track) for source in sources for track in source.tracks if track.sync_own == SYNC_OWN_USER}
+    if user_synced is None:
+        user_synced = {id(track) for source in sources for track in source.tracks
+                       if track.sync_own == SYNC_OWN_USER}
     for key in sync_order(nodes):
         node = nodes[key]
         reference = sources[node.reference_index]
@@ -350,7 +354,7 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
             logger.emit("warning", f"{node.context} : aucune mesure exploitable, {what} de {target.path.name} "
                                    "non déplacée.")
             continue
-        position = _track_position(node.reference_track, node.reference_index, job)
+        position = _track_position(node.reference_track, node.reference_index, job, sources, track_order)
         if position.segments[0].shift_ms or len(position.segments) > 1 or position.converts_audio:
             logger.emit("info", f"La référence {reference.path.name} #{node.reference_track.mkv_tid} est elle-même "
                                 f"synchronisée : {target.path.name} suit sa position dans la sortie.")

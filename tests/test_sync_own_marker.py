@@ -618,3 +618,47 @@ def test_source_measurement_never_blocks_a_track_level_sync_of_the_same_job(tmp_
                               [({"sync": {"reference": 0, "type": "subtitle"}}, tracks[3])], config=None,
                               options=None, logger=SimpleNamespace(emit=lambda *a, **k: None), apply=apply)
     assert tracks[1].time_shift_ms == 300 and tracks[3].time_shift_ms == 700
+
+
+def test_job_reference_position_includes_the_physical_mirror(tmp_path, monkeypatch):
+    """Physique, miroir : audio du master à +300 ms, son SRT (référence, sans calibration) sorti à +300 ms ; mesure
+    0 ms entre deux SRT identiques → SRT donneur à +300 ms."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    sources[0].tracks[0].time_shift_ms = 300
+    monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: SyncCalibration.linear(0))
+    job: dict = {"sync_mode": "physical", "sync_subtitles": "mirror"}
+
+    def apply(calibration, index):
+        job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+            calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+            sync_calibrations=job.get("sync_calibrations"), source_index=index)
+
+    source_sync.resolve_syncs(job, sources, {1: {"reference": 0, "type": "subtitle"}}, [], config=None,
+                              options=None, logger=SimpleNamespace(emit=lambda *a, **k: None), apply=apply)
+    assert tracks[1].time_shift_ms == 300 and tracks[1].sync_own == "user"
+
+
+def test_auto_sync_marks_never_block_a_track_level_sync(tmp_path, monkeypatch):
+    """`--auto-sync` (mesure sur un sous-titre, SRT marqué `user` avant `resolve_syncs`) puis `tracks[].sync` sur ce
+    SRT : la mesure de piste s'applique (seules les synchros `user` reçues avec le job la bloquent)."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    received = {id(track) for source in sources for track in source.tracks if track.sync_own == "user"}
+    apply_measured_sync(MeasuredSync(SyncCalibration.linear(300), "subtitle", tracks[1]), sync_mode="container",
+                        sources=sources, sync_subtitles="mirror")
+    assert tracks[1].sync_own == "user"
+    monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: SyncCalibration.linear(700))
+    source_sync.resolve_syncs({"sync_mode": "container", "sync_subtitles": "mirror"}, sources, {},
+                              [({"sync": {"reference": 0, "type": "subtitle"}}, tracks[1])], config=None,
+                              options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
+                              apply=lambda *_a: None, user_synced=received)
+    assert tracks[1].time_shift_ms == 700
