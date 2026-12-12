@@ -880,7 +880,7 @@ class MatroskaWriter:
                             cue_points.append((
                                 entry_time, packet.output_track_number, relative_position,
                                 _exact_ticks(entry_duration, plan.timestamp_scale_ns, label="CueDuration")
-                                if entry_duration else None,
+                                if entry_duration is not None else None,
                             ))
                         elif packet.output_track_number == primary_audio_track and audio_cue is None:
                             audio_cue = (

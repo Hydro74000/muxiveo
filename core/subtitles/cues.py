@@ -195,6 +195,8 @@ class _AssHeader:
     styles: dict[str, _Style]
     play_res: tuple[int, int] | None
     legacy: bool
+    #: PlayResY seul (repère des ``\\pos``), même sans PlayResX.
+    play_res_y: int | None = None
 
 
 def _parse_ass_header(text: str) -> _AssHeader:
@@ -233,7 +235,7 @@ def _parse_ass_header(text: str) -> _AssHeader:
                 position = _legacy_position(alignment) if section == "[v4 styles]" else _numpad_position(alignment)
                 styles[record.get("name", "")] = _Style(italic, position)
     play_res = (res["playresx"], res["playresy"]) if "playresx" in res and "playresy" in res else None
-    return _AssHeader(styles, play_res, legacy)
+    return _AssHeader(styles, play_res, legacy, res.get("playresy"))
 
 
 def _style_named(header: _AssHeader, name: str) -> _Style:
@@ -275,7 +277,7 @@ def parse_subtitle_text(text: str, suffix: str, track_key: str) -> tuple[list[Su
                 continue
             style = _style_named(header, record.get("style", "").strip())
             cue = _cue(start, end, values[-1], (track_key, current), style=style, styles=header.styles,
-                       play_res_y=header.play_res[1] if header.play_res else None, ass=True)
+                       play_res_y=header.play_res_y, ass=True)
             if cue is not None:
                 cues.append(cue)
         return cues, header.play_res
@@ -475,7 +477,7 @@ def _matroska_cues(path: Path, stream_index: int, element_count: int | None, ori
             else:
                 raw, style = fields[-1], _Style()
             cue = _cue(start_ms, end_ms, raw, (track_key, rank), style=style, styles=header.styles,
-                       play_res_y=header.play_res[1] if header.play_res else None, ass=True)
+                       play_res_y=header.play_res_y, ass=True)
         elif track.codec_id in _WEBM_VTT_CODEC_IDS or track.codec_id == _MATROSKA_VTT_CODEC_ID:
             text, settings = _vtt_block(track.codec_id, item.payload, item.additions)
             cue = _cue(start_ms, end_ms, text, (track_key, rank), position=_vtt_position(settings), unescape=True)
@@ -505,7 +507,8 @@ def probe_subtitle_payload(path: Path, ffprobe: str, cancel_event: threading.Eve
     except ValueError as exc:
         raise _NativeUnavailable(str(exc)) from exc
     command = [ffprobe, "-v", "error", "-show_entries",
-               "format=start_time,format_name:stream=index,codec_type,codec_name,start_time:stream_tags=language",
+               "format=start_time,format_name:stream=index,codec_type,codec_name,start_time:stream_tags=language"
+               ":stream_disposition=attached_pic",
                "-of", "json", *source]
     return _probe_json(command, cancel_event)
 
@@ -565,21 +568,53 @@ def resolve_subtitle_stream(payload: dict, selector: int | str | None) -> int | 
     return int(subtitles[wanted]["index"])
 
 
-def _tracks_match_streams(path: Path, payload: dict) -> bool:
-    """Rang du TrackEntry = index FFmpeg : autant de pistes que de flux hors pièces jointes, dans le même ordre de
-    types (sinon FFmpeg a écarté une piste, les rangs divergent)."""
+def _tracks_match_streams(path: Path, payload: dict, cancel_event: threading.Event | None) -> bool:
+    """Rang du TrackEntry = index FFmpeg : autant de pistes que de flux hors pièces jointes et pochettes
+    (``attached_pic`` : pièce jointe image exposée en flux vidéo), dans le même ordre de types (sinon FFmpeg a écarté
+    une piste, les rangs divergent)."""
     from core.matroska.reader import MatroskaReader
 
     kinds = {1: "video", 2: "audio", 0x11: "subtitle"}
     try:
-        tracks = MatroskaReader(path).tracks()
+        reader = MatroskaReader(path)
+        reader.on_cluster = lambda: _check(cancel_event)
+        tracks = reader.tracks()
     except (OSError, ValueError):
         return False
-    streams = [item for item in _payload_streams(payload) if item.get("codec_type") != "attachment"]
+
+    def attached(item: dict) -> bool:
+        disposition = item.get("disposition")
+        return isinstance(disposition, dict) and bool(disposition.get("attached_pic"))
+
+    streams = [item for item in _payload_streams(payload)
+               if item.get("codec_type") != "attachment" and not attached(item)]
     if len(streams) != len(tracks):
         return False
     return all(str(stream.get("index")) == str(rank) and kinds.get(track.track_type) == stream.get("codec_type")
                for rank, (track, stream) in enumerate(zip(tracks, streams)))
+
+
+def first_packet_s(path: Path, index: int, ffprobe: str, cancel_event: threading.Event | None) -> float | None:
+    """Instant brut (s) du premier paquet du flux FFmpeg ``index`` (même flux que l'extraction, quelle que soit la
+    correspondance des pistes) ; ``None`` sans paquet daté."""
+    from core.bluray import ffprobe_input_args
+
+    try:
+        source = ffprobe_input_args(path)
+    except ValueError as exc:
+        raise _NativeUnavailable(str(exc)) from exc
+    command = [ffprobe, "-v", "error", "-select_streams", str(index), "-read_intervals", "%+#1",
+               "-show_entries", "packet=pts_time", "-of", "json", *source]
+    packets = _probe_json(command, cancel_event).get("packets")
+    for packet in packets if isinstance(packets, list) else []:
+        value = packet.get("pts_time") if isinstance(packet, dict) else None
+        if value is None:
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 def _ffmpeg_map(selector: int | str | None) -> str:
@@ -708,28 +743,32 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
                     ffmpeg: str, ffprobe: str, cancel_event: threading.Event | None,
                     cache: PreparationCache | None, identity: FileIdentity | None, base_key: str,
                     run: RunCommand, on_fallback: Callable[[str], None] | None) -> SubtitleCueTrack:
-    from core.workflows.common.audio_timestamps import matroska_early_cue_s, subtitle_extraction_base
-    from core.workflows.common.audio_timestamps import ffmpeg_input_origin
+    from core.workflows.common.audio_timestamps import ffmpeg_input_origin, subtitle_extraction_base
     from core.workflows.preparation_cache import file_identity
 
+    def checked(track: SubtitleCueTrack) -> SubtitleCueTrack:
+        if not track.cues:
+            raise SubtitleSyncError(f"Aucune réplique de sous-titre trouvée dans {path.name}.")
+        return track
+
     payload: dict | None = cache.subtitle_cues(identity, ("probe",)) if cache and identity else None
-    probe_failed = False
     if payload is None:
         try:
             payload = probe_subtitle_payload(path, ffprobe, cancel_event)
             if cache is not None and identity is not None:
                 cache.store_subtitle_cues(identity, ("probe",), payload)
         except _NativeUnavailable as exc:
-            probe_failed = True
             if on_fallback is not None:
                 on_fallback(str(exc))
             # Sonde en échec (passagère ou fichier illisible) : lecture historique, jamais mémorisée.
-            return ffmpeg_cues(path, stream, ffmpeg=ffmpeg, run=run, track_key=f"{base_key}#{stream}")
-    index = resolve_subtitle_stream(payload, stream)
-    if index is None and isinstance(stream, str):
+            return checked(ffmpeg_cues(path, stream, ffmpeg=ffmpeg, run=run, track_key=f"{base_key}#{stream}"))
+    # « ? » final (flux facultatif) : accepté par -map, refusé par FFprobe ; le sélecteur d'origine reste au repli.
+    probe_spec = stream.rstrip("?") if isinstance(stream, str) else stream
+    index = resolve_subtitle_stream(payload, probe_spec)
+    if index is None and isinstance(probe_spec, str):
         try:
-            selected = select_subtitle_streams(path, stream[2:] if stream.startswith("0:") else stream, ffprobe,
-                                               cancel_event)
+            selected = select_subtitle_streams(
+                path, probe_spec[2:] if probe_spec.startswith("0:") else probe_spec, ffprobe, cancel_event)
         except _NativeUnavailable:
             selected = []
         index = selected[0] if len(selected) == 1 else None
@@ -746,12 +785,13 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
     tags = entry.get("tags")
     language = str(tags.get("language") or "und") if isinstance(tags, dict) else "und"
     result: SubtitleCueTrack | None = None
+    certain = index is not None
     reason = "conteneur non Matroska" if path.suffix.lower() not in MATROSKA_SUFFIXES else ""
     if index is None:
         reason = "piste non résolue"
     elif not reason:
         try:
-            if not _tracks_match_streams(path, payload):
+            if not _tracks_match_streams(path, payload, cancel_event):
                 raise _NativeUnavailable("pistes Matroska et flux FFmpeg sans correspondance")
             origin_ns = round(ffmpeg_input_origin(payload, [index]) * 1_000_000_000)
             result, _last_unknown = _matroska_cues(path, index, element_count, origin_ns, track_key, cancel_event,
@@ -763,20 +803,17 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
             on_fallback(reason)
         extraction = None
         if index is not None:
-            early = None
-            if path.suffix.lower() in MATROSKA_SUFFIXES:
-                try:
-                    early = matroska_early_cue_s(path, index, ffprobe, payload=payload,
-                                                 cancel_cb=cancel_event.is_set if cancel_event else None)
-                except Exception:  # relevé facultatif : la base reste celle de la sonde
-                    early = None
+            # Base jamais postérieure à la première réplique : premier paquet du flux lu par FFprobe (le flux même que
+            # l'extraction). Relevé impossible : base de la sonde, résultat non mémorisé (incertain).
+            try:
+                early = first_packet_s(path, index, ffprobe, cancel_event)
+            except _NativeUnavailable:
+                early, certain = None, False
             base_s, origin_s = subtitle_extraction_base(payload, index, early)
             extraction = _Extraction(base_s, origin_s)
         result = ffmpeg_cues(path, index if index is not None else stream, ffmpeg=ffmpeg, run=run,
                              track_key=track_key, language=language, extraction=extraction)
-    if not result.cues:
-        raise SubtitleSyncError(f"Aucune réplique de sous-titre trouvée dans {path.name}.")
-    if (cache is not None and identity is not None and index is not None and not probe_failed
-            and file_identity(path) == identity):
+    checked(result)
+    if cache is not None and identity is not None and certain and file_identity(path) == identity:
         cache.store_subtitle_cues(identity, key, result)
     return result

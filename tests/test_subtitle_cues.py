@@ -51,7 +51,8 @@ def _track(number: int, codec_id: str, *, private: bytes = b"", default_duration
 
 
 def _mkv(path: Path, tracks: list[bytes], clusters: list[tuple[int, list[tuple]]], *,
-         cues: bool = True, cue_shift: int = 0, unknown_size: bool = False, tags: bytes = b"") -> None:
+         cues: bool = True, cue_shift: int = 0, unknown_size: bool = False, tags: bytes = b"",
+         tracks_last: bool = False) -> None:
     """Clusters ``(timestamp ms, [(bloc, durée ms ou None[, BlockAdditions])])`` ; Cues (et balises) avant les
     Clusters, lus sans SeekHead. ``unknown_size`` : Clusters de taille inconnue."""
     info = _el(0x1549A966, _uint(0x2AD7B1, 1_000_000))
@@ -90,6 +91,8 @@ def _mkv(path: Path, tracks: list[bytes], clusters: list[tuple[int, list[tuple]]
         offsets.append(cursor)
         cursor += len(raw)
     segment = head + (cues_element(offsets) if cues else b"") + b"".join(cluster_bytes)
+    if tracks_last:  # Tracks après les Clusters, sans SeekHead : métadonnées cherchées par parcours linéaire
+        segment = info + b"".join(cluster_bytes) + tracks_el
     ebml = _el(0x1A45DFA3, _el(0x4282, b"matroska") + _uint(0x4287, 4) + _uint(0x4285, 2))
     path.write_bytes(ebml + _el(0x18538067, segment))
 
@@ -258,7 +261,7 @@ def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe
              [(0, [(_block(1, 0, 0, b"x"), 100)])], cues=False)
     commands: list[list[str]] = []
     reasons: list[str] = []
-    monkeypatch.setattr("core.workflows.common.audio_timestamps.matroska_early_cue_s", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: 0.0)
 
     def run(command, **_kwargs):
         commands.append(command)
@@ -391,7 +394,7 @@ def test_tracks_not_matching_ffmpeg_streams_go_to_ffmpeg(tmp_path, probe, monkey
     # FFmpeg annonce un flux de plus (piste écartée ailleurs) : le rang du TrackEntry ne désigne plus le flux.
     state["payload"] = {**_payload(), "streams": [*_payload()["streams"],
                                                   {"index": 1, "codec_type": "subtitle", "codec_name": "subrip"}]}
-    monkeypatch.setattr("core.workflows.common.audio_timestamps.matroska_early_cue_s", lambda *_a, **_k: None)
+    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: None)
     reasons: list[str] = []
 
     def run(command, **_kwargs):
@@ -437,7 +440,8 @@ def test_matroska_webvtt_settings_come_from_block_addition_one_only(tmp_path, pr
         ("Haut", "top"), ("Bas", "bottom")]
 
 
-def test_microdvd_sub_files_are_left_to_ffmpeg(tmp_path, probe) -> None:
+def test_microdvd_sub_files_are_left_to_ffmpeg(tmp_path, probe, monkeypatch) -> None:
+    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: None)
     state, _calls = probe
     state["payload"] = {"format": {"start_time": "0", "format_name": "microdvd"},
                         "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "microdvd"}]}
@@ -453,6 +457,7 @@ def test_microdvd_sub_files_are_left_to_ffmpeg(tmp_path, probe) -> None:
 def test_cache_key_is_the_resolved_index_and_probe_failures_are_not_kept(tmp_path, probe, monkeypatch) -> None:
     from core.workflows.preparation_cache import PreparationCache
 
+    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: None)
     state, calls = probe
     film = tmp_path / "film.mkv"
     _srt_film(film)
@@ -508,6 +513,7 @@ def test_linear_metadata_walk_checks_cancellation_at_each_cluster(tmp_path) -> N
 
 
 def test_scan_feeds_both_branches_with_the_historic_reader(monkeypatch) -> None:
+    from core.workflows import audio_sync_scan
     from core.workflows.subtitle_sync_scan import SubtitleCue, SubtitleSyncScanner
 
     scanner = SubtitleSyncScanner()
@@ -517,3 +523,114 @@ def test_scan_feeds_both_branches_with_the_historic_reader(monkeypatch) -> None:
     monkeypatch.setattr(scanner, "extract_cues", lambda *_a, **_k: pytest.fail("lecteur natif dans scan"))
     assert scanner.scan(Path("r.mkv"), 0, Path("t.mkv"), 0, detect_cuts=False).segments[0].shift_ms == 0
     assert used == ["historic", "historic"]
+    # Branche acoustique (référence audio) : même lecteur historique pour la cible, résultat de la corrélation.
+    monkeypatch.setattr(audio_sync_scan.AudioSyncScanner, "duration", lambda _self, _track: 60.0)
+    monkeypatch.setattr(audio_sync_scan.AudioSyncScanner, "samples", lambda _self, _track, _start, _dur: [0.0])
+    seen: list[list] = []
+    monkeypatch.setattr(scanner, "correlate_audio_and_cues",
+                        lambda samples, target, **_kw: seen.append(target) or (120.0, 0.9))
+    used.clear()
+    assert scanner.scan(Path("a.mkv"), 1, Path("t.mkv"), 0, is_ref_sub=False).segments[0].shift_ms == 120
+    assert used == ["historic"] and seen == [cues]
+
+
+def test_optional_selector_suffix_is_resolved_and_kept_for_ffmpeg(tmp_path, probe, monkeypatch) -> None:
+    film = tmp_path / "film.mkv"
+    _srt_film(film)
+    assert read_subtitle_cues(film, "0:s:0?", element_count=3, run=_no_ffmpeg).reader == "matroska-cues"
+    state, _calls = probe
+    state["payload"] = {"format": {"start_time": "0", "format_name": "matroska,webm"}, "streams": []}
+    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda *_a: [])
+    commands: list[list[str]] = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
+
+    other = tmp_path / "other.mkv"
+    _srt_film(other)
+    read_subtitle_cues(other, "0:s:5?", run=run)
+    assert commands[0][commands[0].index("-map") + 1] == "0:s:5?"
+
+
+def test_fallback_base_comes_from_the_ffmpeg_stream_first_packet(tmp_path, probe, monkeypatch) -> None:
+    state, _calls = probe
+    film = tmp_path / "film.mkv"
+    _srt_film(film)
+    # Piste écartée par FFmpeg : correspondance rompue, mais la base vient du flux FFmpeg lui-même.
+    state["payload"] = {"format": {"start_time": "2.000000", "format_name": "matroska,webm"},
+                        "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip",
+                                     "start_time": "2.000000"},
+                                    {"index": 1, "codec_type": "subtitle", "codec_name": "subrip"}]}
+    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: 0.1)
+    commands: list[list[str]] = []
+
+    def run(command, **_kwargs):
+        commands.append(command)  # -copyts sur la base 0,1 s : brut 0,1 s → 0, brut 4 s → 3,9 s
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:00,000 --> 00:00:00,800\nA\n\n"
+                                           b"2\n00:00:03,900 --> 00:00:04,900\nB\n", b"")
+
+    track = read_subtitle_cues(film, 0, run=run)
+    assert [(round(c.start_ms), round(c.end_ms)) for c in track.cues] == [(-1900, -1100), (2000, 3000)]
+    assert commands[0][commands[0].index("-itsoffset") + 1].startswith("-0.1")
+
+
+def test_cover_pictures_do_not_break_the_track_correspondence(tmp_path, probe) -> None:
+    state, _calls = probe
+    film = tmp_path / "film.mkv"
+    _srt_film(film)
+    state["payload"] = {**_payload(), "streams": [*_payload()["streams"],
+                                                  {"index": 1, "codec_type": "video", "codec_name": "png",
+                                                   "disposition": {"attached_pic": 1}}]}
+    assert read_subtitle_cues(film, 0, element_count=3, run=_no_ffmpeg).reader == "matroska-cues"
+
+
+def test_empty_ffmpeg_reading_after_a_failed_probe_is_refused(tmp_path, monkeypatch) -> None:
+    def failing(*_args):
+        raise cues_mod._NativeUnavailable("sonde")
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", failing)
+    film = tmp_path / "film.mkv"
+    film.write_bytes(b"x")
+    with pytest.raises(SubtitleSyncError, match="Aucune réplique"):
+        read_subtitle_cues(film, 0, run=lambda command, **_k: subprocess.CompletedProcess(command, 0, b"", b""))
+
+
+def test_uncertain_fallback_base_is_not_cached(tmp_path, probe, monkeypatch) -> None:
+    from core.workflows.preparation_cache import PreparationCache
+
+    film = tmp_path / "film.mp4"
+    film.write_bytes(b"x")
+
+    def unavailable(*_args):
+        raise cues_mod._NativeUnavailable("relevé impossible")
+
+    monkeypatch.setattr(cues_mod, "first_packet_s", unavailable)
+    runs: list[int] = []
+
+    def run(command, **_kwargs):
+        runs.append(1)
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
+
+    cache = PreparationCache()
+    read_subtitle_cues(film, 0, cache=cache, run=run)
+    read_subtitle_cues(film, 0, cache=cache, run=run)
+    assert len(runs) == 2
+
+
+def test_play_res_y_alone_places_pos_overrides() -> None:
+    text = ("[Script Info]\nPlayResY: 1080\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
+            "MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\an8\\pos(200,200)}Haut\n")
+    (cue,), canvas = parse_subtitle_text(text, ".ass", "k")
+    assert cue.position == "top" and canvas is None
+
+
+def test_track_correspondence_check_is_cancellable(tmp_path) -> None:
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/UTF8")], [(index * 1000, [(_block(1, 0, 0x80, b"x"), None)])
+                                             for index in range(10)], cues=False, tracks_last=True)
+    cancel = threading.Event()
+    cancel.set()
+    # Sans SeekHead ni métadonnées avant les Clusters, l'en-tête est cherché par parcours linéaire.
+    with pytest.raises(SubtitleSyncError, match="annulée"):
+        cues_mod._tracks_match_streams(film, {"streams": []}, cancel)

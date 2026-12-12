@@ -3433,6 +3433,15 @@ class RemuxPanel(QWidget):
         self._log_sync_proposal_dropped(target)
         self.audio_sync_finished.emit(False, {"entry_id": entry_id})
 
+    @staticmethod
+    def _subtitle_element_count(source, entry: TrackEntry) -> int | None:
+        """Nombre d'éléments d'une piste de sous-titres d'après l'inspection de sa source (``None`` sinon)."""
+        info = getattr(source, "info", None)
+        if info is None or entry.track_type != "subtitle":
+            return None
+        return next((track.element_count for track in info.subtitle_tracks if track.index == int(entry.mkv_tid)),
+                    None)
+
     def _sync_studio_dialog(self, entry: TrackEntry, target_source, reference_entry: TrackEntry | None,
                             reference_source, calibration, *, quick_validated: bool = False,
                             review_ranges_ms: tuple[tuple[float, float], ...] = ()):
@@ -3472,6 +3481,9 @@ class RemuxPanel(QWidget):
                              if reference_entry is not None and reference_entry.file_id == entry.file_id
                              else ()),
             cue_cache=self._cue_cache,
+            target_element_count=self._subtitle_element_count(target_source, entry),
+            reference_element_count=(self._subtitle_element_count(reference_source, reference_entry)
+                                     if reference_entry is not None else None),
         )
 
     def _note_cadence_choice(self, file_id: str, dialog, calibration: SyncCalibration) -> None:

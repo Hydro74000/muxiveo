@@ -598,7 +598,7 @@ def _build_cues(clusters: list[_ClusterRecord]) -> bytes:
                 uint_element(CUE_CLUSTER_POSITION_ID, cluster_offset),
                 uint_element(CUE_RELATIVE_POSITION_ID, relative_position),
             ])
-            if duration_ticks:
+            if duration_ticks is not None:
                 body += uint_element(CUE_DURATION_ID, duration_ticks)
             positions += element(CUE_TRACK_POSITIONS_ID, body)
             index += 1

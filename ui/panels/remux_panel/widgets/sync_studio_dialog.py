@@ -210,6 +210,8 @@ class SyncStudioDialog(QDialog):
 
     _waveform_loading = Signal(str)
     _cues_unavailable = Signal(str)
+    #: Diagnostics de lecture par rôle ({"ref"|"tgt": texte}) : seuls les rôles lus à cette tentative sont remplacés.
+    _cue_role_status = Signal(object)
     _segment_audio_ready = Signal(object, object, object, float, object)
     _subtitles_ready = Signal(object, object)
     _auto_sub_sync_ready = Signal(object)
@@ -243,6 +245,8 @@ class SyncStudioDialog(QDialog):
         analysis_stream_index: int | None = None,
         cadence_choices: tuple[CadenceMismatch, ...] = (),
         cue_cache: PreparationCache | None = None,
+        target_element_count: int | None = None,
+        reference_element_count: int | None = None,
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
@@ -258,6 +262,8 @@ class SyncStudioDialog(QDialog):
         `cadence_choices` : conversions proposées au choix (décochées) quand les vidéos ne disent
         rien de la cadence des pistes (référence du même fichier : piste issue d'un master PAL).
         `cue_cache` : cache de session du panneau (sonde et répliques lues une fois par fichier).
+        `target_element_count` / `reference_element_count` : nombre d'éléments des pistes de sous-titres d'après
+        l'inspection (statistiques : lecture par les Cues).
         """
         super().__init__(parent)
         self.quick_validated = bool(quick_validated)
@@ -276,6 +282,8 @@ class SyncStudioDialog(QDialog):
         self.ffmpeg_bin = str(ffmpeg_bin)
         self.ffprobe_bin = str(ffprobe_bin)
         self._cue_cache = cue_cache
+        self._cue_counts = {"ref": reference_element_count, "tgt": target_element_count}
+        self._cue_role_messages: dict[str, str] = {}
 
         # Résolution de la calibration initiale
         if isinstance(calibration, SyncCalibration):
@@ -359,6 +367,7 @@ class SyncStudioDialog(QDialog):
 
         self._waveform_loading.connect(self._on_waveform_loading)
         self._cues_unavailable.connect(self._on_cues_unavailable)
+        self._cue_role_status.connect(self._on_cue_role_status)
         self._segment_audio_ready.connect(self._on_segment_audio_ready)
         self._subtitles_ready.connect(self._on_subtitles_ready)
         self._auto_sub_sync_ready.connect(self._on_auto_sub_sync_ready)
@@ -1522,41 +1531,45 @@ class SyncStudioDialog(QDialog):
                     from core.workflows.subtitle_sync_scan import SubtitleSyncError
                     new_ref_cues = []
                     new_tgt_cues = []
-                    cue_errors: list[str] = []
+                    role_messages: dict[str, str] = {}
                     if (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
                             and self.reference_stream_index is not None):
+                        ref_messages: list[str] = []
                         try:
                             ref_warnings: list[str] = []
                             new_ref_cues = sub_scanner.extract_cues(
                                 self.reference_source_path, self.reference_stream_index, cache=self._cue_cache,
-                                warnings=ref_warnings)
-                            cue_errors.extend(translate_text("Répliques de la référence : {warning}",
-                                                             warning=translate_text(item)) for item in ref_warnings)
+                                element_count=self._cue_counts["ref"], warnings=ref_warnings)
+                            ref_messages.extend(translate_text("Répliques de la référence : {warning}",
+                                                               warning=translate_text(item)) for item in ref_warnings)
                         except SubtitleSyncError as exc:
                             # Référence image : une référence audio ou une piste texte permet la synchro.
-                            cue_errors.append(translate_text(
+                            ref_messages.append(translate_text(
                                 "Répliques de la référence non disponibles : {error} Choisir une référence audio ou "
                                 "une piste de sous-titres texte.", error=translate_text(str(exc))))
                         except Exception:
                             new_ref_cues = []
+                        role_messages["ref"] = "\n".join(ref_messages)
                     if is_tgt_sub and not self._tgt_cues:
+                        tgt_messages: list[str] = []
                         try:
                             tgt_warnings: list[str] = []
                             new_tgt_cues = sub_scanner.extract_cues(
                                 self.target_source_path, self.target_stream_index, cache=self._cue_cache,
-                                warnings=tgt_warnings)
-                            cue_errors.extend(translate_text("Répliques de la cible : {warning}",
-                                                             warning=translate_text(item)) for item in tgt_warnings)
+                                element_count=self._cue_counts["tgt"], warnings=tgt_warnings)
+                            tgt_messages.extend(translate_text("Répliques de la cible : {warning}",
+                                                               warning=translate_text(item)) for item in tgt_warnings)
                         except SubtitleSyncError as exc:
                             # Cible image : la synchro par répliques ne peut pas la recaler, quelle que soit la référence.
-                            cue_errors.append(translate_text(
+                            tgt_messages.append(translate_text(
                                 "Répliques de la cible non disponibles : {error} La synchro par répliques ne peut pas "
                                 "la recaler.", error=translate_text(str(exc))))
                         except Exception:
                             new_tgt_cues = []
+                        role_messages["tgt"] = "\n".join(tgt_messages)
                     if not self._closing:
-                        # Motif de chaque extraction de cette fenêtre ; aucun : statut effacé.
-                        self._cues_unavailable.emit("\n".join(cue_errors))
+                        # Diagnostic de chaque rôle lu à cette tentative ; celui de l'autre rôle est conservé.
+                        self._cue_role_status.emit(role_messages)
                     if not self._closing:
                         self._subtitles_ready.emit(new_ref_cues, new_tgt_cues)
                 if cues_only:
@@ -1777,6 +1790,11 @@ class SyncStudioDialog(QDialog):
         self._set_auto_sync_buttons_enabled(True)
         self.listen_status.setText(translate_text("Échec de l'auto-synchronisation : {error}", error=err))
         self.waveform.set_loading("")
+
+    def _on_cue_role_status(self, messages: dict) -> None:
+        self._cue_role_messages.update(messages)
+        self._on_cues_unavailable("\n".join(text for text in (self._cue_role_messages.get("ref"),
+                                                               self._cue_role_messages.get("tgt")) if text))
 
     def _on_cues_unavailable(self, text: str) -> None:
         if getattr(self, "_closing", False):

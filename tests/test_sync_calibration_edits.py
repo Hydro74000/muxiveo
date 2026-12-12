@@ -583,6 +583,23 @@ def test_studio_keeps_the_cue_refusal_visible_after_the_window_loads(qt_app, tmp
         dialog.close()
 
 
+def test_studio_keeps_each_role_cue_diagnostic_until_that_role_is_read_again(qt_app, tmp_path, monkeypatch):
+    _mod, dialog = _studio(tmp_path, monkeypatch)
+    try:
+        dialog._cue_role_status.emit({"ref": "Répliques de la référence : Dernière réplique sans durée : 5 s retenues.",
+                                      "tgt": "Échec cible"})
+        qt_app.processEvents()
+        dialog._cue_role_status.emit({"tgt": ""})  # seule la cible est relue, avec succès
+        qt_app.processEvents()
+        assert dialog.cue_status.isVisibleTo(dialog) and "5 s retenues" in dialog.cue_status.text()
+        assert "Échec cible" not in dialog.cue_status.text()
+        dialog._cue_role_status.emit({"ref": ""})
+        qt_app.processEvents()
+        assert not dialog.cue_status.isVisibleTo(dialog)
+    finally:
+        dialog.close()
+
+
 def test_studio_retries_the_failed_cue_role_only(qt_app, tmp_path, monkeypatch):
     import time
     from pathlib import Path
