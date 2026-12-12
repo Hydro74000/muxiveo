@@ -33,6 +33,7 @@ from core.workflows.sync_ownership import (
     first_eligible_subtitle,
     inherits_source_sync,
     own_track_payload,
+    subtitle_sync_eligible,
 )
 
 SYNC_MODES = ("auto", "quick", "deep")
@@ -331,7 +332,9 @@ def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput], sync_
     if not any(item is track for item in sources[node.target_index].tracks):
         return False
     if not _gives_calibration(node.spec) and _target_track(node, sources).is_subtitle:
-        return track.is_subtitle and track.sync_own != SYNC_OWN_USER
+        # Sous-titres éligibles non `user` ; un bitmap n'est déplacé que par une mesure constante (inconnue ici) :
+        # le point fixe de `resolve_syncs` le constate.
+        return track.is_subtitle and track.sync_own != SYNC_OWN_USER and subtitle_sync_eligible(track)
     # Calibration de piste (même sans marqueur, règle historique) : elle prime au muxage, la source ne la déplace pas.
     return inherits_source_sync(track, sync_subtitles) and track.sync_calibration is None
 
@@ -351,9 +354,23 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
             dependency = f"s{node.reference_index}"
         if dependency is not None and dependency != key:
             deps[key].add(dependency)
+    def cuts_only(node: _SyncNode) -> bool:
+        """Calibration de source fournie à coupures sans cadence : refusée en conteneur, donc placée après toute
+        synchro qui peut imposer le physique (cadence fournie ou mesurée)."""
+        payload = node.spec.get("calibration") if node.track is None else None
+        if not isinstance(payload, dict):
+            return False
+        try:
+            calibration = SyncCalibration.from_dict(payload)
+        except (TypeError, ValueError):
+            return False
+        return calibration.changes_timeline and not calibration.converts_audio
+
     ordered: list[str] = []
-    # Synchros sans dépendance d'abord (ordre historique : une cadence qui impose le physique passe tôt).
-    remaining = [key for key in nodes if not deps[key]] + [key for key in nodes if deps[key]]
+    # Synchros sans dépendance d'abord (ordre historique : une cadence qui impose le physique passe tôt), coupures
+    # fournies en dernier.
+    position = {key: index for index, key in enumerate(nodes)}
+    remaining = sorted(nodes, key=lambda key: (cuts_only(nodes[key]), bool(deps[key]), position[key]))
     while remaining:
         ready = next((key for key in remaining if deps[key] <= set(ordered)), None)
         if ready is None:

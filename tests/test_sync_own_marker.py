@@ -62,7 +62,8 @@ def _resolve_physical(monkeypatch, sources, specs, pairs, *, measure=0, order=No
     from core.jobs import source_sync
     from core.workflows.sync_ownership import output_position, position_config
 
-    monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: SyncCalibration.linear(measure))
+    measured = measure if isinstance(measure, SyncCalibration) else SyncCalibration.linear(measure)
+    monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: measured)
     job: dict = {"sync_mode": "physical", "sync_subtitles": "mirror"}
     if calibrations:
         job["sync_calibrations"] = {key: value.to_dict() for key, value in calibrations.items()}
@@ -1172,3 +1173,64 @@ def test_historic_track_calibration_never_moved_by_its_source_sync(tmp_path, mon
     at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "reference_track": 1, "offset_ms": 0},
                                                   0: {"reference": 1, "offset_ms": 0}}, [])
     assert at(master_srt) == 500 and at(tracks[0]) == 500
+
+
+# ── Relecture 14 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_protected_bitmap_reference_never_waits_for_a_subtitle_measurement(tmp_path, monkeypatch):
+    """SRT du master placé à +50 ms du PGS donneur ; donneur mesuré sur ce SRT avec coupes : le PGS reste à 0 ms
+    (protégé), aucune boucle."""
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_srt = sources[0].tracks[1]
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 500)))
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "type": "subtitle"}},
+                           [({"sync": {"reference": 1, "reference_track": 2, "offset_ms": 50}}, master_srt)],
+                           measure=cuts)
+    assert at(tracks[2]) == 0 and at(master_srt) == 50 and at(tracks[1]) == 50
+
+
+def test_provided_cuts_wait_for_an_independent_cadence(tmp_path):
+    """Conteneur : s1 (coupes) et s2 (cadence) calés sur le master, sans dépendance : la cadence passe d'abord et
+    impose le physique, les coupes sont acceptées."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+    from core.workflows.cadence import detect_cadence_from_metadata
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    _third_source(tmp_path, sources, 2)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 500)))
+    cadence = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    specs = {1: {"reference": 0, "calibration": cuts.to_dict()}, 2: {"reference": 0, "calibration": cadence.to_dict()}}
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    source_sync.resolve_syncs(job, sources, specs, [], config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None), apply=_job_apply(job, sources))
+    assert job["sync_mode"] == "physical" and set(job["sync_calibrations"]) == {"1", "2"}
+
+
+def test_hybrid_matrix_places_measurements_in_the_final_mode(tmp_path, monkeypatch):
+    """Matrice en conteneur : audio du master à +300 ms (profil), SRT du master à 0 ms ; donneur 1 (SRT) mesuré à
+    +100 ms du SRT du master, donneur 2 (audio) avec cadence → physique : le SRT du master prend le miroir
+    (+300 ms), le donneur 1 sort à +400 ms."""
+    from dataclasses import replace
+
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from core.workflows.sync_ownership import output_position, position_config
+    from tests.test_hybrid_sync_unavailable import _VIDEO, _prepare
+
+    master_audio = TrackEntry(1, "audio", "EAC3", "5.1", "eng", "", file_id="src0", time_shift_ms=300)
+    master_srt = TrackEntry(2, "subtitle", "SUBRIP", "", "eng", "", file_id="src0", orig_codec="subrip")
+    donor_srt = [TrackEntry(0, "subtitle", "SUBRIP", "", "fra", "", file_id="src1", orig_codec="subrip")]
+    donor_audio = [TrackEntry(0, "audio", "AC3", "", "eng", "", file_id="src2")]
+    cadence = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    config, _primary = _prepare(tmp_path, monkeypatch, [_VIDEO, master_audio, master_srt], [donor_srt, donor_audio],
+                                sync_mode="container", audio_calibration=cadence,
+                                subtitle_calibration=SyncCalibration.linear(100))
+    assert config.sync_mode == "physical" and config.sources[0].tracks[2].enabled
+    positions = position_config(config)
+    assert round(output_position(positions, config.sources[0].tracks[2], 0).segments[0].shift_ms) == 300
+    assert round(output_position(positions, config.sources[1].tracks[0], 1).segments[0].shift_ms) == 400

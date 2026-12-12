@@ -1336,6 +1336,7 @@ def prepare_matrix_episode(
     unavailable: list[tuple[int, str]] = []
     # Mesures faites sur un sous-titre : appliquées aux seuls sous-titres du donneur, après le choix du mode.
     subtitle_measurements: list[tuple[int, MeasuredSync]] = []
+    raw_measurements: list[tuple[int, SyncCalibration, TrackEntry | None, TrackEntry | None]] = []
     for donor_idx, donor_source in enumerate(remux_config.sources[1:], start=1):
         donor_calib: SyncCalibration | None = None
         measured_on_subtitle = False
@@ -1448,25 +1449,32 @@ def prepare_matrix_episode(
                         log=lambda msg: logger.emit("info", f"[{episode.display_name}] {msg}"),
                     )
 
-        if donor_calib and measured_reference is not None:
-            # Mesure relative à la référence brute du master : placée sur l'axe de sortie (position de la référence,
-            # réglée par un profil par exemple).
-            donor_calib = compose_with_reference(donor_calib, remux_config, measured_reference)
         if donor_calib:
-            if primary_calibration is None:
-                primary_calibration = donor_calib
-            if measured_on_subtitle and target_sub is not None:
-                subtitle_measurements.append((donor_idx, MeasuredSync(donor_calib, "subtitle", target_sub)))
-                continue
-            if recipe.sync_strategy == "auto" or donor_calib.cadence_mismatch is not None or donor_calib.converts_audio:
-                calibrations[str(donor_idx)] = donor_calib
-                # Cadence ou hauteur (synchro chaînée importée) : seule la réécriture les conserve.
-                # « Conversion automatique » ne porte que sur la cadence détectée, jamais sur une calibration fournie.
-                if donor_calib.converts_audio:
-                    remux_config.sync_mode = "physical"
+            raw_measurements.append((donor_idx, donor_calib, measured_reference,
+                                     target_sub if measured_on_subtitle else None))
 
     if unavailable:
         raise SyncUnavailableError(episode.display_name, unavailable)
+
+    # Cadence ou hauteur (synchro chaînée importée) : seule la réécriture les conserve ; mode décidé sur toutes les
+    # mesures **avant** de les placer (la position d'une référence du master dépend du mode : miroir physique).
+    # « Conversion automatique » ne porte que sur la cadence détectée, jamais sur une calibration fournie.
+    if any(raw.converts_audio and on_subtitle is None for _index, raw, _reference, on_subtitle in raw_measurements):
+        remux_config.sync_mode = "physical"
+    for donor_idx, calibration, reference, measured_sub in raw_measurements:
+        if reference is not None:
+            # Mesure relative à la référence brute du master : placée sur l'axe de sortie (position de la référence,
+            # réglée par un profil par exemple), dans le mode final du plan.
+            calibration = compose_with_reference(calibration, remux_config, reference)
+        if primary_calibration is None:
+            primary_calibration = calibration
+        if measured_sub is not None:
+            subtitle_measurements.append((donor_idx, MeasuredSync(calibration, "subtitle", measured_sub)))
+            continue
+        if recipe.sync_strategy == "auto" or calibration.cadence_mismatch is not None or calibration.converts_audio:
+            calibrations[str(donor_idx)] = calibration
+            if calibration.converts_audio:
+                remux_config.sync_mode = "physical"
 
     # Décider après tous les donneurs : une conversion de cadence peut imposer
     # le mode physique à l'ensemble du plan. En mode conteneur, seuls les
