@@ -345,6 +345,18 @@ def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput], sync_
     return inherits_source_sync(track, sync_subtitles) and track.sync_calibration is None
 
 
+def _container_cuts(node: _SyncNode) -> bool:
+    """Calibration de source fournie à coupures sans cadence : refusée en conteneur, donc placée après toute
+    synchro qui peut imposer le physique (cadence fournie ou mesurée)."""
+    if node.track is not None or node.spec.get("calibration") is None:
+        return False
+    try:
+        calibration = _given_calibration(node.spec)  # objet ou fichier JSON
+    except JobError:
+        return False  # refusée à sa résolution
+    return calibration is not None and calibration.changes_timeline and not calibration.converts_audio
+
+
 def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None = None, *,
                sync_subtitles: str = "mirror", sync_mode: str = "container") -> list[str]:
     """Ordre de résolution : chaque synchro après celle de sa piste de référence (synchro propre), sinon de la
@@ -361,22 +373,11 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
             dependency = f"s{node.reference_index}"
         if dependency is not None and dependency != key:
             deps[key].add(dependency)
-    def cuts_only(node: _SyncNode) -> bool:
-        """Calibration de source fournie à coupures sans cadence : refusée en conteneur, donc placée après toute
-        synchro qui peut imposer le physique (cadence fournie ou mesurée)."""
-        if node.track is not None or node.spec.get("calibration") is None:
-            return False
-        try:
-            calibration = _given_calibration(node.spec)  # objet ou fichier JSON
-        except JobError:
-            return False  # refusée à sa résolution
-        return calibration is not None and calibration.changes_timeline and not calibration.converts_audio
-
     ordered: list[str] = []
     # Synchros sans dépendance d'abord (ordre historique : une cadence qui impose le physique passe tôt), coupures
     # fournies en dernier.
     position = {key: index for index, key in enumerate(nodes)}
-    remaining = sorted(nodes, key=lambda key: (cuts_only(nodes[key]), bool(deps[key]), position[key]))
+    remaining = sorted(nodes, key=lambda key: (_container_cuts(nodes[key]), bool(deps[key]), position[key]))
     while remaining:
         ready = next((key for key in remaining if deps[key] <= set(ordered)), None)
         if ready is None:
@@ -497,12 +498,6 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     # la position finale relevée. Stable : terminé ; jamais stable → boucle. Bascule en physique en cours de passe :
     # reprise en physique. Journal : la dernière passe.
     initial_mode = start_mode = job.get("sync_mode")
-    if start_mode != "physical" and any(
-            _gives_calibration(node.spec) and (given := _given_calibration(node.spec)) is not None
-            and given.converts_audio for node in nodes.values() if node.track is None):
-        # Cadence ou hauteur fournie : le job sera physique ; résolu en physique dès le départ (aucune coupe
-        # refusée en conteneur avant elle, quel que soit l'ordre).
-        start_mode = job_state["sync_mode"] = job["sync_mode"] = "physical"
     hints: dict[str, SyncCalibration] = {}
     seen_hints: set[str] = set()
     passes = 0
@@ -524,12 +519,22 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
         events: dict[str, list[tuple[str, str]]] = {}
         used: dict[str, SyncCalibration] = {}
         switched = False
+        deferred: JobError | None = None
         for key in sync_order(nodes, sources, sync_subtitles=sync_subtitles,
                               sync_mode=str(job.get("sync_mode") or "container")):
             log: list[tuple[str, str]] = []
             events[key] = log
-            position = resolve(nodes[key], key, lambda level, message, log=log: log.append((level, message)),
-                               hints.get(key))
+            try:
+                position = resolve(nodes[key], key, lambda level, message, log=log: log.append((level, message)),
+                                   hints.get(key))
+            except JobError as exc:
+                if job.get("sync_mode") == "physical" or not _container_cuts(nodes[key]):
+                    raise
+                # Coupes refusées en conteneur : refus différé à la fin de la passe (une synchro suivante peut encore
+                # imposer le physique, la résolution reprend alors en physique ; la cadence composée de la source
+                # en décide, jamais anticipée).
+                deferred = deferred or exc
+                continue
             if start_mode != "physical" and job.get("sync_mode") == "physical":
                 switched = True  # positions lues dans l'autre mode : reprise en physique dès le départ
                 break
@@ -540,6 +545,8 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
             hints.clear()
             seen_hints.clear()
             continue
+        if deferred is not None:
+            raise deferred
         seen_hints.add(hint_state)
         moved = {key: final for key, read in used.items()
                  if not same_applied_sync(final := position_of(nodes[key]), read)}

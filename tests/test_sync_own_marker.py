@@ -1291,3 +1291,30 @@ def test_slow_convergence_is_never_reported_as_a_loop(tmp_path, monkeypatch):
     at = _resolve_physical(monkeypatch, sources, {0: {"reference": 1, "reference_track": 2, "offset_ms": -10},
                                                   1: {"reference": 0, "type": "subtitle"}}, [], measure=9)
     assert at(tracks[2]) == at(sources[0].tracks[1]) + 9
+
+
+# ── Relecture 16 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_provided_cadence_cancelled_by_its_reference_keeps_container_mode(tmp_path):
+    """Audio du master à cadence propre ; cadence fournie au donneur réciproque : composée, elle s'annule. Le job
+    reste en conteneur (jamais de bascule anticipée en physique)."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from core.workflows.sync_calibration import compose_calibrations
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio = sources[0].tracks[0]
+    forward = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    backward = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("25/1", "24000/1001"))
+    assert not compose_calibrations(backward, forward).converts_audio
+    master_audio.sync_own, master_audio.sync_calibration = "user", forward.to_dict()
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    source_sync.resolve_syncs(job, sources, {1: {"reference": 0, "calibration": backward.to_dict()}}, [],
+                              config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
+                              apply=_job_apply(job, sources))
+    assert job["sync_mode"] == "container"
