@@ -662,3 +662,97 @@ def test_dense_overlaps_stay_within_the_budget() -> None:
     measurement = measure_subtitle_sync(reference, target)
     assert time.perf_counter() - started < 1.0
     assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0, 1500.0]
+
+
+# ── Sixième relecture du lot A2 ─────────────────────────────────────────────────────────────────────────────────
+def _calibration_of(segments, confidence=1.0):
+    return SyncCalibration(tuple(segments), confidence=confidence)
+
+
+def test_safe_position_after_a_cut_is_judged_on_the_real_output_state() -> None:
+    guard = match_mod._Cancel(None)
+    # (0, 0), (10 s, −5 s) : la sortie reprend à 10 s. Jonction vers +2 s : avant 15 s, le segment précédent est
+    # entièrement recouvert, le silence réel commence à 10 s (le silence nominal, dès p − 5 s, touchait 8–9 s).
+    reference = [_cue(8_000, 9_000), _cue(14_500, 15_500), _cue(18_000, 19_000), _cue(21_000, 23_000)]
+    target = [_cue(2_000, 3_000), _cue(16_000, 20_401)]
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0), SyncSegment(10_000, -5_000)], 2_000.0,
+                                               (12_000.0, 20_000.0), _calibration_of, reference, target,
+                                               {0, 1, 2, 3}, {0, 1}, 1.0, guard)
+    assert touch.safe and segment.start_ms <= 12_500.0
+    calibration = _calibration_of([SyncSegment(0, 0), SyncSegment(10_000, -5_000), segment])
+    assert junction_touch(calibration, reference, target, 2, {0, 1, 2, 3}, {0, 1}).safe
+
+
+def test_least_touching_junction_is_found_far_from_the_center() -> None:
+    guard = match_mod._Cancel(None)
+    # Répliques cibles à cheval sur toute position ; seule une réplique de 100 ms, près du bord, est la moins coûteuse.
+    target = [_cue(9_000 + 1_000 * i, 10_100 + 1_000 * i) for i in range(96)]
+    target += [_cue(105_050, 105_150), _cue(105_140, 106_100)]
+    target += [_cue(106_000 + 1_000 * i, 107_100 + 1_000 * i) for i in range(10)]
+    matched = set(range(len(target)))
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], 300.0, (10_000.0, 110_000.0), _calibration_of,
+                                               [], target, set(), matched, 1.0, guard)
+    assert 105_100 <= segment.start_ms < 105_140 and touch.matched_ms == pytest.approx(100.0)
+
+
+def test_successive_junction_in_dense_overlaps_stays_within_the_budget() -> None:
+    guard = match_mod._Cancel(None)
+    rng = random.Random(4)
+
+    def dense(seed_offset: float) -> list[SubtitleCue]:
+        cues, t = [], seed_offset
+        for _ in range(1500):
+            cues.append(_cue(t, t + rng.uniform(4_000, 9_000)))
+            t += rng.uniform(500, 2_500)
+        return cues
+
+    reference, target = dense(5_000.0), dense(5_000.0)
+    segments = [SyncSegment(0, 0), SyncSegment(300_000, -20_000)]
+    started = time.perf_counter()
+    segment, touch = match_mod._place_junction(segments, -25_000.0, (320_000.0, 2_000_000.0), _calibration_of,
+                                               reference, target, set(range(1500)), set(range(1500)), 1.0, guard)
+    assert time.perf_counter() - started < 1.0
+    calibration = _calibration_of([*segments, segment])
+    exact = junction_touch(calibration, reference, target, 2, set(range(1500)), set(range(1500)))
+    assert (exact.matched_ms, exact.unmatched_ms) == pytest.approx((touch.matched_ms, touch.unmatched_ms))
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_junction_placement_matches_an_exhaustive_search(seed) -> None:
+    guard = match_mod._Cancel(None)
+    rng = random.Random(seed)
+
+    def cues(count: int) -> list[SubtitleCue]:
+        out = []
+        for _ in range(count):
+            start = rng.uniform(0, 40_000)
+            out.append(_cue(start, start + rng.uniform(300, 4_000)))
+        return sorted(out, key=lambda cue: cue.start_ms)
+
+    reference, target = cues(rng.randint(4, 14)), cues(rng.randint(4, 14))
+    matched_ref = {i for i in range(len(reference)) if rng.random() < 0.6}
+    matched_tgt = {i for i in range(len(target)) if rng.random() < 0.6}
+    ratio = rng.choice([1.0, 25 / 23.976])
+    first = rng.uniform(5_000, 12_000)
+    segments = [SyncSegment(0, rng.choice([0.0, 400.0])), SyncSegment(round(first, 3), rng.uniform(-6_000, 6_000))]
+    shift = segments[-1].shift_ms + rng.choice([-1, 1]) * rng.uniform(200, 7_000)
+    gap = (first + rng.uniform(500, 3_000), first + rng.uniform(8_000, 20_000))
+    cadence = None if ratio == 1.0 else manual_cadence_choices()[0]
+    if cadence is not None:
+        ratio = cadence.time_stretch_ratio
+
+    def calibration_of(segs, confidence=1.0):
+        return SyncCalibration(tuple(segs), confidence=confidence, cadence_mismatch=cadence)
+
+    segment, touch = match_mod._place_junction(segments, shift, gap, calibration_of, reference, target, matched_ref,
+                                               matched_tgt, ratio, guard)
+    exact = junction_touch(calibration_of([*segments, segment]), reference, target, 2, matched_ref, matched_tgt)
+    assert (exact.matched_ms, exact.unmatched_ms) == pytest.approx((touch.matched_ms, touch.unmatched_ms))
+    removed = max(0.0, segments[-1].shift_ms - shift) / ratio
+    grid = [gap[0] - removed + step * 5.0 for step in range(int((gap[1] - gap[0] + removed) / 5.0) + 1)]
+    touches = [junction_touch(calibration_of([*segments, SyncSegment(round(p, 3), shift)]), reference, target, 2,
+                              matched_ref, matched_tgt) for p in grid if p > segments[-1].start_ms]
+    if any(item.safe for item in touches):
+        assert touch.safe
+    else:
+        assert touch.matched_ms <= min(item.matched_ms for item in touches) + 5.0
