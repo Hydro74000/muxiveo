@@ -290,9 +290,12 @@ def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[s
     return nodes
 
 
-def sync_order(nodes: Mapping[str, _SyncNode]) -> list[str]:
+def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None = None,
+               mirror: bool = False) -> list[str]:
     """Ordre de résolution : chaque synchro après celle de sa piste de référence (synchro propre), sinon de la
-    source de référence ; boucle refusée."""
+    source de référence ; boucle refusée. ``mirror`` (physique, sous-titres en miroir) : une synchro calée sur un
+    sous-titre vient aussi après les synchros de piste des audios de sa source (ils placent le miroir de la
+    référence)."""
     track_nodes = {id(node.track): key for key, node in nodes.items() if node.track is not None}
     links: dict[str, SyncLink] = {}
     for key, node in nodes.items():
@@ -305,7 +308,24 @@ def sync_order(nodes: Mapping[str, _SyncNode]) -> list[str]:
         linked = dependency_order(links)
     except SyncLoopError as exc:
         raise JobError(f"{exc} (s = source, t = entrée tracks[]).", EXIT_ARGS) from exc
-    return [key for key in nodes if key not in links] + linked
+    order = [key for key in nodes if key not in links] + linked
+    if not mirror or sources is None:
+        return order
+    deps = {key: {links[key].reference_file_id} if key in links else set() for key in nodes}
+    for key, node in nodes.items():
+        if node.reference_track.is_subtitle and node.track is not node.reference_track:
+            deps[key] |= {other for other, item in nodes.items() if other != key and item.track is not None
+                          and item.track.is_audio and _source_index_of(sources, item.track) == node.reference_index}
+    ordered: list[str] = []
+    remaining = list(order)
+    while remaining:
+        ready = next((key for key in remaining if deps[key] <= set(ordered)), None)
+        if ready is None:
+            raise JobError("Synchro en boucle (miroir d'une référence) : " + " → ".join(remaining)
+                           + " (s = source, t = entrée tracks[]).", EXIT_ARGS)
+        ordered.append(ready)
+        remaining.remove(ready)
+    return ordered
 
 
 def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs: Mapping[int, Mapping[str, Any]],
@@ -328,12 +348,16 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     if user_synced is None:
         user_synced = {id(track) for source in sources for track in source.tracks
                        if track.sync_own == SYNC_OWN_USER}
-    for key in sync_order(nodes):
+    mirror = job.get("sync_mode") == "physical" and job.get("sync_subtitles", "mirror") == "mirror"
+    for key in sync_order(nodes, sources, mirror):
         node = nodes[key]
         reference = sources[node.reference_index]
         target = sources[node.target_index]
         if node.track is None:
             kind = "subtitle" if node.spec.get("type") == "subtitle" else None
+            if (kind is None and node.spec.get("type") in (None, "auto") and node.reference_track.is_subtitle
+                    and not _gives_calibration(node.spec)):
+                kind = "subtitle"  # référence sous-titre (source sans audio) : cible sous-titre éligible
             target_track = pick_track(target, node.spec.get("track"), kind=kind, context=node.context,
                                       measurable=not _gives_calibration(node.spec))
             if node.spec.get("track") is None and target_track.is_audio and node.reference_track.is_audio:

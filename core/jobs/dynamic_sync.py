@@ -44,7 +44,8 @@ def perform_dynamic_sync(
         calibration = measure_pair(ref_source, ref_audio, donor_source, sync_audio, kind="audio", mode="auto",
                                    config=config, options=options, logger=logger, audio_scanner=AudioSyncScanner,
                                    cancel_event=cancel_event)
-        return MeasuredSync(calibration, "audio", sync_audio) if calibration is not None else None
+        return (MeasuredSync(calibration, "audio", sync_audio, reference_track=ref_audio)
+                if calibration is not None else None)
 
     # 2. Sous-titre donneur si pas d'audio
     if target_sub:
@@ -53,7 +54,8 @@ def perform_dynamic_sync(
             calibration = measure_pair(ref_source, reference_track, donor_source, target_sub, kind="subtitle",
                                        mode="auto", config=config, options=options, logger=logger,
                                        cancel_event=cancel_event)
-            return MeasuredSync(calibration, "subtitle", target_sub) if calibration is not None else None
+            return (MeasuredSync(calibration, "subtitle", target_sub, reference_track=reference_track)
+                    if calibration is not None else None)
 
     logger.emit("warning", f"Aucune paire de pistes compatible trouvée pour la synchronisation automatique de {donor_source.path.name}.")
     return None

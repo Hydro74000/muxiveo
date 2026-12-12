@@ -583,3 +583,40 @@ def test_studio_opens_an_own_offset_target_at_its_output_position(panel, tmp_pat
     assert editor.spin_shift.value() == 100
     editor.spin_shift.setValue(200)
     assert _output_positions(config)[(1, srt.entry_id)] == SyncCalibration.linear(200).to_dict()
+
+
+# ── Relecture 7 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_offset_heir_target_opens_and_edits_at_its_output_position(panel, tmp_path):
+    """Physique, source à +500 ms, SRT héritier forcé en mode « offset » (sorti à 0 ms) : le studio l'ouvre à 0 et
+    une édition à +100 ms ne touche que lui (l'audio garde +500 ms)."""
+    from core.workflows.hybrid_matrix import _output_positions
+
+    config = _config(tmp_path, mode="physical", donor_shift=500)
+    audio, srt, _pgs = config.sources[1].tracks
+    srt.sync_rewrite_mode = "offset"
+    config.hybrid_sync = None
+    positions = _output_positions(config)
+    assert positions[(1, srt.entry_id)] == SyncCalibration.linear(0).to_dict()
+    editor = _open(panel, config, target_type="subtitle", reference_type="audio")
+    assert editor.spin_shift.value() == 0
+    editor.spin_shift.setValue(100)
+    after = _output_positions(config)
+    assert after[(1, srt.entry_id)] == SyncCalibration.linear(100).to_dict()
+    assert SyncCalibration.from_dict(after[(1, audio.entry_id)]).segments[0].shift_ms == 500
+
+
+def test_row_summary_lists_own_tracks(panel, tmp_path):
+    from core.i18n import translate_text
+    from core.workflows.hybrid_matrix import store_plan_track_calibration
+
+    config = _config(tmp_path, donor_shift=300)
+    srt = config.sources[1].tracks[1]
+    store_plan_track_calibration(config, 1, srt, SyncCalibration.linear(700))
+    panel.table.setRowCount(1)
+    panel.table.setItem(0, 3, QTableWidgetItem(""))
+    panel._show_row_sync(0, config, SyncCalibration.linear(300))
+    item = panel.table.item(0, 3)
+    assert translate_text("{count} piste(s) à synchro propre", count=1) in item.text()
+    assert "+700.0 ms" in item.toolTip()

@@ -64,15 +64,17 @@ def ensure_measurable(*tracks: Any) -> None:
 @dataclass(frozen=True)
 class MeasuredSync:
     """Mesure transportée jusqu'à son application : ``kind`` = piste mesurée (``audio`` | ``subtitle``),
-    ``measured_track`` = piste mesurée ; ``designated`` = cible choisie explicitement (studio, sélecteur du job) :
-    elle reçoit la mesure même si sa synchro ``user`` existait (jamais une cible choisie automatiquement) ;
-    ``targets`` = pistes concernées (défaut : toutes celles de la source)."""
+    ``measured_track`` = piste mesurée ; ``designated`` = cible choisie dans le Synchro Studio : elle reçoit la
+    mesure même si sa synchro ``user`` existait (jamais une cible de job) ; ``targets`` = pistes concernées (défaut :
+    toutes celles de la source) ; ``reference_track`` : mesure relative à cette piste **brute**, composée avec sa
+    position de sortie à l'application (``None`` : calibration déjà placée sur l'axe de sortie)."""
 
     calibration: SyncCalibration
     kind: str
     measured_track: Any = None
     designated: bool = False
     targets: tuple[Any, ...] | None = None
+    reference_track: Any = None
 
     @property
     def on_subtitle(self) -> bool:

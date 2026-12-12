@@ -2335,6 +2335,18 @@ class HybridStudio(QWidget):
                 if len(entries) > 1 else [])
         tips += [translate_text("Différence de cadence détectée : {desc} — Conversion nécessaire", desc=cadence.description)
                  for cadence in cadences]
+        # Pistes à synchro propre (studio, mesure sur un sous-titre) : placées autrement que leur source.
+        from core.workflows.hybrid_matrix import plan_sync_of
+
+        own = sorted(plan_sync_of(config).tracks.items(), key=lambda item: item[0][0])
+        if own:
+            text += " · " + translate_text("{count} piste(s) à synchro propre", count=len(own))
+            tracks = {(index, track.entry_id): (source, track) for index, source in enumerate(config.sources)
+                      for track in source.tracks}
+            for key, (calibration, _provenance) in own:
+                if key in tracks:
+                    source, track = tracks[key]
+                    tips.append(f"{source.path.name} #{track.mkv_tid} : {summary(calibration)}")
         item.setText(f"⚠️ {text}" if cadences else text)
         item.setToolTip("\n".join(tips))
         cuts = any(len(calibration.segments) > 1 for _label, _name, calibration in entries)
@@ -2574,14 +2586,30 @@ class HybridStudio(QWidget):
             editor.spin_shift.setEnabled(False)
 
     @staticmethod
+    def _studio_target_follows_source(config, source_index, track) -> bool:
+        """La cible du studio suit-elle la calibration de sa source dans la sortie ? Héritière non propre dont la
+        route applique bien cette calibration (un sous-titre en mode « offset » ignore une calibration à coupes ou
+        une source physique qu'il ne suit pas : il est alors traité comme une synchro propre)."""
+        from core.workflows.hybrid_matrix import plan_sync_of
+        from core.workflows.sync_links import same_applied_sync
+
+        if not inherits_source_sync(track, config.sync_subtitles) or plan_track_is_own(config, source_index, track):
+            return False
+        source = plan_sync_of(config).sources.get(source_index)
+        if source is None:
+            return True
+        return same_applied_sync(output_position(position_config(config), track, source_index),
+                                 source.for_track(track.track_type))
+
+    @staticmethod
     def _studio_target_position(config, source_index, track, primary) -> SyncCalibration:
         """Position actuelle de la cible du studio : calibration de sa source si elle en hérite (calibration
         mémorisée du plan si elle concorde : confiance, méthode), sinon sa synchro propre ou son décalage."""
         from core.workflows.hybrid_matrix import plan_sync_of
 
-        if not inherits_source_sync(track, config.sync_subtitles) or plan_track_is_own(config, source_index, track):
-            # Synchro propre (marquée, ou calibration historique placée autrement que sa source) : position lue par
-            # la route (mode « offset » : décalage conteneur seul).
+        if not HybridStudio._studio_target_follows_source(config, source_index, track):
+            # Synchro propre (marquée, calibration historique placée autrement que sa source, ou piste que la route
+            # ne place pas par sa source) : position lue par la route (mode « offset » : décalage conteneur seul).
             return output_position(position_config(config), track, source_index)
         source = plan_sync_of(config).sources.get(source_index)
         if source is None:
@@ -2610,8 +2638,7 @@ class HybridStudio(QWidget):
             store_plan_measurement(config, source_index, MeasuredSync(calibration, "subtitle", track, designated=True),
                                    warn=lambda message: self.log_message.emit("WARN", f"[HYBRID] {name} : {message}"))
             self._refresh_row_sync(row, config)
-        elif inherits_source_sync(track, config.sync_subtitles) and not plan_track_is_own(config, source_index,
-                                                                                            track):
+        elif self._studio_target_follows_source(config, source_index, track):
             self._store_row_calibration(row, source_index, config, calibration)
         else:
             store_plan_track_calibration(config, source_index, track, calibration)

@@ -878,13 +878,17 @@ def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
     que la projection ne déplace plus rien. Piste non marquée ainsi fixée : synchro propre **sans** marqueur
     (règle historique : calibration de piste prioritaire), jamais ``user`` — une mesure sur un sous-titre la recale
     toujours ; piste déjà propre : sa provenance est gardée."""
+    from core.workflows.sync_links import same_applied_sync
+
     plan = _derive_plan_sync_rules(config)
     before = _output_positions(config)
     for _ in range(len(before) + 1):
         trial = copy.deepcopy(replace(config, hybrid_sync=None))
         project_plan_sync(trial, plan)
         after = _output_positions(trial)
-        changed = [key for key, position in before.items() if after.get(key) != position]
+        changed = [key for key, position in before.items()
+                   if key not in after or not same_applied_sync(SyncCalibration.from_dict(after[key]),
+                                                                SyncCalibration.from_dict(position))]
         if not changed:
             break
         for key in changed:

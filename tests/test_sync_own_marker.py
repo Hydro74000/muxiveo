@@ -662,3 +662,75 @@ def test_auto_sync_marks_never_block_a_track_level_sync(tmp_path, monkeypatch):
                               options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
                               apply=lambda *_a: None, user_synced=received)
     assert tracks[1].time_shift_ms == 700
+
+
+# ── Relecture 7 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_track_sync_of_a_mirror_feeding_audio_resolved_before_the_subtitle_reference(tmp_path, monkeypatch):
+    """Physique, miroir : le SRT du master suit son audio (+300 ms) ; `tracks[].sync` sur cet audio (qui devient
+    propre) est résolu **avant** la mesure du donneur calée sur ce SRT : celle-ci lit la position finale."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio = sources[0].tracks[0]
+    master_audio.time_shift_ms = 300
+    other = [TrackEntry(0, "audio", "EAC3", "5.1", "eng", "VO", file_id="src2")]
+    sources.append(SourceInput(tmp_path / "other.mkv", 2, other))
+    nodes = source_sync._sync_nodes(sources, {1: {"reference": 0, "type": "subtitle"}},
+                                    [({"sync": {"reference": 2, "offset_ms": 0}}, master_audio)])
+    assert source_sync.sync_order(nodes, sources, mirror=True) == ["t0", "s1"]
+    assert source_sync.sync_order(nodes) == ["s1", "t0"]  # hors miroir physique : ordre inchangé
+    monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: SyncCalibration.linear(0))
+    job: dict = {"sync_mode": "physical", "sync_subtitles": "mirror"}
+
+    def apply(calibration, index):
+        job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+            calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+            sync_calibrations=job.get("sync_calibrations"), source_index=index)
+
+    source_sync.resolve_syncs(job, sources, {1: {"reference": 0, "type": "subtitle"}},
+                              [({"sync": {"reference": 2, "offset_ms": 0}}, master_audio)], config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None), apply=apply)
+    from core.workflows.remux_models import RemuxConfig
+    from core.workflows.sync_ownership import output_position, position_config
+
+    config = position_config(RemuxConfig(sources, tmp_path / "o.mkv", [], sync_mode="physical",
+                                         sync_subtitles="mirror", sync_calibrations=job.get("sync_calibrations") or {}))
+    assert output_position(config, sources[0].tracks[1], 0) == output_position(config, tracks[1], 1)
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "audio"])
+def test_auto_sync_measurement_composed_with_the_reference_position(tmp_path, kind):
+    """`--auto-sync` / profil : mesure relative à la référence brute, composée avec sa position de sortie."""
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    reference = sources[0].tracks[1 if kind == "subtitle" else 0]
+    reference.sync_own, reference.sync_calibration, reference.time_shift_ms = (
+        "user", SyncCalibration.linear(300).to_dict(), 300)
+    target = tracks[1 if kind == "subtitle" else 0]
+    apply_measured_sync(MeasuredSync(SyncCalibration.linear(0), kind, target, reference_track=reference),
+                        sync_mode="container", sources=sources, sync_subtitles="mirror")
+    assert target.time_shift_ms == 300
+
+
+def test_auto_sync_all_with_a_subtitle_reference_measures_a_subtitle(tmp_path, monkeypatch):
+    """Master sans audio (référence = SRT), donneur audio + SRT : la cible automatique est le SRT, jamais l'audio."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    sources[0].tracks[:] = [sources[0].tracks[1]]
+    seen: list = []
+    monkeypatch.setattr(source_sync, "measure_pair",
+                        lambda ref, ref_track, target, target_track, **k: seen.append(target_track)
+                        or SyncCalibration.linear(0))
+    source_sync.resolve_syncs({"sync_mode": "container", "sync_subtitles": "mirror"}, sources, {1: {"reference": 0}},
+                              [], config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
+                              apply=lambda *_a: None)
+    assert seen == [tracks[1]]

@@ -19,7 +19,7 @@ from core.media_info_fetcher import (
 )
 from core.version import APP_CONFIG_DIR_NAME, APP_ENV_PREFIX
 from core.workflows.preparation_cache import PreparationContext
-from core.workflows.sync_calibration import SyncCalibration, effective_calibration
+from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, effective_calibration
 from core.workflows.sync_ownership import (
     MeasuredSync,
     apply_subtitle_measurement,
@@ -482,7 +482,23 @@ def apply_measured_sync(
     source (``apply_donor_calibration``) ; mesurée sur un sous-titre, synchro propre des sous-titres de la source
     seuls (``apply_subtitle_measurement`` : l'audio ne bouge pas, mode du job inchangé). ``track_order`` : pistes
     de sortie (ordre du job, ou fonction qui le résout ; défaut : pistes activées), d'où la position conservée d'un
-    sous-titre protégé est lue par la route elle-même (``output_position`` : préparation physique, conteneur)."""
+    sous-titre protégé est lue par la route elle-même (``output_position`` : préparation physique, conteneur).
+    Mesure relative à une référence brute (``reference_track``) : composée d'abord avec la position de sortie de
+    cette référence, lue par la même route (comme ``resolve_syncs``)."""
+    if measured.reference_track is not None:
+        reference_index = next((index for index, item in enumerate(sources)
+                                if any(track is measured.reference_track for track in item.tracks)), None)
+        if reference_index is not None:
+            order = track_order() if callable(track_order) else track_order
+            where = position_config(RemuxConfig(
+                sources, Path("position.mkv"), list(order or []), sync_mode=sync_mode, sync_subtitles=sync_subtitles,
+                sync_calibrations=dict(sync_calibrations or {})))
+            reference_position = output_position(where, measured.reference_track, reference_index)
+            if (reference_position.segments[0].shift_ms or len(reference_position.segments) > 1
+                    or reference_position.converts_audio):
+                measured = replace(measured, calibration=compose_calibrations(measured.calibration,
+                                                                              reference_position))
+        measured = replace(measured, reference_track=None)
     if not measured.on_subtitle:
         return apply_donor_calibration(measured.calibration, sync_mode=sync_mode, sources=sources,
                                        sync_subtitles=sync_subtitles, sync_calibrations=sync_calibrations,
