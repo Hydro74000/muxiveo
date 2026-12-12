@@ -1531,7 +1531,7 @@ class SyncStudioDialog(QDialog):
                     from core.workflows.subtitle_sync_scan import SubtitleSyncError
                     new_ref_cues = []
                     new_tgt_cues = []
-                    role_messages: dict[str, tuple[str, bool]] = {}
+                    role_messages: dict[str, tuple[str, list]] = {}
                     if (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
                             and self.reference_stream_index is not None):
                         ref_messages: list[str] = []
@@ -1549,7 +1549,7 @@ class SyncStudioDialog(QDialog):
                                 "une piste de sous-titres texte.", error=translate_text(str(exc))))
                         except Exception:
                             new_ref_cues = []
-                        role_messages["ref"] = ("\n".join(ref_messages), bool(new_ref_cues))
+                        role_messages["ref"] = ("\n".join(ref_messages), new_ref_cues)
                     if is_tgt_sub and not self._tgt_cues:
                         tgt_messages: list[str] = []
                         try:
@@ -1566,7 +1566,7 @@ class SyncStudioDialog(QDialog):
                                 "la recaler.", error=translate_text(str(exc))))
                         except Exception:
                             new_tgt_cues = []
-                        role_messages["tgt"] = ("\n".join(tgt_messages), bool(new_tgt_cues))
+                        role_messages["tgt"] = ("\n".join(tgt_messages), new_tgt_cues)
                     if not self._closing:
                         # Répliques publiées avant leur diagnostic : un échec concurrent arrivé entre les deux ne
                         # remplace pas le diagnostic d'un rôle dont les répliques sont chargées.
@@ -1794,11 +1794,11 @@ class SyncStudioDialog(QDialog):
         self.waveform.set_loading("")
 
     def _on_cue_role_status(self, messages: dict) -> None:
-        """``{rôle: (texte, répliques lues)}`` : l'échec tardif d'une lecture concurrente ne remplace pas le
-        diagnostic d'un rôle dont les répliques sont déjà chargées."""
-        loaded = {"ref": bool(self._ref_cues), "tgt": bool(self._tgt_cues)}
-        for role, (text, read) in messages.items():
-            if read or not loaded.get(role):
+        """``{rôle: (texte, répliques lues)}`` : seul le diagnostic de la lecture dont les répliques sont affichées
+        compte (lectures concurrentes : ni l'échec tardif, ni l'avertissement d'une autre lecture réussie)."""
+        current = {"ref": self._ref_cues, "tgt": self._tgt_cues}
+        for role, (text, cues) in messages.items():
+            if cues is current.get(role) or (not cues and not current.get(role)):
                 self._cue_role_messages[role] = text
         self._on_cues_unavailable("\n".join(text for text in (self._cue_role_messages.get("ref"),
                                                                self._cue_role_messages.get("tgt")) if text))

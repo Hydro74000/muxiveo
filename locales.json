@@ -12562,5 +12562,9 @@
   "Piste choisie par FFmpeg : instants non vérifiés.": {
     "fra": "Piste choisie par FFmpeg : instants non vérifiés.",
     "eng": "Track chosen by FFmpeg: times not verified."
+  },
+  "Relevé des paquets de sous-titres incomplet : instants non vérifiés.": {
+    "fra": "Relevé des paquets de sous-titres incomplet : instants non vérifiés.",
+    "eng": "Incomplete subtitle packet survey: times not verified."
   }
 }

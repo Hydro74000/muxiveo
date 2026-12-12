@@ -40,8 +40,9 @@ LAST_CUE_DEFAULT_MS = 5000.0
 LAST_CUE_WARNING = "Dernière réplique sans durée : 5 s retenues."
 OUT_OF_ORDER_WARNING = "Paquets de sous-titres hors ordre : instants approximatifs."
 UNVERIFIED_STREAM_WARNING = "Piste choisie par FFmpeg : instants non vérifiés."
+UNDATED_PACKETS_WARNING = "Relevé des paquets de sous-titres incomplet : instants non vérifiés."
 #: Avertissements de lecture (``SubtitleCueTrack.warnings``), traduits par l'interface.
-READING_WARNINGS = (LAST_CUE_WARNING, OUT_OF_ORDER_WARNING, UNVERIFIED_STREAM_WARNING)
+READING_WARNINGS = (LAST_CUE_WARNING, OUT_OF_ORDER_WARNING, UNVERIFIED_STREAM_WARNING, UNDATED_PACKETS_WARNING)
 
 TEXT_FILE_SUFFIXES = frozenset({".srt", ".vtt", ".ass", ".ssa"})
 MATROSKA_SUFFIXES = frozenset({".mkv", ".mks", ".mka", ".mk3d", ".webm"})
@@ -599,9 +600,10 @@ def _tracks_match_streams(path: Path, payload: dict, cancel_event: threading.Eve
                for rank, (track, stream) in enumerate(zip(tracks, streams)))
 
 
-def packet_times_s(path: Path, index: int, ffprobe: str, cancel_event: threading.Event | None) -> list[float]:
-    """Instants bruts (s) de tous les paquets du flux FFmpeg ``index``, dans l'ordre de lecture (même flux que
-    l'extraction, quelle que soit la correspondance des pistes) ; un paquet sans instant rend le relevé inutilisable."""
+def packet_times_s(path: Path, index: int, ffprobe: str,
+                   cancel_event: threading.Event | None) -> tuple[list[float], bool]:
+    """Instants bruts (s) des paquets datés du flux FFmpeg ``index``, dans l'ordre de lecture (même flux que
+    l'extraction, quelle que soit la correspondance des pistes), et vrai si tous les paquets étaient datés."""
     from core.bluray import ffprobe_input_args
 
     try:
@@ -614,14 +616,14 @@ def packet_times_s(path: Path, index: int, ffprobe: str, cancel_event: threading
     packets = _probe_json(command, cancel_event,
                           timeout=max(_FFMPEG_MIN_TIMEOUT_S, size / _FFMPEG_MIN_BYTES_PER_S)).get("packets")
     times: list[float] = []
+    complete = True
     for packet in packets if isinstance(packets, list) else []:
         value = packet.get("pts_time") if isinstance(packet, dict) else None
         try:
             times.append(float(str(value)))
-        except (TypeError, ValueError) as exc:
-            # Relevé incomplet : un paquet sans instant pourrait cacher un désordre.
-            raise _NativeUnavailable("paquet de sous-titre sans instant") from exc
-    return times
+        except (TypeError, ValueError):
+            complete = False  # paquet sans instant : relevé incomplet, les instants datés restent exploités
+    return times, complete
 
 
 def _ffmpeg_map(selector: int | str | None) -> str:
@@ -820,15 +822,15 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
             # (le flux même que l'extraction). Sans instant exploitable, ou paquets hors ordre (le muxeur SRT relève
             # un instant décroissant) : instants incertains, jamais mémorisés.
             try:
-                times = packet_times_s(path, index, ffprobe, cancel_event)
+                times, complete = packet_times_s(path, index, ffprobe, cancel_event)
             except _NativeUnavailable:
-                times = []
+                times, complete = [], False
             early = min(times) if times else None
-            if not times:
-                certain = False
-            elif times != sorted(times):
-                certain = False
+            if times != sorted(times):
                 warnings.append(OUT_OF_ORDER_WARNING)
+            if not complete or not times:
+                warnings.append(UNDATED_PACKETS_WARNING)
+            certain = certain and not warnings
             base_s, origin_s = subtitle_extraction_base(payload, index, early)
             extraction = _Extraction(base_s, origin_s)
         result = ffmpeg_cues(path, index if index is not None else stream, ffmpeg=ffmpeg, run=run,

@@ -261,7 +261,7 @@ def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe
              [(0, [(_block(1, 0, 0, b"x"), 100)])], cues=False)
     commands: list[list[str]] = []
     reasons: list[str] = []
-    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [0.0])
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: ([0.0], True))
 
     def run(command, **_kwargs):
         commands.append(command)
@@ -394,7 +394,7 @@ def test_tracks_not_matching_ffmpeg_streams_go_to_ffmpeg(tmp_path, probe, monkey
     # FFmpeg annonce un flux de plus (piste écartée ailleurs) : le rang du TrackEntry ne désigne plus le flux.
     state["payload"] = {**_payload(), "streams": [*_payload()["streams"],
                                                   {"index": 1, "codec_type": "subtitle", "codec_name": "subrip"}]}
-    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [])
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: ([], True))
     reasons: list[str] = []
 
     def run(command, **_kwargs):
@@ -441,7 +441,7 @@ def test_matroska_webvtt_settings_come_from_block_addition_one_only(tmp_path, pr
 
 
 def test_microdvd_sub_files_are_left_to_ffmpeg(tmp_path, probe, monkeypatch) -> None:
-    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [])
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: ([], True))
     state, _calls = probe
     state["payload"] = {"format": {"start_time": "0", "format_name": "microdvd"},
                         "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "microdvd"}]}
@@ -457,7 +457,7 @@ def test_microdvd_sub_files_are_left_to_ffmpeg(tmp_path, probe, monkeypatch) -> 
 def test_cache_key_is_the_resolved_index_and_probe_failures_are_not_kept(tmp_path, probe, monkeypatch) -> None:
     from core.workflows.preparation_cache import PreparationCache
 
-    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [])
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: ([], True))
     state, calls = probe
     film = tmp_path / "film.mkv"
     _srt_film(film)
@@ -540,7 +540,7 @@ def test_optional_selector_suffix_is_resolved_and_kept_for_ffmpeg(tmp_path, prob
     assert read_subtitle_cues(film, "0:s:0?", element_count=3, run=_no_ffmpeg).reader == "matroska-cues"
     state, _calls = probe
     state["payload"] = {"format": {"start_time": "0", "format_name": "matroska,webm"}, "streams": []}
-    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda *_a: [])
+    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda *_a: ([], True))
     commands: list[list[str]] = []
 
     def run(command, **_kwargs):
@@ -562,7 +562,7 @@ def test_fallback_base_comes_from_the_ffmpeg_stream_first_packet(tmp_path, probe
                         "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip",
                                      "start_time": "2.000000"},
                                     {"index": 1, "codec_type": "subtitle", "codec_name": "subrip"}]}
-    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [0.1, 4.0])
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: ([0.1, 4.0], True))
     commands: list[list[str]] = []
 
     def run(command, **_kwargs):
@@ -641,7 +641,7 @@ def test_out_of_order_packets_give_a_warning_and_are_not_cached(tmp_path, probe,
 
     film = tmp_path / "film.mp4"
     film.write_bytes(b"x")
-    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [4.0, 0.1])
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: ([4.0, 0.1], True))
     runs: list[list[str]] = []
 
     def run(command, **_kwargs):
@@ -670,8 +670,21 @@ def test_optional_index_absent_from_the_probe_keeps_its_suffix(tmp_path, probe) 
     assert cues_mod.UNVERIFIED_STREAM_WARNING in track.warnings  # FFmpeg choisit : instants non vérifiés
 
 
-def test_packet_survey_with_an_undated_packet_is_unusable(monkeypatch) -> None:
+def test_undated_packets_keep_the_dated_minimum_and_flag_the_times(tmp_path, probe, monkeypatch) -> None:
     monkeypatch.setattr(cues_mod, "_probe_json", lambda *_a, **_k: {
-        "packets": [{"pts_time": "4.0"}, {}, {"pts_time": "6.0"}]})
-    with pytest.raises(cues_mod._NativeUnavailable):
-        cues_mod.packet_times_s(Path("film.mp4"), 0, "ffprobe", None)
+        "packets": [{"pts_time": "4.0"}, {"pts_time": "3.8"}, {}, {"pts_time": "6.0"}]})
+    assert cues_mod.packet_times_s(tmp_path / "film.mp4", 0, "ffprobe", None) == ([4.0, 3.8, 6.0], False)
+    state, _calls = probe
+    state["payload"] = _payload("2.000000")
+    film = tmp_path / "film.mp4"
+    film.write_bytes(b"x")
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: ([0.1, 6.0], False))
+    commands: list[list[str]] = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:00,000 --> 00:00:00,800\nA\n", b"")
+
+    track = read_subtitle_cues(film, 0, run=run)
+    assert round(track.cues[0].start_ms) == -1900  # minimum daté gardé : aucune avance de toute la piste
+    assert cues_mod.UNDATED_PACKETS_WARNING in track.warnings
