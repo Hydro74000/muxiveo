@@ -413,6 +413,20 @@ pas touché.
 sous-titre en miroir) est conservée : la piste ne suit plus sa source jusqu'à
 l'annulation de sa synchro.
 
+`sync_own` (`"user"` ou `"protected"`, facultatif) : synchro propre marquée. La
+piste garde sa calibration (écrite même constante, 0 ms comprise, ou égale à celle
+de sa source) et ne suit jamais la synchro de sa source, à l'export comme au
+réimport : `user` = mesure, studio ou saisie ; `protected` = position conservée
+automatiquement (sous-titre image qu'une mesure à coupures ou cadence ne peut pas
+recaler). Absent (anciens jobs) : règle ci-dessus.
+
+Une synchro mesurée sur un **sous-titre** (`--auto-sync`, `sources[i].sync` avec
+`type: "subtitle"` ou source sans audio, Hybrid) ne déplace que les sous-titres de
+la source : sous-titres texte recalés (synchro propre `user`, quel que soit
+`sync_subtitles`) ; sous-titre image décalé dans le conteneur si la mesure est
+constante, sinon laissé à sa position (`protected`, avertissement) ; l'audio de la
+source ne bouge pas.
+
 ### `track_order`
 
 `track_order` permet de fixer l'ordre de sortie après filtrage. Chaque entrée

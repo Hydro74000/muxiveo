@@ -102,7 +102,10 @@ def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int
 
 
 def _follows_source_sync(config, track, source_index) -> bool:
-    """Piste qui suit la synchro de sa source : aucune calibration propre (celle de la source au plus)."""
+    """Piste qui suit la synchro de sa source : aucune synchro propre marquée, aucune calibration propre
+    (celle de la source au plus : règle historique sans marqueur)."""
+    if track.sync_own:
+        return False
     return track.sync_calibration is None or track.sync_calibration == config.sync_calibrations.get(str(source_index))
 
 

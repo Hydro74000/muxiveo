@@ -29,6 +29,8 @@ FLAG_NAMES = (
 SYNC_MODES = ("physical", "container")
 SYNC_SUBTITLE_MODES = ("mirror", "none")
 SYNC_REWRITE_MODES = ("", "offset")
+#: Synchro propre d'une piste (``TrackEntry.sync_own``) : aucune, mesure / studio / saisie, protection automatique.
+SYNC_OWN_VALUES = ("", "user", "protected")
 MUX_BACKEND_CHOICES = ("auto", "native", "ffmpeg")
 TMDB_KINDS = ("all", "movie", "tv")
 

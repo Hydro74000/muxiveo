@@ -185,6 +185,7 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
                 )
 
     calibration: SyncCalibration
+    measured_track: Any = None  # sous-titre mesuré : seuls les sous-titres du donneur bougent
     if common.calibration:
         calibration = SyncCalibration.from_dict(json.loads(Path(common.calibration).expanduser().read_text(encoding="utf-8-sig")))
     elif sync_audio is not None and ref_audio is not None:
@@ -202,6 +203,7 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
         from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
 
         sub_scanner = SubtitleSyncScanner(common.ffmpeg or config.tool_ffmpeg, common.ffprobe or config.tool_ffprobe)
+        measured_track = target_sub
         if ref_sub is not None:
             calibration = sub_scanner.scan(
                 pair.reference, ref_sub.mkv_tid, pair.donor, target_sub.mkv_tid, is_ref_sub=True,
@@ -218,12 +220,20 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
         raise JobError("Une piste donneuse audio ou sous-titre est requise.", EXIT_ARGS)
 
     # Cadence ou hauteur (calibration chaînée importée) : seule la réécriture physique les conserve.
-    from core.jobs.remux_config import apply_donor_calibration
+    from core.jobs.remux_config import apply_donor_calibration, apply_measured_sync
+    from core.workflows.sync_ownership import MeasuredSync
 
-    result.sync_mode, result.sync_calibrations = apply_donor_calibration(
-        calibration, sync_mode=result.sync_mode, sources=result.sources, sync_subtitles=_sync_subtitles(common),
-        sync_calibrations=result.sync_calibrations,
-    )
+    if measured_track is not None:
+        result.sync_mode, result.sync_calibrations = apply_measured_sync(
+            MeasuredSync(calibration, "subtitle", measured_track), sync_mode=result.sync_mode,
+            sources=result.sources, sync_subtitles=_sync_subtitles(common),
+            sync_calibrations=result.sync_calibrations, warn=lambda text: logger.emit("warning", text),
+        )
+    else:
+        result.sync_mode, result.sync_calibrations = apply_donor_calibration(
+            calibration, sync_mode=result.sync_mode, sources=result.sources, sync_subtitles=_sync_subtitles(common),
+            sync_calibrations=result.sync_calibrations,
+        )
     if common.auto_forced_subs:
         from core.workflows.subtitle_heuristics import forced_first
 

@@ -661,7 +661,8 @@ def test_editing_one_donor_keeps_other_donors_and_exported_cuts(panel, tmp_path)
     assert config.sync_calibrations["1"] == first
     assert config.sync_calibrations["2"]["segments"] == [{"start_ms": 0, "shift_ms": 25}, {"start_ms": 400000, "shift_ms": 345}]
     assert panel.jobs[0][1] is primary
-    assert config.sources[1].tracks[0].sync_calibration is None
+    # Plan reconstruit en entier : chaque piste héritière porte la calibration de sa source.
+    assert config.sources[1].tracks[0].sync_calibration == config.sync_calibrations["1"]
     assert config.sources[2].tracks[1].sync_calibration == config.sync_calibrations["2"]
     assert editor.crossfade_ms == 0
     panel._save_jobs(tmp_path)
@@ -679,7 +680,8 @@ def test_switching_episode_cancels_previous_studio_and_ignores_late_edits(panel,
     panel.table.selectRow(1)
     assert previous._closing and previous._cancel_event.is_set()
     assert panel._sync_editor is not previous
-    panel._apply_studio_calibration(0, 1, second, SyncCalibration.linear(999))
+    from core.workflows.sync_ownership import StudioResult
+    panel._apply_studio_result(0, 1, second.sources[1].tracks[0], second, StudioResult(SyncCalibration.linear(999)))
     assert config.sync_calibrations["1"]["segments"][0]["shift_ms"] == -67
 
 

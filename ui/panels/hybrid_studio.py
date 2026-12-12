@@ -41,7 +41,14 @@ from PySide6.QtWidgets import (
 from core.i18n import translate_text
 from core.lang_tags import Rfc5646LanguageTags
 from core.workflows.cadence import active_cadence
-from core.workflows.sync_calibration import SyncCalibration
+from core.workflows.sync_calibration import SyncCalibration, compose_calibrations
+from core.workflows.sync_ownership import (
+    MeasuredSync,
+    effective_track_calibration,
+    inherits_source_sync,
+    is_linear,
+    shifted,
+)
 from core.workflows.remux_models import SourceInput, TrackEntry, tracks_from_file_info
 from ui.widgets.content_table import ContentTableWidget
 from ui.widgets.output_template_edit import OutputTemplateLineEdit, OutputTemplatePreview
@@ -2513,9 +2520,13 @@ class HybridStudio(QWidget):
         source_index, track = target
         source = config.sources[source_index]
         reference = self.sync_reference.currentData()
-        calibration = config.sync_calibrations.get(str(source_index))
-        if calibration is None:
-            calibration = primary if source_index == 1 else SyncCalibration.linear(track.time_shift_ms)
+        # Position de la référence du master : décalage constant → studio relatif (R = C − décalage, calculé une
+        # fois) ; coupes, silences ou cadence → studio en position absolue (R = C, mesure convertie une fois).
+        position = (effective_track_calibration(config, reference, 0).for_track("subtitle")
+                    if reference is not None else SyncCalibration.linear(0))
+        absolute = not is_linear(position)
+        offset = 0.0 if absolute else position.segments[0].shift_ms
+        calibration = shifted(self._studio_target_position(config, source_index, track, primary), -offset)
         # Conversion d'après les vidéos, proposée décochée : le plan (réglages, choix du studio) en décide.
         cadence_hint = None
         if self.sync_strategy.currentData() != "none":
@@ -2536,8 +2547,12 @@ class HybridStudio(QWidget):
             cue_cache=self._prep_cache,
             target_element_count=self._subtitle_count(source.path, track),
             reference_element_count=self._subtitle_count(config.sources[0].path, reference) if reference else None,
+            measurement_transform=(lambda measured: compose_calibrations(measured, position)) if absolute else None,
+            position_notice=translate_text("Référence du master recalée : studio en position absolue.")
+            if absolute else "",
         )
-        editor.calibration_changed.connect(lambda cal: self._apply_studio_calibration(row, source_index, config, cal))
+        editor.studio_result.connect(
+            lambda result: self._apply_studio_result(row, source_index, track, config, result, offset))
         editor.finished.connect(lambda _result: self._sync_editor_closed(editor))
         editor._preview_error.connect(lambda token, message: self.log_message.emit("WARN", message)
                                      if token == editor._preview_token else None)
@@ -2549,14 +2564,51 @@ class HybridStudio(QWidget):
         if self.sync_strategy.currentData() == "none":
             editor.spin_shift.setEnabled(False)
 
-    def _apply_studio_calibration(self, row, source_index, config, calibration):
+    @staticmethod
+    def _studio_target_position(config, source_index, track, primary) -> SyncCalibration:
+        """Position actuelle de la cible du studio : calibration de sa source si elle en hérite (calibration
+        mémorisée du plan si elle concorde : confiance, méthode), sinon sa synchro propre ou son décalage."""
+        from core.workflows.hybrid_matrix import plan_sync_of
+
+        if not inherits_source_sync(track, config.sync_subtitles):
+            return effective_track_calibration(config, track, source_index)
+        source = plan_sync_of(config).sources.get(source_index) or SyncCalibration.linear(0)
+        if (source_index == 1 and primary is not None and str(source_index) not in config.sync_calibrations
+                and is_linear(primary) and is_linear(source)
+                and round(primary.segments[0].shift_ms) == round(source.segments[0].shift_ms)):
+            return primary
+        return source
+
+    def _apply_studio_result(self, row, source_index, track, config, result, offset_ms: float = 0.0):
+        """Résultat du studio enregistré dans le plan : édition d'une cible héritière → calibration de sa source ;
+        cible à synchro propre (ou hors miroir) → sa calibration ; mesure faite sur un sous-titre → sous-titres du
+        donneur seuls (cible désignée toujours recalée). ``offset_ms`` : position constante de la référence du
+        master rajoutée (C = R + décalage, jamais depuis le dernier C)."""
+        from core.workflows.hybrid_matrix import store_plan_measurement, store_plan_track_calibration
+
         if self.busy or row not in self.jobs or self.jobs[row][0] is not config:
             return
-        self._store_row_calibration(row, source_index, config, calibration)
+        calibration = shifted(result.calibration, offset_ms)
+        if result.subtitle_measurement:
+            name = (self.matrix_episodes[row].display_name if row < len(self.matrix_episodes)
+                    else config.output.stem)
+            store_plan_measurement(config, source_index, MeasuredSync(calibration, "subtitle", track),
+                                   warn=lambda message: self.log_message.emit("WARN", f"[HYBRID] {name} : {message}"))
+            self._refresh_row_sync(row, config)
+        elif inherits_source_sync(track, config.sync_subtitles):
+            self._store_row_calibration(row, source_index, config, calibration)
+        else:
+            store_plan_track_calibration(config, source_index, track, calibration)
+            self._refresh_row_sync(row, config)
         self.log_message.emit("INFO", translate_text(
             "Synchronisation mise à jour : {source} ({count} segments).",
             source=config.sources[source_index].path.name, count=len(calibration.segments),
         ))
+
+    def _refresh_row_sync(self, row, config) -> None:
+        """Plan modifié sans toucher la calibration de la source affichée (synchro propre de pistes)."""
+        self._completed_jobs.pop(row, None)
+        self._show_row_sync(row, config, self.jobs[row][1])
 
     def _store_row_calibration(self, row, source_index, config, calibration):
         """Synchro d'une source donneuse du plan (pistes, calibrations, ligne affichée)."""

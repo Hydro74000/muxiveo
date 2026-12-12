@@ -13,6 +13,7 @@ from core.workflows.common.sync_rewrite import (
     requested_audio_reencode,
 )
 from core.workflows.remux_models import RemuxConfig, TrackEntry
+from core.workflows.sync_calibration import SyncCalibration
 
 
 FLAG_NAMES = (
@@ -651,6 +652,11 @@ def apply_track_spec(track: TrackEntry, spec: Mapping[str, Any]) -> None:
         track.sync_calibration = dict(spec["sync_calibration"]) if spec["sync_calibration"] else None
     if "sync_rewrite_mode" in spec:
         track.sync_rewrite_mode = normalized_sync_rewrite_mode(str(spec["sync_rewrite_mode"] or ""))
+    if "sync_own" in spec:
+        track.sync_own = str(spec["sync_own"] or "")
+        if track.sync_own and track.sync_calibration is None:
+            # Synchro propre sans calibration (job écrit à la main) : son décalage, jamais celle de la source.
+            track.sync_calibration = SyncCalibration.linear(int(track.time_shift_ms or 0)).to_dict()
 
 
 def _flags_payload(track: TrackEntry) -> dict[str, bool]:
@@ -724,7 +730,13 @@ def remux_config_to_exact_job(
         }
         if track.sync_rewrite_mode:
             payload["sync_rewrite_mode"] = track.sync_rewrite_mode
-        if track.sync_calibration and track.sync_calibration != _inherited_sync(track):
+        if track.sync_own:
+            # Synchro propre marquée : écrite même constante ou égale à celle de la source (jamais héritée
+            # au réimport, la source pouvant bouger ensuite).
+            payload["sync_own"] = track.sync_own
+            payload["sync_calibration"] = (track.sync_calibration if track.sync_calibration is not None else
+                                           SyncCalibration.linear(int(track.time_shift_ms or 0)).to_dict())
+        elif track.sync_calibration and track.sync_calibration != _inherited_sync(track):
             # Synchro propre à la piste (sous-titre hors miroir) : la source n'en porte pas trace.
             payload["sync_calibration"] = track.sync_calibration
         if track.is_video and track.remove_closed_captions is not None:

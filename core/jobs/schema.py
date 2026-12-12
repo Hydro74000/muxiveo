@@ -9,6 +9,7 @@ from core.jobs.constants import (
     FLAG_NAMES,
     MUX_BACKEND_CHOICES,
     SYNC_MODES,
+    SYNC_OWN_VALUES,
     SYNC_REWRITE_MODES,
     SYNC_SUBTITLE_MODES,
     TMDB_IMAGE_URL_PREFIX,
@@ -95,6 +96,11 @@ def _track_edit_schema(flag_properties: dict[str, Any]) -> dict[str, Any]:
             "time_shift_ms": {"type": "integer"},
             "sync_calibration": {"oneOf": [{"$ref": "#/$defs/calibration"}, {"type": "null"}]},
             "sync_rewrite_mode": {"type": "string", "enum": list(SYNC_REWRITE_MODES)},
+            "sync_own": {
+                "type": "string", "enum": list(SYNC_OWN_VALUES),
+                "description": "Synchro propre de la piste : user (mesure, studio, saisie) ou protected "
+                               "(protection automatique) ; jamais remplacée par celle de sa source.",
+            },
             "sync": sync_spec_schema(track_level=True),
         },
     }
@@ -304,6 +310,7 @@ def build_cli_json_schema() -> dict[str, Any]:
                     "time_shift_ms": {"type": "integer"},
                     "sync_calibration": {"oneOf": [{"$ref": "#/$defs/calibration"}, {"type": "null"}]},
                     "sync_rewrite_mode": {"type": "string", "enum": list(SYNC_REWRITE_MODES)},
+                    "sync_own": {"type": "string", "enum": list(SYNC_OWN_VALUES)},
                 },
             },
             "chapters": {

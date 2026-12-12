@@ -9,6 +9,7 @@ import math
 import tempfile
 import threading
 import uuid
+from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -221,6 +222,9 @@ class SyncStudioDialog(QDialog):
     _duration_ready = Signal(float)
     _cadence_resolved = Signal(object, object)
     calibration_changed = Signal(object)
+    #: Même changement que ``calibration_changed``, avec son action (édition ou mesure) et sa portée
+    #: (``core.workflows.sync_ownership.StudioResult``) : le Hybrid Studio en décide l'enregistrement.
+    studio_result = Signal(object)
 
     def __init__(
         self,
@@ -246,6 +250,8 @@ class SyncStudioDialog(QDialog):
         cue_cache: PreparationCache | None = None,
         target_element_count: int | None = None,
         reference_element_count: int | None = None,
+        measurement_transform: Callable[[SyncCalibration], SyncCalibration] | None = None,
+        position_notice: str = "",
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
@@ -263,8 +269,13 @@ class SyncStudioDialog(QDialog):
         `cue_cache` : cache de session du panneau (sonde et répliques lues une fois par fichier).
         `target_element_count` / `reference_element_count` : nombre d'éléments des pistes de sous-titres d'après
         l'inspection (statistiques : lecture par les Cues).
+        `measurement_transform` : conversion appliquée **une fois** au résultat d'une synchro automatique (mesure
+        relative à la référence brute) avant qu'il devienne la calibration du studio (Hybrid en position absolue).
+        `position_notice` : avertissement affiché sous la référence (studio en position absolue).
         """
         super().__init__(parent)
+        self._measurement_transform = measurement_transform
+        self._position_notice = position_notice
         self.quick_validated = bool(quick_validated)
         self.review_ranges_ms: tuple[tuple[float, float], ...] = ()
         self._apply_btn: QPushButton | None = None
@@ -550,7 +561,7 @@ class SyncStudioDialog(QDialog):
         self._push_waveform_calibration()
         if not self._target_ranges_loaded(self._current_start_s):
             self._reload_timer.start()
-        self.calibration_changed.emit(self.current_calibration)
+        self._emit_calibration()
         self._sync_cadence_controls()
 
     def _cadence_settings(self) -> tuple[str, str]:
@@ -617,7 +628,7 @@ class SyncStudioDialog(QDialog):
             cadence_pitch_analysis=resolved.cadence_pitch_analysis, cadence_method_auto=True,
         )
         self._refresh_cadence_info()
-        self.calibration_changed.emit(self.current_calibration)
+        self._emit_calibration()
 
     def _shift_label_text(self) -> str:
         if len(self.current_calibration.segments) <= 1:
@@ -681,6 +692,11 @@ class SyncStudioDialog(QDialog):
         info_lbl.setStyleSheet(f"color: {_C.TEXT_SEC}; font-size: {_font_px(11)}px;")
         info_lbl.setWordWrap(True)
         hc_layout.addWidget(info_lbl)
+        if self._position_notice:
+            notice_lbl = QLabel(self._position_notice)
+            notice_lbl.setStyleSheet(f"color: {_C.WARN}; font-size: {_font_px(11)}px;")
+            notice_lbl.setWordWrap(True)
+            hc_layout.addWidget(notice_lbl)
 
         # Section Cadence & Hauteur tonale (Pitch) ; créée plus tard si une analyse découvre une conversion.
         self._header_layout = hc_layout
@@ -1256,7 +1272,7 @@ class SyncStudioDialog(QDialog):
         self._push_waveform_calibration()
         if not self._target_ranges_loaded(self._current_start_s):
             self._reload_timer.start()
-        self.calibration_changed.emit(self.current_calibration)
+        self._emit_calibration()
 
     def _reset_shifts(self) -> None:
         self._stop_playback()
@@ -1273,7 +1289,7 @@ class SyncStudioDialog(QDialog):
         self.waveform.set_shift(seg.shift_ms)
         self._refresh_segment_controls()
         self._select_segment(self._current_segment_index)
-        self.calibration_changed.emit(self.current_calibration)
+        self._emit_calibration()
         self._clear_section()
 
     def _refresh_segment_controls(self) -> None:
@@ -1417,7 +1433,7 @@ class SyncStudioDialog(QDialog):
             if silence
             else translate_text("Coupe de {length} s ajoutée à {ts}.", length=length, ts=position)
         )
-        self.calibration_changed.emit(self.current_calibration)
+        self._emit_calibration()
 
     def _remove_junction(self, index: int) -> None:
         try:
@@ -1430,7 +1446,7 @@ class SyncStudioDialog(QDialog):
         self._refresh_segment_controls()
         self._select_segment(max(0, index - 1))
         self.listen_status.setText(translate_text("Coupure {idx} supprimée.", idx=index + 1))
-        self.calibration_changed.emit(self.current_calibration)
+        self._emit_calibration()
 
     def _on_cuts_table_menu(self, pos) -> None:
         row = self.cuts_table.rowAt(pos.y())
@@ -1739,6 +1755,9 @@ class SyncStudioDialog(QDialog):
         if negligible:
             cal = replace(cal, segments=(SyncSegment(0, 0.0),), quick_check=False)
         self.quick_validated = bool(getattr(cal, "quick_check", False))
+        if self._measurement_transform is not None:
+            # Mesure relative à la référence brute : convertie une seule fois (position absolue).
+            cal = self._measurement_transform(cal)
         self.current_calibration = cal
         self._sync_cadence_controls()
         first_shift = cal.segments[0].shift_ms
@@ -1768,7 +1787,7 @@ class SyncStudioDialog(QDialog):
                     conf=conf_pct,
                 )
             )
-        self.calibration_changed.emit(self.current_calibration)
+        self._emit_calibration("measurement")
         return True
 
     def _on_auto_sync_review(self, cal: SyncCalibration, ranges_ms) -> None:
@@ -2022,8 +2041,16 @@ class SyncStudioDialog(QDialog):
             cadence_audio_method=new_method,
             cadence_method_auto=self.rb_auto.isChecked(),
         )
-        self.calibration_changed.emit(self.current_calibration)
+        self._emit_calibration()
         self._resolve_cadence_method()
+
+    def _emit_calibration(self, action: str = "manual") -> None:
+        """Calibration changée : ``calibration_changed`` (Conteneur) et ``studio_result`` (action et portée)."""
+        from core.workflows.sync_ownership import StudioResult
+
+        self.calibration_changed.emit(self.current_calibration)
+        scope = "subtitle" if self.target_entry.is_subtitle else "audio"
+        self.studio_result.emit(StudioResult(self.current_calibration, action, scope))
 
     def result_calibration(self) -> tuple[SyncCalibration, int]:
         return self.current_calibration, round(self.current_calibration.segments[0].shift_ms)

@@ -1,0 +1,216 @@
+"""Hybrid Studio : état de synchro du plan (``HybridPlanSync``) et aller-retour du Synchro Studio (lot A3)."""
+
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+from PySide6.QtWidgets import QTableWidgetItem
+
+from core.config import AppConfig
+from core.profiles.selectors import apply_track_spec, remux_config_to_exact_job
+from core.workflows.hybrid_matrix import (
+    MatrixEpisode,
+    plan_sync_of,
+    project_plan_sync,
+    store_plan_calibration,
+    store_plan_measurement,
+    store_plan_track_calibration,
+)
+from core.workflows.remux_mapping import track_sync_payload
+from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment, compose_calibrations
+from core.workflows.sync_ownership import MeasuredSync
+from ui.panels.hybrid_studio import HybridStudio
+from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+
+
+def _wait(app, predicate, timeout_ms: int = 5000) -> None:
+    from PySide6.QtCore import QElapsedTimer
+
+    timer = QElapsedTimer()
+    timer.start()
+    while not predicate() and timer.elapsed() < timeout_ms:
+        app.processEvents()
+
+
+@pytest.fixture
+def panel(qt_app, monkeypatch):
+    monkeypatch.setattr(SyncStudioDialog, "_load_segment_audio_async", lambda *_a: None)
+    studio = HybridStudio(AppConfig())
+    yield studio
+    studio.close()
+    _wait(qt_app, lambda: studio._shutdown.done.is_set())
+    qt_app.processEvents()
+
+
+def _own(track: TrackEntry, calibration: SyncCalibration) -> TrackEntry:
+    track.sync_own, track.sync_calibration = "user", calibration.to_dict()
+    track.time_shift_ms = round(calibration.segments[0].shift_ms)
+    return track
+
+
+def _config(tmp_path, *, mode="container", sync_subtitles="mirror", master_position=None, donor_shift=0,
+            donor_calibration=None) -> RemuxConfig:
+    master_audio = TrackEntry(0, "audio", "EAC3", "5.1", "eng", "VO", file_id="src0")
+    master_sub = TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "Réf.", file_id="src0", orig_codec="subrip")
+    if master_position is not None:
+        _own(master_audio, master_position)
+        _own(master_sub, master_position)
+    donor = [
+        TrackEntry(0, "audio", "EAC3", "5.1", "fra", "VF", file_id="src1"),
+        TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "Complets", file_id="src1", orig_codec="subrip"),
+        TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+    ]
+    sources = [SourceInput(tmp_path / "master.mkv", 0, [master_audio, master_sub]),
+               SourceInput(tmp_path / "donor.mkv", 1, donor)]
+    config = RemuxConfig(sources, tmp_path / "output.mkv", [(0, 0), (1, 0), (1, 1), (1, 2)], sync_mode=mode,
+                         sync_subtitles=sync_subtitles, crossfade_ms=0)
+    if donor_calibration is not None:
+        store_plan_calibration(config, 1, donor_calibration)
+    elif donor_shift:
+        store_plan_calibration(config, 1, SyncCalibration.linear(donor_shift))
+    return config
+
+
+def _open(panel, config, *, target_type="audio", reference_type="audio"):
+    panel.jobs[0] = (config, None)
+    panel.matrix_episodes = [MatrixEpisode()]
+    panel.table.setRowCount(1)
+    panel.table.setItem(0, 3, QTableWidgetItem("Prêt"))
+    panel.table.selectRow(0)
+    target = next(i for i in range(panel.sync_target.count())
+                  if panel.sync_target.itemData(i)[1].track_type == target_type
+                  and panel.sync_target.itemData(i)[1].orig_codec != "hdmv_pgs_subtitle")
+    panel.sync_target.setCurrentIndex(target)
+    reference = next(i for i in range(panel.sync_reference.count())
+                     if panel.sync_reference.itemData(i).track_type == reference_type)
+    panel.sync_reference.setCurrentIndex(reference)
+    panel._show_sync_editor()
+    return panel._sync_editor
+
+
+def _donor_position(config, index):
+    track = config.sources[1].tracks[index]
+    payload = track_sync_payload(config, track, 1)
+    return (SyncCalibration.from_dict(payload).for_track(track.track_type) if payload is not None
+            else SyncCalibration.linear(track.time_shift_ms))
+
+
+def test_linear_master_position_round_trip_is_exact(panel, tmp_path):
+    config = _config(tmp_path, master_position=SyncCalibration.linear(500), donor_shift=800)
+    editor = _open(panel, config)
+    assert editor.spin_shift.value() == 300  # R = C − décalage de la référence, calculé une fois
+    editor.spin_shift.setValue(350)
+    assert config.sources[1].tracks[0].time_shift_ms == 850
+    editor.spin_shift.setValue(300)  # deux éditions successives : C = R + décalage, jamais depuis le dernier C
+    assert config.sources[1].tracks[0].time_shift_ms == 800
+    assert config.sources[1].tracks[0].sync_own == ""  # héritière : calibration de sa source
+
+
+def test_non_linear_master_opens_in_absolute_position(panel, tmp_path):
+    master = SyncCalibration((SyncSegment(0, -5000), SyncSegment(10_000, 5000)))
+    config = _config(tmp_path, mode="physical", master_position=master, donor_shift=800)
+    editor = _open(panel, config)
+    assert editor.spin_shift.value() == 800  # R = C, axe de sortie
+    assert editor._position_notice
+    editor.spin_shift.setValue(900)
+    stored = SyncCalibration.from_dict(config.sync_calibrations["1"])
+    assert stored.segments == (SyncSegment(0, 900),)  # décalage seul, aucune coupe induite
+
+
+def test_measurement_relative_to_raw_master_is_converted_once_in_absolute_mode(panel, tmp_path):
+    """Master insérant un silence de 5 s à 10 s, pistes identiques : la mesure (0 ms, relative à la référence
+    brute) devient la position du master ; la cible se tait pendant le silence ; l'audio du donneur ne bouge pas."""
+    master = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 5000)))
+    config = _config(tmp_path, mode="physical", master_position=master, donor_shift=120)
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    editor._on_auto_sub_sync_ready(SyncCalibration.linear(0))
+    target = config.sources[1].tracks[1]
+    expected = compose_calibrations(SyncCalibration.linear(0), master).for_track("subtitle")
+    assert target.sync_own == "user" and SyncCalibration.from_dict(target.sync_calibration).segments == expected.segments
+    assert SyncCalibration.from_dict(config.sync_calibrations["1"]).segments == (SyncSegment(0, 120),)
+    # Image : coupes non recalables → position conservée et protégée.
+    assert config.sources[1].tracks[2].sync_own == "protected"
+    assert _donor_position(config, 2).segments == (SyncSegment(0, 120),)
+    # Édition manuelle suivante : sur la position absolue (déjà convertie), sans recomposition.
+    editor.spin_shift.setValue(50)
+    assert SyncCalibration.from_dict(target.sync_calibration).segments[0].shift_ms == 50
+
+
+def test_subtitle_measurement_in_studio_moves_subtitles_only(panel, tmp_path):
+    config = _config(tmp_path, donor_shift=250)
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    editor._on_auto_sub_sync_ready(SyncCalibration.linear(-400))
+    tracks = config.sources[1].tracks
+    assert tracks[0].time_shift_ms == 250 and tracks[0].sync_own == ""  # audio en miroir : inchangé
+    assert tracks[1].sync_own == "user" and tracks[1].time_shift_ms == -400
+    assert tracks[2].sync_own == "user" and tracks[2].sync_rewrite_mode == "offset" and tracks[2].time_shift_ms == -400
+
+
+@pytest.mark.parametrize("sync_subtitles", ["mirror", "none"])
+def test_manual_edit_of_subtitle_target(panel, tmp_path, sync_subtitles):
+    config = _config(tmp_path, sync_subtitles=sync_subtitles, donor_shift=250)
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    editor.spin_shift.setValue(600)
+    audio, srt = config.sources[1].tracks[:2]
+    if sync_subtitles == "mirror":
+        # Cible héritière : calibration de sa source (comportement actuel).
+        assert audio.time_shift_ms == 600 and srt.time_shift_ms == 600 and srt.sync_own == ""
+    else:
+        # Hors miroir : synchro propre du sous-titre, l'audio garde sa position.
+        assert audio.time_shift_ms == 250 and srt.sync_own == "user" and srt.time_shift_ms == 600
+
+
+def test_own_track_at_zero_survives_donor_edits_and_pitch_resolution(tmp_path):
+    config = _config(tmp_path, mode="physical", donor_shift=300)
+    srt = config.sources[1].tracks[1]
+    store_plan_track_calibration(config, 1, srt, SyncCalibration.linear(0))
+    edited = SyncCalibration((SyncSegment(0, 300), SyncSegment(60_000, 900)), cadence_audio_method="auto")
+    store_plan_calibration(config, 1, edited)
+    resolved = edited.__class__(edited.segments, cadence_audio_method="asetrate")
+    store_plan_calibration(config, 1, resolved)  # méthode tranchée (resolve_plan_cadence_methods)
+    assert srt.sync_own == "user" and SyncCalibration.from_dict(srt.sync_calibration) == SyncCalibration.linear(0)
+    assert track_sync_payload(config, srt, 1) == SyncCalibration.linear(0).to_dict()
+    assert config.sync_calibrations["1"] == resolved.to_dict()
+
+
+def test_own_zero_exported_reimported_then_source_moved(tmp_path):
+    config = _config(tmp_path)
+    store_plan_track_calibration(config, 1, config.sources[1].tracks[1], SyncCalibration.linear(0))
+    job = remux_config_to_exact_job(config, identity_selectors=True)
+    payload = next(item for item in job["tracks"] if item["selector"] == {"source": 1, "type": "subtitle", "id": 1})
+    assert payload["sync_own"] == "user" and payload["sync_calibration"] == SyncCalibration.linear(0).to_dict()
+    fresh = _config(tmp_path)
+    apply_track_spec(fresh.sources[1].tracks[1], json.loads(json.dumps(payload)))
+    store_plan_calibration(fresh, 1, SyncCalibration.linear(700))
+    assert fresh.sources[1].tracks[1].time_shift_ms == 0 and fresh.sources[1].tracks[0].time_shift_ms == 700
+
+
+def test_mirror_subtitle_keeps_full_source_calibration_with_pitch(tmp_path):
+    pitched = SyncCalibration((SyncSegment(0, 100), SyncSegment(30_000, 400)), cadence_pitch_factor=1.04)
+    config = _config(tmp_path, mode="physical", donor_calibration=pitched)
+    srt = config.sources[1].tracks[1]
+    # Calibration de source complète gardée (recomposition) ; projection sur la piste à la lecture.
+    assert srt.sync_calibration == pitched.to_dict() and srt.sync_own == ""
+    assert _donor_position(config, 1) == pitched.for_track("subtitle")
+
+
+def test_plan_sync_projection_is_a_fixed_point_and_keeps_two_donors(tmp_path):
+    config = _config(tmp_path, mode="physical", donor_shift=300)
+    donor2 = [TrackEntry(0, "audio", "EAC3", "5.1", "fra", "VF2", file_id="src2")]
+    config.sources.append(SourceInput(tmp_path / "donor2.mkv", 2, donor2))
+    store_plan_calibration(config, 2, SyncCalibration((SyncSegment(0, 25), SyncSegment(400_000, 250))))
+    store_plan_track_calibration(config, 1, config.sources[1].tracks[1], SyncCalibration.linear(0))
+    before = copy.deepcopy(config)
+    project_plan_sync(config, plan_sync_of(config))
+    assert config == before
+    assert SyncCalibration.from_dict(config.sync_calibrations["1"]) == SyncCalibration.linear(300)
+
+
+def test_store_plan_measurement_on_audio_is_source_calibration(tmp_path):
+    config = _config(tmp_path)
+    store_plan_measurement(config, 1, MeasuredSync(SyncCalibration.linear(-90), "audio", config.sources[1].tracks[0]))
+    assert [track.time_shift_ms for track in config.sources[1].tracks] == [-90, -90, -90]
+    assert all(not track.sync_own for track in config.sources[1].tracks)

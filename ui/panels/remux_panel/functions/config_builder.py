@@ -24,6 +24,8 @@ def current_config(panel: "RemuxPanel", *, output_fallback: str = "") -> RemuxCo
     all_tracks = panel._track_table.current_tracks()
     if not all_tracks:
         return None
+    # Seul champ dérivé écrit : marqueur de synchro propre, reflet de l'état du panneau.
+    panel._reflect_own_sync_markers(all_tracks)
 
     id_to_index = {sf.id: i for i, sf in enumerate(panel._source_files)}
 

@@ -20,6 +20,7 @@ from core.media_info_fetcher import (
 from core.version import APP_CONFIG_DIR_NAME, APP_ENV_PREFIX
 from core.workflows.preparation_cache import PreparationContext
 from core.workflows.sync_calibration import SyncCalibration, effective_calibration
+from core.workflows.sync_ownership import MeasuredSync, apply_subtitle_measurement, inherits_source_sync
 from core.workflows.remux_models import (
     RemuxConfig, SourceInput, TrackEntry, clone_track_entry, normalize_mux_backend,
 )
@@ -455,8 +456,36 @@ def apply_donor_calibration(
     calibrations.pop(key, None)
     if len(sources) > source_index:
         for track in sources[source_index].tracks:
-            if track.track_type == "audio" or (track.track_type == "subtitle" and sync_subtitles == "mirror"):
+            if inherits_source_sync(track, sync_subtitles):  # synchro propre marquée : jamais déplacée
                 track.time_shift_ms = round(calibration.segments[0].shift_ms)
+    return sync_mode, calibrations
+
+
+def apply_measured_sync(
+    measured: MeasuredSync,
+    *,
+    sync_mode: str,
+    sources: list[SourceInput],
+    sync_subtitles: str,
+    sync_calibrations: Mapping[str, Any] | None = None,
+    source_index: int = 1,
+    warn: Callable[[str], None] = lambda _message: None,
+) -> tuple[str, dict[str, Any]]:
+    """Mesure appliquée selon sa nature (jobs, profils, Hybrid par paires) : mesurée sur l'audio, synchro de la
+    source (``apply_donor_calibration``) ; mesurée sur un sous-titre, synchro propre des sous-titres de la source
+    seuls (``apply_subtitle_measurement`` : l'audio ne bouge pas, mode du job inchangé)."""
+    if not measured.on_subtitle:
+        return apply_donor_calibration(measured.calibration, sync_mode=sync_mode, sources=sources,
+                                       sync_subtitles=sync_subtitles, sync_calibrations=sync_calibrations,
+                                       source_index=source_index)
+    calibrations = dict(sync_calibrations or {})
+    if len(sources) > source_index:
+        source = sources[source_index]
+        inherited = calibrations.get(str(source_index))
+        apply_subtitle_measurement(
+            measured, source.tracks, warn=warn, source_name=source.path.name,
+            inherited=lambda track: inherited if inherits_source_sync(track, sync_subtitles) else None,
+        )
     return sync_mode, calibrations
 
 
@@ -537,6 +566,7 @@ def build_remux_config(
     if 1 in source_syncs and calib_file:
         raise JobError("--calibration et sources[1].sync (ou --auto-sync-all) s'excluent.", EXIT_ARGS)
     calib = None
+    measured: MeasuredSync | None = None
     if 1 in source_syncs:
         pass  # source 1 : lien de synchro du job (ci-dessous)
     elif calib_file and not job.get("sync_calibrations"):
@@ -544,7 +574,7 @@ def build_remux_config(
         calib = SyncCalibration.from_dict(json.loads(Path(calib_file).expanduser().read_text(encoding="utf-8-sig")))
     elif (job.get("auto_sync") or getattr(options, "auto_sync", False)) and not job.get("sync_calibrations") and len(sources) >= 2:
         from core.jobs.dynamic_sync import perform_dynamic_sync
-        calib = perform_dynamic_sync(sources, tracks, config, options, logger, **context.cancel_kwargs())
+        measured = perform_dynamic_sync(sources, tracks, config, options, logger, **context.cancel_kwargs())
     elif job.get("sync_calibrations") and job.get("sync_mode", "container") == "container":
         calib_payload = job["sync_calibrations"].get("1")
         calib = SyncCalibration.from_dict(calib_payload) if calib_payload else None
@@ -557,8 +587,21 @@ def build_remux_config(
             calib, sync_mode=job.get("sync_mode", "container"), sources=sources,
             sync_subtitles=job.get("sync_subtitles", "mirror"), sync_calibrations=job.get("sync_calibrations"),
         )
+    if measured is not None:
+        job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+            measured, sync_mode=job.get("sync_mode", "container"), sources=sources,
+            sync_subtitles=job.get("sync_subtitles", "mirror"), sync_calibrations=job.get("sync_calibrations"),
+            warn=lambda message: logger.emit("warning", message),
+        )
 
-    def apply_source_sync(calibration: SyncCalibration, source_index: int) -> None:
+    def apply_source_sync(calibration: SyncCalibration | MeasuredSync, source_index: int) -> None:
+        if isinstance(calibration, MeasuredSync):
+            job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+                calibration, sync_mode=job.get("sync_mode", "container"), sources=sources,
+                sync_subtitles=job.get("sync_subtitles", "mirror"), sync_calibrations=job.get("sync_calibrations"),
+                source_index=source_index, warn=lambda message: logger.emit("warning", message),
+            )
+            return
         job["sync_mode"], job["sync_calibrations"] = apply_donor_calibration(
             calibration, sync_mode=job.get("sync_mode", "container"), sources=sources,
             sync_subtitles=job.get("sync_subtitles", "mirror"), sync_calibrations=job.get("sync_calibrations"),

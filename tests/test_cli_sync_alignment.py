@@ -13,6 +13,7 @@ from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from cli.commands import cmd_preview
 from cli.constants import EXIT_OK
 from cli.errors import CliError
+from core.workflows.sync_ownership import MeasuredSync
 from cli.hybrid import cmd_sync_scan, detect_stream_kind, perform_dynamic_sync, prepare_pair, HybridPair
 from cli.logging import Logger
 from cli.options import CommonOptions
@@ -268,8 +269,10 @@ def test_prepare_pair_with_subtitle_only_donor_physical_mode(tmp_path, monkeypat
 
     assert calibration == mock_calib
     assert result.sync_mode == "physical"
-    assert "1" in result.sync_calibrations
-    assert result.sync_calibrations["1"] == mock_calib.to_dict()
+    # Mesure faite sur un sous-titre : synchro propre du sous-titre, la source (audio) ne bouge pas.
+    assert "1" not in result.sync_calibrations
+    assert tgt_sub.sync_own == "user"
+    assert tgt_sub.sync_calibration == mock_calib.for_track("subtitle").to_dict()
 
 
 # =============================================================================
@@ -467,9 +470,9 @@ def test_profile_dynamic_sync_reanalyzes_for_each_different_source_pair(tmp_path
     def mock_perform_dynamic_sync(sources, tracks, config, options, logger):
         scan_calls.append([s.path.name for s in sources])
         if "pair1_ref.mkv" in sources[0].path.name:
-            return calib_pair1
+            return MeasuredSync(calib_pair1, "audio")
         elif "pair2_ref.mkv" in sources[0].path.name:
-            return calib_pair2
+            return MeasuredSync(calib_pair2, "audio")
         return None
 
     monkeypatch.setattr("core.jobs.dynamic_sync.perform_dynamic_sync", mock_perform_dynamic_sync)
@@ -577,10 +580,10 @@ def test_perform_dynamic_sync_audio_vs_subtitles(tmp_path, monkeypatch):
 
     logger = Logger(fmt="text")
     options = CommonOptions(auto_sync=True)
-    calib = perform_dynamic_sync([src0, src1], [ref_audio, tgt_sub], AppConfig(), options, logger)
+    measured = perform_dynamic_sync([src0, src1], [ref_audio, tgt_sub], AppConfig(), options, logger)
 
-    assert calib == mock_calib
-    assert calib is not None and calib.segments[0].shift_ms == -800.0
+    assert measured is not None and measured.calibration == mock_calib
+    assert measured.kind == "subtitle" and measured.measured_track is tgt_sub
 
 
 def test_build_remux_config_auto_sync_flag_runs_dynamic_sync(tmp_path, monkeypatch):
@@ -591,7 +594,7 @@ def test_build_remux_config_auto_sync_flag_runs_dynamic_sync(tmp_path, monkeypat
     mock_calib = SyncCalibration.linear(150.0)
     monkeypatch.setattr(
         "core.jobs.dynamic_sync.perform_dynamic_sync",
-        lambda sources, tracks, config, options, logger: mock_calib,
+        lambda sources, tracks, config, options, logger: MeasuredSync(mock_calib, "audio"),
     )
 
     # 1. En mode container : décalage direct sur la piste donneuse
@@ -803,7 +806,7 @@ def test_perform_dynamic_sync_cadence_detection(tmp_path):
         assert captured_kwargs["cadence_mismatch"] is not None
         assert captured_kwargs["cadence_mismatch"].speed_ratio == "24000/25025"
         assert captured_kwargs["cadence_audio_method"] == "atempo"
-        assert calib.cadence_mismatch is not None
+        assert calib.kind == "audio" and calib.calibration.cadence_mismatch is not None
     finally:
         core.jobs.dynamic_sync.AudioSyncScanner = orig_scanner
 

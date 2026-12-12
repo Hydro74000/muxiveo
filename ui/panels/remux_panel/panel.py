@@ -1019,6 +1019,7 @@ class RemuxPanel(QWidget):
             for track in all_tracks
             if track.enabled and track.file_id in id_to_index
         ]
+        self._reflect_own_sync_markers(all_tracks)
         return RemuxConfig(
             sources=sources,
             output=Path("profile-preview.mkv"),
@@ -1284,6 +1285,18 @@ class RemuxPanel(QWidget):
             return False
         return self._track_type_inherits_source_sync(entry)
 
+    def _reflect_own_sync_markers(self, tracks: list[TrackEntry]) -> None:
+        """Marqueur ``sync_own`` des pistes tenu à jour d'après l'état du panneau (synchros propres) : écrit dans
+        le job exact et la session ; provenance existante (``protected``) conservée."""
+        for entry in tracks:
+            if entry.track_type not in ("audio", "subtitle"):
+                entry.sync_own = ""
+            elif entry.entry_id in self._own_sync_entry_ids or (
+                    not self._track_type_inherits_source_sync(entry) and entry.sync_calibration is not None):
+                entry.sync_own = entry.sync_own or "user"
+            else:
+                entry.sync_own = ""
+
     def _track_type_inherits_source_sync(self, entry: TrackEntry) -> bool:
         return entry.is_audio or (entry.is_subtitle and self._workflow_options.get("sync_subtitles", "mirror") == "mirror")
 
@@ -1292,6 +1305,10 @@ class RemuxPanel(QWidget):
         prioritaire à l'exécution ; elle est conservée au lieu d'être remplacée par celle de la source."""
         calibrations = self._workflow_options.get("sync_calibrations", {})
         for entry in tracks:
+            if entry.sync_own and self._track_type_inherits_source_sync(entry):
+                # Synchro propre marquée (job exact, session) : propre même égale à celle de sa source.
+                self._own_sync_entry_ids.add(entry.entry_id)
+                continue
             if entry.sync_calibration is None or not self._track_type_inherits_source_sync(entry):
                 continue
             source_idx = self._source_index_for_file_id(entry.file_id)

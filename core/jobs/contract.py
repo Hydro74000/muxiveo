@@ -10,6 +10,7 @@ from core.jobs.constants import (
     FLAG_NAMES,
     MUX_BACKEND_CHOICES,
     SYNC_MODES,
+    SYNC_OWN_VALUES,
     SYNC_REWRITE_MODES,
     SYNC_SUBTITLE_MODES,
     TMDB_KINDS,
@@ -144,6 +145,8 @@ def _validate_track_sync_fields(errors: list[str], path: str, value: dict[str, A
             errors.append(f"{path}.sync_calibration: {exc}")
     if "sync_rewrite_mode" in value and value["sync_rewrite_mode"] not in SYNC_REWRITE_MODES:
         errors.append(f"{path}.sync_rewrite_mode: attendu {SYNC_REWRITE_MODES}")
+    if "sync_own" in value and value["sync_own"] not in SYNC_OWN_VALUES:
+        errors.append(f"{path}.sync_own: attendu {SYNC_OWN_VALUES}")
 
 
 def _validate_selector(errors: list[str], path: str, value: Any) -> None:

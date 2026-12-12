@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
@@ -21,6 +21,13 @@ from core.lang_tags import Rfc5646LanguageTags, language_key
 from core.workflows.preparation_cache import PreparationCache, PreparationContext
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration
+from core.workflows.sync_ownership import (
+    SYNC_OWN_USER,
+    MeasuredSync,
+    apply_subtitle_measurement,
+    inherits_source_sync,
+    own_track_payload,
+)
 
 if TYPE_CHECKING:
     from core.media_info_fetcher import MediaDetails
@@ -823,23 +830,100 @@ def resolve_plan_cadence_methods(config: RemuxConfig, ffmpeg_bin, ffprobe_bin, c
     return resolved
 
 
+@dataclass
+class HybridPlanSync:
+    """État de synchro d'un plan Hybrid (hors ``RemuxConfig``) : calibrations **de source** (donneurs) et synchros
+    **propres** de pistes (identité ``(source, entry_id)`` → calibration, provenance), 0 ms comprise. Le plan est
+    toujours reconstruit depuis cet état (``project_plan_sync``), jamais édité pas à pas."""
+
+    mode: str
+    sources: dict[int, SyncCalibration] = field(default_factory=dict)
+    tracks: dict[tuple[int, str], tuple[SyncCalibration, str]] = field(default_factory=dict)
+
+
+def plan_sync_of(config: RemuxConfig) -> HybridPlanSync:
+    """État de synchro lu dans un plan : calibration de chaque source (mode physique : la sienne ; conteneur :
+    décalage de ses pistes héritières), synchros propres marquées (``sync_own``)."""
+    plan = HybridPlanSync(config.sync_mode)
+    for index, source in enumerate(config.sources):
+        payload = config.sync_calibrations.get(str(index))
+        if payload is not None:
+            try:
+                plan.sources[index] = SyncCalibration.from_dict(payload)
+            except ValueError:
+                pass
+        for track in source.tracks:
+            if track.sync_own:
+                calibration = (SyncCalibration.from_dict(track.sync_calibration) if track.sync_calibration is not None
+                               else SyncCalibration.linear(int(track.time_shift_ms or 0)))
+                plan.tracks[(index, track.entry_id)] = (calibration, track.sync_own)
+            elif index not in plan.sources and inherits_source_sync(track, config.sync_subtitles) \
+                    and track.time_shift_ms:
+                plan.sources[index] = SyncCalibration.linear(int(track.time_shift_ms))
+    return plan
+
+
+def project_plan_sync(config: RemuxConfig, plan: HybridPlanSync) -> None:
+    """Reconstruit tous les champs de synchro du plan depuis ``plan`` : pistes héritières d'abord (calibration
+    de leur source), synchros propres ensuite ; coupures, cadence ou hauteur d'une source imposent la
+    réécriture physique."""
+    mode = plan.mode
+    if any(calibration.changes_timeline or calibration.converts_audio for calibration in plan.sources.values()):
+        mode = "physical"
+    config.sync_mode = mode
+    physical = mode == "physical"
+    config.sync_calibrations = ({str(index): calibration.to_dict() for index, calibration in plan.sources.items()}
+                                if physical else {})
+    for index, source in enumerate(config.sources):
+        calibration = plan.sources.get(index)
+        for track in source.tracks:
+            own = plan.tracks.get((index, track.entry_id))
+            if own is not None:
+                own_track_payload(track, own[0], own[1])
+                continue
+            track.sync_own = ""
+            if not inherits_source_sync(track, config.sync_subtitles):
+                continue
+            if physical and calibration is not None:
+                # Calibration complète de la source (hauteur comprise) : projetée sur la piste à la lecture.
+                track.time_shift_ms, track.sync_calibration = 0, calibration.to_dict()
+            else:
+                track.sync_calibration = None
+                track.time_shift_ms = round(calibration.segments[0].shift_ms) if calibration is not None else 0
+
+
 def store_plan_calibration(config: RemuxConfig, source_index: int, calibration: SyncCalibration) -> None:
     """Synchro d'une source donneuse du plan : réécriture physique (calibration de la source et de ses pistes)
-    ou décalage conteneur de ses pistes audio (et sous-titres en miroir)."""
-    # Coupures, conversion de cadence ou de hauteur : seule la réécriture physique les applique.
-    if calibration.changes_timeline or calibration.converts_audio:
-        config.sync_mode = "physical"
-    offset = round(calibration.segments[0].shift_ms)
-    payload = calibration.to_dict()
-    physical = config.sync_mode == "physical"
-    if physical:
-        config.sync_calibrations[str(source_index)] = payload
-    else:
-        config.sync_calibrations.pop(str(source_index), None)
-    for track in config.sources[source_index].tracks:
-        if track.is_audio or (track.is_subtitle and config.sync_subtitles == "mirror"):
-            track.time_shift_ms = 0 if physical else offset
-            track.sync_calibration = payload if physical else None
+    ou décalage conteneur de ses pistes audio (et sous-titres en miroir) ; synchros propres conservées."""
+    plan = plan_sync_of(config)
+    plan.sources[source_index] = calibration
+    project_plan_sync(config, plan)
+
+
+def store_plan_track_calibration(config: RemuxConfig, source_index: int, track: TrackEntry,
+                                 calibration: SyncCalibration, provenance: str = SYNC_OWN_USER) -> None:
+    """Synchro propre d'une piste du plan (studio, mesure) : sa source et les autres pistes ne bougent pas."""
+    plan = plan_sync_of(config)
+    plan.tracks[(source_index, track.entry_id)] = (calibration.for_track(track.track_type), provenance)
+    project_plan_sync(config, plan)
+
+
+def store_plan_measurement(config: RemuxConfig, source_index: int, measured: MeasuredSync,
+                           warn: Callable[[str], None] = lambda _message: None) -> None:
+    """Mesure appliquée au plan selon sa nature : audio → calibration de la source ; sous-titre → synchros propres
+    des sous-titres de la source (``apply_subtitle_measurement``), audio inchangé."""
+    if not measured.on_subtitle:
+        store_plan_calibration(config, source_index, measured.calibration)
+        return
+    plan = plan_sync_of(config)
+    source = config.sources[source_index]
+    inherited = plan.sources.get(source_index)
+    apply_subtitle_measurement(
+        measured, source.tracks, warn=warn, source_name=source.path.name,
+        inherited=lambda track: (inherited.to_dict() if inherited is not None
+                                 and inherits_source_sync(track, config.sync_subtitles) else None),
+    )
+    project_plan_sync(config, plan_sync_of(config))
 
 
 def _language_key(language: str | None) -> str:
@@ -1105,8 +1189,11 @@ def prepare_matrix_episode(
     sub_scanner = SubtitleSyncScanner(ffmpeg_bin, ffprobe_bin, cancel_event=cancel_event) if calibrate and recipe.sync_strategy == "auto" else None
 
     unavailable: list[tuple[int, str]] = []
+    # Mesures faites sur un sous-titre : appliquées aux seuls sous-titres du donneur, après le choix du mode.
+    subtitle_measurements: list[tuple[int, MeasuredSync]] = []
     for donor_idx, donor_source in enumerate(remux_config.sources[1:], start=1):
         donor_calib: SyncCalibration | None = None
+        measured_on_subtitle = False
         # Détection de cadence A (métadonnées vidéo entre master et donneur)
         cadence_mismatch = None
         cadence_auto_apply = getattr(recipe, "cadence_auto_apply", True)
@@ -1190,6 +1277,7 @@ def prepare_matrix_episode(
                 )
         elif target_sub and sub_scanner is not None:
             logger.emit("info", f"[{episode.display_name}] Synchronisation sous-titre donneur #{donor_idx}…")
+            measured_on_subtitle = True
             with context.measure("synchro"):
                 if ref_sub:
                     donor_calib = sub_scanner.scan(
@@ -1211,6 +1299,9 @@ def prepare_matrix_episode(
         if donor_calib:
             if primary_calibration is None:
                 primary_calibration = donor_calib
+            if measured_on_subtitle and target_sub is not None:
+                subtitle_measurements.append((donor_idx, MeasuredSync(donor_calib, "subtitle", target_sub)))
+                continue
             if recipe.sync_strategy == "auto" or donor_calib.cadence_mismatch is not None or donor_calib.converts_audio:
                 calibrations[str(donor_idx)] = donor_calib
                 # Cadence ou hauteur (synchro chaînée importée) : seule la réécriture les conserve.
@@ -1232,8 +1323,13 @@ def prepare_matrix_episode(
             if len(calibration.segments) != 1:
                 raise ValueError("Le mode container ne prend pas en charge les coupures multi-segments.")
             for track in remux_config.sources[int(source_index)].tracks:
-                if track.enabled and (track.is_audio or (track.is_subtitle and recipe.sync_subtitles == "mirror")):
+                if track.enabled and inherits_source_sync(track, recipe.sync_subtitles):
                     track.time_shift_ms = round(calibration.segments[0].shift_ms)
+    for measured_index, measured in subtitle_measurements:
+        store_plan_measurement(
+            remux_config, measured_index, measured,
+            warn=lambda message: logger.emit("warning", f"[{episode.display_name}] {message}"),
+        )
 
     # 3. Établir l'ordre des pistes harmonisé
     final_order: list[tuple[int, int, str]] = []

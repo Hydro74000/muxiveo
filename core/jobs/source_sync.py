@@ -25,6 +25,7 @@ from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accep
 from core.workflows.remux_models import SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, projected_calibration
 from core.workflows.sync_links import SyncLink, SyncLoopError, dependency_order, is_negligible, measure_track
+from core.workflows.sync_ownership import MeasuredSync, own_track_payload
 
 SYNC_MODES = ("auto", "quick", "deep")
 SYNC_KINDS = ("auto", "audio", "subtitle")
@@ -178,13 +179,14 @@ def _given_calibration(spec: Mapping[str, Any]) -> SyncCalibration | None:
 
 def _relative(spec: Mapping[str, Any], reference: SourceInput, reference_track: TrackEntry, target: SourceInput,
               target_track: TrackEntry, *, config: Any, options: Any, logger: Any,
-              cancel_event: threading.Event | None = None) -> SyncCalibration | None:
+              cancel_event: threading.Event | None = None) -> tuple[SyncCalibration | None, bool]:
+    """Calibration relative à la référence et sa provenance (vrai = mesurée, faux = fournie)."""
     given = _given_calibration(spec)
     if given is not None:
-        return given
+        return given, False
     return measure_pair(reference, reference_track, target, target_track, kind=str(spec.get("type") or "auto"),
                         mode=str(spec.get("mode") or "auto"), config=config, options=options, logger=logger,
-                        cancel_event=cancel_event)
+                        cancel_event=cancel_event), True
 
 
 def sync_specs(job: Mapping[str, Any], *, auto_sync_all: bool = False) -> dict[int, dict[str, Any]]:
@@ -207,6 +209,8 @@ def _track_position(track: TrackEntry, source_index: int, job: Mapping[str, Any]
     own = projected_calibration(track.sync_calibration, track.track_type)
     if own is not None:
         return own
+    if track.sync_own:
+        return SyncCalibration.linear(int(track.time_shift_ms or 0))
     inherited = None
     if track.is_audio or (track.is_subtitle and job.get("sync_subtitles", "mirror") == "mirror"):
         inherited = projected_calibration((job.get("sync_calibrations") or {}).get(str(source_index)), track.track_type)
@@ -287,8 +291,10 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     """Résout les synchros des sources et des pistes dans l'ordre de leurs dépendances.
 
     Source : ``apply(calibration, source_index)`` (``apply_donor_calibration`` : toute la source, met à jour
-    ``job["sync_mode"]`` / ``job["sync_calibrations"]``). Piste : calibration propre, prioritaire à l'exécution.
-    Chaque synchro suit la position de sa piste de référence dans la sortie, déjà résolue.
+    ``job["sync_mode"]`` / ``job["sync_calibrations"]``) ; source **mesurée sur un sous-titre** :
+    ``apply(MeasuredSync, source_index)`` (``apply_measured_sync`` : sous-titres de la source seuls). Piste :
+    synchro propre marquée, prioritaire à l'exécution. Chaque synchro suit la position de sa piste de référence
+    dans la sortie, déjà résolue.
     """
     nodes = _sync_nodes(sources, source_specs, track_pairs)
     linked_sources = {node.target_index for node in nodes.values() if node.track is None}
@@ -303,8 +309,8 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                 target_track = measure_track(target_track, node.reference_track, target.tracks)
         else:
             target_track = node.track
-        relative = _relative(node.spec, reference, node.reference_track, target, target_track, config=config,
-                             options=options, logger=logger, cancel_event=cancel_event)
+        relative, measured = _relative(node.spec, reference, node.reference_track, target, target_track,
+                                       config=config, options=options, logger=logger, cancel_event=cancel_event)
         if relative is None:
             what = f"piste #{target_track.mkv_tid}" if node.track is not None else "source"
             logger.emit("warning", f"{node.context} : aucune mesure exploitable, {what} de {target.path.name} "
@@ -316,20 +322,24 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                                 f"synchronisée : {target.path.name} suit sa position dans la sortie.")
         calibration = compose_calibrations(relative, position)
         if node.track is not None:
-            calibration = calibration.for_track(node.track.track_type)
-            # Synchro propre : calibration de la piste (prioritaire à l'exécution), même constante.
-            node.track.sync_calibration = calibration.to_dict()
-            node.track.time_shift_ms = round(calibration.segments[0].shift_ms)
+            # Synchro propre marquée : calibration de la piste (prioritaire à l'exécution), même constante.
+            own_track_payload(node.track, calibration)
             note = (" (sa source est aussi synchronisée : la piste garde sa synchro propre)"
                     if node.target_index in linked_sources else "")
             logger.emit("info", f"Synchro propre de la piste #{node.track.mkv_tid} de {target.path.name} : "
                                 f"{node.track.time_shift_ms:+d} ms{note}.")
             continue
+        on_subtitle = measured and target_track.is_subtitle
         if is_negligible(calibration):
             logger.emit("info", f"Synchro de {target.path.name} : décalage {round(calibration.segments[0].shift_ms):+d} "
                                 "ms négligeable, non appliqué.")
-            apply(SyncCalibration.linear(0), node.target_index)  # le bloc `sync` définit la synchro de la source
-            continue
-        logger.emit("info", f"Synchro de {target.path.name} : {round(calibration.segments[0].shift_ms):+d} ms "
-                            f"(face à {reference.path.name} #{node.reference_track.mkv_tid}).")
-        apply(calibration, node.target_index)
+            calibration = SyncCalibration.linear(0)  # le bloc `sync` définit la synchro de la source
+        else:
+            what = f"des sous-titres de {target.path.name}" if on_subtitle else f"de {target.path.name}"
+            logger.emit("info", f"Synchro {what} : {round(calibration.segments[0].shift_ms):+d} ms "
+                                f"(face à {reference.path.name} #{node.reference_track.mkv_tid}).")
+        if on_subtitle:
+            # Mesure faite sur un sous-titre : seuls les sous-titres de la source bougent (synchro propre).
+            apply(MeasuredSync(calibration, "subtitle", target_track), node.target_index)
+        else:
+            apply(calibration, node.target_index)

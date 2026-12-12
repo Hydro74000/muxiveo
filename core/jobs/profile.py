@@ -48,6 +48,7 @@ from core.jobs.logging import JobLogger as Logger
 from core.jobs.options import CommonOptions
 from core.jobs.remux_config import (
     apply_donor_calibration,
+    apply_measured_sync,
     merge_tmdb_tag_overrides,
     resolve_final_output,
     resolve_metadata_file_title,
@@ -279,7 +280,13 @@ def build_profile_remux_config(
     elif (options.auto_sync or profile.get("auto_sync") or profile.get("sync")) and len(sources) >= 2:
         from core.jobs.dynamic_sync import perform_dynamic_sync
         sync_calibrations = {}
-        calib = perform_dynamic_sync(sources, result.tracks, config, options, logger, **context.cancel_kwargs())
+        measured = perform_dynamic_sync(sources, result.tracks, config, options, logger, **context.cancel_kwargs())
+        if measured is not None:
+            # Nature de la mesure conservée : mesurée sur un sous-titre, seuls les sous-titres bougent.
+            sync_mode, sync_calibrations = apply_measured_sync(
+                measured, sync_mode=sync_mode, sources=sources, sync_subtitles=sync_subtitles,
+                sync_calibrations=sync_calibrations, warn=lambda message: logger.emit("warning", message),
+            )
     elif sync_mode == "container" and sync_calibrations.get("1"):
         calib = SyncCalibration.from_dict(sync_calibrations["1"])
     if calib is not None:

@@ -72,10 +72,11 @@ def track_order_parts(
 
 
 def track_sync_payload(config: RemuxConfig, track: TrackEntry, source_index: int) -> dict | None:
-    """La calibration propre à la piste prime ; les sous-titres n'héritent de la source qu'en miroir."""
+    """La calibration propre à la piste prime ; les sous-titres n'héritent de la source qu'en miroir.
+    Synchro propre marquée (``sync_own``) : jamais celle de la source (décalage seul sans calibration)."""
     if track.track_type not in {"audio", "subtitle"}:
         return None
-    if track.sync_calibration is not None:
+    if track.sync_calibration is not None or track.sync_own:
         return track.sync_calibration
     if track.is_audio or config.sync_subtitles == "mirror":
         return config.sync_calibrations.get(str(source_index))

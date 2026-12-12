@@ -215,6 +215,10 @@
     "fra": "Synchronisation mise à jour : {source} ({count} segments).",
     "eng": "Synchronization updated: {source} ({count} segments)."
   },
+  "Référence du master recalée : studio en position absolue.": {
+    "fra": "Référence du master recalée : studio en position absolue.",
+    "eng": "Master reference is resynced: studio in absolute position."
+  },
   "Auto": {
     "fra": "Auto",
     "eng": "Auto"
