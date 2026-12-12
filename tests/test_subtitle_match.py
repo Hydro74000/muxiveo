@@ -7,9 +7,12 @@ import time
 import pytest
 
 from core.subtitles.cues import SubtitleCue, SubtitleSyncError
+from core.subtitles import match as match_mod
 from core.subtitles.match import (
     CADENCE_CONFLICT_WARNING,
     COARSE_ACTIVITY_WARNING,
+    FALLBACK_TOO_LONG_WARNING,
+    REVIEW_JUNCTION_WARNING,
     CadenceOptions,
     junction_touch,
     measure_subtitle_sync,
@@ -106,7 +109,7 @@ def test_pal_to_film_without_video_metadata_and_explicit_refusal() -> None:
 
 
 def test_video_cadence_kept_against_a_competing_inferred_ratio_with_a_warning() -> None:
-    reference = _track(800)
+    reference = _track(1500)  # ≈ 100 min : 24/25 et 24000/25025 divergent de 6 s, conflit net
     pal, film = manual_cadence_choices()[0], manual_cadence_choices()[1]
     ratio = pal.time_stretch_ratio
     target = _target(reference, lambda c: (c.start_ms / ratio, c.end_ms / ratio))
@@ -192,22 +195,45 @@ def test_positive_jump_with_a_reference_cue_in_the_added_silence_is_reviewed() -
 
 def test_unmatched_forced_cue_in_a_removed_range_is_reported() -> None:
     calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, -3_000)))
-    target = [SubtitleCue(9_000, 9_800, "avant"), SubtitleCue(11_000, 11_800, "forcé retiré"),
+    target = [SubtitleCue(9_000, 9_800, "avant"), SubtitleCue(11_000, 11_800, "forcé retiré", forced=True),
               SubtitleCue(14_000, 15_000, "après")]
     touch = junction_touch(calibration, [], target, 1, set(), {0, 2})
     assert touch.unmatched_ms == 800.0 and touch.matched_ms == 0.0
 
 
-def test_fallback_keeps_the_historic_calibration_and_checks_its_junctions() -> None:
+def test_fallback_keeps_the_historic_scan_calibration_and_checks_its_junctions(monkeypatch) -> None:
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+
+    reference = _track(60)
+    target = _target(reference, lambda c: (c.start_ms + 10, c.end_ms + 10), text=lambda i, c: "x")
+    scanner = SubtitleSyncScanner()
+    from pathlib import Path
+    monkeypatch.setattr(scanner, "historic_cues",
+                        lambda path, index=None: reference if Path(path).name == "r.srt" else target)
+
+    def fallback(ratio: float):
+        calibration = scanner.scan(Path("r.srt"), 0, Path("t.srt"), 0, target_time_scale=ratio)
+        return calibration, scanner.correlate_cues(reference, [SubtitleCue(c.start_ms * ratio, c.end_ms * ratio)
+                                                              for c in target])[1]
+
+    historic = scanner.scan(Path("r.srt"), 0, Path("t.srt"), 0)
+    measurement = measure_subtitle_sync(reference, target, reference_language="fre", target_language="fre",
+                                        fallback=fallback)
+    assert measurement.method == "correlation" and measurement.calibration == historic  # oracle : ancien scan
+    assert measurement.correlation_confidence == pytest.approx(scanner.correlate_cues(reference, target)[1])
+    assert measurement.confidence == measurement.correlation_confidence and not measurement.pairs
+
+
+def test_fallback_junctions_are_checked_and_its_warning_follows_the_retained_calibration() -> None:
     reference = _track(30)
-    target = _target(reference, lambda c: (c.start_ms + 10, c.end_ms + 10),
-                     text=lambda i, c: "x")  # aucun texte exploitable, mêmes langues annoncées
+    target = _target(reference, lambda c: (c.start_ms + 10, c.end_ms + 10), text=lambda i, c: "x")
     historic = SyncCalibration((SyncSegment(0, 0), SyncSegment(target[10].start_ms + 100, 4000)))
     measurement = measure_subtitle_sync(reference, target, reference_language="fre", target_language="fre",
                                         fallback=lambda ratio: (historic, 0.42))
-    assert measurement.method == "correlation" and measurement.calibration.segments == historic.segments
-    assert measurement.correlation_confidence == 0.42 and measurement.confidence == 0.42
-    assert measurement.review_junctions  # silence de 4 s ajouté au milieu des répliques
+    assert measurement.calibration.segments == historic.segments and measurement.review_junctions
+    linear = measure_subtitle_sync(reference, target, reference_language="fre", target_language="fre",
+                                   fallback=lambda ratio: (SyncCalibration.linear(10), 0.42))
+    assert not linear.review_junctions and REVIEW_JUNCTION_WARNING not in linear.warnings
 
 
 def test_null_confidence_without_fallback_is_returned_as_is() -> None:
@@ -243,15 +269,168 @@ def test_sparse_track_over_a_very_long_duration_stays_bounded() -> None:
 
 def test_budget_and_cancellation() -> None:
     reference = _track(1500)
-    target = _target(reference, lambda c: (c.start_ms + 250, c.end_ms + 250))
+    # Un mot ajouté à chaque réplique : aucun texte identique, similarités toutes calculées.
+    target = _target(reference, lambda c: (c.start_ms + 250, c.end_ms + 250), text=lambda i, c: c.plain + " bien")
+    measure_subtitle_sync(reference[:50], target[:50])  # imports et caches chauds
     started = time.perf_counter()
-    measure_subtitle_sync(reference, target)
-    assert time.perf_counter() - started < 3.0  # plan : < 1 s sur la machine de référence
+    measurement = measure_subtitle_sync(reference, target)
+    assert time.perf_counter() - started < 1.0  # budget du plan (1 500 × 1 500)
+    assert measurement.calibration.segments[0].shift_ms == -250.0
     calls = {"n": 0}
 
     def cancel() -> bool:
         calls["n"] += 1
         return calls["n"] > 3
+
+    with pytest.raises(SubtitleSyncError, match="annulée"):
+        measure_subtitle_sync(reference, target, cancel=cancel)
+
+
+# ── Relecture du lot A2 ─────────────────────────────────────────────────────────────────────────────────────────
+def _cue(start: float, end: float, text: str = "x", **kwargs) -> SubtitleCue:
+    return SubtitleCue(start, end, text, plain=text, **kwargs)
+
+
+def test_successive_junctions_are_judged_on_the_whole_calibration() -> None:
+    # (0, 0), (10 s, −5 s), (11 s, −4 s) : la sortie reprend à 10 s, soit 14 s de la cible ; 12–13 s disparaît.
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, -5_000), SyncSegment(11_000, -4_000)))
+    target = [_cue(2_000, 3_000), _cue(12_000, 13_000), _cue(20_000, 21_000)]
+    whole = match_mod.calibration_touch(calibration, [], target, set(), {0, 1, 2})
+    assert not whole.safe and whole.matched_ms == pytest.approx(1_000.0)
+    # Attribuée à la jonction qui la retire, contrôlée sur la calibration jusqu'à elle.
+    assert not junction_touch(calibration, [], target, 1, set(), {0, 1, 2}).safe
+
+
+def test_junction_search_tries_reference_bounds_brought_back_to_the_source_axis() -> None:
+    reference = [_cue(9_000, 11_500), _cue(15_800, 21_000)]
+    target = [_cue(8_000, 10_000), _cue(16_000, 17_000)]
+    guard = match_mod._Cancel(None)
+
+    def calibration_of(segments, confidence=1.0):
+        return SyncCalibration(tuple(segments), confidence=confidence)
+
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], 4_000.0, (10_000.0, 16_000.0), calibration_of,
+                                               reference, target, {0, 1}, {0, 1}, 1.0, guard)
+    assert touch.safe and 11_500 <= segment.start_ms <= 11_800
+
+
+def test_published_deltas_follow_the_placed_pieces() -> None:
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 4_000)))
+    assert match_mod._placed_span(calibration, [_cue(9_000, 10_000)]) == (9_000, 10_000)
+    assert match_mod._placed_span(calibration, [_cue(9_000, 10_000), _cue(10_500, 11_000)]) == (9_000, 15_000)
+
+
+def test_pal_is_found_with_a_single_long_anchor() -> None:
+    rng = random.Random(5)
+    reference, t = [], 5_000.0
+    for i in range(500):
+        duration = rng.uniform(900, 3_000)
+        text = "La seule réplique longue et unique du film" if i == 250 else f"{rng.choice(['Oui', 'Non', 'Ah'])} {i}"
+        reference.append(_cue(t, t + duration, text, cue_id=("r", i)))
+        t += duration + rng.uniform(300, 6_000)
+    pal = manual_cadence_choices()[0]
+    ratio = pal.time_stretch_ratio
+    target = _target(reference, lambda c: ((c.start_ms - 500) / ratio, (c.end_ms - 500) / ratio))
+    measurement = measure_subtitle_sync(reference, target)
+    assert measurement.cadence == pal and len(measurement.pairs) >= 450
+
+
+def test_repeated_cards_two_minutes_apart_are_never_anchors_and_dense_bands_keep_exact_texts() -> None:
+    items = match_mod._items([_cue(i * 120_000.0, i * 120_000.0 + 2_000, "Vingt ans plus tard")
+                              for i in range(3)], match_mod._Cancel(None))
+    assert all(item.unique for item in items)  # chacun seul dans sa fenêtre de 60 s
+    assert match_mod._text_anchor_pairs(items, items, match_mod._Cancel(None)) == []
+    reference = match_mod._items([_cue(50_000, 50_500, "Oui")], match_mod._Cancel(None))
+    target = match_mod._items([_cue(10_000 + i * 2_000, 10_500 + i * 2_000, "Oui" if i == 20 else f"Mot {i}")
+                               for i in range(40)], match_mod._Cancel(None))
+    aligner = match_mod._Aligner(reference, target, True, match_mod._Cancel(None), 1.0)
+    assert 20 in aligner.band_positions(reference[0], 0.0, 45_000.0)
+
+
+def test_groups_need_close_cues_and_are_judged_on_their_joined_text() -> None:
+    guard = match_mod._Cancel(None)
+    ref = match_mod._items([_cue(1_000, 6_000, "Oui je viens avec toi ce soir")], guard)
+    near = match_mod._items([_cue(1_000, 1_800, "Oui"), _cue(2_000, 6_000, "je viens avec toi ce soir")], guard)
+    edges = match_mod._Aligner(ref, near, True, guard, 1.0).edges([(0.0, 2_000.0)])
+    assert any(edge.kind == "group" and (edge.j0, edge.j1) == (0, 1) for edge in edges)
+    far = match_mod._items([_cue(1_000, 1_800, "Oui"), _cue(61_000, 65_000, "je viens avec toi ce soir")], guard)
+    edges = match_mod._Aligner(ref, far, True, guard, 1.0).edges([(0.0, 2_000.0)])
+    assert not any(edge.kind == "group" for edge in edges)
+
+
+def test_two_successive_forty_second_ruptures_without_anchors_are_both_reanchored() -> None:
+    reference = _track(600)
+    for i in range(200, 600):
+        cue = reference[i]
+        short = f"{random.Random(i).choice(['Oui', 'Non', 'Ah', 'Bon', 'Va'])} {i}"
+        reference[i] = _cue(cue.start_ms, cue.end_ms, short, cue_id=cue.cue_id)
+    cuts = (reference[200].start_ms - 50, reference[400].start_ms - 50)
+
+    def place(c):
+        shift = 0.0 if c.start_ms < cuts[0] else (-40_000.0 if c.start_ms < cuts[1] else -80_000.0)
+        return c.start_ms + shift, c.end_ms + shift
+
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(reference, _target(reference, place))
+              .calibration.segments]
+    assert shifts[0] == 0.0 and 40_000.0 in shifts and shifts[-1] == 80_000.0
+
+
+def test_missing_zone_on_the_calibrated_axis_triggers_the_fallback() -> None:
+    reference = _track(60)
+    # 60 répliques décalées de 120 s, les 24 dernières méconnaissables : 36 couples sur 60, zone manquante comptée
+    # sur l'axe calibré (sur l'axe brut, la durée commune la masquait).
+    target = _target(reference, lambda c: (c.start_ms - 120_000, c.end_ms - 120_000),
+                     text=lambda i, c: c.plain if i < 36 else f"zzz qqq {i}")
+    called: list[float] = []
+    measurement = measure_subtitle_sync(reference, target,
+                                        fallback=lambda ratio: called.append(ratio) or (SyncCalibration.linear(0), 0.3))
+    assert called and measurement.method == "correlation"
+
+
+def test_drifting_offsets_lower_the_confidence_and_fall_back() -> None:
+    reference = _track(50)
+    target = _target(reference, lambda c: (c.start_ms - 50 * c.cue_id[1], c.end_ms - 50 * c.cue_id[1]))
+    measurement = measure_subtitle_sync(reference, target, detect_cuts=False)
+    assert measurement.confidence < 0.5
+    fallen = measure_subtitle_sync(reference, target, detect_cuts=False,
+                                   fallback=lambda ratio: (SyncCalibration.linear(1_200), 0.6))
+    assert fallen.method == "correlation"
+
+
+def test_historic_fallback_is_not_called_beyond_the_bounded_memory() -> None:
+    reference = [_cue(i * 5_000_000.0, i * 5_000_000.0 + 2_000, f"Carton numéro {i} unique", cue_id=("r", i))
+                 for i in range(40)]
+    target = [_cue(c.start_ms + 300, c.end_ms + 300, "x", cue_id=("t", i)) for i, c in enumerate(reference)]
+    measurement = measure_subtitle_sync(reference, target, reference_language="fre", target_language="fre",
+                                        fallback=lambda ratio: pytest.fail("ancien scan au-delà de la mémoire bornée"))
+    assert FALLBACK_TOO_LONG_WARNING in measurement.warnings
+
+
+def test_short_forced_cues_pair_against_a_full_reference() -> None:
+    reference = _track(300)
+    forced = [SubtitleCue(c.start_ms + 120, c.end_ms + 120, c.plain, cue_id=("f", i), plain=c.plain, forced=True)
+              for i, c in enumerate(reference) if i % 15 == 0]
+    measurement = measure_subtitle_sync(reference, forced)
+    assert measurement.calibration.segments[0].shift_ms == -120.0
+    assert len(measurement.pairs) == len(forced)
+
+
+def test_cancellation_is_checked_inside_the_long_loops(monkeypatch) -> None:
+    reference = _track(400)
+    target = _target(reference, lambda c: (c.start_ms + 10, c.end_ms + 10))
+    seen: list[str] = []
+    real = match_mod._best_chain
+
+    def watched(edges, count, cancel):
+        seen.append("chain")
+        return real(edges, count, cancel)
+
+    monkeypatch.setattr(match_mod, "_best_chain", watched)
+    calls = {"n": 0}
+
+    def cancel() -> bool:
+        calls["n"] += 1
+        return bool(seen)  # annulation demandée dès la première programmation dynamique
 
     with pytest.raises(SubtitleSyncError, match="annulée"):
         measure_subtitle_sync(reference, target, cancel=cancel)

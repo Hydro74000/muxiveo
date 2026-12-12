@@ -58,6 +58,13 @@ _LOCAL_WINDOW_MS = 120_000.0
 _NEAREST = 5
 _CANCEL_EVERY = 64
 _GROUP_PENALTY = 0.05
+#: Groupe 1↔2 / 2↔1 : répliques du groupe rapprochées et durée totale proche de celle de l'autre côté.
+_GROUP_MAX_GAP_MS = 2_000.0
+#: Gain minimal d'un groupe sur la meilleure de ses composantes seules (texte réuni plus proche).
+_GROUP_GAIN = 0.02
+_GROUP_MAX_SPAN_ERROR_MS = 1_500.0
+#: Répliques examinées autour d'une jonction (au-delà de la plage retirée ou du silence).
+_JUNCTION_WINDOW_MS = 60_000.0
 _MIN_TEXT_SCORE = 0.5
 _MIN_LAYOUT_SCORE = 0.55
 
@@ -66,7 +73,10 @@ CADENCE_CONFLICT_WARNING = ("Les répliques suggèrent une autre conversion de c
                             "conversion des vidéos conservée.")
 COARSE_ACTIVITY_WARNING = "Piste très longue : corrélation d'activité sur des créneaux élargis."
 REVIEW_JUNCTION_WARNING = "Jonction à relire : aucune position ne laisse toutes les répliques intactes."
-MATCH_WARNINGS = (LOW_MARGIN_WARNING, CADENCE_CONFLICT_WARNING, COARSE_ACTIVITY_WARNING, REVIEW_JUNCTION_WARNING)
+FALLBACK_TOO_LONG_WARNING = ("Appariement insuffisant et piste trop longue pour la corrélation historique : "
+                             "résultat de l'appariement conservé.")
+MATCH_WARNINGS = (LOW_MARGIN_WARNING, CADENCE_CONFLICT_WARNING, COARSE_ACTIVITY_WARNING, REVIEW_JUNCTION_WARNING,
+                  FALLBACK_TOO_LONG_WARNING)
 
 CueId = tuple[str, int]
 
@@ -244,24 +254,31 @@ class _Item:
     unique: bool = False
 
 
-def _items(cues: Sequence[SubtitleCue], ratio: float = 1.0) -> list[_Item]:
+def _items(cues: Sequence[SubtitleCue], cancel: _Cancel) -> list[_Item]:
+    """Répliques préparées une fois (texte normalisé, trigrammes, indices, unicité) ; temps non mis à l'échelle."""
     items: list[_Item] = []
     previous_end: float | None = None
     for index, cue in enumerate(cues):
+        cancel.tick()
         norm = normalize_text(cue.plain or cue.text)
         gap = cue.start_ms - previous_end if previous_end is not None else 10_000.0
-        items.append(_Item(index, cue, cue.start_ms * ratio, cue.end_ms * ratio, norm, _trigrams(norm),
-                           _layout(cue), max(0.0, gap)))
+        items.append(_Item(index, cue, cue.start_ms, cue.end_ms, norm, _trigrams(norm), _layout(cue), max(0.0, gap)))
         previous_end = cue.end_ms
     by_text: dict[str, list[float]] = defaultdict(list)
     for item in items:
         by_text[item.norm].append(item.start)
     for item in items:
-        if len(item.norm) < MIN_UNIQUE_CHARS:
-            continue
-        starts = by_text[item.norm]
-        item.unique = sum(1 for start in starts if abs(start - item.start) <= UNIQUE_WINDOW_MS) == 1
+        if len(item.norm) >= MIN_UNIQUE_CHARS:
+            starts = by_text[item.norm]
+            item.unique = sum(1 for start in starts if abs(start - item.start) <= UNIQUE_WINDOW_MS) == 1
     return items
+
+
+def _scaled(items: list[_Item], ratio: float) -> list[_Item]:
+    """Mêmes répliques, temps multipliés par le rapport de cadence (texte et indices partagés)."""
+    if ratio == 1.0:
+        return items
+    return [replace(item, start=item.cue.start_ms * ratio, end=item.cue.end_ms * ratio) for item in items]
 
 
 def _cue_id(item: _Item) -> CueId:
@@ -297,6 +314,15 @@ def same_language(reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue
     return _jaccard(sample_a, sample_b) >= 0.35
 
 
+def _activity_bin_ms(*tracks: Sequence[SubtitleCue], extra_ms: float = 0.0) -> float:
+    """Créneau de corrélation (20 ms, doublé jusqu'à tenir dans ``MAX_ACTIVITY_BINS``)."""
+    total = max((cue.end_ms for track in tracks for cue in track), default=0.0) + extra_ms + 1000.0
+    bin_ms = 20.0
+    while total / bin_ms > MAX_ACTIVITY_BINS:
+        bin_ms *= 2
+    return bin_ms
+
+
 # ── Corrélation d'activité (pics) ───────────────────────────────────────────────────────────────────────────────
 def activity_peaks(reference: Sequence[_Item], target: Sequence[_Item], *, max_offset_ms: float,
                    count: int = 3) -> tuple[list[tuple[float, float]], bool]:
@@ -329,8 +355,7 @@ def activity_peaks(reference: Sequence[_Item], target: Sequence[_Item], *, max_o
     norm = float(np.sqrt(float((a * a).sum()) * float((b * b).sum()))) or 1.0
     scores = corr[lags % size] / norm
     peaks: list[tuple[float, float]] = []
-    order = np.argsort(-scores)
-    for position in order:
+    for position in np.argsort(-scores):
         lag_ms = float(lags[position] * bin_ms)
         if all(abs(lag_ms - other) > 1000.0 for other, _score in peaks):
             peaks.append((lag_ms, float(scores[position])))
@@ -347,36 +372,6 @@ class _Anchor:
     score: float
 
 
-def _text_anchors(reference: list[_Item], target: list[_Item], cancel: _Cancel) -> list[tuple[_Item, _Item, float]]:
-    """Couples de répliques uniques au texte identique ou très proche, sans contrainte de temps."""
-    unique_targets = [item for item in target if item.unique]
-    exact: dict[str, list[_Item]] = defaultdict(list)
-    for item in unique_targets:
-        exact[item.norm].append(item)
-    index = _rare_gram_index(unique_targets)
-    anchors: list[tuple[_Item, _Item, float]] = []
-    for ref in reference:
-        cancel.tick()
-        if not ref.unique:
-            continue
-        same = exact.get(ref.norm)
-        if same is not None and len(same) == 1:
-            anchors.append((ref, same[0], 1.0))
-            continue
-        counts: dict[int, int] = defaultdict(int)
-        for gram in ref.grams:
-            for position in index.get(gram, ()):
-                counts[position] += 1
-        if not counts:
-            continue
-        best = max(counts, key=lambda position: counts[position])
-        candidate = unique_targets[best]
-        score = _jaccard(ref.grams, candidate.grams)
-        if score >= 0.6:
-            anchors.append((ref, candidate, score))
-    return anchors
-
-
 def _rare_gram_index(items: Sequence[_Item]) -> dict[str, list[int]]:
     """Index trigramme → positions, limité aux trigrammes rares (fréquence ≤ max(20, 2 %)) : recherche bornée."""
     index: dict[str, list[int]] = defaultdict(list)
@@ -385,6 +380,44 @@ def _rare_gram_index(items: Sequence[_Item]) -> dict[str, list[int]]:
             index[gram].append(position)
     limit = max(20, int(0.02 * len(items)))
     return {gram: positions for gram, positions in index.items() if len(positions) <= limit}
+
+
+def _text_anchor_pairs(reference: list[_Item], target: list[_Item], cancel: _Cancel) -> list[tuple[int, int, float]]:
+    """Couples (réf., cible, score) de répliques uniques au texte identique ou très proche, sans contrainte de temps
+    (indépendants du rapport de cadence). Texte présent plusieurs fois dans la cible (cartons répétés à plus de
+    60 s) ou candidat le plus proche non départagé : aucune ancre."""
+    positions = [position for position, item in enumerate(target) if item.unique]
+    exact: dict[str, list[int]] = defaultdict(list)
+    for position in positions:
+        exact[target[position].norm].append(position)
+    reference_counts: dict[str, int] = defaultdict(int)
+    for item in reference:
+        reference_counts[item.norm] += 1
+    index = _rare_gram_index([target[position] for position in positions])
+    pairs: list[tuple[int, int, float]] = []
+    for i, ref in enumerate(reference):
+        cancel.tick()
+        if not ref.unique or reference_counts[ref.norm] > 1:
+            continue
+        same = exact.get(ref.norm)
+        if same is not None:
+            if len(same) == 1:
+                pairs.append((i, same[0], 1.0))
+            continue  # texte exact répété dans la cible : ambigu
+        counts: dict[int, int] = defaultdict(int)
+        for gram in ref.grams:
+            for local in index.get(gram, ()):
+                counts[local] += 1
+        if not counts:
+            continue
+        ranked = sorted(counts.items(), key=lambda value: -value[1])
+        if len(ranked) > 1 and ranked[1][1] == ranked[0][1]:
+            continue
+        position = positions[ranked[0][0]]
+        score = _jaccard(ref.grams, target[position].grams)
+        if score >= 0.6:
+            pairs.append((i, position, score))
+    return pairs
 
 
 def _offset_peaks(offsets: Sequence[float], weights: Sequence[float], *, width_ms: float = 300.0,
@@ -454,7 +487,7 @@ class _MaxTree:
         return best
 
 
-def _best_chain(edges: list[_Edge], target_count: int) -> list[_Edge]:
+def _best_chain(edges: list[_Edge], target_count: int, cancel: _Cancel) -> list[_Edge]:
     """Chaîne monotone de poids maximal (références et cibles strictement croissantes, groupes compris)."""
     if not edges:
         return []
@@ -465,6 +498,7 @@ def _best_chain(edges: list[_Edge], target_count: int) -> list[_Edge]:
     previous = [-1] * len(edges)
     pointer = 0
     for k in by_start:
+        cancel.tick()
         edge = edges[k]
         while pointer < len(by_end) and edges[by_end[pointer]].i1 < edge.i0:
             done = by_end[pointer]
@@ -482,98 +516,145 @@ def _best_chain(edges: list[_Edge], target_count: int) -> list[_Edge]:
 
 
 class _Aligner:
+    """Candidats et arêtes pour un rapport de cadence ; similarités mémorisées (indépendantes de l'écart)."""
+
     def __init__(self, reference: list[_Item], target: list[_Item], same: bool, cancel: _Cancel,
                  ratio: float) -> None:
         self.reference, self.target, self.same, self.cancel, self.ratio = reference, target, same, cancel, ratio
         self.target_starts = [item.start for item in target]
         self.index = _rare_gram_index(target) if same else {}
+        self.exact: dict[str, list[int]] = defaultdict(list)
+        for position, item in enumerate(target):
+            self.exact[item.norm].append(position)
+        self._cache: dict[tuple[int, int], float] = {}
 
-    def similarity(self, ref: _Item, tgt: _Item) -> float:
+    def similarity(self, i: int, j: int) -> float:
+        key = (i, j)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        ref, tgt = self.reference[i], self.target[j]
         if self.same:
-            if not ref.norm or not tgt.norm:
-                return 0.0
-            if ref.norm == tgt.norm:
-                return 1.0
-            tri = _jaccard(ref.grams, tgt.grams)
-            if tri < 0.15:
-                return tri
-            score = max(tri, difflib.SequenceMatcher(None, ref.norm, tgt.norm, autojunk=False).ratio())
+            score = self._text(ref.norm, tgt.norm, ref.grams, tgt.grams)
             # Nombres différents (« 412 » / « 415 ») : textes proches mais distincts.
             if ref.layout.numbers and tgt.layout.numbers and ref.layout.numbers != tgt.layout.numbers:
                 score *= 0.5
-            return score
-        return layout_similarity(ref.cue, tgt.cue, ref.layout, tgt.layout, ref.gap, tgt.gap, self.ratio)
+        else:
+            score = layout_similarity(ref.cue, tgt.cue, ref.layout, tgt.layout, ref.gap, tgt.gap, self.ratio)
+        self._cache[key] = score
+        return score
 
-    def candidates(self, ref: _Item, offset: float, band: float) -> list[tuple[int, float]]:
-        """Cibles dans la bande (début mis à l'échelle + écart local), les ``MAX_CANDIDATES`` meilleures."""
+    @staticmethod
+    def _text(a: str, b: str, ga: frozenset[str], gb: frozenset[str]) -> float:
+        if not a or not b:
+            return 0.0
+        if a == b:
+            return 1.0
+        tri = _jaccard(ga, gb)
+        if tri < 0.3:
+            return tri
+        return max(tri, difflib.SequenceMatcher(None, a, b, autojunk=False).ratio())
+
+    def band_positions(self, ref: _Item, offset: float, band: float) -> list[int]:
+        """Cibles dont le début (mis à l'échelle + écart) tombe dans la bande ; bande chargée (> 24 cibles) : textes
+        identiques, trigrammes rares partagés et les 24 plus proches de l'instant attendu (recherche bornée)."""
         low = bisect.bisect_left(self.target_starts, ref.start - offset - band)
         high = bisect.bisect_right(self.target_starts, ref.start - offset + band)
-        if high <= low:
-            return []
-        positions: Sequence[int] = range(low, high)
-        if self.same and high - low > MAX_CANDIDATES * 3:
+        if high - low <= MAX_CANDIDATES * 3:
+            return list(range(low, high))
+        chosen: set[int] = set()
+        same = self.exact.get(ref.norm, [])
+        left, right = bisect.bisect_left(same, low), bisect.bisect_left(same, high)
+        chosen.update(same[left:right][:MAX_CANDIDATES * 3])
+        if self.same:
             shared: dict[int, int] = defaultdict(int)
             for gram in ref.grams:
                 for position in self.index.get(gram, ()):
                     if low <= position < high:
                         shared[position] += 1
-            positions = sorted(shared, key=lambda position: -shared[position])[:MAX_CANDIDATES * 3]
-        threshold = _MIN_TEXT_SCORE if self.same else _MIN_LAYOUT_SCORE
-        scored = []
-        for position in positions:
-            tgt = self.target[position]
-            score = self.similarity(ref, tgt)
-            deviation = abs(ref.start - tgt.start - offset)
-            score -= 0.1 * min(1.0, deviation / max(band, 1.0))
-            if score >= threshold:
-                scored.append((position, score))
-        scored.sort(key=lambda value: -value[1])
-        return scored[:MAX_CANDIDATES]
+            chosen.update(sorted(shared, key=lambda position: -shared[position])[:MAX_CANDIDATES * 3])
+        expected = bisect.bisect_left(self.target_starts, ref.start - offset)
+        chosen.update(range(max(low, expected - MAX_CANDIDATES * 3 // 2),
+                            min(high, expected + MAX_CANDIDATES * 3 // 2)))
+        return sorted(chosen)
 
     def edges(self, offsets: Sequence[tuple[float, float]]) -> list[_Edge]:
-        """Arêtes candidates (1↔1, puis groupes 1↔2 / 2↔1 meilleurs que leurs composantes) ; ``offsets`` :
-        (écart local, bande) par réplique de référence."""
+        """Arêtes : couples 1↔1 au-dessus du seuil (``MAX_CANDIDATES`` meilleurs par réplique), puis groupes 1↔2 et
+        2↔1 évalués sur leur texte réuni et leurs bornes, indépendamment des couples simples ; ``offsets`` : (écart
+        local, bande) par réplique de référence."""
         kind = "text" if self.same else "layout"
+        threshold = _MIN_TEXT_SCORE if self.same else _MIN_LAYOUT_SCORE
         edges: list[_Edge] = []
         singles: dict[tuple[int, int], float] = {}
+        bands: list[list[int]] = []
         for i, ref in enumerate(self.reference):
             self.cancel.tick()
             offset, band = offsets[i]
-            for j, score in self.candidates(ref, offset, band):
+            positions = self.band_positions(ref, offset, band)
+            bands.append(positions)
+            scored = []
+            for j in positions:
+                deviation = abs(ref.start - self.target[j].start - offset)
+                score = self.similarity(i, j) - 0.1 * min(1.0, deviation / max(band, 1.0))
+                if score >= threshold:
+                    scored.append((j, score))
+            scored.sort(key=lambda value: -value[1])
+            for j, score in scored[:MAX_CANDIDATES]:
                 singles[(i, j)] = score
                 edges.append(_Edge(i, i, j, j, score, kind))
-        if not self.same:
-            return edges
-        for (i, j), score in list(singles.items()):
-            ref, tgt = self.reference[i], self.target[j]
-            if j + 1 < len(self.target):
-                nxt = self.target[j + 1]
-                joined = text_similarity(ref.norm, f"{tgt.norm} {nxt.norm}".strip()) - _GROUP_PENALTY
-                if joined > max(score, singles.get((i, j + 1), 0.0)) + 0.1:
-                    edges.append(_Edge(i, i, j, j + 1, joined, "group"))
-            if i + 1 < len(self.reference):
-                nxt_ref = self.reference[i + 1]
-                joined = text_similarity(f"{ref.norm} {nxt_ref.norm}".strip(), tgt.norm) - _GROUP_PENALTY
-                if joined > max(score, singles.get((i + 1, j), 0.0)) + 0.1:
-                    edges.append(_Edge(i, i + 1, j, j, joined, "group"))
+        if self.same:
+            edges.extend(self._groups(bands, offsets, singles, threshold))
         return edges
+
+    def _groups(self, bands: list[list[int]], offsets: Sequence[tuple[float, float]],
+                singles: dict[tuple[int, int], float], threshold: float) -> list[_Edge]:
+        groups: list[_Edge] = []
+        for i, positions in enumerate(bands):
+            self.cancel.tick()
+            ref = self.reference[i]
+            offset, band = offsets[i]
+            for j in positions[:MAX_CANDIDATES * 3]:
+                tgt = self.target[j]
+                if j + 1 < len(self.target):  # 1 ↔ 2 : deux répliques cibles consécutives et rapprochées
+                    nxt = self.target[j + 1]
+                    if (nxt.start - tgt.end <= _GROUP_MAX_GAP_MS
+                            and abs((nxt.end - tgt.start) - (ref.end - ref.start)) <= _GROUP_MAX_SPAN_ERROR_MS):
+                        joined = self._joined(ref.norm, f"{tgt.norm} {nxt.norm}") - _GROUP_PENALTY
+                        if joined >= threshold and joined > max(singles.get((i, j), 0.0),
+                                                                 singles.get((i, j + 1), 0.0)) + _GROUP_GAIN:
+                            groups.append(_Edge(i, i, j, j + 1, joined, "group"))
+                if i + 1 < len(self.reference):  # 2 ↔ 1
+                    nxt_ref = self.reference[i + 1]
+                    if (nxt_ref.start - ref.end <= _GROUP_MAX_GAP_MS
+                            and abs((nxt_ref.end - ref.start) - (tgt.end - tgt.start)) <= _GROUP_MAX_SPAN_ERROR_MS
+                            and abs(ref.start - tgt.start - offset) <= band):
+                        joined = self._joined(f"{ref.norm} {nxt_ref.norm}", tgt.norm) - _GROUP_PENALTY
+                        if joined >= threshold and joined > max(singles.get((i, j), 0.0),
+                                                                 singles.get((i + 1, j), 0.0)) + _GROUP_GAIN:
+                            groups.append(_Edge(i, i + 1, j, j, joined, "group"))
+        return groups
+
+    @staticmethod
+    def _joined(a: str, b: str) -> float:
+        a, b = a.strip(), b.strip()
+        return _Aligner._text(a, b, _trigrams(a), _trigrams(b))
 
 
 def _local_offsets(reference: list[_Item], anchors: list[_Anchor], global_offset: float,
-                   zones: set[int] | None = None) -> list[tuple[float, float]]:
-    """(écart, bande) par réplique de référence : médiane des ancres à ±120 s (bande ±2 s), sinon écart global
-    (±10 s) ; réplique d'une zone à réancrer : écart global, bande ±45 s."""
+                   zones: dict[int, float] | None = None) -> list[tuple[float, float]]:
+    """(écart, bande) par réplique de référence : médiane des ancres les plus proches à ±120 s (bande ±2 s), sinon
+    écart global (±10 s) ; réplique d'une zone à réancrer : écart de la zone (``zones``), bande ±45 s."""
     times = [anchor.ref_time for anchor in anchors]
     values: list[tuple[float, float]] = []
     for position, item in enumerate(reference):
         if zones is not None and position in zones:
-            values.append((global_offset, REANCHOR_BAND_MS))
+            values.append((zones[position], REANCHOR_BAND_MS))
             continue
         low = bisect.bisect_left(times, item.start - _LOCAL_WINDOW_MS)
         high = bisect.bisect_right(times, item.start + _LOCAL_WINDOW_MS)
         if high > low:
-            # Médiane des ancres les plus proches (et non de toute la fenêtre) : juste après une coupe, l'écart des
-            # répliques qui suivent l'emporte sur celui des répliques d'avant.
+            # Ancres les plus proches (et non toute la fenêtre) : juste après une coupe, l'écart des répliques qui
+            # suivent l'emporte sur celui des répliques d'avant.
             nearest = sorted(anchors[low:high], key=lambda anchor: abs(anchor.ref_time - item.start))[:_NEAREST]
             values.append((float(np.median([anchor.offset for anchor in nearest])), ANCHORED_BAND_MS))
         else:
@@ -581,9 +662,9 @@ def _local_offsets(reference: list[_Item], anchors: list[_Anchor], global_offset
     return values
 
 
-def _unmatched_zones(reference: list[_Item], matched: set[int]) -> set[int]:
-    """Répliques de référence des zones durablement sans couple (≥ 60 s ou ≥ 20 répliques consécutives)."""
-    zones: set[int] = set()
+def _unmatched_runs(reference: list[_Item], matched: set[int]) -> list[list[int]]:
+    """Suites de répliques de référence durablement sans couple (≥ 60 s ou ≥ 20 répliques consécutives)."""
+    runs: list[list[int]] = []
     run: list[int] = []
     for position, item in enumerate([*reference, None]):
         if item is not None and position not in matched:
@@ -592,24 +673,47 @@ def _unmatched_zones(reference: list[_Item], matched: set[int]) -> set[int]:
         if run:
             span = reference[run[-1]].end - reference[run[0]].start
             if len(run) >= REANCHOR_MIN_CUES or span >= REANCHOR_MIN_MS:
-                zones.update(run)
+                runs.append(run)
             run = []
+    return runs
+
+
+def _zone_offsets(reference: list[_Item], target: list[_Item], runs: list[list[int]], kept: list[_Edge],
+                  global_offset: float) -> dict[int, float]:
+    """Écart de recherche de chaque zone : celui du couple confirmé le plus proche avant la zone (sinon après,
+    sinon l'écart global) ; une coupe tardive se cherche autour de l'écart local, pas de l'écart global."""
+    ordered = sorted(kept, key=lambda edge: edge.i0)
+    starts = [edge.i0 for edge in ordered]
+    zones: dict[int, float] = {}
+    for run in runs:
+        before = bisect.bisect_left(starts, run[0]) - 1
+        after = bisect.bisect_right(starts, run[-1])
+        if before >= 0:
+            offset = _pair_offset(reference, target, ordered[before])
+        elif after < len(ordered):
+            offset = _pair_offset(reference, target, ordered[after])
+        else:
+            offset = global_offset
+        zones.update({position: offset for position in run})
     return zones
 
 
-def _coverage(reference: list[_Item], target: list[_Item], chain: list[_Edge]) -> float:
-    """Part des créneaux de 60 s de la durée commune portant au moins un couple."""
-    if not chain:
+def _coverage(reference: list[_Item], target: list[_Item], kept: list[_Edge],
+              calibration: SyncCalibration) -> float:
+    """Part des créneaux de 60 s de la durée commune (référence ∩ cible placée par la calibration) portant au moins
+    un couple retenu."""
+    if not kept:
         return 0.0
-    start = max(reference[0].start, target[0].start)
-    stop = min(reference[-1].end, target[-1].end)
+    placed_first = calibration.output_time_ms(target[0].cue.start_ms)
+    placed_last = calibration.output_time_ms(target[-1].cue.end_ms)
+    start = max(reference[0].start, placed_first)
+    stop = min(reference[-1].end, placed_last)
     if stop <= start:
         return 0.0
-    bins = {int((reference[position].start - start) // COVERAGE_BIN_MS)
-            for position in range(len(reference)) if start <= reference[position].start < stop}
+    bins = {int((item.start - start) // COVERAGE_BIN_MS) for item in reference if start <= item.start < stop}
     if not bins:
         return 0.0
-    covered = {int((reference[edge.i0].start - start) // COVERAGE_BIN_MS) for edge in chain}
+    covered = {int((reference[edge.i0].start - start) // COVERAGE_BIN_MS) for edge in kept}
     return len(bins & covered) / len(bins)
 
 
@@ -653,8 +757,7 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge],
             current.append(edge)
             continue
         pending.append(edge)
-        pending_values = np.array([_pair_offset(reference, target, item) for item in pending])
-        pending_median = float(np.median(pending_values))
+        pending_median = float(np.median([_pair_offset(reference, target, item) for item in pending]))
         while pending and abs(_pair_offset(reference, target, pending[0]) - pending_median) > 80.0:
             outliers.append(pending.pop(0))
             if pending:
@@ -677,7 +780,6 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge],
     if not valid:
         valid = [max(segments, key=len)] if any(segments) else []
     outliers.extend(edge for group in segments if group not in valid for edge in group)
-    # Segments voisins de même écart (séparés par un groupe écarté) : réunis.
     merged: list[list[_Edge]] = []
     for group in valid:
         if merged and abs(group_median(merged[-1]) - group_median(group)) <= 80.0:
@@ -696,36 +798,44 @@ class _Touch:
     def safe(self) -> bool:
         return self.matched_ms <= 0.5 and self.unmatched_ms <= 0.5
 
+    def __sub__(self, other: _Touch) -> _Touch:
+        return _Touch(max(0.0, self.matched_ms - other.matched_ms), max(0.0, self.unmatched_ms - other.unmatched_ms))
 
-def junction_touch(calibration: SyncCalibration, reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue],
-                   junction_index: int, matched_reference: set[int], matched_target: set[int]) -> _Touch:
-    """Répliques touchées par la jonction ``junction_index`` (début du segment) de ``calibration`` : cible à cheval sur
-    l'instant source de la jonction ou dont une partie n'est plus jouée (saut négatif), référence tombant dans un
-    silence ajouté (saut positif). Durées touchées (ms) des répliques appariées et non appariées."""
-    segments = calibration.segments
-    source = segments[junction_index].start_ms
-    previous, current = segments[junction_index - 1], segments[junction_index]
+
+def calibration_touch(calibration: SyncCalibration, reference: Sequence[SubtitleCue],
+                      target: Sequence[SubtitleCue], matched_reference: set[int], matched_target: set[int],
+                      cancel: _Cancel | None = None, *, reference_positions: Sequence[int] | None = None,
+                      target_positions: Sequence[int] | None = None) -> _Touch:
+    """Répliques touchées par toute la calibration (sauts précédents compris), d'après ses plages réelles : cible
+    dont une partie n'est plus jouée (``source_intervals``) ou coupée en morceaux par une jonction, référence tombant
+    dans un silence entre deux plages jouées (``output_ranges``). Durées (ms) appariées et non appariées."""
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
     matched = unmatched = 0.0
-    jump = current.shift_ms - previous.shift_ms
-    removed_end = source + max(0.0, -jump) / ratio
-    for position, cue in enumerate(target):
-        touched = 0.0
-        if cue.start_ms < source < cue.end_ms:
-            touched = cue.duration_ms
-        elif jump < 0 and cue.start_ms < removed_end and cue.end_ms > source:
-            touched = min(cue.end_ms, removed_end) - max(cue.start_ms, source)
-        if touched > 0:
+    first_shift = calibration.segments[0].shift_ms
+    for position in range(len(target)) if target_positions is None else target_positions:
+        cue = target[position]
+        if cancel is not None:
+            cancel.tick()
+        if cue.start_ms * ratio + first_shift <= 0.0:
+            continue  # rognée à zéro au début de la sortie : sans rapport avec une jonction
+        pieces = list(calibration.source_intervals(cue.start_ms, cue.end_ms))
+        placed = sum(b - a for a, b, _source in pieces)
+        expected = cue.duration_ms * ratio
+        # Morceaux séparés par un silence : réplique coupée en deux par une jonction.
+        split = len(pieces) > 1 and any(later[0] - earlier[1] > 0.5 for earlier, later in zip(pieces, pieces[1:]))
+        touched = cue.duration_ms if split else max(0.0, expected - placed) / ratio
+        if touched > 0.5:
             if position in matched_target:
                 matched += touched
             else:
                 unmatched += touched
-    if jump > 0:
-        silence_start = source * ratio + previous.shift_ms
-        silence_end = source * ratio + current.shift_ms
-        for position, cue in enumerate(reference):
-            touched = min(cue.end_ms, silence_end) - max(cue.start_ms, silence_start)
-            if touched > 0:
+    ranges = sorted((start, stop) for start, stop, _index in calibration.output_ranges())
+    silences = [(stop, nxt) for (_start, stop), (nxt, _end) in zip(ranges, ranges[1:]) if nxt > stop]
+    for position in range(len(reference)) if reference_positions is None else reference_positions:
+        cue = reference[position]
+        for low, high in silences:
+            touched = min(cue.end_ms, high) - max(cue.start_ms, low)
+            if touched > 0.5:
                 if position in matched_reference:
                     matched += touched
                 else:
@@ -733,38 +843,69 @@ def junction_touch(calibration: SyncCalibration, reference: Sequence[SubtitleCue
     return _Touch(matched, unmatched)
 
 
+def junction_touch(calibration: SyncCalibration, reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue],
+                   junction_index: int, matched_reference: set[int], matched_target: set[int]) -> _Touch:
+    """Répliques touchées par l'ajout de la jonction ``junction_index`` : écart entre la calibration jusqu'à elle et
+    la calibration jusqu'à la précédente (sauts précédents compris)."""
+    upto = replace(calibration, segments=calibration.segments[:junction_index + 1])
+    before = replace(calibration, segments=calibration.segments[:junction_index])
+    return (calibration_touch(upto, reference, target, matched_reference, matched_target)
+            - calibration_touch(before, reference, target, matched_reference, matched_target))
+
+
 def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float, float],
                     calibration_of: Callable[[list[SyncSegment]], SyncCalibration],
                     reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue], matched_reference: set[int],
-                    matched_target: set[int]) -> tuple[SyncSegment, _Touch]:
-    """Instant source de la jonction dans l'intervalle ``gap`` (fin de la dernière réplique du segment précédent,
+                    matched_target: set[int], ratio: float, cancel: _Cancel) -> tuple[SyncSegment, _Touch]:
+    """Instant source de la jonction dans ``gap`` (fin de la dernière réplique cible appariée du segment précédent,
     début de la première du suivant) : position sûre la plus centrale, sinon celle qui touche le moins de répliques
-    appariées puis non appariées."""
+    appariées puis non appariées. Positions essayées : bornes des répliques cibles, bornes des répliques de
+    référence ramenées sur l'axe source (des deux côtés du saut), bornes de la plage retirée d'un saut négatif."""
     low, high = gap
     if high <= low:
         high = low + 1.0
+    previous_shift = segments[-1].shift_ms
+    jump = shift - previous_shift
+    removed = max(0.0, -jump) / ratio
     points = {low, high, (low + high) / 2}
     for cue in target:
-        if low <= cue.end_ms <= high:
-            points.add(cue.end_ms)
-        if low <= cue.start_ms <= high:
-            points.add(cue.start_ms)
-    ratio_jump = shift - segments[-1].shift_ms
-    candidates = sorted(points)
-    if ratio_jump < 0:  # saut négatif : la plage retirée commence au plus tôt après la dernière réplique
-        candidates += [point + 1.0 for point in candidates]
+        for bound in (cue.start_ms, cue.end_ms):
+            if low <= bound <= high:
+                points.add(bound)
+                points.add(bound - removed)
+    for cue in reference:
+        for bound in (cue.start_ms, cue.end_ms):
+            for applied in (previous_shift, shift):
+                source = (bound - applied) / ratio
+                if low <= source <= high:
+                    points.add(source)
+    # Répliques voisines seulement : la jonction ne touche que celles proches de sa plage retirée ou de son silence.
+    window = _JUNCTION_WINDOW_MS + abs(jump) / ratio
+    nearby_target = [position for position, cue in enumerate(target)
+                     if cue.end_ms >= low - window and cue.start_ms <= high + window]
+    out_low, out_high = low * ratio + min(previous_shift, shift), high * ratio + max(previous_shift, shift)
+    nearby_reference = [position for position, cue in enumerate(reference)
+                        if cue.end_ms >= out_low - window and cue.start_ms <= out_high + window]
+
+    def touch_of(candidate: list[SyncSegment]) -> _Touch:
+        return calibration_touch(calibration_of(candidate), reference, target, matched_reference, matched_target,
+                                 cancel, reference_positions=nearby_reference, target_positions=nearby_target)
+
+    baseline = touch_of(segments)
     center = (low + high) / 2
     best: tuple[tuple[float, float, float], SyncSegment, _Touch] | None = None
-    for point in candidates:
-        if point <= segments[-1].start_ms:
+    for point in sorted(points):
+        cancel.tick()
+        if point <= segments[-1].start_ms or not (low - removed - 1.0 <= point <= high + 1.0):
             continue
         segment = SyncSegment(round(point, 3), shift)
-        calibration = calibration_of([*segments, segment])
-        touch = junction_touch(calibration, reference, target, len(segments), matched_reference, matched_target)
+        touch = touch_of([*segments, segment]) - baseline
         key = (touch.matched_ms, touch.unmatched_ms, abs(point - center))
         if best is None or key < best[0]:
             best = (key, segment, touch)
-    assert best is not None
+    if best is None:  # aucune position après la jonction précédente : milieu de l'intervalle
+        segment = SyncSegment(round(max(center, segments[-1].start_ms + 1.0), 3), shift)
+        return segment, touch_of([*segments, segment]) - baseline
     return best[1], best[2]
 
 
@@ -797,6 +938,22 @@ def _ratio(cadence: CadenceMismatch | None) -> float:
     return cadence.time_stretch_ratio if cadence is not None else 1.0
 
 
+def _evaluate(aligner: _Aligner, reference: list[_Item], anchors: list[_Anchor], offset: float,
+              sample: int = 1, *, global_only: bool = False) -> tuple[float, list[_Edge]]:
+    """Score d'alignement autour de l'écart ``offset`` (ancres voisines de cet écart), sur une réplique de référence
+    sur ``sample``. ``global_only`` (comparaison des rapports de cadence) : écart unique, bande ±2 s, sans ancre
+    locale (les ancres suivraient la dérive d'un rapport voisin et l'effaceraient)."""
+    near = [anchor for anchor in anchors if abs(anchor.offset - offset) <= REANCHOR_BAND_MS]
+    local = ([(offset, ANCHORED_BAND_MS)] * len(reference) if global_only
+             else _local_offsets(reference, near, offset))
+    if sample > 1:
+        kept = set(range(0, len(reference), sample))
+        local = [value if position in kept else (offset, -1.0) for position, value in enumerate(local)]
+    edges = [edge for edge in aligner.edges(local)]
+    chain = _best_chain(edges, len(aligner.target), aligner.cancel)
+    return sum(edge.score for edge in chain), chain
+
+
 def measure_subtitle_sync(
     reference: Sequence[SubtitleCue],
     target: Sequence[SubtitleCue],
@@ -817,123 +974,139 @@ def measure_subtitle_sync(
     reference = sorted(reference, key=lambda cue: (cue.start_ms, cue.end_ms))
     target = sorted(target, key=lambda cue: (cue.start_ms, cue.end_ms))
     same = same_language(reference, target, reference_language, target_language)
-    ref_items = _items(reference)
-    guard.check()
+    ref_items = _items(reference, guard)
+    base_targets = _items(target, guard)
+    text_pairs = _text_anchor_pairs(ref_items, base_targets, guard) if same else []
 
-    # 1–2. Rapport de cadence et ancrage global, évalués ensemble.
+    # 1–2. Rapports de cadence comparés sur un score d'alignement commun (pics de l'histogramme des ancres et de la
+    # corrélation d'activité, alignement échantillonné), puis marge et priorités de provenance.
+    sample = max(1, len(ref_items) // 300)
     results: list[_RatioResult] = []
+    aligners: dict[float, _Aligner] = {}
     for cadence_value in _ratio_candidates(options):
-        ratio = _ratio(cadence_value)
-        tgt_items = _items(target, ratio)
-        anchors: list[_Anchor] = []
-        peaks: list[tuple[float, float]] = []
-        coarse = False
-        if same:
-            text_pairs = _text_anchors(ref_items, tgt_items, guard)
-            anchors = sorted((_Anchor(ref.start, ref.start - tgt.start, score) for ref, tgt, score in text_pairs),
-                             key=lambda anchor: anchor.ref_time)
-            peaks = _offset_peaks([anchor.offset for anchor in anchors], [anchor.score for anchor in anchors])
-        if not peaks:
-            span = max(ref_items[-1].end, tgt_items[-1].end)
-            peaks, coarse = activity_peaks(ref_items, tgt_items, max_offset_ms=min(span, 600_000.0), count=5)
-        score = peaks[0][1] if peaks else 0.0
-        results.append(_RatioResult(cadence_value, ratio, score, peaks, anchors, coarse))
         guard.check()
+        ratio = _ratio(cadence_value)
+        tgt_items = _scaled(base_targets, ratio)
+        anchors = sorted((_Anchor(ref_items[i].start, ref_items[i].start - tgt_items[j].start, score)
+                          for i, j, score in text_pairs), key=lambda anchor: anchor.ref_time)
+        peaks = _offset_peaks([anchor.offset for anchor in anchors], [anchor.score for anchor in anchors])
+        span = max(ref_items[-1].end, tgt_items[-1].end)
+        activity, coarse = activity_peaks(ref_items, tgt_items, max_offset_ms=min(span, 600_000.0), count=3)
+        for offset, _score in activity:
+            if all(abs(offset - other) > 1000.0 for other, _weight in peaks):
+                peaks.append((offset, 0.0))
+        aligner = _Aligner(ref_items, tgt_items, same, guard, ratio)
+        aligners[ratio] = aligner
+        score = max((_evaluate(aligner, ref_items, anchors, offset, sample, global_only=True)[0]
+                     for offset, _w in peaks[:3]), default=0.0)
+        results.append(_RatioResult(cadence_value, ratio, score, peaks, anchors, coarse))
     results.sort(key=lambda result: -result.score)
     chosen = results[0]
     warnings: list[str] = []
     provenance = "none"
     if options.explicit is not None:
-        chosen, provenance = results[0], "explicit"
+        provenance = "explicit"
     else:
         video = next((result for result in results if options.video is not None
                       and abs(result.ratio - _ratio(options.video)) < 1e-6), None)
-        best_margin = _margin([result.score for result in results])
+        unit = next((result for result in results if result.ratio == 1.0), None)
         if options.video_auto and video is not None:
-            if video is not chosen and best_margin >= MARGIN and chosen.score > video.score * (1 + MARGIN):
+            # Conflit net : un autre rapport l'emporte de plus de 20 % sur celui des vidéos (gardé, avertissement).
+            if video is not chosen and _margin([chosen.score, video.score]) >= MARGIN:
                 warnings.append(CADENCE_CONFLICT_WARNING)
-            chosen, provenance = video, "video"
-        elif len(results) > 1 and best_margin < MARGIN and chosen.ratio != 1.0:
-            # Rapport inféré sans marge nette : rapport 1 conservé.
-            chosen = next(result for result in results if result.ratio == 1.0)
-        if provenance == "none" and chosen.ratio != 1.0:
-            provenance = "inferred"
+            chosen = video
+        elif unit is not None and chosen is not unit and _margin([chosen.score, unit.score]) < MARGIN:
+            chosen = unit  # rapport inféré sans marge nette sur le rapport 1 : rapport 1 conservé
+        if chosen.cadence is not None:
+            provenance = "video" if (options.video_auto and chosen is video) else "inferred"
     ratio = chosen.ratio
-    tgt_items = _items(target, ratio)
-    aligner = _Aligner(ref_items, tgt_items, same, guard, ratio)
+    tgt_items = _scaled(base_targets, ratio)
+    aligner = aligners[ratio]
     if chosen.coarse:
         warnings.append(COARSE_ACTIVITY_WARNING)
 
-    # Écart global : chaque pic candidat évalué par l'alignement complet ; marge entre les deux meilleurs.
-    evaluations: list[tuple[float, float, list[_Edge]]] = []
+    # Écart global : chaque pic évalué par l'alignement complet ; marge face au meilleur alignement différent.
+    evaluations = []
     for offset, _weight in chosen.peaks[:5] or [(0.0, 0.0)]:
-        anchors = [anchor for anchor in chosen.anchors if abs(anchor.offset - offset) <= REANCHOR_BAND_MS] \
-            or [_Anchor(item.start, offset, 0.0) for item in ref_items[:1]]
-        local = _local_offsets(ref_items, anchors if chosen.anchors else [], offset)
-        chain = _best_chain(aligner.edges(local), len(tgt_items))
-        evaluations.append((sum(edge.score for edge in chain), offset, chain))
-        guard.check()
+        total, chain = _evaluate(aligner, ref_items, chosen.anchors, offset)
+        evaluations.append((total, offset, chain))
     evaluations.sort(key=lambda value: -value[0])
     total, global_offset, chain = evaluations[0]
-    # Marge face au meilleur alignement réellement différent (deux pics voisins menant aux mêmes couples, autour
-    # d'une coupe par exemple, ne sont pas des écarts concurrents).
     chosen_pairs = {(edge.i0, edge.j0) for edge in chain}
     rivals = [value[0] for value in evaluations[1:]
               if len(chosen_pairs & {(edge.i0, edge.j0) for edge in value[2]}) < 0.9 * max(1, len(chosen_pairs))]
-    margin = _margin([total, *rivals[:1]])
-    if rivals and margin < MARGIN:
+    if rivals and _margin([total, rivals[0]]) < MARGIN:
         warnings.append(LOW_MARGIN_WARNING)
 
-    # 3. Réancrage des zones durablement sans couple retenu (couples aberrants compris).
-    groups, outliers = _segments(ref_items, tgt_items, chain, detect_cuts)
-    zones = _unmatched_zones(ref_items, {position for group in groups for edge in group
-                                         for position in range(edge.i0, edge.i1 + 1)})
-    if zones:
-        anchors = [anchor for anchor in chosen.anchors if abs(anchor.offset - global_offset) <= REANCHOR_BAND_MS]
-        local = _local_offsets(ref_items, anchors, global_offset, zones)
-        chain = _best_chain(aligner.edges(local), len(tgt_items))
-        groups, outliers = _segments(ref_items, tgt_items, chain, detect_cuts)
+    # 3. Réancrage itératif des zones sans couple retenu, autour des écarts confirmés voisins.
+    near = [anchor for anchor in chosen.anchors if abs(anchor.offset - global_offset) <= REANCHOR_BAND_MS]
+    groups, _outliers = _segments(ref_items, tgt_items, chain, detect_cuts)
+    for _pass in range(4):
+        kept = [edge for group in groups for edge in group]
+        runs = _unmatched_runs(ref_items, {position for edge in kept for position in range(edge.i0, edge.i1 + 1)})
+        if not runs:
+            break
+        zones = _zone_offsets(ref_items, tgt_items, runs, kept, global_offset)
+        retry = _best_chain(aligner.edges(_local_offsets(ref_items, near, global_offset, zones)), len(tgt_items),
+                            guard)
+        new_groups, _outliers = _segments(ref_items, tgt_items, retry, detect_cuts)
+        if sum(len(group) for group in new_groups) <= len(kept):
+            break
+        groups = new_groups
 
     # 4. Segments, calibration et jonctions.
     kept = [edge for group in groups for edge in group]
     matched_ref = {position for edge in kept for position in range(edge.i0, edge.i1 + 1)}
     matched_tgt = {position for edge in kept for position in range(edge.j0, edge.j1 + 1)}
-    coverage = _coverage(ref_items, tgt_items, kept)
-    shorter = min(len(reference), len(target))
-    mean_score = float(np.mean([edge.score for edge in kept])) if kept else 0.0
-    confidence = max(0.0, min(1.0, mean_score * min(1.0, len(matched_ref) / max(1, shorter)) / 0.8))
-    if LOW_MARGIN_WARNING in warnings:
-        confidence = min(confidence, 0.49)
     cadence_mismatch = chosen.cadence
 
-    def calibration_of(segments: list[SyncSegment]) -> SyncCalibration:
+    def calibration_of(segments: list[SyncSegment], confidence: float = 1.0) -> SyncCalibration:
         return SyncCalibration(tuple(segments), confidence=confidence, cadence_mismatch=cadence_mismatch)
 
     review: list[ReviewJunction] = []
     segments: list[SyncSegment] = []
+    shifts: list[float] = []
     for index, group in enumerate(groups):
-        shift = float(np.median([_pair_offset(ref_items, tgt_items, edge) for edge in group]))
+        shift = round(float(np.median([_pair_offset(ref_items, tgt_items, edge) for edge in group])), 1)
+        shifts.append(shift)
         if index == 0:
-            segments.append(SyncSegment(0.0, round(shift, 1)))
+            segments.append(SyncSegment(0.0, shift))
             continue
-        previous_last = groups[index - 1][-1]
-        first = group[0]
-        gap = (target[previous_last.j1].end_ms, target[first.j0].start_ms)
-        segment, touch = _place_junction(segments, round(shift, 1), gap, calibration_of, reference, target,
-                                         matched_ref, matched_tgt)
+        gap = (target[groups[index - 1][-1].j1].end_ms, target[group[0].j0].start_ms)
+        segment, touch = _place_junction(segments, shift, gap, calibration_of, reference, target, matched_ref,
+                                         matched_tgt, ratio, guard)
         segments.append(segment)
         if not touch.safe:
-            calibration = calibration_of(segments)
-            review.append(ReviewJunction(len(segments) - 1, calibration.output_start_ms(len(segments) - 1),
+            review.append(ReviewJunction(len(segments) - 1, calibration_of(segments).output_start_ms(len(segments) - 1),
                                          touch.matched_ms, touch.unmatched_ms))
-    if review:
-        warnings.append(REVIEW_JUNCTION_WARNING)
+    if not segments:
+        segments = [SyncSegment(0.0, round(global_offset, 1))]
+
+    # Confiance mesurée : scores, part appariée et écart résiduel autour des décalages constants retenus.
+    residuals = [abs(_pair_offset(ref_items, tgt_items, edge) - shifts[index])
+                 for index, group in enumerate(groups) for edge in group]
+    spread = float(np.percentile(residuals, 90)) if residuals else math.inf
+    shorter = min(len(reference), len(target))
+    mean_score = float(np.mean([edge.score for edge in kept])) if kept else 0.0
+    confidence = mean_score * min(1.0, len(matched_ref) / max(1, shorter)) / 0.8
+    confidence *= max(0.0, 1.0 - spread / 500.0) if math.isfinite(spread) else 0.0
+    confidence = max(0.0, min(1.0, confidence))
+    if LOW_MARGIN_WARNING in warnings:
+        confidence = min(confidence, 0.49)
+    calibration = calibration_of(segments, confidence)
+    coverage = _coverage(ref_items, tgt_items, kept, calibration)
 
     insufficient = (len(kept) < FALLBACK_MIN_PAIRS or len(matched_ref) < FALLBACK_MIN_SHARE * shorter
-                    or confidence < FALLBACK_MIN_CONFIDENCE or coverage < MIN_COVERAGE or not segments)
+                    or confidence < FALLBACK_MIN_CONFIDENCE or coverage < MIN_COVERAGE)
     if insufficient and fallback is not None:
-        return _historic(fallback, reference, target, chosen, provenance, warnings, guard)
-    calibration = calibration_of(segments or [SyncSegment(0.0, round(global_offset, 1))])
+        # Ancien scan : corrélation globale sur créneaux de 20 ms ; au-delà de la mémoire bornée, diagnostic.
+        if _activity_bin_ms(reference, target, extra_ms=30_000.0) > 20.0:
+            warnings.append(FALLBACK_TOO_LONG_WARNING)
+        else:
+            return _historic(fallback, reference, target, chosen, provenance,
+                             [warning for warning in warnings if warning != REVIEW_JUNCTION_WARNING], guard)
+    if review:
+        warnings.append(REVIEW_JUNCTION_WARNING)
     pairs = tuple(_cue_pair(ref_items, tgt_items, edge, calibration) for edge in kept)
     return SubtitleSyncMeasurement(
         calibration=calibration,
@@ -951,16 +1124,26 @@ def measure_subtitle_sync(
     )
 
 
+def _placed_span(calibration: SyncCalibration, cues: Sequence[SubtitleCue]) -> tuple[float, float] | None:
+    """Début et fin réellement joués (union des morceaux placés) d'une réplique ou d'un groupe ; ``None`` si rien
+    n'est joué."""
+    pieces = [(a, b) for cue in cues for a, b, _source in calibration.source_intervals(cue.start_ms, cue.end_ms)]
+    if not pieces:
+        return None
+    return min(a for a, _b in pieces), max(b for _a, b in pieces)
+
+
 def _cue_pair(reference: list[_Item], target: list[_Item], edge: _Edge, calibration: SyncCalibration) -> CuePair:
     ref_start = reference[edge.i0].cue.start_ms
     ref_end = reference[edge.i1].cue.end_ms
-    tgt_first, tgt_last = target[edge.j0].cue, target[edge.j1].cue
-    placed_start = calibration.output_time_ms(tgt_first.start_ms)
-    placed_end = calibration.output_time_ms(tgt_last.end_ms)
+    span = _placed_span(calibration, [target[position].cue for position in range(edge.j0, edge.j1 + 1)])
+    if span is None:
+        span = (calibration.output_time_ms(target[edge.j0].cue.start_ms),
+                calibration.output_time_ms(target[edge.j1].cue.end_ms))
     return CuePair(
         tuple(_cue_id(reference[position]) for position in range(edge.i0, edge.i1 + 1)),
         tuple(_cue_id(target[position]) for position in range(edge.j0, edge.j1 + 1)),
-        round(placed_start - ref_start, 3), round(placed_end - ref_end, 3), round(edge.score, 4), edge.kind,
+        round(span[0] - ref_start, 3), round(span[1] - ref_end, 3), round(edge.score, 4), edge.kind,
     )
 
 
