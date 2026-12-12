@@ -62,6 +62,8 @@ _GROUP_PENALTY = 0.05
 _GROUP_MAX_GAP_MS = 2_000.0
 #: Gain minimal d'un groupe sur la meilleure de ses composantes seules (texte réuni plus proche).
 _GROUP_GAIN = 0.02
+#: Préfiltre d'un groupe : recouvrement des trigrammes réunis (avant l'alignement de caractères).
+_GROUP_PREFILTER = 0.3
 _GROUP_MAX_SPAN_ERROR_MS = 1_500.0
 #: Répliques examinées autour d'une jonction (au-delà de la plage retirée ou du silence).
 _JUNCTION_WINDOW_MS = 60_000.0
@@ -620,14 +622,13 @@ class _Aligner:
             self.cancel.tick()
             ref = self.reference[i]
             offset, band = offsets[i]
-            ranked = sorted(positions, key=lambda j: (-self.similarity(i, j),
-                                                      abs(ref.start - self.target[j].start - offset)))
-            for j in ranked[:MAX_CANDIDATES * 3]:
+            for j in positions:
                 tgt = self.target[j]
                 if j + 1 < len(self.target):  # 1 ↔ 2 : deux répliques cibles consécutives et rapprochées
                     nxt = self.target[j + 1]
                     if (nxt.start - tgt.end <= _GROUP_MAX_GAP_MS
-                            and abs((nxt.end - tgt.start) - (ref.end - ref.start)) <= _GROUP_MAX_SPAN_ERROR_MS):
+                            and abs((nxt.end - tgt.start) - (ref.end - ref.start)) <= _GROUP_MAX_SPAN_ERROR_MS
+                            and _jaccard(ref.grams, tgt.grams | nxt.grams) >= _GROUP_PREFILTER):
                         joined = self._joined(ref.norm, f"{tgt.norm} {nxt.norm}") - _GROUP_PENALTY
                         if joined >= threshold and joined > max(singles.get((i, j), 0.0),
                                                                  singles.get((i, j + 1), 0.0)) + _GROUP_GAIN:
@@ -636,7 +637,8 @@ class _Aligner:
                     nxt_ref = self.reference[i + 1]
                     if (nxt_ref.start - ref.end <= _GROUP_MAX_GAP_MS
                             and abs((nxt_ref.end - ref.start) - (tgt.end - tgt.start)) <= _GROUP_MAX_SPAN_ERROR_MS
-                            and abs(ref.start - tgt.start - offset) <= band):
+                            and abs(ref.start - tgt.start - offset) <= band
+                            and _jaccard(ref.grams | nxt_ref.grams, tgt.grams) >= _GROUP_PREFILTER):
                         joined = self._joined(f"{ref.norm} {nxt_ref.norm}", tgt.norm) - _GROUP_PENALTY
                         if joined >= threshold and joined > max(singles.get((i, j), 0.0),
                                                                  singles.get((i + 1, j), 0.0)) + _GROUP_GAIN:
@@ -827,8 +829,9 @@ def _cue_losses(calibration: SyncCalibration, reference: Sequence[SubtitleCue], 
         # Rognage au début de la sortie (instant négatif du premier segment) : sans rapport avec une jonction.
         trim = max(0.0, min(cue.duration_ms * ratio, -(cue.start_ms * ratio + first_shift)))
         expected = cue.duration_ms * ratio - trim
-        split = len(pieces) > 1 and any(later[0] - earlier[1] > 0.5 for earlier, later in zip(pieces, pieces[1:]))
-        loss = cue.duration_ms if split else max(0.0, expected - placed) / ratio
+        # Morceaux séparés par un silence : réplique scindée, perte comptée à chaque scission.
+        splits = sum(1 for earlier, later in zip(pieces, pieces[1:]) if later[0] - earlier[1] > 0.5)
+        loss = cue.duration_ms * splits + max(0.0, expected - placed) / ratio
         if loss > 0.5:
             losses[("t", position)] = loss
     ranges = sorted((start, stop) for start, stop, _index in calibration.output_ranges())
@@ -892,11 +895,13 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
     removed = max(0.0, -jump) / ratio
     points = {low, high, (low + high) / 2}
     for cue in target:
+        cancel.tick()
         for bound in (cue.start_ms, cue.end_ms):
             if low <= bound <= high:
                 points.add(bound)
                 points.add(bound - removed)
     for cue in reference:
+        cancel.tick()
         for bound in (cue.start_ms, cue.end_ms):
             for applied in (previous_shift, shift):
                 source = (bound - applied) / ratio
@@ -904,11 +909,17 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
                     points.add(source)
     # Répliques voisines seulement : la jonction ne touche que celles proches de sa plage retirée ou de son silence.
     window = _JUNCTION_WINDOW_MS + abs(jump) / ratio
-    nearby_target = [position for position, cue in enumerate(target)
-                     if cue.end_ms >= low - window and cue.start_ms <= high + window]
+    nearby_target: list[int] = []
+    for position, cue in enumerate(target):
+        cancel.tick()
+        if cue.end_ms >= low - window and cue.start_ms <= high + window:
+            nearby_target.append(position)
     out_low, out_high = low * ratio + min(previous_shift, shift), high * ratio + max(previous_shift, shift)
-    nearby_reference = [position for position, cue in enumerate(reference)
-                        if cue.end_ms >= out_low - window and cue.start_ms <= out_high + window]
+    nearby_reference: list[int] = []
+    for position, cue in enumerate(reference):
+        cancel.tick()
+        if cue.end_ms >= out_low - window and cue.start_ms <= out_high + window:
+            nearby_reference.append(position)
 
     def losses_of(candidate: list[SyncSegment]) -> dict[tuple[str, int], float]:
         return _cue_losses(calibration_of(candidate), reference, target, cancel,
@@ -917,9 +928,10 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
     baseline = losses_of(segments)
     center = (low + high) / 2
     if len(points) > _MAX_JUNCTION_POINTS:
-        # Intervalle très long (segments éloignés) : positions les plus centrales et bornes, recherche bornée.
-        bounded = sorted(points, key=lambda point: abs(point - center))[:_MAX_JUNCTION_POINTS - 2]
-        points = {*bounded, low, high}
+        # Intervalle très long (segments éloignés) : positions les plus proches d'une borne de l'intervalle (juste
+        # après la dernière réplique appariée, juste avant la suivante) ou de son centre ; recherche bornée.
+        bounded = sorted(points, key=lambda point: min(abs(point - low), abs(point - high), abs(point - center)))
+        points = {*bounded[:_MAX_JUNCTION_POINTS - 2], low, high}
 
     def touch_of(candidate: list[SyncSegment]) -> _Touch:
         return _touch_from(losses_of(candidate), baseline, matched_reference, matched_target)
@@ -1041,18 +1053,20 @@ def measure_subtitle_sync(
     provenance = "none"
     # Rapports indiscernables sur la durée commune (écart cumulé < deux bandes d'alignement, 24/25 et 24000/25025
     # sur un court métrage) : même famille, le meilleur score tranche ; la marge de 20 % vaut face aux autres familles.
-    duration = max(1.0, max(ref_items[-1].end, base_targets[-1].end))
+    ref_span = max(item.end for item in ref_items) - ref_items[0].start
+    tgt_span = max(item.end for item in base_targets) - base_targets[0].start
+    duration = max(1.0, min(ref_span, tgt_span))
 
     def distinct(a: _RatioResult, b: _RatioResult) -> bool:
         # Au-delà de deux bandes d'écart cumulé, l'alignement autour d'un écart unique les départage nettement.
         return abs(a.ratio - b.ratio) * duration > 2 * ANCHORED_BAND_MS
 
     rivals_ratio = [result for result in results[1:] if distinct(result, chosen)]
-    if options.explicit is None and rivals_ratio and _margin([chosen.score, rivals_ratio[0].score]) < MARGIN:
-        unit_family = next((result for result in results if result.ratio == 1.0), None)
-        if unit_family is not None and not distinct(unit_family, chosen):
-            pass  # le rapport 1 est déjà de la famille retenue
-        elif unit_family is not None:
+    unit_family = next((result for result in results if result.ratio == 1.0), None)
+    if options.explicit is None and unit_family is not None:
+        if not distinct(unit_family, chosen):
+            chosen = unit_family  # rapport 1 indiscernable du meilleur : aucune conversion
+        elif rivals_ratio and _margin([chosen.score, rivals_ratio[0].score]) < MARGIN:
             chosen = unit_family  # aucune famille ne se détache nettement : rapport 1 conservé
     if options.explicit is not None:
         provenance = "explicit"
@@ -1102,8 +1116,13 @@ def measure_subtitle_sync(
         retry = _best_chain(aligner.edges(_local_offsets(ref_items, near, global_offset, zones)), len(tgt_items),
                             guard)
         new_groups, _outliers = _segments(ref_items, tgt_items, retry, detect_cuts)
-        if sum(len(group) for group in new_groups) < len(kept) + SEGMENT_MIN_PAIRS:
-            break  # passe sans gain réel (moins d'un segment de couples nouveaux)
+        before = {(edge.i0, edge.j0) for edge in kept}
+        gained = [edge for group in new_groups for edge in group if (edge.i0, edge.j0) not in before]
+        gained_span = (max(ref_items[edge.i1].end for edge in gained) - min(ref_items[edge.i0].start for edge in gained)
+                       if gained else 0.0)
+        if sum(len(group) for group in new_groups) <= len(kept) or (
+                len(gained) < SEGMENT_MIN_PAIRS and gained_span < SEGMENT_MIN_MS):
+            break  # passe sans gain réel (ni un segment de couples, ni 30 s de couples nouveaux)
         groups = new_groups
 
     # 4. Segments, calibration et jonctions.
@@ -1134,6 +1153,15 @@ def measure_subtitle_sync(
     if not segments:
         segments = [SyncSegment(0.0, round(global_offset, 1))]
 
+    # Couples dont la cible n'est plus jouée du tout (retirée par une coupe) : ni publiés, ni comptés.
+    placed = calibration_of(segments)
+    removed = {id(edge) for edge in kept if _cue_pair(ref_items, tgt_items, edge, placed) is None}
+    if removed:
+        groups = [[edge for edge in group if id(edge) not in removed] for group in groups]
+        kept = [edge for edge in kept if id(edge) not in removed]
+        matched_ref = {position for edge in kept for position in range(edge.i0, edge.i1 + 1)}
+        matched_tgt = {position for edge in kept for position in range(edge.j0, edge.j1 + 1)}
+
     # Confiance mesurée : scores, part appariée et écart résiduel autour des décalages constants retenus.
     residuals = [abs(_pair_offset(ref_items, tgt_items, edge) - shifts[index])
                  for index, group in enumerate(groups) for edge in group]
@@ -1152,7 +1180,8 @@ def measure_subtitle_sync(
                     or confidence < FALLBACK_MIN_CONFIDENCE or coverage < MIN_COVERAGE)
     if insufficient and fallback is not None:
         # Ancien scan : corrélation globale sur créneaux de 20 ms ; au-delà de la mémoire bornée, diagnostic.
-        scaled = [SubtitleCue(cue.start_ms * ratio, cue.end_ms * ratio) for cue in target[-1:]]
+        latest = max(target, key=lambda cue: cue.end_ms)
+        scaled = [SubtitleCue(latest.start_ms * ratio, latest.end_ms * ratio)]
         if _activity_bin_ms(reference, scaled, extra_ms=30_000.0) > 20.0:
             warnings.append(FALLBACK_TOO_LONG_WARNING)
         else:

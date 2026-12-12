@@ -521,3 +521,57 @@ def test_fully_removed_target_cue_publishes_no_pair() -> None:
     target = match_mod._items([_cue(11_000, 12_000, "réf")], guard)  # source 11–12 s : retirée par le saut
     edge = match_mod._Edge(0, 0, 0, 0, 1.0, "text")
     assert match_mod._cue_pair(reference, target, edge, calibration) is None
+
+
+# ── Troisième relecture du lot A2 ───────────────────────────────────────────────────────────────────────────────
+def test_a_second_split_of_the_same_cue_is_a_new_loss() -> None:
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 1_000), SyncSegment(14_000, 2_000)))
+    target = [_cue(8_000, 18_000)]  # déjà scindée à 10 s, scindée de nouveau à 14 s
+    assert not junction_touch(calibration, [], target, 2, set(), {0}).safe
+
+
+def test_cadence_family_uses_the_common_duration_not_the_last_timestamp() -> None:
+    pal = manual_cadence_choices()[0]
+    ratio = pal.time_stretch_ratio
+    reference = _track(500, start=3_000_000.0)  # mêmes 35 min communes, origine avancée de 50 min
+    target = _target(reference, lambda c: ((c.start_ms - 500) / ratio, (c.end_ms - 500) / ratio))
+    assert measure_subtitle_sync(reference, target).cadence == pal
+
+
+def test_junction_search_keeps_positions_next_to_the_gap_bounds() -> None:
+    guard = match_mod._Cancel(None)
+    # Silence de 300 ms : seule la fenêtre 11,25–11,40 s l'accueille sans toucher une réplique de référence (les
+    # suivantes ne laissent que 100 ms entre elles) ; des centaines de positions candidates au-delà.
+    reference = [_cue(9_000, 11_250)] + [_cue(11_700 + i * 400, 12_000 + i * 400, f"r{i}") for i in range(120)]
+    target = [_cue(8_000, 11_000)] + [_cue(12_000 + i * 300, 12_200 + i * 300) for i in range(150)]
+
+    def calibration_of(segments, confidence=1.0):
+        return SyncCalibration(tuple(segments), confidence=confidence)
+
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], 300.0, (11_000.0, 60_000.0), calibration_of,
+                                               reference, target, set(), set(), 1.0, guard)
+    assert touch.safe and 11_250 <= segment.start_ms <= 11_400
+
+
+def test_exact_merge_is_found_whatever_the_single_candidates_ranking() -> None:
+    guard = match_mod._Cancel(None)
+    ref = match_mod._items([_cue(74_000, 79_000, "Oui je viens avec toi ce soir")], guard)
+    cues = [_cue(1_000 + i * 2_000, 1_800 + i * 2_000, f"Je viens avec toi {i}") for i in range(47)]
+    cues[37] = _cue(75_000, 75_800, "Oui")
+    cues[38] = _cue(76_000, 79_000, "je viens avec toi ce soir")
+    target = match_mod._items(cues, guard)
+    edges = match_mod._Aligner(ref, target, True, guard, 1.0).edges([(0.0, 45_000.0)])
+    assert any(edge.kind == "group" and (edge.j0, edge.j1) == (37, 38) for edge in edges)
+
+
+def test_memory_guard_sees_an_overlapping_long_cue() -> None:
+    pal = manual_cadence_choices()[0]
+    reference = [_cue(i * 1_000_000.0, i * 1_000_000.0 + 2_000, f"Réplique numéro {i}", cue_id=("r", i))
+                 for i in range(5)]
+    # Dernière par début : finit tôt ; la longue réplique qui la chevauche finit au-delà du plafond une fois convertie.
+    target = [_cue(150_000_000.0, 162_000_000.0, "x", cue_id=("t", 0)),
+              _cue(150_000_100.0, 150_002_000.0, "y", cue_id=("t", 1))]
+    measurement = measure_subtitle_sync(reference, target, cadence=CadenceOptions(explicit=pal),
+                                        reference_language="fre", target_language="fre",
+                                        fallback=lambda ratio: pytest.fail("ancien scan au-delà de la mémoire bornée"))
+    assert FALLBACK_TOO_LONG_WARNING in measurement.warnings
