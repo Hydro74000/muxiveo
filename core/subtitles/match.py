@@ -278,10 +278,15 @@ def _items(cues: Sequence[SubtitleCue], cancel: _Cancel) -> list[_Item]:
     by_text: dict[str, list[float]] = defaultdict(list)
     for item in items:
         by_text[item.norm].append(item.start)
+    for starts in by_text.values():
+        starts.sort()
     for item in items:
+        cancel.tick()
         if len(item.norm) >= MIN_UNIQUE_CHARS:
+            # Même texte à ±60 s : débuts triés, deux recherches dichotomiques (jamais toutes les occurrences).
             starts = by_text[item.norm]
-            item.unique = sum(1 for start in starts if abs(start - item.start) <= UNIQUE_WINDOW_MS) == 1
+            item.unique = (bisect.bisect_right(starts, item.start + UNIQUE_WINDOW_MS)
+                           - bisect.bisect_left(starts, item.start - UNIQUE_WINDOW_MS)) == 1
     return items
 
 
@@ -531,12 +536,23 @@ def _best_chain(edges: list[_Edge], target_count: int, cancel: _Cancel) -> list[
     return chain[::-1]
 
 
+@dataclass
+class _TextCache:
+    """Similarités de texte d'une mesure (même langue) : couples simples, groupes ``(sorte, i, j)`` → (valeur,
+    exacte)."""
+
+    singles: dict[tuple[int, int], float] = field(default_factory=dict)
+    groups: dict[tuple[int, int, int], tuple[float, bool]] = field(default_factory=dict)
+
+
 class _Aligner:
     """Candidats et arêtes pour un rapport de cadence ; similarités mémorisées (indépendantes de l'écart)."""
 
     def __init__(self, reference: list[_Item], target: list[_Item], same: bool, cancel: _Cancel,
-                 ratio: float) -> None:
+                 ratio: float, texts: _TextCache | None = None) -> None:
         self.reference, self.target, self.same, self.cancel, self.ratio = reference, target, same, cancel, ratio
+        # Similarités de texte indépendantes du rapport de cadence : partagées par les alignements de la mesure.
+        self.texts = texts if texts is not None else _TextCache()
         self.target_starts = [item.start for item in target]
         self.index = _rare_gram_index(target) if same else {}
         self.exact: dict[str, list[int]] = defaultdict(list)
@@ -546,7 +562,8 @@ class _Aligner:
 
     def similarity(self, i: int, j: int) -> float:
         key = (i, j)
-        cached = self._cache.get(key)
+        cache = self.texts.singles if self.same else self._cache
+        cached = cache.get(key)
         if cached is not None:
             return cached
         ref, tgt = self.reference[i], self.target[j]
@@ -557,7 +574,7 @@ class _Aligner:
                 score *= 0.5
         else:
             score = layout_similarity(ref.cue, tgt.cue, ref.layout, tgt.layout, ref.gap, tgt.gap, self.ratio)
-        self._cache[key] = score
+        cache[key] = score
         return score
 
     @staticmethod
@@ -594,10 +611,10 @@ class _Aligner:
                             min(high, expected + MAX_CANDIDATES * 3 // 2)))
         return sorted(chosen)
 
-    def edges(self, offsets: Sequence[tuple[float, float]]) -> list[_Edge]:
+    def edges(self, offsets: Sequence[tuple[float, float]], groups: bool = True) -> list[_Edge]:
         """Arêtes : couples 1↔1 au-dessus du seuil (``MAX_CANDIDATES`` meilleurs par réplique), puis groupes 1↔2 et
-        2↔1 évalués sur leur texte réuni et leurs bornes, indépendamment des couples simples ; ``offsets`` : (écart
-        local, bande) par réplique de référence."""
+        2↔1 évalués sur leur texte réuni et leurs bornes, indépendamment des couples simples (``groups``) ;
+        ``offsets`` : (écart local, bande) par réplique de référence."""
         kind = "text" if self.same else "layout"
         threshold = _MIN_TEXT_SCORE if self.same else _MIN_LAYOUT_SCORE
         edges: list[_Edge] = []
@@ -618,7 +635,7 @@ class _Aligner:
             for j, score in scored[:MAX_CANDIDATES]:
                 singles[(i, j)] = score
                 edges.append(_Edge(i, i, j, j, score, kind))
-        if self.same:
+        if self.same and groups:
             edges.extend(self._groups(bands, offsets, singles, threshold))
         return edges
 
@@ -638,7 +655,7 @@ class _Aligner:
                             and _jaccard(ref.grams, tgt.grams | nxt.grams) >= _GROUP_PREFILTER):
                         best_single = max(singles.get((i, j), 0.0), singles.get((i, j + 1), 0.0))
                         needed = max(threshold, best_single + _GROUP_GAIN) + _GROUP_PENALTY
-                        joined = self._joined(ref.norm, f"{tgt.norm} {nxt.norm}", needed) - _GROUP_PENALTY
+                        joined = self._group((1, i, j), ref.norm, f"{tgt.norm} {nxt.norm}", needed) - _GROUP_PENALTY
                         if joined >= threshold and joined > best_single + _GROUP_GAIN:
                             groups.append(_Edge(i, i, j, j + 1, joined, "group"))
                 if i + 1 < len(self.reference):  # 2 ↔ 1
@@ -649,10 +666,22 @@ class _Aligner:
                             and _jaccard(ref.grams | nxt_ref.grams, tgt.grams) >= _GROUP_PREFILTER):
                         best_single = max(singles.get((i, j), 0.0), singles.get((i + 1, j), 0.0))
                         needed = max(threshold, best_single + _GROUP_GAIN) + _GROUP_PENALTY
-                        joined = self._joined(f"{ref.norm} {nxt_ref.norm}", tgt.norm, needed) - _GROUP_PENALTY
+                        joined = self._group((2, i, j), f"{ref.norm} {nxt_ref.norm}", tgt.norm,
+                                             needed) - _GROUP_PENALTY
                         if joined >= threshold and joined > best_single + _GROUP_GAIN:
                             groups.append(_Edge(i, i + 1, j, j, joined, "group"))
         return groups
+
+    def _group(self, key: tuple[int, int, int], a: str, b: str, needed: float) -> float:
+        """Similarité d'un groupe mémorisée : valeur exacte, ou majorant tant qu'il reste sous le seuil demandé."""
+        if needed > 1.0:
+            return 0.0  # même un texte identique ne battrait pas le meilleur couple simple
+        cached = self.texts.groups.get(key)
+        if cached is not None and (cached[1] or cached[0] < needed):
+            return cached[0]
+        value = self._joined(a, b, needed)
+        self.texts.groups[key] = (value, value >= needed)
+        return value
 
     @staticmethod
     def _joined(a: str, b: str, needed: float = 0.0) -> float:
@@ -833,11 +862,11 @@ def _cue_losses(calibration: SyncCalibration, reference: Sequence[SubtitleCue], 
                 target_positions: Sequence[int] | None = None,
                 threshold: float = 0.5) -> dict[tuple[str, int], float]:
     """Perte (ms) par réplique sous toute la calibration (sauts précédents compris), d'après ses plages réelles :
-    cible dont une partie n'est plus jouée (``source_intervals``, rognage initial à zéro excepté) ou coupée en
-    morceaux par un silence, référence tombant dans un silence entre deux plages jouées (``output_ranges``).
-    Seules les pertes au-delà de ``threshold`` sont rendues."""
+    cible dont une partie n'est plus jouée (``source_intervals``, rognage à zéro compris : il se retrouve dans la
+    perte d'avant la jonction et s'annule dans la comparaison de :func:`_touch_from`) ou coupée en morceaux par un
+    silence, référence tombant dans un silence entre deux plages jouées (``output_ranges``). Seules les pertes
+    au-delà de ``threshold`` sont rendues."""
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
-    first_shift = calibration.segments[0].shift_ms
     losses: dict[tuple[str, int], float] = {}
     for position in range(len(target)) if target_positions is None else target_positions:
         cue = target[position]
@@ -845,9 +874,7 @@ def _cue_losses(calibration: SyncCalibration, reference: Sequence[SubtitleCue], 
             cancel.tick()
         pieces = list(calibration.source_intervals(cue.start_ms, cue.end_ms))
         placed = sum(b - a for a, b, _source in pieces)
-        # Rognage au début de la sortie (instant négatif du premier segment) : sans rapport avec une jonction.
-        trim = max(0.0, min(cue.duration_ms * ratio, -(cue.start_ms * ratio + first_shift)))
-        expected = cue.duration_ms * ratio - trim
+        expected = cue.duration_ms * ratio
         # Morceaux séparés par un silence : réplique scindée, perte comptée à chaque scission.
         splits = sum(1 for earlier, later in zip(pieces, pieces[1:]) if later[0] - earlier[1] > 0.5)
         loss = cue.duration_ms * splits + max(0.0, expected - placed) / ratio
@@ -918,7 +945,8 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
     for cue in target:
         cancel.tick()
         for bound in (cue.start_ms, cue.end_ms):
-            if low <= bound <= high:
+            # Borne et borne ramenée avant la plage retirée, chacune gardée si elle tombe dans la recherche.
+            if low - removed - 1.0 <= bound <= high + removed + 1.0:
                 points.add(bound)
                 points.add(bound - removed)
     for cue in reference:
@@ -1096,7 +1124,7 @@ def loss_cell(reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue], r
     de la vérification détaillée quand elle la dépasse (horodatages très grands). Deux pertes arrondies à la même
     cellule sont égales (ordre transitif)."""
     magnitude = max([abs(value) for value in extra] + [1.0])
-    for cue in (*reference, *target):
+    for cue in itertools.chain(reference, target):
         if cancel is not None:
             cancel.tick()
         magnitude = max(magnitude, abs(cue.start_ms), abs(cue.end_ms))
@@ -1357,18 +1385,30 @@ def _ratio(cadence: CadenceMismatch | None) -> float:
     return cadence.time_stretch_ratio if cadence is not None else 1.0
 
 
+def _sampled_positions(count: int, sample: int) -> set[int]:
+    """Une réplique sur ``sample``, à une place différente dans chaque tranche (suite de Weyl du nombre d'or) :
+    une alternance régulière (cartons absents de l'autre piste une réplique sur deux) n'est jamais seule retenue."""
+    golden = (math.sqrt(5.0) - 1.0) / 2.0
+    positions = set()
+    for slot in range(0, count, sample):
+        position = slot + int(((slot // sample) * golden) % 1.0 * sample)
+        positions.add(min(position, count - 1))
+    return positions
+
+
 def _evaluate(aligner: _Aligner, reference: list[_Item], anchors: list[_Anchor], offset: float,
-              sample: int = 1, *, global_only: bool = False) -> tuple[float, list[_Edge]]:
+              sample: int = 1, *, global_only: bool = False, groups: bool = True) -> tuple[float, list[_Edge]]:
     """Score d'alignement autour de l'écart ``offset`` (ancres voisines de cet écart), sur une réplique de référence
     sur ``sample``. ``global_only`` (comparaison des rapports de cadence) : écart unique, bande ±2 s, sans ancre
-    locale (les ancres suivraient la dérive d'un rapport voisin et l'effaceraient)."""
+    locale (les ancres suivraient la dérive d'un rapport voisin et l'effaceraient). ``groups`` : groupes 1↔2 / 2↔1
+    compris (comparaisons de candidats : couples simples seuls, mêmes règles pour tous)."""
     near = [anchor for anchor in anchors if abs(anchor.offset - offset) <= REANCHOR_BAND_MS]
     local = ([(offset, ANCHORED_BAND_MS)] * len(reference) if global_only
              else _local_offsets(reference, near, offset))
     if sample > 1:
-        kept = set(range(0, len(reference), sample))
+        kept = _sampled_positions(len(reference), sample)
         local = [value if position in kept else (offset, -1.0) for position, value in enumerate(local)]
-    edges = [edge for edge in aligner.edges(local)]
+    edges = aligner.edges(local, groups)
     chain = _best_chain(edges, len(aligner.target), aligner.cancel)
     return sum(edge.score for edge in chain), chain
 
@@ -1442,6 +1482,7 @@ def measure_subtitle_sync(
     sample = max(1, len(ref_items) // 300)
     results: list[_RatioResult] = []
     aligners: dict[float, _Aligner] = {}
+    texts = _TextCache()
     for cadence_value in _ratio_candidates(options):
         guard.check()
         ratio = _ratio(cadence_value)
@@ -1456,9 +1497,9 @@ def measure_subtitle_sync(
         for offset, weight in [*text_peaks[:2], *activity[:1], *text_peaks[2:], *activity[1:]]:
             if all(abs(offset - other) > 1000.0 for other, _weight in peaks):
                 peaks.append((offset, weight))
-        aligner = _Aligner(ref_items, tgt_items, same, guard, ratio)
+        aligner = _Aligner(ref_items, tgt_items, same, guard, ratio, texts)
         aligners[ratio] = aligner
-        score = max((_evaluate(aligner, ref_items, anchors, offset, sample, global_only=True)[0]
+        score = max((_evaluate(aligner, ref_items, anchors, offset, sample, global_only=True, groups=False)[0]
                      for offset, _w in peaks[:5]), default=0.0)
         results.append(_RatioResult(cadence_value, ratio, score, peaks, anchors, coarse))
     ref_span = max(item.end for item in ref_items) - ref_items[0].start
@@ -1470,10 +1511,11 @@ def measure_subtitle_sync(
     if chosen.coarse:
         warnings.append(COARSE_ACTIVITY_WARNING)
 
-    # Écart global : chaque pic évalué par l'alignement complet ; marge face au meilleur alignement différent.
+    # Écart global : chaque pic évalué par l'alignement complet des couples simples ; marge face au meilleur
+    # alignement différent ; groupes ajoutés pour l'écart retenu seulement.
     evaluations = []
     for offset, _weight in chosen.peaks[:5] or [(0.0, 0.0)]:
-        total, chain = _evaluate(aligner, ref_items, chosen.anchors, offset)
+        total, chain = _evaluate(aligner, ref_items, chosen.anchors, offset, groups=False)
         evaluations.append((total, offset, chain))
     evaluations.sort(key=lambda value: -value[0])
     total, global_offset, chain = evaluations[0]
@@ -1482,12 +1524,15 @@ def measure_subtitle_sync(
               if len(chosen_pairs & {(edge.i0, edge.j0) for edge in value[2]}) < 0.9 * max(1, len(chosen_pairs))]
     if rivals and _margin([total, rivals[0]]) < MARGIN:
         warnings.append(LOW_MARGIN_WARNING)
+    if same:
+        _total, chain = _evaluate(aligner, ref_items, chosen.anchors, global_offset)
 
     # 3. Réancrage itératif des zones sans couple retenu, autour des écarts confirmés voisins.
     near = [anchor for anchor in chosen.anchors if abs(anchor.offset - global_offset) <= REANCHOR_BAND_MS]
     groups, _outliers = _segments(ref_items, tgt_items, chain, detect_cuts)
     zones: dict[int, float] = {}
-    for _pass in range(6):
+    # Chaque passe gagne au moins une réplique de référence : nombre de passes borné par la piste.
+    for _pass in range(len(ref_items)):
         kept = [edge for group in groups for edge in group]
         runs = _unmatched_runs(ref_items, {position for edge in kept for position in range(edge.i0, edge.i1 + 1)})
         if not runs:
@@ -1548,9 +1593,13 @@ def measure_subtitle_sync(
     residuals = [abs(_pair_offset(ref_items, tgt_items, edge) - shifts[index])
                  for index, group in enumerate(groups) for edge in group]
     spread = float(np.percentile(residuals, 90)) if residuals else math.inf
-    shorter = min(len(reference), len(target))
+    # Part appariée de la piste la plus courte (ses propres répliques : un groupe 2↔1 n'en apparie qu'une) ;
+    # longueurs égales : la plus faible des deux parts.
+    shares = [len(matched) / len(cues) for matched, cues in ((matched_ref, reference), (matched_tgt, target))
+              if len(cues) == min(len(reference), len(target))]
+    share = min(shares)
     mean_score = float(np.mean([edge.score for edge in kept])) if kept else 0.0
-    confidence = mean_score * min(1.0, len(matched_ref) / max(1, shorter)) / 0.8
+    confidence = mean_score * min(1.0, share) / 0.8
     confidence *= max(0.0, 1.0 - spread / 500.0) if math.isfinite(spread) else 0.0
     confidence = max(0.0, min(1.0, confidence))
     if LOW_MARGIN_WARNING in warnings:
@@ -1558,7 +1607,7 @@ def measure_subtitle_sync(
     calibration = calibration_of(segments, confidence)
     coverage = _coverage(ref_items, tgt_items, kept, calibration)
 
-    insufficient = (len(kept) < FALLBACK_MIN_PAIRS or len(matched_ref) < FALLBACK_MIN_SHARE * shorter
+    insufficient = (len(kept) < FALLBACK_MIN_PAIRS or share < FALLBACK_MIN_SHARE
                     or confidence < FALLBACK_MIN_CONFIDENCE or coverage < MIN_COVERAGE)
     if insufficient and fallback is not None:
         # Ancien scan : corrélation globale sur créneaux de 20 ms ; au-delà de la mémoire bornée, diagnostic.
@@ -1602,7 +1651,7 @@ def _cue_pair(reference: list[_Item], target: list[_Item], edge: _Edge,
               calibration: SyncCalibration) -> CuePair | None:
     """Couple publié ; ``None`` si la cible n'est plus jouée du tout (aucun écart réel à publier)."""
     ref_start = reference[edge.i0].cue.start_ms
-    ref_end = reference[edge.i1].cue.end_ms
+    ref_end = max(reference[position].cue.end_ms for position in range(edge.i0, edge.i1 + 1))  # union du groupe
     span = _placed_span(calibration, [target[position].cue for position in range(edge.j0, edge.j1 + 1)])
     if span is None:
         return None

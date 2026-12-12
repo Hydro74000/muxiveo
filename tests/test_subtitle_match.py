@@ -1001,3 +1001,128 @@ def test_one_cue_trimmed_under_the_threshold_keeps_the_exact_model_and_the_budge
     exact = junction_touch(_calibration_of([*segments, segment]), reference, target, 2, {0}, set())
     assert (exact.matched_ms, exact.unmatched_ms) == pytest.approx((touch.matched_ms, touch.unmatched_ms))
     assert touch.matched_ms == pytest.approx(300.4)  # 0,4 ms déjà perdues + 300 ms de silence nouveau
+
+
+# ── Treizième relecture du lot A2 ───────────────────────────────────────────────────────────────────────────────
+def test_cut_after_a_segment_starting_below_zero_is_not_hidden_by_the_initial_trim() -> None:
+    # Le premier segment ne joue rien (sortie négative) ; le second joue 2–4 s en entier, la coupe en retire 500 ms.
+    calibration = SyncCalibration((SyncSegment(0, -5_000), SyncSegment(1_000, 0), SyncSegment(3_000, -500)))
+    touch = junction_touch(calibration, [], [_cue(2_000, 4_000)], 2, set(), {0})
+    assert not touch.safe and touch.matched_ms == pytest.approx(500.0)
+
+
+def test_junction_position_brought_back_from_a_bound_outside_the_gap() -> None:
+    guard = match_mod._Cancel(None)
+    target = [_cue(700, 1_190), _cue(1_375, 1_900), _cue(1_375, 2_000)]
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], -300.0, (1_000.0, 1_200.0), _calibration_of, [],
+                                               target, set(), {0, 1, 2}, 1.0, guard)
+    assert segment.start_ms == pytest.approx(1_075.0) and touch.matched_ms == pytest.approx(115.0)
+
+
+def test_cadence_is_found_when_every_other_reference_cue_is_a_missing_card() -> None:
+    cadence = next(choice for choice in manual_cadence_choices() if choice.time_stretch_ratio > 1.0)
+    ratio = cadence.time_stretch_ratio
+    rng = random.Random(5)
+    reference, common, t = [], [], 5_000.0
+    for i in range(600):
+        if i % 2:
+            text = " ".join(rng.sample(WORDS, 6)).capitalize() + "."
+            common.append(len(reference))
+        else:
+            text = f"Carton {i} qxz vbk wpy"
+        reference.append(SubtitleCue(t, t + 2_000, text, cue_id=("r", i), plain=text))
+        t += 9_000
+    target = [SubtitleCue(reference[i].start_ms / ratio, reference[i].end_ms / ratio, reference[i].plain,
+                          cue_id=("t", i), plain=reference[i].plain) for i in common]
+    measurement = measure_subtitle_sync(reference, target, cadence=CadenceOptions(choices=(cadence,)))
+    assert measurement.cadence is not None and measurement.cadence.time_stretch_ratio == pytest.approx(ratio)
+    assert len(measurement.pairs) >= 295
+
+
+def test_sampled_positions_never_keep_a_single_parity() -> None:
+    positions = match_mod._sampled_positions(600, 2)
+    assert len(positions) == 300 and {position % 2 for position in positions} == {0, 1}
+
+
+def test_eight_successive_cuts_are_all_reanchored() -> None:
+    # Premier segment long (écart global à 0) : chaque passe de réancrage ne rattrape que la coupe suivante.
+    rng = random.Random(8)
+    vocabulary = ["".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(rng.randint(3, 8)))
+                  for _ in range(3000)]
+    reference, t = [], 5_000.0
+    for i in range(410):
+        text = " ".join(rng.sample(vocabulary, rng.randint(3, 7))).capitalize() + "."
+        duration = rng.uniform(900, 3_500)
+        reference.append(SubtitleCue(t, t + duration, text, cue_id=("r", i), plain=text))
+        t += duration + rng.uniform(300, 6_000)
+    bounds = [reference[130 + 35 * k].start_ms - 100 for k in range(8)]
+
+    def place(cue):  # 40 s retirés de la cible après chaque borne, la suite avancée d'autant
+        if any(bound <= cue.start_ms < bound + 40_000.0 for bound in bounds):
+            return None
+        moved = 40_000.0 * sum(1 for bound in bounds if cue.start_ms >= bound)
+        return cue.start_ms - moved, cue.end_ms - moved
+
+    target = _target(reference, place)
+    measurement = measure_subtitle_sync(reference, target)
+    assert len(measurement.pairs) == len(target)
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [40_000.0 * k for k in range(9)]
+
+
+def test_merged_groups_count_the_shorter_track_own_cues() -> None:
+    # 22 groupes 2↔1 entrelacés de répliques propres à chaque piste : 22 cibles appariées sur 88 (25 %), alors que
+    # 44 références sur 110 le sont.
+    rng = random.Random(9)
+    reference, target, t = [], [], 5_000.0
+    for k in range(22):
+        a, b = (" ".join(rng.sample(WORDS, 5)).capitalize() + "." for _ in range(2))
+        reference += [_cue(t, t + 1_500, a), _cue(t + 1_700, t + 3_200, b)]
+        target.append(_cue(t, t + 3_200, f"{a} {b}"))
+        for n in range(3):
+            reference.append(_cue(t + 5_000 + 4_000 * n, t + 6_500 + 4_000 * n, f"Réf {k} {n} qzx"))
+            target.append(_cue(t + 6_000 + 4_000 * n, t + 7_500 + 4_000 * n, f"Wkv {k} {n} pjy"))
+        t += 20_000
+    called: list[float] = []
+    measurement = measure_subtitle_sync(reference, target,
+                                        fallback=lambda ratio: called.append(ratio) or (SyncCalibration.linear(0), 0.3))
+    assert called and measurement.method == "correlation"
+
+
+def test_group_end_delta_uses_the_union_of_the_reference_cues() -> None:
+    guard = match_mod._Cancel(None)
+    reference = match_mod._items([_cue(5_000, 9_000, "un"), _cue(6_000, 7_800, "deux")], guard)
+    target = match_mod._items([_cue(5_000, 9_000, "un deux")], guard)
+    edge = match_mod._Edge(0, 1, 0, 0, 0.9, "group")
+    pair = match_mod._cue_pair(reference, target, edge, SyncCalibration.linear(0))
+    assert pair is not None and pair.delta_start_ms == 0 and pair.delta_end_ms == 0
+
+
+def test_uniqueness_of_identical_texts_is_linear() -> None:
+    cues = [_cue(1_000.0 * i, 1_000.0 * i + 500, "toujours la même réplique") for i in range(20_000)]
+    started = time.perf_counter()
+    items = match_mod._items(cues, match_mod._Cancel(None))
+    assert time.perf_counter() - started < 1.0 and not any(item.unique for item in items)
+
+
+def test_dense_overlapping_two_line_cues_stay_within_the_budget() -> None:
+    rng = random.Random(3)
+
+    def line() -> str:
+        while True:
+            text = " ".join(rng.sample(WORDS, rng.randint(4, 9)))
+            if 25 <= len(text) <= 38:
+                return text
+
+    reference, target, t = [], [], 5_000.0
+    for i in range(1500):
+        text = f"{line().capitalize()}\n{line()}."
+        duration = rng.uniform(2_500, 8_000)
+        shift = 0 if i < 750 else 1_500
+        reference.append(SubtitleCue(t, t + duration, text, cue_id=("r", i), plain=text))
+        target.append(SubtitleCue(t - shift, t + duration - shift, text, cue_id=("t", i), plain=text))
+        t += rng.uniform(2_000, 5_000)
+    started = time.perf_counter()
+    measurement = measure_subtitle_sync(reference, target)
+    assert time.perf_counter() - started < 1.0
+    assert len(measurement.pairs) == 1500
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0, 1_500.0]
