@@ -575,3 +575,37 @@ def test_memory_guard_sees_an_overlapping_long_cue() -> None:
                                         reference_language="fre", target_language="fre",
                                         fallback=lambda ratio: pytest.fail("ancien scan au-delà de la mémoire bornée"))
     assert FALLBACK_TOO_LONG_WARNING in measurement.warnings
+
+
+# ── Quatrième relecture du lot A2 ───────────────────────────────────────────────────────────────────────────────
+def test_short_excerpt_keeps_pal_when_its_score_is_clearly_better() -> None:
+    pal = manual_cadence_choices()[0]
+    ratio = pal.time_stretch_ratio
+    reference = [_cue(1_000 + i * 4_500, 3_000 + i * 4_500, f"Réplique numéro {i} du court extrait", cue_id=("r", i))
+                 for i in range(20)]  # ≈ 90 s : rapport 1 et PAL divergent de moins de 4 s
+    target = _target(reference, lambda c: (c.start_ms / ratio, c.end_ms / ratio))
+    measurement = measure_subtitle_sync(reference, target)
+    assert measurement.cadence == pal and len(measurement.pairs) == 20
+
+
+def test_junction_search_is_exhaustive_even_with_dense_bounds_at_both_ends() -> None:
+    guard = match_mod._Cancel(None)
+    # Bornes denses aux deux extrémités ; seule position sûre vers 19,5 s, au milieu d'un intervalle de 40 s.
+    reference = ([_cue(10_000 + i * 400, 10_300 + i * 400, f"a{i}") for i in range(23)]
+                 + [_cue(19_700 + i * 400, 20_000 + i * 400, f"b{i}") for i in range(75)])
+    target = [_cue(8_000, 10_000)] + [_cue(50_000 + i * 300, 50_200 + i * 300) for i in range(50)]
+
+    def calibration_of(segments, confidence=1.0):
+        return SyncCalibration(tuple(segments), confidence=confidence)
+
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], 300.0, (10_000.0, 50_000.0), calibration_of,
+                                               reference, target, set(), set(), 1.0, guard)
+    assert touch.safe and 19_200 <= segment.start_ms <= 19_400
+
+
+def test_merge_with_misspelled_halves_is_kept() -> None:
+    guard = match_mod._Cancel(None)
+    ref = match_mod._items([_cue(1_000, 4_000, "Viens vite avec moi")], guard)
+    target = match_mod._items([_cue(1_000, 2_200, "Vien vit"), _cue(2_400, 4_000, "Avc moy")], guard)
+    edges = match_mod._Aligner(ref, target, True, guard, 1.0).edges([(0.0, 2_000.0)])
+    assert any(edge.kind == "group" and (edge.j0, edge.j1) == (0, 1) for edge in edges)
