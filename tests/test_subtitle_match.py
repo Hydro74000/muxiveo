@@ -434,3 +434,90 @@ def test_cancellation_is_checked_inside_the_long_loops(monkeypatch) -> None:
 
     with pytest.raises(SubtitleSyncError, match="annulée"):
         measure_subtitle_sync(reference, target, cancel=cancel)
+
+
+# ── Seconde relecture du lot A2 ─────────────────────────────────────────────────────────────────────────────────
+def test_restored_target_cue_does_not_hide_a_new_reference_loss() -> None:
+    # La seconde jonction rétablit 12–13 s de la cible mais crée un silence de 10 à 11 s sur une réplique de
+    # référence : les pertes se comparent réplique par réplique, jamais en durées cumulées.
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, -5_000), SyncSegment(11_000, 0)))
+    reference = [_cue(10_000, 11_000, "réf")]
+    target = [_cue(12_000, 13_000)]
+    assert not junction_touch(calibration, reference, target, 2, {0}, {0}).safe
+
+
+def test_split_cue_trimmed_at_the_start_is_still_reported() -> None:
+    calibration = SyncCalibration((SyncSegment(0, -5_000), SyncSegment(10_000, -1_000)))
+    target = [_cue(4_000, 12_000)]  # rognée au départ (−5 s), puis scindée par la jonction à 10 s
+    assert not junction_touch(calibration, [], target, 1, set(), {0}).safe
+
+
+def test_rounded_junction_candidates_never_duplicate_the_previous_start() -> None:
+    guard = match_mod._Cancel(None)
+
+    def calibration_of(segments, confidence=1.0):
+        return SyncCalibration(tuple(segments), confidence=confidence)
+
+    segment, _touch = match_mod._place_junction([SyncSegment(0, 0), SyncSegment(10, 500)], 900.0, (10.0001, 20.0),
+                                                calibration_of, [], [], set(), set(), 1.0, guard)
+    assert segment.start_ms > 10
+
+
+def test_short_texts_keep_their_character_similarity() -> None:
+    assert match_mod._Aligner._joined("merci", "emrci") >= 0.5
+
+
+def test_repeated_card_at_zero_ten_and_one_hundred_twenty_seconds_is_not_an_anchor() -> None:
+    guard = match_mod._Cancel(None)
+    items = match_mod._items([_cue(start, start + 2_000, "Vingt ans plus tard") for start in (0, 10_000, 120_000)],
+                             guard)
+    assert match_mod._text_anchor_pairs(items, items, guard) == []
+
+
+def test_group_in_a_dense_band_is_still_considered() -> None:
+    guard = match_mod._Cancel(None)
+    ref = match_mod._items([_cue(74_000, 79_000, "Oui je viens avec toi ce soir")], guard)
+    cues = [_cue(1_000 + i * 2_000, 1_800 + i * 2_000, f"Mot {i}") for i in range(47)]
+    cues[37] = _cue(75_000, 75_800, "Oui")
+    cues[38] = _cue(76_000, 79_000, "je viens avec toi ce soir")
+    target = match_mod._items(cues, guard)
+    edges = match_mod._Aligner(ref, target, True, guard, 1.0).edges([(0.0, 45_000.0)])
+    assert any(edge.kind == "group" and (edge.j0, edge.j1) == (37, 38) for edge in edges)
+
+
+def test_three_successive_forty_second_ruptures_are_all_reanchored() -> None:
+    reference = _track(800)
+    for i in range(200, 800):
+        cue = reference[i]
+        short = f"{random.Random(i).choice(['Oui', 'Non', 'Ah', 'Bon', 'Va'])} {i}"
+        reference[i] = _cue(cue.start_ms, cue.end_ms, short, cue_id=cue.cue_id)
+    cuts = [reference[index].start_ms - 50 for index in (200, 400, 600)]
+
+    def place(c):
+        shift = -40_000.0 * sum(1 for cut in cuts if c.start_ms >= cut)
+        return c.start_ms + shift, c.end_ms + shift
+
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(reference, _target(reference, place))
+              .calibration.segments]
+    assert shifts[0] == 0.0 and shifts[-1] == 120_000.0 and {40_000.0, 80_000.0} <= set(shifts)
+
+
+def test_memory_guard_uses_the_converted_target_times() -> None:
+    pal = manual_cadence_choices()[0]
+    reference = [_cue(i * 1_000_000.0, i * 1_000_000.0 + 2_000, f"Réplique numéro {i}", cue_id=("r", i))
+                 for i in range(5)]
+    # Brut sous le plafond (≈ 46,6 h), au-delà après conversion PAL → cinéma.
+    target = [_cue(162_000_000.0, 162_002_000.0, "x", cue_id=("t", 0))]
+    measurement = measure_subtitle_sync(reference, target, cadence=CadenceOptions(explicit=pal),
+                                        reference_language="fre", target_language="fre",
+                                        fallback=lambda ratio: pytest.fail("ancien scan au-delà de la mémoire bornée"))
+    assert FALLBACK_TOO_LONG_WARNING in measurement.warnings
+
+
+def test_fully_removed_target_cue_publishes_no_pair() -> None:
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, -5_000)))
+    guard = match_mod._Cancel(None)
+    reference = match_mod._items([_cue(11_000, 12_000, "réf")], guard)
+    target = match_mod._items([_cue(11_000, 12_000, "réf")], guard)  # source 11–12 s : retirée par le saut
+    edge = match_mod._Edge(0, 0, 0, 0, 1.0, "text")
+    assert match_mod._cue_pair(reference, target, edge, calibration) is None
