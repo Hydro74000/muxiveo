@@ -213,7 +213,6 @@ class SyncStudioDialog(QDialog):
     #: Diagnostics de lecture par rôle ({"ref"|"tgt": texte}) : seuls les rôles lus à cette tentative sont remplacés.
     _cue_role_status = Signal(object)
     _segment_audio_ready = Signal(object, object, object, float, object)
-    _subtitles_ready = Signal(object, object)
     _auto_sub_sync_ready = Signal(object)
     _auto_sub_sync_failed = Signal(str)
     _auto_sync_review = Signal(object, object)
@@ -369,7 +368,6 @@ class SyncStudioDialog(QDialog):
         self._cues_unavailable.connect(self._on_cues_unavailable)
         self._cue_role_status.connect(self._on_cue_role_status)
         self._segment_audio_ready.connect(self._on_segment_audio_ready)
-        self._subtitles_ready.connect(self._on_subtitles_ready)
         self._auto_sub_sync_ready.connect(self._on_auto_sub_sync_ready)
         self._auto_sub_sync_failed.connect(self._on_auto_sub_sync_failed)
         self._auto_sync_review.connect(self._on_auto_sync_review)
