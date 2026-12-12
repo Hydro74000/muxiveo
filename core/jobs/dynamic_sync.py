@@ -7,7 +7,7 @@ from typing import Any
 
 from core.jobs.source_sync import measure_pair
 from core.workflows.audio_sync_scan import AudioSyncScanner
-from core.workflows.sync_ownership import MeasuredSync
+from core.workflows.sync_ownership import MeasuredSync, first_eligible_subtitle
 
 
 def perform_dynamic_sync(
@@ -26,9 +26,8 @@ def perform_dynamic_sync(
     donor_source = sources[1]
 
     ref_audio = next((t for t in ref_source.tracks if t.track_type == "audio"), None)
-    ref_sub = next((t for t in ref_source.tracks if t.track_type == "subtitle" and t.enabled), None)
-    if ref_sub is None:
-        ref_sub = next((t for t in ref_source.tracks if t.track_type == "subtitle"), None)
+    # Choix automatiques : sous-titres éligibles à la mesure seulement (jamais un sous-titre image).
+    ref_sub = first_eligible_subtitle(ref_source.tracks)
 
     donor_tracks = [t for t in donor_source.tracks if t.enabled]
     target_audio = next((t for t in donor_tracks if t.track_type == "audio"), None)
@@ -37,7 +36,7 @@ def perform_dynamic_sync(
         sync_audio = next((t for t in donor_source.tracks if t.track_type == "audio" and t.language == ref_audio.language), None)
     if sync_audio is None:
         sync_audio = target_audio
-    target_sub = next((t for t in donor_tracks if t.track_type == "subtitle"), None)
+    target_sub = first_eligible_subtitle(donor_tracks)
 
     # 1. Audio vs Audio si disponible
     if sync_audio and ref_audio:

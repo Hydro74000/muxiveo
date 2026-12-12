@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from core.bluray_dovi import BluRayDolbyVision
@@ -349,6 +350,9 @@ class RemuxConfig:
     #: Avance (ns) de toute la sortie de l'assemblage natif pour garder un sous-titre lu directement antérieur au départ
     #: de sa source (comme ``avoid_negative_ts`` de FFmpeg) : état runtime, fixé une fois les délais résolus.
     native_lead_ns: int = field(default=0, repr=False)
+    #: État de synchro du plan Hybrid (``hybrid_matrix.HybridPlanSync``) d'où ses champs de synchro sont projetés :
+    #: état runtime, absent du contrat JSON, ignoré s'ils ont changé depuis la projection.
+    hybrid_sync: Any = field(default=None, repr=False, compare=False)
     crossfade_ms: int = 80
     clean_nfo: bool = True
 

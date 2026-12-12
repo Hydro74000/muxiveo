@@ -25,6 +25,8 @@ from core.workflows.sync_ownership import (
     SYNC_OWN_USER,
     MeasuredSync,
     apply_subtitle_measurement,
+    first_eligible_subtitle,
+    inherited_position,
     inherits_source_sync,
     own_track_payload,
 )
@@ -832,41 +834,87 @@ def resolve_plan_cadence_methods(config: RemuxConfig, ffmpeg_bin, ffprobe_bin, c
 
 @dataclass
 class HybridPlanSync:
-    """État de synchro d'un plan Hybrid (hors ``RemuxConfig``) : calibrations **de source** (donneurs) et synchros
-    **propres** de pistes (identité ``(source, entry_id)`` → calibration, provenance), 0 ms comprise. Le plan est
-    toujours reconstruit depuis cet état (``project_plan_sync``), jamais édité pas à pas."""
+    """État de synchro d'un plan Hybrid : calibrations **de source** (donneurs) et synchros **propres** de pistes
+    (identité ``(source, entry_id)`` → calibration, provenance), 0 ms comprise. Conservé avec le plan
+    (``RemuxConfig.hybrid_sync``, empreinte de sa projection) : le plan est toujours reconstruit depuis cet état
+    (``project_plan_sync``), jamais relu depuis sa propre projection ni édité pas à pas."""
 
     mode: str
     sources: dict[int, SyncCalibration] = field(default_factory=dict)
     tracks: dict[tuple[int, str], tuple[SyncCalibration, str]] = field(default_factory=dict)
+    projection: tuple | None = field(default=None, repr=False, compare=False)
+
+    def copy(self) -> HybridPlanSync:
+        """Copie modifiable (l'état conservé est partagé par les copies superficielles du plan)."""
+        return HybridPlanSync(self.mode, dict(self.sources), dict(self.tracks))
 
 
-def plan_sync_of(config: RemuxConfig) -> HybridPlanSync:
-    """État de synchro lu dans un plan : calibration de chaque source (mode physique : la sienne ; conteneur :
-    décalage de ses pistes héritières), synchros propres marquées (``sync_own``)."""
+def _sync_fingerprint(config: RemuxConfig) -> tuple:
+    """Empreinte des champs de synchro du plan : l'état conservé ne vaut que s'ils n'ont pas changé depuis."""
+    import json
+
+    return (config.sync_mode, config.sync_subtitles, json.dumps(config.sync_calibrations, sort_keys=True),
+            tuple((index, track.entry_id, track.time_shift_ms, json.dumps(track.sync_calibration, sort_keys=True),
+                   track.sync_own) for index, source in enumerate(config.sources) for track in source.tracks))
+
+
+def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
+    """État lu dans un plan qui n'en porte pas (préparation, plan modifié hors de cet état) : calibration de chaque
+    source (physique : la sienne ; sinon décalage le plus courant de ses pistes héritières, activées d'abord) ;
+    synchros propres marquées ; pistes héritières non marquées placées autrement par le muxage (calibration de
+    piste différente de celle de la source, décalage différent) → synchro propre, position conservée."""
+    from collections import Counter
+
     plan = HybridPlanSync(config.sync_mode)
     for index, source in enumerate(config.sources):
         payload = config.sync_calibrations.get(str(index))
+        source_calibration: SyncCalibration | None = None
         if payload is not None:
             try:
-                plan.sources[index] = SyncCalibration.from_dict(payload)
+                source_calibration = SyncCalibration.from_dict(payload)
             except ValueError:
-                pass
+                payload = None
+        heirs = [track for track in source.tracks if inherits_source_sync(track, config.sync_subtitles)]
+        if source_calibration is None:
+            shifted_heirs = [track for track in heirs if track.sync_calibration is None]
+            pool = [track for track in shifted_heirs if track.enabled] or shifted_heirs
+            common = Counter(int(track.time_shift_ms or 0) for track in pool).most_common(1)
+            if common and common[0][0]:
+                source_calibration = SyncCalibration.linear(common[0][0])
+        if source_calibration is not None:
+            plan.sources[index] = source_calibration
         for track in source.tracks:
             if track.sync_own:
                 calibration = (SyncCalibration.from_dict(track.sync_calibration) if track.sync_calibration is not None
                                else SyncCalibration.linear(int(track.time_shift_ms or 0)))
                 plan.tracks[(index, track.entry_id)] = (calibration, track.sync_own)
-            elif index not in plan.sources and inherits_source_sync(track, config.sync_subtitles) \
-                    and track.time_shift_ms:
-                plan.sources[index] = SyncCalibration.linear(int(track.time_shift_ms))
+                continue
+            if not any(track is heir for heir in heirs):
+                continue
+            if track.sync_calibration is not None:
+                if payload is None or track.sync_calibration != payload:
+                    plan.tracks[(index, track.entry_id)] = (SyncCalibration.from_dict(track.sync_calibration),
+                                                            SYNC_OWN_USER)
+            elif payload is None:
+                shift = int(track.time_shift_ms or 0)
+                if shift != (round(source_calibration.segments[0].shift_ms) if source_calibration else 0):
+                    plan.tracks[(index, track.entry_id)] = (SyncCalibration.linear(shift), SYNC_OWN_USER)
     return plan
 
 
+def plan_sync_of(config: RemuxConfig) -> HybridPlanSync:
+    """État de synchro d'un plan (copie modifiable) : celui conservé avec le plan si ses champs de synchro n'ont pas
+    changé depuis sa projection, sinon lu dans le plan (``_derive_plan_sync``)."""
+    stored = config.hybrid_sync
+    if isinstance(stored, HybridPlanSync) and stored.projection == _sync_fingerprint(config):
+        return stored.copy()
+    return _derive_plan_sync(config)
+
+
 def project_plan_sync(config: RemuxConfig, plan: HybridPlanSync) -> None:
-    """Reconstruit tous les champs de synchro du plan depuis ``plan`` : pistes héritières d'abord (calibration
-    de leur source), synchros propres ensuite ; coupures, cadence ou hauteur d'une source imposent la
-    réécriture physique."""
+    """Reconstruit tous les champs de synchro du plan depuis ``plan`` (conservé avec lui) : pistes héritières
+    d'abord (calibration de leur source), synchros propres ensuite ; coupures, cadence ou hauteur d'une source
+    imposent la réécriture physique."""
     mode = plan.mode
     if any(calibration.changes_timeline or calibration.converts_audio for calibration in plan.sources.values()):
         mode = "physical"
@@ -890,6 +938,9 @@ def project_plan_sync(config: RemuxConfig, plan: HybridPlanSync) -> None:
             else:
                 track.sync_calibration = None
                 track.time_shift_ms = round(calibration.segments[0].shift_ms) if calibration is not None else 0
+    stored = plan.copy()
+    stored.projection = _sync_fingerprint(config)
+    config.hybrid_sync = stored
 
 
 def store_plan_calibration(config: RemuxConfig, source_index: int, calibration: SyncCalibration) -> None:
@@ -911,19 +962,27 @@ def store_plan_track_calibration(config: RemuxConfig, source_index: int, track: 
 def store_plan_measurement(config: RemuxConfig, source_index: int, measured: MeasuredSync,
                            warn: Callable[[str], None] = lambda _message: None) -> None:
     """Mesure appliquée au plan selon sa nature : audio → calibration de la source ; sous-titre → synchros propres
-    des sous-titres de la source (``apply_subtitle_measurement``), audio inchangé."""
+    des sous-titres de la source (``apply_subtitle_measurement``) ajoutées à l'état, calibrations des sources et
+    autres pistes inchangées."""
     if not measured.on_subtitle:
         store_plan_calibration(config, source_index, measured.calibration)
         return
     plan = plan_sync_of(config)
+    project_plan_sync(config, plan)  # champs du plan = état, avant d'y lire les positions héritées
     source = config.sources[source_index]
     inherited = plan.sources.get(source_index)
     apply_subtitle_measurement(
         measured, source.tracks, warn=warn, source_name=source.path.name,
-        inherited=lambda track: (inherited.to_dict() if inherited is not None
-                                 and inherits_source_sync(track, config.sync_subtitles) else None),
+        inherited=lambda track: inherited_position(
+            track, source.tracks, sync_mode=config.sync_mode, sync_subtitles=config.sync_subtitles,
+            source_calibration=inherited.to_dict() if inherited is not None else None),
     )
-    project_plan_sync(config, plan_sync_of(config))
+    for track in source.tracks:  # champs = état projeté, sauf les pistes que la mesure vient de régler
+        if track.track_type == "subtitle" and track.sync_own:
+            calibration = (SyncCalibration.from_dict(track.sync_calibration) if track.sync_calibration is not None
+                           else SyncCalibration.linear(int(track.time_shift_ms or 0)))
+            plan.tracks[(source_index, track.entry_id)] = (calibration, track.sync_own)
+    project_plan_sync(config, plan)
 
 
 def _language_key(language: str | None) -> str:
@@ -1164,7 +1223,8 @@ def prepare_matrix_episode(
     ref_audio = next((t for t in master_source.tracks if t.track_type == "audio" and t.enabled), None)
     if ref_audio is None:
         ref_audio = next((t for t in master_source.tracks if t.track_type == "audio"), None)
-    ref_sub = next((t for t in master_source.tracks if t.track_type == "subtitle"), None)
+    # Choix automatiques : sous-titres éligibles à la mesure seulement (jamais un sous-titre image).
+    ref_sub = first_eligible_subtitle(master_source.tracks, enabled_first=False)
 
     # 2. Sources 1..N : Donneurs (Audio VF, Sous-titres)
     calibrations: dict[str, SyncCalibration] = {}
@@ -1219,7 +1279,7 @@ def prepare_matrix_episode(
             t for t in donor_source.tracks
             if t.track_type == "audio" and reference_language and _language_key(t.language) == reference_language
         ), None) or target_audio
-        target_sub = next((t for t in donor_source.tracks if t.track_type == "subtitle" and t.enabled), None)
+        target_sub = first_eligible_subtitle([t for t in donor_source.tracks if t.enabled])
 
         if recipe.sync_strategy == "manual":
             shift = int(recipe.manual_shift_ms)

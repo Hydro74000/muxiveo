@@ -42,18 +42,45 @@ def subtitle_sync_eligible(track: Any) -> bool:
     return normalized_rewrite_codec(codec) in REWRITE_SUBTITLE_CODECS
 
 
+def first_eligible_subtitle(tracks: Iterable[Any], *, enabled_first: bool = True) -> Any:
+    """Premier sous-titre éligible à une mesure de sous-titres (activé d'abord si ``enabled_first``) : choix
+    automatique, jamais un sous-titre image (non pris en charge en phase A)."""
+    eligible = [track for track in tracks if subtitle_sync_eligible(track)]
+    if enabled_first:
+        found = next((track for track in eligible if getattr(track, "enabled", True)), None)
+        if found is not None:
+            return found
+    return next(iter(eligible), None)
+
+
+def ensure_measurable(*tracks: Any) -> None:
+    """Sous-titre choisi explicitement pour une mesure : non éligible → diagnostic explicite (jamais de bascule
+    silencieuse ni d'échec du lecteur)."""
+    for track in tracks:
+        if getattr(track, "track_type", "") == "subtitle" and not subtitle_sync_eligible(track):
+            raise ValueError(f"Piste #{getattr(track, 'mkv_tid', '?')} : {NOT_ELIGIBLE_MESSAGE}.")
+
+
 @dataclass(frozen=True)
 class MeasuredSync:
     """Mesure transportée jusqu'à son application : ``kind`` = piste mesurée (``audio`` | ``subtitle``),
-    ``measured_track`` = piste désignée (elle reçoit toujours la mesure)."""
+    ``measured_track`` = piste mesurée ; ``designated`` = cible choisie explicitement (studio, sélecteur du job) :
+    elle reçoit la mesure même si sa synchro ``user`` existait (jamais une cible choisie automatiquement) ;
+    ``targets`` = pistes concernées (défaut : toutes celles de la source)."""
 
     calibration: SyncCalibration
     kind: str
     measured_track: Any = None
+    designated: bool = False
+    targets: tuple[Any, ...] | None = None
 
     @property
     def on_subtitle(self) -> bool:
         return self.kind == "subtitle"
+
+    def replaces_user_sync(self, track: Any) -> bool:
+        """La mesure remplace la synchro ``user`` de ``track`` : cible désignée seulement."""
+        return self.designated and track is self.measured_track
 
 
 def own_track_payload(track: Any, calibration: SyncCalibration, provenance: str = SYNC_OWN_USER) -> None:
@@ -90,11 +117,13 @@ def apply_subtitle_measurement(
     calibration = measured.calibration
     constant = len(calibration.segments) == 1 and calibration.active_cadence is None
     moved: list[Any] = []
+    targets = measured.targets
     for track in tracks:
         if getattr(track, "track_type", "") != "subtitle":
             continue
-        designated = track is measured.measured_track
-        if getattr(track, "sync_own", "") == SYNC_OWN_USER and not designated:
+        if targets is not None and not any(track is target for target in targets):
+            continue
+        if getattr(track, "sync_own", "") == SYNC_OWN_USER and not measured.replaces_user_sync(track):
             continue
         if subtitle_sync_eligible(track):
             own_track_payload(track, calibration)
@@ -108,6 +137,25 @@ def apply_subtitle_measurement(
             own_track_payload(track, position, SYNC_OWN_PROTECTED)
             warn(PROTECTED_WARNING.format(track=getattr(track, "mkv_tid", "?"), source=source_name))
     return moved
+
+
+def inherited_position(track: Any, source_tracks: Iterable[Any], *, sync_mode: str, sync_subtitles: str,
+                       source_calibration: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """Calibration héritée de sa source par une piste (position à conserver) : celle de la source, sinon, en mode
+    physique, le décalage miroir d'un sous-titre sans décalage propre (décalage commun des pistes audio qui suivent
+    la source, règle de la préparation physique)."""
+    if not inherits_source_sync(track, sync_subtitles):
+        return None
+    if source_calibration is not None:
+        return source_calibration
+    if (sync_mode == "physical" and track.track_type == "subtitle" and not track.time_shift_ms
+            and track.sync_calibration is None):
+        offsets = {int(other.time_shift_ms or 0) for other in source_tracks
+                   if other.track_type == "audio" and getattr(other, "enabled", True) and follows_source(other)
+                   and other.sync_calibration is None}
+        if len(offsets) == 1:
+            return SyncCalibration.linear(next(iter(offsets))).to_dict()
+    return None
 
 
 def follows_source(track: Any) -> bool:

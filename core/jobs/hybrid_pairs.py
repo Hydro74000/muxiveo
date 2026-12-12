@@ -22,6 +22,7 @@ from core.workflows.audio_sync import AudioSyncTrack
 from core.workflows.hybrid import HybridPair, episode_key, pair_directories
 from core.workflows.remux_models import RemuxConfig
 from core.workflows.sync_calibration import SyncCalibration
+from core.workflows.sync_ownership import first_eligible_subtitle
 
 
 @dataclass(frozen=True)
@@ -110,10 +111,13 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
     profile: dict = {}
     if options.profile:
         profile = steps.load_profile(options.profile, config)
-        result, _ = steps.build_profile(profile,
+        # La paire mesure elle-même son donneur après le filtrage de ses pistes : aucune synchro du profil avant
+        # (sinon deux mesures concurrentes, la première marquant des pistes sœurs).
+        unsynced = {key: value for key, value in profile.items() if key not in ("auto_sync", "sync")}
+        result, _ = steps.build_profile(unsynced,
                                         cli_inputs=[str(pair.reference), str(pair.donor)], cli_output=job["output"],
-                                        config=config, options=common, logger=logger, preview=True,
-                                        metadata_job=job)
+                                        config=config, options=replace(common, auto_sync=False, auto_sync_all=False, calibration=None),
+                                        logger=logger, preview=True, metadata_job=job)
         result = replace(result, mux_backend="native", sync_mode=_sync_mode(common),
                          sync_subtitles=_sync_subtitles(common), crossfade_ms=_crossfade_ms(common),
                          clean_nfo=_clean_nfo(common))
@@ -151,10 +155,9 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
         result.track_order = final_order
     ref_audio = next((t for t in result.sources[0].tracks if t.track_type == "audio"), None)
     target_audio = next((t for t in donor_tracks if t.track_type == "audio" and t.enabled), None)
-    target_sub = next((t for t in donor_tracks if t.track_type == "subtitle" and t.enabled), None)
-    ref_sub = next((t for t in result.sources[0].tracks if t.track_type == "subtitle" and t.enabled), None)
-    if ref_sub is None:
-        ref_sub = next((t for t in result.sources[0].tracks if t.track_type == "subtitle"), None)
+    # Choix automatiques : sous-titres éligibles à la mesure seulement (jamais un sous-titre image).
+    target_sub = first_eligible_subtitle([t for t in donor_tracks if t.enabled])
+    ref_sub = first_eligible_subtitle(result.sources[0].tracks)
 
     sync_audio = None
     if ref_audio is not None and ref_audio.language:

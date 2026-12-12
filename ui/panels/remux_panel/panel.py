@@ -1171,6 +1171,7 @@ class RemuxPanel(QWidget):
                     if track.entry_id in self._own_sync_entry_ids
                     else effective_calibration(self._source_calibration(track.file_id), track.track_type))
             self._own_sync_entry_ids.add(track.entry_id)
+            track.sync_own = "user"
             self._forget_track_link(track.entry_id)
             track.time_shift_ms = offset
             track.sync_calibration = (base.with_start_offset(offset) if base is not None
@@ -1286,16 +1287,18 @@ class RemuxPanel(QWidget):
         return self._track_type_inherits_source_sync(entry)
 
     def _reflect_own_sync_markers(self, tracks: list[TrackEntry]) -> None:
-        """Marqueur ``sync_own`` des pistes tenu à jour d'après l'état du panneau (synchros propres) : écrit dans
-        le job exact et la session ; provenance existante (``protected``) conservée."""
+        """Marqueur ``sync_own`` des pistes tenu à jour d'après l'état du panneau : écrit dans le job exact et la
+        session. Provenance posée à l'application (``user`` : mesure, studio, saisie, 0 ms compris ; ``protected``
+        importée, gardée tant qu'aucune action ne la remplace) ; piste qui suit sa source : aucun marqueur."""
         for entry in tracks:
             if entry.track_type not in ("audio", "subtitle"):
                 entry.sync_own = ""
-            elif entry.entry_id in self._own_sync_entry_ids or (
-                    not self._track_type_inherits_source_sync(entry) and entry.sync_calibration is not None):
+            elif entry.entry_id in self._own_sync_entry_ids:
                 entry.sync_own = entry.sync_own or "user"
-            else:
+            elif self._track_type_inherits_source_sync(entry):
                 entry.sync_own = ""
+            elif not entry.sync_own and entry.sync_calibration is not None:
+                entry.sync_own = "user"  # règle historique : calibration propre d'un sous-titre hors miroir
 
     def _track_type_inherits_source_sync(self, entry: TrackEntry) -> bool:
         return entry.is_audio or (entry.is_subtitle and self._workflow_options.get("sync_subtitles", "mirror") == "mirror")
@@ -1546,6 +1549,7 @@ class RemuxPanel(QWidget):
                 self._sync_entry_calibrations([variant])
             return
         self._own_sync_entry_ids.add(variant.entry_id)
+        variant.sync_own = template.sync_own or "user"
         if template.entry_id in self._last_reference_ids:
             self._last_reference_ids[variant.entry_id] = self._last_reference_ids[template.entry_id]
         offset = int(variant.time_shift_ms or 0)
@@ -2188,6 +2192,7 @@ class RemuxPanel(QWidget):
             # sinon la piste suivrait sa source (ou ne serait plus annulable).
             stored = SyncCalibration.linear(offset)
         entry.sync_calibration = stored.to_dict() if stored is not None else None
+        entry.sync_own = "user"  # position voulue par l'utilisateur (mesure, studio, saisie), 0 ms compris
         rewritten = effective_calibration(stored, entry.track_type) is not None
         if stored is not None and rewritten:
             self.log_message.emit("WARN", translate_text(
@@ -2308,6 +2313,7 @@ class RemuxPanel(QWidget):
         if self._track_type_inherits_source_sync(entry):
             # Piste qui suivait sa source (audio, sous-titre en miroir) : détachée.
             self._own_sync_entry_ids.add(entry.entry_id)
+        entry.sync_own = "user"
         self._forget_track_analyses(entry.entry_id)
         self._track_sync_links[entry.entry_id] = SyncLink(entry.file_id, reference.entry_id, relative)
         # Source liée à cette piste dont dépend désormais la référence : boucle, son lien est abandonné.
@@ -2317,6 +2323,7 @@ class RemuxPanel(QWidget):
         """Synchro propre de la piste retirée : une piste qui suivait sa source la suit de nouveau."""
         self._forget_track_link(entry.entry_id)
         entry.sync_calibration = None
+        entry.sync_own = ""
         offset = 0
         if entry.entry_id in self._own_sync_entry_ids:
             self._own_sync_entry_ids.discard(entry.entry_id)
@@ -2628,6 +2635,7 @@ class RemuxPanel(QWidget):
                 continue
             if not self._track_inherits_source_sync(entry):
                 own_moved.add(entry.entry_id)
+                entry.sync_own = "user"  # décalage saisi : position voulue, 0 ms compris
                 # Lien éventuel retiré ; une analyse de hauteur en cours est gardée (elle tranche la
                 # synchro relative face à la référence ; résultat recomposé au décalage saisi), sinon
                 # relancée ci-dessous si la conversion « auto » reste à trancher.
@@ -2851,6 +2859,7 @@ class RemuxPanel(QWidget):
                 # Conversion commune encore à trancher : la piste annulée en reste hors (synchro propre
                 # nulle), sinon le résultat lui rendrait le décalage et la conversion de sa source.
                 self._own_sync_entry_ids.add(entry.entry_id)
+                entry.sync_own = "user"
                 entry.sync_calibration = SyncCalibration.linear(0).to_dict()
             # Les autres pistes de la source restent synchronisées ; celles qui suivent cette piste suivent.
             self._propagate_sync(set(), {entry.entry_id})

@@ -279,10 +279,12 @@ def build_profile_remux_config(
         calib = SyncCalibration.from_dict(json.loads(Path(options.calibration).expanduser().read_text(encoding="utf-8-sig")))
     elif (options.auto_sync or profile.get("auto_sync") or profile.get("sync")) and len(sources) >= 2:
         from core.jobs.dynamic_sync import perform_dynamic_sync
-        sync_calibrations = {}
         measured = perform_dynamic_sync(sources, result.tracks, config, options, logger, **context.cancel_kwargs())
+        if measured is None or not measured.on_subtitle:
+            sync_calibrations = {}  # mesure audio (ou aucune) : remplace celles du document, comme avant
         if measured is not None:
-            # Nature de la mesure conservée : mesurée sur un sous-titre, seuls les sous-titres bougent.
+            # Nature de la mesure conservée : mesurée sur un sous-titre, seuls les sous-titres bougent (calibrations
+            # des sources gardées).
             sync_mode, sync_calibrations = apply_measured_sync(
                 measured, sync_mode=sync_mode, sources=sources, sync_subtitles=sync_subtitles,
                 sync_calibrations=sync_calibrations, warn=lambda message: logger.emit("warning", message),

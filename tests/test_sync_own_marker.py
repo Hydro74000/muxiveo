@@ -91,9 +91,22 @@ def test_user_sync_of_neighbours_kept_but_designated_target_replaced():
     tracks[3].sync_own, tracks[3].sync_calibration, tracks[3].time_shift_ms = (
         "user", SyncCalibration.linear(0).to_dict(), 0)
     tracks[1].sync_own, tracks[1].sync_calibration = "user", SyncCalibration.linear(90).to_dict()
+    # Cible choisie automatiquement (job) : sa synchro `user` est protégée comme celle des voisines.
     apply_subtitle_measurement(MeasuredSync(SyncCalibration.linear(500), "subtitle", tracks[1]), tracks)
-    assert tracks[1].time_shift_ms == 500  # cible désignée : toujours recalée
+    assert tracks[1].sync_calibration == SyncCalibration.linear(90).to_dict()
+    # Cible désignée (studio, sélecteur explicite) : toujours recalée.
+    apply_subtitle_measurement(MeasuredSync(SyncCalibration.linear(500), "subtitle", tracks[1], designated=True),
+                               tracks)
+    assert tracks[1].time_shift_ms == 500
     assert tracks[3].sync_calibration == SyncCalibration.linear(0).to_dict()  # voisine `user` : inchangée
+
+
+def test_targets_limit_the_measurement():
+    tracks = _donor()
+    apply_subtitle_measurement(MeasuredSync(SyncCalibration.linear(500), "subtitle", tracks[1],
+                                            targets=(tracks[1],)), tracks)
+    assert tracks[1].time_shift_ms == 500
+    assert not tracks[2].sync_own and not tracks[3].sync_own
 
 
 def test_marked_own_sync_never_reads_source_calibration():
@@ -291,3 +304,175 @@ def test_new_own_subtitle_at_zero_is_excluded_from_physical_mirror(tmp_path):
                 for item, _path, _command, applied in preparation_commands(config, tmp_path, "ffmpeg")}
     assert prepared[tracks[0].entry_id].segments == CUTS.segments
     assert srt.entry_id not in prepared or prepared[srt.entry_id].segments == (SyncSegment(0, 0.0),)
+
+
+# ── Relecture 1 : cible automatique, éligibilité, position miroir ─────────────────────────────────────────
+
+
+def _resolve(tmp_path, tracks, spec, *, sync_mode="container", sync_subtitles="mirror", measured=CUTS):
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    sources = _sources(tmp_path, tracks)
+    job: dict = {"sync_mode": sync_mode, "sync_subtitles": sync_subtitles}
+    applied: list = []
+
+    def apply(calibration, index):
+        applied.append(calibration)
+        job["sync_mode"], job["sync_calibrations"] = (
+            apply_measured_sync(calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles=sync_subtitles,
+                                sync_calibrations=job.get("sync_calibrations"), source_index=index)
+            if isinstance(calibration, MeasuredSync) else
+            apply_donor_calibration(calibration, sync_mode=job["sync_mode"], sources=sources,
+                                    sync_subtitles=sync_subtitles, sync_calibrations=job.get("sync_calibrations"),
+                                    source_index=index))
+
+    original = source_sync.measure_pair
+    source_sync.measure_pair = lambda *a, **k: copy.deepcopy(measured)
+    try:
+        source_sync.resolve_syncs(job, sources, {1: spec}, [], config=None, options=None,
+                                  logger=SimpleNamespace(emit=lambda *a, **k: None), apply=apply)
+    finally:
+        source_sync.measure_pair = original
+    return applied, job
+
+
+def test_automatic_target_never_overwrites_a_user_sync(tmp_path):
+    """`--auto-sync` / bloc `sync` sans piste : la cible choisie automatiquement garde sa synchro `user`."""
+    tracks = _donor()
+    tracks[1].sync_own, tracks[1].sync_calibration, tracks[1].time_shift_ms = (
+        "user", SyncCalibration.linear(765).to_dict(), 765)
+    applied, _job = _resolve(tmp_path, tracks, {"reference": 0, "type": "subtitle"},
+                             measured=SyncCalibration.linear(300))
+    assert applied[0].measured_track is tracks[1] and not applied[0].designated
+    assert tracks[1].time_shift_ms == 765 and tracks[3].time_shift_ms == 300
+    # Piste choisie par le job : désignée, recalée.
+    _resolve(tmp_path, tracks, {"reference": 0, "type": "subtitle", "track": "s:0"},
+             measured=SyncCalibration.linear(300))
+    assert tracks[1].time_shift_ms == 300
+
+
+def test_audio_measurement_reaches_apply_with_its_nature(tmp_path):
+    tracks = _donor()
+    applied, job = _resolve(tmp_path, tracks, {"reference": 0}, measured=SyncCalibration.linear(300))
+    assert isinstance(applied[0], MeasuredSync) and applied[0].kind == "audio"
+    assert [track.time_shift_ms for track in tracks] == [300, 300, 300, 300] and job["sync_mode"] == "container"
+
+
+def test_automatic_subtitle_choice_skips_bitmaps_and_explicit_bitmap_is_diagnosed(tmp_path):
+    from core.jobs.source_sync import measure_pair, pick_track
+
+    pgs_first = [TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+                 TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "Texte", file_id="src1", orig_codec="subrip")]
+    source = SourceInput(tmp_path / "d.mkv", 1, pgs_first)
+    assert pick_track(source, None, kind="subtitle") is pgs_first[1]
+    master = _sources(tmp_path, _donor())[0]
+    with pytest.raises(JobError, match="bitmap non pris en charge"):
+        measure_pair(master, master.tracks[1], source, pgs_first[0], kind="subtitle", mode="auto", config=None,
+                     options=None, logger=None)
+
+
+def test_dynamic_sync_picks_eligible_subtitles(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from core.jobs import dynamic_sync
+
+    seen: list = []
+    monkeypatch.setattr(dynamic_sync, "measure_pair",
+                        lambda ref, ref_track, target, target_track, **k: seen.append((ref_track, target_track)) or CUTS)
+    master = [TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="src0", orig_codec="hdmv_pgs_subtitle"),
+              TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "", file_id="src0", orig_codec="subrip")]
+    donor = [TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+             TrackEntry(1, "subtitle", "ASS", "", "fra", "", file_id="src1", orig_codec="ass")]
+    measured = dynamic_sync.perform_dynamic_sync(
+        [SourceInput(tmp_path / "m.mkv", 0, master), SourceInput(tmp_path / "d.mkv", 1, donor)], [], None, None,
+        SimpleNamespace(emit=lambda *a, **k: None))
+    assert seen == [(master[1], donor[1])] and measured.measured_track is donor[1] and not measured.designated
+
+
+def test_protected_bitmap_keeps_its_physical_mirror_offset(tmp_path):
+    """Physique sans calibration de source : le PGS en miroir suit l'audio à +300 ms ; une mesure SRT à coupes le
+    protège à cette position (jamais à 0 ms)."""
+    from core.workflows.physical_sync import preparation_commands
+
+    tracks = _donor(mirror_shift=300)
+    sources = _sources(tmp_path, tracks)
+    config = RemuxConfig(sources, tmp_path / "out.mkv", [(1, 0), (1, 1), (1, 2)], sync_mode="physical",
+                         sync_subtitles="mirror")
+
+    def pgs_offset() -> int | None:
+        kept: dict = {}
+        preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
+        return kept.get((1, tracks[2].entry_id))  # décalage conteneur natif du PGS
+
+    assert pgs_offset() == 300
+    apply_measured_sync(MeasuredSync(CUTS, "subtitle", tracks[1]), sync_mode="physical", sources=sources,
+                        sync_subtitles="mirror")
+    pgs = tracks[2]
+    assert pgs.sync_own == "protected" and SyncCalibration.from_dict(pgs.sync_calibration) == SyncCalibration.linear(300)
+    assert pgs.time_shift_ms == 300 and tracks[0].time_shift_ms == 300 and pgs_offset() == 300
+
+
+def test_hybrid_pair_with_profile_measures_once_after_filtering(tmp_path, monkeypatch):
+    """Paire avec profil : aucune synchro du profil avant le filtrage ; la paire mesure seule (sous-titre éligible
+    activé), les pistes sœurs n'héritent d'aucune mesure concurrente."""
+    from types import SimpleNamespace
+
+    from core.jobs.hybrid_pairs import HybridOptions, HybridSteps, prepare_pair
+    from core.jobs.options import CommonOptions
+    from core.workflows.hybrid import HybridPair
+
+    master = [TrackEntry(0, "video", "HEVC", "", "und", "", file_id="src0"),
+              TrackEntry(1, "audio", "EAC3", "5.1", "eng", "VO", file_id="src0"),
+              TrackEntry(2, "subtitle", "SUBRIP", "", "eng", "Réf.", file_id="src0", orig_codec="subrip")]
+    donor = [TrackEntry(0, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+             TrackEntry(1, "subtitle", "SUBRIP", "", "eng", "EN", file_id="src1", orig_codec="subrip"),
+             TrackEntry(2, "subtitle", "SUBRIP", "", "fra", "FR", file_id="src1", orig_codec="subrip"),
+             TrackEntry(3, "subtitle", "SUBRIP", "", "spa", "ES", file_id="src1", orig_codec="subrip")]
+    seen: dict = {}
+
+    def build_profile(profile, **kwargs):
+        seen["profile"], seen["options"] = profile, kwargs["options"]
+        sources = [SourceInput(tmp_path / "m.mkv", 0, master), SourceInput(tmp_path / "d.mkv", 1, donor)]
+        return RemuxConfig(sources, tmp_path / "o.mkv", [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)]), None
+
+    measured: list = []
+    monkeypatch.setattr("core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
+                        lambda self, ref, ref_id, target, target_id, **k: measured.append(target_id)
+                        or SyncCalibration.linear(700))
+    steps = HybridSteps(build=None, load_profile=lambda *_a: {"auto_sync": True, "sync": True, "rules": []},  # type: ignore[arg-type]
+                        build_profile=build_profile, audio_scanner=None, run=None, preview=None)  # type: ignore[arg-type]
+    options = HybridOptions(tmp_path, CommonOptions(auto_sync=True, sync_mode="container"), profile="p")
+    pair = HybridPair(tmp_path / "m.mkv", tmp_path / "d.mkv", 1, 1)
+    prepare_pair(pair, options, SimpleNamespace(tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe",  # type: ignore[arg-type]
+                                                sync_cadence_auto_apply=True, sync_cadence_audio_method="auto"),
+                 SimpleNamespace(emit=lambda *a, **k: None), steps)  # type: ignore[arg-type]
+    assert "auto_sync" not in seen["profile"] and "sync" not in seen["profile"]
+    assert not seen["options"].auto_sync and not seen["options"].calibration
+    assert measured == [2]  # EN écarté (langue de la référence), PGS jamais choisi : FR
+    assert [track.time_shift_ms for track in donor[2:]] == [700, 700]
+    assert donor[2].sync_own == donor[3].sync_own == "user"
+
+
+def test_container_zero_edit_and_protected_edit_are_user_provenance(chain, tmp_path):
+    """Conteneur, sous-titres hors miroir : réglage à 0 ms → `user` exporté (calibration absente comprise) ; piste
+    importée `protected` puis réglée à la main → `user`."""
+    panel, tracks, _logs = chain
+    panel._workflow_options["sync_subtitles"] = "none"
+    panel._output_edit.setText(str(tmp_path / "output.mkv"))
+    subtitle, other = tracks["B"][1], tracks["C"][1]
+    other.sync_own, other.sync_calibration = "protected", SyncCalibration.linear(0).to_dict()
+    panel._apply_track_only_sync(subtitle, tracks["A"][1], SyncCalibration.linear(0), "Synchro Studio", manual=True)
+    panel._apply_track_only_sync(other, tracks["A"][1], SyncCalibration.linear(250), "Synchro Studio", manual=True)
+    config = panel.collect_config()
+    exported = {track.entry_id: track for source in config.sources for track in source.tracks}
+    assert exported[subtitle.entry_id].sync_own == "user"
+    assert exported[other.entry_id].sync_own == "user" and exported[other.entry_id].time_shift_ms == 250
+    job = remux_config_to_exact_job(config, identity_selectors=True)
+    payload = next(item for item in job["tracks"] if item["selector"] == {"source": 1, "type": "subtitle", "id": 2})
+    assert payload["sync_own"] == "user" and payload["sync_calibration"] == SyncCalibration.linear(0).to_dict()
+    # Synchro propre retirée : plus de marqueur.
+    panel._release_track_sync(subtitle)
+    assert not next(track for source in panel.collect_config().sources for track in source.tracks
+                    if track.entry_id == subtitle.entry_id).sync_own

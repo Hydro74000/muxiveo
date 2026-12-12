@@ -25,7 +25,7 @@ from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accep
 from core.workflows.remux_models import SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, projected_calibration
 from core.workflows.sync_links import SyncLink, SyncLoopError, dependency_order, is_negligible, measure_track
-from core.workflows.sync_ownership import MeasuredSync, own_track_payload
+from core.workflows.sync_ownership import MeasuredSync, ensure_measurable, first_eligible_subtitle, own_track_payload
 
 SYNC_MODES = ("auto", "quick", "deep")
 SYNC_KINDS = ("auto", "audio", "subtitle")
@@ -67,11 +67,15 @@ def validate_sync_spec(errors: list[str], path: str, value: Any, *, track_level:
 
 def pick_track(source: SourceInput, selector: Any, *, kind: str | None = None, context: str = "") -> TrackEntry:
     """Piste d'une source : ``mkv_tid`` (entier), ``a:N`` / ``s:N`` (rang par nature), sinon la première de
-    ``kind`` (audio par défaut, puis sous-titres)."""
+    ``kind`` (audio par défaut, puis sous-titres éligibles à la mesure)."""
     tracks = [track for track in source.tracks if not track.is_new]
     if selector is None:
         for track_type in ((kind,) if kind else ("audio", "subtitle")):
-            found = next((track for track in tracks if track.track_type == track_type), None)
+            if track_type == "subtitle":
+                # Choix automatique : sous-titre éligible à la mesure seulement (jamais un sous-titre image).
+                found = first_eligible_subtitle(tracks, enabled_first=False)
+            else:
+                found = next((track for track in tracks if track.track_type == track_type), None)
             if found is not None:
                 return found
         raise JobError(f"{context} : aucune piste {kind or 'audio ou sous-titres'} dans {source.path.name}.",
@@ -103,7 +107,12 @@ def measure_pair(reference: SourceInput, reference_track: TrackEntry, target: So
     """Mesure du calage de ``target_track`` face à ``reference_track`` (corrélation acoustique ou sous-titres).
 
     ``cancel_event`` arrête l'analyse en cours (processus FFmpeg tués) : erreur publique ``cancelled``.
+    Sous-titre non éligible (image) : diagnostic explicite avant toute lecture.
     """
+    try:
+        ensure_measurable(reference_track, target_track)
+    except ValueError as exc:
+        raise JobError(f"{target.path.name} : {exc}", EXIT_VALIDATION) from exc
     try:
         return _measure_pair(reference, reference_track, target, target_track, kind=kind, mode=mode, config=config,
                              options=options, logger=logger, audio_scanner=audio_scanner, cancel_event=cancel_event)
@@ -330,6 +339,7 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                                 f"{node.track.time_shift_ms:+d} ms{note}.")
             continue
         on_subtitle = measured and target_track.is_subtitle
+        designated = node.spec.get("track") is not None  # cible choisie par le job, sinon automatique
         if is_negligible(calibration):
             logger.emit("info", f"Synchro de {target.path.name} : décalage {round(calibration.segments[0].shift_ms):+d} "
                                 "ms négligeable, non appliqué.")
@@ -338,8 +348,9 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
             what = f"des sous-titres de {target.path.name}" if on_subtitle else f"de {target.path.name}"
             logger.emit("info", f"Synchro {what} : {round(calibration.segments[0].shift_ms):+d} ms "
                                 f"(face à {reference.path.name} #{node.reference_track.mkv_tid}).")
-        if on_subtitle:
-            # Mesure faite sur un sous-titre : seuls les sous-titres de la source bougent (synchro propre).
-            apply(MeasuredSync(calibration, "subtitle", target_track), node.target_index)
+        if not measured:
+            apply(calibration, node.target_index)  # calibration fournie : synchro de la source
         else:
-            apply(calibration, node.target_index)
+            # Mesure : sa nature suit jusqu'à l'application (sous-titre → sous-titres de la source seuls).
+            apply(MeasuredSync(calibration, "subtitle" if on_subtitle else "audio", target_track,
+                               designated=designated), node.target_index)

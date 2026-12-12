@@ -2550,6 +2550,7 @@ class HybridStudio(QWidget):
             measurement_transform=(lambda measured: compose_calibrations(measured, position)) if absolute else None,
             position_notice=translate_text("Référence du master recalée : studio en position absolue.")
             if absolute else "",
+            reference_projection=position if absolute else None,
         )
         editor.studio_result.connect(
             lambda result: self._apply_studio_result(row, source_index, track, config, result, offset))
@@ -2592,7 +2593,8 @@ class HybridStudio(QWidget):
         if result.subtitle_measurement:
             name = (self.matrix_episodes[row].display_name if row < len(self.matrix_episodes)
                     else config.output.stem)
-            store_plan_measurement(config, source_index, MeasuredSync(calibration, "subtitle", track),
+            # Cible choisie dans le studio : désignée, sa synchro propre est remplacée par la mesure.
+            store_plan_measurement(config, source_index, MeasuredSync(calibration, "subtitle", track, designated=True),
                                    warn=lambda message: self.log_message.emit("WARN", f"[HYBRID] {name} : {message}"))
             self._refresh_row_sync(row, config)
         elif inherits_source_sync(track, config.sync_subtitles):

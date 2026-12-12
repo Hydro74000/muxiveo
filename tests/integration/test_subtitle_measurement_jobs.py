@@ -130,9 +130,26 @@ def _pgs_shown(path: Path, times_ms: tuple[int, ...]) -> list[bool]:
     return shown
 
 
+def _audio_starts(path: Path) -> list[float]:
+    """Premier horodatage de chaque piste audio de la sortie (s)."""
+    probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
+                                      check=True, capture_output=True, text=True).stdout)
+    starts = []
+    for stream in probe["streams"]:
+        if stream.get("codec_type") != "audio":
+            continue
+        packets = json.loads(subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", str(stream["index"]), "-read_intervals", "%+#1",
+             "-show_entries", "packet=pts_time", "-of", "json", str(path)],
+            check=True, capture_output=True, text=True).stdout)["packets"]
+        starts.append(round(float(packets[0]["pts_time"]), 3))
+    return starts
+
+
 def _assert_output(path: Path) -> None:
     assert _cues(path, "subrip") == EXPECTED_SRT
     assert _pgs_shown(path, (599, 600, 1199, 1200)) == [False, True, True, False]  # position conservée
+    assert all(start == 0.0 for start in _audio_starts(path))  # audio jamais déplacé par la mesure
 
 
 @pytest.mark.parametrize("sync_mode", ["container", "physical"])
@@ -153,7 +170,9 @@ def test_job_measured_on_subtitle_moves_text_subtitles_only(media, tmp_path, mon
     _assert_output(_run(config, backend, tmp_path))
 
 
-def test_profile_auto_sync_measured_on_subtitle(media, tmp_path, monkeypatch):
+@pytest.mark.parametrize("sync_mode", ["container", "physical"])
+@pytest.mark.parametrize("backend", ["native", "ffmpeg"])
+def test_profile_auto_sync_measured_on_subtitle(media, tmp_path, monkeypatch, sync_mode, backend):
     from core.jobs.profile import build_profile_remux_config
 
     monkeypatch.setattr("core.jobs.dynamic_sync.measure_pair", lambda *a, **k: CUTS)
@@ -161,12 +180,55 @@ def test_profile_auto_sync_measured_on_subtitle(media, tmp_path, monkeypatch):
     config, _report = build_profile_remux_config(
         profile, cli_inputs=[str(media.master), str(media.subtitles_only)], cli_output=str(tmp_path / "out.mkv"),
         config=_app_config(tmp_path), options=CommonOptions(mediainfo="/bin/false", auto_sync=True,  # type: ignore[arg-type]
-                                                            sync_subtitles="none", sync_mode="container"),
+                                                            sync_subtitles="none", sync_mode=sync_mode),
         logger=_Logger(),  # type: ignore[arg-type]
     )
     _video, srt, pgs = config.sources[1].tracks
     assert srt.sync_own == "user" and pgs.sync_own == "protected" and not config.sync_calibrations
-    _assert_output(_run(config, "native", tmp_path))
+    _assert_output(_run(config, backend, tmp_path))
+
+
+def test_profile_subtitle_measurement_keeps_other_source_calibrations(media, tmp_path, monkeypatch):
+    """Chemin avec profil : une mesure faite sur un sous-titre de la source 1 garde la calibration de la source 2."""
+    from core.jobs.profile import build_profile_remux_config
+
+    monkeypatch.setattr("core.jobs.dynamic_sync.measure_pair", lambda *a, **k: CUTS)
+    profile = {"version": 1, "kind": "decision-profile", "name": "Mesure", "rules": []}
+    kept = SyncCalibration.linear(500).to_dict()
+    config, _report = build_profile_remux_config(
+        profile, cli_inputs=[str(media.master), str(media.subtitles_only), str(media.donor)],
+        cli_output=str(tmp_path / "out.mkv"), config=_app_config(tmp_path),  # type: ignore[arg-type]
+        options=CommonOptions(mediainfo="/bin/false", auto_sync=True, sync_subtitles="none",
+                              sync_mode="physical"),
+        logger=_Logger(), metadata_job={"sync_calibrations": {"2": kept}},  # type: ignore[arg-type]
+    )
+    assert config.sync_calibrations == {"2": kept} and config.sources[1].tracks[1].sync_own == "user"
+
+
+def test_hybrid_own_zero_exported_as_full_job_reimported_then_source_moved(media, tmp_path):
+    """Hybrid : synchro propre à 0 ms d'un SRT dont la source est aussi à 0 ms, exportée par le job exact complet
+    (comme « Sauvegarder les workflows »), réimportée par le constructeur de jobs, source déplacée ensuite : le SRT
+    reste à sa position, l'audio du donneur suit (sortie muxée)."""
+    from core.profiles.selectors import remux_config_to_exact_job
+    from core.workflows.hybrid_matrix import store_plan_calibration, store_plan_track_calibration
+
+    # Conteneur : le décalage de l'audio se lit dans ses horodatages (en physique, silence inséré dès 0).
+    job = {"version": 1, "output": str(tmp_path / "out.mkv"), "sync_subtitles": "mirror", "sync_mode": "container",
+           "sources": [{"path": str(media.master)}, {"path": str(media.donor)}]}
+    config = build_remux_config(job, _app_config(tmp_path), CommonOptions(mediainfo="/bin/false"),  # type: ignore[arg-type]
+                                _Logger())  # type: ignore[arg-type]
+    store_plan_track_calibration(config, 1, config.sources[1].tracks[1], SyncCalibration.linear(0))
+    exported = tmp_path / "episode.exact-job.json"
+    exported.write_text(json.dumps(remux_config_to_exact_job(config)), encoding="utf-8")
+    reimported = build_remux_config(json.loads(exported.read_text(encoding="utf-8")), _app_config(tmp_path),  # type: ignore[arg-type]
+                                    CommonOptions(mediainfo="/bin/false"), _Logger())  # type: ignore[arg-type]
+    audio, srt, _pgs = reimported.sources[1].tracks
+    assert srt.sync_own == "user" and srt.sync_calibration == SyncCalibration.linear(0).to_dict()
+    store_plan_calibration(reimported, 1, SyncCalibration.linear(700))
+    assert audio.time_shift_ms == 700 and srt.time_shift_ms == 0
+    output = _run(reimported, "native", tmp_path)
+    assert _cues(output, "subrip") == [(0.8, 0.8), (2.2, 0.8), (4.0, 0.8)]  # SRT du donneur inchangé
+    assert _audio_starts(output) == [0.0, 0.7]  # master, donneur recalé
 
 
 def test_given_calibration_keeps_the_donor_rule(media, tmp_path):

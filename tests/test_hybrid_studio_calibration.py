@@ -214,3 +214,118 @@ def test_store_plan_measurement_on_audio_is_source_calibration(tmp_path):
     store_plan_measurement(config, 1, MeasuredSync(SyncCalibration.linear(-90), "audio", config.sources[1].tracks[0]))
     assert [track.time_shift_ms for track in config.sources[1].tracks] == [-90, -90, -90]
     assert all(not track.sync_own for track in config.sources[1].tracks)
+
+
+# ── Relecture 1 : état conservé, audio jamais déplacé par une mesure sous-titre, mode absolu ──────────────
+
+
+def test_subtitle_measurement_never_moves_two_audios_at_different_offsets(tmp_path):
+    """Donneur à deux audios (+100, +450 sans marqueur) : une mesure sur le SRT laisse chacun à sa position."""
+    config = _config(tmp_path)
+    tracks = config.sources[1].tracks
+    tracks.insert(1, TrackEntry(3, "audio", "AC3", "2.0", "fra", "VF2", file_id="src1"))
+    tracks[0].time_shift_ms, tracks[1].time_shift_ms, tracks[2].time_shift_ms = 100, 450, 100
+    store_plan_measurement(config, 1, MeasuredSync(SyncCalibration.linear(-300), "subtitle", tracks[2]))
+    assert [tracks[0].time_shift_ms, tracks[1].time_shift_ms] == [100, 450]
+    assert tracks[2].sync_own == "user" and tracks[2].time_shift_ms == -300
+
+
+def test_plan_sync_state_kept_when_the_only_heir_becomes_own(tmp_path):
+    """Conteneur, donneur SRT seul à +800 : sa synchro propre (+500) ne fait pas perdre la calibration de source."""
+    config = _config(tmp_path)
+    config.sources[1].tracks[:] = [TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "", file_id="src1",
+                                              orig_codec="subrip")]
+    store_plan_calibration(config, 1, SyncCalibration.linear(800))
+    store_plan_track_calibration(config, 1, config.sources[1].tracks[0], SyncCalibration.linear(500))
+    assert plan_sync_of(config).sources[1] == SyncCalibration.linear(800)
+    assert config.sources[1].tracks[0].time_shift_ms == 500
+    # Champs modifiés hors de l'état : état relu dans le plan (jamais d'état périmé).
+    config.sources[1].tracks[0].sync_calibration = SyncCalibration.linear(42).to_dict()
+    assert plan_sync_of(config).tracks[(1, config.sources[1].tracks[0].entry_id)][0] == SyncCalibration.linear(42)
+
+
+def test_historic_unmarked_track_calibration_survives_editing_another_donor(tmp_path):
+    """Calibration de piste historique (sans marqueur) d'une piste en miroir du donneur 1, prioritaire au muxage :
+    gardée quand le donneur 2 est réglé."""
+    config = _config(tmp_path, mode="physical", donor_shift=300)
+    config.sources.append(SourceInput(tmp_path / "donor2.mkv", 2,
+                                      [TrackEntry(0, "audio", "EAC3", "5.1", "fra", "VF2", file_id="src2")]))
+    config.hybrid_sync = None
+    srt = config.sources[1].tracks[1]
+    historic = SyncCalibration((SyncSegment(0, 120), SyncSegment(20_000, 220))).to_dict()
+    srt.sync_calibration, srt.sync_own = historic, ""
+    store_plan_calibration(config, 2, SyncCalibration.linear(60))
+    assert srt.sync_calibration == historic and track_sync_payload(config, srt, 1) == historic
+    assert config.sync_calibrations["1"] == SyncCalibration.linear(300).to_dict()
+
+
+@pytest.mark.parametrize("sync_subtitles", ["mirror", "none"])
+def test_subtitles_only_donor(panel, tmp_path, sync_subtitles):
+    """Donneur composé uniquement de sous-titres : miroir → calibration de la source ; hors miroir → synchro propre ;
+    mesure du studio → sous-titres seuls (PGS : décalage conteneur forcé)."""
+    config = _config(tmp_path, sync_subtitles=sync_subtitles)
+    del config.sources[1].tracks[0]
+    config.track_order = [(0, 0), (1, 1), (1, 2)]
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    editor.spin_shift.setValue(600)
+    srt, pgs = config.sources[1].tracks
+    if sync_subtitles == "mirror":
+        assert plan_sync_of(config).sources[1] == SyncCalibration.linear(600)
+        assert srt.time_shift_ms == pgs.time_shift_ms == 600 and not srt.sync_own
+    else:
+        assert srt.sync_own == "user" and srt.time_shift_ms == 600 and pgs.time_shift_ms == 0
+    editor._on_auto_sub_sync_ready(SyncCalibration.linear(-200))
+    assert srt.sync_own == "user" and srt.time_shift_ms == -200
+    assert pgs.sync_own == "user" and pgs.sync_rewrite_mode == "offset" and pgs.time_shift_ms == -200
+
+
+def test_studio_measurement_replaces_the_designated_target_user_sync(panel, tmp_path):
+    config = _config(tmp_path, donor_shift=250)
+    srt = config.sources[1].tracks[1]
+    store_plan_track_calibration(config, 1, srt, SyncCalibration.linear(90))
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    editor._on_auto_sub_sync_ready(SyncCalibration.linear(400))
+    assert srt.time_shift_ms == 400 and config.sources[1].tracks[0].time_shift_ms == 250
+
+
+def test_absolute_mode_projects_reference_cues_and_review_ranges(panel, tmp_path):
+    """Master à silence de 5 s inséré à 10 s : réplique de référence brute à 11 s affichée à 16 s ; zones à relire
+    d'une mesure (relatives à la référence brute) converties."""
+    from core.subtitles.cues import SubtitleCue
+
+    master = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 5000)))
+    config = _config(tmp_path, mode="physical", master_position=master, donor_shift=120)
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    editor._on_subtitles_ready([SubtitleCue(11_000, 12_000, "Réf."), SubtitleCue(2_000, 3_000, "Avant")], [])
+    assert sorted(editor.waveform._ref_cues) == [(2000.0, 3000.0, "Avant"), (16_000.0, 17_000.0, "Réf.")]
+    editor._on_auto_sync_review(SyncCalibration.linear(0), ((11_000.0, 13_000.0),))
+    assert editor.review_ranges_ms == ((16_000.0, 18_000.0),)
+
+
+def test_pitch_resolution_by_plan_keeps_own_track(tmp_path, monkeypatch):
+    """Méthode « auto » tranchée par ``resolve_plan_cadence_methods`` (analyse simulée) : seule la calibration de
+    la source change, la piste propre à 0 ms reste."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.workflows import hybrid_matrix
+    from core.workflows.cadence import detect_cadence_from_metadata
+
+    config = _config(tmp_path, mode="physical")
+    srt = config.sources[1].tracks[1]
+    store_plan_track_calibration(config, 1, srt, SyncCalibration.linear(0))
+    cadence = detect_cadence_from_metadata("25", "23.976")
+    assert cadence is not None
+    store_plan_calibration(config, 1, SyncCalibration((SyncSegment(0, 300),), cadence_mismatch=cadence,
+                                                      cadence_audio_method="auto", cadence_method_auto=True))
+    assert hybrid_matrix.plan_needs_cadence_method(config)
+    monkeypatch.setattr(hybrid_matrix, "_resolve_cadence_method",
+                        lambda _r, _d, calibration, *_a: replace(calibration, cadence_audio_method="asetrate"))
+    resolved = hybrid_matrix.resolve_plan_cadence_methods(config, "ffmpeg", "ffprobe", None,
+                                                          SimpleNamespace(emit=lambda *a, **k: None), "E01")
+    for key, calibration in resolved.items():  # comme `prepare_episodes` et le Hybrid Studio
+        store_plan_calibration(config, int(key), calibration)
+    assert not hybrid_matrix.plan_needs_cadence_method(config)
+    assert SyncCalibration.from_dict(config.sync_calibrations["1"]).cadence_audio_method == "asetrate"
+    assert srt.sync_own == "user" and SyncCalibration.from_dict(srt.sync_calibration) == SyncCalibration.linear(0)
+    assert track_sync_payload(config, srt, 1) == SyncCalibration.linear(0).to_dict()

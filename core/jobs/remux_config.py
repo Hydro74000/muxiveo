@@ -20,7 +20,12 @@ from core.media_info_fetcher import (
 from core.version import APP_CONFIG_DIR_NAME, APP_ENV_PREFIX
 from core.workflows.preparation_cache import PreparationContext
 from core.workflows.sync_calibration import SyncCalibration, effective_calibration
-from core.workflows.sync_ownership import MeasuredSync, apply_subtitle_measurement, inherits_source_sync
+from core.workflows.sync_ownership import (
+    MeasuredSync,
+    apply_subtitle_measurement,
+    inherited_position,
+    inherits_source_sync,
+)
 from core.workflows.remux_models import (
     RemuxConfig, SourceInput, TrackEntry, clone_track_entry, normalize_mux_backend,
 )
@@ -481,10 +486,12 @@ def apply_measured_sync(
     calibrations = dict(sync_calibrations or {})
     if len(sources) > source_index:
         source = sources[source_index]
-        inherited = calibrations.get(str(source_index))
+        source_calibration = calibrations.get(str(source_index))
         apply_subtitle_measurement(
             measured, source.tracks, warn=warn, source_name=source.path.name,
-            inherited=lambda track: inherited if inherits_source_sync(track, sync_subtitles) else None,
+            inherited=lambda track: inherited_position(track, source.tracks, sync_mode=sync_mode,
+                                                       sync_subtitles=sync_subtitles,
+                                                       source_calibration=source_calibration),
         )
     return sync_mode, calibrations
 

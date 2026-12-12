@@ -252,6 +252,7 @@ class SyncStudioDialog(QDialog):
         reference_element_count: int | None = None,
         measurement_transform: Callable[[SyncCalibration], SyncCalibration] | None = None,
         position_notice: str = "",
+        reference_projection: SyncCalibration | None = None,
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
@@ -272,9 +273,13 @@ class SyncStudioDialog(QDialog):
         `measurement_transform` : conversion appliquée **une fois** au résultat d'une synchro automatique (mesure
         relative à la référence brute) avant qu'il devienne la calibration du studio (Hybrid en position absolue).
         `position_notice` : avertissement affiché sous la référence (studio en position absolue).
+        `reference_projection` : position de la référence dans la sortie quand le studio est en position absolue
+        (axe de sortie) : répliques de référence affichées projetées et zones à relire d'une mesure (relatives à la
+        référence brute) converties.
         """
         super().__init__(parent)
         self._measurement_transform = measurement_transform
+        self._reference_projection = reference_projection
         self._position_notice = position_notice
         self.quick_validated = bool(quick_validated)
         self.review_ranges_ms: tuple[tuple[float, float], ...] = ()
@@ -1631,7 +1636,34 @@ class SyncStudioDialog(QDialog):
             self._ref_cues = ref_cues
         if tgt_cues:
             self._tgt_cues = tgt_cues
-        self.waveform.set_subtitle_cues(self._ref_cues, self._tgt_cues)
+        self._show_subtitle_cues()
+
+    def _show_subtitle_cues(self) -> None:
+        """Répliques affichées sur l'axe du studio : référence projetée par sa position en position absolue."""
+        self.waveform.set_subtitle_cues(self._projected_reference(self._ref_cues), self._tgt_cues)
+
+    def _projected_reference(self, cues: list) -> list:
+        projection = self._reference_projection
+        if projection is None:
+            return cues
+        shown: list = []
+        for cue in cues:
+            text = str(getattr(cue, "text", "") or "")
+            shown.extend((a, b, text) for a, b in projection.intervals(float(cue.start_ms), float(cue.end_ms)))
+        return shown
+
+    def _projected_ranges(self, ranges_ms) -> tuple[tuple[float, float], ...]:
+        """Zones à relire d'une mesure (axe de la référence brute) sur l'axe du studio ; zone entièrement retirée
+        de la sortie : écartée."""
+        projection = self._reference_projection
+        if projection is None:
+            return tuple(ranges_ms)
+        converted: list[tuple[float, float]] = []
+        for start, stop in ranges_ms:
+            pieces = list(projection.intervals(float(start), float(stop)))
+            if pieces:
+                converted.append((min(a for a, _b in pieces), max(b for _a, b in pieces)))
+        return tuple(converted)
 
     def _set_auto_sync_buttons_enabled(self, enabled: bool) -> None:
         for name in ("btn_auto_sub_sync", "btn_quick_audio_sync", "btn_deep_audio_sync"):
@@ -1797,7 +1829,7 @@ class SyncStudioDialog(QDialog):
             return
         if not self._on_auto_sub_sync_ready(cal):
             return
-        self._set_review_ranges(ranges_ms)
+        self._set_review_ranges(self._projected_ranges(ranges_ms))
         self._goto_review_range(0)
 
     def _on_auto_sub_sync_failed(self, err: str) -> None:
@@ -1861,7 +1893,7 @@ class SyncStudioDialog(QDialog):
         )
         self.waveform.set_shift(seg.shift_ms)
         if self._ref_cues or self._tgt_cues:
-            self.waveform.set_subtitle_cues(self._ref_cues, self._tgt_cues)
+            self._show_subtitle_cues()
 
     def _toggle_listen(self) -> None:
         if self._closing:
