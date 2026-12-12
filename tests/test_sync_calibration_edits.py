@@ -586,14 +586,19 @@ def test_studio_keeps_the_cue_refusal_visible_after_the_window_loads(qt_app, tmp
 def test_studio_keeps_each_role_cue_diagnostic_until_that_role_is_read_again(qt_app, tmp_path, monkeypatch):
     _mod, dialog = _studio(tmp_path, monkeypatch)
     try:
-        dialog._cue_role_status.emit({"ref": "Répliques de la référence : Dernière réplique sans durée : 5 s retenues.",
-                                      "tgt": "Échec cible"})
+        warning = "Répliques de la référence : Dernière réplique sans durée : 5 s retenues."
+        dialog._cue_role_status.emit({"ref": (warning, True), "tgt": ("Échec cible", False)})
         qt_app.processEvents()
-        dialog._cue_role_status.emit({"tgt": ""})  # seule la cible est relue, avec succès
+        dialog._cue_role_status.emit({"tgt": ("", True)})  # seule la cible est relue, avec succès
         qt_app.processEvents()
         assert dialog.cue_status.isVisibleTo(dialog) and "5 s retenues" in dialog.cue_status.text()
         assert "Échec cible" not in dialog.cue_status.text()
-        dialog._cue_role_status.emit({"ref": ""})
+        from core.workflows.subtitle_sync_scan import SubtitleCue
+        dialog._ref_cues = [SubtitleCue(1000, 2000, "A")]
+        dialog._cue_role_status.emit({"ref": ("Échec tardif", False)})  # lecture concurrente plus lente, en échec
+        qt_app.processEvents()
+        assert "5 s retenues" in dialog.cue_status.text() and "Échec tardif" not in dialog.cue_status.text()
+        dialog._cue_role_status.emit({"ref": ("", True)})
         qt_app.processEvents()
         assert not dialog.cue_status.isVisibleTo(dialog)
     finally:

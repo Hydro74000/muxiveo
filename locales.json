@@ -12554,5 +12554,9 @@
   "Dernière réplique sans durée : 5 s retenues.": {
     "fra": "Dernière réplique sans durée : 5 s retenues.",
     "eng": "Last cue without duration: 5 s assumed."
+  },
+  "Paquets de sous-titres hors ordre : instants approximatifs.": {
+    "fra": "Paquets de sous-titres hors ordre : instants approximatifs.",
+    "eng": "Subtitle packets out of order: approximate times."
   }
 }

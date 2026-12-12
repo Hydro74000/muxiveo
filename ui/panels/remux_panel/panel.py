@@ -3436,11 +3436,12 @@ class RemuxPanel(QWidget):
     @staticmethod
     def _subtitle_element_count(source, entry: TrackEntry) -> int | None:
         """Nombre d'éléments d'une piste de sous-titres d'après l'inspection de sa source (``None`` sinon)."""
+        from core.subtitles.cues import subtitle_element_count
+
         info = getattr(source, "info", None)
         if info is None or entry.track_type != "subtitle":
             return None
-        return next((track.element_count for track in info.subtitle_tracks if track.index == int(entry.mkv_tid)),
-                    None)
+        return subtitle_element_count(info, int(entry.mkv_tid))
 
     def _sync_studio_dialog(self, entry: TrackEntry, target_source, reference_entry: TrackEntry | None,
                             reference_source, calibration, *, quick_validated: bool = False,

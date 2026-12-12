@@ -2479,6 +2479,20 @@ class HybridStudio(QWidget):
         self.sync_reference.blockSignals(False)
         self._show_sync_editor()
 
+    def _subtitle_count(self, path, track) -> int | None:
+        """Nombre d'éléments d'une piste de sous-titres d'après l'inspection déjà mémorisée par la préparation (aucune
+        nouvelle inspection : sans elle, les statistiques du fichier ou la lecture séquentielle tranchent)."""
+        from core.inspector import FileInspector
+        from core.subtitles.cues import subtitle_element_count
+
+        if track is None or track.track_type != "subtitle":
+            return None
+        inspector = FileInspector(str(self.config.tool_ffprobe), str(self.config.tool_mediainfo),
+                                  ffmpeg_bin=str(self.config.tool_ffmpeg),
+                                  dovi_tool_bin=str(self.config.tool_dovi_tool))
+        info = self._prep_cache.cached_inspection(inspector, path)
+        return subtitle_element_count(info, int(track.mkv_tid)) if info is not None else None
+
     def _show_sync_editor(self, *_args):
         if self.busy:
             return
@@ -2520,6 +2534,8 @@ class HybridStudio(QWidget):
             cadence_audio_method=self.cadence_method_combo.currentData() or "auto",
             apply_cadence_hint=False,
             cue_cache=self._prep_cache,
+            target_element_count=self._subtitle_count(source.path, track),
+            reference_element_count=self._subtitle_count(config.sources[0].path, reference) if reference else None,
         )
         editor.calibration_changed.connect(lambda cal: self._apply_studio_calibration(row, source_index, config, cal))
         editor.finished.connect(lambda _result: self._sync_editor_closed(editor))

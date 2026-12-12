@@ -1531,7 +1531,7 @@ class SyncStudioDialog(QDialog):
                     from core.workflows.subtitle_sync_scan import SubtitleSyncError
                     new_ref_cues = []
                     new_tgt_cues = []
-                    role_messages: dict[str, str] = {}
+                    role_messages: dict[str, tuple[str, bool]] = {}
                     if (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
                             and self.reference_stream_index is not None):
                         ref_messages: list[str] = []
@@ -1549,7 +1549,7 @@ class SyncStudioDialog(QDialog):
                                 "une piste de sous-titres texte.", error=translate_text(str(exc))))
                         except Exception:
                             new_ref_cues = []
-                        role_messages["ref"] = "\n".join(ref_messages)
+                        role_messages["ref"] = ("\n".join(ref_messages), bool(new_ref_cues))
                     if is_tgt_sub and not self._tgt_cues:
                         tgt_messages: list[str] = []
                         try:
@@ -1566,7 +1566,7 @@ class SyncStudioDialog(QDialog):
                                 "la recaler.", error=translate_text(str(exc))))
                         except Exception:
                             new_tgt_cues = []
-                        role_messages["tgt"] = "\n".join(tgt_messages)
+                        role_messages["tgt"] = ("\n".join(tgt_messages), bool(new_tgt_cues))
                     if not self._closing:
                         # Diagnostic de chaque rôle lu à cette tentative ; celui de l'autre rôle est conservé.
                         self._cue_role_status.emit(role_messages)
@@ -1792,7 +1792,12 @@ class SyncStudioDialog(QDialog):
         self.waveform.set_loading("")
 
     def _on_cue_role_status(self, messages: dict) -> None:
-        self._cue_role_messages.update(messages)
+        """``{rôle: (texte, répliques lues)}`` : l'échec tardif d'une lecture concurrente ne remplace pas le
+        diagnostic d'un rôle dont les répliques sont déjà chargées."""
+        loaded = {"ref": bool(self._ref_cues), "tgt": bool(self._tgt_cues)}
+        for role, (text, read) in messages.items():
+            if read or not loaded.get(role):
+                self._cue_role_messages[role] = text
         self._on_cues_unavailable("\n".join(text for text in (self._cue_role_messages.get("ref"),
                                                                self._cue_role_messages.get("tgt")) if text))
 

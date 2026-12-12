@@ -81,6 +81,11 @@ class PreparationCache:
         return self._results.get_or_load(key, lambda: inspector.inspect(path),
                                          cache_if=lambda _info: file_identity(path) == identity)
 
+    def cached_inspection(self, inspector: FileInspector, path: Path) -> FileInfo | None:
+        """Inspection déjà mémorisée de ``path`` (copie), sans en lancer une nouvelle."""
+        identity = file_identity(path)
+        return None if identity is None else self._get(("inspection", identity, inspector.tool_signature))
+
     def subtitle_summary(self, identity: FileIdentity, stream_index: int) -> SubtitleTextSummary | None:
         return self._get(("subtitle", identity, stream_index))
 

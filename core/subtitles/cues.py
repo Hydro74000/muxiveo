@@ -513,9 +513,9 @@ def probe_subtitle_payload(path: Path, ffprobe: str, cancel_event: threading.Eve
     return _probe_json(command, cancel_event)
 
 
-def _probe_json(command: list[str], cancel_event: threading.Event | None) -> dict:
+def _probe_json(command: list[str], cancel_event: threading.Event | None, *, timeout: float = 30.0) -> dict:
     try:
-        result = run_probe(command, timeout=30.0, cancel_event=cancel_event)
+        result = run_probe(command, timeout=timeout, cancel_event=cancel_event)
     except ProbeCancelledError as exc:
         raise SubtitleSyncError(CANCELLED_MESSAGE) from exc
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -594,27 +594,30 @@ def _tracks_match_streams(path: Path, payload: dict, cancel_event: threading.Eve
                for rank, (track, stream) in enumerate(zip(tracks, streams)))
 
 
-def first_packet_s(path: Path, index: int, ffprobe: str, cancel_event: threading.Event | None) -> float | None:
-    """Instant brut (s) du premier paquet du flux FFmpeg ``index`` (même flux que l'extraction, quelle que soit la
-    correspondance des pistes) ; ``None`` sans paquet daté."""
+def packet_times_s(path: Path, index: int, ffprobe: str, cancel_event: threading.Event | None) -> list[float]:
+    """Instants bruts (s) de tous les paquets datés du flux FFmpeg ``index``, dans l'ordre de lecture (même flux que
+    l'extraction, quelle que soit la correspondance des pistes)."""
     from core.bluray import ffprobe_input_args
 
     try:
         source = ffprobe_input_args(path)
-    except ValueError as exc:
+        size = path.stat().st_size if path.is_file() else 0
+    except (OSError, ValueError) as exc:
         raise _NativeUnavailable(str(exc)) from exc
-    command = [ffprobe, "-v", "error", "-select_streams", str(index), "-read_intervals", "%+#1",
-               "-show_entries", "packet=pts_time", "-of", "json", *source]
-    packets = _probe_json(command, cancel_event).get("packets")
+    command = [ffprobe, "-v", "error", "-select_streams", str(index), "-show_entries", "packet=pts_time",
+               "-of", "json", *source]
+    packets = _probe_json(command, cancel_event,
+                          timeout=max(_FFMPEG_MIN_TIMEOUT_S, size / _FFMPEG_MIN_BYTES_PER_S)).get("packets")
+    times: list[float] = []
     for packet in packets if isinstance(packets, list) else []:
         value = packet.get("pts_time") if isinstance(packet, dict) else None
         if value is None:
             continue
         try:
-            return float(value)
+            times.append(float(value))
         except (TypeError, ValueError):
             continue
-    return None
+    return times
 
 
 def _ffmpeg_map(selector: int | str | None) -> str:
@@ -765,6 +768,8 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
     # « ? » final (flux facultatif) : accepté par -map, refusé par FFprobe ; le sélecteur d'origine reste au repli.
     probe_spec = stream.rstrip("?") if isinstance(stream, str) else stream
     index = resolve_subtitle_stream(payload, probe_spec)
+    if index is not None and not any(str(item.get("index")) == str(index) for item in _payload_streams(payload)):
+        index = None  # flux absent : FFmpeg tranche avec le sélecteur d'origine (« ? » compris)
     if index is None and isinstance(probe_spec, str):
         try:
             selected = select_subtitle_streams(
@@ -786,6 +791,7 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
     language = str(tags.get("language") or "und") if isinstance(tags, dict) else "und"
     result: SubtitleCueTrack | None = None
     certain = index is not None
+    warnings: list[str] = []
     reason = "conteneur non Matroska" if path.suffix.lower() not in MATROSKA_SUFFIXES else ""
     if index is None:
         reason = "piste non résolue"
@@ -803,17 +809,33 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
             on_fallback(reason)
         extraction = None
         if index is not None:
-            # Base jamais postérieure à la première réplique : premier paquet du flux lu par FFprobe (le flux même que
-            # l'extraction). Relevé impossible : base de la sonde, résultat non mémorisé (incertain).
+            # Base jamais postérieure à la première réplique : plus petit instant des paquets du flux lu par FFprobe
+            # (le flux même que l'extraction). Sans instant exploitable, ou paquets hors ordre (le muxeur SRT relève
+            # un instant décroissant) : instants incertains, jamais mémorisés.
             try:
-                early = first_packet_s(path, index, ffprobe, cancel_event)
+                times = packet_times_s(path, index, ffprobe, cancel_event)
             except _NativeUnavailable:
-                early, certain = None, False
+                times = []
+            early = min(times) if times else None
+            if not times:
+                certain = False
+            elif times != sorted(times):
+                certain = False
+                warnings.append("Paquets de sous-titres hors ordre : instants approximatifs.")
             base_s, origin_s = subtitle_extraction_base(payload, index, early)
             extraction = _Extraction(base_s, origin_s)
         result = ffmpeg_cues(path, index if index is not None else stream, ffmpeg=ffmpeg, run=run,
                              track_key=track_key, language=language, extraction=extraction)
+        if warnings:
+            result = replace(result, warnings=(*result.warnings, *warnings))
     checked(result)
     if cache is not None and identity is not None and certain and file_identity(path) == identity:
         cache.store_subtitle_cues(identity, key, result)
     return result
+
+
+def subtitle_element_count(info: object, stream_index: int) -> int | None:
+    """Nombre d'éléments d'une piste de sous-titres d'après une inspection (``FileInfo``), ``None`` sinon."""
+    tracks = getattr(info, "subtitle_tracks", None) or ()
+    return next((getattr(track, "element_count", None) for track in tracks
+                 if getattr(track, "index", None) == int(stream_index)), None)

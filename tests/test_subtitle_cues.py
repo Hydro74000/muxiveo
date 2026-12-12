@@ -261,7 +261,7 @@ def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe
              [(0, [(_block(1, 0, 0, b"x"), 100)])], cues=False)
     commands: list[list[str]] = []
     reasons: list[str] = []
-    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: 0.0)
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [0.0])
 
     def run(command, **_kwargs):
         commands.append(command)
@@ -394,7 +394,7 @@ def test_tracks_not_matching_ffmpeg_streams_go_to_ffmpeg(tmp_path, probe, monkey
     # FFmpeg annonce un flux de plus (piste écartée ailleurs) : le rang du TrackEntry ne désigne plus le flux.
     state["payload"] = {**_payload(), "streams": [*_payload()["streams"],
                                                   {"index": 1, "codec_type": "subtitle", "codec_name": "subrip"}]}
-    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: None)
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [])
     reasons: list[str] = []
 
     def run(command, **_kwargs):
@@ -441,7 +441,7 @@ def test_matroska_webvtt_settings_come_from_block_addition_one_only(tmp_path, pr
 
 
 def test_microdvd_sub_files_are_left_to_ffmpeg(tmp_path, probe, monkeypatch) -> None:
-    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: None)
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [])
     state, _calls = probe
     state["payload"] = {"format": {"start_time": "0", "format_name": "microdvd"},
                         "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "microdvd"}]}
@@ -457,7 +457,7 @@ def test_microdvd_sub_files_are_left_to_ffmpeg(tmp_path, probe, monkeypatch) -> 
 def test_cache_key_is_the_resolved_index_and_probe_failures_are_not_kept(tmp_path, probe, monkeypatch) -> None:
     from core.workflows.preparation_cache import PreparationCache
 
-    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: None)
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [])
     state, calls = probe
     film = tmp_path / "film.mkv"
     _srt_film(film)
@@ -562,7 +562,7 @@ def test_fallback_base_comes_from_the_ffmpeg_stream_first_packet(tmp_path, probe
                         "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip",
                                      "start_time": "2.000000"},
                                     {"index": 1, "codec_type": "subtitle", "codec_name": "subrip"}]}
-    monkeypatch.setattr(cues_mod, "first_packet_s", lambda *_a: 0.1)
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [0.1, 4.0])
     commands: list[list[str]] = []
 
     def run(command, **_kwargs):
@@ -605,7 +605,7 @@ def test_uncertain_fallback_base_is_not_cached(tmp_path, probe, monkeypatch) -> 
     def unavailable(*_args):
         raise cues_mod._NativeUnavailable("relevé impossible")
 
-    monkeypatch.setattr(cues_mod, "first_packet_s", unavailable)
+    monkeypatch.setattr(cues_mod, "packet_times_s", unavailable)
     runs: list[int] = []
 
     def run(command, **_kwargs):
@@ -634,3 +634,36 @@ def test_track_correspondence_check_is_cancellable(tmp_path) -> None:
     # Sans SeekHead ni métadonnées avant les Clusters, l'en-tête est cherché par parcours linéaire.
     with pytest.raises(SubtitleSyncError, match="annulée"):
         cues_mod._tracks_match_streams(film, {"streams": []}, cancel)
+
+
+def test_out_of_order_packets_give_a_warning_and_are_not_cached(tmp_path, probe, monkeypatch) -> None:
+    from core.workflows.preparation_cache import PreparationCache
+
+    film = tmp_path / "film.mp4"
+    film.write_bytes(b"x")
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: [4.0, 0.1])
+    runs: list[list[str]] = []
+
+    def run(command, **_kwargs):
+        runs.append(command)
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
+
+    cache = PreparationCache()
+    track = read_subtitle_cues(film, 0, cache=cache, run=run)
+    assert any("hors ordre" in warning for warning in track.warnings)
+    assert runs[0][runs[0].index("-itsoffset") + 1].startswith("-0.1")  # base : plus petit instant
+    read_subtitle_cues(film, 0, cache=cache, run=run)
+    assert len(runs) == 2
+
+
+def test_optional_index_absent_from_the_probe_keeps_its_suffix(tmp_path, probe) -> None:
+    film = tmp_path / "film.mkv"
+    _srt_film(film)
+    commands: list[list[str]] = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
+
+    read_subtitle_cues(film, "0:5?", run=run)
+    assert commands[0][commands[0].index("-map") + 1] == "0:5?"
