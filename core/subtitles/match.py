@@ -636,9 +636,10 @@ class _Aligner:
                     if (nxt.start - tgt.end <= _GROUP_MAX_GAP_MS
                             and abs((nxt.end - tgt.start) - (ref.end - ref.start)) <= _GROUP_MAX_SPAN_ERROR_MS
                             and _jaccard(ref.grams, tgt.grams | nxt.grams) >= _GROUP_PREFILTER):
-                        joined = self._joined(ref.norm, f"{tgt.norm} {nxt.norm}") - _GROUP_PENALTY
-                        if joined >= threshold and joined > max(singles.get((i, j), 0.0),
-                                                                 singles.get((i, j + 1), 0.0)) + _GROUP_GAIN:
+                        best_single = max(singles.get((i, j), 0.0), singles.get((i, j + 1), 0.0))
+                        needed = max(threshold, best_single + _GROUP_GAIN) + _GROUP_PENALTY
+                        joined = self._joined(ref.norm, f"{tgt.norm} {nxt.norm}", needed) - _GROUP_PENALTY
+                        if joined >= threshold and joined > best_single + _GROUP_GAIN:
                             groups.append(_Edge(i, i, j, j + 1, joined, "group"))
                 if i + 1 < len(self.reference):  # 2 ↔ 1
                     nxt_ref = self.reference[i + 1]
@@ -646,16 +647,25 @@ class _Aligner:
                             and abs((nxt_ref.end - ref.start) - (tgt.end - tgt.start)) <= _GROUP_MAX_SPAN_ERROR_MS
                             and abs(ref.start - tgt.start - offset) <= band
                             and _jaccard(ref.grams | nxt_ref.grams, tgt.grams) >= _GROUP_PREFILTER):
-                        joined = self._joined(f"{ref.norm} {nxt_ref.norm}", tgt.norm) - _GROUP_PENALTY
-                        if joined >= threshold and joined > max(singles.get((i, j), 0.0),
-                                                                 singles.get((i + 1, j), 0.0)) + _GROUP_GAIN:
+                        best_single = max(singles.get((i, j), 0.0), singles.get((i + 1, j), 0.0))
+                        needed = max(threshold, best_single + _GROUP_GAIN) + _GROUP_PENALTY
+                        joined = self._joined(f"{ref.norm} {nxt_ref.norm}", tgt.norm, needed) - _GROUP_PENALTY
+                        if joined >= threshold and joined > best_single + _GROUP_GAIN:
                             groups.append(_Edge(i, i + 1, j, j, joined, "group"))
         return groups
 
     @staticmethod
-    def _joined(a: str, b: str) -> float:
+    def _joined(a: str, b: str, needed: float = 0.0) -> float:
+        """Similarité des textes réunis ; sous ``needed``, un majorant suffit (``quick_ratio``, sans alignement)."""
         a, b = a.strip(), b.strip()
-        return _Aligner._text(a, b, _trigrams(a), _trigrams(b))
+        if a and b and a != b:
+            tri = _jaccard(_trigrams(a), _trigrams(b))
+            if tri >= 0.15:
+                matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+                bound = max(tri, matcher.quick_ratio())
+                return bound if bound < needed else max(tri, matcher.ratio())
+            return tri
+        return _Aligner._text(a, b, frozenset(), frozenset())
 
 
 def _local_offsets(reference: list[_Item], anchors: list[_Anchor], global_offset: float,
@@ -960,27 +970,30 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
 
     def model(point: float) -> tuple[float, float] | None:
         """Pertes (appariées, non appariées) du modèle direct, exactes quand le segment précédent joue encore
-        jusqu'à la jonction et qu'aucune réplique entamée n'est touchée : plage retirée, silence nouveau, scissions
-        (seuil de 0,5 ms par réplique, comme :func:`_touch_from`). ``None`` : vérification détaillée nécessaire."""
+        jusqu'à la jonction : plage retirée, silence nouveau, scissions (seuil de 0,5 ms par réplique, perte déjà
+        subie sous le seuil comprise, comme :func:`_touch_from`). ``None`` : vérification détaillée nécessaire."""
         if point * ratio + previous_shift <= old_effective:
             return None
         removed_range, silence, split, _reach = regions(point)
         matched = unmatched = 0.0
         for spans, interval in ((target_spans, removed_range), (reference_spans, silence)):
             if interval is not None:
-                values = None if spans.touches_entamed(*interval) else spans.model(*interval)
-                if values is None:
+                values = spans.model(*interval)
+                entamed = spans.entamed_model(*interval)
+                if values is None or entamed is None:
                     return None
-                matched, unmatched = matched + values[0], unmatched + values[1]
+                matched, unmatched = matched + values[0] + entamed[0], unmatched + values[1] + entamed[1]
         if split:
-            if target_spans.touches_entamed(point, point) or target_spans.straddle_ambiguous(point):
+            entamed = target_spans.entamed_split(point)
+            if entamed is None or target_spans.straddle_ambiguous(point):
                 return None
             m, u = target_spans.straddling(point)
-            matched, unmatched = matched + m, unmatched + u
+            matched, unmatched = matched + m + entamed[0], unmatched + u + entamed[1]
         return matched, unmatched
 
     def lower(point: float) -> tuple[float, float]:
-        """Minorant des pertes de la vérification détaillée (effets directs, seuil et arrondis à la marge près)."""
+        """Minorant des pertes de la vérification détaillée (effets directs, seuil et arrondis à la marge près ;
+        répliques entamées omises)."""
         removed_range, silence, split, _reach = regions(point)
         matched = unmatched = 0.0
         for spans, interval in ((target_spans, removed_range), (reference_spans, silence)):
@@ -1069,9 +1082,10 @@ def _place_junction(segments: list[SyncSegment], shift: float, gap: tuple[float,
     return best[1], best[2] if best[2] is not None else touch_of(best[1])
 
 
-def _entamed(raw: dict[tuple[str, int], float], side: str, cues: Sequence[SubtitleCue]) -> set[int]:
-    """Répliques dont la perte avant la jonction est réelle mais sous le seuil de 0,5 ms (au-delà des arrondis)."""
-    return {position for (kind, position), loss in raw.items()
+def _entamed(raw: dict[tuple[str, int], float], side: str, cues: Sequence[SubtitleCue]) -> dict[int, float]:
+    """Répliques dont la perte avant la jonction est réelle mais sous le seuil de 0,5 ms (au-delà des arrondis),
+    avec cette perte."""
+    return {position: loss for (kind, position), loss in raw.items()
             if kind == side and _ULP_ERROR * 4.0 * _EPSILON * max(abs(cues[position].start_ms),
                                                                      abs(cues[position].end_ms), 1.0) < loss <= 0.5}
 
@@ -1120,6 +1134,7 @@ class _Coverage:
             self.end_sums.append(self.end_sums[-1] + _fixed(value))
         self.magnitude = max((abs(value) for value in self.starts + self.ends), default=0.0)
         self.error = (len(kept) + 2) * 4.0 / _FIXED_SCALE  # conversion en entiers : un demi-pas par borne
+        self.cancel = cancel
 
     def _total(self, low: float, high: float) -> float:
         """Somme des chevauchements de toutes les répliques avec ``[low, high[``."""
@@ -1133,10 +1148,14 @@ class _Coverage:
         """Chevauchements des répliques finissant dans ]low, low + width] ou commençant dans [high − width, high[
         (les seules dont le chevauchement peut rester sous ``width``), chaque réplique une fois."""
         first, last = bisect.bisect_right(self.ends, low), bisect.bisect_right(self.ends, low + width)
-        for end, start in self.by_end[first:last]:
+        for index in range(first, last):
+            self.cancel.tick()
+            end, start = self.by_end[index]
             yield start, end, min(end, high) - max(start, low)
         first, last = bisect.bisect_left(self.starts, high - width), bisect.bisect_left(self.starts, high)
-        for start, end in self.by_start[first:last]:
+        for index in range(first, last):
+            self.cancel.tick()
+            start, end = self.by_start[index]
             if not low < end <= low + width:
                 yield start, end, min(end, high) - max(start, low)
 
@@ -1164,9 +1183,9 @@ class _Coverage:
         total = self._total(low, high)
         touched = max(0, bisect.bisect_left(self.starts, high) - bisect.bisect_right(self.ends, low))
         first, last = bisect.bisect_right(self.ends, low), bisect.bisect_right(self.ends, low + margin)
-        total -= sum(end - low for end in self.ends[first:last])
+        total -= ((self.end_sums[last] - self.end_sums[first]) - (last - first) * _fixed(low)) / _FIXED_SCALE
         first, last = bisect.bisect_left(self.starts, high - margin), bisect.bisect_left(self.starts, high)
-        total -= sum(high - start for start in self.starts[first:last])
+        total -= ((last - first) * _fixed(high) - (self.start_sums[last] - self.start_sums[first])) / _FIXED_SCALE
         rounding = touched * _ULP_ERROR * _EPSILON * max(self.magnitude, abs(low), abs(high), 1.0) + self.error
         return max(0.0, total - rounding)
 
@@ -1176,7 +1195,7 @@ class _Spans:
     parcourir toute la piste ; couvertures appariées et non appariées ; répliques entamées sous le seuil."""
 
     def __init__(self, cues: Sequence[SubtitleCue], matched: set[int], cancel: _Cancel,
-                 entamed: set[int] | None = None) -> None:
+                 entamed: dict[int, float] | None = None) -> None:
         self.cancel = cancel
         bounds: list[tuple[float, float, int]] = []
         sides: tuple[list[tuple[float, float]], list[tuple[float, float]]] = ([], [])
@@ -1185,7 +1204,8 @@ class _Spans:
             cancel.tick()
             flags[position] = position in matched
             bounds.append((cue.start_ms, cue.end_ms, position))
-            sides[0 if flags[position] else 1].append((cue.start_ms, cue.end_ms))
+            if entamed is None or position not in entamed:  # répliques entamées : comptées une à une
+                sides[0 if flags[position] else 1].append((cue.start_ms, cue.end_ms))
         bounds.sort()
         self.order = [position for _start, _end, position in bounds]
         self.starts = [start for start, _end, _position in bounds]
@@ -1195,7 +1215,8 @@ class _Spans:
         self.longest = max((end - start for start, end in zip(self.starts, self.ends)), default=0.0)
         self.coverage = tuple(_Coverage(spans, cancel) for spans in sides)
         self.magnitude = max(coverage.magnitude for coverage in self.coverage)
-        self.entamed = sorted((cues[position].start_ms, cues[position].end_ms) for position in entamed or ())
+        self.entamed = sorted((cues[position].start_ms, cues[position].end_ms, loss, position in matched)
+                              for position, loss in (entamed or {}).items())
         # Scissions : durée des répliques (> 0,5 ms) commencées avant / finies avant un instant (sommes exactes).
         self.by_start = [sorted((start, end - start) for start, end in spans if end - start > 0.5) for spans in sides]
         self.by_end = [sorted((end, end - start) for start, end in spans if end - start > 0.5) for spans in sides]
@@ -1234,10 +1255,42 @@ class _Spans:
         return any(self.ends[index] - self.starts[index] > 0.5 + margin and self.starts[index] < point - margin
                    for index in self._around(point + margin, point - margin))
 
-    def touches_entamed(self, low: float, high: float) -> bool:
-        """Une réplique entamée sous le seuil touche ``[low, high]`` (instant compris)."""
-        index = bisect.bisect_right(self.entamed, (high, math.inf))
-        return any(end >= low for _start, end in self.entamed[:index])
+    def _entamed_sum(self, amounts) -> tuple[float, float] | None:
+        """Pertes nouvelles des répliques entamées : perte déjà subie + ``amount``, comptée au-delà de 0,5 ms ;
+        ``None`` si le total est au seuil à l'arrondi près."""
+        matched = unmatched = 0.0
+        for start, end, loss, is_matched, amount in amounts:
+            self.cancel.tick()
+            if amount <= 0.0:
+                continue
+            total = loss + amount
+            margin = _CERTAIN_MARGIN_MS + 64.0 * _EPSILON * max(abs(start), abs(end), 1.0)
+            if abs(total - 0.5) <= margin:
+                return None
+            if total > 0.5:
+                if is_matched:
+                    matched += total
+                else:
+                    unmatched += total
+        return matched, unmatched
+
+    def entamed_model(self, low: float, high: float) -> tuple[float, float] | None:
+        """Répliques entamées touchant ``[low, high[`` : chevauchement ajouté à leur perte."""
+        index = bisect.bisect_left(self.entamed, (high, -math.inf))
+        return self._entamed_sum((start, end, loss, is_matched, min(end, high) - max(start, low))
+                                 for start, end, loss, is_matched in self.entamed[:index])
+
+    def entamed_split(self, point: float) -> tuple[float, float] | None:
+        """Répliques entamées à cheval sur ``point`` : durée entière ajoutée à leur perte ; ``None`` si une borne
+        est à ``point`` à l'arrondi près."""
+        margin = _CERTAIN_MARGIN_MS + 64.0 * _EPSILON * max(abs(point), self.magnitude)
+        rows = []
+        for start, end, loss, is_matched in self.entamed:
+            self.cancel.tick()
+            if abs(start - point) <= margin or abs(end - point) <= margin:
+                return None
+            rows.append((start, end, loss, is_matched, end - start if start < point < end else 0.0))
+        return self._entamed_sum(rows)
 
     def model(self, low: float, high: float) -> tuple[float, float] | None:
         """Pertes du modèle direct sur ``[low, high[`` (appariées, non appariées), ``None`` si indéterminées."""

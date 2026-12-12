@@ -986,3 +986,18 @@ def test_loss_cell_stays_at_one_microsecond_with_a_distant_cue() -> None:
     segment, touch = match_mod._place_junction([SyncSegment(0, 0)], 300.0, (1_000.0, 1_000.002), _calibration_of,
                                                reference, [], {0}, set(), 1.0, guard)
     assert segment.start_ms == pytest.approx(1_000.0)
+
+
+# ── Douzième relecture du lot A2 ────────────────────────────────────────────────────────────────────────────────
+def test_one_cue_trimmed_under_the_threshold_keeps_the_exact_model_and_the_budget() -> None:
+    guard = match_mod._Cancel(None)
+    segments = [SyncSegment(0, 0), SyncSegment(1_000, 300)]
+    reference = [_cue(1_299.6, 20_000)] + [_cue(10_000 + 3 * i, 10_001 + 3 * i) for i in range(1499)]
+    target = [_cue(8_000 + 0.1 * i, 30_000 + 0.1 * i) for i in range(1500)]
+    started = time.perf_counter()
+    segment, touch = match_mod._place_junction(segments, 600.0, (10_000.0, 15_000.0), _calibration_of, reference,
+                                               target, {0}, set(), 1.0, guard)
+    assert time.perf_counter() - started < 1.0
+    exact = junction_touch(_calibration_of([*segments, segment]), reference, target, 2, {0}, set())
+    assert (exact.matched_ms, exact.unmatched_ms) == pytest.approx((touch.matched_ms, touch.unmatched_ms))
+    assert touch.matched_ms == pytest.approx(300.4)  # 0,4 ms déjà perdues + 300 ms de silence nouveau
