@@ -41,6 +41,44 @@ def _sources(tmp_path: Path, donor: list[TrackEntry]) -> list[SourceInput]:
     return [SourceInput(tmp_path / "master.mkv", 0, master), SourceInput(tmp_path / "donor.mkv", 1, donor)]
 
 
+def _job_apply(job, sources):
+    def apply(calibration, index):
+        if isinstance(calibration, MeasuredSync):
+            job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+                calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+                sync_calibrations=job.get("sync_calibrations"), source_index=index)
+        else:
+            job["sync_mode"], job["sync_calibrations"] = apply_donor_calibration(
+                calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+                sync_calibrations=job.get("sync_calibrations"), source_index=index)
+    return apply
+
+
+def _resolve_physical(monkeypatch, sources, specs, pairs, *, measure=0, order=None, calibrations=None):
+    """`resolve_syncs` en physique (miroir), mesures simulées à ``measure`` ms ; rend la position de sortie (ms)
+    d'une piste lue par la route."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+    from core.workflows.sync_ownership import output_position, position_config
+
+    monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: SyncCalibration.linear(measure))
+    job: dict = {"sync_mode": "physical", "sync_subtitles": "mirror"}
+    if calibrations:
+        job["sync_calibrations"] = {key: value.to_dict() for key, value in calibrations.items()}
+    source_sync.resolve_syncs(job, sources, specs, pairs, config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None), apply=_job_apply(job, sources),
+                              track_order=(lambda: order) if order is not None else None)
+    config = position_config(RemuxConfig(sources, sources[0].path.with_name("o.mkv"), list(order or []),
+                                         sync_mode="physical", sync_subtitles="mirror",
+                                         sync_calibrations=job.get("sync_calibrations") or {}))
+
+    def at(track):
+        index = next(i for i, source in enumerate(sources) if any(t is track for t in source.tracks))
+        return round(output_position(config, track, index).segments[0].shift_ms)
+    return at
+
+
 def test_marker_values_shared_with_contract():
     assert SYNC_OWN_VALUES == ("", "user", "protected")
     schema = build_cli_json_schema()
@@ -680,10 +718,6 @@ def test_track_sync_of_a_mirror_feeding_audio_resolved_before_the_subtitle_refer
     master_audio.time_shift_ms = 300
     other = [TrackEntry(0, "audio", "EAC3", "5.1", "eng", "VO", file_id="src2")]
     sources.append(SourceInput(tmp_path / "other.mkv", 2, other))
-    nodes = source_sync._sync_nodes(sources, {1: {"reference": 0, "type": "subtitle"}},
-                                    [({"sync": {"reference": 2, "offset_ms": 0}}, master_audio)])
-    assert source_sync.sync_order(nodes, sources, mirror=True) == ["t0", "s1"]
-    assert source_sync.sync_order(nodes) == ["s1", "t0"]  # hors miroir physique : ordre inchangé
     monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: SyncCalibration.linear(0))
     job: dict = {"sync_mode": "physical", "sync_subtitles": "mirror"}
 
@@ -739,20 +773,17 @@ def test_auto_sync_all_with_a_subtitle_reference_measures_a_subtitle(tmp_path, m
 # ── Relecture 8 ─────────────────────────────────────────────────────────────────────────────────────────
 
 
-def test_mirror_dependency_only_for_a_reference_placed_by_the_mirror(tmp_path):
+def test_mirror_dependency_only_for_a_reference_placed_by_the_mirror(tmp_path, monkeypatch):
     """Physique, miroir : SRT du master `user` (+300 ms, hors miroir) ; donneur calé sur lui, audio du master calé
     sur le SRT donneur : aucune boucle (le SRT du master ne dépend pas de cet audio)."""
-    from core.jobs import source_sync
-
     tracks = _donor()
     sources = _sources(tmp_path, tracks)
-    master_srt = sources[0].tracks[1]
+    master_audio, master_srt = sources[0].tracks
     master_srt.sync_own, master_srt.sync_calibration, master_srt.time_shift_ms = (
         "user", SyncCalibration.linear(300).to_dict(), 300)
-    nodes = source_sync._sync_nodes(
-        sources, {1: {"reference": 0, "type": "subtitle"}},
-        [({"sync": {"reference": 1, "type": "subtitle"}}, sources[0].tracks[0])])
-    assert source_sync.sync_order(nodes, sources, mirror=True) == ["s1", "t0"]
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "type": "subtitle"}},
+                           [({"sync": {"reference": 1, "type": "subtitle"}}, master_audio)])
+    assert at(master_srt) == at(tracks[1]) == at(master_audio) == 300
 
 
 def test_auto_sync_reads_its_reference_after_the_track_syncs_placing_it(tmp_path):
@@ -855,18 +886,17 @@ def test_auto_sync_on_a_subtitle_never_makes_the_reference_audio_depend_on_it(tm
     assert tracks[0].time_shift_ms == 0
 
 
-def test_offset_mode_reference_never_follows_the_mirror(tmp_path):
-    """Physique, miroir : SRT du master sans marqueur à 0 ms en mode « offset » (non préparé, hors miroir) ; donneur
-    calé sur lui, audio du master calé sur le SRT donneur : aucune boucle."""
-    from core.jobs import source_sync
-
+def test_offset_mode_reference_never_follows_the_mirror(tmp_path, monkeypatch):
+    """Physique, miroir : SRT du master sans marqueur à 0 ms en mode « offset » (non préparé, hors miroir), audio du
+    master à +300 ms ; donneur calé sur lui, audio du master calé sur le SRT donneur : aucune boucle."""
     tracks = _donor()
     sources = _sources(tmp_path, tracks)
-    sources[0].tracks[1].sync_rewrite_mode = "offset"
-    nodes = source_sync._sync_nodes(
-        sources, {1: {"reference": 0, "type": "subtitle"}},
-        [({"sync": {"reference": 1, "type": "subtitle"}}, sources[0].tracks[0])])
-    assert source_sync.sync_order(nodes, sources, mirror=True) == ["s1", "t0"]
+    master_audio, master_srt = sources[0].tracks
+    master_srt.sync_rewrite_mode = "offset"
+    master_audio.time_shift_ms = 300
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "type": "subtitle"}},
+                           [({"sync": {"reference": 1, "type": "subtitle"}}, master_audio)])
+    assert at(master_srt) == at(tracks[1]) == at(master_audio) == 0
 
 
 def test_negligible_threshold_applies_to_the_measured_gap(tmp_path, monkeypatch):
@@ -911,25 +941,18 @@ def test_source_sync_never_depends_on_a_user_reference_it_keeps(tmp_path):
     assert source_sync.sync_order(nodes, sources) == ["t0", "s1"]
 
 
-def test_mirror_dependency_ignores_audio_outside_the_output(tmp_path):
-    """Physique, miroir : SRT donneur calé sur le SRT du master, audio du master (hors sortie) calé sur le SRT
-    donneur : seul un audio muxé alimente le miroir, aucune boucle."""
-    from core.jobs import source_sync
-
+def test_mirror_dependency_ignores_audio_outside_the_output(tmp_path, monkeypatch):
+    """Physique, miroir : SRT donneur calé sur le SRT du master, audio du master (hors sortie, +300 ms) calé sur le
+    SRT donneur : seul un audio muxé alimente le miroir, aucune boucle."""
     tracks = _donor()
     sources = _sources(tmp_path, tracks)
-    master_audio = sources[0].tracks[0]
-    nodes = source_sync._sync_nodes(
-        sources, {1: {"reference": 0, "type": "subtitle"}},
-        [({"sync": {"reference": 1, "type": "subtitle"}}, master_audio)])
-    with pytest.raises(JobError):
-        source_sync.sync_order(nodes, sources, mirror=True)
-    assert source_sync.sync_order(nodes, sources, mirror=True,
-                                  in_output=lambda track: track is not master_audio) == ["s1", "t0"]
-    in_output = source_sync._output_tracks(
-        {"sync_mode": "physical"}, sources,
-        lambda: [(0, 1, sources[0].tracks[1].entry_id), (1, 1, tracks[1].entry_id)])
-    assert not in_output(master_audio) and in_output(tracks[1])
+    master_audio, master_srt = sources[0].tracks
+    master_audio.time_shift_ms = 300
+    order = [(0, master_srt.mkv_tid, master_srt.entry_id), (1, tracks[0].mkv_tid, tracks[0].entry_id),
+             (1, tracks[1].mkv_tid, tracks[1].entry_id)]
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "type": "subtitle"}},
+                           [({"sync": {"reference": 1, "type": "subtitle"}}, master_audio)], order=order)
+    assert at(master_srt) == at(tracks[1]) == 0
 
 
 def test_provided_small_offset_composed_with_the_reference(tmp_path):
@@ -954,19 +977,6 @@ def test_provided_small_offset_composed_with_the_reference(tmp_path):
 # ── Relecture 11 ────────────────────────────────────────────────────────────────────────────────────────
 
 
-def _job_apply(job, sources):
-    def apply(calibration, index):
-        if isinstance(calibration, MeasuredSync):
-            job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
-                calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
-                sync_calibrations=job.get("sync_calibrations"), source_index=index)
-        else:
-            job["sync_mode"], job["sync_calibrations"] = apply_donor_calibration(
-                calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
-                sync_calibrations=job.get("sync_calibrations"), source_index=index)
-    return apply
-
-
 def test_ignored_track_measurement_never_enters_the_graph(tmp_path, monkeypatch):
     """SRT du master `user` (+200 ms) avec un `tracks[].sync` mesuré sur le SRT donneur, et `sources[1].sync` calé
     sur le SRT du master : la mesure du master est ignorée (aucune boucle), le donneur suit le master."""
@@ -989,22 +999,22 @@ def test_ignored_track_measurement_never_enters_the_graph(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("case", ["audio_user", "reference_outside"])
-def test_mirror_dependency_only_for_audio_feeding_an_output_reference(tmp_path, case):
+def test_mirror_dependency_only_for_audio_feeding_an_output_reference(tmp_path, monkeypatch, case):
     """Physique, miroir : audio du master déjà `user` (hors miroir), ou SRT de référence hors sortie : la synchro
     de cet audio calée sur le SRT donneur ne crée aucune boucle."""
-    from core.jobs import source_sync
-
     tracks = _donor()
     sources = _sources(tmp_path, tracks)
     master_audio, master_srt = sources[0].tracks
+    order = None
     if case == "audio_user":
         master_audio.sync_own, master_audio.sync_calibration, master_audio.time_shift_ms = (
             "user", SyncCalibration.linear(300).to_dict(), 300)
-    nodes = source_sync._sync_nodes(
-        sources, {1: {"reference": 0, "type": "subtitle"}},
-        [({"sync": {"reference": 1, "type": "subtitle", "offset_ms": 50}}, master_audio)])
-    in_output = (lambda track: track is not master_srt) if case == "reference_outside" else None
-    assert source_sync.sync_order(nodes, sources, mirror=True, in_output=in_output) == ["s1", "t0"]
+    else:
+        order = [(0, master_audio.mkv_tid, master_audio.entry_id), (1, tracks[1].mkv_tid, tracks[1].entry_id)]
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "type": "subtitle"}},
+                           [({"sync": {"reference": 1, "type": "subtitle", "offset_ms": 50}}, master_audio)],
+                           order=order)
+    assert at(master_audio) == at(tracks[1]) + 50
 
 
 def test_late_switch_to_physical_replays_the_reference_positions(tmp_path, monkeypatch):
@@ -1028,12 +1038,66 @@ def test_late_switch_to_physical_replays_the_reference_positions(tmp_path, monke
                         lambda *a, **k: measures.append(1) or SyncCalibration.linear(100))
     cadence = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
     job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    messages: list[str] = []
     source_sync.resolve_syncs(job, sources, {1: {"reference": 0, "type": "subtitle"},
                                              2: {"reference": 0, "calibration": cadence.to_dict()}}, [],
-                              config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
+                              config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda level, message, *a, **k: messages.append(message)),
                               apply=_job_apply(job, sources))
+    donor_lines = [message for message in messages if "sous-titres de donor.mkv" in message]
+    assert donor_lines and all("+400 ms" in message for message in donor_lines)
     assert job["sync_mode"] == "physical" and len(measures) == 1
     config = position_config(RemuxConfig(sources, tmp_path / "o.mkv", [], sync_mode="physical",
                                          sync_subtitles="mirror", sync_calibrations=job["sync_calibrations"]))
     assert output_position(config, sources[0].tracks[1], 0).segments[0].shift_ms == 300
     assert output_position(config, tracks[1], 1).segments[0].shift_ms == 400
+
+
+# ── Relecture 12 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_reference_fixed_by_its_source_calibration_never_waits_for_the_mirror(tmp_path, monkeypatch):
+    """Physique : calibration de source du master à +500 ms (SRT placé par elle, pas par le miroir) ; SRT donneur
+    calé sur lui, audio du master calé sur le SRT donneur : aucune boucle."""
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio, master_srt = sources[0].tracks
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "type": "subtitle"}},
+                           [({"sync": {"reference": 1, "type": "subtitle"}}, master_audio)],
+                           calibrations={"0": SyncCalibration.linear(500)})
+    assert at(master_srt) == at(tracks[1]) == at(master_audio) == 500
+
+
+def test_mirror_left_by_a_track_sync_is_resolved_to_a_fixed_point(tmp_path, monkeypatch):
+    """Physique : SRT du master à calibration historique 0 ms (celle de sa source) en miroir de son audio
+    (+300 ms) ; donneur mesuré à +100 ms du SRT du master, audio du master calé sur le SRT donneur (devient propre,
+    quitte le miroir : SRT du master à 0 ms) → donneur à +100 ms, audio à +100 ms."""
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio, master_srt = sources[0].tracks
+    master_audio.time_shift_ms = 300
+    master_srt.sync_calibration = SyncCalibration.linear(0).to_dict()
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "type": "subtitle"}},
+                           [({"sync": {"reference": 1, "reference_track": 1, "offset_ms": 0}}, master_audio)],
+                           measure=100, calibrations={"0": SyncCalibration.linear(0)})
+    assert at(master_srt) == 0 and at(tracks[1]) == 100 and at(master_audio) == 100
+
+
+def test_ignored_track_measurement_never_looks_for_a_reference(tmp_path, monkeypatch):
+    """SRT du master `user` avec un bloc de mesure calé sur un donneur qui n'a qu'un PGS : bloc ignoré avant toute
+    recherche de référence, aucune erreur."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    sources[1].tracks[:] = [tracks[2]]  # PGS seul
+    master_srt = sources[0].tracks[1]
+    master_srt.sync_own, master_srt.sync_calibration, master_srt.time_shift_ms = (
+        "user", SyncCalibration.linear(200).to_dict(), 200)
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    source_sync.resolve_syncs(job, sources, {}, [({"sync": {"reference": 1, "type": "subtitle"}}, master_srt)],
+                              config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
+                              apply=_job_apply(job, sources))
+    assert master_srt.time_shift_ms == 200

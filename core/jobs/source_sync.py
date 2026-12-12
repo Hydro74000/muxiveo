@@ -25,13 +25,12 @@ from core.workflows.audio_sync import AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, effective_calibration
-from core.workflows.sync_links import SyncLink, SyncLoopError, dependency_order, is_negligible, measure_track
+from core.workflows.sync_links import is_negligible, measure_track, same_applied_sync
 from core.workflows.sync_ownership import (
     SYNC_OWN_USER,
     MeasuredSync,
     ensure_measurable,
     first_eligible_subtitle,
-    follows_physical_mirror,
     inherits_source_sync,
     own_track_payload,
 )
@@ -241,23 +240,6 @@ def _track_position(track: TrackEntry, source_index: int, job: Mapping[str, Any]
     return output_position(config, track, source_index)
 
 
-def _output_tracks(job: dict[str, Any], sources: list[SourceInput],
-                   track_order: Callable[[], Sequence[Any]] | None) -> Callable[[TrackEntry], bool]:
-    """Pistes de la sortie du job (``track_order``, défaut : pistes activées), seules à alimenter le miroir."""
-    from core.workflows.remux_mapping import resolve_mapped_tracks
-    from core.workflows.remux_models import RemuxError
-    from core.workflows.sync_ownership import position_config
-
-    config = position_config(RemuxConfig(
-        sources, Path("position.mkv"), list(track_order() if track_order is not None else []),
-        sync_mode=job.get("sync_mode", "container"), sync_subtitles=job.get("sync_subtitles", "mirror")))
-    try:
-        mapped = {id(item.track) for item in resolve_mapped_tracks(config)}
-    except RemuxError:  # sélection invalide : refusée plus loin, toutes les pistes comptent ici
-        return lambda _track: True
-    return lambda track: id(track) in mapped
-
-
 @dataclass
 class _SyncNode:
     """Synchro à résoudre : une source entière (``sources[i].sync``) ou une piste seule (``tracks[i].sync``)."""
@@ -353,15 +335,13 @@ def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput], sync_
     return inherits_source_sync(track, sync_subtitles)
 
 
-def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None = None,
-               mirror: bool = False, *, sync_subtitles: str = "mirror",
-               in_output: Callable[[TrackEntry], bool] | None = None) -> list[str]:
+def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None = None, *,
+               sync_subtitles: str = "mirror") -> list[str]:
     """Ordre de résolution : chaque synchro après celle de sa piste de référence (synchro propre), sinon de la
-    synchro de source qui la déplace ; boucle refusée. ``mirror`` (physique, sous-titres en miroir) : une synchro
-    calée sur un sous-titre vient aussi après les synchros de piste des audios **de sortie** de sa source
-    (``in_output``, défaut : toutes ; ils placent le miroir de la référence)."""
+    synchro de source qui la déplace ; boucle refusée. Effets indirects (miroir de la préparation physique) :
+    point fixe de ``resolve_syncs``."""
     track_nodes = {id(node.track): key for key, node in nodes.items() if node.track is not None}
-    links: dict[str, SyncLink] = {}
+    deps: dict[str, set[str]] = {key: set() for key in nodes}
     for key, node in nodes.items():
         dependency = track_nodes.get(id(node.reference_track))
         source_node = nodes.get(f"s{node.reference_index}")
@@ -369,32 +349,14 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
                 and (sources is None or _moves(source_node, node.reference_track, sources, sync_subtitles))):
             dependency = f"s{node.reference_index}"
         if dependency is not None and dependency != key:
-            links[key] = SyncLink(dependency, "", SyncCalibration.linear(0))
-    try:
-        linked = dependency_order(links)
-    except SyncLoopError as exc:
-        raise JobError(f"{exc} (s = source, t = entrée tracks[]).", EXIT_ARGS) from exc
-    order = [key for key in nodes if key not in links] + linked
-    if not mirror or sources is None:
-        return order
-    deps = {key: {links[key].reference_file_id} if key in links else set() for key in nodes}
-    for key, node in nodes.items():
-        # Seule une référence placée par le miroir (sans synchro ni décalage propres) dépend des audios de sa source.
-        # Audios qui alimentent le miroir : de sortie et sans synchro propre (une synchro de piste les en retire).
-        if (node.reference_track.is_subtitle and id(node.reference_track) not in track_nodes
-                and follows_physical_mirror(node.reference_track, "physical", "mirror")
-                and (in_output is None or in_output(node.reference_track))):
-            deps[key] |= {other for other, item in nodes.items() if other != key and item.track is not None
-                          and item.track.is_audio and not item.track.sync_own
-                          and _source_index_of(sources, item.track) == node.reference_index
-                          and (in_output is None or in_output(item.track))}
+            deps[key].add(dependency)
     ordered: list[str] = []
-    remaining = list(order)
+    remaining = list(nodes)
     while remaining:
         ready = next((key for key in remaining if deps[key] <= set(ordered)), None)
         if ready is None:
-            raise JobError("Synchro en boucle (miroir d'une référence) : " + " → ".join(remaining)
-                           + " (s = source, t = entrée tracks[]).", EXIT_ARGS)
+            raise JobError("Synchro en boucle : " + " → ".join(remaining) + " (s = source, t = entrée tracks[]).",
+                           EXIT_ARGS)
         ordered.append(ready)
         remaining.remove(ready)
     return ordered
@@ -415,36 +377,35 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     pistes activées). ``user_synced`` : pistes à synchro `user` reçues avec le job (défaut : relevées ici), seules
     protégées d'une mesure de piste.
     """
-    nodes = _sync_nodes(sources, source_specs, track_pairs, premeasured)
-    linked_sources = {node.target_index for node in nodes.values() if node.track is None}
     # Synchros `user` reçues avec le job (jamais celles que ses propres blocs `sync` viennent d'écrire).
     if user_synced is None:
         user_synced = {id(track) for source in sources for track in source.tracks
                        if track.sync_own == SYNC_OWN_USER}
-    for key, node in list(nodes.items()):
-        if node.track is not None and id(node.track) in user_synced and not _gives_calibration(node.spec):
+    kept_pairs: list[tuple[dict, TrackEntry]] = []
+    for pair_index, (spec, track) in enumerate(track_pairs):
+        sync = spec.get("sync")
+        if isinstance(sync, dict) and id(track) in user_synced and not _gives_calibration(sync):
             # Synchro `user` jamais remplacée par une mesure de job (seule la cible du Synchro Studio la remplace) :
-            # aucune mesure lancée, nœud retiré du graphe. Une calibration fournie par le job s'applique.
-            logger.emit("warning", f"{node.context} : piste #{node.track.mkv_tid} de "
-                                   f"{sources[node.target_index].path.name} à synchro propre réglée par l'utilisateur "
-                                   f"({node.track.time_shift_ms:+d} ms), conservée ; aucune mesure.")
-            del nodes[key]
+            # bloc ignoré avant toute recherche de piste. Une calibration fournie par le job s'applique.
+            source_index = _source_index_of(sources, track)
+            name = sources[source_index].path.name if source_index is not None else "?"
+            logger.emit("warning", f"tracks[{pair_index}].sync : piste #{track.mkv_tid} de {name} à synchro propre "
+                                   f"réglée par l'utilisateur ({track.time_shift_ms:+d} ms), conservée ; aucune mesure.")
+            spec = {**spec, "sync": None}
+        kept_pairs.append((spec, track))
+    nodes = _sync_nodes(sources, source_specs, kept_pairs, premeasured)
+    linked_sources = {node.target_index for node in nodes.values() if node.track is None}
     sync_subtitles = job.get("sync_subtitles", "mirror")
-    initial_mode = job.get("sync_mode")
-    # État de départ (pistes, mode, calibrations) : rejoué si une synchro fait passer le job en mode physique en
-    # cours de route (les positions des références déjà lues changent : miroir, calibrations de source).
+    # État de départ (pistes, mode, calibrations), rétabli à chaque nouvelle passe.
     tracks_state = [(track, copy.deepcopy(vars(track))) for source in sources for track in source.tracks]
     job_state: dict[str, Any] = {key: copy.deepcopy(job[key]) for key in ("sync_mode", "sync_calibrations")
                                  if key in job}
     relatives: dict[str, tuple[SyncCalibration | None, bool]] = {}
 
-    def run(emit: Callable[..., None]) -> None:
-        mirror = job.get("sync_mode") == "physical" and sync_subtitles == "mirror"
-        for key in sync_order(nodes, sources, mirror, sync_subtitles=sync_subtitles,
-                              in_output=_output_tracks(job, sources, track_order) if mirror else None):
-            _resolve_node(nodes[key], key, emit)
+    def position_of(node: _SyncNode) -> SyncCalibration:
+        return _track_position(node.reference_track, node.reference_index, job, sources, track_order)
 
-    def _resolve_node(node: _SyncNode, key: str, emit: Callable[..., None]) -> None:
+    def resolve(node: _SyncNode, key: str, emit: Callable[..., None]) -> SyncCalibration | None:
         reference = sources[node.reference_index]
         target = sources[node.target_index]
         target_track = _target_track(node, sources)
@@ -459,8 +420,8 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
         if relative is None:
             what = f"piste #{target_track.mkv_tid}" if node.track is not None else "source"
             emit("warning", f"{node.context} : aucune mesure exploitable, {what} de {target.path.name} non déplacée.")
-            return
-        position = _track_position(node.reference_track, node.reference_index, job, sources, track_order)
+            return None
+        position = position_of(node)
         if position.segments[0].shift_ms or len(position.segments) > 1 or position.converts_audio:
             emit("info", f"La référence {reference.path.name} #{node.reference_track.mkv_tid} est elle-même "
                          f"synchronisée : {target.path.name} suit sa position dans la sortie.")
@@ -479,7 +440,7 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                     if node.target_index in linked_sources else "")
             emit("info", f"Synchro propre de la piste #{node.track.mkv_tid} de {target.path.name} : "
                          f"{node.track.time_shift_ms:+d} ms{note}.")
-            return
+            return position
         on_subtitle = measured and target_track.is_subtitle
         if not measured and is_negligible(calibration):
             # Calibration fournie : seuil sur la position composée (règle historique).
@@ -498,31 +459,82 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
             # désigne la piste mesurée, pas une synchro à écraser).
             apply(MeasuredSync(calibration, "subtitle" if on_subtitle else "audio", target_track),
                   node.target_index)
+        return position
 
-    warned: set[str] = set()
+    # Point fixe sur les mêmes mesures (aucune nouvelle analyse) : une synchro dont la référence a bougé depuis sa
+    # lecture (miroir de la préparation physique retiré par la synchro propre d'un audio…) est recalculée ; jamais
+    # stable → boucle. Un passage en mode physique en cours de route relance la résolution en physique depuis
+    # l'état de départ. Journal : dernière résolution de chaque synchro, dans l'ordre final.
+    all_tracks = [track for source in sources for track in source.tracks]
 
-    def first_emit(level: str, message: str, *args: Any, **kwargs: Any) -> None:
-        if level == "warning":
-            warned.add(message)
-        logger.emit(level, message, *args, **kwargs)
+    def snapshot() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        return ([copy.deepcopy(vars(track)) for track in all_tracks],
+                copy.deepcopy(dict(job.get("sync_calibrations") or {})))
 
-    run(first_emit)
-    if initial_mode == "physical" or job.get("sync_mode") != "physical":
-        return
-    # Passage en physique en cours de route : état de départ rétabli, synchros rejouées en physique sur les mêmes
-    # mesures (aucune nouvelle analyse), chaque référence lue à sa position physique.
-    for track, state in tracks_state:
-        vars(track).clear()
-        vars(track).update(state)
-    for key in ("sync_mode", "sync_calibrations"):
-        job.pop(key, None)
-    job.update(job_state)
-    job["sync_mode"] = "physical"
-    logger.emit("info", "Synchro en mode physique (coupures, cadence ou hauteur) : positions des références "
-                        "relues et synchros recomposées.")
+    def undo(before: tuple[list[dict[str, Any]], dict[str, Any]],
+             after: tuple[list[dict[str, Any]], dict[str, Any]]) -> None:
+        """Annule l'application précédente d'une synchro (champs qu'elle a changés et que rien n'a touchés depuis)."""
+        for track, old, new in zip(all_tracks, before[0], after[0]):
+            if old != new and vars(track) == new:
+                vars(track).clear()
+                vars(track).update(copy.deepcopy(old))
+        calibrations = dict(job.get("sync_calibrations") or {})
+        for name in set(before[1]) | set(after[1]):
+            if before[1].get(name) != after[1].get(name) and calibrations.get(name) == after[1].get(name):
+                if name in before[1]:
+                    calibrations[name] = copy.deepcopy(before[1][name])
+                else:
+                    calibrations.pop(name, None)
+        if "sync_calibrations" in job or calibrations:
+            job["sync_calibrations"] = calibrations
 
-    def replay_emit(level: str, message: str, *args: Any, **kwargs: Any) -> None:
-        if level == "warning" and message not in warned:
-            logger.emit(level, message, *args, **kwargs)
-
-    run(replay_emit)
+    initial_mode = start_mode = job.get("sync_mode")
+    while True:
+        applied: dict[str, tuple[Any, Any]] = {}
+        events: dict[str, list[tuple[str, str]]] = {}
+        used: dict[str, SyncCalibration] = {}
+        pending = sync_order(nodes, sources, sync_subtitles=sync_subtitles)
+        budget = 8 * len(nodes) + 8
+        switched = False
+        while pending:
+            key = pending.pop(0)
+            budget -= 1
+            if budget < 0:
+                raise JobError("Synchro en boucle : une synchro déplace la référence d'une autre qui la place "
+                               "elle-même (" + " → ".join([key, *pending]) + " ; s = source, t = entrée tracks[]).",
+                               EXIT_ARGS)
+            events.pop(key, None)
+            log: list[tuple[str, str]] = []
+            events[key] = log
+            if key in applied:
+                undo(*applied.pop(key))  # recalcul : l'application précédente est retirée d'abord
+            before = snapshot()
+            position = resolve(nodes[key], key, lambda level, message, log=log: log.append((level, message)))
+            applied[key] = (before, snapshot())
+            if start_mode != "physical" and job.get("sync_mode") == "physical":
+                switched = True  # positions déjà lues dans l'autre mode : reprise en physique dès le départ
+                break
+            used.pop(key, None)
+            for done, read in list(used.items()):
+                if not same_applied_sync(position_of(nodes[done]), read):
+                    del used[done]
+                    if done not in pending:
+                        pending.append(done)
+            if position is not None:
+                used[key] = position
+        if not switched:
+            break
+        start_mode = "physical"
+        for track, state in tracks_state:
+            vars(track).clear()
+            vars(track).update(copy.deepcopy(state))
+        for key in ("sync_mode", "sync_calibrations"):
+            job.pop(key, None)
+        job.update(copy.deepcopy(job_state))
+        job["sync_mode"] = "physical"
+    if initial_mode != "physical" and job.get("sync_mode") == "physical":
+        logger.emit("info", "Synchro en mode physique (coupures, cadence ou hauteur) : positions des références "
+                            "relues et synchros recomposées.")
+    for log in events.values():
+        for level, message in log:
+            logger.emit(level, message)
