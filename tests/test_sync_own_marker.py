@@ -1234,3 +1234,60 @@ def test_hybrid_matrix_places_measurements_in_the_final_mode(tmp_path, monkeypat
     positions = position_config(config)
     assert round(output_position(positions, config.sources[0].tracks[2], 0).segments[0].shift_ms) == 300
     assert round(output_position(positions, config.sources[1].tracks[0], 1).segments[0].shift_ms) == 400
+
+
+# ── Relecture 15 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("case", ["file", "cadence_on_cuts"])
+def test_provided_cuts_never_refused_before_a_provided_cadence(tmp_path, case):
+    """Conteneur : coupes fournies par fichier JSON, ou cadence calée sur la source à coupes : le job sera physique,
+    résolu en physique dès le départ, coupes acceptées."""
+    import json
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+    from core.workflows.cadence import detect_cadence_from_metadata
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    _third_source(tmp_path, sources, 2)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 500)))
+    cuts_file = tmp_path / "cuts.json"
+    cuts_file.write_text(json.dumps(cuts.to_dict()), encoding="utf-8")
+    cadence = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    if case == "file":
+        specs = {1: {"reference": 0, "calibration": str(cuts_file)},
+                 2: {"reference": 0, "calibration": cadence.to_dict()}}
+    else:
+        specs = {1: {"reference": 0, "calibration": cuts.to_dict()},
+                 2: {"reference": 1, "calibration": cadence.to_dict()}}
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    source_sync.resolve_syncs(job, sources, specs, [], config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None), apply=_job_apply(job, sources))
+    assert job["sync_mode"] == "physical" and set(job["sync_calibrations"]) == {"1", "2"}
+
+
+def test_offset_mode_reference_never_moved_by_a_constant_physical_source_sync(tmp_path, monkeypatch):
+    """Physique : SRT du master en mode « offset » à +300 ms, donneur calé à +100 ms de lui, master calé à +50 ms de
+    l'audio donneur : SRT à +300 ms, audio donneur à +400 ms, audio master à +450 ms."""
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio, master_srt = sources[0].tracks
+    master_srt.sync_rewrite_mode, master_srt.time_shift_ms = "offset", 300
+    at = _resolve_physical(monkeypatch, sources, {1: {"reference": 0, "reference_track": 1, "offset_ms": 100},
+                                                  0: {"reference": 1, "offset_ms": 50}}, [])
+    assert at(master_srt) == 300 and at(tracks[0]) == 400 and at(master_audio) == 450
+
+
+def test_slow_convergence_is_never_reported_as_a_loop(tmp_path, monkeypatch):
+    """Physique : PGS donneur à +100 ms, master calé à −10 ms de ce PGS, sous-titres donneurs mesurés à +9 ms du SRT
+    du master : le PGS perd 1 ms par passe puis se stabilise (seuil de 5 ms), jamais annoncé en boucle."""
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    tracks[2].time_shift_ms = 100
+    tracks[2].sync_own = "protected"
+    at = _resolve_physical(monkeypatch, sources, {0: {"reference": 1, "reference_track": 2, "offset_ms": -10},
+                                                  1: {"reference": 0, "type": "subtitle"}}, [], measure=9)
+    assert at(tracks[2]) == at(sources[0].tracks[1]) + 9

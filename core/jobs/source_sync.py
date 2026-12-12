@@ -24,6 +24,7 @@ from core.service.errors import ApiError, ErrorCode
 from core.workflows.audio_sync import AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+from core.workflows.common.sync_rewrite import sync_rewrite_forced_offset
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, effective_calibration
 from core.workflows.sync_links import is_negligible, measure_track, same_applied_sync
 from core.workflows.sync_ownership import (
@@ -323,7 +324,8 @@ def _target_track(node: _SyncNode, sources: list[SourceInput]) -> TrackEntry:
     return target_track
 
 
-def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput], sync_subtitles: str = "mirror") -> bool:
+def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput], sync_subtitles: str = "mirror",
+           sync_mode: str = "container") -> bool:
     """La synchro ``node`` peut-elle déplacer ``track`` ? Piste seule : elle-même ; mesure faite sur un sous-titre :
     les sous-titres de sa source seuls (l'audio reste en place), jamais une synchro `user` ; sinon les pistes
     héritières de sa source (synchros propres jamais déplacées)."""
@@ -336,11 +338,15 @@ def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput], sync_
         # le point fixe de `resolve_syncs` le constate.
         return track.is_subtitle and track.sync_own != SYNC_OWN_USER and subtitle_sync_eligible(track)
     # Calibration de piste (même sans marqueur, règle historique) : elle prime au muxage, la source ne la déplace pas.
+    # Physique, piste en mode « offset » : seule une calibration à coupes ou cadence la déplace (inconnue ici pour
+    # une mesure) : le point fixe de `resolve_syncs` le constate.
+    if sync_mode == "physical" and sync_rewrite_forced_offset(track):
+        return False
     return inherits_source_sync(track, sync_subtitles) and track.sync_calibration is None
 
 
 def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None = None, *,
-               sync_subtitles: str = "mirror") -> list[str]:
+               sync_subtitles: str = "mirror", sync_mode: str = "container") -> list[str]:
     """Ordre de résolution : chaque synchro après celle de sa piste de référence (synchro propre), sinon de la
     synchro de source qui la déplace ; boucle refusée. Effets indirects (miroir de la préparation physique) :
     point fixe de ``resolve_syncs``."""
@@ -350,21 +356,21 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
         dependency = track_nodes.get(id(node.reference_track))
         source_node = nodes.get(f"s{node.reference_index}")
         if (dependency is None and source_node is not None
-                and (sources is None or _moves(source_node, node.reference_track, sources, sync_subtitles))):
+                and (sources is None
+                     or _moves(source_node, node.reference_track, sources, sync_subtitles, sync_mode))):
             dependency = f"s{node.reference_index}"
         if dependency is not None and dependency != key:
             deps[key].add(dependency)
     def cuts_only(node: _SyncNode) -> bool:
         """Calibration de source fournie à coupures sans cadence : refusée en conteneur, donc placée après toute
         synchro qui peut imposer le physique (cadence fournie ou mesurée)."""
-        payload = node.spec.get("calibration") if node.track is None else None
-        if not isinstance(payload, dict):
+        if node.track is not None or node.spec.get("calibration") is None:
             return False
         try:
-            calibration = SyncCalibration.from_dict(payload)
-        except (TypeError, ValueError):
-            return False
-        return calibration.changes_timeline and not calibration.converts_audio
+            calibration = _given_calibration(node.spec)  # objet ou fichier JSON
+        except JobError:
+            return False  # refusée à sa résolution
+        return calibration is not None and calibration.changes_timeline and not calibration.converts_audio
 
     ordered: list[str] = []
     # Synchros sans dépendance d'abord (ordre historique : une cadence qui impose le physique passe tôt), coupures
@@ -491,11 +497,19 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     # la position finale relevée. Stable : terminé ; jamais stable → boucle. Bascule en physique en cours de passe :
     # reprise en physique. Journal : la dernière passe.
     initial_mode = start_mode = job.get("sync_mode")
+    if start_mode != "physical" and any(
+            _gives_calibration(node.spec) and (given := _given_calibration(node.spec)) is not None
+            and given.converts_audio for node in nodes.values() if node.track is None):
+        # Cadence ou hauteur fournie : le job sera physique ; résolu en physique dès le départ (aucune coupe
+        # refusée en conteneur avant elle, quel que soit l'ordre).
+        start_mode = job_state["sync_mode"] = job["sync_mode"] = "physical"
     hints: dict[str, SyncCalibration] = {}
+    seen_hints: set[str] = set()
     passes = 0
     while True:
         passes += 1
-        if passes > 2 * len(nodes) + 4:
+        hint_state = json.dumps({key: value.to_dict() for key, value in hints.items()}, sort_keys=True)
+        if hint_state in seen_hints or passes > 256:
             raise JobError("Synchro en boucle : une synchro déplace la référence d'une autre qui la place elle-même "
                            "(s = source, t = entrée tracks[]).", EXIT_ARGS)
         if passes > 1:
@@ -510,7 +524,8 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
         events: dict[str, list[tuple[str, str]]] = {}
         used: dict[str, SyncCalibration] = {}
         switched = False
-        for key in sync_order(nodes, sources, sync_subtitles=sync_subtitles):
+        for key in sync_order(nodes, sources, sync_subtitles=sync_subtitles,
+                              sync_mode=str(job.get("sync_mode") or "container")):
             log: list[tuple[str, str]] = []
             events[key] = log
             position = resolve(nodes[key], key, lambda level, message, log=log: log.append((level, message)),
@@ -523,7 +538,9 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
         if switched:
             start_mode = "physical"
             hints.clear()
+            seen_hints.clear()
             continue
+        seen_hints.add(hint_state)
         moved = {key: final for key, read in used.items()
                  if not same_applied_sync(final := position_of(nodes[key]), read)}
         if not moved:
