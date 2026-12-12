@@ -1837,7 +1837,7 @@ def test_subtitle_scan_compares_converted_times():
         start += duration + rng.uniform(300.0, 9_000.0)
     target = [SubtitleCue((cue.start_ms - 800.0) / scale, (cue.end_ms - 800.0) / scale, cue.text) for cue in reference]
     scanner = SubtitleSyncScanner()
-    scanner.extract_cues = lambda path, index=None: reference if "ref" in str(path) else target
+    scanner.historic_cues = lambda path, index=None: reference if "ref" in str(path) else target
     calibration = scanner.scan(Path("ref.srt"), 0, Path("tgt.srt"), 0, target_time_scale=scale)
     assert abs(calibration.segments[0].shift_ms - 800.0) <= 40.0
 

@@ -87,6 +87,13 @@ class PreparationCache:
     def store_subtitle_summary(self, identity: FileIdentity, stream_index: int, summary: SubtitleTextSummary) -> None:
         self._put(("subtitle", identity, stream_index), summary)
 
+    def subtitle_cues(self, identity: FileIdentity, key: tuple[Any, ...]) -> Any | None:
+        """Répliques d'une piste texte (:func:`core.subtitles.cues.read_subtitle_cues`, objet immuable)."""
+        return self._get(("subtitle-cues", identity, key))
+
+    def store_subtitle_cues(self, identity: FileIdentity, key: tuple[Any, ...], track: Any) -> None:
+        self._put(("subtitle-cues", identity, key), track)
+
 
 @dataclass
 class StepTimings:

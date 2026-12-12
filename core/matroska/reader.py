@@ -15,7 +15,7 @@ import mmap
 import os
 from pathlib import Path
 import struct
-from typing import BinaryIO, Iterable, Iterator, overload
+from typing import BinaryIO, Callable, Iterable, Iterator, overload
 
 
 _CONTENT_ENCODINGS_ID = bytes.fromhex("6d80")
@@ -1256,6 +1256,7 @@ class MatroskaReader:
         track_numbers: set[int] | None = None,
         read_payload: bool = True,
         first_lace_only: bool = False,
+        on_cluster: Callable[[], None] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         """Yield SimpleBlock and BlockGroup frames, including all lacing modes.
 
@@ -1264,6 +1265,8 @@ class MatroskaReader:
         en ne décodant que les en-têtes et métadonnées temporelles.
         ``first_lace_only`` garde le payload lacé original pour le mux, sans
         créer les objets des frames suivantes que le writer n'utilise pas.
+        ``on_cluster`` est appelé à l'entrée de chaque Cluster parcouru, même sans
+        bloc retenu (annulation d'une piste rare : l'exception levée interrompt la lecture).
         """
         if read_payload:
             with self.path.open("rb") as fh:
@@ -1275,15 +1278,16 @@ class MatroskaReader:
                     with closing(mapped):
                         # Les erreurs de parsing ne déclenchent jamais un
                         # second parcours qui dupliquerait les paquets émis.
-                        yield from self._blocks_windowed(mapped, track_numbers, first_lace_only)
+                        yield from self._blocks_windowed(mapped, track_numbers, first_lace_only, on_cluster)
                     return
         yield from self._blocks_stream(
             track_numbers=track_numbers, read_payload=read_payload,
-            first_lace_only=first_lace_only,
+            first_lace_only=first_lace_only, on_cluster=on_cluster,
         )
 
     def _blocks_windowed(
         self, data: _WindowedInput, track_numbers: set[int] | None, first_lace_only: bool,
+        on_cluster: Callable[[], None] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         scale_ns = self.timestamp_scale_ns()
         segment = self.segment()
@@ -1297,6 +1301,8 @@ class MatroskaReader:
                     return
                 top_cursor = cursor + top_size
                 continue
+            if on_cluster is not None:
+                on_cluster()
             unknown_cluster = top_size is None
             limit = segment_end if top_size is None else cursor + top_size
             top_cursor = limit
@@ -1369,7 +1375,7 @@ class MatroskaReader:
 
     def _blocks_stream(
         self, *, track_numbers: set[int] | None = None, read_payload: bool = True,
-        first_lace_only: bool = False,
+        first_lace_only: bool = False, on_cluster: Callable[[], None] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         size = self.path.stat().st_size
         scale_ns = self.timestamp_scale_ns()
@@ -1377,6 +1383,8 @@ class MatroskaReader:
             for cluster in self.top_level():
                 if cluster.element_id != self.CLUSTER_ID:
                     continue
+                if on_cluster is not None:
+                    on_cluster()
                 timestamp = 0
                 fh.seek(cluster.payload_offset)
                 for child in iter_children(fh, cluster, file_size=size):

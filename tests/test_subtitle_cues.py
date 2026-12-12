@@ -1,0 +1,353 @@
+"""Lecteur de répliques (lot A1) : analyseurs, blocs Matroska construits à la main, replis, annulation, cache."""
+from __future__ import annotations
+
+import subprocess
+import threading
+from pathlib import Path
+
+import pytest
+
+from core.subtitles import cues as cues_mod
+from core.subtitles.cues import (
+    IMAGE_SUBTITLES_UNSUPPORTED,
+    SubtitleSyncError,
+    parse_subtitle_text,
+    read_subtitle_cues,
+    resolve_subtitle_stream,
+)
+
+
+# ── EBML minimal ────────────────────────────────────────────────────────────────────────────────────────────────
+def _size(n: int) -> bytes:
+    return (n | (1 << 56)).to_bytes(8, "big")  # VINT sur 8 octets : tailles fixes, positions calculables
+
+
+def _el(element_id: int, payload: bytes) -> bytes:
+    raw_id = element_id.to_bytes((element_id.bit_length() + 7) // 8, "big")
+    return raw_id + _size(len(payload)) + payload
+
+
+def _uint(element_id: int, value: int, width: int | None = None) -> bytes:
+    width = width or max(1, (value.bit_length() + 7) // 8)
+    return _el(element_id, value.to_bytes(width, "big"))
+
+
+def _block(track: int, relative: int, flags: int, data: bytes) -> bytes:
+    return bytes([0x80 | track]) + relative.to_bytes(2, "big", signed=True) + bytes([flags]) + data
+
+
+def _track(number: int, codec_id: str, *, private: bytes = b"", default_duration: int = 0,
+           compressed: bool = False, track_scale: bytes = b"") -> bytes:
+    body = _uint(0xD7, number) + _uint(0x73C5, number) + _uint(0x83, 0x11) + _el(0x86, codec_id.encode())
+    if private:
+        body += _el(0x63A2, private)
+    if default_duration:
+        body += _uint(0x23E383, default_duration)
+    if track_scale:
+        body += _el(0x23314F, track_scale)
+    if compressed:
+        body += _el(0x6D80, _el(0x6240, _el(0x5034, _uint(0x4254, 0))))
+    return _el(0xAE, body)
+
+
+def _mkv(path: Path, tracks: list[bytes], clusters: list[tuple[int, list[tuple[bytes, int | None]]]], *,
+         cues: bool = True, cue_shift: int = 0) -> None:
+    """Clusters ``(timestamp ms, [(bloc, durée ms ou None)])`` ; Cues avant les Clusters (lus sans SeekHead)."""
+    info = _el(0x1549A966, _uint(0x2AD7B1, 1_000_000))
+    tracks_el = _el(0x1654AE6B, b"".join(tracks))
+    cluster_bytes: list[bytes] = []
+    block_entries: list[tuple[int, int, int, int]] = []  # (cluster idx, relative, time, track)
+    for index, (timestamp, blocks) in enumerate(clusters):
+        payload = _uint(0xE7, timestamp, 4)
+        for raw, duration in blocks:
+            relative = len(payload)
+            if duration is None and raw[3] & 0x80:
+                payload += _el(0xA3, raw)
+            else:
+                group = _el(0xA1, raw) + (_uint(0x9B, duration) if duration else b"")
+                payload += _el(0xA0, group)
+            track_number = raw[0] & 0x7F
+            block_time = timestamp + int.from_bytes(raw[1:3], "big", signed=True)
+            block_entries.append((index, relative, block_time, track_number))
+        cluster_bytes.append(_el(0x1F43B675, payload))
+
+    def cues_element(cluster_offsets: list[int]) -> bytes:
+        points = b"".join(
+            _el(0xBB, _uint(0xB3, time + cue_shift, 8) + _el(0xB7, _uint(0xF7, track, 1)
+                                                                + _uint(0xF1, cluster_offsets[cluster], 8)
+                                                                + _uint(0xF0, relative, 8)))
+            for cluster, relative, time, track in block_entries)
+        return _el(0x1C53BB6B, points)
+
+    head = info + tracks_el
+    cues_size = len(cues_element([0] * len(clusters))) if cues else 0
+    offsets, cursor = [], len(head) + cues_size
+    for raw in cluster_bytes:
+        offsets.append(cursor)
+        cursor += len(raw)
+    segment = head + (cues_element(offsets) if cues else b"") + b"".join(cluster_bytes)
+    ebml = _el(0x1A45DFA3, _el(0x4282, b"matroska") + _uint(0x4287, 4) + _uint(0x4285, 2))
+    path.write_bytes(ebml + _el(0x18538067, segment))
+
+
+def _payload(origin: str = "0.500000", codec: str = "subrip", index: int = 0) -> dict:
+    return {"format": {"start_time": origin, "format_name": "matroska,webm"},
+            "streams": [{"index": index, "codec_type": "subtitle", "codec_name": codec, "start_time": origin,
+                         "tags": {"language": "fre"}}]}
+
+
+@pytest.fixture
+def probe(monkeypatch):
+    calls: list[Path] = []
+    state = {"payload": _payload()}
+
+    def fake(path, _ffprobe, _cancel):
+        calls.append(Path(path))
+        return state["payload"]
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", fake)
+    return state, calls
+
+
+def _no_ffmpeg(*_args, **_kwargs):
+    raise AssertionError("repli FFmpeg inattendu")
+
+
+# ── Analyseurs de fichiers ──────────────────────────────────────────────────────────────────────────────────────
+def test_srt_parser_reads_lines_italic_and_top_position() -> None:
+    text = ("1\n00:00:01,000 --> 00:00:02,000\n<i>Tout en italique</i>\n<i>deux</i>\n\n"
+            "2\n00:00:03,000 --> 00:00:04,500\n{\\an8}<i>Haut</i> normal\n\n"
+            "3\n00:00:05,000 --> 00:00:05,000\nDurée nulle\n\n"
+            "4\n00:00:06,000 --> 00:00:07,000\n<font color=\"#ff0\">Couleur</font>\n")
+    cues, canvas = parse_subtitle_text(text, ".srt", "k")
+    assert canvas is None
+    assert [(c.start_ms, c.end_ms, c.text, c.italic, c.position, c.cue_id) for c in cues] == [
+        (1000.0, 2000.0, "Tout en italique\ndeux", True, "bottom", ("k", 0)),
+        (3000.0, 4500.0, "Haut normal", False, "top", ("k", 1)),
+        (6000.0, 7000.0, "Couleur", False, "bottom", ("k", 3)),  # rang de la réplique nulle consommé
+    ]
+    assert cues[0].plain == "Tout en italique deux" and cues[0].lines == ("Tout en italique", "deux")
+
+
+def test_webvtt_parser_reads_settings_entities_and_identifiers() -> None:
+    text = ("WEBVTT\n\nNOTE commentaire\n\nid-1\n00:01.000 --> 00:02.000 line:10% align:start\n"
+            "<v Bob>Tom &amp; Jerry</v>\n\n00:00:03.000 --> 00:00:04.000 line:-1\n<c.yellow>Bas</c>\n")
+    cues, _ = parse_subtitle_text(text, ".vtt", "k")
+    assert [(c.start_ms, c.text, c.position) for c in cues] == [(1000.0, "Tom & Jerry", "top"),
+                                                                 (3000.0, "Bas", "bottom")]
+
+
+def test_ass_parser_reads_styles_overrides_and_canvas() -> None:
+    text = """[Script Info]
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+Style: Sign,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,-1,0,0,100,100,0,0,1,2,1,8,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Un\\Ndeux, avec virgule
+Comment: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,ignoré
+Dialogue: 0,0:00:03.00,0:00:04.00,Sign,,0,0,0,,Panneau
+Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{\\pos(640,100)}Haut {\\i1}it{\\i0}
+Dialogue: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,{\\an5\\i1}Milieu{\\iclip(1,1,2,2)}
+"""
+    cues, canvas = parse_subtitle_text(text, ".ass", "k")
+    assert canvas == (1280, 720)
+    assert [(c.text, c.italic, c.position, c.cue_id[1]) for c in cues] == [
+        ("Un\ndeux, avec virgule", False, "bottom", 0),
+        ("Panneau", True, "top", 1),
+        ("Haut it", False, "top", 2),
+        ("Milieu", True, "free", 3),
+    ]
+
+
+# ── Matroska natif ──────────────────────────────────────────────────────────────────────────────────────────────
+def _srt_film(path: Path, **kwargs) -> None:
+    _mkv(path, [_track(1, "S_TEXT/UTF8")], [
+        (1000, [(_block(1, 500, 0, b"<i>Bonjour</i>"), 1000)]),
+        (3000, [(_block(1, 0, 0, b"{\\an8}Haut"), 1500), (_block(1, 1000, 0, b"Fin"), 2000)]),
+    ], **kwargs)
+
+
+def test_matroska_cues_give_source_axis_cues_without_ffmpeg(tmp_path, probe) -> None:
+    _state, calls = probe
+    film = tmp_path / "film.mkv"
+    _srt_film(film)
+    track = read_subtitle_cues(film, 0, element_count=3, run=_no_ffmpeg)
+    assert track.reader == "matroska-cues" and track.language == "fre" and calls == [film]
+    # Origine de FFmpeg (0,5 s) retirée : axe de la lecture sans -copyts.
+    assert [(c.start_ms, c.end_ms, c.text, c.italic, c.position) for c in track.cues] == [
+        (1000.0, 2000.0, "Bonjour", True, "bottom"),
+        (2500.0, 4000.0, "Haut", False, "top"),
+        (3500.0, 5500.0, "Fin", False, "bottom"),
+    ]
+
+
+def test_wrong_cues_or_missing_statistics_fall_back_to_the_sequential_reading(tmp_path, probe) -> None:
+    film = tmp_path / "film.mkv"
+    _srt_film(film, cue_shift=7)  # CueTime faux : bloc indexé ≠ instant annoncé
+    shifted = read_subtitle_cues(film, 0, element_count=3, run=_no_ffmpeg)
+    assert shifted.reader == "matroska" and len(shifted.cues) == 3
+    assert read_subtitle_cues(film, 0, element_count=4, run=_no_ffmpeg).reader == "matroska"  # compte ≠
+    assert read_subtitle_cues(film, 0, run=_no_ffmpeg).reader == "matroska"  # sans statistiques
+
+
+def test_missing_durations_use_default_then_next_strictly_later_start_then_five_seconds(tmp_path, probe) -> None:
+    state, _calls = probe
+    state["payload"] = _payload("0.000000")
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/UTF8")], [
+        (1000, [(_block(1, 0, 0x80, b"A"), None), (_block(1, 0, 0x80, b"B"), None),
+                (_block(1, 2000, 0x80, b"C"), None)]),
+    ], cues=False)
+    track = read_subtitle_cues(film, 0, run=_no_ffmpeg)
+    # Débuts égaux : répliques distinctes, fin au prochain début strictement supérieur ; dernière : 5 s + alerte.
+    assert [(c.start_ms, c.end_ms, c.text) for c in track.cues] == [
+        (1000.0, 3000.0, "A"), (1000.0, 3000.0, "B"), (3000.0, 8000.0, "C")]
+    assert track.warnings
+    defaulted = tmp_path / "default.mkv"
+    _mkv(defaulted, [_track(1, "S_TEXT/UTF8", default_duration=400_000_000)],
+         [(0, [(_block(1, 100, 0x80, b"D"), None)])], cues=False)
+    assert [(c.start_ms, c.end_ms) for c in read_subtitle_cues(defaulted, 0, run=_no_ffmpeg).cues] == [(100.0, 500.0)]
+
+
+def test_ass_blocks_use_the_codec_private_styles_and_read_order(tmp_path, probe) -> None:
+    state, _calls = probe
+    state["payload"] = _payload("0.000000", "ass")
+    header = (b"[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Italic, Alignment\n"
+              b"Style: Default,0,2\nStyle: Top,-1,8\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, "
+              b"MarginR, MarginV, Effect, Text\n")
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/ASS", private=header)], [
+        (0, [(_block(1, 1000, 0, b"5,0,Top,,0,0,0,,Panneau\\Nsecond"), 500),
+             (_block(1, 2000, 0, b"6,0,Default,,0,0,0,,Texte, virgule"), 500)]),
+    ], cues=False)
+    track = read_subtitle_cues(film, 0, run=_no_ffmpeg)
+    assert track.codec == "ass" and track.canvas == (1920, 1080)
+    assert [(c.text, c.italic, c.position, c.cue_id[1]) for c in track.cues] == [
+        ("Panneau\nsecond", True, "top", 5), ("Texte, virgule", False, "bottom", 6)]
+
+
+def test_webm_vtt_blocks_carry_identifier_settings_and_text(tmp_path, probe) -> None:
+    state, _calls = probe
+    state["payload"] = _payload("0.000000", "webvtt")
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "D_WEBVTT/SUBTITLES")], [
+        (0, [(_block(1, 1000, 0, b"cue1\nline:10%\n<i>Salut</i> &lt;3"), 500)]),
+    ], cues=False)
+    (cue,) = read_subtitle_cues(film, 0, run=_no_ffmpeg).cues
+    assert (cue.text, cue.position) == ("Salut <3", "top")
+
+
+@pytest.mark.parametrize("variant", ["laced", "compressed", "track_scale"])
+def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe, variant) -> None:
+    film = tmp_path / "film.mkv"
+    if variant == "laced":
+        _mkv(film, [_track(1, "S_TEXT/UTF8")], [(0, [(_block(1, 0, 0x84, b"\x01ABAB"), None)])], cues=False)
+    else:
+        _mkv(film, [_track(1, "S_TEXT/UTF8", compressed=variant == "compressed",
+                           track_scale=b"\x40\x00\x00\x00" if variant == "track_scale" else b"")],
+             [(0, [(_block(1, 0, 0, b"x"), 100)])], cues=False)
+    commands: list[list[str]] = []
+    reasons: list[str] = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\n<i>Repli</i>\n", b"")
+
+    track = read_subtitle_cues(film, 0, run=run, on_fallback=reasons.append)
+    assert track.reader == "ffmpeg" and [(c.start_ms, c.text, c.italic) for c in track.cues] == [(1000.0, "Repli", True)]
+    assert commands[0][commands[0].index("-map") + 1] == "0:0" and reasons
+
+
+def test_cancellation_is_checked_at_each_cluster_before_a_late_rare_track(tmp_path, probe) -> None:
+    state, _calls = probe
+    state["payload"] = {"format": {"start_time": "0", "format_name": "matroska,webm"},
+                        "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip"},
+                                    {"index": 1, "codec_type": "subtitle", "codec_name": "subrip"}]}
+    film = tmp_path / "film.mkv"
+    clusters = [(index * 1000, [(_block(1, 0, 0x80, b"bruit"), None)]) for index in range(50)]
+    clusters.append((60_000, [(_block(2, 0, 0x80, b"rare"), None)]))
+    _mkv(film, [_track(1, "S_TEXT/UTF8"), _track(2, "S_TEXT/UTF8")], clusters, cues=False)
+
+    class CountingEvent(threading.Event):
+        checks = 0
+
+        def is_set(self) -> bool:
+            CountingEvent.checks += 1
+            return CountingEvent.checks > 5
+
+    with pytest.raises(SubtitleSyncError, match="annulée"):
+        read_subtitle_cues(film, 1, cancel_event=CountingEvent(), run=_no_ffmpeg)
+    assert CountingEvent.checks < 20  # arrêt dans les premiers Clusters, sans atteindre la piste rare
+
+
+def test_cache_serves_the_same_track_without_reading_again(tmp_path, probe) -> None:
+    from core.workflows.preparation_cache import PreparationCache
+
+    _state, calls = probe
+    film = tmp_path / "film.mkv"
+    _srt_film(film)
+    cache = PreparationCache()
+    first = read_subtitle_cues(film, 0, element_count=3, cache=cache, run=_no_ffmpeg)
+    second = read_subtitle_cues(film, 0, element_count=3, cache=cache, run=_no_ffmpeg)
+    assert first == second and len(calls) == 1
+
+
+def test_image_tracks_and_empty_tracks_are_refused_explicitly(tmp_path, probe) -> None:
+    state, _calls = probe
+    sup = tmp_path / "film.sup"
+    sup.write_bytes(b"PG")
+    with pytest.raises(SubtitleSyncError, match="Sous-titres image"):
+        read_subtitle_cues(sup, run=_no_ffmpeg)
+    pgs = tmp_path / "pgs.mkv"
+    _mkv(pgs, [_track(1, "S_HDMV/PGS")], [(0, [(_block(1, 0, 0x80, b"\x16"), None)])], cues=False)
+    state["payload"] = _payload(codec="hdmv_pgs_subtitle")
+    with pytest.raises(SubtitleSyncError, match="Sous-titres image") as info:
+        read_subtitle_cues(pgs, 0, run=_no_ffmpeg)
+    assert str(info.value) == IMAGE_SUBTITLES_UNSUPPORTED
+    state["payload"] = _payload()
+    empty = tmp_path / "empty.mkv"
+    _mkv(empty, [_track(1, "S_TEXT/UTF8")], [(0, [(_block(1, 0, 0, b"  "), 100)])], cues=False)
+    with pytest.raises(SubtitleSyncError, match="Aucune réplique"):
+        read_subtitle_cues(empty, 0, run=_no_ffmpeg)
+
+
+def test_selectors_resolve_simple_specifiers_and_leave_others_to_ffmpeg() -> None:
+    payload = {"streams": [{"index": 0, "codec_type": "video"}, {"index": 3, "codec_type": "subtitle"},
+                           {"index": 5, "codec_type": "subtitle"}]}
+    assert resolve_subtitle_stream(payload, 4) == 4
+    assert resolve_subtitle_stream(payload, "0:7") == 7
+    assert resolve_subtitle_stream(payload, "0:s:1") == 5
+    assert resolve_subtitle_stream(payload, None) == 3
+    assert resolve_subtitle_stream(payload, "s:2") is None
+    assert resolve_subtitle_stream(payload, "0:s:m:language:eng") is None
+
+
+def test_language_specifier_goes_to_ffmpeg_with_its_map_unchanged(tmp_path, probe) -> None:
+    film = tmp_path / "film.mkv"
+    _srt_film(film)
+    commands: list[list[str]] = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
+
+    assert read_subtitle_cues(film, "0:s:m:language:eng", run=run).reader == "ffmpeg"
+    assert commands[0][commands[0].index("-map") + 1] == "0:s:m:language:eng"
+
+
+def test_scanner_extract_cues_delegates_and_historic_cues_keeps_the_old_result(tmp_path, probe) -> None:
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+
+    srt = tmp_path / "film.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:02,000\n{\\an8}<i>Haut</i>\n", encoding="utf-8")
+    scanner = SubtitleSyncScanner()
+    (native,) = scanner.extract_cues(srt)
+    (historic,) = scanner.historic_cues(srt)
+    assert (native.text, native.position, native.italic) == ("Haut", "top", True)
+    assert (historic.start_ms, historic.end_ms, historic.text) == (1000.0, 2000.0, "{\\an8}Haut")

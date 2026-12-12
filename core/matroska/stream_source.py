@@ -16,7 +16,7 @@ Duration). Tout écart au format attendu lève ``ValueError`` explicitement.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import BinaryIO
 
@@ -274,9 +274,12 @@ class StreamedMatroskaReader(MatroskaReader):
         track_numbers: set[int] | None = None,
         read_payload: bool = True,
         first_lace_only: bool = False,
+        on_cluster: Callable[[], None] | None = None,
     ) -> Iterator[MatroskaBlock]:
         del read_payload  # le flux est lu tel quel, payload compris
         for block in self._source.blocks(first_lace_only=first_lace_only):
+            if on_cluster is not None:
+                on_cluster()  # flux sans positions de Cluster : rappel à chaque bloc lu
             if track_numbers is None or block.track_number in track_numbers:
                 yield block
 

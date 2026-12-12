@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 import re
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -12,28 +11,15 @@ import numpy as np
 
 from core.bluray import analysis_input_args
 from core.subprocess_utils import run_interruptible, subprocess_windows_no_window_kwargs
+from core.subtitles.cues import (  # noqa: F401  (réexportés : API historique de ce module)
+    IMAGE_SUBTITLES_UNSUPPORTED,
+    SubtitleCue,
+    SubtitleCueTrack,
+    SubtitleSyncError,
+    read_subtitle_cues,
+)
 from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
-
-
-#: Sous-titres image : la synchro par répliques exige une piste texte.
-IMAGE_SUBTITLES_UNSUPPORTED = "Sous-titres image (PGS, VobSub…) : aucune réplique texte à lire."
-
-
-class SubtitleSyncError(Exception):
-    """Erreur survenue pendant l'analyse ou la synchronisation de sous-titres."""
-    pass
-
-
-@dataclass(frozen=True)
-class SubtitleCue:
-    start_ms: float
-    end_ms: float
-    text: str = ""
-
-    @property
-    def duration_ms(self) -> float:
-        return max(0.0, self.end_ms - self.start_ms)
 
 
 class SubtitleSyncScanner:
@@ -102,7 +88,17 @@ class SubtitleSyncScanner:
                     continue
         return cues
 
-    def extract_cues(self, source_path: Path, stream_index: int | str | None = None) -> list[SubtitleCue]:
+    def extract_cues(self, source_path: Path, stream_index: int | str | None = None, *,
+                     codec: str | None = None, element_count: int | None = None) -> list[SubtitleCue]:
+        """Répliques lues nativement (:func:`core.subtitles.cues.read_subtitle_cues`, axe source de la piste)."""
+        return list(read_subtitle_cues(
+            Path(source_path), stream_index, codec=codec, element_count=element_count, ffmpeg=self.ffmpeg,
+            ffprobe=self.ffprobe, cancel_event=self.cancel_event, run=self._run,
+        ).cues)
+
+    def historic_cues(self, source_path: Path, stream_index: int | str | None = None) -> list[SubtitleCue]:
+        """Résultat de l'ancien lecteur (``-f srt`` de FFmpeg, ou analyse du fichier autonome) : entrée de la branche
+        acoustique et de la corrélation, dont les résultats restent identiques."""
         source_path = Path(source_path)
         if not source_path.exists():
             raise SubtitleSyncError(f"Fichier introuvable : {source_path}")
@@ -286,7 +282,7 @@ class SubtitleSyncScanner:
         """
         _log = log or (lambda _: None)
         _log(f"Extraction des sous-titres cibles ({target_source.name} #{target_stream_index})…")
-        tgt_cues = self.extract_cues(target_source, target_stream_index)
+        tgt_cues = self.historic_cues(target_source, target_stream_index)
         _log(f"{len(tgt_cues)} répliques extraites pour la cible.")
         scale = float(target_time_scale) if target_time_scale and target_time_scale > 0 else 1.0
         if scale != 1.0:
@@ -294,7 +290,7 @@ class SubtitleSyncScanner:
 
         if is_ref_sub:
             _log(f"Extraction des sous-titres de référence ({reference_source.name} #{reference_stream_index})…")
-            ref_cues = self.extract_cues(reference_source, reference_stream_index)
+            ref_cues = self.historic_cues(reference_source, reference_stream_index)
             _log(f"{len(ref_cues)} répliques extraites pour la référence.")
 
             # Analyse globale initiale
