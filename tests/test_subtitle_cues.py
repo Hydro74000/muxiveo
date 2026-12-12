@@ -665,5 +665,13 @@ def test_optional_index_absent_from_the_probe_keeps_its_suffix(tmp_path, probe) 
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
 
-    read_subtitle_cues(film, "0:5?", run=run)
+    track = read_subtitle_cues(film, "0:5?", run=run)
     assert commands[0][commands[0].index("-map") + 1] == "0:5?"
+    assert cues_mod.UNVERIFIED_STREAM_WARNING in track.warnings  # FFmpeg choisit : instants non vérifiés
+
+
+def test_packet_survey_with_an_undated_packet_is_unusable(monkeypatch) -> None:
+    monkeypatch.setattr(cues_mod, "_probe_json", lambda *_a, **_k: {
+        "packets": [{"pts_time": "4.0"}, {}, {"pts_time": "6.0"}]})
+    with pytest.raises(cues_mod._NativeUnavailable):
+        cues_mod.packet_times_s(Path("film.mp4"), 0, "ffprobe", None)

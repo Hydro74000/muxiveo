@@ -1568,10 +1568,12 @@ class SyncStudioDialog(QDialog):
                             new_tgt_cues = []
                         role_messages["tgt"] = ("\n".join(tgt_messages), bool(new_tgt_cues))
                     if not self._closing:
+                        # Répliques publiées avant leur diagnostic : un échec concurrent arrivé entre les deux ne
+                        # remplace pas le diagnostic d'un rôle dont les répliques sont chargées.
+                        self._subtitles_ready.emit(new_ref_cues, new_tgt_cues)
+                    if not self._closing:
                         # Diagnostic de chaque rôle lu à cette tentative ; celui de l'autre rôle est conservé.
                         self._cue_role_status.emit(role_messages)
-                    if not self._closing:
-                        self._subtitles_ready.emit(new_ref_cues, new_tgt_cues)
                 if cues_only:
                     return
 

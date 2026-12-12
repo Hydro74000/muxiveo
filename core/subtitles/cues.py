@@ -37,6 +37,11 @@ IMAGE_SUBTITLES_UNSUPPORTED = "Sous-titres image (PGS, VobSub…) : aucune répl
 CANCELLED_MESSAGE = "Analyse annulée par l'utilisateur."
 #: Dernière réplique sans durée connue (ni BlockDuration, ni DefaultDuration, ni réplique suivante).
 LAST_CUE_DEFAULT_MS = 5000.0
+LAST_CUE_WARNING = "Dernière réplique sans durée : 5 s retenues."
+OUT_OF_ORDER_WARNING = "Paquets de sous-titres hors ordre : instants approximatifs."
+UNVERIFIED_STREAM_WARNING = "Piste choisie par FFmpeg : instants non vérifiés."
+#: Avertissements de lecture (``SubtitleCueTrack.warnings``), traduits par l'interface.
+READING_WARNINGS = (LAST_CUE_WARNING, OUT_OF_ORDER_WARNING, UNVERIFIED_STREAM_WARNING)
 
 TEXT_FILE_SUFFIXES = frozenset({".srt", ".vtt", ".ass", ".ssa"})
 MATROSKA_SUFFIXES = frozenset({".mkv", ".mks", ".mka", ".mk3d", ".webm"})
@@ -463,7 +468,7 @@ def _matroska_cues(path: Path, stream_index: int, element_count: int | None, ori
                 duration_ns = following - item.timestamp_ns
             else:
                 duration_ns = round(LAST_CUE_DEFAULT_MS * 1_000_000)
-                warnings.append("Dernière réplique sans durée : 5 s retenues.")
+                warnings.append(LAST_CUE_WARNING)
         start_ms = to_source_axis(item.timestamp_ns, origin_ns)
         end_ms = to_source_axis(item.timestamp_ns + duration_ns, origin_ns)
         rank = item.order
@@ -595,8 +600,8 @@ def _tracks_match_streams(path: Path, payload: dict, cancel_event: threading.Eve
 
 
 def packet_times_s(path: Path, index: int, ffprobe: str, cancel_event: threading.Event | None) -> list[float]:
-    """Instants bruts (s) de tous les paquets datés du flux FFmpeg ``index``, dans l'ordre de lecture (même flux que
-    l'extraction, quelle que soit la correspondance des pistes)."""
+    """Instants bruts (s) de tous les paquets du flux FFmpeg ``index``, dans l'ordre de lecture (même flux que
+    l'extraction, quelle que soit la correspondance des pistes) ; un paquet sans instant rend le relevé inutilisable."""
     from core.bluray import ffprobe_input_args
 
     try:
@@ -611,12 +616,11 @@ def packet_times_s(path: Path, index: int, ffprobe: str, cancel_event: threading
     times: list[float] = []
     for packet in packets if isinstance(packets, list) else []:
         value = packet.get("pts_time") if isinstance(packet, dict) else None
-        if value is None:
-            continue
         try:
-            times.append(float(value))
-        except (TypeError, ValueError):
-            continue
+            times.append(float(str(value)))
+        except (TypeError, ValueError) as exc:
+            # Relevé incomplet : un paquet sans instant pourrait cacher un désordre.
+            raise _NativeUnavailable("paquet de sous-titre sans instant") from exc
     return times
 
 
@@ -764,7 +768,8 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
             if on_fallback is not None:
                 on_fallback(str(exc))
             # Sonde en échec (passagère ou fichier illisible) : lecture historique, jamais mémorisée.
-            return checked(ffmpeg_cues(path, stream, ffmpeg=ffmpeg, run=run, track_key=f"{base_key}#{stream}"))
+            fallback = ffmpeg_cues(path, stream, ffmpeg=ffmpeg, run=run, track_key=f"{base_key}#{stream}")
+            return checked(replace(fallback, warnings=(*fallback.warnings, UNVERIFIED_STREAM_WARNING)))
     # « ? » final (flux facultatif) : accepté par -map, refusé par FFprobe ; le sélecteur d'origine reste au repli.
     probe_spec = stream.rstrip("?") if isinstance(stream, str) else stream
     index = resolve_subtitle_stream(payload, probe_spec)
@@ -808,7 +813,9 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
         if on_fallback is not None:
             on_fallback(reason)
         extraction = None
-        if index is not None:
+        if index is None:
+            warnings.append(UNVERIFIED_STREAM_WARNING)
+        else:
             # Base jamais postérieure à la première réplique : plus petit instant des paquets du flux lu par FFprobe
             # (le flux même que l'extraction). Sans instant exploitable, ou paquets hors ordre (le muxeur SRT relève
             # un instant décroissant) : instants incertains, jamais mémorisés.
@@ -821,7 +828,7 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
                 certain = False
             elif times != sorted(times):
                 certain = False
-                warnings.append("Paquets de sous-titres hors ordre : instants approximatifs.")
+                warnings.append(OUT_OF_ORDER_WARNING)
             base_s, origin_s = subtitle_extraction_base(payload, index, early)
             extraction = _Extraction(base_s, origin_s)
         result = ffmpeg_cues(path, index if index is not None else stream, ffmpeg=ffmpeg, run=run,

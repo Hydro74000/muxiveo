@@ -12558,5 +12558,9 @@
   "Paquets de sous-titres hors ordre : instants approximatifs.": {
     "fra": "Paquets de sous-titres hors ordre : instants approximatifs.",
     "eng": "Subtitle packets out of order: approximate times."
+  },
+  "Piste choisie par FFmpeg : instants non vérifiés.": {
+    "fra": "Piste choisie par FFmpeg : instants non vérifiés.",
+    "eng": "Track chosen by FFmpeg: times not verified."
   }
 }

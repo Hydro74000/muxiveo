@@ -248,3 +248,10 @@ def test_blu_ray_remux_messages_are_translated() -> None:
         _shortage("passe", 3 * 1024**3, 1024**3),
     ):
         assert translate_text(message, language="eng") != message, message
+
+
+def test_subtitle_reading_warnings_are_translated() -> None:
+    """Avertissements de lecture des répliques, traduits dynamiquement par le Synchro Studio."""
+    from core.subtitles.cues import IMAGE_SUBTITLES_UNSUPPORTED, READING_WARNINGS
+
+    _assert_catalog_entries([(Path(__file__), 0, text) for text in (*READING_WARNINGS, IMAGE_SUBTITLES_UNSUPPORTED)])
