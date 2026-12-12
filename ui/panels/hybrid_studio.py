@@ -2351,9 +2351,12 @@ class HybridStudio(QWidget):
             entries = [("", "", primary)]
         if not entries:
             entries = [("", "", primary or SyncCalibration.linear(0))]
-        # Cadences des positions affichées seules (une mesure écartée du résumé n'en signale plus).
+        # Cadences des positions affichées et des pistes propres détaillées (une mesure écartée du résumé n'en
+        # signale plus).
         cadences: list[Any] = []
-        for _label, _name, calibration in entries:
+        shown = [calibration for _label, _name, calibration in entries]
+        shown += [calibration for key, (calibration, _provenance) in own if key in tracks]
+        for calibration in shown:
             if active_cadence(calibration.cadence_mismatch) is not None and calibration.cadence_mismatch not in cadences:
                 cadences.append(calibration.cadence_mismatch)
 

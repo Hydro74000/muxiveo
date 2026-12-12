@@ -708,3 +708,23 @@ def test_row_summary_drops_the_cadence_of_a_stale_measurement(panel, tmp_path):
     item = panel.table.item(0, 3)
     assert not item.text().startswith("⚠️")
     assert primary.cadence_mismatch.description not in item.toolTip()
+
+
+# ── Relecture 11 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_row_summary_reports_the_cadence_of_an_own_track(panel, tmp_path):
+    """Audio hérité à 0 ms, SRT propre à +300 ms avec conversion de cadence : l'alerte la signale."""
+    from dataclasses import replace
+
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from core.workflows.hybrid_matrix import store_plan_track_calibration
+
+    config = _config(tmp_path)
+    own = replace(SyncCalibration.linear(300), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    store_plan_track_calibration(config, 1, config.sources[1].tracks[1], own)
+    panel.table.setRowCount(1)
+    panel.table.setItem(0, 3, QTableWidgetItem(""))
+    panel._show_row_sync(0, config, None)
+    item = panel.table.item(0, 3)
+    assert item.text().startswith("⚠️") and own.cadence_mismatch.description in item.toolTip()

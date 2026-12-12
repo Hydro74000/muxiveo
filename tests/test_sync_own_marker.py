@@ -949,3 +949,91 @@ def test_provided_small_offset_composed_with_the_reference(tmp_path):
                               logger=SimpleNamespace(emit=lambda *a, **k: None),
                               apply=lambda calibration, index: applied.append(calibration))
     assert [round(c.segments[0].shift_ms) for c in applied] == [304]
+
+
+# ── Relecture 11 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _job_apply(job, sources):
+    def apply(calibration, index):
+        if isinstance(calibration, MeasuredSync):
+            job["sync_mode"], job["sync_calibrations"] = apply_measured_sync(
+                calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+                sync_calibrations=job.get("sync_calibrations"), source_index=index)
+        else:
+            job["sync_mode"], job["sync_calibrations"] = apply_donor_calibration(
+                calibration, sync_mode=job["sync_mode"], sources=sources, sync_subtitles="mirror",
+                sync_calibrations=job.get("sync_calibrations"), source_index=index)
+    return apply
+
+
+def test_ignored_track_measurement_never_enters_the_graph(tmp_path, monkeypatch):
+    """SRT du master `user` (+200 ms) avec un `tracks[].sync` mesuré sur le SRT donneur, et `sources[1].sync` calé
+    sur le SRT du master : la mesure du master est ignorée (aucune boucle), le donneur suit le master."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_srt = sources[0].tracks[1]
+    master_srt.sync_own, master_srt.sync_calibration, master_srt.time_shift_ms = (
+        "user", SyncCalibration.linear(200).to_dict(), 200)
+    monkeypatch.setattr(source_sync, "measure_pair", lambda *a, **k: SyncCalibration.linear(100))
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    source_sync.resolve_syncs(job, sources, {1: {"reference": 0, "type": "subtitle"}},
+                              [({"sync": {"reference": 1, "type": "subtitle"}}, master_srt)], config=None,
+                              options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
+                              apply=_job_apply(job, sources))
+    assert master_srt.time_shift_ms == 200 and tracks[1].time_shift_ms == 300
+
+
+@pytest.mark.parametrize("case", ["audio_user", "reference_outside"])
+def test_mirror_dependency_only_for_audio_feeding_an_output_reference(tmp_path, case):
+    """Physique, miroir : audio du master déjà `user` (hors miroir), ou SRT de référence hors sortie : la synchro
+    de cet audio calée sur le SRT donneur ne crée aucune boucle."""
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio, master_srt = sources[0].tracks
+    if case == "audio_user":
+        master_audio.sync_own, master_audio.sync_calibration, master_audio.time_shift_ms = (
+            "user", SyncCalibration.linear(300).to_dict(), 300)
+    nodes = source_sync._sync_nodes(
+        sources, {1: {"reference": 0, "type": "subtitle"}},
+        [({"sync": {"reference": 1, "type": "subtitle", "offset_ms": 50}}, master_audio)])
+    in_output = (lambda track: track is not master_srt) if case == "reference_outside" else None
+    assert source_sync.sync_order(nodes, sources, mirror=True, in_output=in_output) == ["s1", "t0"]
+
+
+def test_late_switch_to_physical_replays_the_reference_positions(tmp_path, monkeypatch):
+    """Conteneur : SRT du master à 0 ms, son audio à +300 ms ; donneur 1 mesuré à +100 ms du SRT du master, puis la
+    cadence fournie au donneur 2 fait passer le job en physique (le SRT du master prend le miroir, +300 ms) : le
+    donneur 1 est recomposé à +400 ms, sans nouvelle mesure."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from core.workflows.sync_ownership import output_position, position_config
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    sources[0].tracks[0].time_shift_ms = 300
+    other = [TrackEntry(0, "audio", "EAC3", "5.1", "deu", "DE", file_id="src2")]
+    sources.append(SourceInput(tmp_path / "other.mkv", 2, other))
+    measures: list = []
+    monkeypatch.setattr(source_sync, "measure_pair",
+                        lambda *a, **k: measures.append(1) or SyncCalibration.linear(100))
+    cadence = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    source_sync.resolve_syncs(job, sources, {1: {"reference": 0, "type": "subtitle"},
+                                             2: {"reference": 0, "calibration": cadence.to_dict()}}, [],
+                              config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
+                              apply=_job_apply(job, sources))
+    assert job["sync_mode"] == "physical" and len(measures) == 1
+    config = position_config(RemuxConfig(sources, tmp_path / "o.mkv", [], sync_mode="physical",
+                                         sync_subtitles="mirror", sync_calibrations=job["sync_calibrations"]))
+    assert output_position(config, sources[0].tracks[1], 0).segments[0].shift_ms == 300
+    assert output_position(config, tracks[1], 1).segments[0].shift_ms == 400
