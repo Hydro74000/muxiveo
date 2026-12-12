@@ -21,6 +21,7 @@ texte (méthode ``layout``).
 from __future__ import annotations
 
 import bisect
+import difflib
 import itertools
 import math
 import re
@@ -135,7 +136,8 @@ def _char_masks(text: str) -> dict[str, int]:
 def _lcs_ratio(a: str, b: str, masks: dict[str, int] | None = None) -> float:
     """``2 × LCS / (|a| + |b|)`` : plus longue sous-suite commune de caractères, calculée bit à bit (un entier par
     position de ``a``, une addition par caractère de ``b`` : algorithme d'Allison-Dix / Hyyrö) ; ``masks`` : ceux de
-    ``a`` (:func:`_char_masks`), s'ils sont déjà connus."""
+    ``a`` (:func:`_char_masks`), s'ils sont déjà connus. Majorant exact de ``SequenceMatcher.ratio`` (ses blocs
+    forment une sous-suite commune) : écarte sans calcul un texte qui ne peut atteindre le score demandé."""
     if not a or not b:
         return 0.0
     masks = masks if masks is not None else _char_masks(a)
@@ -148,9 +150,13 @@ def _lcs_ratio(a: str, b: str, masks: dict[str, int] | None = None) -> float:
     return 2.0 * common / (len(a) + len(b))
 
 
+def _char_ratio(a: str, b: str) -> float:
+    """Alignement de caractères (``difflib.SequenceMatcher``, sans heuristique d'éléments fréquents)."""
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
 def text_similarity(a: str, b: str) -> float:
-    """Similarité de deux textes normalisés (0–1) : trigrammes puis alignement de caractères (plus longue
-    sous-suite commune)."""
+    """Similarité de deux textes normalisés (0–1) : trigrammes puis alignement de caractères."""
     if not a or not b:
         return 0.0
     if a == b:
@@ -158,7 +164,7 @@ def text_similarity(a: str, b: str) -> float:
     tri = _jaccard(_trigrams(a), _trigrams(b))
     if tri < 0.15:
         return tri
-    return max(tri, _lcs_ratio(a, b))
+    return max(tri, _char_ratio(a, b))
 
 
 _NUMBER = re.compile(r"\d+")
@@ -306,8 +312,15 @@ def _items(cues: Sequence[SubtitleCue], cancel: _Cancel) -> list[_Item]:
         cancel.tick()
         by_text[item.norm].append(item.start)
     for starts in by_text.values():
-        cancel.tick()
-        starts.sort()
+        # Débuts déjà croissants (répliques triées) : vérifiés avec annulation, triés seulement sinon.
+        ordered = True
+        for earlier, later in zip(starts, starts[1:]):
+            cancel.tick()
+            if later < earlier:
+                ordered = False
+                break
+        if not ordered:
+            starts.sort()
     for item in items:
         cancel.tick()
         if len(item.norm) >= MIN_UNIQUE_CHARS:
@@ -567,11 +580,11 @@ def _best_chain(edges: list[_Edge], target_count: int, cancel: _Cancel) -> list[
 @dataclass
 class _TextCache:
     """Similarités de texte d'une mesure (même langue), indépendantes du rapport de cadence et de l'écart : couples
-    simples ``(i, j)``, groupes ``(sorte, i, j)`` → (trigrammes, sous-suite commune si calculée, majorant par la
-    longueur)."""
+    simples ``(i, j)`` (exactes, et majorants), groupes ``(sorte, i, j)``."""
 
     singles: dict[tuple[int, int], float] = field(default_factory=dict)
-    groups: dict[tuple[int, int, int], tuple[float, float | None, float]] = field(default_factory=dict)
+    single_bounds: dict[tuple[int, int], float] = field(default_factory=dict)
+    groups: dict[tuple[int, int, int], _GroupText] = field(default_factory=dict)
 
 
 class _Aligner:
@@ -597,17 +610,38 @@ class _Aligner:
             return cached
         ref, tgt = self.reference[i], self.target[j]
         if self.same:
-            score = self._text(ref.norm, tgt.norm, ref.grams, tgt.grams, ref.masks)
-            # Nombres différents (« 412 » / « 415 ») : textes proches mais distincts.
-            if ref.layout.numbers and tgt.layout.numbers and ref.layout.numbers != tgt.layout.numbers:
-                score *= 0.5
+            score = self._text(ref.norm, tgt.norm, ref.grams, tgt.grams) * self._number_factor(ref, tgt)
         else:
             score = layout_similarity(ref.cue, tgt.cue, ref.layout, tgt.layout, ref.gap, tgt.gap, self.ratio)
         cache[key] = score
         return score
 
+    def upper(self, i: int, j: int) -> float:
+        """Majorant de :meth:`similarity` (exact s'il est déjà connu, ou si les trigrammes seuls décident) : plus
+        longue sous-suite commune au lieu de l'alignement de ``difflib`` (même langue seulement)."""
+        cache = self.texts.singles if self.same else self._cache
+        cached = cache.get((i, j))
+        if cached is not None or not self.same:
+            return cached if cached is not None else self.similarity(i, j)
+        bound = self.texts.single_bounds.get((i, j))
+        if bound is None:
+            ref, tgt = self.reference[i], self.target[j]
+            if not ref.norm or not tgt.norm or ref.norm == tgt.norm:
+                return self.similarity(i, j)
+            tri = _jaccard(ref.grams, tgt.grams)
+            if tri < 0.15:
+                return self.similarity(i, j)
+            bound = max(tri, _lcs_ratio(ref.norm, tgt.norm, ref.masks)) * self._number_factor(ref, tgt)
+            self.texts.single_bounds[(i, j)] = bound
+        return bound
+
     @staticmethod
-    def _text(a: str, b: str, ga: frozenset[str], gb: frozenset[str], masks: dict[str, int] | None = None) -> float:
+    def _number_factor(ref: _Item, tgt: _Item) -> float:
+        """Nombres différents (« 412 » / « 415 ») : textes proches mais distincts, score réduit de moitié."""
+        return 0.5 if ref.layout.numbers and tgt.layout.numbers and ref.layout.numbers != tgt.layout.numbers else 1.0
+
+    @staticmethod
+    def _text(a: str, b: str, ga: frozenset[str], gb: frozenset[str]) -> float:
         if not a or not b:
             return 0.0
         if a == b:
@@ -615,7 +649,7 @@ class _Aligner:
         tri = _jaccard(ga, gb)
         if tri < 0.15:
             return tri
-        return max(tri, _lcs_ratio(a, b, masks))
+        return max(tri, _char_ratio(a, b))
 
     def band_positions(self, ref: _Item, offset: float, band: float) -> list[int]:
         """Cibles dont le début (mis à l'échelle + écart) tombe dans la bande ; bande chargée (> 24 cibles) : textes
@@ -654,14 +688,24 @@ class _Aligner:
             offset, band = offsets[i]
             positions = self.band_positions(ref, offset, band)
             bands.append(positions)
-            scored = []
-            for j in positions:
-                deviation = abs(ref.start - self.target[j].start - offset)
-                score = self.similarity(i, j) - 0.1 * min(1.0, deviation / max(band, 1.0))
+            # Majorants d'abord : scores exacts calculés du plus prometteur au moins prometteur, tant qu'un candidat
+            # peut encore entrer parmi les ``MAX_CANDIDATES`` meilleurs (mêmes arêtes qu'un calcul complet).
+            bounded = []
+            for order, j in enumerate(positions):
+                penalty = 0.1 * min(1.0, abs(ref.start - self.target[j].start - offset) / max(band, 1.0))
+                bound = self.upper(i, j) - penalty
+                if bound >= threshold:
+                    bounded.append((bound, order, j, penalty))
+            bounded.sort(key=lambda value: (-value[0], value[1]))
+            scored: list[tuple[int, int, float]] = []
+            for bound, order, j, penalty in bounded:
+                if len(scored) >= MAX_CANDIDATES and sorted(score for _o, _j, score in scored)[-MAX_CANDIDATES] > bound:
+                    break
+                score = self.similarity(i, j) - penalty
                 if score >= threshold:
-                    scored.append((j, score))
-            scored.sort(key=lambda value: -value[1])
-            for j, score in scored[:MAX_CANDIDATES]:
+                    scored.append((order, j, score))
+            scored.sort(key=lambda value: (-value[2], value[0]))  # égalité : ordre des positions (tri stable)
+            for _order, j, score in scored[:MAX_CANDIDATES]:
                 singles[(i, j)] = score
                 edges.append(_Edge(i, i, j, j, score, kind))
         if self.same:
@@ -701,28 +745,66 @@ class _Aligner:
     def _group(self, key: tuple[int, int, int], single: _Item, pair: tuple[_Item, _Item], best_single: float,
                threshold: float) -> float | None:
         """Score d'un groupe (texte de ``single`` face aux deux répliques de ``pair`` réunies, moins la pénalité), s'il
-        bat le meilleur couple simple ; sinon ``None``. Trigrammes : ceux des deux répliques réunis. Plus longue
-        sous-suite commune calculée seulement si la longueur des textes la laisse atteindre le score demandé
-        (``2 × min / somme`` la majore) ; trigrammes et sous-suite mémorisés pour toute la mesure."""
+        bat le meilleur couple simple ; sinon ``None``. Score exact : trigrammes du texte réuni, puis alignement de
+        ``difflib`` (``single`` en premier pour un groupe 1↔2, en second pour 2↔1). Majorants d'abord (trigrammes à
+        une réplique près de la jonction, longueur puis plus longue sous-suite commune) : le score exact n'est
+        calculé que s'il peut atteindre le score demandé ; tout est mémorisé pour la mesure."""
         needed = max(threshold, best_single + _GROUP_GAIN) + _GROUP_PENALTY
         if needed > 1.0:
             return None  # même un texte identique ne battrait pas le meilleur couple simple
-        cached = self.texts.groups.get(key)
-        if cached is None:
-            joined_length = sum(len(item.norm) for item in pair) + (1 if all(item.norm for item in pair) else 0)
-            total = len(single.norm) + joined_length
-            bound = 2.0 * min(len(single.norm), joined_length) / total if total else 0.0
-            cached = (_jaccard(single.grams, pair[0].grams | pair[1].grams), None, bound)
-        tri, common, bound = cached
-        if tri >= _GROUP_PREFILTER and common is None and bound >= needed:
-            # La longueur des textes laisse la sous-suite atteindre le score demandé : calculée.
-            common = _lcs_ratio(single.norm, " ".join(item.norm for item in pair if item.norm), single.masks)
-            cached = (tri, common, bound)
-        self.texts.groups[key] = cached
-        if tri < _GROUP_PREFILTER:
+        entry = self.texts.groups.get(key)
+        if entry is None:
+            entry = self.texts.groups[key] = _GroupText(single, pair)
+        score = entry.score(needed, key[0] == 1)
+        if score is None:
             return None
-        score = max(tri, common if common is not None else 0.0) - _GROUP_PENALTY
+        score -= _GROUP_PENALTY
         return score if score >= threshold and score > best_single + _GROUP_GAIN else None
+
+
+@dataclass
+class _GroupText:
+    """Similarité d'un groupe, calculée paresseusement : préfiltre et majorants, puis score exact."""
+
+    single: _Item
+    pair: tuple[_Item, _Item]
+    union_score: float = -1.0
+    tri_bound: float = -1.0
+    length_bound: float | None = None
+    common_bound: float | None = None
+    exact: float | None = None
+
+    def score(self, needed: float, single_first: bool) -> float | None:
+        """Score exact, ou ``None`` si le préfiltre l'écarte ou s'il ne peut atteindre ``needed``."""
+        if self.exact is not None:
+            return self.exact
+        single, (first, second) = self.single, self.pair
+        if self.union_score < 0.0:
+            union = first.grams | second.grams
+            shared, total = len(single.grams & union), len(single.grams | union)
+            self.union_score = shared / total if total else 0.0
+            # Texte réuni « a b » : trigrammes des deux répliques, à un près de chaque côté de la jonction.
+            self.tri_bound = min(1.0, (shared + 1) / max(1, total - 1))
+        if self.union_score < _GROUP_PREFILTER:
+            return None
+        joined = " ".join(item.norm for item in self.pair if item.norm)
+        if single.norm and joined and single.norm != joined and self.tri_bound < needed:
+            # Alignement majoré par la longueur (2 × min / somme), puis par la plus longue sous-suite commune.
+            if self.length_bound is None:
+                self.length_bound = 2.0 * min(len(single.norm), len(joined)) / (len(single.norm) + len(joined))
+            if self.length_bound < needed:
+                return None
+            if self.common_bound is None:
+                self.common_bound = _lcs_ratio(single.norm, joined, single.masks)
+            if self.common_bound < needed:
+                return None
+        a, b = (single.norm, joined) if single_first else (joined, single.norm)
+        if a and b and a != b:
+            tri = _jaccard(_trigrams(a), _trigrams(b))
+            self.exact = max(tri, _char_ratio(a, b)) if tri >= 0.15 else tri
+        else:
+            self.exact = _Aligner._text(a, b, frozenset(), frozenset())
+        return self.exact
 
 
 def _local_offsets(reference: list[_Item], anchors: list[_Anchor], global_offset: float,

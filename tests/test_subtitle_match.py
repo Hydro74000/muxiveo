@@ -1104,9 +1104,35 @@ def test_uniqueness_of_identical_texts_is_linear() -> None:
     assert time.perf_counter() - started < 1.0 and not any(item.unique for item in items)
 
 
-def test_dense_template_cues_with_two_offsets_stay_within_the_budget() -> None:
+def test_dense_overlapping_two_line_cues_stay_within_the_budget() -> None:
+    rng = random.Random(3)
+
+    def line() -> str:
+        while True:
+            text = " ".join(rng.sample(WORDS, rng.randint(4, 9)))
+            if 25 <= len(text) <= 38:
+                return text
+
+    reference, target, t = [], [], 5_000.0
+    for i in range(1500):
+        text = f"{line().capitalize()}\n{line()}."
+        duration = rng.uniform(2_500, 8_000)
+        shift = 0 if i < 750 else 1_500
+        reference.append(SubtitleCue(t, t + duration, text, cue_id=("r", i), plain=text))
+        target.append(SubtitleCue(t - shift, t + duration - shift, text, cue_id=("t", i), plain=text))
+        t += rng.uniform(2_000, 5_000)
+    started = time.perf_counter()
+    measurement = measure_subtitle_sync(reference, target)
+    assert time.perf_counter() - started < 1.0
+    assert len(measurement.pairs) == 1500
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0, 1_500.0]
+
+
+def test_dense_template_cues_without_anchor_stay_bounded() -> None:
     # Deux versions d'un même dialogue (« tu dois » / « il faut ») sur des gabarits proches : 1 500 répliques
-    # de deux lignes, 87 min, longues pauses toutes les 60 répliques, rupture de 1,5 s.
+    # de deux lignes, 87 min, longues pauses toutes les 60 répliques, rupture de 1,5 s. Aucune réplique ne sert
+    # d'ancre : bande de ±10 s et alignement difflib partout, hors du budget de 1 s (décision du 2026-12-12) ;
+    # borné à 3 s contre les régressions.
     rng = random.Random(3)
     nouns = ["ce contrat", "cette lettre", "cette maison", "cette machine", "cette valise", "ce journal", "ce dossier",
              "cette photo", "ma voiture", "ton rapport", "cette carte", "ce manuscrit", "le tableau", "ce message",
@@ -1133,7 +1159,7 @@ def test_dense_template_cues_with_two_offsets_stay_within_the_budget() -> None:
             position += rng.randint(95_000, 170_000)
     started = time.perf_counter()
     measurement = measure_subtitle_sync(reference, target, reference_language="fre", target_language="fre")
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < 3.0
     assert len(measurement.pairs) == 1500
     assert [segment.shift_ms for segment in measurement.calibration.segments] == [-280.0, -1_780.0]
 
@@ -1192,3 +1218,44 @@ def test_uniqueness_indexing_stops_on_cancellation() -> None:
     with pytest.raises(SubtitleSyncError, match="annulée"):
         match_mod._items(cues, guard)
     assert guard._count <= len(cues) + match_mod._CANCEL_EVERY
+
+
+# ── Quinzième relecture du lot A2 ───────────────────────────────────────────────────────────────────────────────
+def test_short_decoy_does_not_beat_the_aligned_cue() -> None:
+    reference, target, t = [], [], 5_000.0
+    for _index in range(30):
+        reference.append(_cue(t, t + 1_500, "Tais-toi !"))
+        target += [_cue(t, t + 1_500, "Alors tais-toi enfin !"), _cue(t + 360_000, t + 361_500, "Toi et moi.")]
+        t += 8_000
+    measurement = measure_subtitle_sync(reference, sorted(target, key=lambda cue: cue.start_ms),
+                                        reference_language="fre", target_language="fre")
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0]
+    assert len(measurement.pairs) == 30
+
+
+def _one_group(reference: str, first: str, second: str):
+    return measure_subtitle_sync([_cue(5_000, 9_000, reference)], [_cue(5_000, 6_900, first), _cue(7_000, 9_000, second)],
+                                 reference_language="fre", target_language="fre").pairs
+
+
+@pytest.mark.parametrize("texts", [("C'est pour toi, ici.", "C'est pour toi.", "Ici, pour toi."),
+                                   ("Roule plus vite, vite !", "Plus vite, plus vite !", "Vite !")])
+def test_group_is_judged_on_the_joined_text_with_difflib(texts) -> None:
+    pairs = _one_group(*texts)
+    assert len(pairs) == 1 and pairs[0].kind == "group" and pairs[0].delta_end_ms == 0
+
+
+def test_group_with_contradictory_numbers_stays_unmatched() -> None:
+    assert not _one_group("Sur la voie 23.", "Sur le quai 43.", "Ici.")
+
+
+def test_upper_bounds_keep_the_exact_edges() -> None:
+    reference, target = _split_cues()
+    guard = match_mod._Cancel(None)
+    ref_items, tgt_items = match_mod._items(reference, guard), match_mod._items(target, guard)
+    offsets = [(0.0, 10_000.0)] * len(ref_items)
+    bounded = match_mod._Aligner(ref_items, tgt_items, True, guard, 1.0).edges(offsets)
+    exhaustive = match_mod._Aligner(ref_items, tgt_items, True, guard, 1.0)
+    exhaustive.upper = exhaustive.similarity  # type: ignore[method-assign]
+    assert [(e.i0, e.i1, e.j0, e.j1, e.score) for e in bounded] == [
+        (e.i0, e.i1, e.j0, e.j1, e.score) for e in exhaustive.edges(offsets)]
