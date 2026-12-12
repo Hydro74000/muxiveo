@@ -5,7 +5,7 @@ import math
 import re
 import subprocess
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
@@ -20,6 +20,9 @@ from core.subtitles.cues import (  # noqa: F401  (réexportés : API historique 
 )
 from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+
+if TYPE_CHECKING:
+    from core.workflows.preparation_cache import PreparationCache
 
 
 class SubtitleSyncScanner:
@@ -89,12 +92,18 @@ class SubtitleSyncScanner:
         return cues
 
     def extract_cues(self, source_path: Path, stream_index: int | str | None = None, *,
-                     codec: str | None = None, element_count: int | None = None) -> list[SubtitleCue]:
-        """Répliques lues nativement (:func:`core.subtitles.cues.read_subtitle_cues`, axe source de la piste)."""
-        return list(read_subtitle_cues(
+                     codec: str | None = None, element_count: int | None = None,
+                     cache: PreparationCache | None = None,
+                     warnings: list[str] | None = None) -> list[SubtitleCue]:
+        """Répliques lues nativement (:func:`core.subtitles.cues.read_subtitle_cues`, axe source de la piste) ;
+        avertissements de lecture ajoutés à ``warnings``."""
+        track = read_subtitle_cues(
             Path(source_path), stream_index, codec=codec, element_count=element_count, ffmpeg=self.ffmpeg,
-            ffprobe=self.ffprobe, cancel_event=self.cancel_event, run=self._run,
-        ).cues)
+            ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run,
+        )
+        if warnings is not None:
+            warnings.extend(track.warnings)
+        return list(track.cues)
 
     def historic_cues(self, source_path: Path, stream_index: int | str | None = None) -> list[SubtitleCue]:
         """Résultat de l'ancien lecteur (``-f srt`` de FFmpeg, ou analyse du fichier autonome) : entrée de la branche

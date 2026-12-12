@@ -65,6 +65,8 @@ if TYPE_CHECKING:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
     from PySide6.QtWidgets import QPushButton
 
+    from core.workflows.preparation_cache import PreparationCache
+
 # Demi-fenêtre affichée autour d'un instant saisi manuellement (20 s au total).
 _GOTO_HALF_WINDOW_S = 10.0
 # Longueur proposée quand une section n'a qu'un bord défini.
@@ -240,6 +242,7 @@ class SyncStudioDialog(QDialog):
         apply_cadence_hint: bool = True,
         analysis_stream_index: int | None = None,
         cadence_choices: tuple[CadenceMismatch, ...] = (),
+        cue_cache: PreparationCache | None = None,
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
@@ -254,6 +257,7 @@ class SyncStudioDialog(QDialog):
         analyses (synchro automatique, hauteur) ; défaut : la cible.
         `cadence_choices` : conversions proposées au choix (décochées) quand les vidéos ne disent
         rien de la cadence des pistes (référence du même fichier : piste issue d'un master PAL).
+        `cue_cache` : cache de session du panneau (sonde et répliques lues une fois par fichier).
         """
         super().__init__(parent)
         self.quick_validated = bool(quick_validated)
@@ -271,6 +275,7 @@ class SyncStudioDialog(QDialog):
         self.reference_stream_index = reference_stream_index
         self.ffmpeg_bin = str(ffmpeg_bin)
         self.ffprobe_bin = str(ffprobe_bin)
+        self._cue_cache = cue_cache
 
         # Résolution de la calibration initiale
         if isinstance(calibration, SyncCalibration):
@@ -1521,7 +1526,12 @@ class SyncStudioDialog(QDialog):
                     if (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
                             and self.reference_stream_index is not None):
                         try:
-                            new_ref_cues = sub_scanner.extract_cues(self.reference_source_path, self.reference_stream_index)
+                            ref_warnings: list[str] = []
+                            new_ref_cues = sub_scanner.extract_cues(
+                                self.reference_source_path, self.reference_stream_index, cache=self._cue_cache,
+                                warnings=ref_warnings)
+                            cue_errors.extend(translate_text("Répliques de la référence : {warning}",
+                                                             warning=translate_text(item)) for item in ref_warnings)
                         except SubtitleSyncError as exc:
                             # Référence image : une référence audio ou une piste texte permet la synchro.
                             cue_errors.append(translate_text(
@@ -1531,7 +1541,12 @@ class SyncStudioDialog(QDialog):
                             new_ref_cues = []
                     if is_tgt_sub and not self._tgt_cues:
                         try:
-                            new_tgt_cues = sub_scanner.extract_cues(self.target_source_path, self.target_stream_index)
+                            tgt_warnings: list[str] = []
+                            new_tgt_cues = sub_scanner.extract_cues(
+                                self.target_source_path, self.target_stream_index, cache=self._cue_cache,
+                                warnings=tgt_warnings)
+                            cue_errors.extend(translate_text("Répliques de la cible : {warning}",
+                                                             warning=translate_text(item)) for item in tgt_warnings)
                         except SubtitleSyncError as exc:
                             # Cible image : la synchro par répliques ne peut pas la recaler, quelle que soit la référence.
                             cue_errors.append(translate_text(

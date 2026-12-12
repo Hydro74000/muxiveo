@@ -302,6 +302,7 @@ class StreamedMatroskaReader(MatroskaReader):
 
     def indexed_blocks(
         self, positions: Iterable[tuple[int, int]], *, first_lace_only: bool = False, ordered: bool = False,
+        known_size_only: bool = False,
     ) -> Iterator[MatroskaBlock]:
         raise self._sequential_only("lecture par les Cues")
 

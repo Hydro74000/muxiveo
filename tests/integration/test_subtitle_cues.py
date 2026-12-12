@@ -105,3 +105,51 @@ def test_non_matroska_inputs_use_the_ffmpeg_reading(films) -> None:
     historic = SubtitleSyncScanner().historic_cues(films["mp4"], "0:s:0")
     assert track.reader == "ffmpeg"
     assert [(c.start_ms, c.end_ms) for c in track.cues] == [(c.start_ms, c.end_ms) for c in historic]
+
+
+@pytest.fixture(scope="module")
+def early(tmp_path_factory) -> dict[str, Path]:
+    """MKV : son à 2 s, répliques brutes à 0,1 s et 4 s (antérieure au départ de plus d'1 s : hors ``start_time``) ;
+    MP4 ``mov_text`` décalé à 600 s."""
+    folder = tmp_path_factory.mktemp("early")
+    srt = folder / "e.srt"
+    srt.write_text("1\n00:00:00,100 --> 00:00:00,900\nAvant\n\n2\n00:00:04,000 --> 00:00:05,000\nAprès\n",
+                   encoding="utf-8")
+    mkv = folder / "early.mkv"
+    _ffmpeg("-f", "lavfi", "-t", "8", "-i", "anullsrc=r=48000:cl=stereo", "-i", str(srt), "-map", "0:a",
+            "-map", "1", "-c:a", "aac", "-c:s", "copy", "-output_ts_offset", "0", "-copyts", str(mkv))
+    shifted = folder / "shifted.mkv"
+    _ffmpeg("-itsoffset", "2", "-i", str(mkv), "-i", str(mkv), "-map", "0:a", "-map", "1:s", "-c", "copy",
+            str(shifted))
+    mp4 = folder / "late.mp4"
+    _ffmpeg("-f", "lavfi", "-t", "8", "-i", "anullsrc=r=48000:cl=stereo", "-i", str(srt), "-map", "0:a",
+            "-map", "1", "-c:a", "aac", "-c:s", "mov_text", "-output_ts_offset", "600", str(mp4))
+    return {"mkv": shifted, "mp4": mp4}
+
+
+def test_early_cue_keeps_its_negative_time_natively_and_in_the_ffmpeg_fallback(early, monkeypatch) -> None:
+    from core.subtitles import cues as cues_mod
+
+    native = read_subtitle_cues(early["mkv"], 1)
+    assert native.reader.startswith("matroska")
+    times = [(round(c.start_ms), round(c.end_ms)) for c in native.cues]
+    assert times == [(-1900, -1100), (2000, 3000)]  # origine 2 s retirée, réplique antérieure gardée
+
+    def unavailable(*_args, **_kwargs):
+        raise cues_mod._NativeUnavailable("repli forcé")
+
+    monkeypatch.setattr(cues_mod, "_matroska_cues", unavailable)
+    fallback = read_subtitle_cues(early["mkv"], 1)
+    assert fallback.reader == "ffmpeg" and [(round(c.start_ms), round(c.end_ms)) for c in fallback.cues] == times
+    # L'ancien lecteur décale toute la piste (réplique ramenée à zéro) : résultat historique, inchangé.
+    historic = SubtitleSyncScanner().historic_cues(early["mkv"], 1)
+    assert [round(c.start_ms) for c in historic] != [start for start, _end in times]
+
+
+def test_ffmpeg_fallback_matches_the_historic_reading_without_early_cue(early) -> None:
+    track = read_subtitle_cues(early["mp4"], 1)
+    historic = SubtitleSyncScanner().historic_cues(early["mp4"], 1)
+    assert track.reader == "ffmpeg"
+    times = [(round(c.start_ms), round(c.end_ms)) for c in track.cues]
+    assert times == [(round(c.start_ms), round(c.end_ms)) for c in historic]
+    assert times[1][0] - times[0][0] == 3900 and times[0][0] < 1000  # décalage de 600 s retiré avec l'origine

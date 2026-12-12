@@ -2519,6 +2519,7 @@ class HybridStudio(QWidget):
             cadence_hint=cadence_hint,
             cadence_audio_method=self.cadence_method_combo.currentData() or "auto",
             apply_cadence_hint=False,
+            cue_cache=self._prep_cache,
         )
         editor.calibration_changed.connect(lambda cal: self._apply_studio_calibration(row, source_index, config, cal))
         editor.finished.connect(lambda _result: self._sync_editor_closed(editor))

@@ -272,6 +272,9 @@ class RemuxPanel(QWidget):
         # Sources dont la conversion de cadence proposée a été décochée dans le Synchro Studio :
         # elle y reste proposée, sans être recochée d'office.
         self._cadence_declined_source_ids: set[str] = set()
+        # Sonde et répliques de sous-titres lues une fois par fichier pour les studios de ce panneau.
+        from core.workflows.preparation_cache import PreparationCache
+        self._cue_cache = PreparationCache(max_entries=256)
         # Analyses en cours de la méthode « auto » de conversion de cadence :
         # jeton → (piste, référence, source de la piste). Le traitement attend leur résultat
         # (sinon atempo serait appliqué sans le dire) ; un jeton retiré invalide son résultat.
@@ -3468,6 +3471,7 @@ class RemuxPanel(QWidget):
             cadence_choices=(manual_cadence_choices()
                              if reference_entry is not None and reference_entry.file_id == entry.file_id
                              else ()),
+            cue_cache=self._cue_cache,
         )
 
     def _note_cadence_choice(self, file_id: str, dialog, calibration: SyncCalibration) -> None:

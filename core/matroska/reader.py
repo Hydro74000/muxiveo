@@ -435,6 +435,9 @@ class MatroskaReader:
         self._clusters_cache: list[EbmlElement] | None = None
         self._metadata_cache: tuple[EbmlElement, ...] | None = None
         self._metadata_exhaustive = False
+        #: Rappel à chaque Cluster rencontré par un parcours linéaire du Segment (résolution des métadonnées
+        #: sans SeekHead fiable) : une exception l'interrompt (annulation).
+        self.on_cluster: Callable[[], None] | None = None
         self._metadata_indexed = False
 
     def segment(self) -> EbmlElement:
@@ -461,6 +464,8 @@ class MatroskaReader:
                 item = read_element(fh, limit=segment_end)
                 if item is None:
                     return
+                if item.element_id == self.CLUSTER_ID and self.on_cluster is not None:
+                    self.on_cluster()
                 if item.size is not None:
                     yield item
                     item_end = item.end
@@ -1358,12 +1363,13 @@ class MatroskaReader:
                         values.setdefault(part_id, []).append(data[start:end])
                     unrepresented = any(part_id not in _REPRESENTED_GROUP_IDS for part_id in values)
                     references = tuple(int.from_bytes(item, "big", signed=True) for item in values.get(0xFB, []))
-                    duration_ticks = int.from_bytes((values.get(0x9B) or [b""])[0], "big")
+                    duration_raw = values.get(0x9B)
+                    duration_ticks = int.from_bytes(duration_raw[0], "big") if duration_raw else None
                     yield from self._decode_block(
                         data, timestamp, raw_offset=block_offset, raw_end=block_end,
                         timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
-                        duration_ms=round(duration_ticks * scale_ns / 1_000_000) if duration_ticks else None,
-                        duration_ns=duration_ticks * scale_ns if duration_ticks else None,
+                        duration_ms=round(duration_ticks * scale_ns / 1_000_000) if duration_ticks is not None else None,
+                        duration_ns=duration_ticks * scale_ns if duration_ticks is not None else None,
                         references=tuple(round(value * scale_ns / 1_000_000) for value in references),
                         references_ns=tuple(value * scale_ns for value in references),
                         is_keyframe=not references,
@@ -1448,14 +1454,14 @@ class MatroskaReader:
                             )
 
                         references = sint_values(self.REFERENCE_BLOCK_ID)
-                        duration_ticks = uint(self.BLOCK_DURATION_ID)
+                        duration_ticks = uint(self.BLOCK_DURATION_ID) if self.BLOCK_DURATION_ID in values else None
                         duration_ms = (
                             round(duration_ticks * scale_ns / 1_000_000)
-                            if duration_ticks else None
+                            if duration_ticks is not None else None
                         )
                         duration_ns = (
                             duration_ticks * scale_ns
-                            if duration_ticks else None
+                            if duration_ticks is not None else None
                         )
                         references_ms = tuple(round(value * scale_ns / 1_000_000) for value in references)
                         references_ns = tuple(value * scale_ns for value in references)
@@ -1595,13 +1601,16 @@ class MatroskaReader:
 
     def indexed_blocks(
         self, positions: Iterable[tuple[int, int]], *, first_lace_only: bool = False, ordered: bool = False,
+        known_size_only: bool = False,
     ) -> Iterator["MatroskaBlock"]:
         """Blocs complets (horodatage, durée, références) aux positions de Cues.
 
         Dans l'ordre du fichier, ou dans l'ordre fourni avec ``ordered`` (doublons
         ignorés). Comme :meth:`blocks_at`, seuls l'en-tête du Cluster, son
         Timestamp et le bloc visé sont lus : quelques lectures par bloc, jamais de
-        parcours des Clusters. Une position qui ne désigne pas un bloc lève ``ValueError``.
+        parcours des Clusters. Une position qui ne désigne pas un bloc lève ``ValueError`` ;
+        ``known_size_only`` : aussi un Cluster de taille inconnue (une position pourrait
+        désigner un bloc du Cluster suivant).
         """
         segment = self.segment()
         size = self.path.stat().st_size
@@ -1617,6 +1626,8 @@ class MatroskaReader:
                     cluster = read_element(fh, limit=segment_end)
                     if cluster is None or cluster.element_id != self.CLUSTER_ID:
                         raise ValueError("Cue vers un élément qui n'est pas un Cluster")
+                    if known_size_only and cluster.size is None:
+                        raise ValueError("Cue vers un Cluster de taille inconnue")
                     cluster_end = cluster.end if cluster.end is not None else segment_end
                     # Timestamp en tête du Cluster, après un éventuel CRC-32 ou Void.
                     timestamp_element = read_element(fh, limit=cluster_end)
@@ -1668,11 +1679,12 @@ class MatroskaReader:
         )
         references = tuple(int.from_bytes(item, "big", signed=True)
                            for item in values.get(cls.REFERENCE_BLOCK_ID, []))
-        duration_ticks = int.from_bytes((values.get(cls.BLOCK_DURATION_ID) or [b""])[0], "big")
+        duration_values = values.get(cls.BLOCK_DURATION_ID)
+        duration_ticks = int.from_bytes(duration_values[0], "big") if duration_values else None
         yield from cls._decode_block(
             blocks[0], cluster_timestamp, timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
-            duration_ms=round(duration_ticks * scale_ns / 1_000_000) if duration_ticks else None,
-            duration_ns=duration_ticks * scale_ns if duration_ticks else None,
+            duration_ms=round(duration_ticks * scale_ns / 1_000_000) if duration_ticks is not None else None,
+            duration_ns=duration_ticks * scale_ns if duration_ticks is not None else None,
             references=tuple(round(value * scale_ns / 1_000_000) for value in references),
             references_ns=tuple(value * scale_ns for value in references),
             is_keyframe=not references,

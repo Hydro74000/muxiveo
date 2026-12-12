@@ -12542,5 +12542,17 @@
   "couches BL et EL": {
     "fra": "couches BL et EL",
     "eng": "BL and EL layers"
+  },
+  "Répliques de la référence : {warning}": {
+    "fra": "Répliques de la référence : {warning}",
+    "eng": "Reference cues: {warning}"
+  },
+  "Répliques de la cible : {warning}": {
+    "fra": "Répliques de la cible : {warning}",
+    "eng": "Target cues: {warning}"
+  },
+  "Dernière réplique sans durée : 5 s retenues.": {
+    "fra": "Dernière réplique sans durée : 5 s retenues.",
+    "eng": "Last cue without duration: 5 s assumed."
   }
 }

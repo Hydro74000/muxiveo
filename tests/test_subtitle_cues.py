@@ -50,26 +50,30 @@ def _track(number: int, codec_id: str, *, private: bytes = b"", default_duration
     return _el(0xAE, body)
 
 
-def _mkv(path: Path, tracks: list[bytes], clusters: list[tuple[int, list[tuple[bytes, int | None]]]], *,
-         cues: bool = True, cue_shift: int = 0) -> None:
-    """Clusters ``(timestamp ms, [(bloc, durée ms ou None)])`` ; Cues avant les Clusters (lus sans SeekHead)."""
+def _mkv(path: Path, tracks: list[bytes], clusters: list[tuple[int, list[tuple]]], *,
+         cues: bool = True, cue_shift: int = 0, unknown_size: bool = False, tags: bytes = b"") -> None:
+    """Clusters ``(timestamp ms, [(bloc, durée ms ou None[, BlockAdditions])])`` ; Cues (et balises) avant les
+    Clusters, lus sans SeekHead. ``unknown_size`` : Clusters de taille inconnue."""
     info = _el(0x1549A966, _uint(0x2AD7B1, 1_000_000))
-    tracks_el = _el(0x1654AE6B, b"".join(tracks))
+    tracks_el = _el(0x1654AE6B, b"".join(tracks)) + tags
     cluster_bytes: list[bytes] = []
     block_entries: list[tuple[int, int, int, int]] = []  # (cluster idx, relative, time, track)
     for index, (timestamp, blocks) in enumerate(clusters):
         payload = _uint(0xE7, timestamp, 4)
-        for raw, duration in blocks:
+        for raw, duration, *extra in blocks:
             relative = len(payload)
-            if duration is None and raw[3] & 0x80:
+            if duration is None and raw[3] & 0x80 and not extra:
                 payload += _el(0xA3, raw)
             else:
-                group = _el(0xA1, raw) + (_uint(0x9B, duration) if duration else b"")
+                group = _el(0xA1, raw) + (_uint(0x9B, duration) if duration is not None else b"")
+                if extra:
+                    group += _el(0x75A1, extra[0])
                 payload += _el(0xA0, group)
             track_number = raw[0] & 0x7F
             block_time = timestamp + int.from_bytes(raw[1:3], "big", signed=True)
             block_entries.append((index, relative, block_time, track_number))
-        cluster_bytes.append(_el(0x1F43B675, payload))
+        cluster_bytes.append(b"\x1f\x43\xb6\x75\x01\xff\xff\xff\xff\xff\xff\xff" + payload
+                             if unknown_size else _el(0x1F43B675, payload))
 
     def cues_element(cluster_offsets: list[int]) -> bytes:
         points = b"".join(
@@ -244,7 +248,7 @@ def test_webm_vtt_blocks_carry_identifier_settings_and_text(tmp_path, probe) -> 
 
 
 @pytest.mark.parametrize("variant", ["laced", "compressed", "track_scale"])
-def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe, variant) -> None:
+def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe, variant, monkeypatch) -> None:
     film = tmp_path / "film.mkv"
     if variant == "laced":
         _mkv(film, [_track(1, "S_TEXT/UTF8")], [(0, [(_block(1, 0, 0x84, b"\x01ABAB"), None)])], cues=False)
@@ -254,14 +258,17 @@ def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe
              [(0, [(_block(1, 0, 0, b"x"), 100)])], cues=False)
     commands: list[list[str]] = []
     reasons: list[str] = []
+    monkeypatch.setattr("core.workflows.common.audio_timestamps.matroska_early_cue_s", lambda *_a, **_k: 0.0)
 
     def run(command, **_kwargs):
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\n<i>Repli</i>\n", b"")
 
     track = read_subtitle_cues(film, 0, run=run, on_fallback=reasons.append)
-    assert track.reader == "ffmpeg" and [(c.start_ms, c.text, c.italic) for c in track.cues] == [(1000.0, "Repli", True)]
-    assert commands[0][commands[0].index("-map") + 1] == "0:0" and reasons
+    # -copyts sur la base de la première réplique (0 s) : extrait = brut ; axe source = brut − origine (0,5 s).
+    assert track.reader == "ffmpeg" and [(c.start_ms, c.text, c.italic) for c in track.cues] == [(500.0, "Repli", True)]
+    command = commands[0]
+    assert command[command.index("-map") + 1] == "0:0" and "-copyts" in command and reasons
 
 
 def test_cancellation_is_checked_at_each_cluster_before_a_late_rare_track(tmp_path, probe) -> None:
@@ -328,17 +335,22 @@ def test_selectors_resolve_simple_specifiers_and_leave_others_to_ffmpeg() -> Non
     assert resolve_subtitle_stream(payload, "0:s:m:language:eng") is None
 
 
-def test_language_specifier_goes_to_ffmpeg_with_its_map_unchanged(tmp_path, probe) -> None:
+def test_ffmpeg_specifiers_are_resolved_by_ffprobe_else_passed_unchanged(tmp_path, probe, monkeypatch) -> None:
     film = tmp_path / "film.mkv"
     _srt_film(film)
     commands: list[list[str]] = []
+    selected: dict[str, list[int]] = {"ids": [0]}
+    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda *_args: selected["ids"])
 
     def run(command, **_kwargs):
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
 
+    assert read_subtitle_cues(film, "0:s:m:language:fre", run=run).reader == "matroska"  # une piste : native
+    selected["ids"] = []
     assert read_subtitle_cues(film, "0:s:m:language:eng", run=run).reader == "ffmpeg"
-    assert commands[0][commands[0].index("-map") + 1] == "0:s:m:language:eng"
+    command = commands[0]
+    assert command[command.index("-map") + 1] == "0:s:m:language:eng" and "-copyts" not in command
 
 
 def test_scanner_extract_cues_delegates_and_historic_cues_keeps_the_old_result(tmp_path, probe) -> None:
@@ -351,3 +363,157 @@ def test_scanner_extract_cues_delegates_and_historic_cues_keeps_the_old_result(t
     (historic,) = scanner.historic_cues(srt)
     assert (native.text, native.position, native.italic) == ("Haut", "top", True)
     assert (historic.start_ms, historic.end_ms, historic.text) == (1000.0, 2000.0, "{\\an8}Haut")
+
+
+# ── Relecture du lot A1 ─────────────────────────────────────────────────────────────────────────────────────────
+def test_cues_into_unknown_size_clusters_fall_back_to_the_sequential_reading(tmp_path, probe) -> None:
+    film = tmp_path / "film.mkv"
+    _srt_film(film, unknown_size=True)  # une position pourrait désigner un bloc du Cluster suivant
+    track = read_subtitle_cues(film, 0, element_count=3, run=_no_ffmpeg)
+    assert track.reader == "matroska" and [c.text for c in track.cues] == ["Bonjour", "Haut", "Fin"]
+
+
+def test_statistics_tags_stand_for_missing_inspection_counts(tmp_path, probe) -> None:
+    film = tmp_path / "film.mkv"
+    simple = _el(0x67C8, _el(0x45A3, b"NUMBER_OF_FRAMES") + _el(0x4487, b"3"))
+    tags = _el(0x1254C367, _el(0x7373, _el(0x63C0, _uint(0x63C5, 1)) + simple))
+    _mkv(film, [_track(1, "S_TEXT/UTF8")], [
+        (1000, [(_block(1, 500, 0, b"A"), 1000)]),
+        (3000, [(_block(1, 0, 0, b"B"), 1500), (_block(1, 1000, 0, b"C"), 2000)]),
+    ], tags=tags)
+    assert read_subtitle_cues(film, 0, run=_no_ffmpeg).reader == "matroska-cues"
+
+
+def test_tracks_not_matching_ffmpeg_streams_go_to_ffmpeg(tmp_path, probe, monkeypatch) -> None:
+    state, _calls = probe
+    film = tmp_path / "film.mkv"
+    _srt_film(film)
+    # FFmpeg annonce un flux de plus (piste écartée ailleurs) : le rang du TrackEntry ne désigne plus le flux.
+    state["payload"] = {**_payload(), "streams": [*_payload()["streams"],
+                                                  {"index": 1, "codec_type": "subtitle", "codec_name": "subrip"}]}
+    monkeypatch.setattr("core.workflows.common.audio_timestamps.matroska_early_cue_s", lambda *_a, **_k: None)
+    reasons: list[str] = []
+
+    def run(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
+
+    assert read_subtitle_cues(film, 0, run=run, on_fallback=reasons.append).reader == "ffmpeg"
+    assert "correspondance" in reasons[0]
+
+
+def test_explicit_zero_block_duration_is_not_a_missing_duration(tmp_path, probe) -> None:
+    state, _calls = probe
+    state["payload"] = _payload("0.000000")
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/UTF8", default_duration=400_000_000)],
+         [(0, [(_block(1, 100, 0, b"Nulle"), 0), (_block(1, 900, 0, b"Suivante"), 500)])], cues=False)
+    assert [c.text for c in read_subtitle_cues(film, 0, run=_no_ffmpeg).cues] == ["Suivante"]
+
+
+def test_position_overrides_named_reset_and_literal_braces() -> None:
+    ass = ("[Script Info]\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Italic, Alignment\nStyle: Default,0,2\n"
+           "Style: Alt,-1,2\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, "
+           "Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\an2\\pos(200,20)}Ancré bas, placé haut\n"
+           "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\rAlt}Style Alt\n")
+    cues, _ = parse_subtitle_text(ass, ".ass", "k")
+    assert [(c.position, c.italic) for c in cues] == [("top", False), ("bottom", True)]
+    (srt,) = parse_subtitle_text("1\n00:00:01,000 --> 00:00:02,000\n{littéral} {\\an8}texte\n", ".srt", "k")[0]
+    assert (srt.text, srt.position) == ("{littéral} texte", "top")
+
+
+def test_matroska_webvtt_settings_come_from_block_addition_one_only(tmp_path, probe) -> None:
+    state, _calls = probe
+    state["payload"] = _payload("0.000000", "webvtt")
+
+    def more(add_id: int, text: bytes) -> bytes:
+        return _el(0xA6, _uint(0xEE, add_id) + _el(0xA5, text))
+
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/WEBVTT")], [
+        (0, [(_block(1, 1000, 0, b"Haut"), 500, more(2, b"line:90%") + more(1, b"line:5%\nid")),
+             (_block(1, 2000, 0, b"Bas"), 500, more(2, b"line:5%"))]),
+    ], cues=False)
+    assert [(c.text, c.position) for c in read_subtitle_cues(film, 0, run=_no_ffmpeg).cues] == [
+        ("Haut", "top"), ("Bas", "bottom")]
+
+
+def test_microdvd_sub_files_are_left_to_ffmpeg(tmp_path, probe) -> None:
+    state, _calls = probe
+    state["payload"] = {"format": {"start_time": "0", "format_name": "microdvd"},
+                        "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "microdvd"}]}
+    sub = tmp_path / "film.sub"
+    sub.write_text("{25}{50}Bonjour\n", encoding="utf-8")
+
+    def run(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nBonjour\n", b"")
+
+    assert [c.text for c in read_subtitle_cues(sub, run=run).cues] == ["Bonjour"]
+
+
+def test_cache_key_is_the_resolved_index_and_probe_failures_are_not_kept(tmp_path, probe, monkeypatch) -> None:
+    from core.workflows.preparation_cache import PreparationCache
+
+    state, calls = probe
+    film = tmp_path / "film.mkv"
+    _srt_film(film)
+    cache = PreparationCache()
+    first = read_subtitle_cues(film, 0, element_count=3, cache=cache, run=_no_ffmpeg)
+    second = read_subtitle_cues(film, "0:s:0", element_count=3, cache=cache, run=_no_ffmpeg)
+    assert first == second and len(calls) == 1  # même index : même entrée, mêmes identifiants
+
+    other = tmp_path / "other.mkv"
+    _srt_film(other)
+    failures = {"left": 1}
+    real = cues_mod.probe_subtitle_payload
+
+    def flaky(path, ffprobe, cancel):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise cues_mod._NativeUnavailable("sonde passagère")
+        return real(path, ffprobe, cancel)
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", flaky)
+
+    def run(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
+
+    assert read_subtitle_cues(other, 0, element_count=3, cache=cache, run=run).reader == "ffmpeg"
+    assert read_subtitle_cues(other, 0, element_count=3, cache=cache, run=_no_ffmpeg).reader == "matroska-cues"
+
+
+def test_ranks_follow_the_physical_order_on_both_reading_paths(tmp_path, probe) -> None:
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/UTF8")], [
+        (3000, [(_block(1, 0, 0, b"Tardif"), 500)]),
+        (1000, [(_block(1, 0, 0, "Précoce".encode()), 500)]),
+    ])
+    indexed = read_subtitle_cues(film, 0, element_count=2, run=_no_ffmpeg)
+    sequential = read_subtitle_cues(film, 0, run=_no_ffmpeg)
+    assert indexed.reader == "matroska-cues" and sequential.reader == "matroska"
+    for track in (indexed, sequential):
+        assert [(c.text, c.cue_id[1]) for c in track.cues] == [("Précoce", 1), ("Tardif", 0)]
+
+
+def test_linear_metadata_walk_checks_cancellation_at_each_cluster(tmp_path) -> None:
+    from core.matroska.reader import MatroskaReader
+
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/UTF8")], [(index * 1000, [(_block(1, 0, 0x80, b"x"), None)])
+                                             for index in range(10)], cues=False)
+    reader = MatroskaReader(film)
+    seen: list[int] = []
+    reader.on_cluster = lambda: seen.append(1)
+    list(reader.top_level())
+    assert len(seen) == 10
+
+
+def test_scan_feeds_both_branches_with_the_historic_reader(monkeypatch) -> None:
+    from core.workflows.subtitle_sync_scan import SubtitleCue, SubtitleSyncScanner
+
+    scanner = SubtitleSyncScanner()
+    used: list[str] = []
+    cues = [SubtitleCue(1000.0 + i * 4000.0, 2500.0 + i * 4000.0, f"r{i}") for i in range(40)]
+    monkeypatch.setattr(scanner, "historic_cues", lambda path, index=None: used.append("historic") or cues)
+    monkeypatch.setattr(scanner, "extract_cues", lambda *_a, **_k: pytest.fail("lecteur natif dans scan"))
+    assert scanner.scan(Path("r.mkv"), 0, Path("t.mkv"), 0, detect_cuts=False).segments[0].shift_ms == 0
+    assert used == ["historic", "historic"]

@@ -593,7 +593,7 @@ def test_studio_retries_the_failed_cue_role_only(qt_app, tmp_path, monkeypatch):
 
     attempts: list[str] = []
 
-    def fake_cues(_self, path, _stream):
+    def fake_cues(_self, path, _stream, **_kwargs):
         role = "ref" if Path(path).name == "r.mkv" else "tgt"
         attempts.append(role)
         if role == "ref" and attempts.count("ref") == 1:
@@ -647,7 +647,7 @@ def test_studio_retries_missing_cues_for_a_cached_window_and_rearms_the_duration
     monkeypatch.undo()  # vrai chargement ensuite
     calls: list[int] = []
     monkeypatch.setattr(SubtitleSyncScanner, "extract_cues",
-                        lambda _self, _path, _stream: calls.append(1) or [SubtitleCue(1000, 2000, "Bonjour")])
+                        lambda _self, _path, _stream, **_kw: calls.append(1) or [SubtitleCue(1000, 2000, "Bonjour")])
     try:
         dialog._audio_cache[(30000, ())] = (np.array([], dtype=np.float32), [])  # fenêtre déjà en cache
         dialog._load_segment_audio_async(0, 30.0, None)
