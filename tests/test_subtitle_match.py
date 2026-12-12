@@ -464,7 +464,7 @@ def test_rounded_junction_candidates_never_duplicate_the_previous_start() -> Non
 
 
 def test_short_texts_keep_their_character_similarity() -> None:
-    assert match_mod._Aligner._joined("merci", "emrci") >= 0.5
+    assert match_mod.text_similarity("merci", "emrci") >= 0.5
 
 
 def test_repeated_card_at_zero_ten_and_one_hundred_twenty_seconds_is_not_an_anchor() -> None:
@@ -1104,25 +1104,91 @@ def test_uniqueness_of_identical_texts_is_linear() -> None:
     assert time.perf_counter() - started < 1.0 and not any(item.unique for item in items)
 
 
-def test_dense_overlapping_two_line_cues_stay_within_the_budget() -> None:
+def test_dense_template_cues_with_two_offsets_stay_within_the_budget() -> None:
+    # Deux versions d'un même dialogue (« tu dois » / « il faut ») sur des gabarits proches : 1 500 répliques
+    # de deux lignes, 87 min, longues pauses toutes les 60 répliques, rupture de 1,5 s.
     rng = random.Random(3)
-
-    def line() -> str:
-        while True:
-            text = " ".join(rng.sample(WORDS, rng.randint(4, 9)))
-            if 25 <= len(text) <= 38:
-                return text
-
-    reference, target, t = [], [], 5_000.0
+    nouns = ["ce contrat", "cette lettre", "cette maison", "cette machine", "cette valise", "ce journal", "ce dossier",
+             "cette photo", "ma voiture", "ton rapport", "cette carte", "ce manuscrit", "le tableau", "ce message",
+             "cette porte", "mon colis", "cette arme", "ce fil", "cet appareil", "ce sac", "ce carnet", "ce paquet",
+             "ta montre", "le courrier"]
+    people = ["Alexandre", "Martin", "Camille", "Antoine", "Isabelle", "Jules", "Alice", "Charlotte", "Patrick",
+              "Baptiste", "Clara", "Marianne", "François", "Anne", "Éric", "Nathalie", "Christophe", "Marc", "Jacques",
+              "Bernard"]
+    acts = ["où tu as trouvé", "quand tu as vu", "comment tu as pris", "pourquoi tu as ouvert", "où tu as caché",
+            "à qui tu as montré", "quand tu as rangé"]
+    tails = ["hier soir", "ce matin", "depuis lundi", "en rentrant", "sans me le dire", "avant l'appel",
+             "pendant la pause", "après le dîner"]
+    reference, target, position = [], [], 10_000
     for i in range(1500):
-        text = f"{line().capitalize()}\n{line()}."
-        duration = rng.uniform(2_500, 8_000)
-        shift = 0 if i < 750 else 1_500
-        reference.append(SubtitleCue(t, t + duration, text, cue_id=("r", i), plain=text))
-        target.append(SubtitleCue(t - shift, t + duration - shift, text, cue_id=("t", i), plain=text))
-        t += rng.uniform(2_000, 5_000)
+        name, verb, obj, tail = (rng.choice(collection) for collection in (people, acts, nouns, tails))
+        source = f"{name}, tu dois me dire {verb}\n{obj} {tail}."
+        other = f"{name}, il faut me dire {verb}\n{obj} {tail}."
+        end = position + rng.randint(1_400, 2_450)
+        delay = 280 if i < 750 else 1_780
+        reference.append(SubtitleCue(position, end, source, lines=tuple(source.splitlines())))
+        target.append(SubtitleCue(position + delay, end + delay, other, lines=tuple(other.splitlines())))
+        position += rng.randrange(950, 1_750)
+        if i % 60 == 59:
+            position += rng.randint(95_000, 170_000)
     started = time.perf_counter()
-    measurement = measure_subtitle_sync(reference, target)
+    measurement = measure_subtitle_sync(reference, target, reference_language="fre", target_language="fre")
     assert time.perf_counter() - started < 1.0
     assert len(measurement.pairs) == 1500
-    assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0, 1_500.0]
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [-280.0, -1_780.0]
+
+
+# ── Quatorzième relecture du lot A2 ─────────────────────────────────────────────────────────────────────────────
+def _split_cues(ratio: float = 1.0) -> tuple[list[SubtitleCue], list[SubtitleCue]]:
+    """30 répliques de référence, chacune scindée en deux dans la cible (temps cibles divisés par ``ratio``)."""
+    rng = random.Random(14)
+    reference, target, t = [], [], 5_000.0
+    for _index in range(30):
+        first, second = " ".join(rng.sample(WORDS, 5)), " ".join(rng.sample(WORDS, 5))
+        reference.append(_cue(t, t + 4_000, f"{first} {second}"))
+        target += [_cue(t / ratio, (t + 1_900) / ratio, first), _cue((t + 2_000) / ratio, (t + 4_000) / ratio, second)]
+        t += 8_000
+    return reference, target
+
+
+def test_split_cues_win_over_a_later_repeat_of_whole_cues() -> None:
+    reference, target = _split_cues()
+    repeat = [_cue(cue.start_ms + 360_000, cue.end_ms + 360_000, cue.plain) for cue in reference[:21]]
+    measurement = measure_subtitle_sync(reference, sorted(target + repeat, key=lambda cue: cue.start_ms))
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0]
+    assert sum(1 for pair in measurement.pairs if pair.kind == "group") == 30
+
+
+def test_split_cues_keep_their_cadence_against_whole_cues_at_ratio_one() -> None:
+    cadence = next(choice for choice in manual_cadence_choices() if abs(choice.time_stretch_ratio - 25 / 23.976) < 0.01)
+    reference, target = _split_cues(cadence.time_stretch_ratio)
+    repeat = [_cue(cue.start_ms + 400_000, cue.end_ms + 400_000, cue.plain) for cue in reference[:21]]
+    measurement = measure_subtitle_sync(reference, sorted(target + repeat, key=lambda cue: cue.start_ms))
+    assert measurement.cadence is not None
+    assert measurement.cadence.time_stretch_ratio == pytest.approx(cadence.time_stretch_ratio)
+    assert sum(1 for pair in measurement.pairs if pair.kind == "group") == 30
+
+
+@pytest.mark.parametrize("merged_side", ["target", "reference"])
+def test_nested_cue_pair_is_grouped_on_its_union(merged_side) -> None:
+    reference = _track(40, seed=21)
+    target = _target(reference, lambda cue: (cue.start_ms, cue.end_ms))
+    t = reference[-1].end_ms + 10_000
+    nested = [_cue(t, t + 4_000, "le capitaine regarde la mer depuis la porte"),
+              _cue(t + 1_000, t + 2_000, "pendant que le soleil se couche sur Londres")]
+    merged = [_cue(t, t + 4_000, f"{nested[0].plain} {nested[1].plain}")]
+    if merged_side == "target":
+        reference, target = reference + nested, target + merged
+    else:
+        reference, target = reference + merged, target + nested
+    measurement = measure_subtitle_sync(reference, target)
+    groups = [pair for pair in measurement.pairs if pair.kind == "group"]
+    assert len(groups) == 1 and groups[0].delta_start_ms == 0 and groups[0].delta_end_ms == 0
+
+
+def test_uniqueness_indexing_stops_on_cancellation() -> None:
+    cues = [_cue(1_000.0 * i, 1_000.0 * i + 500, "toujours la même réplique") for i in range(1500)]
+    guard = match_mod._Cancel(lambda: guard._count > len(cues))  # annulée dès la fin de la préparation des textes
+    with pytest.raises(SubtitleSyncError, match="annulée"):
+        match_mod._items(cues, guard)
+    assert guard._count <= len(cues) + match_mod._CANCEL_EVERY

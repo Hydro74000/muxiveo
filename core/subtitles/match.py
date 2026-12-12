@@ -21,7 +21,6 @@ texte (méthode ``layout``).
 from __future__ import annotations
 
 import bisect
-import difflib
 import itertools
 import math
 import re
@@ -125,8 +124,33 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     return len(a & b) / len(a | b)
 
 
+def _char_masks(text: str) -> dict[str, int]:
+    """Positions de chaque caractère de ``text`` (un bit par position) : préparation de :func:`_lcs_ratio`."""
+    masks: dict[str, int] = {}
+    for position, char in enumerate(text):
+        masks[char] = masks.get(char, 0) | (1 << position)
+    return masks
+
+
+def _lcs_ratio(a: str, b: str, masks: dict[str, int] | None = None) -> float:
+    """``2 × LCS / (|a| + |b|)`` : plus longue sous-suite commune de caractères, calculée bit à bit (un entier par
+    position de ``a``, une addition par caractère de ``b`` : algorithme d'Allison-Dix / Hyyrö) ; ``masks`` : ceux de
+    ``a`` (:func:`_char_masks`), s'ils sont déjà connus."""
+    if not a or not b:
+        return 0.0
+    masks = masks if masks is not None else _char_masks(a)
+    full = (1 << len(a)) - 1
+    row = full
+    for char in b:
+        matches = row & masks.get(char, 0)
+        row = ((row + matches) | (row - matches)) & full
+    common = len(a) - row.bit_count()
+    return 2.0 * common / (len(a) + len(b))
+
+
 def text_similarity(a: str, b: str) -> float:
-    """Similarité de deux textes normalisés (0–1) : trigrammes puis alignement de caractères."""
+    """Similarité de deux textes normalisés (0–1) : trigrammes puis alignement de caractères (plus longue
+    sous-suite commune)."""
     if not a or not b:
         return 0.0
     if a == b:
@@ -134,7 +158,7 @@ def text_similarity(a: str, b: str) -> float:
     tri = _jaccard(_trigrams(a), _trigrams(b))
     if tri < 0.15:
         return tri
-    return max(tri, difflib.SequenceMatcher(None, a, b, autojunk=False).ratio())
+    return max(tri, _lcs_ratio(a, b))
 
 
 _NUMBER = re.compile(r"\d+")
@@ -263,6 +287,7 @@ class _Item:
     layout: _Layout
     gap: float
     unique: bool = False
+    masks: dict[str, int] = field(default_factory=dict)  # positions des caractères du texte (:func:`_char_masks`)
 
 
 def _items(cues: Sequence[SubtitleCue], cancel: _Cancel) -> list[_Item]:
@@ -273,12 +298,15 @@ def _items(cues: Sequence[SubtitleCue], cancel: _Cancel) -> list[_Item]:
         cancel.tick()
         norm = normalize_text(cue.plain or cue.text)
         gap = cue.start_ms - previous_end if previous_end is not None else 10_000.0
-        items.append(_Item(index, cue, cue.start_ms, cue.end_ms, norm, _trigrams(norm), _layout(cue), max(0.0, gap)))
+        items.append(_Item(index, cue, cue.start_ms, cue.end_ms, norm, _trigrams(norm), _layout(cue), max(0.0, gap),
+                           masks=_char_masks(norm)))
         previous_end = cue.end_ms
     by_text: dict[str, list[float]] = defaultdict(list)
     for item in items:
+        cancel.tick()
         by_text[item.norm].append(item.start)
     for starts in by_text.values():
+        cancel.tick()
         starts.sort()
     for item in items:
         cancel.tick()
@@ -538,11 +566,12 @@ def _best_chain(edges: list[_Edge], target_count: int, cancel: _Cancel) -> list[
 
 @dataclass
 class _TextCache:
-    """Similarités de texte d'une mesure (même langue) : couples simples, groupes ``(sorte, i, j)`` → (valeur,
-    exacte)."""
+    """Similarités de texte d'une mesure (même langue), indépendantes du rapport de cadence et de l'écart : couples
+    simples ``(i, j)``, groupes ``(sorte, i, j)`` → (trigrammes, sous-suite commune si calculée, majorant par la
+    longueur)."""
 
     singles: dict[tuple[int, int], float] = field(default_factory=dict)
-    groups: dict[tuple[int, int, int], tuple[float, bool]] = field(default_factory=dict)
+    groups: dict[tuple[int, int, int], tuple[float, float | None, float]] = field(default_factory=dict)
 
 
 class _Aligner:
@@ -568,7 +597,7 @@ class _Aligner:
             return cached
         ref, tgt = self.reference[i], self.target[j]
         if self.same:
-            score = self._text(ref.norm, tgt.norm, ref.grams, tgt.grams)
+            score = self._text(ref.norm, tgt.norm, ref.grams, tgt.grams, ref.masks)
             # Nombres différents (« 412 » / « 415 ») : textes proches mais distincts.
             if ref.layout.numbers and tgt.layout.numbers and ref.layout.numbers != tgt.layout.numbers:
                 score *= 0.5
@@ -578,7 +607,7 @@ class _Aligner:
         return score
 
     @staticmethod
-    def _text(a: str, b: str, ga: frozenset[str], gb: frozenset[str]) -> float:
+    def _text(a: str, b: str, ga: frozenset[str], gb: frozenset[str], masks: dict[str, int] | None = None) -> float:
         if not a or not b:
             return 0.0
         if a == b:
@@ -586,7 +615,7 @@ class _Aligner:
         tri = _jaccard(ga, gb)
         if tri < 0.15:
             return tri
-        return max(tri, difflib.SequenceMatcher(None, a, b, autojunk=False).ratio())
+        return max(tri, _lcs_ratio(a, b, masks))
 
     def band_positions(self, ref: _Item, offset: float, band: float) -> list[int]:
         """Cibles dont le début (mis à l'échelle + écart) tombe dans la bande ; bande chargée (> 24 cibles) : textes
@@ -611,10 +640,10 @@ class _Aligner:
                             min(high, expected + MAX_CANDIDATES * 3 // 2)))
         return sorted(chosen)
 
-    def edges(self, offsets: Sequence[tuple[float, float]], groups: bool = True) -> list[_Edge]:
+    def edges(self, offsets: Sequence[tuple[float, float]]) -> list[_Edge]:
         """Arêtes : couples 1↔1 au-dessus du seuil (``MAX_CANDIDATES`` meilleurs par réplique), puis groupes 1↔2 et
-        2↔1 évalués sur leur texte réuni et leurs bornes, indépendamment des couples simples (``groups``) ;
-        ``offsets`` : (écart local, bande) par réplique de référence."""
+        2↔1 évalués sur leur texte réuni et leurs bornes, indépendamment des couples simples ; ``offsets`` : (écart
+        local, bande) par réplique de référence."""
         kind = "text" if self.same else "layout"
         threshold = _MIN_TEXT_SCORE if self.same else _MIN_LAYOUT_SCORE
         edges: list[_Edge] = []
@@ -635,7 +664,7 @@ class _Aligner:
             for j, score in scored[:MAX_CANDIDATES]:
                 singles[(i, j)] = score
                 edges.append(_Edge(i, i, j, j, score, kind))
-        if self.same and groups:
+        if self.same:
             edges.extend(self._groups(bands, offsets, singles, threshold))
         return edges
 
@@ -651,50 +680,49 @@ class _Aligner:
                 if j + 1 < len(self.target):  # 1 ↔ 2 : deux répliques cibles consécutives et rapprochées
                     nxt = self.target[j + 1]
                     if (nxt.start - tgt.end <= _GROUP_MAX_GAP_MS
-                            and abs((nxt.end - tgt.start) - (ref.end - ref.start)) <= _GROUP_MAX_SPAN_ERROR_MS
-                            and _jaccard(ref.grams, tgt.grams | nxt.grams) >= _GROUP_PREFILTER):
+                            and abs((max(tgt.end, nxt.end) - tgt.start) - (ref.end - ref.start))
+                            <= _GROUP_MAX_SPAN_ERROR_MS):
                         best_single = max(singles.get((i, j), 0.0), singles.get((i, j + 1), 0.0))
-                        needed = max(threshold, best_single + _GROUP_GAIN) + _GROUP_PENALTY
-                        joined = self._group((1, i, j), ref.norm, f"{tgt.norm} {nxt.norm}", needed) - _GROUP_PENALTY
-                        if joined >= threshold and joined > best_single + _GROUP_GAIN:
+                        joined = self._group((1, i, j), ref, (tgt, nxt), best_single, threshold)
+                        if joined is not None:
                             groups.append(_Edge(i, i, j, j + 1, joined, "group"))
                 if i + 1 < len(self.reference):  # 2 ↔ 1
                     nxt_ref = self.reference[i + 1]
                     if (nxt_ref.start - ref.end <= _GROUP_MAX_GAP_MS
-                            and abs((nxt_ref.end - ref.start) - (tgt.end - tgt.start)) <= _GROUP_MAX_SPAN_ERROR_MS
-                            and abs(ref.start - tgt.start - offset) <= band
-                            and _jaccard(ref.grams | nxt_ref.grams, tgt.grams) >= _GROUP_PREFILTER):
+                            and abs((max(ref.end, nxt_ref.end) - ref.start) - (tgt.end - tgt.start))
+                            <= _GROUP_MAX_SPAN_ERROR_MS
+                            and abs(ref.start - tgt.start - offset) <= band):
                         best_single = max(singles.get((i, j), 0.0), singles.get((i + 1, j), 0.0))
-                        needed = max(threshold, best_single + _GROUP_GAIN) + _GROUP_PENALTY
-                        joined = self._group((2, i, j), f"{ref.norm} {nxt_ref.norm}", tgt.norm,
-                                             needed) - _GROUP_PENALTY
-                        if joined >= threshold and joined > best_single + _GROUP_GAIN:
+                        joined = self._group((2, i, j), tgt, (ref, nxt_ref), best_single, threshold)
+                        if joined is not None:
                             groups.append(_Edge(i, i + 1, j, j, joined, "group"))
         return groups
 
-    def _group(self, key: tuple[int, int, int], a: str, b: str, needed: float) -> float:
-        """Similarité d'un groupe mémorisée : valeur exacte, ou majorant tant qu'il reste sous le seuil demandé."""
+    def _group(self, key: tuple[int, int, int], single: _Item, pair: tuple[_Item, _Item], best_single: float,
+               threshold: float) -> float | None:
+        """Score d'un groupe (texte de ``single`` face aux deux répliques de ``pair`` réunies, moins la pénalité), s'il
+        bat le meilleur couple simple ; sinon ``None``. Trigrammes : ceux des deux répliques réunis. Plus longue
+        sous-suite commune calculée seulement si la longueur des textes la laisse atteindre le score demandé
+        (``2 × min / somme`` la majore) ; trigrammes et sous-suite mémorisés pour toute la mesure."""
+        needed = max(threshold, best_single + _GROUP_GAIN) + _GROUP_PENALTY
         if needed > 1.0:
-            return 0.0  # même un texte identique ne battrait pas le meilleur couple simple
+            return None  # même un texte identique ne battrait pas le meilleur couple simple
         cached = self.texts.groups.get(key)
-        if cached is not None and (cached[1] or cached[0] < needed):
-            return cached[0]
-        value = self._joined(a, b, needed)
-        self.texts.groups[key] = (value, value >= needed)
-        return value
-
-    @staticmethod
-    def _joined(a: str, b: str, needed: float = 0.0) -> float:
-        """Similarité des textes réunis ; sous ``needed``, un majorant suffit (``quick_ratio``, sans alignement)."""
-        a, b = a.strip(), b.strip()
-        if a and b and a != b:
-            tri = _jaccard(_trigrams(a), _trigrams(b))
-            if tri >= 0.15:
-                matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
-                bound = max(tri, matcher.quick_ratio())
-                return bound if bound < needed else max(tri, matcher.ratio())
-            return tri
-        return _Aligner._text(a, b, frozenset(), frozenset())
+        if cached is None:
+            joined_length = sum(len(item.norm) for item in pair) + (1 if all(item.norm for item in pair) else 0)
+            total = len(single.norm) + joined_length
+            bound = 2.0 * min(len(single.norm), joined_length) / total if total else 0.0
+            cached = (_jaccard(single.grams, pair[0].grams | pair[1].grams), None, bound)
+        tri, common, bound = cached
+        if tri >= _GROUP_PREFILTER and common is None and bound >= needed:
+            # La longueur des textes laisse la sous-suite atteindre le score demandé : calculée.
+            common = _lcs_ratio(single.norm, " ".join(item.norm for item in pair if item.norm), single.masks)
+            cached = (tri, common, bound)
+        self.texts.groups[key] = cached
+        if tri < _GROUP_PREFILTER:
+            return None
+        score = max(tri, common if common is not None else 0.0) - _GROUP_PENALTY
+        return score if score >= threshold and score > best_single + _GROUP_GAIN else None
 
 
 def _local_offsets(reference: list[_Item], anchors: list[_Anchor], global_offset: float,
@@ -1397,18 +1425,17 @@ def _sampled_positions(count: int, sample: int) -> set[int]:
 
 
 def _evaluate(aligner: _Aligner, reference: list[_Item], anchors: list[_Anchor], offset: float,
-              sample: int = 1, *, global_only: bool = False, groups: bool = True) -> tuple[float, list[_Edge]]:
+              sample: int = 1, *, global_only: bool = False) -> tuple[float, list[_Edge]]:
     """Score d'alignement autour de l'écart ``offset`` (ancres voisines de cet écart), sur une réplique de référence
     sur ``sample``. ``global_only`` (comparaison des rapports de cadence) : écart unique, bande ±2 s, sans ancre
-    locale (les ancres suivraient la dérive d'un rapport voisin et l'effaceraient). ``groups`` : groupes 1↔2 / 2↔1
-    compris (comparaisons de candidats : couples simples seuls, mêmes règles pour tous)."""
+    locale (les ancres suivraient la dérive d'un rapport voisin et l'effaceraient)."""
     near = [anchor for anchor in anchors if abs(anchor.offset - offset) <= REANCHOR_BAND_MS]
     local = ([(offset, ANCHORED_BAND_MS)] * len(reference) if global_only
              else _local_offsets(reference, near, offset))
     if sample > 1:
         kept = _sampled_positions(len(reference), sample)
         local = [value if position in kept else (offset, -1.0) for position, value in enumerate(local)]
-    edges = aligner.edges(local, groups)
+    edges = aligner.edges(local)
     chain = _best_chain(edges, len(aligner.target), aligner.cancel)
     return sum(edge.score for edge in chain), chain
 
@@ -1499,7 +1526,7 @@ def measure_subtitle_sync(
                 peaks.append((offset, weight))
         aligner = _Aligner(ref_items, tgt_items, same, guard, ratio, texts)
         aligners[ratio] = aligner
-        score = max((_evaluate(aligner, ref_items, anchors, offset, sample, global_only=True, groups=False)[0]
+        score = max((_evaluate(aligner, ref_items, anchors, offset, sample, global_only=True)[0]
                      for offset, _w in peaks[:5]), default=0.0)
         results.append(_RatioResult(cadence_value, ratio, score, peaks, anchors, coarse))
     ref_span = max(item.end for item in ref_items) - ref_items[0].start
@@ -1511,11 +1538,10 @@ def measure_subtitle_sync(
     if chosen.coarse:
         warnings.append(COARSE_ACTIVITY_WARNING)
 
-    # Écart global : chaque pic évalué par l'alignement complet des couples simples ; marge face au meilleur
-    # alignement différent ; groupes ajoutés pour l'écart retenu seulement.
+    # Écart global : chaque pic évalué par l'alignement complet ; marge face au meilleur alignement différent.
     evaluations = []
     for offset, _weight in chosen.peaks[:5] or [(0.0, 0.0)]:
-        total, chain = _evaluate(aligner, ref_items, chosen.anchors, offset, groups=False)
+        total, chain = _evaluate(aligner, ref_items, chosen.anchors, offset)
         evaluations.append((total, offset, chain))
     evaluations.sort(key=lambda value: -value[0])
     total, global_offset, chain = evaluations[0]
@@ -1524,8 +1550,6 @@ def measure_subtitle_sync(
               if len(chosen_pairs & {(edge.i0, edge.j0) for edge in value[2]}) < 0.9 * max(1, len(chosen_pairs))]
     if rivals and _margin([total, rivals[0]]) < MARGIN:
         warnings.append(LOW_MARGIN_WARNING)
-    if same:
-        _total, chain = _evaluate(aligner, ref_items, chosen.anchors, global_offset)
 
     # 3. Réancrage itératif des zones sans couple retenu, autour des écarts confirmés voisins.
     near = [anchor for anchor in chosen.anchors if abs(anchor.offset - global_offset) <= REANCHOR_BAND_MS]
