@@ -349,7 +349,6 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                                 f"{node.track.time_shift_ms:+d} ms{note}.")
             continue
         on_subtitle = measured and target_track.is_subtitle
-        designated = node.spec.get("track") is not None  # cible choisie par le job, sinon automatique
         if is_negligible(calibration):
             logger.emit("info", f"Synchro de {target.path.name} : décalage {round(calibration.segments[0].shift_ms):+d} "
                                 "ms négligeable, non appliqué.")
@@ -362,5 +361,7 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
             apply(calibration, node.target_index)  # calibration fournie : synchro de la source
         else:
             # Mesure : sa nature suit jusqu'à l'application (sous-titre → sous-titres de la source seuls).
-            apply(MeasuredSync(calibration, "subtitle" if on_subtitle else "audio", target_track,
-                               designated=designated), node.target_index)
+            # Jamais désignée : seule la cible du Synchro Studio remplace une synchro `user` (un sélecteur de job
+            # désigne la piste mesurée, pas une synchro à écraser).
+            apply(MeasuredSync(calibration, "subtitle" if on_subtitle else "audio", target_track),
+                  node.target_index)

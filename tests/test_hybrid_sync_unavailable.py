@@ -77,6 +77,18 @@ def test_one_of_two_donors_unsyncable_names_that_donor(tmp_path, monkeypatch):
     assert [index for index, _reason in caught.value.donors] == [2]
 
 
+def test_bitmap_only_donor_is_reported_unmeasurable(tmp_path, monkeypatch):
+    """Donneur dont seul un PGS est conservé : jamais « plan prêt » sans synchro, motif explicite."""
+    master = [_VIDEO, TrackEntry(1, "subtitle", "SUBRIP", "", "eng", "", file_id="src0", orig_codec="subrip")]
+    donor = [TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="src1", orig_codec="hdmv_pgs_subtitle")]
+    with pytest.raises(SyncUnavailableError) as caught:
+        _prepare(tmp_path, monkeypatch, master, [donor])
+    from core.i18n import translate_text
+
+    assert caught.value.donors == ((1, translate_text("sous-titre bitmap non pris en charge par la synchro "
+                                                      "automatique")),)
+
+
 def test_deferred_preparation_never_reports_unavailable(tmp_path, monkeypatch):
     """Non-régression : préparation sans calibration (Hybrid Studio), vérification différée."""
     result, _calibration = _prepare(tmp_path, monkeypatch, [_VIDEO], [[_AUDIO_FR]], calibrate=False)

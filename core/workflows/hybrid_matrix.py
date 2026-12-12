@@ -22,15 +22,17 @@ from core.workflows.preparation_cache import PreparationCache, PreparationContex
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration
 from core.workflows.sync_ownership import (
+    NOT_ELIGIBLE_MESSAGE,
     SYNC_OWN_USER,
     MeasuredSync,
     apply_subtitle_measurement,
     first_eligible_subtitle,
     follows_physical_mirror,
-    inherited_position,
     is_linear,
     inherits_source_sync,
+    output_position,
     own_track_payload,
+    position_config,
 )
 
 if TYPE_CHECKING:
@@ -886,7 +888,10 @@ def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
         if source_calibration is None:
             shifted_heirs = [track for track in heirs if track.sync_calibration is None
                              and not any(track is other for other in mirrored)]
-            pool = ([track for track in shifted_heirs if mapped(track)] or shifted_heirs)
+            # Pistes de sortie seules (une piste absente ne place rien) ; toutes si aucune piste de la source n'est
+            # muxée. Les autres gardent leur décalage comme synchro propre.
+            pool = ([track for track in shifted_heirs if mapped(track)]
+                    if any(mapped(track) for track in source.tracks) else shifted_heirs)
             common = Counter(int(track.time_shift_ms or 0) for track in pool).most_common(1)
             if common and common[0][0]:
                 source_calibration = SyncCalibration.linear(common[0][0])
@@ -912,10 +917,18 @@ def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
 
 
 def _mapped_tracks(config: RemuxConfig) -> Callable[[TrackEntry], bool]:
-    """Pistes de sortie du plan : son ordre s'il en porte un, sinon les pistes activées (ordre de la matrice)."""
-    ids = {item[2] for item in config.track_order if len(item) > 2}
-    if ids:
-        return lambda track: track.entry_id in ids
+    """Pistes de sortie du plan, résolues par le muxage lui-même (``resolve_mapped_tracks`` : identifiants de ligne
+    ou couples source / piste) ; sans ordre, les pistes activées (ordre de la matrice)."""
+    if config.track_order:
+        from core.workflows.remux_mapping import resolve_mapped_tracks
+        from core.workflows.remux_models import RemuxError
+
+        try:
+            mapped = {id(item.track) for item in resolve_mapped_tracks(config)}
+        except RemuxError:
+            mapped = None
+        if mapped is not None:
+            return lambda track: id(track) in mapped
     return lambda track: bool(track.enabled)
 
 
@@ -992,17 +1005,15 @@ def store_plan_measurement(config: RemuxConfig, source_index: int, measured: Mea
     if not measured.on_subtitle:
         store_plan_calibration(config, source_index, measured.calibration)
         return
-    plan = plan_sync_of(config)
-    project_plan_sync(config, plan)  # champs du plan = état, avant d'y lire les positions héritées
     source = config.sources[source_index]
-    inherited = plan.sources.get(source_index)
-    apply_subtitle_measurement(
-        measured, source.tracks, warn=warn, source_name=source.path.name,
-        inherited=lambda track: inherited_position(
-            track, source.tracks, sync_mode=config.sync_mode, sync_subtitles=config.sync_subtitles,
-            source_calibration=inherited.to_dict() if inherited is not None else None,
-            mapped=_mapped_tracks(config)),
-    )
+    # Positions de sortie lues sur le plan tel qu'il sera muxé, par la route elle-même, avant toute projection.
+    current = position_config(config)
+    positions = {id(track): output_position(current, track, source_index)
+                 for track in source.tracks if track.track_type == "subtitle"}
+    plan = plan_sync_of(config)
+    project_plan_sync(config, plan)
+    apply_subtitle_measurement(measured, source.tracks, position=lambda track: positions[id(track)], warn=warn,
+                               source_name=source.path.name)
     for track in source.tracks:  # champs = état projeté, sauf les pistes que la mesure vient de régler
         if track.track_type == "subtitle" and track.sync_own:
             calibration = (SyncCalibration.from_dict(track.sync_calibration) if track.sync_calibration is not None
@@ -1119,13 +1130,17 @@ class SyncUnavailableError(ValueError):
         super().__init__(translate_text("Synchro impossible ({detail}) : épisode non traité.", detail=detail))
 
 
-def _sync_unavailable_reason(ref_audio: Any, ref_sub: Any, sync_audio: Any, target_sub: Any) -> str | None:
+def _sync_unavailable_reason(ref_audio: Any, ref_sub: Any, sync_audio: Any, target_sub: Any,
+                             bitmap_only: bool = False) -> str | None:
     """Motif structurel d'une synchro automatique impossible, ``None`` si une paire de référence existe : audio
-    master ↔ audio donneur, sinon sous-titre ou audio master ↔ sous-titre donneur."""
+    master ↔ audio donneur, sinon sous-titre ou audio master ↔ sous-titre donneur. ``bitmap_only`` : le donneur
+    n'apporte que des sous-titres image (non mesurables en phase A)."""
     if sync_audio is not None and ref_audio is not None:
         return None
     if target_sub is not None and (ref_sub is not None or ref_audio is not None):
         return None
+    if bitmap_only and sync_audio is None:
+        return translate_text(NOT_ELIGIBLE_MESSAGE)
     if sync_audio is not None:
         return translate_text("aucune piste audio du master pour caler l'audio du donneur")
     return translate_text("ni sous-titre ni audio du master pour caler les sous-titres du donneur")
@@ -1306,6 +1321,9 @@ def prepare_matrix_episode(
             if t.track_type == "audio" and reference_language and _language_key(t.language) == reference_language
         ), None) or target_audio
         target_sub = first_eligible_subtitle([t for t in donor_source.tracks if t.enabled])
+        # Sous-titres image seuls (aucun audio ni sous-titre texte de sortie) : à placer quand même, jamais ignorés.
+        bitmap_only = target_audio is None and target_sub is None and any(
+            t.track_type == "subtitle" and t.enabled for t in donor_source.tracks)
 
         if recipe.sync_strategy == "manual":
             shift = int(recipe.manual_shift_ms)
@@ -1335,10 +1353,11 @@ def prepare_matrix_episode(
                 track.sync_calibration = None
         elif supplied_calibration is not None:
             donor_calib = supplied_calibration
-        elif not (target_audio or target_sub):
+        elif not (target_audio or target_sub or bitmap_only):
             continue
         elif calibrate and recipe.sync_strategy == "auto" and (
-                reason := _sync_unavailable_reason(ref_audio, ref_sub, sync_audio, target_sub)) is not None:
+                reason := _sync_unavailable_reason(ref_audio, ref_sub, sync_audio, target_sub,
+                                                   bitmap_only)) is not None:
             # Aucune paire de référence : jamais de décalage nul en silence (préparation sans calibration : vérifiée
             # plus tard, jamais signalée ici).
             unavailable.append((donor_idx, reason))

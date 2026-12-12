@@ -120,6 +120,50 @@ def _mirror_offset(config, mapped_tracks, source_index: int) -> int:
     return next(iter(offsets), 0)
 
 
+def _planned_calibration(config, mapped_tracks, mapped) -> SyncCalibration | None:
+    """Recalage que la préparation physique applique à une piste de sortie (avant le décalage global d'assemblage),
+    None si elle n'est pas préparée (horodatages d'origine, décalage conteneur seul)."""
+    track = mapped.track
+    payload = track_sync_payload(config, track, mapped.source_file_index)
+    # Mode « offset » : décalage constant seulement ; une calibration à coupures ou cadence prime.
+    if sync_rewrite_forced_offset(track) and effective_calibration(payload, track.track_type) is None:
+        return None
+    # Calibration sans effet (décalage nul, ni coupure ni conversion : piste recalée ramenée à
+    # 0 ms) : piste non préparée, ses horodatages d'origine restent (la copie les remettrait à
+    # zéro). Hors audio, une hauteur seule se réduit au décalage.
+    calibration_now = track_calibration(config, mapped) if payload else None
+    calibrated = calibration_now is not None and (
+        effective_calibration(calibration_now, track.track_type) is not None
+        or bool(calibration_now.segments[0].shift_ms)
+    )
+    mirror_offset = 0
+    # Sous-titre à synchro propre (recalé, même à 0 ms) : jamais de miroir.
+    if (track.track_type == "subtitle" and not track.time_shift_ms and not calibrated
+            and config.sync_subtitles == "mirror"
+            and _follows_source_sync(config, track, mapped.source_file_index)):
+        mirror_offset = _mirror_offset(config, mapped_tracks, mapped.source_file_index)
+    if track.track_type not in {"audio", "subtitle"} or not (track.time_shift_ms or calibrated or mirror_offset):
+        return None
+    if track.track_type == "subtitle" and config.sync_subtitles == "none" and not (track.time_shift_ms or calibrated):
+        return None
+    return SyncCalibration.linear(mirror_offset) if mirror_offset else track_calibration(config, mapped)
+
+
+def physical_output_position(config, track) -> SyncCalibration:
+    """Position d'une piste dans la sortie d'un plan physique, décidée par la préparation elle-même (miroir des
+    pistes audio de sortie, mode « offset », calibrations) : piste non préparée → son décalage conteneur ;
+    piste absente de la sortie → son décalage. Hors audio, projetée sur la piste."""
+    mapped_tracks = resolve_mapped_tracks(config)
+    mapped = next((item for item in mapped_tracks if item.track is track), None)
+    try:
+        planned = _planned_calibration(config, mapped_tracks, mapped) if mapped is not None else None
+    except RemuxError:
+        planned = None  # miroir ambigu : refusé au lancement, position actuelle = décalage de la piste
+    if planned is None:
+        return SyncCalibration.linear(int(track.time_shift_ms or 0))
+    return planned.for_track(track.track_type)
+
+
 def track_calibration(config, mapped):
     payload = track_sync_payload(config, mapped.track, mapped.source_file_index)
     if not payload:
@@ -166,29 +210,10 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
     mapped_tracks = resolve_mapped_tracks(config)
     for index, mapped in enumerate(mapped_tracks):
         track = mapped.track
-        payload = track_sync_payload(config, track, mapped.source_file_index)
-        # Mode « offset » : décalage constant seulement ; une calibration à coupures ou cadence prime.
-        if sync_rewrite_forced_offset(track) and effective_calibration(payload, track.track_type) is None:
+        planned = _planned_calibration(config, mapped_tracks, mapped)
+        if planned is None:
             continue
-        # Calibration sans effet (décalage nul, ni coupure ni conversion : piste recalée ramenée à
-        # 0 ms) : piste non préparée, ses horodatages d'origine restent (la copie les remettrait à
-        # zéro). Hors audio, une hauteur seule se réduit au décalage.
-        calibration_now = track_calibration(config, mapped) if payload else None
-        calibrated = calibration_now is not None and (
-            effective_calibration(calibration_now, track.track_type) is not None
-            or bool(calibration_now.segments[0].shift_ms)
-        )
-        mirror_offset = 0
-        # Sous-titre à synchro propre (recalé, même à 0 ms) : jamais de miroir.
-        if (track.track_type == "subtitle" and not track.time_shift_ms and not calibrated
-                and config.sync_subtitles == "mirror"
-                and _follows_source_sync(config, track, mapped.source_file_index)):
-            mirror_offset = _mirror_offset(config, mapped_tracks, mapped.source_file_index)
-        if track.track_type not in {"audio", "subtitle"} or not (track.time_shift_ms or calibrated or mirror_offset):
-            continue
-        if track.track_type == "subtitle" and config.sync_subtitles == "none" and not (track.time_shift_ms or calibrated):
-            continue
-        calibration = SyncCalibration.linear(mirror_offset) if mirror_offset else track_calibration(config, mapped)
+        calibration = planned
         if (native and track.track_type == "subtitle"
                 and (track.orig_codec or track.codec).casefold() in _NATIVE_OFFSET_SUBTITLE_CODECS
                 and len(calibration.segments) == 1 and calibration.active_cadence is None):

@@ -232,7 +232,7 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
             MeasuredSync(calibration, "subtitle", measured_track), sync_mode=result.sync_mode,
             sources=result.sources, sync_subtitles=_sync_subtitles(common),
             sync_calibrations=result.sync_calibrations, warn=lambda text: logger.emit("warning", text),
-            mapped=lambda track: track.entry_id in {item[2] for item in result.track_order if len(item) > 2},
+            track_order=result.track_order,
         )
     else:
         result.sync_mode, result.sync_calibrations = apply_donor_calibration(

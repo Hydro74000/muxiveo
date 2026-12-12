@@ -104,20 +104,25 @@ def apply_subtitle_measurement(
     measured: MeasuredSync,
     tracks: Iterable[Any],
     *,
-    inherited: Callable[[Any], Mapping[str, Any] | None] = lambda _track: None,
+    position: Callable[[Any], SyncCalibration] | None = None,
     warn: Callable[[str], None] = lambda _message: None,
     source_name: str = "",
 ) -> list[Any]:
     """Mesure faite sur un sous-titre, appliquée aux sous-titres d'une source donneuse (jobs et Hybrid) :
     synchro propre (``user``) des sous-titres éligibles, quel que soit ``sync_subtitles`` ; sous-titre image :
     mesure constante → décalage conteneur forcé, sinon position conservée (``protected``) et avertissement.
-    Synchros propres ``user`` des pistes voisines jamais écrasées ; la piste désignée reçoit toujours la mesure.
-    ``inherited`` : calibration héritée de la source par une piste (position conservée). Rend les pistes
-    déplacées."""
+    Synchros propres ``user`` des pistes voisines jamais écrasées ; seule une cible désignée (studio) les remplace.
+    ``position`` : position actuelle d'une piste dans la sortie (``output_position`` ; défaut : sa calibration ou
+    son décalage), lue **avant** toute modification. Rend les pistes déplacées."""
     calibration = measured.calibration
     constant = len(calibration.segments) == 1 and calibration.active_cadence is None
     moved: list[Any] = []
     targets = measured.targets
+    tracks = list(tracks)
+    current = position or (lambda track: track_position(track, None))
+    # Positions conservées lues avant toute modification (une piste recalée peut changer le placement d'une autre).
+    kept = {id(track): current(track) for track in tracks
+            if getattr(track, "track_type", "") == "subtitle" and not subtitle_sync_eligible(track)}
     for track in tracks:
         if getattr(track, "track_type", "") != "subtitle":
             continue
@@ -133,21 +138,9 @@ def apply_subtitle_measurement(
             track.sync_rewrite_mode = SYNC_REWRITE_MODE_OFFSET
             moved.append(track)
         else:
-            position = track_position(track, inherited(track))
-            own_track_payload(track, position, SYNC_OWN_PROTECTED)
+            own_track_payload(track, kept[id(track)], SYNC_OWN_PROTECTED)
             warn(PROTECTED_WARNING.format(track=getattr(track, "mkv_tid", "?"), source=source_name))
     return moved
-
-
-def mirror_offset(source_tracks: Iterable[Any], mapped: Callable[[Any], bool]) -> int | None:
-    """Décalage miroir d'une source en mode physique sans calibration de source (règle de la préparation physique) :
-    décalage commun de ses pistes audio **de sortie** (``mapped``) qui la suivent ; aucune : 0 ; ambigu : None."""
-    offsets = {int(other.time_shift_ms or 0) for other in source_tracks
-               if other.track_type == "audio" and mapped(other) and follows_source(other)
-               and other.sync_calibration is None}
-    if len(offsets) > 1:
-        return None
-    return next(iter(offsets), 0)
 
 
 def follows_physical_mirror(track: Any, sync_mode: str, sync_subtitles: str) -> bool:
@@ -156,22 +149,26 @@ def follows_physical_mirror(track: Any, sync_mode: str, sync_subtitles: str) -> 
             and follows_source(track) and not track.time_shift_ms and track.sync_calibration is None)
 
 
-def inherited_position(track: Any, source_tracks: Iterable[Any], *, sync_mode: str, sync_subtitles: str,
-                       source_calibration: Mapping[str, Any] | None,
-                       mapped: Callable[[Any], bool] = lambda other: getattr(other, "enabled", True),
-                       ) -> Mapping[str, Any] | None:
-    """Calibration héritée de sa source par une piste (position à conserver) : celle de la source, sinon, en mode
-    physique, le décalage miroir d'un sous-titre sans décalage propre (décalage commun des pistes audio de sortie,
-    ``mapped``, qui suivent la source : règle de la préparation physique)."""
-    if not inherits_source_sync(track, sync_subtitles):
-        return None
-    if source_calibration is not None:
-        return source_calibration
-    if follows_physical_mirror(track, sync_mode, sync_subtitles):
-        offset = mirror_offset(source_tracks, mapped)
-        if offset:
-            return SyncCalibration.linear(offset).to_dict()
-    return None
+def position_config(config: Any) -> Any:
+    """Plan dont on lit les positions de sortie : lui-même s'il porte un ordre de pistes, sinon une copie dont les
+    pistes de sortie sont les pistes activées (plans de la matrice Hybrid, jobs avant résolution de l'ordre)."""
+    if config.track_order:
+        return config
+    from dataclasses import replace
+
+    order = [(source.file_index, track.mkv_tid, track.entry_id)
+             for source in config.sources for track in source.tracks if getattr(track, "enabled", True)]
+    return replace(config, track_order=order)
+
+
+def output_position(config: Any, track: Any, source_index: int) -> SyncCalibration:
+    """Position actuelle d'une piste dans la sortie, décidée par la route elle-même : préparation physique (miroir
+    des pistes audio de sortie, mode « offset », calibrations), sinon règle de ``track_sync_payload`` (conteneur)."""
+    if getattr(config, "sync_mode", "") == "physical":
+        from core.workflows.physical_sync import physical_output_position
+
+        return physical_output_position(config, track)
+    return effective_track_calibration(config, track, source_index).for_track(track.track_type)
 
 
 def follows_source(track: Any) -> bool:

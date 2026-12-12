@@ -411,3 +411,45 @@ def test_review_range_across_an_added_silence_stays_split(panel, tmp_path):
     editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
     editor._on_auto_sync_review(SyncCalibration.linear(0), ((9_000.0, 11_000.0),))
     assert editor.review_ranges_ms == ((9_000.0, 10_000.0), (15_000.0, 16_000.0))
+
+
+# ── Relecture 3 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_unmapped_audio_never_places_the_mirrored_bitmap(tmp_path):
+    """Physique, miroir, audio du donneur à +300 ms absent de la sortie : le PGS sort à 0 ; une mesure SRT à coupes
+    le protège à 0 (l'état dérivé ne prend jamais le décalage d'une piste absente)."""
+    from core.workflows.physical_sync import preparation_commands
+
+    config = _config(tmp_path, mode="physical")
+    audio, srt, pgs = config.sources[1].tracks
+    audio.time_shift_ms = 300
+    config.track_order = [(0, 0), (1, 1), (1, 2)]
+    config.hybrid_sync = None
+
+    def pgs_offset() -> int:
+        kept: dict = {}
+        preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
+        return kept.get((1, pgs.entry_id), 0)
+
+    assert pgs_offset() == 0
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -1_600)))
+    store_plan_measurement(config, 1, MeasuredSync(cuts, "subtitle", srt))
+    assert pgs.sync_own == "protected" and SyncCalibration.from_dict(pgs.sync_calibration) == SyncCalibration.linear(0)
+    assert pgs_offset() == 0 and _donor_position(config, 0) == SyncCalibration.linear(300)
+
+
+def test_master_without_audio_defaults_to_an_eligible_reference(panel, tmp_path):
+    config = _config(tmp_path)
+    master = config.sources[0].tracks
+    master[:] = [TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src0", orig_codec="hdmv_pgs_subtitle"),
+                 master[1]]
+    config.track_order = [(0, 2), (0, 1), (1, 0), (1, 1)]
+    panel.jobs[0] = (config, None)
+    panel.matrix_episodes = [MatrixEpisode()]
+    panel.table.setRowCount(1)
+    panel.table.setItem(0, 3, QTableWidgetItem("Prêt"))
+    panel.table.selectRow(0)
+    panel._sync_job_key = None
+    panel.select_waveform()
+    assert panel.sync_reference.currentData() is master[1]

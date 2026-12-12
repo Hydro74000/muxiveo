@@ -45,6 +45,7 @@ from core.workflows.sync_calibration import SyncCalibration, compose_calibration
 from core.workflows.sync_ownership import (
     MeasuredSync,
     effective_track_calibration,
+    first_eligible_subtitle,
     inherits_source_sync,
     is_linear,
     shifted,
@@ -2463,6 +2464,8 @@ class HybridStudio(QWidget):
             references = [t for t in config.sources[0].tracks if t.is_audio or t.is_subtitle]
             reference = next((t for t in references if t.is_audio and t.enabled), None)
             reference = reference or next((t for t in references if t.is_audio), None)
+            # Master sans audio : premier sous-titre éligible (jamais un sous-titre image par défaut).
+            reference = reference or first_eligible_subtitle(references)
             for track in references:
                 self.sync_reference.addItem(self._sync_track_label(track), track)
                 if track is reference:

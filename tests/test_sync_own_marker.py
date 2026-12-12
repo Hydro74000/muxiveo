@@ -64,7 +64,7 @@ def test_subtitle_measurement_moves_text_subtitles_only_and_protects_bitmaps():
     tracks = _donor(mirror_shift=250)
     warnings: list[str] = []
     moved = apply_subtitle_measurement(MeasuredSync(CUTS, "subtitle", tracks[1]), tracks, warn=warnings.append,
-                                       inherited=lambda track: SyncCalibration.linear(250).to_dict(),
+                                       position=lambda track: SyncCalibration.linear(250),
                                        source_name="donor.mkv")
     audio, srt, pgs, ass = tracks
     assert moved == [srt, ass]
@@ -338,8 +338,9 @@ def _resolve(tmp_path, tracks, spec, *, sync_mode="container", sync_subtitles="m
     return applied, job
 
 
-def test_automatic_target_never_overwrites_a_user_sync(tmp_path):
-    """`--auto-sync` / bloc `sync` sans piste : la cible choisie automatiquement garde sa synchro `user`."""
+def test_job_target_never_overwrites_a_user_sync(tmp_path):
+    """Bloc `sync` d'un job, piste automatique ou sélecteur explicite : la cible garde sa synchro `user` (seule la
+    cible du Synchro Studio est désignée)."""
     tracks = _donor()
     tracks[1].sync_own, tracks[1].sync_calibration, tracks[1].time_shift_ms = (
         "user", SyncCalibration.linear(765).to_dict(), 765)
@@ -347,10 +348,10 @@ def test_automatic_target_never_overwrites_a_user_sync(tmp_path):
                              measured=SyncCalibration.linear(300))
     assert applied[0].measured_track is tracks[1] and not applied[0].designated
     assert tracks[1].time_shift_ms == 765 and tracks[3].time_shift_ms == 300
-    # Piste choisie par le job : désignée, recalée.
-    _resolve(tmp_path, tracks, {"reference": 0, "type": "subtitle", "track": "s:0"},
-             measured=SyncCalibration.linear(300))
-    assert tracks[1].time_shift_ms == 300
+    applied, _job = _resolve(tmp_path, tracks, {"reference": 0, "type": "subtitle", "track": "s:0"},
+                             measured=SyncCalibration.linear(300))
+    assert applied[0].measured_track is tracks[1] and not applied[0].designated
+    assert tracks[1].time_shift_ms == 765 and tracks[1].sync_own == "user"
 
 
 def test_audio_measurement_reaches_apply_with_its_nature(tmp_path):
@@ -528,9 +529,39 @@ def test_hybrid_pair_without_profile_builds_without_measuring(tmp_path, monkeypa
     assert donor[0].time_shift_ms == 700 and donor[0].sync_own == "user"
 
 
-def test_mapped_tracks_decide_the_physical_mirror_of_a_protected_bitmap(tmp_path):
+# ── Relecture 3 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("case", "expected"), [("source_zero", 300), ("forced_offset", 0), ("audio_unmapped", 0)])
+def test_protected_bitmap_keeps_the_position_the_preparation_gives(tmp_path, case, expected):
+    """Physique, miroir, audio du donneur à +300 ms : la position conservée d'un PGS protégé est celle que la
+    préparation physique lui donne (calibration de source explicite à 0 → miroir ; mode « offset » → aucun miroir ;
+    audio absent de la sortie → aucun miroir), jamais une règle réimplémentée."""
+    from core.workflows.physical_sync import preparation_commands
+
     tracks = _donor(mirror_shift=300)
-    apply_measured_sync(MeasuredSync(CUTS, "subtitle", tracks[1]), sync_mode="physical",
-                        sources=_sources(tmp_path, tracks), sync_subtitles="mirror",
-                        mapped=lambda track: track.track_type != "audio")
-    assert SyncCalibration.from_dict(tracks[2].sync_calibration) == SyncCalibration.linear(0)
+    sources = _sources(tmp_path, tracks)
+    order = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2)]
+    calibrations: dict = {}
+    if case == "source_zero":
+        calibrations = {"1": SyncCalibration.linear(0).to_dict()}
+    elif case == "forced_offset":
+        tracks[2].sync_rewrite_mode = "offset"
+    else:
+        order = [(0, 0), (0, 1), (1, 1), (1, 2)]
+    config = RemuxConfig(sources, tmp_path / "out.mkv", order, sync_mode="physical", sync_subtitles="mirror",
+                         sync_calibrations=calibrations)
+
+    def pgs_offset() -> int:
+        kept: dict = {}
+        preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
+        return kept.get((1, tracks[2].entry_id), 0)
+
+    assert pgs_offset() == expected
+    _mode, config.sync_calibrations = apply_measured_sync(
+        MeasuredSync(CUTS, "subtitle", tracks[1]), sync_mode="physical", sources=sources, sync_subtitles="mirror",
+        sync_calibrations=calibrations, track_order=lambda: order)
+    pgs = tracks[2]
+    assert pgs.sync_own == "protected" and SyncCalibration.from_dict(pgs.sync_calibration) == SyncCalibration.linear(
+        expected)
+    assert pgs_offset() == expected and tracks[0].time_shift_ms == 300

@@ -425,8 +425,8 @@ Une synchro mesurée sur un **sous-titre** (`--auto-sync`, `sources[i].sync` ave
 la source : sous-titres texte recalés (synchro propre `user`, quel que soit
 `sync_subtitles`) ; sous-titre image décalé dans le conteneur si la mesure est
 constante, sinon laissé à sa position (`protected`, avertissement) ; l'audio de la
-source ne bouge pas. Une synchro `user` existante est conservée, sauf sur la piste
-choisie explicitement comme cible (`sources[i].sync.track`, Synchro Studio).
+source ne bouge pas. Une synchro `user` existante est conservée (aussi sur la piste
+désignée par `sources[i].sync.track`) ; seule la cible du Synchro Studio la remplace.
 Choix automatiques des pistes mesurées : sous-titres texte seulement ; un
 sous-titre image choisi explicitement pour une mesure est refusé (« sous-titre
 bitmap non pris en charge par la synchro automatique »).

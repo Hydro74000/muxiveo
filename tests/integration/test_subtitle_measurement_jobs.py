@@ -135,18 +135,22 @@ def _pgs_shown(path: Path, times_ms: tuple[int, ...]) -> list[bool]:
 
 
 def _audio_starts(path: Path) -> list[float]:
-    """Premier horodatage de chaque piste audio de la sortie (s)."""
+    """Attaque du signal de chaque piste audio de la sortie (s), sur la chronologie de lecture (départ tardif et
+    silence inséré par la préparation physique compris) : premier échantillon audible, pas premier horodatage."""
+    from array import array
+
     probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
                                       check=True, capture_output=True, text=True).stdout)
+    count = sum(stream.get("codec_type") == "audio" for stream in probe["streams"])
     starts = []
-    for stream in probe["streams"]:
-        if stream.get("codec_type") != "audio":
-            continue
-        packets = json.loads(subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", str(stream["index"]), "-read_intervals", "%+#1",
-             "-show_entries", "packet=pts_time", "-of", "json", str(path)],
-            check=True, capture_output=True, text=True).stdout)["packets"]
-        starts.append(round(float(packets[0]["pts_time"]), 3))
+    for index in range(count):
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", f"0:a:{index}",
+                              "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+                             check=True, capture_output=True).stdout
+        samples = array("h")
+        samples.frombytes(raw)
+        first = next(position for position, value in enumerate(samples) if abs(value) > 1000)
+        starts.append(round(first / 8000, 2))
     return starts
 
 
