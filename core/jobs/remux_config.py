@@ -41,7 +41,7 @@ from core.profiles.selectors import (
 from core.jobs.chapters import chapter_entries
 from core.jobs.constants import EXIT_ARGS, EXIT_VALIDATION
 from core.jobs.contract import validate_job_contract
-from core.jobs.errors import JobError
+from core.jobs.errors import ContainerCutsError, JobError
 from core.json_documents import path_kind
 from core.jobs.inspection import inspect_sources
 from core.jobs.json_io import deep_merge
@@ -459,7 +459,7 @@ def apply_donor_calibration(
         calibrations[key] = calibration.to_dict()
         return "physical", calibrations
     if len(calibration.segments) != 1:
-        raise JobError("Le mode container ne prend pas en charge les coupures multi-segments (utilisez --sync-mode physical).", EXIT_ARGS)
+        raise ContainerCutsError()
     calibrations.pop(key, None)
     if len(sources) > source_index:
         for track in sources[source_index].tracks:

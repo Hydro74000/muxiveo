@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from core.jobs.constants import EXIT_ARGS, EXIT_VALIDATION
-from core.jobs.errors import JobError
+from core.jobs.errors import ContainerCutsError, JobError
 from core.service.errors import ApiError, ErrorCode
 from core.workflows.audio_sync import AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
@@ -362,17 +362,33 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
     """Ordre de résolution : chaque synchro après celle de sa piste de référence (synchro propre), sinon de la
     synchro de source qui la déplace ; boucle refusée. Effets indirects (miroir de la préparation physique) :
     point fixe de ``resolve_syncs``."""
-    track_nodes = {id(node.track): key for key, node in nodes.items() if node.track is not None}
-    deps: dict[str, set[str]] = {key: set() for key in nodes}
-    for key, node in nodes.items():
-        dependency = track_nodes.get(id(node.reference_track))
-        source_node = nodes.get(f"s{node.reference_index}")
-        if (dependency is None and source_node is not None
-                and (sources is None
-                     or _moves(source_node, node.reference_track, sources, sync_subtitles, sync_mode))):
-            dependency = f"s{node.reference_index}"
-        if dependency is not None and dependency != key:
-            deps[key].add(dependency)
+    def dependencies(mode: str) -> dict[str, set[str]]:
+        track_nodes = {id(node.track): key for key, node in nodes.items() if node.track is not None}
+        deps: dict[str, set[str]] = {key: set() for key in nodes}
+        for key, node in nodes.items():
+            dependency = track_nodes.get(id(node.reference_track))
+            source_node = nodes.get(f"s{node.reference_index}")
+            if (dependency is None and source_node is not None
+                    and (sources is None
+                         or _moves(source_node, node.reference_track, sources, sync_subtitles, mode))):
+                dependency = f"s{node.reference_index}"
+            if dependency is not None and dependency != key:
+                deps[key].add(dependency)
+        return deps
+
+    try:
+        return _kahn(nodes, dependencies(sync_mode))
+    except JobError:
+        if sync_mode == "physical":
+            raise
+        # Conteneur : une dépendance de source propre à ce mode (piste « offset » recalée par un décalage) peut être
+        # levée par une bascule en physique ; ordre du graphe physique (une vraie boucle y reste refusée), positions
+        # vérifiées par le point fixe de `resolve_syncs`.
+        return _kahn(nodes, dependencies("physical"))
+
+
+def _kahn(nodes: Mapping[str, _SyncNode], deps: Mapping[str, set[str]]) -> list[str]:
+    """Ordre topologique : synchros sans dépendance d'abord, coupures fournies en dernier ; boucle refusée."""
     ordered: list[str] = []
     # Synchros sans dépendance d'abord (ordre historique : une cadence qui impose le physique passe tôt), coupures
     # fournies en dernier.
@@ -527,8 +543,8 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
             try:
                 position = resolve(nodes[key], key, lambda level, message, log=log: log.append((level, message)),
                                    hints.get(key))
-            except JobError as exc:
-                if job.get("sync_mode") == "physical" or not _container_cuts(nodes[key]):
+            except ContainerCutsError as exc:
+                if job.get("sync_mode") == "physical":
                     raise
                 # Coupes refusées en conteneur : refus différé à la fin de la passe (une synchro suivante peut encore
                 # imposer le physique, la résolution reprend alors en physique ; la cadence composée de la source

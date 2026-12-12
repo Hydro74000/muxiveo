@@ -1318,3 +1318,62 @@ def test_provided_cadence_cancelled_by_its_reference_keeps_container_mode(tmp_pa
                               config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
                               apply=_job_apply(job, sources))
     assert job["sync_mode"] == "container"
+
+
+# ── Relecture 17 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_cuts_left_after_a_cancelled_cadence_wait_for_a_later_physical_switch(tmp_path):
+    """Conteneur : donneur 1 = coupes + cadence inverse de celle du master (composée : coupes seules) ; donneur 2
+    calé sur lui avec une cadence : le physique est imposé ensuite, les coupes sont acceptées."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+    from core.workflows.cadence import detect_cadence_from_metadata
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    _third_source(tmp_path, sources, 2)
+    master_audio = sources[0].tracks[0]
+    forward = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    backward = detect_cadence_from_metadata("25/1", "24000/1001")
+    master_audio.sync_own, master_audio.sync_calibration = "user", forward.to_dict()
+    cuts_back = replace(SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 500))), cadence_mismatch=backward)
+    specs = {1: {"reference": 0, "calibration": cuts_back.to_dict()},
+             2: {"reference": 1, "calibration": forward.to_dict()}}
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    source_sync.resolve_syncs(job, sources, specs, [], config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None), apply=_job_apply(job, sources))
+    assert job["sync_mode"] == "physical" and set(job["sync_calibrations"]) == {"1", "2"}
+
+
+def test_container_start_never_reports_a_loop_a_physical_switch_lifts(tmp_path, monkeypatch):
+    """Cas « offset » de la relecture 15 démarré en conteneur avec une cadence indépendante : aucune boucle, positions
+    physiques finales (SRT +300 ms, audio donneur +400 ms, audio master +450 ms)."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from core.workflows.sync_ownership import output_position, position_config
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio, master_srt = sources[0].tracks
+    master_srt.sync_rewrite_mode, master_srt.time_shift_ms = "offset", 300
+    _third_source(tmp_path, sources, 2)
+    cadence = replace(SyncCalibration.linear(0), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    specs = {1: {"reference": 0, "reference_track": 1, "offset_ms": 100}, 0: {"reference": 1, "offset_ms": 50},
+             2: {"reference": 0, "calibration": cadence.to_dict()}}
+    job: dict = {"sync_mode": "container", "sync_subtitles": "mirror"}
+    source_sync.resolve_syncs(job, sources, specs, [], config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None), apply=_job_apply(job, sources))
+    assert job["sync_mode"] == "physical"
+    config = position_config(RemuxConfig(sources, tmp_path / "o.mkv", [], sync_mode="physical",
+                                         sync_subtitles="mirror", sync_calibrations=job["sync_calibrations"]))
+
+    def at(track, index):
+        return round(output_position(config, track, index).segments[0].shift_ms)
+
+    assert at(master_srt, 0) == 300 and at(tracks[0], 1) == 400 and at(master_audio, 0) == 450

@@ -57,6 +57,14 @@ class JobError(ApiError, RuntimeError):
         self.exit_code = exit_code
 
 
+class ContainerCutsError(JobError):
+    """Calibration à coupures refusée en mode conteneur (une synchro suivante peut encore imposer le physique)."""
+
+    def __init__(self) -> None:
+        super().__init__("Le mode container ne prend pas en charge les coupures multi-segments "
+                         "(utilisez --sync-mode physical).", EXIT_ARGS)
+
+
 class ContractError(JobError):
     """Document JSON non conforme au contrat (une ligne par écart dans le message)."""
 

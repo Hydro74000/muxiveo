@@ -104,10 +104,11 @@ def test_source_linked_to_a_track_with_its_own_sync_follows_it():
     logger = SimpleNamespace(emit=lambda *a, **k: None)
     resolve_syncs(job, sources, specs, track_pairs, config=None, options=None, logger=logger, apply=apply)
     assert sources[1].tracks[0].time_shift_ms == 1000 and sources[2].tracks[0].time_shift_ms == 1200
-    # Boucle entre une piste et une source : refusée.
+    # Boucle entre une piste et une source : refusée (synchro de la piste écrite par le même job, pas `user` reçue).
     loop_pairs = [({"sync": {"reference": 2}}, sources[1].tracks[0])]
     with pytest.raises(JobError, match="boucle"):
-        resolve_syncs(job, sources, specs, loop_pairs, config=None, options=None, logger=logger, apply=apply)
+        resolve_syncs(job, sources, specs, loop_pairs, config=None, options=None, logger=logger, apply=apply,
+                      user_synced=set())
 
 
 # --- Groupe 3 : états terminaux, codes d'erreur ---------------------------------------------------
