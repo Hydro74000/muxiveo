@@ -453,3 +453,46 @@ def test_master_without_audio_defaults_to_an_eligible_reference(panel, tmp_path)
     panel._sync_job_key = None
     panel.select_waveform()
     assert panel.sync_reference.currentData() is master[1]
+
+
+def test_measurement_on_one_donor_never_moves_another_donor(tmp_path):
+    """Physique, miroir : donneur B à calibration de source 0 ms, audio de sortie à +300 ms (miroir du PGS) ; une
+    mesure SRT à coupes sur le donneur A laisse toutes les pistes de B à leur position de sortie."""
+    from core.workflows.hybrid_matrix import _output_positions
+    from core.workflows.physical_sync import preparation_commands
+
+    config = _config(tmp_path, mode="physical")
+    donor_b = [TrackEntry(0, "audio", "EAC3", "5.1", "spa", "VE", file_id="src2", time_shift_ms=300),
+               TrackEntry(1, "subtitle", "PGS", "", "spa", "Image", file_id="src2", orig_codec="hdmv_pgs_subtitle")]
+    config.sources.append(SourceInput(tmp_path / "donor_b.mkv", 2, donor_b))
+    config.track_order = [*config.track_order, (2, 0), (2, 1)]
+    config.sync_calibrations = {"2": SyncCalibration.linear(0).to_dict()}
+    config.hybrid_sync = None
+
+    def offsets() -> dict:
+        kept: dict = {}
+        preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
+        return kept
+
+    before, positions = offsets(), _output_positions(config)
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -1_600)))
+    store_plan_measurement(config, 1, MeasuredSync(cuts, "subtitle", config.sources[1].tracks[1]))
+    after = _output_positions(config)
+    assert all(after[key] == positions[key] for key in positions if key[0] == 2)
+    assert offsets().get((2, donor_b[1].entry_id)) == before.get((2, donor_b[1].entry_id))
+
+
+def test_container_copy_of_a_mapped_track_counts_as_mapped(tmp_path):
+    """Conteneur : seul flux donneur de sortie = SRT `user` à +100 ms (copié par le muxage), audio à +300 ms
+    absent de la sortie : l'état dérivé ne prend jamais la calibration de source de l'audio omis."""
+    from core.workflows.hybrid_matrix import _derive_plan_sync
+
+    config = _config(tmp_path)
+    audio, srt, _pgs = config.sources[1].tracks
+    audio.time_shift_ms = 300
+    srt.sync_own, srt.sync_calibration, srt.time_shift_ms = "user", SyncCalibration.linear(100).to_dict(), 0
+    config.track_order = [(0, 0, config.sources[0].tracks[0].entry_id), (1, 1, srt.entry_id)]
+    config.hybrid_sync = None
+    plan = _derive_plan_sync(config)
+    assert 1 not in plan.sources
+    assert plan.tracks[(1, audio.entry_id)][0] == SyncCalibration.linear(300)

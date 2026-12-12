@@ -565,3 +565,32 @@ def test_protected_bitmap_keeps_the_position_the_preparation_gives(tmp_path, cas
     assert pgs.sync_own == "protected" and SyncCalibration.from_dict(pgs.sync_calibration) == SyncCalibration.linear(
         expected)
     assert pgs_offset() == expected and tracks[0].time_shift_ms == 300
+
+
+def test_track_level_measurement_never_replaces_a_user_sync(tmp_path):
+    """`tracks[].sync` mesuré sur une piste à synchro `user` : conservée, aucune mesure ; calibration fournie :
+    appliquée."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    tracks[1].sync_own, tracks[1].sync_calibration, tracks[1].time_shift_ms = (
+        "user", SyncCalibration.linear(765).to_dict(), 765)
+    sources = _sources(tmp_path, tracks)
+    lines: list = []
+    original = source_sync.measure_pair
+    source_sync.measure_pair = lambda *a, **k: pytest.fail("aucune mesure attendue")
+    try:
+        source_sync.resolve_syncs({"sync_subtitles": "mirror"}, sources, {},
+                                  [({"sync": {"reference": 0, "type": "subtitle"}}, tracks[1])], config=None,
+                                  options=None, logger=SimpleNamespace(emit=lambda *a, **k: lines.append(a)),
+                                  apply=lambda *_a: None)
+    finally:
+        source_sync.measure_pair = original
+    assert tracks[1].time_shift_ms == 765 and tracks[1].sync_own == "user"
+    assert any(level == "warning" and "conservée" in message for level, message in lines)
+    source_sync.resolve_syncs({"sync_subtitles": "mirror"}, sources, {},
+                              [({"sync": {"reference": 0, "offset_ms": 300}}, tracks[1])], config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None), apply=lambda *_a: None)
+    assert tracks[1].time_shift_ms == 300

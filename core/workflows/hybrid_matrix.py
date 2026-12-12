@@ -862,7 +862,36 @@ def _sync_fingerprint(config: RemuxConfig) -> tuple:
                    track.sync_own) for index, source in enumerate(config.sources) for track in source.tracks))
 
 
+def _output_positions(config: RemuxConfig) -> dict[tuple[int, str], dict[str, Any]]:
+    """Position de sortie de chaque piste audio et sous-titre du plan, lue par la route elle-même
+    (``output_position``)."""
+    current = position_config(config)
+    return {(index, track.entry_id): output_position(current, track, index).to_dict()
+            for index, source in enumerate(config.sources) for track in source.tracks
+            if track.track_type in {"audio", "subtitle"}}
+
+
 def _derive_plan_sync(config: RemuxConfig) -> HybridPlanSync:
+    """État lu dans un plan qui n'en porte pas (``_derive_plan_sync_rules``), vérifié par sa projection : toute
+    piste que la projection placerait ailleurs (miroir physique alimenté par une piste devenue héritière, autre
+    donneur, piste absente…) devient synchro propre à sa position actuelle, jusqu'à ce que la projection ne
+    déplace plus rien."""
+    plan = _derive_plan_sync_rules(config)
+    before = _output_positions(config)
+    for _ in range(len(before) + 1):
+        trial = copy.deepcopy(replace(config, hybrid_sync=None))
+        project_plan_sync(trial, plan)
+        after = _output_positions(trial)
+        changed = [key for key, position in before.items()
+                   if after.get(key) != position and key not in plan.tracks]
+        if not changed:
+            break
+        for key in changed:
+            plan.tracks[key] = (SyncCalibration.from_dict(before[key]), SYNC_OWN_USER)
+    return plan
+
+
+def _derive_plan_sync_rules(config: RemuxConfig) -> HybridPlanSync:
     """État lu dans un plan qui n'en porte pas (préparation, plan modifié hors de cet état) : calibration de chaque
     source (la sienne si le plan en porte une ; sinon décalage le plus courant de ses pistes héritières qui le
     portent, activées d'abord ; en physique, celui de l'audio, que suivent les sous-titres en miroir) ; synchros
@@ -924,11 +953,12 @@ def _mapped_tracks(config: RemuxConfig) -> Callable[[TrackEntry], bool]:
         from core.workflows.remux_models import RemuxError
 
         try:
-            mapped = {id(item.track) for item in resolve_mapped_tracks(config)}
+            # Identifiants de ligne : le muxage conteneur rend une copie des pistes qu'il décale.
+            mapped = {item.track.entry_id for item in resolve_mapped_tracks(config)}
         except RemuxError:
             mapped = None
         if mapped is not None:
-            return lambda track: id(track) in mapped
+            return lambda track: track.entry_id in mapped
     return lambda track: bool(track.enabled)
 
 

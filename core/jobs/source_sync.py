@@ -25,7 +25,13 @@ from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accep
 from core.workflows.remux_models import SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations, projected_calibration
 from core.workflows.sync_links import SyncLink, SyncLoopError, dependency_order, is_negligible, measure_track
-from core.workflows.sync_ownership import MeasuredSync, ensure_measurable, first_eligible_subtitle, own_track_payload
+from core.workflows.sync_ownership import (
+    SYNC_OWN_USER,
+    MeasuredSync,
+    ensure_measurable,
+    first_eligible_subtitle,
+    own_track_payload,
+)
 
 SYNC_MODES = ("auto", "quick", "deep")
 SYNC_KINDS = ("auto", "audio", "subtitle")
@@ -328,6 +334,13 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                 target_track = measure_track(target_track, node.reference_track, target.tracks)
         else:
             target_track = node.track
+        if node.track is not None and node.track.sync_own == SYNC_OWN_USER and not _gives_calibration(node.spec):
+            # Synchro `user` jamais remplacée par une mesure de job (seule la cible du Synchro Studio la remplace) :
+            # aucune mesure lancée. Une calibration fournie par le job s'applique.
+            logger.emit("warning", f"{node.context} : piste #{node.track.mkv_tid} de {target.path.name} à synchro "
+                                   f"propre réglée par l'utilisateur ({node.track.time_shift_ms:+d} ms), conservée ; "
+                                   "aucune mesure.")
+            continue
         relative, measured = _relative(node.spec, reference, node.reference_track, target, target_track,
                                        config=config, options=options, logger=logger, cancel_event=cancel_event)
         if relative is None:
