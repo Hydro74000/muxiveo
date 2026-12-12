@@ -891,3 +891,61 @@ def test_negligible_threshold_applies_to_the_measured_gap(tmp_path, monkeypatch)
     source_sync.resolve_syncs(job, sources, {1: {"reference": 0, "type": "subtitle"}}, [], config=None,
                               options=None, logger=SimpleNamespace(emit=lambda *a, **k: None), apply=apply)
     assert tracks[1].time_shift_ms == 4
+
+
+# ── Relecture 10 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_source_sync_never_depends_on_a_user_reference_it_keeps(tmp_path):
+    """SRT du master calé sur le SRT donneur déjà `user` ; mesure de source du donneur calée sur le SRT du master :
+    la mesure garde le SRT protégé en place, aucune boucle."""
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    tracks[1].sync_own, tracks[1].sync_calibration, tracks[1].time_shift_ms = (
+        "user", SyncCalibration.linear(200).to_dict(), 200)
+    nodes = source_sync._sync_nodes(
+        sources, {1: {"reference": 0, "type": "subtitle"}},
+        [({"sync": {"reference": 1, "reference_track": 1, "type": "subtitle"}}, sources[0].tracks[1])])
+    assert source_sync.sync_order(nodes, sources) == ["t0", "s1"]
+
+
+def test_mirror_dependency_ignores_audio_outside_the_output(tmp_path):
+    """Physique, miroir : SRT donneur calé sur le SRT du master, audio du master (hors sortie) calé sur le SRT
+    donneur : seul un audio muxé alimente le miroir, aucune boucle."""
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio = sources[0].tracks[0]
+    nodes = source_sync._sync_nodes(
+        sources, {1: {"reference": 0, "type": "subtitle"}},
+        [({"sync": {"reference": 1, "type": "subtitle"}}, master_audio)])
+    with pytest.raises(JobError):
+        source_sync.sync_order(nodes, sources, mirror=True)
+    assert source_sync.sync_order(nodes, sources, mirror=True,
+                                  in_output=lambda track: track is not master_audio) == ["s1", "t0"]
+    in_output = source_sync._output_tracks(
+        {"sync_mode": "physical"}, sources,
+        lambda: [(0, 1, sources[0].tracks[1].entry_id), (1, 1, tracks[1].entry_id)])
+    assert not in_output(master_audio) and in_output(tracks[1])
+
+
+def test_provided_small_offset_composed_with_the_reference(tmp_path):
+    """Calibration fournie : référence à +300 ms, `offset_ms: 4` → donneur à +304 ms (seuil sur la position)."""
+    from types import SimpleNamespace
+
+    from core.jobs import source_sync
+
+    tracks = _donor()
+    sources = _sources(tmp_path, tracks)
+    master_audio = sources[0].tracks[0]
+    master_audio.sync_own, master_audio.sync_calibration, master_audio.time_shift_ms = (
+        "user", SyncCalibration.linear(300).to_dict(), 300)
+    applied: list = []
+    source_sync.resolve_syncs({"sync_mode": "container", "sync_subtitles": "mirror"}, sources,
+                              {1: {"reference": 0, "offset_ms": 4}}, [], config=None, options=None,
+                              logger=SimpleNamespace(emit=lambda *a, **k: None),
+                              apply=lambda calibration, index: applied.append(calibration))
+    assert [round(c.segments[0].shift_ms) for c in applied] == [304]

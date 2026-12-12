@@ -686,3 +686,25 @@ def test_row_summary_of_a_mixed_donor_never_shows_a_stale_measurement(panel, tmp
     panel._show_row_sync(0, config, SyncCalibration.linear(300))
     item = panel.table.item(0, 3)
     assert item.text().startswith("+0.0 ms") and "+700.0 ms" in item.toolTip()
+
+
+# ── Relecture 10 ────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_row_summary_drops_the_cadence_of_a_stale_measurement(panel, tmp_path):
+    """Mesure initiale avec cadence, SRT réédité sans cadence (seule piste qui la portait) : plus d'alerte."""
+    from dataclasses import replace
+
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from core.workflows.hybrid_matrix import store_plan_track_calibration
+
+    config = _config(tmp_path)
+    store_plan_track_calibration(config, 1, config.sources[1].tracks[1], SyncCalibration.linear(700))
+    primary = replace(SyncCalibration.linear(300),
+                      cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    panel.table.setRowCount(1)
+    panel.table.setItem(0, 3, QTableWidgetItem(""))
+    panel._show_row_sync(0, config, primary)
+    item = panel.table.item(0, 3)
+    assert not item.text().startswith("⚠️")
+    assert primary.cadence_mismatch.description not in item.toolTip()

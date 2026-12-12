@@ -2325,8 +2325,6 @@ class HybridStudio(QWidget):
                   else [f"D{index}" for index in range(1, len(config.sources))])
         entries: list[tuple[str, str, SyncCalibration]] = []
         from_source = 0
-        cadences: list[Any] = ([primary.cadence_mismatch] if primary is not None
-                               and active_cadence(primary.cadence_mismatch) is not None else [])
         for index, (label, source) in enumerate(zip(labels, config.sources[1:]), 1):
             synced = [t for t in source.tracks if t.enabled and (t.is_audio or t.is_subtitle)]
             heirs = [t for t in synced if (index, t.entry_id) not in own_keys]
@@ -2343,8 +2341,6 @@ class HybridStudio(QWidget):
                     continue
                 calibration = SyncCalibration.linear(next((shift for shift in shifts if shift), 0))
                 from_source += 1
-            if active_cadence(calibration.cadence_mismatch) is not None and calibration.cadence_mismatch not in cadences:
-                cadences.append(calibration.cadence_mismatch)
             entries.append((label, source.path.name, calibration))
         from core.workflows.sync_links import same_applied_sync
 
@@ -2355,6 +2351,11 @@ class HybridStudio(QWidget):
             entries = [("", "", primary)]
         if not entries:
             entries = [("", "", primary or SyncCalibration.linear(0))]
+        # Cadences des positions affichées seules (une mesure écartée du résumé n'en signale plus).
+        cadences: list[Any] = []
+        for _label, _name, calibration in entries:
+            if active_cadence(calibration.cadence_mismatch) is not None and calibration.cadence_mismatch not in cadences:
+                cadences.append(calibration.cadence_mismatch)
 
         text = (summary(entries[0][2]) if len(entries) == 1
                 else "  |  ".join(f"{label} : {summary(calibration)}" for label, _name, calibration in entries))

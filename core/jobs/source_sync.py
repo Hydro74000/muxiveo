@@ -31,6 +31,7 @@ from core.workflows.sync_ownership import (
     ensure_measurable,
     first_eligible_subtitle,
     follows_physical_mirror,
+    inherits_source_sync,
     own_track_payload,
 )
 
@@ -239,6 +240,23 @@ def _track_position(track: TrackEntry, source_index: int, job: Mapping[str, Any]
     return output_position(config, track, source_index)
 
 
+def _output_tracks(job: dict[str, Any], sources: list[SourceInput],
+                   track_order: Callable[[], Sequence[Any]] | None) -> Callable[[TrackEntry], bool]:
+    """Pistes de la sortie du job (``track_order``, défaut : pistes activées), seules à alimenter le miroir."""
+    from core.workflows.remux_mapping import resolve_mapped_tracks
+    from core.workflows.remux_models import RemuxError
+    from core.workflows.sync_ownership import position_config
+
+    config = position_config(RemuxConfig(
+        sources, Path("position.mkv"), list(track_order() if track_order is not None else []),
+        sync_mode=job.get("sync_mode", "container"), sync_subtitles=job.get("sync_subtitles", "mirror")))
+    try:
+        mapped = {id(item.track) for item in resolve_mapped_tracks(config)}
+    except RemuxError:  # sélection invalide : refusée plus loin, toutes les pistes comptent ici
+        return lambda _track: True
+    return lambda track: id(track) in mapped
+
+
 @dataclass
 class _SyncNode:
     """Synchro à résoudre : une source entière (``sources[i].sync``) ou une piste seule (``tracks[i].sync``)."""
@@ -321,30 +339,33 @@ def _target_track(node: _SyncNode, sources: list[SourceInput]) -> TrackEntry:
     return target_track
 
 
-def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput]) -> bool:
+def _moves(node: _SyncNode, track: TrackEntry, sources: list[SourceInput], sync_subtitles: str = "mirror") -> bool:
     """La synchro ``node`` peut-elle déplacer ``track`` ? Piste seule : elle-même ; mesure faite sur un sous-titre :
-    les sous-titres de sa source seuls (l'audio reste en place) ; sinon toute sa source."""
+    les sous-titres de sa source seuls (l'audio reste en place), jamais une synchro `user` ; sinon les pistes
+    héritières de sa source (synchros propres jamais déplacées)."""
     if node.track is not None:
         return node.track is track
     if not any(item is track for item in sources[node.target_index].tracks):
         return False
-    on_subtitle = not _gives_calibration(node.spec) and _target_track(node, sources).is_subtitle
-    return track.is_subtitle or not on_subtitle
+    if not _gives_calibration(node.spec) and _target_track(node, sources).is_subtitle:
+        return track.is_subtitle and track.sync_own != SYNC_OWN_USER
+    return inherits_source_sync(track, sync_subtitles)
 
 
 def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None = None,
-               mirror: bool = False) -> list[str]:
+               mirror: bool = False, *, sync_subtitles: str = "mirror",
+               in_output: Callable[[TrackEntry], bool] | None = None) -> list[str]:
     """Ordre de résolution : chaque synchro après celle de sa piste de référence (synchro propre), sinon de la
-    source de référence ; boucle refusée. ``mirror`` (physique, sous-titres en miroir) : une synchro calée sur un
-    sous-titre vient aussi après les synchros de piste des audios de sa source (ils placent le miroir de la
-    référence)."""
+    synchro de source qui la déplace ; boucle refusée. ``mirror`` (physique, sous-titres en miroir) : une synchro
+    calée sur un sous-titre vient aussi après les synchros de piste des audios **de sortie** de sa source
+    (``in_output``, défaut : toutes ; ils placent le miroir de la référence)."""
     track_nodes = {id(node.track): key for key, node in nodes.items() if node.track is not None}
     links: dict[str, SyncLink] = {}
     for key, node in nodes.items():
         dependency = track_nodes.get(id(node.reference_track))
         source_node = nodes.get(f"s{node.reference_index}")
         if (dependency is None and source_node is not None
-                and (sources is None or _moves(source_node, node.reference_track, sources))):
+                and (sources is None or _moves(source_node, node.reference_track, sources, sync_subtitles))):
             dependency = f"s{node.reference_index}"
         if dependency is not None and dependency != key:
             links[key] = SyncLink(dependency, "", SyncCalibration.linear(0))
@@ -361,7 +382,8 @@ def sync_order(nodes: Mapping[str, _SyncNode], sources: list[SourceInput] | None
         if (node.reference_track.is_subtitle and id(node.reference_track) not in track_nodes
                 and follows_physical_mirror(node.reference_track, "physical", "mirror")):
             deps[key] |= {other for other, item in nodes.items() if other != key and item.track is not None
-                          and item.track.is_audio and _source_index_of(sources, item.track) == node.reference_index}
+                          and item.track.is_audio and _source_index_of(sources, item.track) == node.reference_index
+                          and (in_output is None or in_output(item.track))}
     ordered: list[str] = []
     remaining = list(order)
     while remaining:
@@ -395,8 +417,10 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
     if user_synced is None:
         user_synced = {id(track) for source in sources for track in source.tracks
                        if track.sync_own == SYNC_OWN_USER}
-    mirror = job.get("sync_mode") == "physical" and job.get("sync_subtitles", "mirror") == "mirror"
-    for key in sync_order(nodes, sources, mirror):
+    sync_subtitles = job.get("sync_subtitles", "mirror")
+    mirror = job.get("sync_mode") == "physical" and sync_subtitles == "mirror"
+    for key in sync_order(nodes, sources, mirror, sync_subtitles=sync_subtitles,
+                          in_output=_output_tracks(job, sources, track_order) if mirror else None):
         node = nodes[key]
         reference = sources[node.reference_index]
         target = sources[node.target_index]
@@ -423,8 +447,8 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
         if position.segments[0].shift_ms or len(position.segments) > 1 or position.converts_audio:
             logger.emit("info", f"La référence {reference.path.name} #{node.reference_track.mkv_tid} est elle-même "
                                 f"synchronisée : {target.path.name} suit sa position dans la sortie.")
-        # Seuil appliqué à l'écart mesuré, pas à la position composée (une référence à +4 ms reste suivie).
-        negligible = node.track is None and is_negligible(relative)
+        # Mesure : seuil appliqué à l'écart mesuré, pas à la position composée (une référence à +4 ms reste suivie).
+        negligible = node.track is None and measured and is_negligible(relative)
         if negligible:
             # Écart mesuré sous le seuil de perception : la cible suit la position de sa référence, sans ajout.
             logger.emit("info", f"Synchro de {target.path.name} : décalage {round(relative.segments[0].shift_ms):+d} "
@@ -440,7 +464,12 @@ def resolve_syncs(job: dict[str, Any], sources: list[SourceInput], source_specs:
                                 f"{node.track.time_shift_ms:+d} ms{note}.")
             continue
         on_subtitle = measured and target_track.is_subtitle
-        if not negligible or effective_calibration(calibration) is not None or round(calibration.segments[0].shift_ms):
+        if not measured and is_negligible(calibration):
+            # Calibration fournie : seuil sur la position composée (règle historique).
+            logger.emit("info", f"Synchro de {target.path.name} : décalage {round(calibration.segments[0].shift_ms):+d} "
+                                "ms négligeable, non appliqué.")
+            calibration = SyncCalibration.linear(0)
+        elif not negligible or effective_calibration(calibration) is not None or round(calibration.segments[0].shift_ms):
             what = f"des sous-titres de {target.path.name}" if on_subtitle else f"de {target.path.name}"
             logger.emit("info", f"Synchro {what} : {round(calibration.segments[0].shift_ms):+d} ms "
                                 f"(face à {reference.path.name} #{node.reference_track.mkv_tid}).")
