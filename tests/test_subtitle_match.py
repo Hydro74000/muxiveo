@@ -934,3 +934,55 @@ def test_equal_losses_at_a_day_long_offset_stay_within_the_budget() -> None:
                                                set(range(1500)), 1.0, guard)
     assert time.perf_counter() - started < 1.0
     assert touch.matched_ms == pytest.approx(150_000.0, abs=0.01)
+
+
+# ── Onzième relecture du lot A2 ─────────────────────────────────────────────────────────────────────────────────
+def _exhaustive_best(segments, shift, points, reference, target, matched_ref, matched_tgt, calibration_of):
+    touches = [junction_touch(calibration_of([*segments, SyncSegment(point, shift)]), reference, target,
+                              len(segments), matched_ref, matched_tgt) for point in points]
+    return min((touch.matched_ms, touch.unmatched_ms) for touch in touches)
+
+
+def test_a_cue_already_trimmed_under_the_threshold_counts_its_new_loss() -> None:
+    guard = match_mod._Cancel(None)
+    # La référence 1 299,6–1 300,7 ms a déjà perdu 0,4 ms dans le silence précédent : 0,25 ms de plus la font compter.
+    segments = [SyncSegment(0, 0), SyncSegment(1_000, 300)]
+    reference = [_cue(1_299.6, 1_300.7), _cue(1_400, 1_410)]
+    segment, touch = match_mod._place_junction(segments, 600.0, (1_000.2, 1_000.7), _calibration_of, reference, [],
+                                               {0}, set(), 1.0, guard)
+    points = [1_000.2 + 0.001 * k for k in range(501)]
+    assert (touch.matched_ms, touch.unmatched_ms) <= _exhaustive_best(segments, 600.0, points, reference, [], {0},
+                                                                      set(), _calibration_of)
+
+
+def test_a_split_cue_already_trimmed_counts_its_previous_loss() -> None:
+    guard = match_mod._Cancel(None)
+    segments = [SyncSegment(0, 0), SyncSegment(1_000, -100)]
+    target = [_cue(1_099.6, 1_103.3), _cue(1_103.1, 1_106.9)]
+    segment, touch = match_mod._place_junction(segments, 200.0, (1_102.6, 1_104.2), _calibration_of, [], target,
+                                               set(), {0, 1}, 1.0, guard)
+    exact = junction_touch(_calibration_of([*segments, segment]), [], target, 2, set(), {0, 1})
+    assert exact.matched_ms == pytest.approx(touch.matched_ms)
+    points = [1_102.6 + 0.001 * k for k in range(1601)]
+    best = _exhaustive_best(segments, 200.0, points, [], target, set(), {0, 1}, _calibration_of)
+    assert touch.matched_ms <= best[0] + 1e-3
+
+
+def test_equal_losses_on_a_cell_boundary_stay_within_the_budget() -> None:
+    guard = match_mod._Cancel(None)
+    ratio = manual_cadence_choices()[0].time_stretch_ratio
+    reference = [_cue((10_000 + 10 * i) * ratio, (10_001 + 10 * i) * ratio) for i in range(1500)]
+    target = [_cue(8_000 + 0.1 * i, 30_000 + 0.1 * i) for i in range(1500)]
+    started = time.perf_counter()
+    match_mod._place_junction([SyncSegment(0, 0)], -135.9, (10_000.0, 15_000.0), _pal_calibration_of, reference,
+                              target, set(range(1500)), set(range(1500)), ratio, guard)
+    assert time.perf_counter() - started < 1.0
+
+
+def test_loss_cell_stays_at_one_microsecond_with_a_distant_cue() -> None:
+    reference = [_cue(1_200, 1_400), _cue(950, 1_050.004), _cue(950, 1_050.004), _cue(7.2e9 - 10, 7.2e9)]
+    assert match_mod.loss_cell(reference, [], 1.0, (1_000.0, 1_000.002, 300.0)) == match_mod._TIE_MS
+    guard = match_mod._Cancel(None)
+    segment, touch = match_mod._place_junction([SyncSegment(0, 0)], 300.0, (1_000.0, 1_000.002), _calibration_of,
+                                               reference, [], {0}, set(), 1.0, guard)
+    assert segment.start_ms == pytest.approx(1_000.0)
