@@ -49,21 +49,23 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
             SubtitleSyncError, cached_subtitle_payload, ffprobe_stream_spec, select_subtitle_streams,
         )
 
+        payload: dict | None = None
         try:
             payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
             found = select_subtitle_streams(path, ffprobe_stream_spec(raw_spec), ffprobe, cancel_event, cache)
         except SubtitleSyncError as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise ProbeCancelledError(str(exc)) from exc
-            return default
-        except Exception:  # nosec B110 — sonde impossible : type par défaut, la mesure tranche
-            return default
-        raw = payload.get("streams")
-        items: list = raw if isinstance(raw, list) else []
-        entry = next((item for item in items if isinstance(item, dict) and found
-                      and str(item.get("index")) == str(found[0])), None)
-        output = str(entry.get("codec_type") or "").lower() if entry is not None else ""
-        return output if output in {"audio", "subtitle", "video"} else default
+            payload = None
+        except Exception:  # nosec B110 — sonde partagée impossible : sonde sélective ci-dessous
+            payload = None
+        if payload is not None:
+            raw = payload.get("streams")
+            items: list = raw if isinstance(raw, list) else []
+            entry = next((item for item in items if isinstance(item, dict) and found
+                          and str(item.get("index")) == str(found[0])), None)
+            output = str(entry.get("codec_type") or "").lower() if entry is not None else ""
+            return output if output in {"audio", "subtitle", "video"} else default
     try:
         cmd = [str(ffprobe), "-v", "error", "-select_streams", selector,
                "-show_entries", "stream=codec_type", "-of", "json", *analysis_probe_args(path)]
@@ -204,11 +206,19 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
         tgt_kind = detect(ffprobe, request.target, stream_target, default="audio")
         ref_kind = detect(ffprobe, request.ref, stream_ref, default="audio")
+        if tgt_kind == "subtitle":  # un sous-titre jamais comparé à lui-même (même fichier, même flux)
+            from core.workflows.subtitle_sync_scan import SameStreamError, check_distinct_streams
+
+            try:
+                check_distinct_streams(ffprobe, request.ref, request.target, stream_ref, stream_target,
+                                       cancel_event=ctx.cancel.event, cache=probe_cache)
+            except SameStreamError as exc:
+                raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
     elif request.type == "subtitle":
         tgt_kind = ref_kind = ""
         # Sélecteur omis : sous-titre texte éligible (cible), même langue d'abord (référence), sinon audio ;
         # sélecteurs donnés : nature de la référence lue dans les sondes partagées avec la mesure.
-        from core.workflows.subtitle_sync_scan import SubtitleSyncError, default_sync_streams
+        from core.workflows.subtitle_sync_scan import SameStreamError, SubtitleSyncError, default_sync_streams
 
         choose = ctx.port("sync_streams", default_sync_streams)
         omitted = stream_ref is None or stream_target is None
@@ -218,7 +228,7 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
                 cancel_event=ctx.cancel.event, cache=probe_cache)
         except SubtitleSyncError as exc:
             ctx.cancel.raise_if_cancelled()
-            if omitted:
+            if omitted or isinstance(exc, SameStreamError):
                 raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
             ref_kind = ""  # sélecteurs explicites : la lecture tranche (diagnostic de la mesure)
         tgt_kind = "subtitle"

@@ -19,6 +19,7 @@ from core.workflows.subtitle_sync_scan import (
     SubtitleSyncError,
     SubtitleSyncReviewRequired,
     SubtitleSyncScanner,
+    SubtitleTrackInfo,
     default_sync_streams,
     review_warning,
 )
@@ -131,7 +132,6 @@ def test_review_junctions_raise_when_refused_and_warning_lists_the_zones(monkeyp
 
 
 def test_acoustic_branch_is_unpaired_and_bitmaps_are_refused(monkeypatch, tmp_path):
-    from core.workflows.subtitle_sync_scan import SubtitleTrackInfo
 
     target = _srt(tmp_path / "tgt.srt", _film(10))
     monkeypatch.setattr(SubtitleSyncScanner, "acoustic_calibration",
@@ -160,8 +160,13 @@ def test_budget_indexed_matroska_measure_under_three_seconds(tmp_path, monkeypat
 
     ref, tgt = write(tmp_path / "ref.mkv", film), write(tmp_path / "tgt.mkv", _shifted(film, 2_000))
     monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda *_a: _payload(origin="0.000000"))
+    from core.matroska.reader import MatroskaReader
+
+    # Film indexé : lecture par les Cues (nombre d'éléments transmis par l'appelant), jamais séquentielle.
+    monkeypatch.setattr(MatroskaReader, "blocks", lambda *_a, **_k: pytest.fail("lecture séquentielle"))
+    info = SubtitleTrackInfo(codec="subrip", language="fre", element_count=len(film))
     started = time.perf_counter()
-    measurement = _scanner().measure(ref, 0, tgt, 0)
+    measurement = _scanner().measure(ref, 0, tgt, 0, reference=info, target=info)
     assert time.perf_counter() - started < 3.0
     assert measurement.method == "text" and len(measurement.pairs) >= 1_400
 
@@ -954,3 +959,38 @@ def test_cancel_all_syncs_releases_the_forced_bitmap_offset(mirror):
                               None)
     pgs = _current(panel, pgs)
     assert pgs.time_shift_ms == 400 and pgs.sync_rewrite_mode == "" and not pgs.sync_own
+
+
+# ── Relecture n° 5 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_service_refuses_two_explicit_selectors_of_the_same_stream(probed, tmp_path, kind):
+    from core.service.errors import ApiError, ErrorCode
+
+    srt = _srt(tmp_path / "one.srt", _film(seed=3))
+    probed["one.mkv"] = _streams((0, "subtitle", "subrip", "eng"), (1, "subtitle", "subrip", "eng"))
+    (tmp_path / "one.mkv").touch()
+    for path, ref, target in ((srt, "0:s", "0:s:0?"), (tmp_path / "one.mkv", "0:1", "0:s:1")):
+        with pytest.raises(ApiError) as caught:
+            _call({"ref": str(path), "target": str(path), "type": kind, "stream_ref": ref, "stream_target": target},
+                  ports={"video_fps": lambda _path: None})
+        assert caught.value.code is ErrorCode.VALIDATION and "même flux" in str(caught.value)
+
+
+def test_kind_detection_falls_back_to_the_selective_probe_when_the_shared_probe_fails(monkeypatch, tmp_path):
+    from core.service.ops import sync as sync_ops
+    from core.workflows.preparation_cache import PreparationCache
+
+    path = tmp_path / "master.mkv"
+    path.write_bytes(b"x")
+
+    def general(*_a):
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", general)
+    commands: list[list[str]] = []
+    monkeypatch.setattr(sync_ops, "run_probe", lambda command, **_k: commands.append(command) or SimpleNamespace(
+        returncode=0, stdout='{"streams": [{"codec_type": "audio"}]}'))
+    assert sync_ops.detect_stream_kind("ffprobe", path, "0:1", default="subtitle", cache=PreparationCache()) == "audio"
+    assert commands and "-select_streams" in commands[-1]

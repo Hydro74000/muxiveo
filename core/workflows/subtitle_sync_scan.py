@@ -59,6 +59,69 @@ def video_cadence_options(reference_fps: str | float | Fraction | None, target_f
     return CadenceOptions(video=video, video_auto=bool(auto and video is not None))
 
 
+class SameStreamError(SubtitleSyncError):
+    """Référence et cible désignent le même flux d'un même fichier : mesure sans objet (toujours refusée)."""
+
+
+def _text_file(path: Path) -> bool:
+    from core.subtitles.cues import TEXT_FILE_SUFFIXES
+
+    return Path(path).suffix.lower() in TEXT_FILE_SUFFIXES
+
+
+def _probed_streams(ffprobe: str, path: Path, cancel_event, cache: PreparationCache | None) -> list[dict]:
+    """Flux d'un fichier (sonde partagée avec la mesure) ; fichier texte : son flux unique. Sonde impossible :
+    :class:`SubtitleSyncError`."""
+    from core.subtitles.cues import cached_subtitle_payload
+
+    if _text_file(path):
+        return [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip", "tags": {}}]
+    payload = cached_subtitle_payload(Path(path), ffprobe, cancel_event, cache)
+    items = payload.get("streams")
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def designated_stream(ffprobe: str, path: Path, selector: str | int, *, cancel_event=None,
+                      cache: PreparationCache | None = None) -> dict | None:
+    """Flux désigné par un sélecteur (simple, sinon spécificateur FFmpeg résolu par la sonde, mémorisée) ; fichier
+    texte : son flux unique. Sonde impossible ou sélecteur ambigu : ``None`` (la lecture tranche), annulation
+    propagée."""
+    from core.subtitles.cues import ffprobe_stream_spec, resolve_subtitle_stream, select_subtitle_streams
+
+    try:
+        items = _probed_streams(ffprobe, path, cancel_event, cache)
+        if _text_file(path):
+            return items[0]
+        spec = str(selector).rstrip("?")
+        index = resolve_subtitle_stream({"streams": items}, spec)
+        if index is None:
+            try:
+                found = select_subtitle_streams(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
+            except SubtitleSyncError:
+                raise
+            except Exception:
+                found = []
+            index = found[0] if len(found) == 1 else None
+    except SubtitleSyncError:
+        if cancel_event is not None and cancel_event.is_set():
+            raise
+        return None
+    return next((item for item in items if str(item.get("index")) == str(index)), None)
+
+
+def check_distinct_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | int,
+                           stream_target: str | int, *, cancel_event=None,
+                           cache: PreparationCache | None = None) -> None:
+    """:class:`SameStreamError` si référence et cible désignent le même flux d'un même fichier (sélecteurs non
+    résolus : rien n'est tranché ici)."""
+    if Path(reference).resolve() != Path(target).resolve():
+        return
+    ref_item = designated_stream(ffprobe, reference, stream_ref, cancel_event=cancel_event, cache=cache)
+    target_item = designated_stream(ffprobe, target, stream_target, cancel_event=cancel_event, cache=cache)
+    if ref_item is not None and target_item is not None and str(ref_item.get("index")) == str(target_item.get("index")):
+        raise SameStreamError("La référence et la cible désignent le même flux.")
+
+
 def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | None,
                          stream_target: str | None, *, cancel_event=None,
                          cache: PreparationCache | None = None) -> tuple[str, str, str]:
@@ -66,48 +129,17 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
 
     Cible omise : premier sous-titre **éligible** (texte). Référence omise : premier sous-titre éligible de la langue
     de la cible, sinon premier éligible, sinon premier audio (mesure acoustique). Référence et cible dans le même
-    fichier : jamais le même flux. Sélecteur donné : conservé tel quel, nature de la référence lue dans la sonde
-    (``""`` si elle ne la désigne pas). ``cache`` : sondes partagées avec la mesure (une par fichier et sélecteur)."""
+    fichier : jamais le même flux (:class:`SameStreamError`). Sélecteur donné : conservé tel quel, nature de la
+    référence lue dans la sonde (``""`` si elle ne la désigne pas). ``cache`` : sondes partagées avec la mesure (une
+    par fichier et sélecteur)."""
     from core.lang_tags import language_key
-    from core.subtitles.cues import (
-        TEXT_FILE_SUFFIXES, cached_subtitle_payload, ffprobe_stream_spec, resolve_subtitle_stream,
-        select_subtitle_streams,
-    )
     from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
 
-    def text_file(path: Path) -> bool:
-        return Path(path).suffix.lower() in TEXT_FILE_SUFFIXES
-
     def streams(path: Path) -> list[dict]:
-        if text_file(path):
-            return [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip", "tags": {}}]
-        payload = cached_subtitle_payload(Path(path), ffprobe, cancel_event, cache)  # sonde impossible : refus
-        items = payload.get("streams")
-        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+        return _probed_streams(ffprobe, path, cancel_event, cache)  # sonde impossible : refus
 
     def designated(path: Path, selector: str) -> dict | None:
-        """Flux désigné par un sélecteur (simple, sinon spécificateur FFmpeg résolu par la sonde, mémorisée) ; fichier
-        texte : son flux unique. Sonde impossible : ``None`` (la lecture tranche), annulation propagée."""
-        try:
-            items = streams(path)
-            if text_file(path):
-                return items[0]
-            spec = str(selector).rstrip("?")
-            index = resolve_subtitle_stream({"streams": items}, spec)
-            if index is None:
-                try:
-                    found = select_subtitle_streams(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event,
-                                                    cache)
-                except SubtitleSyncError:
-                    raise
-                except Exception:
-                    found = []
-                index = found[0] if len(found) == 1 else None
-        except SubtitleSyncError:
-            if cancel_event is not None and cancel_event.is_set():
-                raise
-            return None
-        return next((item for item in items if str(item.get("index")) == str(index)), None)
+        return designated_stream(ffprobe, path, selector, cancel_event=cancel_event, cache=cache)
 
     def language(item: dict | None) -> str:
         # Langue de base (``en-US`` = ``eng``), comme les jobs et Hybrid (:func:`reference_subtitle`).
@@ -133,7 +165,7 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         target_item = designated(target, stream_target)
         if same_file and ref_item is not None and target_item is not None \
                 and str(ref_item.get("index")) == str(target_item.get("index")):
-            raise SubtitleSyncError("La référence et la cible désignent le même flux.")
+            raise SameStreamError("La référence et la cible désignent le même flux.")
     if stream_ref is not None:
         kind = str(ref_item.get("codec_type") or "") if ref_item is not None else ""
         return stream_ref, stream_target, kind if kind in ("audio", "subtitle") else ""
