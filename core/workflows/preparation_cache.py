@@ -32,8 +32,14 @@ def file_identity(path: Path) -> FileIdentity | None:
     """
     try:
         stat = path.stat()
-        return (str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
-                stat.st_mtime_ns, stat.st_ctime_ns)
+        key = str(path.resolve())
+        from core.bluray import find_disc_root, is_bluray_playlist
+
+        if is_bluray_playlist(path):
+            # Playlist : titre ouvert depuis la racine de son disque, jamais depuis le MPLS (lien possible).
+            root = find_disc_root(path)
+            key = f"{Path(root).resolve() if root is not None else ''}|{key}"
+        return (key, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     except OSError:
         return None
 

@@ -355,7 +355,8 @@ sous-titre) et Hybrid.
   texte, sinon premier audio. Sélecteur donné : espaces retirés, index nu préfixé de l'entrée (`1?` = `0:1?`).
   Refusés avant lecture (`validation`) : un sous-titre désigné explicitement hors des codecs texte de la synchro
   automatique (image, autre codec ou codec inconnu) ; un sélecteur donné vide, dont le premier élément est un index
-  non décimal (`0x8`, `010` : écrire `0:8`), ou qui ne désigne aucun flux du fichier sondé (« ? » final compris) ;
+  non décimal (`0x8`, `010` : écrire `0:8`) ou finit par `??`, ou qui ne désigne aucun flux du fichier sondé
+  (« ? » final compris) ;
   référence et cible dans un même fichier (liens physiques et copie `BACKUP` d'une playlist du même disque compris)
   : fichier texte ou sélecteurs égaux une fois normalisés refusés sans sonde, sinon les deux flux effectifs (donnés
   ou par défaut) doivent être établis par la sonde (ni absents, ni ambigus) et distincts.

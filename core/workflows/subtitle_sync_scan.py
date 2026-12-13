@@ -186,6 +186,8 @@ def unusable_selector(selector: str | int | None) -> str | None:
     text = str(selector).strip()
     if not text:
         return "Sélecteur de flux vide."
+    if text.endswith("??"):
+        return f"Sélecteur de flux « {text} » non pris en charge : un seul « ? » final."
     head = text.split(":", 1)[0]
     if head[:1].isdigit() and not re.fullmatch(CANONICAL_INDEX, head.rstrip("?")):
         return f"Sélecteur de flux « {text} » non pris en charge : écrire l'index en décimal (ex. « 0:8 »)."
@@ -221,14 +223,15 @@ def check_same_selectors(reference: Path, target: Path, stream_ref: str | int | 
 
 def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | int,
                            stream_target: str | int, *, explicit: tuple[bool, bool] = (True, True),
-                           cancel_event=None, cache: PreparationCache | None = None) -> None:
+                           cancel_event=None, cache: PreparationCache | None = None) -> dict[str, dict | None]:
     """Contrôle des flux d'une mesure avant lecture (:class:`StreamSelectionError`).
 
     Sélecteur **donné** (``explicit``) : refusé s'il ne désigne aucun flux d'après la sonde, ou un sous-titre non
     éligible à la synchro automatique (image, codec hors réécriture texte ou inconnu : diagnostic, jamais de bascule).
     Même fichier des deux côtés : :func:`check_same_selectors`, puis les deux flux effectifs (donnés ou par défaut)
     doivent être établis par la sonde et distincts — sinon refus (FFmpeg ignorerait un flux facultatif absent et
-    relirait celui de l'autre côté). Fichiers distincts, sélecteur non résolu : la lecture tranche."""
+    relirait celui de l'autre côté). Fichiers distincts, sélecteur non résolu : la lecture tranche. Rend les flux
+    établis par la sonde (``ref`` / ``target`` ; ``None`` : non établi ou non contrôlé)."""
     from core.subtitles.cues import IMAGE_CODECS
     from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
     from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
@@ -260,10 +263,11 @@ def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_r
                 f"Sous-titre « {codec or 'codec inconnu'} » ({Path(path).name}) non pris en charge par la synchro "
                 "automatique.")
     if not same_file:
-        return
+        return items
     ref_item, target_item = items.get("ref"), items.get("target")
     if ref_item is not None and target_item is not None and str(ref_item.get("index")) == str(target_item.get("index")):
         raise SameStreamError("La référence et la cible désignent le même flux.")
+    return items
 
 
 def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | None,

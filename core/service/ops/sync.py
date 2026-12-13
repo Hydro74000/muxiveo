@@ -229,14 +229,14 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     def detect(*args: Any, default: str) -> str:  # jeton transmis à toute fonction qui l'accepte (port CLI compris)
         return str(call_supported(port, *args, default=default, cancel_event=ctx.cancel.event, cache=probe_cache))
 
-    def check_streams(ref_selector: str, target_selector: str, explicit: tuple[bool, bool]) -> None:
+    def check_streams(ref_selector: str, target_selector: str, explicit: tuple[bool, bool]) -> dict[str, dict | None]:
         """Sélecteurs donnés : flux absent ou sous-titre non éligible ; même fichier : flux effectifs établis et
-        distincts → sinon ``validation``."""
+        distincts → sinon ``validation``. Rend les flux établis par la sonde."""
         from core.workflows.subtitle_sync_scan import StreamSelectionError, check_explicit_streams
 
         try:
-            check_explicit_streams(ffprobe, request.ref, request.target, ref_selector, target_selector,
-                                   explicit=explicit, cancel_event=ctx.cancel.event, cache=probe_cache)
+            return check_explicit_streams(ffprobe, request.ref, request.target, ref_selector, target_selector,
+                                          explicit=explicit, cancel_event=ctx.cancel.event, cache=probe_cache)
         except StreamSelectionError as exc:
             raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
 
@@ -247,11 +247,22 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     if request.type == "auto":
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
         # Sélecteurs donnés contrôlés (flux absent, sous-titre non éligible ; défaut « 0:a:0 » : historique, la
-        # mesure tranche) ; même fichier : flux effectifs établis et distincts. Avant la détection du type, qui
-        # reprend ainsi les réponses mémorisées par ce contrôle (jamais un type contredit par la sonde).
-        check_streams(stream_ref, stream_target, given)
-        tgt_kind = detect(ffprobe, request.target, stream_target, default="audio")
-        ref_kind = detect(ffprobe, request.ref, stream_ref, default="audio")
+        # mesure tranche) ; même fichier : flux effectifs établis et distincts. Type d'un flux établi par ce contrôle :
+        # celui de la sonde (jamais contredit) ; sinon détection, puis contrôle rejoué sur les réponses qu'elle a
+        # obtenues (un flux absent n'est jamais remplacé par la piste par défaut).
+        known = check_streams(stream_ref, stream_target, given)
+
+        def kind_of(side: str, path: Path, selector: str) -> tuple[str, bool]:
+            item = known.get(side)
+            kind = str(item.get("codec_type") or "") if item is not None else ""
+            if kind in {"audio", "subtitle", "video"}:
+                return kind, True
+            return detect(ffprobe, path, selector, default="audio"), False
+
+        tgt_kind, tgt_known = kind_of("target", request.target, stream_target)
+        ref_kind, ref_known = kind_of("ref", request.ref, stream_ref)
+        if not (tgt_known and ref_known) and any(given):
+            check_streams(stream_ref, stream_target, given)
     elif request.type == "subtitle":
         tgt_kind = ref_kind = ""
         # Sélecteur omis : sous-titre texte éligible (cible), même langue d'abord (référence), sinon audio ;

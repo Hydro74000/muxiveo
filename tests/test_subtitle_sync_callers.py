@@ -1565,3 +1565,85 @@ def test_symlinked_playlists_of_two_discs_are_distinct_media(tmp_path):
     playlists[0].write_bytes(b"x")
     playlists[1].symlink_to(playlists[0])
     assert not same_media_file(*playlists)
+
+
+# ── Relecture n° 14 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _first_attempt_times_out(monkeypatch, general_streams: dict, selected) -> None:
+    """Premières sondes (générale et sélective) de chaque fichier en délai dépassé, réponses ensuite."""
+    from core.service.ops import sync as sync_ops
+
+    attempts: dict[tuple[str, str], int] = {}
+
+    def once(kind: str, name: str) -> bool:
+        attempts[(kind, name)] = attempts.get((kind, name), 0) + 1
+        return attempts[(kind, name)] == 1
+
+    def general(path, *_a):
+        if once("general", Path(path).name):
+            raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+        return general_streams[Path(path).name]
+
+    def select(path, spec, *_a):
+        if once("select", f"{Path(path).name}:{spec}"):
+            raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+        return selected(Path(path).name, spec)
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", general)
+    monkeypatch.setattr(cues_mod, "_select_streams", select)
+    monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: pytest.fail("sonde directe"))
+
+
+def test_auto_absent_selector_never_falls_back_after_timeouts(monkeypatch, tmp_path):
+    audio = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "fre"))
+    _first_attempt_times_out(monkeypatch, {"ref.mkv": audio, "tgt.mkv": audio}, lambda *_a: [])
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    assert "0:99?" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+                                   "type": "auto", "stream_target": "0:99?"})
+
+
+def test_auto_kind_of_a_stream_established_by_the_general_probe(monkeypatch, tmp_path):
+    from core.service.ops import sync as sync_ops
+
+    payload = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "eng"), (2, "audio", "eac3", "fre"),
+                       (3, "subtitle", "subrip", "eng"))
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda *_a: payload)
+    monkeypatch.setattr(cues_mod, "_select_streams",
+                        lambda *_a: (_ for _ in ()).throw(cues_mod._NativeUnavailable("délai")))
+    monkeypatch.setattr(sync_ops, "run_probe",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("délai")))
+    measured: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: measured.append(1) or
+                        SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(900), method="text", confidence=1.0))
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "auto",
+           "stream_ref": "3", "stream_target": " 3? "},
+          ports={"video_fps": lambda _path: None, "audio_scanner": lambda: pytest.fail("mesure acoustique")})
+    assert measured == [1]
+
+
+@pytest.mark.parametrize("selector", ["0:3??", "3??"])
+def test_doubled_optional_suffix_is_refused(tmp_path, selector):
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    assert "?" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+                               "type": "subtitle", "stream_target": selector})
+
+
+def test_playlists_of_two_discs_never_share_their_cache_identity(tmp_path):
+    from core.workflows.preparation_cache import file_identity
+
+    playlists = []
+    for disc in ("DISC1", "DISC2"):
+        root = tmp_path / disc
+        (root / "BDMV" / "PLAYLIST").mkdir(parents=True)
+        (root / "BDMV" / "index.bdmv").write_bytes(b"x")
+        playlists.append(root / "BDMV" / "PLAYLIST" / "00800.mpls")
+    playlists[0].write_bytes(b"x")
+    playlists[1].symlink_to(playlists[0])
+    first, second = (file_identity(path) for path in playlists)
+    assert first is not None and second is not None and first != second
+    assert file_identity(playlists[0]) == first  # identité stable

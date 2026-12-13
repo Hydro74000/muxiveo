@@ -1815,11 +1815,11 @@ class SyncStudioDialog(QDialog):
                 "Conversion de cadence changée pendant l'analyse : résultat écarté, relancer la synchro."
             ))
             return False
-        if launch is not None and current_cadence is not None:
-            # Mesuré sur les temps convertis : la conversion retenue est conservée.
+        if launch is not None and current_cadence is not None and cal.cadence_mismatch == current_cadence:
+            # Rapport imposé passé à la mesure, qui le rend tel quel : seuls les réglages audio de la conversion
+            # (méthode, hauteur), inconnus de la mesure, sont repris du brouillon.
             current = self.current_calibration
-            cal = replace(cal, cadence_mismatch=current.cadence_mismatch,
-                          cadence_audio_method=current.cadence_audio_method,
+            cal = replace(cal, cadence_audio_method=current.cadence_audio_method,
                           cadence_method_auto=current.cadence_method_auto,
                           cadence_pitch_analysis=current.cadence_pitch_analysis)
 

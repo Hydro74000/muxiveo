@@ -1856,7 +1856,11 @@ def test_studio_subtitle_alignment_keeps_the_chosen_cadence(qt_app, tmp_path, mo
 
     def measure(_self, *_a, cadence=None, **_k):
         options.append(cadence)
-        return SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(150), method="text", confidence=1.0)
+        # Comme la mesure réelle : le rapport imposé est rendu dans la calibration (appariement ou repli).
+        from dataclasses import replace
+
+        calibration = replace(SyncCalibration.linear(150), cadence_mismatch=cadence.explicit)
+        return SubtitleSyncMeasurement.unpaired(calibration, method="text", confidence=1.0)
 
     monkeypatch.setattr(SubtitleSyncScanner, "measure", measure)
     sub = TrackEntry(3, "subtitle", "SubRip", "", "fre", "VF", file_id="B")
