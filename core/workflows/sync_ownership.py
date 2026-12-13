@@ -59,11 +59,11 @@ def first_eligible_subtitle(tracks: Iterable[Any], *, enabled_first: bool = True
 
 def reference_subtitle(tracks: Iterable[Any], target: Any) -> Any:
     """Référence choisie d'office pour mesurer le sous-titre ``target`` (règle commune des jobs, de ``sync-scan``
-    et d'Hybrid) : sous-titre éligible de sa langue, sinon premier éligible (activés d'abord), sinon ``None``
-    (référence audio, mesure acoustique)."""
+    et d'Hybrid) : sous-titre éligible de sa langue, sinon premier éligible (activés d'abord), jamais la cible
+    elle-même, sinon ``None`` (référence audio, mesure acoustique)."""
     from core.lang_tags import language_key
 
-    eligible = [track for track in tracks if subtitle_sync_eligible(track)]
+    eligible = [track for track in tracks if subtitle_sync_eligible(track) and track is not target]
     eligible.sort(key=lambda track: not getattr(track, "enabled", True))  # activés d'abord (ordre stable)
     wanted = language_key(getattr(target, "language", None) or getattr(target, "physical_language", None))
     same = next((track for track in eligible if wanted and language_key(track.language) == wanted), None)

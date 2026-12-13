@@ -3561,6 +3561,7 @@ class RemuxPanel(QWidget):
             cadence_audio_method=str(getattr(self._config, "sync_cadence_audio_method", "auto") or "auto"),
             apply_cadence_hint=(bool(getattr(self._config, "sync_cadence_auto_apply", True))
                                 and entry.file_id not in self._cadence_declined_source_ids),
+            cadence_declined=entry.file_id in self._cadence_declined_source_ids,
             analysis_stream_index=int(analysed.mkv_tid),
             # Référence du même fichier : les vidéos ne disent rien de la cadence des pistes (VF issue
             # d'un master PAL) ; conversion au choix, décochée.

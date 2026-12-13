@@ -468,10 +468,10 @@ def test_subtitle_link_survives_the_session_and_a_cut_reference_protects_the_bit
     from core.workflows.sync_ownership import output_position, position_config
 
     config = panel.collect_config()
-    remux = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    remux = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True)
+    remux._is_dir_writable = lambda *_a: True  # type: ignore[method-assign]
     plan = remux.compile_plan(config)  # aperçu
-    errors = remux.validate(config, plan=plan)  # lancement
-    assert not [error for error in errors if "incompatible avec la piste" in error]
+    assert remux.validate(config, plan=plan) == []  # lancement : aucun refus (PGS protégé, coupes réécrites)
     index = next(i for i, source in enumerate(config.sources) if any(t.entry_id == pgs.entry_id for t in source.tracks))
     exported = next(t for t in config.sources[index].tracks if t.entry_id == pgs.entry_id)
     assert output_position(position_config(config), exported, index) == SyncCalibration.linear(600)
@@ -548,14 +548,15 @@ def test_service_probes_each_file_once_for_streams_and_measure(monkeypatch, tmp_
         base = int(film[first][0])
         clusters.append((base, [(_block(1, int(a) - base, 0x80, text.encode()), int(b - a))
                                 for a, b, text in film[first:first + 5]]))
-    path = tmp_path / "film.mkv"
-    _mkv(path, [_ebml_track(1, "S_TEXT/UTF8")], clusters)
+    ref, tgt = tmp_path / "ref.mkv", tmp_path / "tgt.mkv"
+    _mkv(ref, [_ebml_track(1, "S_TEXT/UTF8")], clusters)
+    _mkv(tgt, [_ebml_track(1, "S_TEXT/UTF8")], clusters)
     calls: list[Path] = []
     monkeypatch.setattr(cues_mod, "probe_subtitle_payload",
                         lambda p, *_a: calls.append(Path(p)) or _payload(origin="0.000000"))
-    result, _sink = _call({"ref": str(path), "target": str(path), "type": "subtitle"},
+    result, _sink = _call({"ref": str(ref), "target": str(tgt), "type": "subtitle"},
                           ports={"video_fps": lambda _path: None})
-    assert calls == [path] and result.to_dict()["subtitle_match"]["method"] == "text"
+    assert sorted(calls) == [ref, tgt] and result.to_dict()["subtitle_match"]["method"] == "text"
 
 
 def test_jobs_reference_follows_the_target_language_and_falls_back_to_audio(tmp_path):
@@ -695,3 +696,79 @@ def test_restored_session_remembers_the_forced_bitmap_offset(mirror, tmp_path):
     audio = _current(panel, tracks["B"][0])
     panel._on_audio_sync_done(audio.entry_id, _current(panel, tracks["A"][0]).entry_id, 300, 0.95, None)
     assert _current(panel, pgs).sync_rewrite_mode == ""
+
+
+# ── Relecture n° 2 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_track_sync_reference_is_never_the_target_itself(tmp_path):
+    from core.jobs import source_sync
+
+    tracks = [_entry(1, "subtitle", "subrip", "fre", "m"), _entry(2, "subtitle", "subrip", "eng", "m")]
+    sources = [SourceInput(tmp_path / "m.mkv", 0, tracks)]
+    seen: list = []
+    original = source_sync.measure_pair
+    source_sync.measure_pair = lambda ref, ref_track, *a, **k: seen.append(ref_track) or SyncCalibration.linear(0)
+    try:
+        source_sync.resolve_syncs({"sync_subtitles": "mirror", "sync_mode": "container"}, sources, {},
+                                  [({"sync": {"reference": 0}}, tracks[1])], config=None, options=None,
+                                  logger=SimpleNamespace(emit=lambda *a, **k: None), apply=lambda *_a: None)
+    finally:
+        source_sync.measure_pair = original
+    assert seen == [tracks[0]]
+
+
+def test_sync_scan_streams_compare_base_languages_and_skip_the_target_in_the_same_file(probed, tmp_path):
+    probed["ref.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "en-US"))
+    probed["tgt.mkv"] = _streams((0, "subtitle", "subrip", "eng"))
+    assert default_sync_streams("ffprobe", tmp_path / "ref.mkv", tmp_path / "tgt.mkv", None, None) == (
+        "0:1", "0:0", "subtitle")
+    probed["one.mkv"] = _streams((0, "subtitle", "subrip", "eng"), (1, "subtitle", "subrip", "eng"))
+    one = tmp_path / "one.mkv"
+    assert default_sync_streams("ffprobe", one, one, None, None) == ("0:1", "0:0", "subtitle")
+
+
+def test_language_specifier_is_selected_once_for_streams_and_reading(probed, monkeypatch, tmp_path):
+    from core.workflows.preparation_cache import PreparationCache
+
+    probed["tgt.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "eng"))
+    (tmp_path / "tgt.mkv").write_bytes(b"x")
+    calls: list[str] = []
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda path, spec, *_a: calls.append(spec) or [1])
+    cache = PreparationCache()
+    for _ in range(2):
+        assert cues_mod.select_subtitle_streams(tmp_path / "tgt.mkv", "s:m:language:eng", "ffprobe", None,
+                                                cache) == [1]
+    assert calls == ["s:m:language:eng"]
+
+
+def test_studio_keeps_a_remembered_cadence_refusal(qt_app, tmp_path, monkeypatch):
+    from typing import Any, cast
+
+    from PySide6.QtCore import QCoreApplication
+
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as studio_module
+
+    monkeypatch.setattr(studio_module.SyncStudioDialog, "_load_segment_audio_async", lambda *_a, **_k: None)
+    monkeypatch.setattr(studio_module.SyncStudioDialog, "_resolve_cadence_method", lambda *_a, **_k: None)
+    options: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda _self, *_a, cadence=None, **_k: options.append(cadence)
+                        or SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(0), method="text", confidence=1.0))
+    hint = detect_cadence_from_metadata("24/1", "25/1")
+    sub = TrackEntry(3, "subtitle", "SubRip", "", "fre", "VF", file_id="B")
+    ref = TrackEntry(2, "subtitle", "SubRip", "", "fre", "VF", file_id="A")
+    for declined in (True, False):
+        dialog = studio_module.SyncStudioDialog(
+            target_entry=sub, target_source_path=tmp_path / "b.mkv", target_stream_index=3,
+            reference_entry=ref, reference_source_path=tmp_path / "a.mkv", reference_stream_index=2,
+            cadence_hint=hint, apply_cadence_hint=False, cadence_declined=declined,
+        )
+        assert dialog.cadence_declined is declined
+        dialog._executor = cast(Any, SimpleNamespace(submit=lambda callback: callback(), shutdown=lambda **_k: None))
+        dialog._run_auto_subtitle_sync()
+        QCoreApplication.processEvents()
+        dialog.close()
+    refused, candidate = options
+    assert refused.refused and refused.video is None  # refus mémorisé : aucune conversion essayée
+    assert candidate.video == hint and not candidate.video_auto and not candidate.refused

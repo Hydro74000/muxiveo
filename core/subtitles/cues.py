@@ -564,8 +564,24 @@ def _probe_json(command: list[str], cancel_event: threading.Event | None, *, tim
     return payload if isinstance(payload, dict) else {}
 
 
-def select_subtitle_streams(path: Path, spec: str, ffprobe: str, cancel_event: threading.Event | None) -> list[int]:
-    """Index des flux qu'un spécificateur FFmpeg désigne (``ffprobe -select_streams``)."""
+def select_subtitle_streams(path: Path, spec: str, ffprobe: str, cancel_event: threading.Event | None,
+                            cache: PreparationCache | None = None) -> list[int]:
+    """Index des flux qu'un spécificateur FFmpeg désigne (``ffprobe -select_streams``), mémorisés par identité du
+    fichier dans ``cache`` (choix des flux et lecture d'une même mesure)."""
+    from core.workflows.preparation_cache import file_identity
+
+    identity = file_identity(Path(path)) if cache is not None else None
+    key = ("select", spec)
+    cached = cache.subtitle_cues(identity, key) if cache is not None and identity else None
+    if cached is not None:
+        return list(cached)
+    indexes = _select_streams(path, spec, ffprobe, cancel_event)
+    if cache is not None and identity is not None and file_identity(Path(path)) == identity:
+        cache.store_subtitle_cues(identity, key, tuple(indexes))
+    return indexes
+
+
+def _select_streams(path: Path, spec: str, ffprobe: str, cancel_event: threading.Event | None) -> list[int]:
     from core.bluray import ffprobe_input_args
 
     try:
@@ -804,7 +820,7 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
         index = None  # flux absent : FFmpeg tranche avec le sélecteur d'origine (« ? » compris)
     if index is None and isinstance(probe_spec, str):
         try:
-            selected = select_subtitle_streams(path, ffprobe_stream_spec(probe_spec), ffprobe, cancel_event)
+            selected = select_subtitle_streams(path, ffprobe_stream_spec(probe_spec), ffprobe, cancel_event, cache)
         except _NativeUnavailable:
             selected = []
         index = selected[0] if len(selected) == 1 else None

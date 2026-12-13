@@ -245,6 +245,7 @@ class SyncStudioDialog(QDialog):
         cadence_hint: CadenceMismatch | None = None,
         cadence_audio_method: str = "auto",
         apply_cadence_hint: bool = True,
+        cadence_declined: bool = False,
         analysis_stream_index: int | None = None,
         cadence_choices: tuple[CadenceMismatch, ...] = (),
         cue_cache: PreparationCache | None = None,
@@ -337,8 +338,10 @@ class SyncStudioDialog(QDialog):
         self._cadence_method_set = self._initial_calibration.active_cadence is not None
         # Une analyse de hauteur à la fois ; un résultat périmé (synchro modifiée) la relance.
         self._cadence_resolving = False
-        # Case décochée par l'utilisateur (pas un résultat d'analyse sans conversion).
-        self._cadence_unchecked = False
+        # Case décochée par l'utilisateur (pas un résultat d'analyse sans conversion) ; refus mémorisé pour la
+        # source (``cadence_declined``) : l'analyse n'essaie aucune conversion, comme le clic droit.
+        self._initial_declined = bool(cadence_declined) and self._initial_calibration.active_cadence is None
+        self._cadence_unchecked = self._initial_declined
         self.analysis_stream_index = target_stream_index if analysis_stream_index is None else analysis_stream_index
         self.current_calibration = self._initial_calibration
         # Section éditée à la main (axe de la forme d'onde, ms).
@@ -1290,7 +1293,7 @@ class SyncStudioDialog(QDialog):
         self._stop_playback()
         self.current_calibration = self._initial_calibration
         self._cadence_method_set = self._initial_calibration.active_cadence is not None
-        self._cadence_unchecked = False
+        self._cadence_unchecked = self._initial_declined
         self._sync_cadence_controls()
         self._current_shift_ms = self.current_calibration.segments[0].shift_ms
         self._current_segment_index = min(self._current_segment_index, len(self.current_calibration.segments) - 1)

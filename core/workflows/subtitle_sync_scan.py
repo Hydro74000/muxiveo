@@ -81,20 +81,25 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
     def language(item: dict) -> str:
+        # Langue de base (``en-US`` = ``eng``), comme les jobs et Hybrid (:func:`reference_subtitle`).
+        from core.lang_tags import language_key
+
         tags = item.get("tags")
-        return str(tags.get("language") or "und").lower() if isinstance(tags, dict) else "und"
+        return (language_key(str(tags.get("language") or "")) or "und") if isinstance(tags, dict) else "und"
 
     def eligible(item: dict) -> bool:
         return (item.get("codec_type") == "subtitle"
                 and normalized_rewrite_codec(str(item.get("codec_name") or "")) in REWRITE_SUBTITLE_CODECS)
 
     target_language = "und"
+    target_index: int | None = None
     if stream_target is None:
         found = next((item for item in streams(target) if eligible(item)), None)
         if found is None:
             raise SubtitleSyncError(f"Aucune piste de sous-titres texte dans {Path(target).name}.")
         stream_target = f"0:{found['index']}"
         target_language = language(found)
+        target_index = int(found["index"])
     elif stream_ref is None:
         items = streams(target)
         index = resolve_subtitle_stream({"streams": items}, stream_target)
@@ -102,7 +107,7 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
             # Spécificateur FFmpeg (``0:s:m:language:eng``…) : flux désigné par la sonde, sinon langue inconnue.
             try:
                 found_indexes = select_subtitle_streams(Path(target), ffprobe_stream_spec(str(stream_target)),
-                                                        ffprobe, cancel_event)
+                                                        ffprobe, cancel_event, cache)
             except SubtitleSyncError:
                 raise
             except Exception:
@@ -110,10 +115,14 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
             index = found_indexes[0] if found_indexes else None
         chosen = next((item for item in items if str(item.get("index")) == str(index)), None)
         target_language = language(chosen) if chosen is not None else "und"
+        target_index = int(index) if index is not None else None
     if stream_ref is not None:
         return stream_ref, stream_target, ""
     items = streams(reference)
-    subtitles = [item for item in items if eligible(item)]
+    same_file = Path(reference).resolve() == Path(target).resolve()
+    # Même fichier : jamais la cible comme référence.
+    subtitles = [item for item in items if eligible(item)
+                 and not (same_file and target_index is not None and str(item.get("index")) == str(target_index))]
     found = (next((item for item in subtitles if target_language != "und" and language(item) == target_language), None)
              or next(iter(subtitles), None))
     if found is not None:
