@@ -2371,3 +2371,53 @@ def test_unchecking_the_mirror_audio_recomputes_the_linked_target(mirror):
                if table.item(row, table.COL_CHECK).data(Qt.ItemDataRole.UserRole).entry_id == ref_audio.entry_id)
     table.item(row, table.COL_CHECK).setCheckState(Qt.CheckState.Unchecked)
     assert panel._source_calibration("B").segments[0].shift_ms == 400
+
+
+# ── Relecture n° 29 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_grouped_check_change_recomputes_the_linked_target(mirror):
+    """Audio porteur du miroir décoché (cible à +400 ms) puis toutes les pistes recochées par la case d'en-tête : la
+    référence repasse à +600 ms, la cible suit à +1 000 ms."""
+    from PySide6.QtCore import Qt
+
+    panel, tracks, _logs, _finished = mirror
+    ref_audio, ref_srt = _reference_in_physical_mirror(panel, tracks)
+    _audio, srt, _pgs = tracks["B"]
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -900)))
+    panel._on_subtitle_sync_done(srt.entry_id, ref_srt.entry_id, 400, 0.97, cuts)
+    table = panel._track_table
+    row = next(row for row in range(table.rowCount())
+               if table.item(row, table.COL_CHECK).data(Qt.ItemDataRole.UserRole).entry_id == ref_audio.entry_id)
+    table.item(row, table.COL_CHECK).setCheckState(Qt.CheckState.Unchecked)
+    assert panel._source_calibration("B").segments[0].shift_ms == 400
+    panel._set_all_tracks(True)
+    assert panel._source_calibration("B").segments[0].shift_ms == 1_000
+
+
+def test_review_preview_of_an_own_target_judges_the_loop_like_the_application(mirror):
+    """Référence SRT de A en miroir à +600 ms, A synchronisée sur l'audio de B ; SRT de B à synchro propre : aucune
+    boucle pour la piste elle-même → aperçu « Synchro à valider » = application (+1 000 ms)."""
+    panel, tracks, _logs, _finished = mirror
+    ref_audio, ref_srt = tracks["A"]
+    b_audio, srt, _pgs = tracks["B"]
+    panel._workflow_options["sync_mode"] = "physical"
+    panel._on_audio_sync_done(ref_audio.entry_id, b_audio.entry_id, 600, 0.95, None)
+    current = _current(panel, ref_srt)
+    current.time_shift_ms, current.sync_calibration, current.sync_rewrite_mode = 0, None, ""
+    srt.sync_own, srt.sync_calibration, srt.time_shift_ms = "user", SyncCalibration.linear(100).to_dict(), 100
+    panel._own_sync_entry_ids.add(srt.entry_id)
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -900)))
+    proposed = panel._proposed_sync(_current(panel, srt), current, cuts)
+    panel._on_subtitle_sync_done(srt.entry_id, ref_srt.entry_id, 400, 0.97, cuts)
+    applied = panel._track_calibration(_current(panel, srt))
+    assert proposed.segments[0].shift_ms == applied.segments[0].shift_ms == 1_000
+
+
+def test_studio_describes_subtitle_junctions_as_such(studio_env, tmp_path):
+    studio_module, hint = studio_env
+    dialog = _studio(studio_module, tmp_path, hint)
+    dialog._set_review_ranges(((58_000.0, 62_000.0),), kind="junctions")
+    assert "jonction" in dialog.listen_status.text() or "junction" in dialog.listen_status.text()
+    dialog._set_review_ranges(((58_000.0, 62_000.0),))
+    assert "acousti" in dialog.listen_status.text()

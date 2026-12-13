@@ -350,7 +350,8 @@ def with_cadence_method(calibration: SyncCalibration, method: str | None) -> Syn
 
 def review_warning(measurement: SubtitleSyncMeasurement) -> tuple[str, dict]:
     """Avertissement d'une mesure acceptée malgré des jonctions à relire (CLI, jobs, Hybrid) : message listant les
-    zones (axe de sortie) et champs structurés (code ``sync_unverified``, comme l'audio)."""
+    zones (axe de sortie de la mesure : chronologie de la référence mesurée, avant sa propre synchro, comme les zones
+    de l'audio) et champs structurés (code ``sync_unverified``)."""
     from core.workflows.audio_sync import format_sync_ranges
 
     ranges = measurement.review_ranges_ms()

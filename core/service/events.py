@@ -241,7 +241,10 @@ EVENT_SCHEMA: dict[str, Any] = {
             "kind": {"enum": ["gaps", "samples", "junctions"],
                      "description": "sync_unverified : zones sans correspondance (gaps), tout le film (samples) ou "
                                     "jonctions de sous-titres sans position sûre (junctions)."},
-            "zones": {"type": "array", "description": "sync_unverified : zones à relire (axe de sortie, ms).",
+            "zones": {"type": "array",
+                      "description": "sync_unverified : zones à relire (ms), sur l'axe de sortie de la mesure : "
+                                     "chronologie de la référence mesurée, avant sa propre synchro (jobs, Hybrid : "
+                                     "une référence déjà déplacée n'y est pas composée).",
                       "items": {"type": "object", "required": ["start_ms", "end_ms"],
                                 "properties": {"start_ms": {"type": "number"}, "end_ms": {"type": "number"}}}},
             "windows": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,

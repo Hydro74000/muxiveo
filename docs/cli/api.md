@@ -368,7 +368,8 @@ sous-titre) et Hybrid.
   champ **omis** (jamais `null`) sinon. Le CLI écrit toujours la seule calibration sur stdout et dans
   `--output-json` ; l'enveloppe du mode `events` porte le résultat complet.
 - Jonction sans position sûre : avertissement `sync_unverified` (`kind: junctions`, `zones`), calibration
-  appliquée ; `reject_coherent_sync` la refuse (`workflow_failed`).
+  appliquée ; `reject_coherent_sync` la refuse (`workflow_failed`). Zones sur l'axe de sortie de la mesure
+  (chronologie de la référence mesurée, avant sa propre synchro), comme les zones de l'audio.
 
 ## Versions et compatibilité
 

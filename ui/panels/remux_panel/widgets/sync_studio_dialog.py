@@ -217,7 +217,7 @@ class SyncStudioDialog(QDialog):
     _auto_sub_sync_ready = Signal(object)
     _auto_sub_sync_failed = Signal(str)
     _auto_sub_sync_warnings = Signal(object)
-    _auto_sync_review = Signal(object, object)
+    _auto_sync_review = Signal(object, object, str)
     _preview_ready = Signal(int, str)
     _preview_error = Signal(int, str)
     _duration_ready = Signal(float)
@@ -243,6 +243,7 @@ class SyncStudioDialog(QDialog):
         crossfade_ms: int = 80,
         quick_validated: bool = False,
         review_ranges_ms: tuple[tuple[float, float], ...] = (),
+        review_kind: str = "gaps",
         cadence_hint: CadenceMismatch | None = None,
         cadence_audio_method: str = "auto",
         apply_cadence_hint: bool = True,
@@ -259,7 +260,8 @@ class SyncStudioDialog(QDialog):
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
         `review_ranges_ms` : zones sans correspondance d'une synchro cohérente
-        proposée (axe de sortie), à relire avant « Valider la synchro des pistes ».
+        proposée (axe de sortie), à relire avant « Valider la synchro des pistes » ; `review_kind` : « gaps » /
+        « samples » (correspondance acoustique) ou « junctions » (jonctions de sous-titres sans position sûre).
 
         `cadence_hint` : conversion de cadence d'après les vidéos des deux sources, proposée par
         la carte Cadence à une calibration qui n'en porte pas ; cochée d'office si
@@ -408,7 +410,7 @@ class SyncStudioDialog(QDialog):
                 "Synchro actuelle validée par la vérification rapide (mesures ponctuelles)."
             ))
         if review_ranges_ms:
-            self._set_review_ranges(review_ranges_ms)
+            self._set_review_ranges(review_ranges_ms, kind=review_kind)
             QTimer.singleShot(0, lambda: self._goto_review_range(0))
 
     def _build_cadence_frame(self, mismatch) -> QFrame:
@@ -1164,9 +1166,10 @@ class SyncStudioDialog(QDialog):
                 f"{SyncCalibration.format_timestamp(position_ms)} / {SyncCalibration.format_timestamp(self._duration_ms)}"
             )
 
-    def _set_review_ranges(self, ranges_ms) -> None:
+    def _set_review_ranges(self, ranges_ms, *, kind: str = "gaps") -> None:
         """Affiche les zones à relire (boutons de navigation) et le libellé de validation."""
         self.review_ranges_ms = tuple((float(start), float(stop)) for start, stop in ranges_ms)
+        junctions = kind == "junctions"
         while self._review_layout.count():
             item = self._review_layout.takeAt(0)
             widget = item.widget() if item is not None else None
@@ -1181,11 +1184,17 @@ class SyncStudioDialog(QDialog):
                     f"{SyncCalibration.format_timestamp(start)[:8]} – {SyncCalibration.format_timestamp(stop)[:8]}",
                     padding_h=8,
                 )
-                button.setToolTip(translate_text("Afficher le début de cette zone sans correspondance acoustique"))
+                button.setToolTip(translate_text(
+                    "Afficher le début de cette jonction de sous-titres sans position sûre" if junctions
+                    else "Afficher le début de cette zone sans correspondance acoustique"))
                 button.clicked.connect(lambda _checked=False, i=index: self._goto_review_range(i))
                 self._review_layout.addWidget(button)
             self._review_layout.addStretch()
             self.listen_status.setText(translate_text(
+                "Synchro proposée : {count} jonction(s) de sous-titres sans position sûre, le décalage peut y "
+                "changer. Relire ces zones puis « Valider la synchro des pistes ».",
+                count=len(self.review_ranges_ms),
+            ) if junctions else translate_text(
                 "Synchro proposée : {count} zone(s) sans correspondance acoustique, même décalage de part et "
                 "d'autre. Relire ces zones puis « Valider la synchro des pistes ».",
                 count=len(self.review_ranges_ms),
@@ -1729,7 +1738,7 @@ class SyncStudioDialog(QDialog):
                     self._auto_sub_sync_ready.emit(cal)
             except AudioSyncReviewRequired as exc:
                 if not self._closing:
-                    self._auto_sync_review.emit(exc.calibration, exc.output_ranges_ms())
+                    self._auto_sync_review.emit(exc.calibration, exc.output_ranges_ms(), str(exc.kind or "gaps"))
             except Exception as exc:
                 if not self._closing:
                     self._auto_sub_sync_failed.emit(str(exc))
@@ -1793,7 +1802,7 @@ class SyncStudioDialog(QDialog):
                     # Avant le résultat (ordre des signaux conservé) : affichés seulement s'il est appliqué.
                     self._auto_sub_sync_warnings.emit(list(measurement.warnings))
                     if measurement.review_junctions:
-                        self._auto_sync_review.emit(cal, measurement.review_ranges_ms())
+                        self._auto_sync_review.emit(cal, measurement.review_ranges_ms(), "junctions")
                     else:
                         self._auto_sub_sync_ready.emit(cal)
             except Exception as exc:
@@ -1887,7 +1896,7 @@ class SyncStudioDialog(QDialog):
         self._emit_calibration("measurement")
         return True
 
-    def _on_auto_sync_review(self, cal: SyncCalibration, ranges_ms) -> None:
+    def _on_auto_sync_review(self, cal: SyncCalibration, ranges_ms, kind: str = "gaps") -> None:
         """Synchro cohérente proposée : chargée comme un résultat, zones à relire affichées (une
         cadence découverte par l'analyse comprise)."""
         if getattr(self, "_closing", False):
@@ -1895,7 +1904,7 @@ class SyncStudioDialog(QDialog):
         if not self._on_auto_sub_sync_ready(cal):
             return
         status = self.listen_status.text()  # message du résultat et avertissements : gardés après le saut
-        self._set_review_ranges(self._projected_ranges(ranges_ms))
+        self._set_review_ranges(self._projected_ranges(ranges_ms), kind=kind)
         self._goto_review_range(0)
         if status:
             self.listen_status.setText(status)

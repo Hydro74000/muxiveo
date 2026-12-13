@@ -9163,6 +9163,14 @@
     "fra": "Zones à relire :",
     "eng": "Zones to review:"
   },
+  "Afficher le début de cette jonction de sous-titres sans position sûre": {
+    "fra": "Afficher le début de cette jonction de sous-titres sans position sûre",
+    "eng": "Show the start of this subtitle junction without a safe position"
+  },
+  "Synchro proposée : {count} jonction(s) de sous-titres sans position sûre, le décalage peut y changer. Relire ces zones puis « Valider la synchro des pistes ».": {
+    "fra": "Synchro proposée : {count} jonction(s) de sous-titres sans position sûre, le décalage peut y changer. Relire ces zones puis « Valider la synchro des pistes ».",
+    "eng": "Proposed sync: {count} subtitle junction(s) without a safe position, the offset may change there. Review these zones, then “Confirm track sync”."
+  },
   "Afficher le début de cette zone sans correspondance acoustique": {
     "fra": "Afficher le début de cette zone sans correspondance acoustique",
     "eng": "Show the start of this zone without an acoustic match"

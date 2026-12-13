@@ -251,6 +251,9 @@ class RemuxPanel(QWidget):
         self._own_sync_entry_ids: set[str] = set()
         # Sous-titres image passés en décalage conteneur forcé par la politique d'une mesure sous-titre.
         self._policy_offset_ids: set[str] = set()
+        # Miroir physique de chaque source (décalage du premier audio de sortie qui la suit) : suivi des cases.
+        self._mirror_snapshot: dict[str, int | None] = {}
+        self._following_mirror = False
         # Piste recalée dans le Synchro Studio face à une autre piste de son fichier (synchro propre) :
         # piste → lien ; elle suit la position de sa référence (`_follow_track_links`).
         self._track_sync_links: dict[str, SyncLink] = {}
@@ -852,6 +855,7 @@ class RemuxPanel(QWidget):
     def _rebuild_preview(self) -> None:
         if self._closing:
             return
+        self._follow_mirror_changes()
         # Nom du profil recalculé à chaque changement (pistes, fiche TMDB), avant toute lecture
         # de la configuration (barre d'exécution, lancement immédiat) ; jamais pendant une lecture.
         if output_name.refresh_profile_output(self):
@@ -931,12 +935,6 @@ class RemuxPanel(QWidget):
         # EncodePanel maintient des listes vidéo et audio indépendantes. Ne
         # reconstruire que celle affectée évite une seconde vague de widgets à
         # chaque clic ; l'ordre global reste synchronisé dans le handler DnD.
-        if (isinstance(entry, TrackEntry) and entry.track_type == "audio" and _item.column() == _TrackTable.COL_CHECK
-                and str(self._workflow_options.get("sync_mode", "") or "") == "physical"):
-            # Audio de sortie ajouté ou retiré : il porte le miroir physique des sous-titres de sa source (position de
-            # sortie d'une référence) ; les synchros liées à cette source suivent.
-            if self._propagate_sync({entry.file_id}):
-                self._track_table.refresh_all_entries_info()
         if isinstance(entry, TrackEntry) and entry.track_type == "video":
             self._emit_video_tracks()
         elif isinstance(entry, TrackEntry) and entry.track_type == "audio":
@@ -2209,6 +2207,37 @@ class RemuxPanel(QWidget):
         """Positions de sortie des sous-titres image qui suivent leur source, avant le changement."""
         return {track.entry_id: self._output_calibration(track) for track in self._subtitle_policy_bitmaps(file_id)}
 
+    def _mirror_offsets(self) -> dict[str, int | None]:
+        """Décalage porté par le miroir physique de chaque source (premier audio de sortie qui la suit ; None : aucun
+        audio de sortie) ; vide hors mode physique en miroir."""
+        if (str(self._workflow_options.get("sync_mode", "") or "") != "physical"
+                or str(self._workflow_options.get("sync_subtitles", "mirror") or "mirror") != "mirror"):
+            return {}
+        offsets: dict[str, int | None] = {source.id: None for source in self._source_files}
+        for track in self._track_table.current_tracks():
+            if (track.is_audio and track.enabled and offsets.get(track.file_id, 0) is None
+                    and self._track_inherits_source_sync(track)):
+                offsets[track.file_id] = int(track.time_shift_ms or 0)
+        return offsets
+
+    def _follow_mirror_changes(self) -> None:
+        """Miroir physique d'une source modifié (audio de sortie coché ou décoché, un par un, en groupe ou par un
+        profil) : position de sortie de ses sous-titres changée, les synchros liées à cette source suivent."""
+        if getattr(self, "_following_mirror", True):
+            return  # en cours (ou panneau en construction)
+        current = self._mirror_offsets()
+        previous, self._mirror_snapshot = self._mirror_snapshot, current
+        changed = {file_id for file_id, offset in current.items() if file_id in previous and previous[file_id] != offset}
+        if not changed:
+            return
+        self._following_mirror = True
+        try:
+            if self._propagate_sync(changed):
+                self._track_table.refresh_all_entries_info()
+        finally:
+            self._following_mirror = False
+            self._mirror_snapshot = self._mirror_offsets()
+
     def _output_calibration(self, entry: TrackEntry) -> SyncCalibration:
         """Position d'une piste dans la sortie, comme la route la place : sous-titre placé par le miroir de la
         préparation physique (héritier sans décalage, calibration héritée sans effet sur un sous-titre, hors mode
@@ -3473,7 +3502,11 @@ class RemuxPanel(QWidget):
         position de la référence composée, sauf boucle (sa synchro sera retirée)."""
         if reference.file_id == target.file_id:
             return measured
-        if self._track_depends_on(reference, target.file_id):
+        # Boucle jugée comme à l'application : piste propre → dépendance envers la piste elle-même
+        # (`_apply_track_only_sync`), héritière → envers sa source (`_link_measured_sync`).
+        loop = (self._track_depends_on(reference, target.file_id) if self._track_inherits_source_sync(target)
+                else self._track_depends_on(reference, entry_id=target.entry_id))
+        if loop:
             position = self._released_track_position(reference)
             if effective_calibration(position) is None and not position.segments[0].shift_ms:
                 return measured
@@ -3611,8 +3644,9 @@ class RemuxPanel(QWidget):
 
     def _sync_studio_dialog(self, entry: TrackEntry, target_source, reference_entry: TrackEntry | None,
                             reference_source, calibration, *, quick_validated: bool = False,
-                            review_ranges_ms: tuple[tuple[float, float], ...] = ()):
-        """Synchro Studio d'une piste face à sa référence (ouvert à la main ou relecture d'une proposition)."""
+                            review_ranges_ms: tuple[tuple[float, float], ...] = (), review_kind: str = "gaps"):
+        """Synchro Studio d'une piste face à sa référence (ouvert à la main ou relecture d'une proposition ;
+        ``review_kind`` : « junctions » pour une mesure de sous-titres)."""
         from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
 
         # Piste recalée seule (référence du même fichier, synchro propre) : l'analyse porte sur elle.
@@ -3635,6 +3669,7 @@ class RemuxPanel(QWidget):
             parent=self,
             quick_validated=quick_validated,
             review_ranges_ms=review_ranges_ms,
+            review_kind=review_kind,
             # Sans calibration à cadence : conversion d'après les vidéos, réglable dans le studio ;
             # cochée d'office sauf réglage désactivé ou refus antérieur pour cette source.
             cadence_hint=self._source_cadence(reference_entry, entry) if reference_entry is not None else None,
@@ -3691,6 +3726,7 @@ class RemuxPanel(QWidget):
                 return
             dialog = self._sync_studio_dialog(
                 target, target_source, reference, reference_source, calibration, review_ranges_ms=ranges_ms,
+                review_kind="junctions" if subtitle else "gaps",
             )
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
