@@ -1498,14 +1498,16 @@ def test_public_inspections_stop_when_the_operation_is_cancelled(tmp_path, opera
 
     from core.service.errors import ApiError, ErrorCode
 
-    source = tmp_path / "src.mkv"
+    source, other = tmp_path / "src.mkv", tmp_path / "autre.mkv"
     source.write_bytes(b"x")
+    other.write_bytes(b"x")
     ctx = _ctx(tool_ffprobe=str(_slow_ffprobe(tmp_path)), tool_mediainfo="/bin/false", tool_ffmpeg="ffmpeg",
                sync_cadence_auto_apply=True)
     requests = {
         "media.inspect": {"inputs": [str(source)]},
         "media.extract": {"source": str(source), "all": True},
-        "sync.scan-cadence": {"ref": str(source), "target": str(source), "type": "audio", "cadence_auto": True},
+        # Cible distincte : l'audio par défaut d'un fichier face à lui-même est refusé avant toute sonde.
+        "sync.scan-cadence": {"ref": str(source), "target": str(other), "type": "audio", "cadence_auto": True},
         "sync.scan-kind": {"ref": str(source), "target": str(source), "type": "auto", "stream_target": "1",
                            "cadence_auto": False},
     }
@@ -1824,13 +1826,14 @@ def test_cadence_inspection_uses_the_mediainfo_override(tmp_path):
     ffprobe = tmp_path / "ffprobe"
     ffprobe.write_text('#!/bin/sh\necho \'{"streams": [], "format": {"duration": "1.0"}}\'\n', encoding="utf-8")
     ffprobe.chmod(0o755)
-    source = tmp_path / "src.mkv"
+    source, other = tmp_path / "src.mkv", tmp_path / "autre.mkv"  # cible distincte (même flux refusé)
     source.write_bytes(b"x")
+    other.write_bytes(b"x")
     scanner = SimpleNamespace(scan=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("fin du test")))
     ctx = ExecutionContext.create(SimpleNamespace(tool_ffprobe=str(ffprobe), tool_mediainfo="/bin/false"), ListSink(),
                                   overrides=Overrides(mediainfo=str(mediainfo)), ports={"audio_scanner": lambda: scanner})
     with pytest.raises(Exception):
-        call(CATALOG, "sync.scan", {"ref": str(source), "target": str(source), "type": "audio",
+        call(CATALOG, "sync.scan", {"ref": str(source), "target": str(other), "type": "audio",
                                     "cadence_auto": True}, ctx)
     assert calls.exists()  # binaire de la surcharge appelé, pas celui du PATH
 
@@ -1967,13 +1970,14 @@ def test_cadence_inspection_uses_the_configured_mediainfo_without_override(tmp_p
     ffprobe = tmp_path / "ffprobe"
     ffprobe.write_text('#!/bin/sh\necho \'{"streams": [], "format": {"duration": "1.0"}}\'\n', encoding="utf-8")
     ffprobe.chmod(0o755)
-    source = tmp_path / "src.mkv"
+    source, other = tmp_path / "src.mkv", tmp_path / "autre.mkv"  # cible distincte (même flux refusé)
     source.write_bytes(b"x")
+    other.write_bytes(b"x")
     scanner = SimpleNamespace(scan=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("fin du test")))
     ctx = ExecutionContext.create(SimpleNamespace(tool_ffprobe=str(ffprobe), tool_mediainfo=str(mediainfo)),
                                   ListSink(), ports={"audio_scanner": lambda: scanner})
     with pytest.raises(Exception):
-        call(CATALOG, "sync.scan", {"ref": str(source), "target": str(source), "type": "audio",
+        call(CATALOG, "sync.scan", {"ref": str(source), "target": str(other), "type": "audio",
                                     "cadence_auto": True}, ctx)
     assert calls.exists()  # binaire de la configuration, pas celui du PATH
 

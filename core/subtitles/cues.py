@@ -631,7 +631,9 @@ def _payload_streams(payload: dict) -> list[dict]:
     return [item for item in streams if isinstance(item, dict)] if isinstance(streams, list) else []
 
 
-CANONICAL_INDEX = r"(?:0|[1-9]\d*)"
+#: Index décimal canonique, ASCII, sans débordement possible : seul écrit résolu localement (FFmpeg lit « 010 » en
+#: octal, « 0x8 » en hexadécimal, réduit un grand nombre modulo 2³² ; FFprobe refuse les chiffres non ASCII).
+CANONICAL_INDEX = r"(?:0|[1-9][0-9]{0,8})"
 
 
 def resolve_subtitle_stream(payload: dict, selector: int | str | None) -> int | None:

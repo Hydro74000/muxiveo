@@ -1404,3 +1404,95 @@ def test_kind_detection_reuses_the_remembered_selective_answer(monkeypatch, tmp_
     for _ in range(2):
         assert detect_stream_kind("ffprobe", one, "0:m:language:xyz?", default="audio", cache=cache) == "audio"
     assert calls == ["m:language:xyz"]
+
+
+# ── Relecture n° 12 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_non_ascii_and_overflowing_indexes_are_left_to_ffprobe():
+    payload = _streams(*((index, "subtitle", "subrip", "eng") for index in range(13)))
+    for selector in ("0:s:1٢", "0:1٢", "0:4294967304", "0:s:4294967304"):
+        assert cues_mod.resolve_subtitle_stream(payload, selector) is None
+
+
+def test_overflowing_audio_rank_is_not_declared_missing(probed, monkeypatch, tmp_path):
+    from core.workflows.subtitle_sync_scan import _stream_status
+
+    (tmp_path / "tgt.mkv").touch()
+    probed["tgt.mkv"] = _streams(*((index, "audio", "eac3", "eng") for index in range(9)))
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda _p, spec, *_a: [
+        {"index": 8, "codec_type": "audio", "codec_name": "eac3"}] if spec == "a:4294967304" else [])
+    status, item = _stream_status("ffprobe", tmp_path / "tgt.mkv", "0:a:4294967304", None, None)
+    assert status == "found" and item["index"] == 8
+
+
+@pytest.mark.parametrize("selector", ["0x8", "010", "08?", "0x8:a"])
+def test_selectors_ffmpeg_reads_as_an_input_number_are_refused(tmp_path, selector):
+    from core.workflows.subtitle_sync_scan import unusable_selector
+
+    assert unusable_selector(selector) is not None
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    assert "décimal" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+                                     "type": "auto", "stream_target": selector})
+
+
+@pytest.mark.parametrize("selector", ["0:a:0x8", "0:8", "8", "a:1", "m:language:eng", 3])
+def test_usual_selectors_are_accepted(selector):
+    from core.workflows.subtitle_sync_scan import unusable_selector
+
+    assert unusable_selector(selector) is None
+
+
+def test_audio_type_refuses_an_absent_optional_selector(probed, tmp_path):
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).touch()
+        probed[name] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "fre"))
+    assert "0:a:99?" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+                                     "type": "audio", "stream_target": "0:a:99?"})
+
+
+def test_kind_detection_never_probes_twice_even_after_timeouts(monkeypatch, tmp_path):
+    from core.service.ops import sync as sync_ops
+    from core.service.ops.sync import detect_stream_kind
+    from core.workflows.preparation_cache import PreparationCache
+
+    def failed(*_a, **_k):
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", failed)
+    monkeypatch.setattr(cues_mod, "_select_streams", failed)
+    monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: pytest.fail("seconde sonde du même sélecteur"))
+    one = tmp_path / "one.mkv"
+    one.write_bytes(b"x")
+    assert detect_stream_kind("ffprobe", one, "0:m:language:eng", default="audio", cache=PreparationCache()) == "audio"
+
+
+def test_playlist_kind_detection_shares_the_remembered_selective_probe(monkeypatch, tmp_path):
+    from core.service.ops import sync as sync_ops
+    from core.service.ops.sync import detect_stream_kind
+    from core.workflows.preparation_cache import PreparationCache
+
+    monkeypatch.setattr(sync_ops, "analysis_title", lambda *_a: object())
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload",
+                        lambda *_a: (_ for _ in ()).throw(cues_mod._NativeUnavailable("délai")))
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda *_a: [
+        {"index": 4, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"}])
+    monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: pytest.fail("sonde directe hors mémoire"))
+    playlist = tmp_path / "00800.mpls"
+    playlist.write_bytes(b"x")
+    assert detect_stream_kind("ffprobe", playlist, "0:m:language:eng", cache=PreparationCache()) == "subtitle"
+
+
+def test_hard_linked_playlists_of_two_discs_are_distinct_media(tmp_path):
+    from core.workflows.subtitle_sync_scan import same_media_file
+
+    playlists = []
+    for disc in ("DISC1", "DISC2"):
+        root = tmp_path / disc
+        (root / "BDMV" / "PLAYLIST").mkdir(parents=True)
+        (root / "BDMV" / "index.bdmv").write_bytes(b"x")
+        playlists.append(root / "BDMV" / "PLAYLIST" / "00800.mpls")
+    playlists[0].write_bytes(b"x")
+    playlists[1].hardlink_to(playlists[0])
+    assert not same_media_file(*playlists)

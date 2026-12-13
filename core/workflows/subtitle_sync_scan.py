@@ -88,15 +88,17 @@ def _same_path(first: Path, second: Path) -> bool:
 
 
 def same_media_file(first: Path, second: Path) -> bool:
-    """Même média des deux côtés : même chemin résolu, même fichier sur le disque (liens physiques), ou même
-    playlist d'un même disque Blu-ray (principale ou copie ``BACKUP`` : libbluray ouvre le même titre). Sans sonde."""
-    if _same_path(first, second):
-        return True
+    """Même média des deux côtés : même chemin résolu ou même fichier sur le disque (liens physiques) ; playlist
+    Blu-ray : même numéro sur un même disque (principale ou copie ``BACKUP`` : libbluray ouvre le même titre depuis la
+    racine, quel que soit le fichier MPLS désigné). Sans sonde."""
     from core.bluray import find_disc_root, is_bluray_playlist, playlist_id_from_path
 
-    if not (is_bluray_playlist(first) and is_bluray_playlist(second)):
-        return False
-    if playlist_id_from_path(Path(first)) != playlist_id_from_path(Path(second)):
+    playlists = is_bluray_playlist(first), is_bluray_playlist(second)
+    if not any(playlists):
+        return _same_path(first, second)
+    if Path(first).resolve() == Path(second).resolve():
+        return True  # même chemin (un inode partagé ne dit rien : le titre est ouvert depuis la racine du disque)
+    if not all(playlists) or playlist_id_from_path(Path(first)) != playlist_id_from_path(Path(second)):
         return False
     roots = find_disc_root(first), find_disc_root(second)
     return roots[0] is not None and roots[1] is not None and _same_path(roots[0], roots[1])
@@ -169,6 +171,22 @@ def designated_stream(ffprobe: str, path: Path, selector: str | int, *, cancel_e
     """Flux désigné par un sélecteur (simple, sinon spécificateur FFmpeg résolu par la sonde, mémorisée) ; fichier
     texte : son flux unique. Flux absent, sonde impossible ou sélecteur ambigu : ``None``, annulation propagée."""
     return _stream_status(ffprobe, path, selector, cancel_event, cache)[1]
+
+
+def unusable_selector(selector: str | int | None) -> str | None:
+    """Motif du refus d'un sélecteur que FFmpeg lirait autrement que FFprobe, sinon ``None`` : vide, ou premier
+    élément numérique non décimal canonique (« 0x8 », « 010 » : ``-map`` y lit un numéro de fichier d'entrée)."""
+    from core.subtitles.cues import CANONICAL_INDEX
+
+    if selector is None or isinstance(selector, int):
+        return None
+    text = str(selector).strip()
+    if not text:
+        return "Sélecteur de flux vide."
+    head = text.split(":", 1)[0]
+    if head[:1].isdigit() and not re.fullmatch(CANONICAL_INDEX, head.rstrip("?")):
+        return f"Sélecteur de flux « {text} » non pris en charge : écrire l'index en décimal (ex. « 0:8 »)."
+    return None
 
 
 def check_same_selectors(reference: Path, target: Path, stream_ref: str | int | None,
