@@ -2042,12 +2042,13 @@ class RemuxPanel(QWidget):
         )
         return self._output_calibration(entry) if entry is not None else self._source_calibration(link.reference_file_id)
 
-    def _settled_reference_calibration(self, link: SyncLink) -> SyncCalibration:
+    def _settled_reference_calibration(self, link: SyncLink, moved: set[str]) -> SyncCalibration:
         """Position de la référence d'un lien pendant une propagation en cascade : pistes recalées dans leur fichier
         suivies d'abord (une source recalculée dans le même passage déplace ses pistes recalées), jamais une position
-        provisoire (une dépendante recalculée deux fois déplacerait des chapitres édités)."""
+        provisoire (une dépendante recalculée deux fois déplacerait des chapitres édités). Pistes déplacées ajoutées à
+        ``moved`` : les sources qui les suivent sont recalculées ensuite."""
         if self._track_sync_links:
-            self._follow_track_links()
+            moved |= self._follow_track_links()
         return self._reference_calibration(link)
 
     def _sync_depends_on(self, file_id: str, other_file_id: str) -> bool:
@@ -2747,8 +2748,10 @@ class RemuxPanel(QWidget):
         any_change = False
         # Liens entre fichiers sans boucle (`_break_sync_loops`, refus à la création) : passes bornées.
         for _ in range(2 * (len(self._sync_links) + len(self._track_sync_links)) + 2):
+            settled: set[str] = set()
             updates = propagate(
-                self._sync_links, pending_files, reference_position=self._settled_reference_calibration,
+                self._sync_links, pending_files,
+                reference_position=lambda link: self._settled_reference_calibration(link, settled),
                 current=self._source_calibration,
                 apply=lambda file_id, calibration, negligible: self._set_source_calibration(
                     file_id, calibration, negligible=negligible)) if pending_files else []
@@ -2760,9 +2763,10 @@ class RemuxPanel(QWidget):
                     offset=f"{offset:+d}",
                 ))
             # Sources liées aux pistes déplacées seules, puis pistes recalées qui suivent leur référence.
-            pending_files = self._follow_moved_tracks(pending_tracks)
+            pending_files = self._follow_moved_tracks(pending_tracks | settled)
             pending_tracks = self._follow_track_links() if self._track_sync_links else set()
-            any_change = any_change or bool(updates) or bool(pending_files) or bool(pending_tracks)
+            any_change = (any_change or bool(updates) or bool(settled) or bool(pending_files)
+                          or bool(pending_tracks))
             if not pending_files and not pending_tracks:
                 break
         if any_change:
@@ -3988,6 +3992,10 @@ class RemuxPanel(QWidget):
             self.subtitle_sync_finished.emit(False, {"entry_id": entry_id})
             return
         reference_entry_id = resolved_reference
+        measurement = getattr(proposal, "measurement", None)
+        if measurement is not None:
+            # Confiance mesurée (celle du repli historique vaut 1,0 dans sa calibration) : journal et Studio.
+            calibration = replace(calibration, confidence=float(measurement.confidence))
         ranges_ms = tuple(ranges_ms)
         zones = format_sync_ranges(ranges_ms)
         tracks_by_id = {track.entry_id: track for track in self._track_table.current_tracks()}

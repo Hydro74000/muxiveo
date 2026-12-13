@@ -2702,3 +2702,61 @@ def test_absolute_studio_keeps_the_measured_confidence(studio_env, tmp_path, mon
     QCoreApplication.processEvents()
     assert "92" in dialog.listen_status.text() and "75" not in dialog.listen_status.text()
     dialog.close()
+
+
+# ── Relecture n° 34 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _add_source(panel, tmp_path, name: str) -> list[TrackEntry]:
+    from tests.test_remux import _COLOR_A, _audio, _file_info, _subtitle, _track
+    from ui.panels.remux_panel import SourceFile
+
+    path = tmp_path / f"{name}.mkv"
+    path.touch()
+    entries = [_track(1, "audio", file_id=name), _track(2, "subtitle", codec="SRT", file_id=name)]
+    entries[1].orig_codec = "subrip"
+    info = _file_info(path=path, audios=[_audio(index=1)], subs=[_subtitle(index=2)])
+    panel._source_files.append(SourceFile(id=name, path=path, color=_COLOR_A, info=info, tracks=entries))
+    panel._source_names[name] = f"{name}.mkv"
+    panel._source_colors[name] = _COLOR_A
+    panel._track_table.append_tracks(_COLOR_A, entries)
+    return entries
+
+
+def test_tracks_moved_while_reading_a_reference_are_followed_by_their_dependents(mirror, tmp_path):
+    """Deux branches : B suit le SRT de A ; D suit le SRT de C recalé dans son fichier. Pendant la propagation de A,
+    la lecture de la référence de B suit les pistes recalées (le SRT de C bouge) : D le suit aussi."""
+    panel, tracks, _logs, _finished = mirror
+    a_srt = tracks["A"][1]
+    _b_audio, b_srt, _pgs = tracks["B"]
+    c_audio, c_srt = tracks["C"]
+    _d_audio, d_srt = _add_source(panel, tmp_path, "D")
+    panel._link_track_sync(_current(panel, c_srt), _current(panel, c_audio), SyncCalibration.linear(50))
+    panel._apply_track_only_sync(_current(panel, c_srt), _current(panel, c_audio), SyncCalibration.linear(50),
+                                 "Synchro Studio", manual=True)
+    panel._on_subtitle_sync_done(d_srt.entry_id, c_srt.entry_id, 400, 0.97, None)
+    assert panel._source_calibration("D").segments[0].shift_ms == 450
+    panel._on_subtitle_sync_done(b_srt.entry_id, a_srt.entry_id, 100, 0.97, None)
+    panel._track_table.update_time_shift(c_audio.entry_id, 600)  # C déplacée hors propagation : SRT de C périmé
+    panel._propagate_sync({"A"})
+    assert panel._track_calibration(_current(panel, c_srt)) == SyncCalibration.linear(650)
+    assert panel._source_calibration("D").segments[0].shift_ms == 1_050
+
+
+def test_review_applied_logs_the_measured_confidence(mirror, monkeypatch):
+    import core.subtitles.match as match
+    from core.workflows.subtitle_sync_scan import SubtitleSyncReviewRequired
+
+    panel, tracks, logs, _finished = mirror
+    _audio, srt, _pgs = tracks["B"]
+    ref_srt = tracks["A"][1]
+    measurement = match.SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(300), method="correlation",
+                                                         confidence=0.73)
+    monkeypatch.setattr(panel, "_confirm_coherent_sync", lambda *_a, **_k: "apply")
+    confidences: list[float] = []
+    original = panel._on_subtitle_sync_done
+    monkeypatch.setattr(panel, "_on_subtitle_sync_done",
+                        lambda *args, **kwargs: confidences.append(args[3]) or original(*args, **kwargs))
+    panel._on_subtitle_sync_review(srt.entry_id, ref_srt.entry_id, SyncCalibration.linear(300),
+                                   ((58_000.0, 62_000.0),), SubtitleSyncReviewRequired(measurement))
+    assert confidences == [0.73]
