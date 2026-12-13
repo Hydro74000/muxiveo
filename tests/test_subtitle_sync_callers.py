@@ -1105,6 +1105,18 @@ def test_jobs_and_hybrid_pass_the_inspected_element_count(tmp_path, monkeypatch)
 # ── Relecture n° 8 ──────────────────────────────────────────────────────────────────────────────────────────────
 
 
+def _probe_failure(request: dict, ports=None) -> str:
+    """Flux donné que la sonde n'a pas pu établir : arrêt avant lecture, échec d'outil (jamais ``validation``)."""
+    from core.service.errors import ApiError, ErrorCode
+
+    with pytest.raises(Exception) as caught:
+        _call(request, ports={"video_fps": lambda _path: None, "audio_scanner": lambda: pytest.fail("lecture"),
+                              **(ports or {})})
+    assert ApiError.from_exception(caught.value).code is not ErrorCode.VALIDATION
+    assert "non établi" in str(caught.value)
+    return str(caught.value)
+
+
 def _validation(request: dict) -> str:
     from core.service.errors import ApiError, ErrorCode
 
@@ -1210,8 +1222,7 @@ def test_auto_same_file_with_unestablished_streams_is_refused(monkeypatch, tmp_p
     _probes_fail(monkeypatch)
     one = tmp_path / "one.mkv"
     one.write_bytes(b"x")
-    assert "non établi" in _validation({"ref": str(one), "target": str(one), "type": "auto",
-                                        "stream_target": "0:a:1"})
+    _probe_failure({"ref": str(one), "target": str(one), "type": "auto", "stream_target": "0:a:1"})
 
 
 @pytest.mark.parametrize("kind", ["subtitle", "auto"])
@@ -1335,8 +1346,9 @@ def test_octal_selector_of_the_same_stream_is_refused(probed, monkeypatch, tmp_p
     # FFprobe : « a:010 » = a:8 (octal).
     monkeypatch.setattr(cues_mod, "_select_streams", lambda _p, spec, *_a: [
         {"index": 8, "codec_type": "audio", "codec_name": "eac3"}] if spec == "a:010" else [])
-    assert "même flux" in _validation({"ref": str(one), "target": str(one), "type": kind, "stream_ref": "0:a:8",
-                                       "stream_target": "0:a:010"})
+    message = _validation({"ref": str(one), "target": str(one), "type": kind, "stream_ref": "0:a:8",
+                           "stream_target": "0:a:010"})
+    assert "même flux" in message if kind == "auto" else "attendu pour cette analyse" in message
 
 
 def test_octal_selector_of_another_file_is_resolved_by_ffprobe(probed, monkeypatch, tmp_path):
@@ -1601,8 +1613,8 @@ def test_auto_absent_selector_never_falls_back_after_timeouts(monkeypatch, tmp_p
     _first_attempt_times_out(monkeypatch, {"ref.mkv": audio, "tgt.mkv": audio}, lambda *_a: [])
     for name in ("ref.mkv", "tgt.mkv"):
         (tmp_path / name).write_bytes(b"x")
-    assert "0:99" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
-                                   "type": "auto", "stream_target": "0:99?"})
+    assert "0:99" in _probe_failure({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+                                     "type": "auto", "stream_target": "0:99?"})
 
 
 def test_auto_kind_of_a_stream_established_by_the_general_probe(monkeypatch, tmp_path):
@@ -1666,24 +1678,21 @@ def test_reader_refuses_an_optional_stream_ffprobe_declares_absent(monkeypatch, 
                                     cache=PreparationCache())
 
 
-def test_auto_kind_follows_the_second_check(monkeypatch, tmp_path):
-    srt_pair = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "eng"), (2, "audio", "eac3", "fre"),
-                        (3, "subtitle", "subrip", "eng"))
+def test_auto_stops_when_probes_cannot_establish_a_given_selector(monkeypatch, tmp_path):
+    """Sondes sans réponse pour un sélecteur donné : arrêt avant toute lecture (ni détection, ni lecture à
+    l'aveugle d'un flux dont la nature et le codec sont inconnus)."""
+    srt_pair = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "eng"), (3, "subtitle", "subrip", "eng"))
 
     def failing_select(*_a):
         raise cues_mod._NativeUnavailable("délai")
 
     _first_attempt_times_out(monkeypatch, {"ref.mkv": srt_pair, "tgt.mkv": srt_pair}, lambda *_a: [])
     monkeypatch.setattr(cues_mod, "_select_streams", failing_select)
-    measured: list = []
-    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: measured.append(1) or
-                        SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(900), method="text", confidence=1.0))
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: pytest.fail("lecture"))
     for name in ("ref.mkv", "tgt.mkv"):
         (tmp_path / name).write_bytes(b"x")
-    _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "auto",
-           "stream_ref": "3", "stream_target": "3?"},
-          ports={"video_fps": lambda _path: None, "audio_scanner": lambda: pytest.fail("mesure acoustique")})
-    assert measured == [1]
+    _probe_failure({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "auto",
+                    "stream_ref": "3", "stream_target": "3?"})
 
 
 def test_subtitle_type_takes_the_reference_nature_from_the_check(monkeypatch, tmp_path):
@@ -1750,14 +1759,16 @@ def test_historic_reader_turns_an_unmatched_map_into_a_missing_stream(tmp_path):
 
 @pytest.mark.parametrize("kind", ["subtitle", "auto"])
 def test_missing_stream_found_while_reading_is_a_validation_error(monkeypatch, tmp_path, kind):
-    """Absence établie seulement à la lecture (sondes du contrôle en échec) : même code qu'au contrôle."""
-    _probes_fail(monkeypatch)
+    """Absence établie seulement à la lecture (flux disparu entre le contrôle et la lecture) : même code qu'au
+    contrôle."""
+    payload = _streams((0, "subtitle", "subrip", "eng"), (1, "subtitle", "subrip", "eng"))
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda *_a: payload)
     monkeypatch.setattr(SubtitleSyncScanner, "measure",
                         lambda *_a, **_k: (_ for _ in ()).throw(cues_mod.missing_stream("0:s:99?", tmp_path / "t")))
     for name in ("ref.mkv", "tgt.mkv"):
         (tmp_path / name).write_bytes(b"x")
     assert "Aucun flux" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
-                                        "type": kind, "stream_ref": "0:s:0", "stream_target": "0:s:99?"})
+                                        "type": kind, "stream_ref": "0:s:0", "stream_target": "0:s:1"})
 
 
 def test_backup_request_follows_the_playlist_libbluray_opens(monkeypatch, tmp_path):
@@ -1829,36 +1840,33 @@ def _probes_time_out(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("kind", ["subtitle", "auto"])
-def test_text_file_selector_unestablished_by_probes_is_refused(monkeypatch, tmp_path, kind):
-    """Sonde sélective en délai dépassé sur un SRT autonome, FFmpeg sans réponse : ses lecteurs liraient la piste
-    unique quel que soit le sélecteur → refus ; FFmpeg établissant l'absence : refus aussi."""
-    from core.workflows import subtitle_sync_scan as scan_mod
-
+def test_text_file_selector_unestablished_by_probes_stops(monkeypatch, tmp_path, kind):
+    """Sonde sélective en délai dépassé sur un SRT autonome : ses lecteurs liraient la piste unique quel que soit le
+    sélecteur → arrêt avant lecture."""
     monkeypatch.setattr(cues_mod, "_select_streams",
                         lambda *_a: (_ for _ in ()).throw(cues_mod._NativeUnavailable("délai dépassé")))
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: pytest.fail("lecture"))
     ref, tgt = _srt(tmp_path / "ref.srt", _film(seed=5)), _srt(tmp_path / "tgt.srt", _film(seed=5))
-    request = {"ref": str(ref), "target": str(tgt), "type": kind, "stream_target": "0:s:m:language:fra?"}
-    assert "non établi" in _validation(request)
-    monkeypatch.setattr(scan_mod, "ffmpeg_stream_absent", lambda *_a, **_k: True)
-    assert "Aucun flux ne correspond" in _validation(request)
+    _probe_failure({"ref": str(ref), "target": str(tgt), "type": kind, "stream_target": "0:s:m:language:fra?"})
 
 
 @pytest.mark.parametrize("kind", ["audio", "auto", "subtitle"])
-def test_absence_established_by_ffmpeg_when_probes_fail(monkeypatch, tmp_path, kind):
-    from core.workflows import subtitle_sync_scan as scan_mod
-
+def test_given_selector_unestablished_by_probes_stops_before_reading(monkeypatch, tmp_path, kind):
     _probes_time_out(monkeypatch)
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: pytest.fail("lecture"))
     for name in ("ref.mkv", "tgt.mkv"):
         (tmp_path / name).write_bytes(b"x")
-    seen: list = []
-    monkeypatch.setattr(scan_mod, "ffmpeg_stream_absent",
-                        lambda _ffmpeg, path, selector, *_a: seen.append((Path(path).name, selector))
-                        or selector.endswith(":99"))
-    selector = "0:s:99" if kind == "subtitle" else "0:a:99"
-    assert "Aucun flux ne correspond" in _validation(
+    _probe_failure({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
+                    "stream_ref": "0:s:0" if kind == "subtitle" else "0:a:0", "stream_target": "1:0"})
+
+
+@pytest.mark.parametrize(("kind", "selector"), [("subtitle", "0:t:0"), ("auto", "0:t:0"), ("audio", "0:d:0")])
+def test_attachment_or_data_selector_is_refused(tmp_path, kind, selector):
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    assert "attendu pour cette analyse" in _validation(
         {"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
-         "stream_ref": "0:s:0" if kind == "subtitle" else "0:a:0", "stream_target": f"{selector}?"})
-    assert ("tgt.mkv", selector) in seen
+         "stream_target": selector})
 
 
 @pytest.mark.parametrize("selector", ["?", " ? "])
@@ -1879,3 +1887,14 @@ def test_type_imposed_by_the_selector_is_checked_when_probes_fail(monkeypatch, t
     request = {"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
                field: selector, other: "0:s:0" if kind == "subtitle" else "0:a:0"}
     assert "attendu pour cette analyse" in _validation(request)
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto", "audio"])
+def test_attachment_established_by_the_probe_is_refused(probed, tmp_path, kind):
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).touch()
+        probed[name] = _streams((0, "audio", "eac3", "eng"), (1, "attachment", "ttf", "und"),
+                                (2, "subtitle", "subrip", "eng"))
+    assert "pièce jointe" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+                                          "type": kind, "stream_ref": "0:2" if kind != "audio" else "0:0",
+                                          "stream_target": "0:1"})

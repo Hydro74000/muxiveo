@@ -2356,6 +2356,8 @@ def test_sync_scan_analysis_under_the_token(monkeypatch, tmp_path, kind, ending)
 
     scanner = SimpleNamespace(scan=analyse, measure=analyse)
     monkeypatch.setattr(subtitle_sync_scan, "SubtitleSyncScanner", lambda *a, **k: scanner)
+    # Flux donnés établis (fichiers fictifs : aucune sonde) ; seule l'analyse est sous le jeton.
+    monkeypatch.setattr(subtitle_sync_scan, "check_explicit_streams", lambda *_a, **_k: {})
     ctx, sink = _sync_ctx(tmp_path, scanner if kind == "audio" else None)
     holder["ctx"] = ctx
     output = tmp_path / "calibration.json"

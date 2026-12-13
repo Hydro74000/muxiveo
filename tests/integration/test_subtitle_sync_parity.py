@@ -284,14 +284,3 @@ def test_language_specifier_on_audio_and_subtitle_files_cli_and_service(pair, ca
                          "stream_ref": selector, "stream_target": selector})
         assert SyncCalibration.from_dict(auto.calibration) == printed
 
-
-def test_ffmpeg_establishes_absent_streams_when_probes_fail(pair):
-    """Lecteur des mesures interrogé quand les sondes n'ont rien établi : absence et présence, SRT autonome et MKV."""
-    from core.workflows.subtitle_sync_scan import ffmpeg_stream_absent
-
-    late = pair.master.parent / "eng_late.srt"
-    assert ffmpeg_stream_absent("ffmpeg", late, "0:s:m:language:fra") is True
-    assert ffmpeg_stream_absent("ffmpeg", late, "0:s:0") is False
-    assert ffmpeg_stream_absent("ffmpeg", pair.master_av, "0:a:99") is True
-    assert ffmpeg_stream_absent("ffmpeg", pair.master_av, "0:s:m:language:eng") is False
-    assert ffmpeg_stream_absent("ffmpeg", pair.master_av, "0:a:0") is False

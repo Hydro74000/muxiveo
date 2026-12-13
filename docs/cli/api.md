@@ -357,9 +357,9 @@ sous-titre) et Hybrid.
   hors des codecs texte de la synchro automatique (image, autre codec ou codec inconnu) ; un flux de nature
   inattendue (vidéo, cible audio en type `subtitle`, sous-titre en type `audio`, référence sous-titre d'une cible
   audio) ; un sélecteur donné vide, dont le premier élément est un index non décimal (`0x8`, `010` : écrire `0:8`)
-  ou finit par `??` (« ? » seul : vide), ou qui ne désigne aucun flux (sonde, sinon FFmpeg si les sondes n'ont pas
-  répondu ; fichier texte : flux non établi refusé) ; aucun flux convenable pour un sélecteur omis (sonde
-  impossible : `workflow_failed`) ; type imposé par le préfixe du sélecteur (`0:v:0`) contrôlé même sans sonde ;
+  ou finit par `??` (« ? » seul : vide), qui ne désigne aucun flux ou plusieurs ; aucun flux convenable pour un
+  sélecteur omis ; type imposé par le préfixe du sélecteur (`0:v:0`, `0:t:0`) contrôlé avant toute sonde. Sélecteur
+  donné que la sonde ne peut établir (FFprobe en échec ou délai dépassé) : `workflow_failed`, aucune lecture ;
   référence et cible dans un même fichier (liens physiques et copie `BACKUP` d'une playlist du même disque compris)
   : fichier texte ou sélecteurs égaux une fois normalisés refusés sans sonde, sinon les deux flux effectifs (donnés
   ou par défaut) doivent être établis par la sonde (ni absents, ni ambigus) et distincts.
