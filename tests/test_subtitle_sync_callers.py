@@ -2537,3 +2537,88 @@ def test_measure_probes_each_file_once_without_a_given_cache(monkeypatch, tmp_pa
     ref, tgt = _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", film)
     _scanner().measure(ref, 0, tgt, 0)
     assert len(caches) == 2 and caches[0] is not None and caches[0] is caches[1]
+
+
+# ── Relecture n° 32 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_mirror_follow_settles_track_links_before_source_links(mirror):
+    """Piste de C recalée dans son fichier (référence du lien de A) : suivie d'abord, puis sources propagées des
+    références vers les dépendantes (C, puis A)."""
+    from core.workflows.sync_links import SyncLink
+
+    panel, tracks, _logs, _finished = mirror
+    c_srt = tracks["C"][1]
+    panel._sync_links["A"] = SyncLink("C", c_srt.entry_id, SyncCalibration.linear(0), "subtitle")
+    panel._sync_links["B"] = SyncLink("A", "a", SyncCalibration.linear(0), "subtitle")
+    panel._track_sync_links[c_srt.entry_id] = SyncLink("C", tracks["C"][0].entry_id, SyncCalibration.linear(0))
+    order: list[str] = []
+    panel._follow_track_links = lambda **_k: order.append("pistes") or {c_srt.entry_id}
+    panel._propagate_sync = lambda changed, *_a, **_k: order.extend(sorted(changed)) or False
+    panel._mirror_snapshot = {"A": 1, "B": 1, "C": 1}
+    panel._mirror_offsets = lambda: {"A": None, "B": 1, "C": 1}
+    panel._follow_mirror_changes()
+    assert order == ["pistes", "C", "A"]
+
+
+def test_studio_validated_proposal_is_applied_even_unchanged(mirror, monkeypatch):
+    """Source calée par une mesure audio, proposition sous-titre à relire qui retrouve les mêmes segments, validée au
+    Studio : appliquée (lien de nature « subtitle », sous-titre image en décalage forcé)."""
+    from PySide6.QtWidgets import QDialog
+
+    from core.workflows.sync_ownership import SYNC_REWRITE_MODE_OFFSET
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as studio_module
+
+    panel, tracks, logs, _finished = mirror
+    ref_audio, ref_srt = tracks["A"]
+    b_audio, srt, pgs = tracks["B"]
+    panel._on_audio_sync_done(b_audio.entry_id, ref_audio.entry_id, 600, 0.95, None)
+    assert panel._sync_links["B"].measured_kind == "audio"
+
+    class _Studio:
+        def __init__(self, *_a, calibration=None, **_k):
+            self.calibration = calibration
+            self.review_ranges_ms = ((58_000.0, 62_000.0),)
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def result_calibration(self):
+            return self.calibration, round(self.calibration.segments[0].shift_ms)
+
+    monkeypatch.setattr(studio_module, "SyncStudioDialog", _Studio)
+    monkeypatch.setattr("ui.panels.remux_panel.panel._AudioSyncReferenceDialog",
+                        lambda choices, **_k: SimpleNamespace(exec=lambda: QDialog.DialogCode.Accepted,
+                                                              selected_entry=lambda: _current(panel, ref_srt)))
+    panel._on_sync_studio_requested(_current(panel, srt))
+    assert panel._sync_links["B"].measured_kind == "subtitle"
+    assert _current(panel, pgs).sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
+    assert not any("aucune modification" in text for _level, text in logs[-3:])
+
+
+def test_studio_shows_the_measured_confidence_of_the_fallback(studio_env, tmp_path, monkeypatch):
+    studio_module, hint = studio_env
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda _self, *_a, **_k: SubtitleSyncMeasurement.unpaired(
+        SyncCalibration.linear(300), method="correlation", confidence=0.918))
+    dialog = _studio(studio_module, tmp_path, None)
+    dialog._run_auto_subtitle_sync()
+    from PySide6.QtCore import QCoreApplication
+
+    QCoreApplication.processEvents()
+    assert "92" in dialog.listen_status.text() and "100" not in dialog.listen_status.text()
+    dialog.close()
+
+
+def test_right_click_review_passes_the_measurement_summary_to_the_studio(studio_env, tmp_path):
+    studio_module, hint = studio_env
+    dialog = studio_module.SyncStudioDialog(
+        target_entry=TrackEntry(3, "subtitle", "SubRip", "", "fre", "", file_id="B"),
+        target_source_path=tmp_path / "b.mkv", target_stream_index=3,
+        reference_entry=TrackEntry(2, "subtitle", "SubRip", "", "fre", "", file_id="A"),
+        reference_source_path=tmp_path / "a.mkv", reference_stream_index=2, cadence_hint=None,
+        calibration=SyncCalibration.linear(0), review_ranges_ms=((58_000.0, 62_000.0),), review_kind="junctions",
+        review_details="Appariement (texte) : +300.0 ms, confiance 92 %.\nAvertissement")
+    dialog._goto_review_range(0)
+    text = dialog.listen_status.text()
+    assert "Appariement (texte)" in text and "Avertissement" in text
+    dialog.close()

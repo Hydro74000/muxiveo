@@ -2236,7 +2236,12 @@ class RemuxPanel(QWidget):
             # miroir a changé peut être la cible liée d'une autre (référence et cible recochées ensemble).
             # Références avant leurs dépendantes : une source n'est recalculée qu'une fois, sur l'état final (un
             # recalcul intermédiaire déplacerait des chapitres édités).
-            moved = False
+            # Pistes recalées dans leur fichier d'abord (une référence de lien peut en être une) : leurs sources
+            # sont propagées avec les autres, chaque dépendante calculée sur des références à jour.
+            moved_tracks = self._follow_track_links() if self._track_sync_links else set()
+            tracks = {track.entry_id: track for track in self._track_table.current_tracks()}
+            changed |= {tracks[entry_id].file_id for entry_id in moved_tracks if entry_id in tracks}
+            moved = bool(moved_tracks)
             for file_id in sorted(changed, key=lambda file_id: (self._link_depth(file_id), file_id)):
                 moved = self._propagate_sync({file_id}) or moved
             if moved:
@@ -3667,7 +3672,8 @@ class RemuxPanel(QWidget):
 
     def _sync_studio_dialog(self, entry: TrackEntry, target_source, reference_entry: TrackEntry | None,
                             reference_source, calibration, *, quick_validated: bool = False,
-                            review_ranges_ms: tuple[tuple[float, float], ...] = (), review_kind: str = "gaps"):
+                            review_ranges_ms: tuple[tuple[float, float], ...] = (), review_kind: str = "gaps",
+                            review_details: str = ""):
         """Synchro Studio d'une piste face à sa référence (ouvert à la main ou relecture d'une proposition ;
         ``review_kind`` : « junctions » pour une mesure de sous-titres)."""
         from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
@@ -3693,6 +3699,7 @@ class RemuxPanel(QWidget):
             quick_validated=quick_validated,
             review_ranges_ms=review_ranges_ms,
             review_kind=review_kind,
+            review_details=review_details,
             # Sans calibration à cadence : conversion d'après les vidéos, réglable dans le studio ;
             # cochée d'office sauf réglage désactivé ou refus antérieur pour cette source.
             cadence_hint=self._source_cadence(reference_entry, entry) if reference_entry is not None else None,
@@ -3733,7 +3740,7 @@ class RemuxPanel(QWidget):
 
     def _review_sync_proposal(self, target: TrackEntry, reference: TrackEntry,
                               calibration: SyncCalibration, ranges_ms: tuple[tuple[float, float], ...], *,
-                              subtitle: bool = False) -> None:
+                              subtitle: bool = False, review_details: str = "") -> None:
         """Relecture d'une synchro proposée dans le Synchro Studio, au sein de l'opération de synchro.
 
         Validée, elle est appliquée comme « Appliquer » (`_on_audio_sync_done`, ou `_on_subtitle_sync_done` pour
@@ -3749,7 +3756,7 @@ class RemuxPanel(QWidget):
                 return
             dialog = self._sync_studio_dialog(
                 target, target_source, reference, reference_source, calibration, review_ranges_ms=ranges_ms,
-                review_kind="junctions" if subtitle else "gaps",
+                review_kind="junctions" if subtitle else "gaps", review_details=review_details,
             )
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
@@ -3996,7 +4003,13 @@ class RemuxPanel(QWidget):
             )
             return
         if choice == "review":
-            self._review_sync_proposal(target, reference, calibration, ranges_ms, subtitle=True)
+            # Résumé de la mesure et avertissements gardés avec les consignes de relecture du Studio.
+            from core.workflows.subtitle_sync_scan import measurement_summary
+
+            measurement = getattr(proposal, "measurement", None)
+            details = "\n".join([measurement_summary(measurement), *measurement.warnings]) if measurement else ""
+            self._review_sync_proposal(target, reference, calibration, ranges_ms, subtitle=True,
+                                       review_details=details)
             return
         self._log_sync_proposal_dropped(target)
         self.subtitle_sync_finished.emit(False, {"entry_id": entry_id})
@@ -4077,7 +4090,10 @@ class RemuxPanel(QWidget):
                 measured.segments == shown.segments
                 and measured.cadence_mismatch is None and shown.cadence_mismatch is None
             )
-            if measured is shown or unchanged_without_cadence:
+            # Proposition à relire validée : appliquée même inchangée (nature de la mesure, politique des
+            # sous-titres image).
+            proposal = bool(getattr(dialog, "review_ranges_ms", ()))
+            if (measured is shown or unchanged_without_cadence) and not proposal:
                 self.log_message.emit("INFO", translate_text("Synchro Studio : aucune modification, synchro inchangée."))
                 return
             if reference_entry is not None and reference_entry.file_id == entry.file_id:

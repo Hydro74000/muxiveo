@@ -795,7 +795,7 @@ class SubtitleSyncScanner:
             if explicit is not None:
                 calibration = replace(calibration, cadence_mismatch=explicit)
             measurement = _unpaired(calibration, "acoustic", confidence)
-            _log(_measurement_summary(measurement))
+            _log(measurement_summary(measurement))
             return measurement
         _log(f"Lecture des sous-titres cibles ({target_source.name} #{target_stream_index})…")
         warnings: list[str] = []
@@ -832,7 +832,7 @@ class SubtitleSyncScanner:
         )
         if warnings:
             measurement = replace(measurement, warnings=tuple(dict.fromkeys((*measurement.warnings, *warnings))))
-        _log(_measurement_summary(measurement))
+        _log(measurement_summary(measurement))
         if measurement.review_junctions and not accept_review:
             raise SubtitleSyncReviewRequired(measurement)
         return measurement
@@ -875,7 +875,8 @@ def _known_language(*candidates: str | None) -> str | None:
     return next((str(value) for value in candidates if value and str(value).lower() not in ("und", "")), None)
 
 
-def _measurement_summary(measurement: SubtitleSyncMeasurement) -> str:
+def measurement_summary(measurement: SubtitleSyncMeasurement) -> str:
+    """Résumé d'une mesure (méthode, décalage, couples, jonctions, cadence, confiance mesurée)."""
     calibration = measurement.calibration
     method = {"text": "texte", "layout": "mise en page", "correlation": "corrélation", "acoustic": "acoustique"}.get(
         measurement.method, measurement.method)

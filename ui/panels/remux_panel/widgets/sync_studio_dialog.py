@@ -244,6 +244,7 @@ class SyncStudioDialog(QDialog):
         quick_validated: bool = False,
         review_ranges_ms: tuple[tuple[float, float], ...] = (),
         review_kind: str = "gaps",
+        review_details: str = "",
         cadence_hint: CadenceMismatch | None = None,
         cadence_audio_method: str = "auto",
         apply_cadence_hint: bool = True,
@@ -261,7 +262,8 @@ class SyncStudioDialog(QDialog):
 
         `review_ranges_ms` : zones sans correspondance d'une synchro cohérente
         proposée (axe de sortie), à relire avant « Valider la synchro des pistes » ; `review_kind` : « gaps » /
-        « samples » (correspondance acoustique) ou « junctions » (jonctions de sous-titres sans position sûre).
+        « samples » (correspondance acoustique) ou « junctions » (jonctions de sous-titres sans position sûre) ;
+        `review_details` : résumé de la mesure et avertissements, affichés sous les consignes.
 
         `cadence_hint` : conversion de cadence d'après les vidéos des deux sources, proposée par
         la carte Cadence à une calibration qui n'en porte pas ; cochée d'office si
@@ -412,6 +414,9 @@ class SyncStudioDialog(QDialog):
             ))
         if review_ranges_ms:
             self._set_review_ranges(review_ranges_ms, kind=review_kind)
+            if review_details and self._review_message:
+                self._review_message = "\n".join([self._review_message, review_details])
+                self.listen_status.setText(self._review_message)
             QTimer.singleShot(0, lambda: self._goto_review_range(0))
 
     def _build_cadence_frame(self, mismatch) -> QFrame:
@@ -1801,7 +1806,8 @@ class SyncStudioDialog(QDialog):
                     is_ref_sub=is_ref_sub, detect_cuts=True, cadence=options,
                     cache=self._cue_cache,
                 )
-                cal = measurement.calibration
+                # Confiance mesurée (celle du repli historique vaut 1,0 dans sa calibration).
+                cal = replace(measurement.calibration, confidence=measurement.confidence)
                 if cadence is None:
                     cal = with_cadence_method(cal, method_default)  # rapport retenu par l'appariement
                 if not self._closing:
