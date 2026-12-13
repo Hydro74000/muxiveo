@@ -2200,11 +2200,19 @@ class RemuxPanel(QWidget):
                 and self._track_inherits_source_sync(track)]
 
     def _bitmap_positions(self, file_id: str) -> dict[str, SyncCalibration]:
-        """Positions de sortie des sous-titres image qui suivent leur source, avant le changement : celle de la
-        source (miroir physique compris, où le tableau garde 0 ms), sinon leur décalage."""
-        source = self._source_calibration(file_id)
-        inherited = source.for_track("subtitle") if effective_calibration(source, "subtitle") is None else None
-        return {track.entry_id: inherited or self._track_calibration(track)
+        """Positions de sortie des sous-titres image qui suivent leur source, avant le changement, comme la route les
+        place : miroir de la préparation physique (piste sans décalage ni calibration, hors mode « offset ») →
+        décalage de l'audio de la source ; sinon leur calibration ou leur décalage (``track_sync_payload``)."""
+        from core.workflows.sync_ownership import follows_physical_mirror
+
+        sync_mode = str(self._workflow_options.get("sync_mode", "") or "")
+        sync_subtitles = str(self._workflow_options.get("sync_subtitles", "mirror") or "mirror")
+        audio = next((track for track in self._track_table.current_tracks()
+                      if track.file_id == file_id and track.is_audio and self._track_inherits_source_sync(track)),
+                     None)
+        mirror = SyncCalibration.linear(int(audio.time_shift_ms or 0)) if audio is not None else None
+        return {track.entry_id: mirror if mirror is not None and follows_physical_mirror(track, sync_mode, sync_subtitles)
+                else self._track_calibration(track)
                 for track in self._subtitle_policy_bitmaps(file_id)}
 
     def _bitmap_cannot_follow_source(self, entry: TrackEntry) -> bool:
@@ -2223,17 +2231,22 @@ class RemuxPanel(QWidget):
         )
 
         bitmaps = self._subtitle_policy_bitmaps(file_id)
+        link = self._sync_links.get(file_id)
         if not bitmaps:
+            if link is not None and link.measured_kind == "subtitle":
+                return  # sous-titres image déjà protégés : position et décalage conteneur forcé gardés
             for track in self._track_table.current_tracks():
                 if track.file_id == file_id and track.entry_id in self._policy_offset_ids:
                     self._policy_offset_ids.discard(track.entry_id)
                     track.sync_rewrite_mode = ""
             return
         for track in bitmaps:
+            # Position constante dans les deux cas : décalage conteneur forcé (jamais de préparation physique d'un
+            # sous-titre image, refusée).
+            if track.sync_rewrite_mode != SYNC_REWRITE_MODE_OFFSET:
+                track.sync_rewrite_mode = SYNC_REWRITE_MODE_OFFSET
+                self._policy_offset_ids.add(track.entry_id)
             if constant:
-                if track.sync_rewrite_mode != SYNC_REWRITE_MODE_OFFSET:
-                    track.sync_rewrite_mode = SYNC_REWRITE_MODE_OFFSET
-                    self._policy_offset_ids.add(track.entry_id)
                 continue
             position = kept.get(track.entry_id) or SyncCalibration.linear(int(track.time_shift_ms or 0))
             own_track_payload(track, position, SYNC_OWN_PROTECTED)

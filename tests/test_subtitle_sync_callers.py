@@ -2164,14 +2164,46 @@ def test_cancelling_a_protected_bitmap_keeps_the_remux_valid(mirror, tmp_path):
 
 
 def test_bitmap_protected_in_physical_mirror_keeps_its_output_position(mirror):
-    """Miroir physique : le tableau garde 0 ms pour le PGS, sa sortie suit la source (+600 ms) ; la protection
-    conserve cette position de sortie."""
+    """Miroir physique : le tableau garde 0 ms pour le PGS (ni décalage ni mode « offset »), sa sortie suit l'audio
+    de la source (+600 ms) ; une mesure sous-titre à coupes le protège à cette position de sortie."""
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._workflow_options["sync_mode"] = "physical"
+    panel._on_audio_sync_done(audio.entry_id, tracks["A"][0].entry_id, 600, 0.95, None)
+    current = _current(panel, pgs)
+    current.time_shift_ms, current.sync_calibration, current.sync_rewrite_mode = 0, None, ""
+    cuts = SyncCalibration((SyncSegment(0, 600), SyncSegment(60_000, -900)))
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, cuts)
+    pgs = _current(panel, pgs)
+    assert pgs.sync_own == "protected" and panel._track_calibration(pgs) == SyncCalibration.linear(600)
+
+
+# ── Relecture n° 24 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_protection_keeps_the_bitmap_own_shift_in_the_table(mirror):
+    """PGS placé à +250 ms dans le tableau (sortie : +250 ms) : la protection garde +250 ms, pas le décalage de la
+    source."""
+    panel, tracks, _logs, _finished = mirror
+    _audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    panel._track_table.update_time_shift(pgs.entry_id, 250)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    pgs = _current(panel, pgs)
+    assert pgs.sync_own == "protected" and panel._track_calibration(pgs) == SyncCalibration.linear(250)
+
+
+def test_second_cut_recomposition_keeps_the_protected_bitmap_offset_in_physical_mode(mirror, tmp_path):
+    from core.workflows.sync_ownership import SYNC_REWRITE_MODE_OFFSET
+
     panel, tracks, _logs, _finished = mirror
     _audio, srt, pgs = tracks["B"]
     panel._workflow_options["sync_mode"] = "physical"
     panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
-    _current(panel, pgs).time_shift_ms = 0  # miroir physique : position portée par la source
-    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
-    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
-    pgs = _current(panel, pgs)
-    assert pgs.sync_own == "protected" and panel._track_calibration(pgs) == SyncCalibration.linear(600)
+    for cut in (-1_500, -2_500):
+        cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, cut)))
+        panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+        current = _current(panel, pgs)
+        assert current.sync_own == "protected" and current.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
+        assert panel._track_calibration(current) == SyncCalibration.linear(600)
