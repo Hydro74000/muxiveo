@@ -2248,3 +2248,47 @@ def test_audio_measure_replacing_the_subtitle_link_keeps_the_protected_bitmap_of
     current = _current(panel, pgs)
     assert current.sync_own == "protected" and current.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
     assert panel._track_calibration(current) == SyncCalibration.linear(600)
+
+
+# ── Relecture n° 26 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_inherited_pitch_only_calibration_keeps_the_bitmap_mirror_position(mirror):
+    """Miroir physique, source à correction de hauteur seule (sans effet sur un sous-titre) héritée par le PGS, audio
+    coché à +600 ms : la préparation place le PGS à +600 ms (miroir) ; la protection le garde à +600 ms."""
+    from dataclasses import replace
+
+    from core.workflows.sync_ownership import follows_physical_mirror
+
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._workflow_options["sync_mode"] = "physical"
+    pitch = replace(SyncCalibration.linear(0), cadence_pitch_factor=1.001).to_dict()
+    current_audio, current_pgs = _current(panel, audio), _current(panel, pgs)
+    current_audio.time_shift_ms, current_audio.sync_calibration = 600, pitch
+    current_pgs.time_shift_ms, current_pgs.sync_calibration, current_pgs.sync_rewrite_mode = 0, pitch, ""
+    assert follows_physical_mirror(current_pgs, "physical", "mirror")
+    cuts = SyncCalibration((SyncSegment(0, 600), SyncSegment(60_000, -900)))
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, cuts)
+    pgs = _current(panel, pgs)
+    assert pgs.sync_own == "protected" and panel._track_calibration(pgs) == SyncCalibration.linear(600)
+
+
+def test_audio_measure_keeps_the_forced_offset_of_a_bitmap_shift_typed_by_the_user(mirror):
+    """PGS protégé puis décalé à la main (+450 ms, synchro propre ``user``) : une mesure audio de la source garde son
+    décalage et son mode « offset » forcé (jamais préparé)."""
+    from core.workflows.sync_ownership import SYNC_REWRITE_MODE_OFFSET
+
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._workflow_options["sync_mode"] = "physical"
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    panel._track_table.update_time_shift(pgs.entry_id, 450)
+    panel._on_track_time_shift_edited(_current(panel, pgs))
+    assert _current(panel, pgs).sync_own == "user"
+    panel._on_audio_sync_done(audio.entry_id, tracks["C"][0].entry_id, 700, 0.95, None)
+    current = _current(panel, pgs)
+    assert current.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
+    assert panel._track_calibration(current) == SyncCalibration.linear(450)

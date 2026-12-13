@@ -2237,10 +2237,11 @@ class RemuxPanel(QWidget):
             if link is not None and link.measured_kind == "subtitle":
                 return  # sous-titres image déjà protégés : position et décalage conteneur forcé gardés
             for track in self._track_table.current_tracks():
-                # Sous-titre image protégé (position constante gardée, une mesure audio ne le lève pas) : jamais
-                # préparé, son décalage conteneur forcé reste.
+                # Seuls les sous-titres image qui suivent de nouveau leur source le perdent : une synchro propre
+                # (protégée ou saisie, qu'une mesure audio ne lève pas) garde son décalage conteneur forcé (jamais
+                # préparé).
                 if (track.file_id == file_id and track.entry_id in self._policy_offset_ids
-                        and not (track.sync_own == SYNC_OWN_PROTECTED and track.entry_id in self._own_sync_entry_ids)):
+                        and self._track_inherits_source_sync(track)):
                     self._policy_offset_ids.discard(track.entry_id)
                     track.sync_rewrite_mode = ""
             return
