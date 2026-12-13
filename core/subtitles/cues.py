@@ -320,6 +320,11 @@ class _NativeUnavailable(Exception):
     """Lecture native impossible : le repli FFmpeg tranche (motif pour le journal)."""
 
 
+class _ProbeRejected(_NativeUnavailable):
+    """Sonde FFprobe terminée en erreur (sélecteur refusé, fichier illisible) : réponse stable, mémorisable, à la
+    différence d'un échec de lancement ou d'un délai dépassé."""
+
+
 @dataclass(frozen=True)
 class _RawEvent:
     timestamp_ns: int
@@ -557,7 +562,7 @@ def _probe_json(command: list[str], cancel_event: threading.Event | None, *, tim
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise _NativeUnavailable(f"sonde FFprobe ({exc})") from exc
     if result.returncode:
-        raise _NativeUnavailable("sonde FFprobe en échec")
+        raise _ProbeRejected("sonde FFprobe en échec")
     try:
         payload = json.loads(result.stdout or "{}")
     except ValueError as exc:
@@ -568,7 +573,8 @@ def _probe_json(command: list[str], cancel_event: threading.Event | None, *, tim
 def select_subtitle_streams(path: Path, spec: str, ffprobe: str, cancel_event: threading.Event | None,
                             cache: PreparationCache | None = None) -> list[int]:
     """Index des flux qu'un spécificateur FFmpeg désigne (``ffprobe -select_streams``), mémorisés par identité du
-    fichier dans ``cache`` (choix des flux et lecture d'une même mesure)."""
+    fichier dans ``cache`` (choix des flux et lecture d'une même mesure). Sélecteur refusé par FFprobe : aucun flux,
+    réponse mémorisée aussi ; échec de lancement ou délai dépassé : exception, jamais mémorisée."""
     from core.workflows.preparation_cache import file_identity
 
     identity = file_identity(Path(path)) if cache is not None else None
@@ -576,7 +582,10 @@ def select_subtitle_streams(path: Path, spec: str, ffprobe: str, cancel_event: t
     cached = cache.subtitle_cues(identity, key) if cache is not None and identity else None
     if cached is not None:
         return list(cached)
-    indexes = _select_streams(path, spec, ffprobe, cancel_event)
+    try:
+        indexes = _select_streams(path, spec, ffprobe, cancel_event)
+    except _ProbeRejected:
+        indexes = []
     if cache is not None and identity is not None and file_identity(Path(path)) == identity:
         cache.store_subtitle_cues(identity, key, tuple(indexes))
     return indexes

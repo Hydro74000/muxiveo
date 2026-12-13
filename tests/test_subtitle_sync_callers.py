@@ -856,3 +856,101 @@ def test_studio_drops_a_result_when_the_conversion_is_refused_during_the_analysi
     assert dialog._on_auto_sub_sync_ready(measured) is False
     assert dialog.cadence_declined and dialog.current_calibration.active_cadence is None
     dialog.close()
+
+
+# ── Relecture n° 4 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_text_file_selectors_never_compare_a_stream_with_itself(probed, tmp_path):
+    srt = tmp_path / "one.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nBonjour\n", encoding="utf-8")
+    with pytest.raises(SubtitleSyncError, match="Aucune autre piste"):
+        default_sync_streams("ffprobe", srt, srt, "0:s", None)
+    with pytest.raises(SubtitleSyncError, match="Aucune piste de référence"):
+        default_sync_streams("ffprobe", srt, srt, None, "0:s:0?")
+    with pytest.raises(SubtitleSyncError, match="même flux"):
+        default_sync_streams("ffprobe", srt, srt, "0:s", "0:s:0?")
+    probed["one.mkv"] = _streams((0, "subtitle", "subrip", "eng"), (1, "subtitle", "subrip", "eng"))
+    one = tmp_path / "one.mkv"
+    with pytest.raises(SubtitleSyncError, match="même flux"):
+        default_sync_streams("ffprobe", one, one, "0:1", "0:s:1?")
+
+
+def test_reference_probe_failure_leaves_the_reading_decide(monkeypatch, tmp_path):
+    import threading
+
+    payloads = {"tgt.mkv": _streams((0, "audio", "ac3", "fre"), (1, "subtitle", "subrip", "fre"))}
+
+    def probe(path, *_a):
+        if Path(path).name not in payloads:
+            raise cues_mod._ProbeRejected("sonde FFprobe en échec")
+        return payloads[Path(path).name]
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", probe)
+    ref, tgt = tmp_path / "ref.mkv", tmp_path / "tgt.mkv"
+    assert default_sync_streams("ffprobe", ref, tgt, "0:a:0", None) == ("0:a:0", "0:1", "")
+    cancel = threading.Event()
+    cancel.set()
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload",
+                        lambda *_a: (_ for _ in ()).throw(SubtitleSyncError(cues_mod.CANCELLED_MESSAGE)))
+    with pytest.raises(SubtitleSyncError):
+        default_sync_streams("ffprobe", ref, tgt, "0:a:0", None, cancel_event=cancel)
+
+
+def test_auto_type_shares_the_selector_probe_with_the_reading(probed, monkeypatch, tmp_path):
+    from core.service.ops.sync import detect_stream_kind
+    from core.workflows.preparation_cache import PreparationCache
+
+    probed["f.mkv"] = _streams((0, "audio", "ac3", "fre"), (1, "subtitle", "subrip", "fre"))
+    path = tmp_path / "f.mkv"
+    path.write_bytes(b"x")
+    calls: list[str] = []
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda _p, spec, *_a: calls.append(spec) or [1])
+    cache = PreparationCache()
+    assert detect_stream_kind("ffprobe", path, "0:m:language:fra", cache=cache) == "subtitle"
+    assert cues_mod.select_subtitle_streams(path, cues_mod.ffprobe_stream_spec("0:m:language:fra"), "ffprobe",
+                                            None, cache) == [1]
+    assert calls == ["m:language:fra"]
+
+
+def test_rejected_selector_is_remembered_but_a_launch_failure_is_not(monkeypatch, tmp_path):
+    from core.workflows.preparation_cache import PreparationCache
+
+    path = tmp_path / "f.mkv"
+    path.write_bytes(b"x")
+    calls: list[str] = []
+
+    def rejected(_p, spec, *_a):
+        calls.append(spec)
+        raise cues_mod._ProbeRejected("sonde FFprobe en échec")
+
+    monkeypatch.setattr(cues_mod, "_select_streams", rejected)
+    cache = PreparationCache()
+    for _ in range(2):
+        assert cues_mod.select_subtitle_streams(path, "s:zbad", "ffprobe", None, cache) == []
+    assert calls == ["s:zbad"]
+
+    def failed(_p, spec, *_a):
+        calls.append(spec)
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai)")
+
+    monkeypatch.setattr(cues_mod, "_select_streams", failed)
+    for _ in range(2):
+        with pytest.raises(cues_mod._NativeUnavailable):
+            cues_mod.select_subtitle_streams(path, "s:other", "ffprobe", None, cache)
+    assert calls == ["s:zbad", "s:other", "s:other"]
+
+
+def test_cancel_all_syncs_releases_the_forced_bitmap_offset(mirror):
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    assert _current(panel, pgs).sync_rewrite_mode == "offset"
+    panel._on_global_sync_cancel_requested()
+    pgs = _current(panel, pgs)
+    assert pgs.time_shift_ms == 0 and pgs.sync_rewrite_mode == "" and not panel._policy_offset_ids
+    # Mesure audio ensuite : même résultat qu'une session neuve (PGS en miroir, mode par défaut).
+    panel._on_audio_sync_done(_current(panel, audio).entry_id, _current(panel, tracks["A"][0]).entry_id, 400, 0.95,
+                              None)
+    pgs = _current(panel, pgs)
+    assert pgs.time_shift_ms == 400 and pgs.sync_rewrite_mode == "" and not pgs.sync_own

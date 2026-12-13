@@ -86,18 +86,27 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
     def designated(path: Path, selector: str) -> dict | None:
-        """Flux désigné par un sélecteur (simple, sinon spécificateur FFmpeg résolu par la sonde, mémorisée)."""
-        items = streams(path)
-        index = resolve_subtitle_stream({"streams": items}, selector)
-        if index is None and not text_file(path):
-            try:
-                found = select_subtitle_streams(Path(path), ffprobe_stream_spec(str(selector)), ffprobe,
-                                                cancel_event, cache)
-            except SubtitleSyncError:
+        """Flux désigné par un sélecteur (simple, sinon spécificateur FFmpeg résolu par la sonde, mémorisée) ; fichier
+        texte : son flux unique. Sonde impossible : ``None`` (la lecture tranche), annulation propagée."""
+        try:
+            items = streams(path)
+            if text_file(path):
+                return items[0]
+            spec = str(selector).rstrip("?")
+            index = resolve_subtitle_stream({"streams": items}, spec)
+            if index is None:
+                try:
+                    found = select_subtitle_streams(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event,
+                                                    cache)
+                except SubtitleSyncError:
+                    raise
+                except Exception:
+                    found = []
+                index = found[0] if len(found) == 1 else None
+        except SubtitleSyncError:
+            if cancel_event is not None and cancel_event.is_set():
                 raise
-            except Exception:
-                found = []
-            index = found[0] if len(found) == 1 else None
+            return None
         return next((item for item in items if str(item.get("index")) == str(index)), None)
 
     def language(item: dict | None) -> str:
@@ -116,10 +125,15 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         target_item = next((item for item in streams(target)
                             if eligible(item) and str(item.get("index")) != excluded), None)
         if target_item is None:
-            raise SubtitleSyncError(f"Aucune piste de sous-titres texte dans {Path(target).name}.")
+            raise SubtitleSyncError(f"Aucune autre piste de sous-titres texte dans {Path(target).name}."
+                                    if excluded is not None else
+                                    f"Aucune piste de sous-titres texte dans {Path(target).name}.")
         stream_target = f"0:{target_item['index']}"
     else:
         target_item = designated(target, stream_target)
+        if same_file and ref_item is not None and target_item is not None \
+                and str(ref_item.get("index")) == str(target_item.get("index")):
+            raise SubtitleSyncError("La référence et la cible désignent le même flux.")
     if stream_ref is not None:
         kind = str(ref_item.get("codec_type") or "") if ref_item is not None else ""
         return stream_ref, stream_target, kind if kind in ("audio", "subtitle") else ""

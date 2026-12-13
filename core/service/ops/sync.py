@@ -29,12 +29,13 @@ from core.sidecar_output import SidecarConflictError, guard_for
 
 
 def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, default: str = "audio", *,
-                       cancel_event: threading.Event | None = None) -> str:
+                       cancel_event: threading.Event | None = None, cache: PreparationCache | None = None) -> str:
     """Nature d'un flux (``audio`` / ``subtitle`` / ``video``) : extension, spécificateur, sinon ffprobe (sonde
-    annulable par ``cancel_event`` : l'annulation remonte)."""
+    annulable par ``cancel_event`` : l'annulation remonte). ``cache`` : sondes partagées avec la mesure des
+    sous-titres (fichier ordinaire : sonde générale et résolution du sélecteur, une seule fois chacune)."""
     path = Path(path)
     # Playlist Blu-ray de plusieurs segments : ValueError remontée (motif du refus), avant tout raccourci.
-    analysis_title(path)
+    title = analysis_title(path)
     if path.suffix.lower() in {".srt", ".vtt", ".ass", ".ssa"}:
         return "subtitle"
     raw_spec = str(stream_spec).strip()
@@ -43,6 +44,26 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
     kind = {"s": "subtitle", "a": "audio", "v": "video", "V": "video"}.get(selector.split(":", 1)[0])
     if kind is not None:  # préfixe de type seulement (« m:title:Stereo » n'est pas un sous-titre)
         return kind
+    if cache is not None and title is None:
+        from core.subtitles.cues import (
+            SubtitleSyncError, cached_subtitle_payload, ffprobe_stream_spec, select_subtitle_streams,
+        )
+
+        try:
+            payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
+            found = select_subtitle_streams(path, ffprobe_stream_spec(raw_spec), ffprobe, cancel_event, cache)
+        except SubtitleSyncError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProbeCancelledError(str(exc)) from exc
+            return default
+        except Exception:  # nosec B110 — sonde impossible : type par défaut, la mesure tranche
+            return default
+        raw = payload.get("streams")
+        items: list = raw if isinstance(raw, list) else []
+        entry = next((item for item in items if isinstance(item, dict) and found
+                      and str(item.get("index")) == str(found[0])), None)
+        output = str(entry.get("codec_type") or "").lower() if entry is not None else ""
+        return output if output in {"audio", "subtitle", "video"} else default
     try:
         cmd = [str(ffprobe), "-v", "error", "-select_streams", selector,
                "-show_entries", "stream=codec_type", "-of", "json", *analysis_probe_args(path)]
@@ -171,14 +192,14 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     if request.output_json is not None:
         guard.claim(request.output_json, "calibration écrite")
     ffprobe, ffmpeg = ctx.tool("ffprobe"), ctx.tool("ffmpeg")
+    probe_cache = PreparationCache()  # sondes partagées par le choix des flux et la mesure des sous-titres
     port = ctx.port("detect_stream_kind", detect_stream_kind)
 
     def detect(*args: Any, default: str) -> str:  # jeton transmis à toute fonction qui l'accepte (port CLI compris)
-        return str(call_supported(port, *args, default=default, cancel_event=ctx.cancel.event))
+        return str(call_supported(port, *args, default=default, cancel_event=ctx.cancel.event, cache=probe_cache))
 
     log = ctx.events.log
     stream_ref, stream_target = request.stream_ref, request.stream_target
-    probe_cache = PreparationCache()  # sondes partagées par le choix des flux et la mesure des sous-titres
     if request.type == "auto":
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
         tgt_kind = detect(ffprobe, request.target, stream_target, default="audio")

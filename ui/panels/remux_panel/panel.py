@@ -1368,7 +1368,7 @@ class RemuxPanel(QWidget):
         self._sync_links.clear()
         self._auto_sync_entry_ids.clear()
         self._own_sync_entry_ids.clear()
-        self._policy_offset_ids.clear()
+        self._release_policy_offsets()
         self._track_sync_links.clear()
         self._last_reference_ids.clear()
         self._source_reference_ids.clear()
@@ -2161,6 +2161,14 @@ class RemuxPanel(QWidget):
         self._sync_entry_calibrations()
         self._apply_bitmap_policy(file_id, kept, constant=stored is None)
         return updated
+
+    def _release_policy_offsets(self) -> None:
+        """Décalages conteneur forcés par la politique d'une mesure sous-titre retirés (annulation de toutes les
+        synchros, réinitialisation) : mode de réécriture des pistes rendu à son défaut."""
+        for track in self._track_table.current_tracks():
+            if track.entry_id in self._policy_offset_ids:
+                track.sync_rewrite_mode = ""
+        self._policy_offset_ids.clear()
 
     def _subtitle_policy_bitmaps(self, file_id: str) -> list[TrackEntry]:
         """Sous-titres image qui suivent une source synchronisée par une mesure faite sur un sous-titre."""
@@ -3001,7 +3009,7 @@ class RemuxPanel(QWidget):
         self._sync_links.clear()
         self._auto_sync_entry_ids.clear()
         self._own_sync_entry_ids.clear()
-        self._policy_offset_ids.clear()
+        self._release_policy_offsets()
         self._track_sync_links.clear()
         self._audio_sync_results.clear()
         self._chapter_sync_cancelled_source_ids.clear()

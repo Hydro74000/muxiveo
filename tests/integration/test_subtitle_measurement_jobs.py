@@ -300,3 +300,101 @@ def test_auto_sync_never_blocks_a_track_level_sync_of_the_same_job(media, tmp_pa
                                                                          auto_sync=True), _Logger())  # type: ignore[arg-type]
     _audio, srt, _pgs = config.sources[1].tracks
     assert srt.sync_own == "user" and srt.time_shift_ms == 700
+
+
+# ── Panneau Conteneur (lot A4) : lien de mesure sous-titre sauvegardé, coupe sur la référence, remux réel ──────────
+
+
+@pytest.fixture(scope="module")
+def panel_media(tmp_path_factory):
+    from tests._bluray_ts import erase, subtitle
+
+    folder = tmp_path_factory.mktemp("subtitle-link-panel")
+    srt = folder / "cues.srt"
+    srt.write_text(_SRT, encoding="utf-8")
+    sup = folder / "cues.sup"
+    sup.write_bytes(_sup([(600, subtitle(1)), (1200, erase())]))
+    files = {}
+    for name, frequency in (("A", 440), ("B", 660), ("C", 880)):
+        path = folder / f"{name}.mkv"
+        inputs = ["-f", "lavfi", "-i", "color=s=64x64:r=25:d=8", "-f", "lavfi",
+                  "-i", f"sine=frequency={frequency}:duration=8", "-i", str(srt)]
+        maps = ["-map", "0:v", "-map", "1:a", "-map", "2:s"]
+        codecs = ["-c:v", "ffv1", "-c:a", "ac3", "-c:s:0", "srt"]
+        if name == "B":
+            inputs += ["-copyts", "-i", str(sup)]
+            maps += ["-map", "3:s"]
+            codecs += ["-c:s:1", "copy"]
+        _ffmpeg(*inputs, *maps, *codecs, str(path))
+        files[name] = path
+    return files
+
+
+@pytest.mark.parametrize("backend", ["native", "ffmpeg"])
+def test_panel_subtitle_link_saved_then_cut_reference_keeps_the_pgs_in_the_muxed_output(panel_media, tmp_path,
+                                                                                         qt_app, backend):
+    """Mesure SRT constante en miroir (+600 ms) d'une source avec PGS, session sauvegardée puis rouverte, coupe
+    ajoutée à la référence : aperçu et remux réel sans refus, PGS affiché à sa position (+600 ms) dans la sortie."""
+    from core.config import AppConfig
+    from core.workflows.sync_ownership import output_position, position_config
+    from tests.test_remux import _COLOR_A, _audio, _file_info, _subtitle, _track, _video
+    from ui.panels.remux_panel import RemuxPanel, SourceFile
+    from ui.panels.remux_panel.functions import workflow as panel_workflow
+
+    panel = RemuxPanel(AppConfig())
+    try:
+        tracks: dict[str, list] = {}
+        for name, path in panel_media.items():
+            entries = [_track(1, "audio", codec="AC3", file_id=name), _track(2, "subtitle", codec="SRT", file_id=name)]
+            entries[0].orig_codec, entries[1].orig_codec = "ac3", "subrip"
+            subs = [_subtitle(index=2)]
+            if name == "A":
+                video = _track(0, "video", codec="FFV1", file_id=name)
+                video.orig_codec = "ffv1"
+                entries.insert(0, video)
+            if name == "B":
+                pgs = _track(3, "subtitle", codec="PGS", file_id=name)
+                pgs.orig_codec = "hdmv_pgs_subtitle"
+                entries.append(pgs)
+                subs.append(_subtitle(index=3, codec="hdmv_pgs_subtitle"))
+            info = _file_info(path=path, videos=[_video(index=0, codec="ffv1", frame_rate="25")],
+                              audios=[_audio(index=1, codec="ac3", channels=1)], subs=subs)
+            info.duration_s, info.size_bytes = 8.0, path.stat().st_size
+            panel._source_files.append(SourceFile(id=name, path=path, color=_COLOR_A, info=info, tracks=entries))
+            panel._source_names[name] = path.name
+            panel._source_colors[name] = _COLOR_A
+            panel._track_table.append_tracks(_COLOR_A, entries)
+            tracks[name] = [entry for entry in entries if entry.track_type != "video"]
+        output = tmp_path / f"out-{backend}.mkv"
+        panel._output_edit.setText(str(output))
+        _audio_b, srt_b, pgs_b = tracks["B"]
+        panel._on_subtitle_sync_done(srt_b.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+        session = panel_workflow._session_job(panel)
+        panel_workflow.restore(panel, panel.collect_config(), [source.info for source in panel._source_files],
+                               session["_muxiveo_session"])
+
+        def current(entry):
+            return next(track for track in panel._track_table.current_tracks() if track.entry_id == entry.entry_id)
+
+        # Coupe de 1 s à 3 s sur la référence (A, recalée sur C) : la source B redevient complexe.
+        cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(3000, -1000)))
+        panel._on_audio_sync_done(current(tracks["A"][0]).entry_id, current(tracks["C"][0]).entry_id, 0, 0.95, cuts)
+        pgs_b = current(pgs_b)
+        assert pgs_b.sync_own == "protected"
+        config = panel.collect_config()
+        config.mux_backend = backend
+        config.output = output
+        config.work_dir = tmp_path / "work"
+        remux = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True)
+        plan = remux.compile_plan(config)  # aperçu
+        assert remux.validate(config, plan=plan) == []
+        index = next(i for i, source in enumerate(config.sources)
+                     if any(track.entry_id == pgs_b.entry_id for track in source.tracks))
+        exported = next(track for track in config.sources[index].tracks if track.entry_id == pgs_b.entry_id)
+        assert output_position(position_config(config), exported, index) == SyncCalibration.linear(600)
+        state = wait_task(remux.run(config), timeout=180.0)
+        assert state["failed"] is None, state["failed"]
+    finally:
+        panel.close()
+    # Source : affiché de 600 à 1 200 ms ; sortie : de 1 200 à 1 800 ms.
+    assert _pgs_shown(output, (900, 1500, 2100)) == [False, True, False]
