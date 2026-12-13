@@ -2042,6 +2042,14 @@ class RemuxPanel(QWidget):
         )
         return self._output_calibration(entry) if entry is not None else self._source_calibration(link.reference_file_id)
 
+    def _settled_reference_calibration(self, link: SyncLink) -> SyncCalibration:
+        """Position de la référence d'un lien pendant une propagation en cascade : pistes recalées dans leur fichier
+        suivies d'abord (une source recalculée dans le même passage déplace ses pistes recalées), jamais une position
+        provisoire (une dépendante recalculée deux fois déplacerait des chapitres édités)."""
+        if self._track_sync_links:
+            self._follow_track_links()
+        return self._reference_calibration(link)
+
     def _sync_depends_on(self, file_id: str, other_file_id: str) -> bool:
         """La synchro de `file_id` découle-t-elle, même indirectement, de celle de `other_file_id` ?"""
         return depends_on(self._sync_links, file_id, other_file_id)
@@ -2740,7 +2748,7 @@ class RemuxPanel(QWidget):
         # Liens entre fichiers sans boucle (`_break_sync_loops`, refus à la création) : passes bornées.
         for _ in range(2 * (len(self._sync_links) + len(self._track_sync_links)) + 2):
             updates = propagate(
-                self._sync_links, pending_files, reference_position=self._reference_calibration,
+                self._sync_links, pending_files, reference_position=self._settled_reference_calibration,
                 current=self._source_calibration,
                 apply=lambda file_id, calibration, negligible: self._set_source_calibration(
                     file_id, calibration, negligible=negligible)) if pending_files else []
@@ -4004,10 +4012,13 @@ class RemuxPanel(QWidget):
             return
         if choice == "review":
             # Résumé de la mesure et avertissements gardés avec les consignes de relecture du Studio.
-            from core.workflows.subtitle_sync_scan import measurement_summary
-
             measurement = getattr(proposal, "measurement", None)
-            details = "\n".join([measurement_summary(measurement), *measurement.warnings]) if measurement else ""
+            details = "\n".join([
+                translate_text("Synchronisation automatique terminée ({offset} ms, confiance {conf}).",
+                               offset=f"{measurement.calibration.segments[0].shift_ms:+.1f}",
+                               conf=f"{measurement.confidence:.0%}"),
+                *(translate_text(str(warning)) for warning in measurement.warnings),
+            ]) if measurement is not None else ""
             self._review_sync_proposal(target, reference, calibration, ranges_ms, subtitle=True,
                                        review_details=details)
             return
@@ -4100,11 +4111,13 @@ class RemuxPanel(QWidget):
                 self._link_track_sync(entry, reference_entry, measured)
                 self._apply_track_only_sync(entry, reference_entry, measured, "Synchro Studio", manual=True)
                 self._schedule_cadence_method(entry, reference_entry)
+                self._finish_studio_proposal(entry, proposal)
                 return
             if not self._track_inherits_source_sync(entry):
                 self._apply_track_only_sync(entry, reference_entry, measured, "Synchro Studio", manual=True)
                 # Synchro relative validée : les vitesses d'une référence convertie s'y annuleraient.
                 self._schedule_cadence_method(entry, reference_entry, measured)
+                self._finish_studio_proposal(entry, proposal)
                 return
             # Synchro réglée face à l'audio d'origine de la référence : même application que les mesures. Cible
             # sous-titre : lien de nature « subtitle » (politique des sous-titres image de la source, lot A3).
@@ -4146,6 +4159,13 @@ class RemuxPanel(QWidget):
             reviewed = tuple(getattr(dialog, "review_ranges_ms", ()) or ())
             if reviewed:
                 self._log_sync_reviewed(reviewed)
+            self._finish_studio_proposal(entry, proposal)
+
+    def _finish_studio_proposal(self, entry: TrackEntry, proposal: bool) -> None:
+        """Proposition sous-titre validée dans le Synchro Studio : fin signalée comme une validation de proposition
+        (``subtitle_sync_finished``, lot A4)."""
+        if proposal and entry.is_subtitle:
+            self.subtitle_sync_finished.emit(True, {"entry_id": entry.entry_id})
 
 
     def _schedule_cadence_method(self, entry: TrackEntry, reference_entry: TrackEntry | None,

@@ -1872,8 +1872,9 @@ class SyncStudioDialog(QDialog):
             cal = replace(cal, segments=(SyncSegment(0, 0.0),), quick_check=False)
         self.quick_validated = bool(getattr(cal, "quick_check", False))
         if self._measurement_transform is not None:
-            # Mesure relative à la référence brute : convertie une seule fois (position absolue).
-            cal = self._measurement_transform(cal)
+            # Mesure relative à la référence brute : convertie une seule fois (position absolue) ; confiance de la
+            # mesure gardée (la composition prend le minimum avec celle de la position de la référence).
+            cal = replace(self._measurement_transform(cal), confidence=cal.confidence)
         self.current_calibration = cal
         self._sync_cadence_controls()
         first_shift = cal.segments[0].shift_ms

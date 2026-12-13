@@ -2622,3 +2622,83 @@ def test_right_click_review_passes_the_measurement_summary_to_the_studio(studio_
     text = dialog.listen_status.text()
     assert "Appariement (texte)" in text and "Avertissement" in text
     dialog.close()
+
+
+# ── Relecture n° 33 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_chain_through_a_track_relinked_in_the_intermediate_source_recomputes_once(mirror):
+    """C → A → B, le lien de B porte sur une piste de A recalée dans son fichier : un déplacement de C recalcule B
+    une seule fois, sur la position à jour de cette piste (aucun état provisoire, chapitres édités intacts)."""
+    panel, tracks, _logs, _finished = mirror
+    a_audio, a_srt = tracks["A"]
+    _b_audio, b_srt, _pgs = tracks["B"]
+    c_audio = tracks["C"][0]
+    panel._on_audio_sync_done(a_audio.entry_id, c_audio.entry_id, 200, 0.95, None)
+    panel._link_track_sync(_current(panel, a_srt), _current(panel, a_audio), SyncCalibration.linear(100))
+    panel._apply_track_only_sync(_current(panel, a_srt), _current(panel, a_audio), SyncCalibration.linear(100),
+                                 "Synchro Studio", manual=True)
+    assert panel._track_calibration(_current(panel, a_srt)) == SyncCalibration.linear(300)
+    panel._on_subtitle_sync_done(b_srt.entry_id, a_srt.entry_id, 50, 0.97, None)
+    assert panel._source_calibration("B").segments[0].shift_ms == 350
+    applied: list[float] = []
+    original = panel._set_source_calibration
+
+    def spy(file_id, calibration, **kwargs):
+        if file_id == "B":
+            applied.append(calibration.segments[0].shift_ms)
+        return original(file_id, calibration, **kwargs)
+
+    panel._set_source_calibration = spy
+    original("B", SyncCalibration.linear(0))  # écart avec la position périmée de la piste : un recalcul se verrait
+    original("C", SyncCalibration.linear(1_000))
+    panel._propagate_sync({"C"})
+    assert applied == [1_350]
+
+
+def test_studio_validated_subtitle_proposal_signals_its_end(mirror, monkeypatch):
+    test_studio_validated_proposal_is_applied_even_unchanged(mirror, monkeypatch)
+    _panel, _tracks, _logs, finished = mirror
+    assert finished and finished[-1] is True
+
+
+def test_right_click_review_details_are_translated(mirror, monkeypatch):
+    import core.subtitles.match as match
+    from core.i18n import current_language, set_current_language
+    from core.workflows.subtitle_sync_scan import SubtitleSyncReviewRequired
+
+    panel, tracks, _logs, _finished = mirror
+    _audio, srt, _pgs = tracks["B"]
+    ref_srt = tracks["A"][1]
+    measurement = replace(match.SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(300), method="text",
+                                                                 confidence=0.92),
+                          warnings=("Synchronisation automatique terminée (+1.0 ms, confiance 50%).",))
+    captured: dict = {}
+    monkeypatch.setattr(panel, "_confirm_coherent_sync", lambda *_a, **_k: "review")
+    monkeypatch.setattr(panel, "_review_sync_proposal", lambda *_a, **kwargs: captured.update(kwargs))
+    previous = current_language()
+    set_current_language("eng")
+    try:
+        panel._on_subtitle_sync_review(srt.entry_id, ref_srt.entry_id, SyncCalibration.linear(300),
+                                       ((58_000.0, 62_000.0),), SubtitleSyncReviewRequired(measurement))
+    finally:
+        set_current_language(previous)
+    assert "Automatic synchronization completed" in captured["review_details"]
+    assert "terminée" not in captured["review_details"]
+
+
+def test_absolute_studio_keeps_the_measured_confidence(studio_env, tmp_path, monkeypatch):
+    from core.workflows.sync_calibration import compose_calibrations
+
+    studio_module, hint = studio_env
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda _self, *_a, **_k: SubtitleSyncMeasurement.unpaired(
+        SyncCalibration.linear(300), method="correlation", confidence=0.918))
+    dialog = _studio(studio_module, tmp_path, None)
+    position = replace(SyncCalibration.linear(500), confidence=0.75)
+    dialog._measurement_transform = lambda measured: compose_calibrations(measured, position)
+    dialog._run_auto_subtitle_sync()
+    from PySide6.QtCore import QCoreApplication
+
+    QCoreApplication.processEvents()
+    assert "92" in dialog.listen_status.text() and "75" not in dialog.listen_status.text()
+    dialog.close()
