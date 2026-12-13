@@ -194,7 +194,7 @@ def test_omitted_selectors_choose_eligible_subtitles_of_the_target_language(prob
     # Cible explicite : sa langue guide la référence ; référence explicite gardée telle quelle.
     probed["tgt.mkv"]["streams"][2]["tags"]["language"] = "eng"
     assert default_sync_streams("ffprobe", ref, tgt, None, "0:2") == ("0:3", "0:2", "subtitle")
-    assert default_sync_streams("ffprobe", ref, tgt, "0:1", None) == ("0:1", "0:2", "")
+    assert default_sync_streams("ffprobe", ref, tgt, "0:1", None) == ("0:1", "0:2", "audio")  # nature sondée
 
 
 def test_language_specifier_target_resolved_by_the_probe(probed, monkeypatch, tmp_path):
@@ -772,3 +772,87 @@ def test_studio_keeps_a_remembered_cadence_refusal(qt_app, tmp_path, monkeypatch
     refused, candidate = options
     assert refused.refused and refused.video is None  # refus mémorisé : aucune conversion essayée
     assert candidate.video == hint and not candidate.video_auto and not candidate.refused
+
+
+# ── Relecture n° 3 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_right_click_respects_a_remembered_refusal_without_video_ratio(mirror, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    panel, tracks, _logs, _finished = mirror
+    srt = tracks["B"][1]
+    options: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda _self, *_a, cadence=None, **_k: options.append(cadence)
+                        or SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(0), method="text", confidence=1.0))
+    monkeypatch.setattr(panel._executor, "submit", lambda callback: callback())
+    monkeypatch.setattr("ui.panels.remux_panel.panel._AudioSyncReferenceDialog",
+                        lambda choices, **_k: SimpleNamespace(exec=lambda: QDialog.DialogCode.Accepted,
+                                                              selected_entry=lambda: tracks["A"][1]))
+    panel._cadence_declined_source_ids = {"B"}
+    panel._on_subtitle_sync_requested(srt)
+    panel._cadence_declined_source_ids = set()
+    panel._on_subtitle_sync_requested(srt)
+    refused, free = options
+    assert refused.refused and not free.refused and free.video is None
+
+
+def test_explicit_reference_excludes_itself_from_the_target_and_gives_its_nature(probed, monkeypatch, tmp_path):
+    probed["one.mkv"] = _streams((0, "audio", "eac3", "fre"), (1, "subtitle", "subrip", "eng"),
+                                 (2, "subtitle", "subrip", "eng"))
+    one = tmp_path / "one.mkv"
+    assert default_sync_streams("ffprobe", one, one, "0:s:0", None) == ("0:s:0", "0:2", "subtitle")
+    assert default_sync_streams("ffprobe", one, one, "0:0", "0:2") == ("0:0", "0:2", "audio")
+    from core.workflows.preparation_cache import PreparationCache
+
+    calls: list[str] = []
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda path, spec, *_a: calls.append(spec) or [0])
+    (tmp_path / "one.mkv").write_bytes(b"x")
+    cache = PreparationCache()
+    assert default_sync_streams("ffprobe", one, one, "0:m:language:fre", "0:2", cache=cache)[2] == "audio"
+    assert cues_mod.select_subtitle_streams(one, "m:language:fre", "ffprobe", None, cache) == [0]
+    assert calls == ["m:language:fre"]  # nature de la référence puis lecture : une seule sonde
+
+
+def test_service_reads_video_cadence_from_the_shared_probe(monkeypatch, tmp_path):
+    from core.service.ops.sync import _video_fps
+
+    payload = _streams((0, "video", "mjpeg", "und"), (1, "video", "hevc", "und"), (2, "subtitle", "subrip", "eng"))
+    payload["streams"][0]["disposition"] = {"attached_pic": 1}
+    payload["streams"][1]["avg_frame_rate"] = "24000/1001"
+    calls: list = []
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda p, *_a: calls.append(p) or payload)
+    monkeypatch.setattr("core.inspector.FileInspector.inspect", lambda *_a, **_k: pytest.fail("inspection inutile"))
+    (tmp_path / "f.mkv").write_bytes(b"x")
+    from core.workflows.preparation_cache import PreparationCache
+
+    ctx, _sink = _ctx()
+    cache = PreparationCache()
+    assert _video_fps(ctx, tmp_path / "f.mkv", lambda *a, **k: None, cache) == "24000/1001"
+    assert _video_fps(ctx, tmp_path / "f.mkv", lambda *a, **k: None, cache) == "24000/1001"
+    assert len(calls) == 1
+
+
+def test_studio_drops_a_result_when_the_conversion_is_refused_during_the_analysis(qt_app, tmp_path, monkeypatch):
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as studio_module
+
+    monkeypatch.setattr(studio_module.SyncStudioDialog, "_load_segment_audio_async", lambda *_a, **_k: None)
+    monkeypatch.setattr(studio_module.SyncStudioDialog, "_resolve_cadence_method", lambda *_a, **_k: None)
+    hint = detect_cadence_from_metadata("24/1", "25/1")
+    dialog = studio_module.SyncStudioDialog(
+        target_entry=TrackEntry(3, "subtitle", "SubRip", "", "fre", "", file_id="B"),
+        target_source_path=tmp_path / "b.mkv", target_stream_index=3,
+        reference_entry=TrackEntry(2, "subtitle", "SubRip", "", "fre", "", file_id="A"),
+        reference_source_path=tmp_path / "a.mkv", reference_stream_index=2,
+        cadence_hint=hint, apply_cadence_hint=False,
+    )
+    dialog._executor = SimpleNamespace(submit=lambda _callback: None, shutdown=lambda **_k: None)  # type: ignore
+    dialog._run_auto_subtitle_sync()
+    dialog.cadence_check.setChecked(True)
+    dialog.cadence_check.setChecked(False)  # refus exprimé pendant l'analyse
+    assert dialog.cadence_declined
+    measured = replace(SyncCalibration.linear(600), cadence_mismatch=hint)
+    assert dialog._on_auto_sub_sync_ready(measured) is False
+    assert dialog.cadence_declined and dialog.current_calibration.active_cadence is None
+    dialog.close()

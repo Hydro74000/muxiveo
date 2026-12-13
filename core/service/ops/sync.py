@@ -185,18 +185,21 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
         ref_kind = detect(ffprobe, request.ref, stream_ref, default="audio")
     elif request.type == "subtitle":
         tgt_kind = ref_kind = ""
-        if stream_ref is None or stream_target is None:
-            # Sélecteur omis : sous-titre texte éligible (cible), même langue d'abord (référence), sinon audio.
-            from core.workflows.subtitle_sync_scan import SubtitleSyncError, default_sync_streams
+        # Sélecteur omis : sous-titre texte éligible (cible), même langue d'abord (référence), sinon audio ;
+        # sélecteurs donnés : nature de la référence lue dans les sondes partagées avec la mesure.
+        from core.workflows.subtitle_sync_scan import SubtitleSyncError, default_sync_streams
 
-            choose = ctx.port("sync_streams", default_sync_streams)
-            try:
-                stream_ref, stream_target, ref_kind = call_supported(
-                    choose, ffprobe, request.ref, request.target, stream_ref, stream_target,
-                    cancel_event=ctx.cancel.event, cache=probe_cache)
-            except SubtitleSyncError as exc:
-                ctx.cancel.raise_if_cancelled()
+        choose = ctx.port("sync_streams", default_sync_streams)
+        omitted = stream_ref is None or stream_target is None
+        try:
+            stream_ref, stream_target, ref_kind = call_supported(
+                choose, ffprobe, request.ref, request.target, stream_ref, stream_target,
+                cancel_event=ctx.cancel.event, cache=probe_cache)
+        except SubtitleSyncError as exc:
+            ctx.cancel.raise_if_cancelled()
+            if omitted:
                 raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
+            ref_kind = ""  # sélecteurs explicites : la lecture tranche (diagnostic de la mesure)
         tgt_kind = "subtitle"
         ref_kind = ref_kind or detect(ffprobe, request.ref, stream_ref, default="subtitle")
     else:
@@ -219,7 +222,8 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
         is_ref_sub = ref_kind == "subtitle"
         cadence = None
         if is_ref_sub:
-            cadence = video_cadence_options(_video_fps(ctx, request.ref, log), _video_fps(ctx, request.target, log),
+            cadence = video_cadence_options(_video_fps(ctx, request.ref, log, probe_cache),
+                                            _video_fps(ctx, request.target, log, probe_cache),
                                             auto=bool(cadence_auto))
         try:
             measurement = _cancellable_analysis(ctx, lambda: SubtitleSyncScanner(
@@ -282,10 +286,10 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     return SyncScanResult(calibration=calibration, subtitle_match=subtitle_match)
 
 
-def _video_fps(ctx: ExecutionContext, path: Path, log: Any) -> Any:
-    """Cadence de la première vidéo d'un fichier (``None`` : fichier de sous-titres, aucune vidéo, inspection
-    impossible — avertissement ; l'annulation remonte)."""
-    from core.subtitles.cues import IMAGE_FILE_SUFFIXES, TEXT_FILE_SUFFIXES
+def _video_fps(ctx: ExecutionContext, path: Path, log: Any, cache: Any = None) -> Any:
+    """Cadence de la première vidéo d'un fichier, lue dans la sonde partagée avec la mesure (``None`` : fichier de
+    sous-titres, aucune vidéo, sonde impossible — avertissement ; l'annulation remonte)."""
+    from core.subtitles.cues import IMAGE_FILE_SUFFIXES, TEXT_FILE_SUFFIXES, cached_subtitle_payload
 
     if Path(path).suffix.lower() in TEXT_FILE_SUFFIXES | IMAGE_FILE_SUFFIXES:
         return None
@@ -293,14 +297,20 @@ def _video_fps(ctx: ExecutionContext, path: Path, log: Any) -> Any:
     try:
         if inspect is not None:
             return inspect(path)
-        from core.inspector import FileInspector
-
-        info = FileInspector(ffprobe_bin=ctx.tool("ffprobe"), mediainfo_bin=ctx.tool("mediainfo"),
-                             cancel_event=ctx.cancel.event, ffmpeg_bin=ctx.tool("ffmpeg"),
-                             dovi_tool_bin=ctx.tool("dovi_tool")).inspect(path)
-        return next((video.frame_rate for video in info.video_tracks if video.frame_rate), None)
+        payload = cached_subtitle_payload(Path(path), ctx.tool("ffprobe"), ctx.cancel.event, cache)
+        for stream in payload.get("streams") or ():
+            disposition = stream.get("disposition") if isinstance(stream, dict) else None
+            if (not isinstance(stream, dict) or stream.get("codec_type") != "video"
+                    or (isinstance(disposition, dict) and disposition.get("attached_pic"))):
+                continue
+            # Même règle que l'inspection (`FileInspector`) : cadence moyenne, sinon nominale.
+            rate = stream.get("avg_frame_rate") or stream.get("r_frame_rate")
+            if rate not in (None, "0/0", "0"):
+                return rate
+        return None
     except Exception as exc:
-        if error_code(exc) is ErrorCode.CANCELLED:
+        if error_code(exc) is ErrorCode.CANCELLED or ctx.cancel.event.is_set():
+            ctx.cancel.raise_if_cancelled()
             raise
         log("warning", f"Impossible d'analyser la cadence vidéo de {Path(path).name} : {exc}")
         return None

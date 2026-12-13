@@ -574,12 +574,13 @@ class SyncStudioDialog(QDialog):
         self._emit_calibration()
         self._sync_cadence_controls()
 
-    def _cadence_settings(self) -> tuple[str, str]:
-        """Réglages de conversion qui conditionnent une analyse : rapport (vide sans conversion) et
-        méthode demandée."""
+    def _cadence_settings(self) -> tuple[str, str, bool]:
+        """Réglages de conversion qui conditionnent une analyse : rapport (vide sans conversion), méthode demandée
+        et refus de la conversion proposée (une case décochée pendant l'analyse écarte son résultat)."""
         cadence = self.current_calibration.active_cadence
         ratio = str(Fraction(cadence.speed_ratio)) if cadence is not None and cadence.speed_ratio else ""
-        return ratio, self.current_calibration.cadence_method_requested if cadence is not None else ""
+        method = self.current_calibration.cadence_method_requested if cadence is not None else ""
+        return ratio, method, self.cadence_declined
 
     def _on_cadence_choice_changed(self, index: int) -> None:
         """Rapport de cadence choisi à la main : appliqué aussitôt si la conversion est cochée."""

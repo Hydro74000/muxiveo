@@ -62,67 +62,71 @@ def video_cadence_options(reference_fps: str | float | Fraction | None, target_f
 def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | None,
                          stream_target: str | None, *, cancel_event=None,
                          cache: PreparationCache | None = None) -> tuple[str, str, str]:
-    """Flux d'une mesure de sous-titres dont un sélecteur est omis : ``(référence, cible, nature de la référence)``.
+    """Flux d'une mesure de sous-titres : ``(référence, cible, nature de la référence)``.
 
     Cible omise : premier sous-titre **éligible** (texte). Référence omise : premier sous-titre éligible de la langue
-    de la cible, sinon premier éligible, sinon premier audio (mesure acoustique). Sélecteur donné : conservé tel quel
-    (nature de la référence lue par le spécificateur ou la sonde). ``cache`` : sonde partagée avec la mesure."""
+    de la cible, sinon premier éligible, sinon premier audio (mesure acoustique). Référence et cible dans le même
+    fichier : jamais le même flux. Sélecteur donné : conservé tel quel, nature de la référence lue dans la sonde
+    (``""`` si elle ne la désigne pas). ``cache`` : sondes partagées avec la mesure (une par fichier et sélecteur)."""
+    from core.lang_tags import language_key
     from core.subtitles.cues import (
         TEXT_FILE_SUFFIXES, cached_subtitle_payload, ffprobe_stream_spec, resolve_subtitle_stream,
         select_subtitle_streams,
     )
     from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
 
+    def text_file(path: Path) -> bool:
+        return Path(path).suffix.lower() in TEXT_FILE_SUFFIXES
+
     def streams(path: Path) -> list[dict]:
-        if Path(path).suffix.lower() in TEXT_FILE_SUFFIXES:
+        if text_file(path):
             return [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip", "tags": {}}]
         payload = cached_subtitle_payload(Path(path), ffprobe, cancel_event, cache)  # sonde impossible : refus
         items = payload.get("streams")
         return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
-    def language(item: dict) -> str:
-        # Langue de base (``en-US`` = ``eng``), comme les jobs et Hybrid (:func:`reference_subtitle`).
-        from core.lang_tags import language_key
+    def designated(path: Path, selector: str) -> dict | None:
+        """Flux désigné par un sélecteur (simple, sinon spécificateur FFmpeg résolu par la sonde, mémorisée)."""
+        items = streams(path)
+        index = resolve_subtitle_stream({"streams": items}, selector)
+        if index is None and not text_file(path):
+            try:
+                found = select_subtitle_streams(Path(path), ffprobe_stream_spec(str(selector)), ffprobe,
+                                                cancel_event, cache)
+            except SubtitleSyncError:
+                raise
+            except Exception:
+                found = []
+            index = found[0] if len(found) == 1 else None
+        return next((item for item in items if str(item.get("index")) == str(index)), None)
 
-        tags = item.get("tags")
+    def language(item: dict | None) -> str:
+        # Langue de base (``en-US`` = ``eng``), comme les jobs et Hybrid (:func:`reference_subtitle`).
+        tags = item.get("tags") if item is not None else None
         return (language_key(str(tags.get("language") or "")) or "und") if isinstance(tags, dict) else "und"
 
     def eligible(item: dict) -> bool:
         return (item.get("codec_type") == "subtitle"
                 and normalized_rewrite_codec(str(item.get("codec_name") or "")) in REWRITE_SUBTITLE_CODECS)
 
-    target_language = "und"
-    target_index: int | None = None
-    if stream_target is None:
-        found = next((item for item in streams(target) if eligible(item)), None)
-        if found is None:
-            raise SubtitleSyncError(f"Aucune piste de sous-titres texte dans {Path(target).name}.")
-        stream_target = f"0:{found['index']}"
-        target_language = language(found)
-        target_index = int(found["index"])
-    elif stream_ref is None:
-        items = streams(target)
-        index = resolve_subtitle_stream({"streams": items}, stream_target)
-        if index is None and Path(target).suffix.lower() not in TEXT_FILE_SUFFIXES:
-            # Spécificateur FFmpeg (``0:s:m:language:eng``…) : flux désigné par la sonde, sinon langue inconnue.
-            try:
-                found_indexes = select_subtitle_streams(Path(target), ffprobe_stream_spec(str(stream_target)),
-                                                        ffprobe, cancel_event, cache)
-            except SubtitleSyncError:
-                raise
-            except Exception:
-                found_indexes = []
-            index = found_indexes[0] if found_indexes else None
-        chosen = next((item for item in items if str(item.get("index")) == str(index)), None)
-        target_language = language(chosen) if chosen is not None else "und"
-        target_index = int(index) if index is not None else None
-    if stream_ref is not None:
-        return stream_ref, stream_target, ""
-    items = streams(reference)
     same_file = Path(reference).resolve() == Path(target).resolve()
-    # Même fichier : jamais la cible comme référence.
-    subtitles = [item for item in items if eligible(item)
-                 and not (same_file and target_index is not None and str(item.get("index")) == str(target_index))]
+    ref_item = designated(reference, stream_ref) if stream_ref is not None else None
+    if stream_target is None:
+        excluded = str(ref_item.get("index")) if same_file and ref_item is not None else None
+        target_item = next((item for item in streams(target)
+                            if eligible(item) and str(item.get("index")) != excluded), None)
+        if target_item is None:
+            raise SubtitleSyncError(f"Aucune piste de sous-titres texte dans {Path(target).name}.")
+        stream_target = f"0:{target_item['index']}"
+    else:
+        target_item = designated(target, stream_target)
+    if stream_ref is not None:
+        kind = str(ref_item.get("codec_type") or "") if ref_item is not None else ""
+        return stream_ref, stream_target, kind if kind in ("audio", "subtitle") else ""
+    target_language = language(target_item)
+    excluded = str(target_item.get("index")) if same_file and target_item is not None else None
+    items = streams(reference)
+    subtitles = [item for item in items if eligible(item) and str(item.get("index")) != excluded]
     found = (next((item for item in subtitles if target_language != "und" and language(item) == target_language), None)
              or next(iter(subtitles), None))
     if found is not None:

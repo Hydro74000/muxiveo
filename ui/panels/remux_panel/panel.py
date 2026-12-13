@@ -3696,7 +3696,8 @@ class RemuxPanel(QWidget):
         video = self._source_cadence(reference_entry, entry) if is_ref_sub else None
         declined = entry.file_id in self._cadence_declined_source_ids
         auto = bool(getattr(self._config, "sync_cadence_auto_apply", True)) and not declined
-        cadence = (CadenceOptions(refused=True) if declined and video is not None
+        # Refus mémorisé : aucune conversion essayée, rapport des vidéos connu ou non (comme le Synchro Studio).
+        cadence = (CadenceOptions(refused=True) if declined
                    else CadenceOptions(video=video, video_auto=auto and video is not None))
         cadence_method = str(getattr(self._config, "sync_cadence_audio_method", "auto") or "auto")
         reference_info = (SubtitleTrackInfo.of(reference_entry, element_count=self._subtitle_element_count(

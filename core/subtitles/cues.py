@@ -505,7 +505,7 @@ def to_source_axis(raw_ns: int, origin_ns: int) -> float:
 
 # ── Sondes et repli FFmpeg ──────────────────────────────────────────────────────────────────────────────────────
 def probe_subtitle_payload(path: Path, ffprobe: str, cancel_event: threading.Event | None) -> dict:
-    """Format (départ, nom) et flux (index, type, codec, départ, langue) d'un fichier : une sonde."""
+    """Format (départ, nom) et flux (index, type, codec, départ, cadence, langue) d'un fichier : une sonde."""
     from core.bluray import ffprobe_input_args
 
     try:
@@ -513,7 +513,8 @@ def probe_subtitle_payload(path: Path, ffprobe: str, cancel_event: threading.Eve
     except ValueError as exc:
         raise _NativeUnavailable(str(exc)) from exc
     command = [ffprobe, "-v", "error", "-show_entries",
-               "format=start_time,format_name:stream=index,codec_type,codec_name,start_time:stream_tags=language"
+               "format=start_time,format_name:stream=index,codec_type,codec_name,start_time,avg_frame_rate,"
+               "r_frame_rate:stream_tags=language"
                ":stream_disposition=attached_pic",
                "-of", "json", *source]
     return _probe_json(command, cancel_event)
