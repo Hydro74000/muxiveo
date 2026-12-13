@@ -200,9 +200,12 @@ def test_omitted_selectors_choose_eligible_subtitles_of_the_target_language(prob
 def test_language_specifier_target_resolved_by_the_probe(probed, monkeypatch, tmp_path):
     probed["ref.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "eng"))
     probed["tgt.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "eng"))
-    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda path, spec, *_a: [1] if "eng" in spec else [])
+    seen: list[str] = []
+    monkeypatch.setattr(cues_mod, "select_subtitle_streams",
+                        lambda path, spec, *_a: seen.append(spec) or ([1] if spec == "s:m:language:eng" else []))
     assert default_sync_streams("ffprobe", tmp_path / "ref.mkv", tmp_path / "tgt.mkv", None,
                                 "0:s:m:language:eng") == ("0:1", "0:s:m:language:eng", "subtitle")
+    assert seen == ["s:m:language:eng"]  # forme acceptée par `ffprobe -select_streams` (sans index d'entrée)
 
 
 def test_reference_without_text_subtitles_falls_back_to_audio_and_target_without_is_refused(probed, tmp_path):
@@ -462,9 +465,17 @@ def test_subtitle_link_survives_the_session_and_a_cut_reference_protects_the_bit
     assert pgs.sync_own == "protected" and panel._track_calibration(pgs) == SyncCalibration.linear(600)
     assert any(level == "WARN" and "#3" in text for level, text in logs)
     from core.workflows.remux import RemuxWorkflow
+    from core.workflows.sync_ownership import output_position, position_config
 
-    errors = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(panel.collect_config())
+    config = panel.collect_config()
+    remux = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    plan = remux.compile_plan(config)  # aperçu
+    errors = remux.validate(config, plan=plan)  # lancement
     assert not [error for error in errors if "incompatible avec la piste" in error]
+    index = next(i for i, source in enumerate(config.sources) if any(t.entry_id == pgs.entry_id for t in source.tracks))
+    exported = next(t for t in config.sources[index].tracks if t.entry_id == pgs.entry_id)
+    assert output_position(position_config(config), exported, index) == SyncCalibration.linear(600)
+    assert config.sync_calibrations.get(str(index))  # la source garde ses coupes (audio, SRT réécrits)
 
 
 def test_old_sessions_without_nature_are_audio_links(mirror):
@@ -496,3 +507,191 @@ def test_jobs_service_and_direct_measure_agree_on_the_same_pair(tmp_path):
     service, _sink = _call({"ref": str(ref), "target": str(tgt), "type": "subtitle"})
     assert job == direct == SyncCalibration.from_dict(service.calibration)
     assert abs(direct.segments[0].shift_ms - 900) <= 1
+
+
+# ── Relecture n° 1 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_acoustic_branch_compares_cues_on_the_explicit_cadence_times(monkeypatch, tmp_path):
+    """Référence audio, conversion cochée au Synchro Studio : répliques de la cible converties avant la corrélation
+    (ancien ``scan(target_time_scale=…)``), conversion portée par la calibration."""
+    from core.workflows.cadence import manual_cadence_choices
+
+    pal = next(choice for choice in manual_cadence_choices() if abs(choice.time_stretch_ratio - 25 / 24) < 1e-3)
+    target = _srt(tmp_path / "tgt.srt", [(24_000.0, 25_000.0, "Une réplique assez longue")])
+    seen: list[float] = []
+    monkeypatch.setattr(SubtitleSyncScanner, "acoustic_calibration",
+                        lambda self, ref, idx, cues, **k: (seen.append(cues[0].start_ms) or SyncCalibration.linear(0),
+                                                           0.9))
+    measurement = _scanner().measure(tmp_path / "ref.mkv", "0:a:0", target, 0, is_ref_sub=False,
+                                     cadence=CadenceOptions(explicit=pal))
+    assert seen == [pytest.approx(24_000.0 * pal.time_stretch_ratio)]
+    assert measurement.calibration.cadence_mismatch == pal
+    _scanner().measure(tmp_path / "ref.mkv", "0:a:0", target, 0, is_ref_sub=False, cadence=CadenceOptions())
+    assert seen[-1] == 24_000.0  # rapport jamais déduit d'une corrélation acoustique
+
+
+def test_track_info_carries_the_original_codec():
+    from core.workflows.subtitle_sync_scan import SubtitleTrackInfo
+
+    info = SubtitleTrackInfo.of(_entry(2, "subtitle", "hdmv_pgs_subtitle", "eng", "a"), element_count=12)
+    assert info == SubtitleTrackInfo("hdmv_pgs_subtitle", "eng", 12)
+
+
+def test_service_probes_each_file_once_for_streams_and_measure(monkeypatch, tmp_path):
+    from tests.test_subtitle_cues import _block, _mkv, _payload
+    from tests.test_subtitle_cues import _track as _ebml_track
+
+    film = _film(60, seed=13)
+    clusters = []
+    for first in range(0, len(film), 5):
+        base = int(film[first][0])
+        clusters.append((base, [(_block(1, int(a) - base, 0x80, text.encode()), int(b - a))
+                                for a, b, text in film[first:first + 5]]))
+    path = tmp_path / "film.mkv"
+    _mkv(path, [_ebml_track(1, "S_TEXT/UTF8")], clusters)
+    calls: list[Path] = []
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload",
+                        lambda p, *_a: calls.append(Path(p)) or _payload(origin="0.000000"))
+    result, _sink = _call({"ref": str(path), "target": str(path), "type": "subtitle"},
+                          ports={"video_fps": lambda _path: None})
+    assert calls == [path] and result.to_dict()["subtitle_match"]["method"] == "text"
+
+
+def test_jobs_reference_follows_the_target_language_and_falls_back_to_audio(tmp_path):
+    master = [_entry(0, "audio", "eac3", "eng", "m"), _entry(1, "subtitle", "subrip", "fre", "m"),
+              _entry(2, "subtitle", "subrip", "eng", "m")]
+    donor = [_entry(0, "subtitle", "subrip", "eng", "d")]
+    ((reference, target, _kind),) = _resolve_all(tmp_path, master, donor)
+    assert (reference.mkv_tid, target.mkv_tid) == (2, 0)
+    from core.jobs import source_sync
+
+    audio_only = [_entry(0, "audio", "eac3", "eng", "m")]
+    sources = [SourceInput(tmp_path / "m.mkv", 0, audio_only), SourceInput(tmp_path / "d.mkv", 1, donor)]
+    seen: list = []
+    original = source_sync.measure_pair
+    source_sync.measure_pair = lambda ref, ref_track, *a, **k: seen.append(ref_track) or SyncCalibration.linear(0)
+    try:
+        source_sync.resolve_syncs({"sync_subtitles": "mirror", "sync_mode": "container"}, sources,
+                                  {1: {"reference": 0, "type": "subtitle"}}, [], config=None, options=None,
+                                  logger=SimpleNamespace(emit=lambda *a, **k: None), apply=lambda *_a: None)
+    finally:
+        source_sync.measure_pair = original
+    assert seen == [audio_only[0]]  # aucun sous-titre texte : mesure acoustique
+
+
+def test_dynamic_sync_and_hybrid_pairs_share_the_language_rule(tmp_path, monkeypatch):
+    from core.jobs import dynamic_sync
+
+    master = [_entry(0, "subtitle", "subrip", "fre", "m"), _entry(1, "subtitle", "subrip", "eng", "m")]
+    donor = [_entry(0, "subtitle", "subrip", "eng", "d")]
+    seen: list = []
+    monkeypatch.setattr(dynamic_sync, "measure_pair",
+                        lambda ref, ref_track, *a, **k: seen.append(ref_track) or SyncCalibration.linear(0))
+    dynamic_sync.perform_dynamic_sync([SourceInput(tmp_path / "m.mkv", 0, master),
+                                       SourceInput(tmp_path / "d.mkv", 1, donor)], [], None, None,
+                                      SimpleNamespace(emit=lambda *a, **k: None))
+    assert seen == [master[1]]
+
+
+def test_hybrid_pairs_keep_the_video_ratio_as_a_candidate_without_auto_conversion(tmp_path, monkeypatch):
+    from core.jobs.hybrid_pairs import HybridOptions, HybridSteps, prepare_pair
+    from core.jobs.options import CommonOptions
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from core.workflows.hybrid import HybridPair
+    from core.workflows.remux_models import RemuxConfig
+
+    master = [TrackEntry(0, "video", "HEVC", "", "und", "", file_id="src0"),
+              _entry(1, "subtitle", "subrip", "fre", "src0"), _entry(2, "subtitle", "subrip", "eng", "src0")]
+    donor = [TrackEntry(0, "video", "HEVC", "", "und", "", file_id="src1"), _entry(1, "subtitle", "subrip", "eng",
+                                                                                   "src1")]
+    fps = {"m.mkv": "24/1", "d.mkv": "25/1"}
+    monkeypatch.setattr("core.workflows.hybrid_matrix._extract_source_video_fps", lambda source: fps[source.path.name])
+    seen: list = []
+
+    def spy(_self, ref_path, ref_tid, donor_path, target_tid, **kwargs):
+        seen.append((ref_tid, kwargs["cadence"]))
+        return SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(0), method="text", confidence=1.0)
+
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", spy)
+
+    def build(job, config, options, logger, **_k):
+        sources = [SourceInput(tmp_path / "m.mkv", 0, master), SourceInput(tmp_path / "d.mkv", 1, donor)]
+        return RemuxConfig(sources, tmp_path / "o.mkv", [(0, 0), (0, 1), (0, 2), (1, 1)])
+
+    steps = HybridSteps(build=build, load_profile=None, build_profile=None, audio_scanner=None,  # type: ignore[arg-type]
+                        run=None, preview=None)  # type: ignore[arg-type]
+    options = HybridOptions(tmp_path, CommonOptions(sync_mode="container", cadence_auto=False))
+    prepare_pair(HybridPair(tmp_path / "m.mkv", tmp_path / "d.mkv", 1, 1), options,
+                 SimpleNamespace(tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe"),  # type: ignore[arg-type]
+                 SimpleNamespace(emit=lambda *a, **k: None), steps)  # type: ignore[arg-type]
+    ((reference, cadence),) = seen
+    assert reference == 2  # même langue que la cible
+    assert cadence.video == detect_cadence_from_metadata("24/1", "25/1") and not cadence.video_auto
+
+
+def _studio_validates(panel, monkeypatch, target, reference, result: SyncCalibration):
+    from PySide6.QtWidgets import QDialog
+
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as studio_module
+
+    class _Studio:
+        def __init__(self, *_a, **kwargs):
+            self.kwargs = kwargs
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def result_calibration(self):
+            return result, round(result.segments[0].shift_ms)
+
+    monkeypatch.setattr(studio_module, "SyncStudioDialog", _Studio)
+    monkeypatch.setattr("ui.panels.remux_panel.panel._AudioSyncReferenceDialog",
+                        lambda choices, **_k: SimpleNamespace(exec=lambda: QDialog.DialogCode.Accepted,
+                                                              selected_entry=lambda: reference))
+    panel._on_sync_studio_requested(target)
+
+
+def test_studio_validation_on_a_mirrored_subtitle_protects_the_bitmaps(mirror, monkeypatch):
+    panel, tracks, logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    cuts = SyncCalibration((SyncSegment(0, 200), SyncSegment(60_000, 400)))
+    _studio_validates(panel, monkeypatch, srt, tracks["A"][1], cuts)
+    assert panel._sync_links["B"].measured_kind == "subtitle"
+    assert pgs.sync_own == "protected" and panel._track_calibration(pgs) == SyncCalibration.linear(0)
+    assert panel._track_calibration(audio).segments == cuts.segments
+    assert any(level == "WARN" and "#3" in text for level, text in logs)
+
+
+def test_review_proposal_on_an_own_subtitle_keeps_it_own(mirror, monkeypatch):
+    panel, tracks, _logs, finished = mirror
+    audio, srt, _pgs = tracks["B"]
+    srt.sync_own, srt.sync_calibration, srt.time_shift_ms = "user", SyncCalibration.linear(100).to_dict(), 100
+    panel._own_sync_entry_ids.add(srt.entry_id)
+    monkeypatch.setattr(panel, "_confirm_coherent_sync", lambda *_a: "apply")
+    panel._on_subtitle_sync_review(srt.entry_id, tracks["A"][1].entry_id, SyncCalibration.linear(450),
+                                   ((58_000.0, 62_000.0),))
+    assert finished == [True] and srt.time_shift_ms == 450 and srt.sync_own == "user"
+    assert audio.time_shift_ms == 0 and "B" not in panel._sync_links
+    monkeypatch.setattr(panel, "_confirm_coherent_sync", lambda *_a: "cancel")
+    panel._on_subtitle_sync_review(srt.entry_id, tracks["A"][1].entry_id, SyncCalibration.linear(900),
+                                   ((58_000.0, 62_000.0),))
+    assert finished == [True, False] and srt.time_shift_ms == 450
+
+
+def test_restored_session_remembers_the_forced_bitmap_offset(mirror, tmp_path):
+    from ui.panels.remux_panel.functions import workflow
+
+    panel, tracks, _logs, _finished = mirror
+    _audio, srt, pgs = tracks["B"]
+    panel._output_edit.setText(str(tmp_path / "out.mkv"))
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    session = workflow._session_job(panel)
+    workflow.restore(panel, panel.collect_config(), [source.info for source in panel._source_files],
+                     session["_muxiveo_session"])
+    pgs = _current(panel, pgs)
+    assert pgs.sync_rewrite_mode == "offset" and pgs.entry_id in panel._policy_offset_ids
+    # Une mesure audio remplace le lien : le décalage forcé par la politique est retiré, comme avant restauration.
+    audio = _current(panel, tracks["B"][0])
+    panel._on_audio_sync_done(audio.entry_id, _current(panel, tracks["A"][0]).entry_id, 300, 0.95, None)
+    assert _current(panel, pgs).sync_rewrite_mode == ""

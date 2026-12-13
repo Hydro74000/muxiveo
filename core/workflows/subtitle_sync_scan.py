@@ -41,9 +41,11 @@ class SubtitleTrackInfo:
 
     @classmethod
     def of(cls, track: object, *, element_count: int | None = None) -> SubtitleTrackInfo:
-        """Informations d'une piste (``TrackEntry``) : codec d'origine, langue (éditée, sinon lue dans le fichier)."""
+        """Informations d'une piste (``TrackEntry``) : codec d'origine (nom FFprobe, refus immédiat d'un sous-titre
+        image), langue (éditée, sinon lue dans le fichier), nombre d'éléments de l'inspection."""
         languages = (getattr(track, "language", None), getattr(track, "physical_language", None))
-        return cls(codec=None, language=_known_language(*languages), element_count=element_count)
+        codec = str(getattr(track, "orig_codec", "") or getattr(track, "codec", "") or "").lower() or None
+        return cls(codec=codec, language=_known_language(*languages), element_count=element_count)
 
 
 def video_cadence_options(reference_fps: str | float | Fraction | None, target_fps: str | float | Fraction | None, *,
@@ -58,26 +60,23 @@ def video_cadence_options(reference_fps: str | float | Fraction | None, target_f
 
 
 def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | None,
-                         stream_target: str | None, *, cancel_event=None) -> tuple[str, str, str]:
+                         stream_target: str | None, *, cancel_event=None,
+                         cache: PreparationCache | None = None) -> tuple[str, str, str]:
     """Flux d'une mesure de sous-titres dont un sélecteur est omis : ``(référence, cible, nature de la référence)``.
 
     Cible omise : premier sous-titre **éligible** (texte). Référence omise : premier sous-titre éligible de la langue
     de la cible, sinon premier éligible, sinon premier audio (mesure acoustique). Sélecteur donné : conservé tel quel
-    (nature de la référence lue par le spécificateur ou la sonde)."""
+    (nature de la référence lue par le spécificateur ou la sonde). ``cache`` : sonde partagée avec la mesure."""
     from core.subtitles.cues import (
-        TEXT_FILE_SUFFIXES, probe_subtitle_payload, resolve_subtitle_stream, select_subtitle_streams,
+        TEXT_FILE_SUFFIXES, cached_subtitle_payload, ffprobe_stream_spec, resolve_subtitle_stream,
+        select_subtitle_streams,
     )
     from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
 
     def streams(path: Path) -> list[dict]:
         if Path(path).suffix.lower() in TEXT_FILE_SUFFIXES:
             return [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip", "tags": {}}]
-        try:
-            payload = probe_subtitle_payload(Path(path), ffprobe, cancel_event)
-        except SubtitleSyncError:
-            raise
-        except Exception as exc:  # sonde impossible : aucun choix d'office
-            raise SubtitleSyncError(f"Flux de {Path(path).name} illisibles : {exc}") from exc
+        payload = cached_subtitle_payload(Path(path), ffprobe, cancel_event, cache)  # sonde impossible : refus
         items = payload.get("streams")
         return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
@@ -102,7 +101,8 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         if index is None and Path(target).suffix.lower() not in TEXT_FILE_SUFFIXES:
             # Spécificateur FFmpeg (``0:s:m:language:eng``…) : flux désigné par la sonde, sinon langue inconnue.
             try:
-                found_indexes = select_subtitle_streams(Path(target), str(stream_target), ffprobe, cancel_event)
+                found_indexes = select_subtitle_streams(Path(target), ffprobe_stream_spec(str(stream_target)),
+                                                        ffprobe, cancel_event)
             except SubtitleSyncError:
                 raise
             except Exception:
@@ -552,7 +552,8 @@ class SubtitleSyncScanner:
         répliques lues nativement), corrélation historique en repli (lue seulement si elle sert). Référence audio :
         corrélation acoustique historique, inchangée (méthode ``acoustic``). ``reference`` / ``target`` : codec, langue
         et nombre d'éléments de l'inspection ; sans eux, la sonde du lecteur (mise en cache) les fournit.
-        ``cadence`` : rapports à évaluer (choix explicite, refus, conversion des vidéos). Jonctions à relire :
+        ``cadence`` : rapports à évaluer (choix explicite, refus, conversion des vidéos) ; référence audio : seule une
+        conversion explicite s'applique (temps de la cible convertis avant la corrélation). Jonctions à relire :
         ``accept_review`` faux → :class:`SubtitleSyncReviewRequired`.
         """
         from core.subtitles.match import measure_subtitle_sync
@@ -565,9 +566,18 @@ class SubtitleSyncScanner:
             if (target.codec or "").lower() in IMAGE_CODECS:
                 raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
             _log(f"Extraction des sous-titres cibles ({target_source.name} #{target_stream_index})…")
+            # Conversion imposée (case du Synchro Studio cochée) : répliques comparées sur ses temps, comme l'ancien
+            # ``scan(target_time_scale=…)`` ; aucun rapport n'est déduit d'une corrélation acoustique.
+            explicit = cadence.explicit if cadence is not None and not cadence.refused else None
+            target_cues = self.historic_cues(target_source, target_stream_index)
+            if explicit is not None and explicit.time_stretch_ratio != 1.0:
+                scale = float(explicit.time_stretch_ratio)
+                target_cues = [SubtitleCue(cue.start_ms * scale, cue.end_ms * scale, cue.text) for cue in target_cues]
             calibration, confidence = self.acoustic_calibration(
-                reference_source, 0 if reference_stream_index is None else reference_stream_index,
-                self.historic_cues(target_source, target_stream_index), log=_log)
+                reference_source, 0 if reference_stream_index is None else reference_stream_index, target_cues,
+                log=_log)
+            if explicit is not None:
+                calibration = replace(calibration, cadence_mismatch=explicit)
             measurement = _unpaired(calibration, "acoustic", confidence)
             _log(_measurement_summary(measurement))
             return measurement

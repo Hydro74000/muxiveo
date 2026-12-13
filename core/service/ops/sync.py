@@ -22,6 +22,7 @@ from core.service.models import Model, field
 from core.service.operations import operation
 from core.workflows.audio_sync import AudioSyncError, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
+from core.workflows.preparation_cache import PreparationCache
 from core.workflows.subtitle_sync import shift_text
 from core.workflows.sync_calibration import SyncCalibration
 from core.sidecar_output import SidecarConflictError, guard_for
@@ -177,6 +178,7 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
 
     log = ctx.events.log
     stream_ref, stream_target = request.stream_ref, request.stream_target
+    probe_cache = PreparationCache()  # sondes partagées par le choix des flux et la mesure des sous-titres
     if request.type == "auto":
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
         tgt_kind = detect(ffprobe, request.target, stream_target, default="audio")
@@ -189,8 +191,9 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
 
             choose = ctx.port("sync_streams", default_sync_streams)
             try:
-                stream_ref, stream_target, ref_kind = choose(ffprobe, request.ref, request.target, stream_ref,
-                                                             stream_target, cancel_event=ctx.cancel.event)
+                stream_ref, stream_target, ref_kind = call_supported(
+                    choose, ffprobe, request.ref, request.target, stream_ref, stream_target,
+                    cancel_event=ctx.cancel.event, cache=probe_cache)
             except SubtitleSyncError as exc:
                 ctx.cancel.raise_if_cancelled()
                 raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
@@ -223,7 +226,8 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
                 ffmpeg, ffprobe, cancel_event=ctx.cancel.event).measure(
                 request.ref, stream_ref, request.target, stream_target, is_ref_sub=is_ref_sub,
                 detect_cuts=request.detect_cuts if is_ref_sub else False, cadence=cadence,
-                accept_review=coherent_sync_accepted(request), log=lambda message: log("info", message)))
+                accept_review=coherent_sync_accepted(request), log=lambda message: log("info", message),
+                cache=probe_cache))
         except SubtitleSyncError as exc:
             if str(exc) == IMAGE_SUBTITLES_UNSUPPORTED:
                 raise ApiError(ErrorCode.VALIDATION, f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.") from exc

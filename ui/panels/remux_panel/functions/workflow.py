@@ -155,6 +155,22 @@ def _restored_track_sync_links(panel, config, payload) -> dict[str, SyncLink]:
     return links
 
 
+def _restored_policy_offsets(config, payload) -> set[str]:
+    """Sous-titres image en décalage conteneur forcé par une mesure sous-titre (absents des sessions antérieures)."""
+    if not isinstance(payload, list):
+        return set()
+    tracks_by_key = _session_tracks_by_key(config)
+    restored: set[str] = set()
+    for key in payload:
+        try:
+            track = _session_track(tracks_by_key, key)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if track is not None and track.sync_rewrite_mode == "offset":
+            restored.add(track.entry_id)
+    return restored
+
+
 def _restore_own_sync_tracks(panel, config, payload) -> None:
     """Pistes à synchro propre de la session : statut rétabli, calibration toujours explicite. Absente
     du job (égale à celle de leur source) : celle de la source, sinon son décalage (calibration
@@ -414,6 +430,13 @@ def _session_job(panel, *, identity_selectors=True):
             if entry_id in tracks_by_id and link.reference_entry_id in tracks_by_id
             and link.reference_file_id in source_index
         ],
+        # Sous-titres image passés en décalage conteneur par la politique d'une mesure sous-titre (retiré si le lien
+        # change de nature).
+        "policy_offset_tracks": [
+            _track_key(tracks_by_id[entry_id], source_index[tracks_by_id[entry_id].file_id])
+            for entry_id in sorted(panel._policy_offset_ids)
+            if entry_id in tracks_by_id and tracks_by_id[entry_id].file_id in source_index
+        ],
         # Pistes à synchro propre (recalées, importées) : statut gardé même quand leur calibration
         # égale celle de leur source (alors absente du job).
         # Dernière référence choisie par piste (présélection des fenêtres de choix).
@@ -642,7 +665,7 @@ def restore(panel, config, infos, session=None):
     }
     panel._sync_links = _restored_sync_links(panel, config, session.get("sync_links"))
     panel._own_sync_entry_ids = set()
-    panel._policy_offset_ids = set()
+    panel._policy_offset_ids = _restored_policy_offsets(config, session.get("policy_offset_tracks"))
     panel._adopt_own_sync_calibrations(ordered)
     panel._track_sync_links = _restored_track_sync_links(panel, config, session.get("track_sync_links"))
     panel._own_sync_entry_ids.update(

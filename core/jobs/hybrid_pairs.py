@@ -22,7 +22,7 @@ from core.workflows.audio_sync import AudioSyncTrack
 from core.workflows.hybrid import HybridPair, episode_key, pair_directories
 from core.workflows.remux_models import RemuxConfig
 from core.workflows.sync_calibration import SyncCalibration
-from core.workflows.sync_ownership import first_eligible_subtitle
+from core.workflows.sync_ownership import first_eligible_subtitle, reference_subtitle
 
 
 @dataclass(frozen=True)
@@ -158,7 +158,6 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
     target_audio = next((t for t in donor_tracks if t.track_type == "audio" and t.enabled), None)
     # Choix automatiques : sous-titres éligibles à la mesure seulement (jamais un sous-titre image).
     target_sub = first_eligible_subtitle([t for t in donor_tracks if t.enabled])
-    ref_sub = first_eligible_subtitle(result.sources[0].tracks)
 
     sync_audio = None
     if ref_audio is not None and ref_audio.language:
@@ -172,13 +171,17 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
     if cadence_auto is None:
         cadence_auto = getattr(config, "sync_cadence_auto_apply", True)
     cadence_method = common.cadence_method or getattr(config, "sync_cadence_audio_method", "auto") or "auto"
+    ref_fps = donor_fps = None
+    if len(result.sources) >= 2:
+        from core.workflows.hybrid_matrix import _extract_source_video_fps
+
+        # Cadences des vidéos : conversion imposée si automatique, sinon simple candidate d'un appariement.
+        ref_fps = _extract_source_video_fps(result.sources[0])
+        donor_fps = _extract_source_video_fps(result.sources[1])
 
     if cadence_auto and len(result.sources) >= 2:
         from core.workflows.cadence import detect_cadence_from_metadata
-        from core.workflows.hybrid_matrix import _extract_source_video_fps
 
-        ref_fps = _extract_source_video_fps(result.sources[0])
-        donor_fps = _extract_source_video_fps(result.sources[1])
         if ref_fps and donor_fps:
             cadence_mismatch = detect_cadence_from_metadata(ref_fps, donor_fps)
             if cadence_mismatch:
@@ -206,12 +209,16 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
             warn=lambda text, **fields: logger.emit("warning", text, **fields),
         )
     elif target_sub is not None:
-        from core.subtitles.match import CadenceOptions
         from core.workflows.audio_sync_scan import coherent_sync_accepted
-        from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, SubtitleTrackInfo, review_warning
+        from core.workflows.preparation_cache import PreparationCache
+        from core.workflows.subtitle_sync_scan import (
+            SubtitleSyncScanner, SubtitleTrackInfo, review_warning, video_cadence_options,
+        )
 
         sub_scanner = SubtitleSyncScanner(common.ffmpeg or config.tool_ffmpeg, common.ffprobe or config.tool_ffprobe)
         measured_track = target_sub
+        # Référence : sous-titre éligible de la langue de la cible, sinon premier éligible, sinon audio.
+        ref_sub = reference_subtitle(result.sources[0].tracks, target_sub)
         measured_reference = ref_sub if ref_sub is not None else ref_audio
         if measured_reference is None:
             raise JobError("Une piste de référence audio ou sous-titre est requise.", EXIT_ARGS)
@@ -220,9 +227,9 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
             pair.reference, measured_reference.mkv_tid, pair.donor, target_sub.mkv_tid,
             reference=SubtitleTrackInfo.of(ref_sub) if is_ref_sub else None, target=SubtitleTrackInfo.of(target_sub),
             is_ref_sub=is_ref_sub, detect_cuts=common.detect_cuts if is_ref_sub else False,
-            cadence=(CadenceOptions(video=cadence_mismatch, video_auto=cadence_mismatch is not None)
-                     if is_ref_sub else None),
-            accept_review=coherent_sync_accepted(common), log=lambda text: logger.emit("info", text))
+            cadence=video_cadence_options(ref_fps, donor_fps, auto=bool(cadence_auto)) if is_ref_sub else None,
+            accept_review=coherent_sync_accepted(common), log=lambda text: logger.emit("info", text),
+            cache=PreparationCache())
         for warning in measurement.warnings:
             logger.emit("warning", warning)
         if measurement.review_junctions:

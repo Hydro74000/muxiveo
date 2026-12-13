@@ -519,6 +519,35 @@ def probe_subtitle_payload(path: Path, ffprobe: str, cancel_event: threading.Eve
     return _probe_json(command, cancel_event)
 
 
+def _cached_probe(path: Path, ffprobe: str, cancel_event: threading.Event | None, cache: PreparationCache | None,
+                  identity: FileIdentity | None) -> dict:
+    """Sonde d'un fichier, mémorisée par identité dans ``cache`` (une seule par fichier pour une mesure)."""
+    payload: dict | None = cache.subtitle_cues(identity, ("probe",)) if cache and identity else None
+    if payload is None:
+        payload = probe_subtitle_payload(path, ffprobe, cancel_event)
+        if cache is not None and identity is not None:
+            cache.store_subtitle_cues(identity, ("probe",), payload)
+    return payload
+
+
+def cached_subtitle_payload(path: Path, ffprobe: str, cancel_event: threading.Event | None,
+                            cache: PreparationCache | None = None) -> dict:
+    """Sonde des flux d'un fichier partagée avec le lecteur de répliques (même entrée de ``cache``). Sonde en
+    échec : :class:`SubtitleSyncError`."""
+    from core.workflows.preparation_cache import file_identity
+
+    try:
+        return _cached_probe(Path(path), ffprobe, cancel_event, cache, file_identity(Path(path)))
+    except _NativeUnavailable as exc:
+        raise SubtitleSyncError(f"Flux de {Path(path).name} illisibles : {exc}") from exc
+
+
+def ffprobe_stream_spec(spec: str) -> str:
+    """Spécificateur de flux tel que ``ffprobe -select_streams`` l'accepte (sans index d'entrée ``0:`` ni « ? »)."""
+    spec = spec.rstrip("?")
+    return spec[2:] if spec.startswith("0:") else spec
+
+
 def _probe_json(command: list[str], cancel_event: threading.Event | None, *, timeout: float = 30.0) -> dict:
     try:
         result = run_probe(command, timeout=timeout, cancel_event=cancel_event)
@@ -760,18 +789,14 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
             raise SubtitleSyncError(f"Aucune réplique de sous-titre trouvée dans {path.name}.")
         return track
 
-    payload: dict | None = cache.subtitle_cues(identity, ("probe",)) if cache and identity else None
-    if payload is None:
-        try:
-            payload = probe_subtitle_payload(path, ffprobe, cancel_event)
-            if cache is not None and identity is not None:
-                cache.store_subtitle_cues(identity, ("probe",), payload)
-        except _NativeUnavailable as exc:
-            if on_fallback is not None:
-                on_fallback(str(exc))
-            # Sonde en échec (passagère ou fichier illisible) : lecture historique, jamais mémorisée.
-            fallback = ffmpeg_cues(path, stream, ffmpeg=ffmpeg, run=run, track_key=f"{base_key}#{stream}")
-            return checked(replace(fallback, warnings=(*fallback.warnings, UNVERIFIED_STREAM_WARNING)))
+    try:
+        payload = _cached_probe(path, ffprobe, cancel_event, cache, identity)
+    except _NativeUnavailable as exc:
+        if on_fallback is not None:
+            on_fallback(str(exc))
+        # Sonde en échec (passagère ou fichier illisible) : lecture historique, jamais mémorisée.
+        fallback = ffmpeg_cues(path, stream, ffmpeg=ffmpeg, run=run, track_key=f"{base_key}#{stream}")
+        return checked(replace(fallback, warnings=(*fallback.warnings, UNVERIFIED_STREAM_WARNING)))
     # « ? » final (flux facultatif) : accepté par -map, refusé par FFprobe ; le sélecteur d'origine reste au repli.
     probe_spec = stream.rstrip("?") if isinstance(stream, str) else stream
     index = resolve_subtitle_stream(payload, probe_spec)
@@ -779,8 +804,7 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
         index = None  # flux absent : FFmpeg tranche avec le sélecteur d'origine (« ? » compris)
     if index is None and isinstance(probe_spec, str):
         try:
-            selected = select_subtitle_streams(
-                path, probe_spec[2:] if probe_spec.startswith("0:") else probe_spec, ffprobe, cancel_event)
+            selected = select_subtitle_streams(path, ffprobe_stream_spec(probe_spec), ffprobe, cancel_event)
         except _NativeUnavailable:
             selected = []
         index = selected[0] if len(selected) == 1 else None

@@ -3933,8 +3933,10 @@ class RemuxPanel(QWidget):
                 # Synchro relative validée : les vitesses d'une référence convertie s'y annuleraient.
                 self._schedule_cadence_method(entry, reference_entry, measured)
                 return
-            # Synchro réglée face à l'audio d'origine de la référence : même application que les mesures.
-            new_calibration, released = self._link_measured_sync(entry.file_id, reference_entry, measured)
+            # Synchro réglée face à l'audio d'origine de la référence : même application que les mesures. Cible
+            # sous-titre : lien de nature « subtitle » (politique des sous-titres image de la source, lot A3).
+            new_calibration, released = self._link_measured_sync(
+                entry.file_id, reference_entry, measured, "subtitle" if entry.is_subtitle else "audio")
             self._set_source_calibration(entry.file_id, new_calibration)
             self._propagate_sync({entry.file_id, released})
             mismatch = measured.active_cadence

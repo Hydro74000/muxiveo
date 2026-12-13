@@ -318,6 +318,8 @@ class SyncStudioDialog(QDialog):
                 cadence_audio_method=cadence_audio_method or "auto", quick_check=False,
                 cadence_method_auto=(cadence_audio_method or "auto") == "auto",
             )
+        # Conversion déduite des vidéos (candidate de l'appariement des répliques).
+        self._video_cadence = hint
         # Conversion proposée par la case de la carte Cadence (retirée, elle peut être rétablie).
         self._cadence_available = (
             self._initial_calibration.active_cadence or hint
@@ -1743,8 +1745,10 @@ class SyncStudioDialog(QDialog):
         # conversions usuelles (rapport retenu s'il l'emporte nettement).
         from core.subtitles.match import CadenceOptions
 
+        # Conversion d'après les vidéos non appliquée (réglage désactivé) : simple candidate, comme les jobs.
         options = (CadenceOptions(explicit=cadence) if cadence is not None
-                   else CadenceOptions(refused=True) if self.cadence_declined else CadenceOptions())
+                   else CadenceOptions(refused=True) if self.cadence_declined
+                   else CadenceOptions(video=self._video_cadence))
         method_default = self._cadence_method_default
         reference_info = self._subtitle_info(self.reference_entry, "ref")
         target_info = self._subtitle_info(self.target_entry, "tgt")
@@ -1762,7 +1766,7 @@ class SyncStudioDialog(QDialog):
                 measurement = scanner.measure(
                     ref_src, ref_idx, self.target_source_path, self.target_stream_index,
                     reference=reference_info if is_ref_sub else None, target=target_info,
-                    is_ref_sub=is_ref_sub, detect_cuts=True, cadence=options if is_ref_sub else None,
+                    is_ref_sub=is_ref_sub, detect_cuts=True, cadence=options,
                     cache=self._cue_cache,
                 )
                 cal = measurement.calibration

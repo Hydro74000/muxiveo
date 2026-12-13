@@ -29,13 +29,13 @@ from core.workflows.sync_ownership import (
     apply_subtitle_measurement,
     compose_with_reference,
     first_eligible_subtitle,
-    subtitle_sync_eligible,
     follows_physical_mirror,
     is_linear,
     inherits_source_sync,
     output_position,
     own_track_payload,
     position_config,
+    reference_subtitle,
 )
 
 if TYPE_CHECKING:
@@ -1434,10 +1434,7 @@ def prepare_matrix_episode(
             measured_on_subtitle = True
             # Paire sous-titre ↔ sous-titre éligibles (même langue d'abord, appariement), sinon référence audio
             # (mesure acoustique).
-            reference_sub = next((track for track in master_source.tracks if subtitle_sync_eligible(track)
-                                  and _language_key(track.language)
-                                  and _language_key(track.language) == _language_key(target_sub.language)),
-                                 None) or ref_sub
+            reference_sub = reference_subtitle(master_source.tracks, target_sub)
             measured_reference = reference_sub or ref_audio
             if measured_reference is not None:
                 with context.measure("synchro"):

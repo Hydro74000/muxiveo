@@ -34,6 +34,7 @@ from core.workflows.sync_ownership import (
     first_eligible_subtitle,
     inherits_source_sync,
     own_track_payload,
+    reference_subtitle,
     subtitle_sync_eligible,
 )
 
@@ -173,6 +174,7 @@ def _measure_pair(reference: SourceInput, reference_track: TrackEntry, target: S
             log=lambda msg: logger.emit("info", msg),
             warn=lambda msg, **fields: logger.emit("warning", msg, **fields),
         )
+    from core.workflows.preparation_cache import PreparationCache
     from core.workflows.subtitle_sync_scan import (
         SubtitleSyncScanner, SubtitleTrackInfo, review_warning, video_cadence_options, with_cadence_method,
     )
@@ -190,7 +192,8 @@ def _measure_pair(reference: SourceInput, reference_track: TrackEntry, target: S
         reference=SubtitleTrackInfo.of(reference_track) if is_ref_sub else None,
         target=SubtitleTrackInfo.of(target_track), is_ref_sub=is_ref_sub,
         detect_cuts=detect_cuts if is_ref_sub else False, cadence=cadence,
-        accept_review=coherent_sync_accepted(options), log=lambda msg: logger.emit("info", msg))
+        accept_review=coherent_sync_accepted(options), log=lambda msg: logger.emit("info", msg),
+        cache=PreparationCache())  # une sonde par fichier
     for warning in measurement.warnings:
         logger.emit("warning", warning)
     if measurement.review_junctions:
@@ -311,8 +314,9 @@ def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[s
             target_tracks = ([pick_track(sources[index], spec["track"], context=context)]
                              if spec.get("track") is not None else sources[index].tracks)
             kind = _pair_kind(sources[reference_index].tracks, target_tracks)
-        reference_track = pick_track(sources[reference_index], spec.get("reference_track"), kind=kind, context=context,
-                                     measurable=not _gives_calibration(spec))
+        reference_track = _reference_track(sources[reference_index], spec, kind, context,
+                                           lambda: pick_track(sources[index], spec.get("track"), kind="subtitle",
+                                                              context=context))
         nodes[f"s{index}"] = _SyncNode(f"s{index}", context, spec, index, reference_index, reference_track)
     for position, (spec, track) in enumerate(track_pairs):
         sync = spec.get("sync")
@@ -328,13 +332,26 @@ def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[s
         kind = "subtitle" if sync.get("type") == "subtitle" else None
         if kind is None and _auto_pair(sync):
             kind = _pair_kind(sources[reference_index].tracks, [track])
-        reference_track = pick_track(sources[reference_index], sync.get("reference_track"), kind=kind, context=context,
-                                     measurable=not _gives_calibration(sync))
+        reference_track = _reference_track(sources[reference_index], sync, kind, context, lambda: track)
         if reference_track is track:
             raise JobError(f"{context} : la piste ne se synchronise pas sur elle-même.", EXIT_ARGS)
         nodes[f"t{position}"] = _SyncNode(f"t{position}", context, sync, source_index, reference_index,
                                           reference_track, track)
     return nodes
+
+
+def _reference_track(source: SourceInput, spec: Mapping[str, Any], kind: str | None, context: str,
+                     target: Callable[[], TrackEntry]) -> TrackEntry:
+    """Piste de référence d'une synchro. Mesure de sous-titre sans piste de référence désignée : sous-titre éligible
+    de la langue de la cible, sinon premier éligible, sinon audio (mesure acoustique) — règle de ``sync-scan`` et
+    d'Hybrid (:func:`reference_subtitle`)."""
+    measurable = not _gives_calibration(spec)
+    if kind == "subtitle" and spec.get("reference_track") is None and measurable:
+        found = reference_subtitle([track for track in source.tracks if not track.is_new], target())
+        if found is not None:
+            return found
+        return pick_track(source, None, kind="audio", context=context)
+    return pick_track(source, spec.get("reference_track"), kind=kind, context=context, measurable=measurable)
 
 
 def _auto_pair(spec: Mapping[str, Any]) -> bool:
