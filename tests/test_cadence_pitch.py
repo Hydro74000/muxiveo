@@ -330,13 +330,13 @@ def test_resolve_cadence_method_keeps_explicit_methods_and_falls_back_to_atempo(
 
 
 def test_acoustic_cadence_pitch_reads_the_target_where_it_plays(monkeypatch):
-    """Cadence détectée par la dérive (sans métadonnées) : décalage mesuré sans conversion, la cible
-    est lue à l'instant de la référence moins ce décalage, sans étirement."""
+    """Cadence détectée par la dérive (sans métadonnées) : décalages remesurés avec la conversion
+    retenue, la hauteur analysée sur ce décalage (cible placée par la conversion, pas de départ brut)."""
     scanner = AudioSyncScanner("ffmpeg", "ffprobe")
     monkeypatch.setattr(scanner, "duration", lambda _track: 3000.0)
-    # Dérive PAL : 5 s au départ, +41,7 ms par seconde de référence.
+    # PAL 25 -> 24 : cible lue à `p × speed_factor` et convertie, résidu `1 − vitesse / speed_factor`.
     monkeypatch.setattr(scanner, "measure", lambda _r, _d, p, _w, cadence_filter=None, speed_factor=1.0, **_k:
-                        (5000.0 + 41.7 * p, 0.95))
+                        (5000.0 + (1 - (24 / 25) / speed_factor) * p * 1000.0, 0.95))
     calls = []
 
     def analyse(_reference, _donor, p_ref, offset_ms, _mismatch, duration=4.0, donor_start=None):
@@ -346,9 +346,9 @@ def test_acoustic_cadence_pitch_reads_the_target_where_it_plays(monkeypatch):
     monkeypatch.setattr(scanner, "_analyze_cadence_pitch", analyse)
     calibration = scanner.scan(AudioSyncTrack(Path("ref.mkv"), 1), AudioSyncTrack(Path("donor.mkv"), 2),
                                cadence_audio_method="auto")
-    assert calibration.cadence_mismatch is not None
-    p_ref, offset_ms, donor_start = calls[0]
-    assert (p_ref, offset_ms) == (28.0, 5000.0) and donor_start == pytest.approx(23.0)
+    assert calibration.cadence_mismatch is not None and calibration.cadence_mismatch.speed_ratio == "24/25"
+    p_ref, offset_ms, donor_start = calls[-1]
+    assert (p_ref, offset_ms, donor_start) == (28.0, 5000.0, None)
 
 
 @pytest.mark.parametrize("atempo_measurable", [True, False])

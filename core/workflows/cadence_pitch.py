@@ -124,6 +124,9 @@ def extract_f0_candidates(
 # du même son (corrélation ≥ 0,95), pas entre deux doublages (dialogues différents).
 _SPECTRAL_SHIFT_MIN_SCORE = 0.95
 _SPECTRAL_SHIFT_TOLERANCE_CENTS = 25.0
+# Écart de hauteur d'une conversion sous le seuil de perception (1000/1001 : 1,7 cent) : hauteur
+# indiscernable, tranchée pour 'asetrate' (rééchantillonnage exact, sans étirement WSOLA).
+_INAUDIBLE_PITCH_CENTS = 5.0
 
 
 def spectral_pitch_shift_cents(
@@ -238,6 +241,12 @@ def analyze_cadence_pitch(
             details=details,
         )
 
+    if abs(expected_shift) * 100.0 < _INAUDIBLE_PITCH_CENTS:
+        return result("asetrate", pitch_shift, 0.9, (
+            f"Écart de hauteur de la conversion ({expected_shift * 100.0:+.1f} cent) sous le seuil "
+            "audible : méthode 'asetrate' (rééchantillonnage exact, sans étirement)"
+        ))
+
     # Transposition mesurée sur le spectre : tranche seule quand elle est nette et proche
     # de l'une des deux hypothèses (hauteur d'origine ou montée de la conversion).
     shift_cents, shift_score = spectral_pitch_shift_cents(ref, ate, sr)
@@ -249,7 +258,7 @@ def analyze_cadence_pitch(
     if spectral:
         selected = "asetrate" if abs(shift_cents - expected_cents) < abs(shift_cents) else "atempo"
         state = (
-            "PAL Speedup non compensé : la méthode 'asetrate' rétablit le pitch naturel d'origine"
+            "accélération non compensée : la méthode 'asetrate' rétablit le pitch naturel d'origine"
             if selected == "asetrate"
             else "hauteur déjà compensée : la méthode 'atempo' la conserve"
         )
@@ -277,7 +286,7 @@ def analyze_cadence_pitch(
         selected = "asetrate"
         conf = min(1.0, max(0.7, 0.7 + abs(delta_corr)))
         details = (
-            f"PAL Speedup non compensé détecté (écart de {pitch_shift:+.2f} demi-ton) : "
+            f"Accélération non compensée détectée (écart de {pitch_shift:+.2f} demi-ton) : "
             f"la méthode 'asetrate' rétablit le pitch naturel d'origine "
             f"(corrélation spectrale : {corr_ase:.3f} vs {corr_ate:.3f})"
         )

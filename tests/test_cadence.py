@@ -1,5 +1,6 @@
 """Tests unitaires pour la détection et la conversion de cadence (PAL 25 FPS ↔ Cinéma 23.976/24 FPS)."""
 import math
+from fractions import Fraction
 from pathlib import Path
 import pytest
 
@@ -93,13 +94,13 @@ def test_detect_cadence_matching_or_missing_fps():
 # ── 3. detect_cadence_from_acoustic_samples (Méthode B) ───────────────────────
 
 def test_detect_cadence_acoustic_pal_to_film():
-    # Pente 1 / vitesse − 1 : PAL 25 -> 24 = +0.041667, PAL 25 -> 23.976 = +0.04271.
-    # Dérive sur 30 minutes (1800 s = 1 800 000 ms), y(t) = 150 + 0.04167 * t : rapport 24/25.
+    # Mesures sur l'axe de la référence, pente = 1 − vitesse : PAL 25 -> 24 = +0.040,
+    # PAL 25 -> 23.976 = +0.04096. Dérive sur 30 minutes (1800 s = 1 800 000 ms).
     samples = []
     times_s = [0, 300, 600, 900, 1200, 1500, 1800]
     for ts in times_s:
         t_ms = ts * 1000.0
-        shift = 150.0 + 0.04167 * t_ms
+        shift = 150.0 + (1 - 24 / 25) * t_ms
         samples.append({"start_ms": t_ms, "shift_ms": shift, "confidence": 0.85})
 
     mismatch = detect_cadence_from_acoustic_samples(samples)
@@ -109,25 +110,29 @@ def test_detect_cadence_acoustic_pal_to_film():
     assert mismatch.detection_method == "acoustic_slope"
     assert mismatch.confidence >= 0.95
 
-    samples_23976 = [{**item, "shift_ms": 150.0 + 0.04271 * item["start_ms"]} for item in samples]
+    samples_23976 = [{**item, "shift_ms": 150.0 + (1 - 24000 / 25025) * item["start_ms"]} for item in samples]
     mismatch = detect_cadence_from_acoustic_samples(samples_23976)
     assert mismatch is not None and mismatch.cadence_type == CadenceType.PAL_TO_FILM_23976
     assert mismatch.speed_ratio == "24000/25025"
 
 
 def test_detect_cadence_acoustic_film_to_pal():
-    # Pente inverse 24 -> PAL 25 : -0.040 (23.976 -> PAL 25 : -0.041)
+    # Pente inverse 24 -> PAL 25 : 1 − 25/24 = −0.04167 (23.976 -> PAL 25 : −0.04271)
     samples = []
     times_s = [0, 200, 400, 600, 800, 1000]
     for ts in times_s:
         t_ms = ts * 1000.0
-        shift = 50.0 - 0.040 * t_ms
+        shift = 50.0 + (1 - 25 / 24) * t_ms
         samples.append({"start_ms": t_ms, "shift_ms": shift, "confidence": 0.90})
 
     mismatch = detect_cadence_from_acoustic_samples(samples)
     assert mismatch is not None
     assert mismatch.cadence_type == CadenceType.FILM_24_TO_PAL
     assert mismatch.detection_method == "acoustic_slope"
+
+    samples_23976 = [{**item, "shift_ms": 50.0 + (1 - 25025 / 24000) * item["start_ms"]} for item in samples]
+    mismatch = detect_cadence_from_acoustic_samples(samples_23976)
+    assert mismatch is not None and mismatch.cadence_type == CadenceType.FILM_23976_TO_PAL
 
 
 def test_detect_cadence_acoustic_film_1000_1001():
@@ -144,6 +149,30 @@ def test_detect_cadence_acoustic_film_1000_1001():
     inverse = [{**item, "shift_ms": -item["shift_ms"]} for item in samples]
     mismatch = detect_cadence_from_acoustic_samples(inverse)
     assert mismatch is not None and mismatch.speed_ratio == "1001/1000"
+
+
+def test_detect_cadence_acoustic_residual_composed_with_applied():
+    # Métadonnées 24/25 appliquées, vitesse réelle 24000/25025 : résidu 1000/1001 sur l'axe converti.
+    applied = detect_cadence_from_metadata("24/1", "25/1")
+    residual = 1 - Fraction(24000, 25025) / Fraction(24, 25)
+    samples = [{"start_ms": ts * 1000.0, "shift_ms": 80.0 + float(residual) * ts * 1000.0, "confidence": 0.8}
+               for ts in (0, 1200, 2400, 3600, 4800, 6000)]
+    mismatch = detect_cadence_from_acoustic_samples(samples, applied=applied)
+    assert mismatch is not None and mismatch.speed_ratio == "24000/25025"
+    # Sans rapport appliqué, le même résidu est un 1000/1001.
+    assert detect_cadence_from_acoustic_samples(samples).speed_ratio == "1000/1001"
+
+
+def test_detect_cadence_acoustic_1000_1001_rejects_cut_and_clock_drift():
+    # Coupe de 120 ms vue par trois mesures sur 120 s : jamais une conversion.
+    cut = [{"start_ms": 0.0, "shift_ms": 0.0, "confidence": 0.9},
+           {"start_ms": 24_000.0, "shift_ms": 0.0, "confidence": 0.9},
+           {"start_ms": 120_000.0, "shift_ms": 120.0, "confidence": 0.9}]
+    assert detect_cadence_from_acoustic_samples(cut) is None
+    # Dérive d'horloge de 0,8 ms/s : hors de la plage étroite du rapport exact 1000/1001.
+    clock = [{"start_ms": ts * 1000.0, "shift_ms": 0.0008 * ts * 1000.0, "confidence": 0.9}
+             for ts in (0, 1500, 3000, 4500, 6000, 7500)]
+    assert detect_cadence_from_acoustic_samples(clock) is None
 
 
 def test_detect_cadence_acoustic_no_drift_or_cut_jump():
@@ -376,10 +405,10 @@ def test_audio_sync_scanner_detects_acoustic_cadence(monkeypatch):
     monkeypatch.setattr(scanner, "_dialogue_free_downmixes", lambda *_a: None)
     monkeypatch.setattr(scanner, "_decoder_args", lambda _track: [])
 
-    # Simuler measure retournant une dérive PAL 25 -> 24 (+0.04167 ms/ms = ~41.67 ms/s)
-    # y = 200.0 + 0.04167 * (p * 1000)
+    # Cible PAL 25 -> 24 (vitesse 24/25) : lue à `p × speed_factor` et convertie, le décalage
+    # garde le résidu `1 − vitesse / speed_factor` (constant avec la bonne conversion).
     def fake_measure(ref, don, p, win, cadence_filter=None, speed_factor=1.0, **kwargs):
-        shift = 200.0 + 0.04167 * (p * 1000.0)
+        shift = 200.0 + (1 - (24 / 25) / speed_factor) * (p * 1000.0)
         return shift, 0.92
 
     monkeypatch.setattr(scanner, "measure", fake_measure)
@@ -397,6 +426,64 @@ def test_audio_sync_scanner_detects_acoustic_cadence(monkeypatch):
     assert calib.cadence_mismatch.cadence_type == CadenceType.PAL_TO_FILM_24
     assert calib.cadence_mismatch.detection_method == "acoustic_slope"
     assert any("Différence de cadence détectée acoustiquement" in line for line in logs)
+    # Décalage tiré des mesures refaites avec la conversion, pas de la chronologie brute.
+    assert calib.segments[0].shift_ms == pytest.approx(200.0, abs=1.0)
+
+
+def _drifting_scanner(monkeypatch, speed, cut_at_s=None, cut_ms=0.0):
+    """Scanner dont la cible avance à `speed` (+ coupe éventuelle), mesures fidèles à la conversion."""
+    from core.workflows.audio_sync_scan import AudioSyncScanner
+
+    scanner = AudioSyncScanner("ffmpeg", "ffprobe")
+    monkeypatch.setattr(scanner, "duration", lambda track: 7800.0)
+    monkeypatch.setattr(scanner, "_dialogue_free_downmixes", lambda *_a: None)
+    monkeypatch.setattr(scanner, "_decoder_args", lambda _track: [])
+
+    def fake_measure(ref, don, p, win, cadence_filter=None, speed_factor=1.0, **kwargs):
+        shift = -2830.0 + (1 - speed / speed_factor) * (p * 1000.0)
+        if cut_at_s is not None and p >= cut_at_s:
+            shift += cut_ms
+        return shift, 0.9
+
+    monkeypatch.setattr(scanner, "measure", fake_measure)
+    return scanner
+
+
+def test_audio_sync_scanner_acoustic_1000_1001_constant_after_conversion(monkeypatch):
+    from core.workflows.audio_sync import AudioSyncTrack
+
+    scanner = _drifting_scanner(monkeypatch, 1000 / 1001)
+    logs = []
+    calib = scanner.scan(AudioSyncTrack(Path("r.mkv"), 1), AudioSyncTrack(Path("d.mkv"), 1),
+                         detect_cuts=False, drift_threshold_ms=25, cadence_audio_method="asetrate",
+                         log=logs.append)
+    assert calib.cadence_mismatch.speed_ratio == "1000/1001"
+    assert calib.segments[0].shift_ms == pytest.approx(-2830.0, abs=1.0)
+    assert all(abs(item["shift_ms"] + 2830.0) < 1.0 for item in calib.samples)
+
+
+def test_audio_sync_scanner_acoustic_cadence_refused_when_not_constant(monkeypatch):
+    from core.workflows.audio_sync import AudioSyncError, AudioSyncTrack
+
+    # 1000/1001 plus une coupe de 400 ms : après conversion les décalages restent dispersés.
+    scanner = _drifting_scanner(monkeypatch, 1000 / 1001, cut_at_s=4000.0, cut_ms=400.0)
+    with pytest.raises(AudioSyncError, match="Dérive détectée"):
+        scanner.scan(AudioSyncTrack(Path("r.mkv"), 1), AudioSyncTrack(Path("d.mkv"), 1),
+                     detect_cuts=False, drift_threshold_ms=25, cadence_audio_method="asetrate",
+                     log=lambda _m: None)
+
+
+def test_audio_sync_scanner_residual_composed_with_metadata_cadence(monkeypatch):
+    from core.workflows.audio_sync import AudioSyncTrack
+
+    # Métadonnées 24/25, vitesse réelle 24000/25025 : la conversion totale remplace celle des métadonnées.
+    scanner = _drifting_scanner(monkeypatch, 24000 / 25025)
+    calib = scanner.scan(AudioSyncTrack(Path("r.mkv"), 1), AudioSyncTrack(Path("d.mkv"), 1),
+                         detect_cuts=False, drift_threshold_ms=25, cadence_audio_method="asetrate",
+                         cadence_mismatch=detect_cadence_from_metadata("24/1", "25/1"),
+                         log=lambda _m: None)
+    assert calib.cadence_mismatch.speed_ratio == "24000/25025"
+    assert calib.segments[0].shift_ms == pytest.approx(-2830.0, abs=1.0)
 
 
 # ── 9. prepare_matrix_episode with metadata cadence detection ─────────────────

@@ -285,25 +285,45 @@ def detect_cadence_from_acoustic_samples(
     samples: list[dict] | tuple[dict, ...],
     min_span_ms: float = 120_000.0,
     r2_threshold: float = 0.93,
+    applied: CadenceMismatch | None = None,
 ) -> CadenceMismatch | None:
-    """Détection B (fallback) : pente linéaire des décalages acoustiques → conversion PAL ou 1000/1001."""
+    """Détection B (fallback) : pente linéaire des décalages acoustiques → conversion PAL ou 1000/1001.
+
+    Premier de `acoustic_cadence_candidates` : hypothèse à confirmer par une nouvelle mesure.
+    """
+    candidates = acoustic_cadence_candidates(samples, min_span_ms, r2_threshold, applied)
+    return candidates[0] if candidates else None
+
+
+def acoustic_cadence_candidates(
+    samples: list[dict] | tuple[dict, ...],
+    min_span_ms: float = 120_000.0,
+    r2_threshold: float = 0.93,
+    applied: CadenceMismatch | None = None,
+) -> tuple[CadenceMismatch, ...]:
+    """Conversions compatibles avec la dérive linéaire des décalages, de la plus proche à la plus lointaine.
+
+    Mesures sur l'axe de la référence, cible lue à `t × vitesse` : la pente vaut `1 − vitesse`.
+    `applied` : conversion déjà appliquée aux mesures ; la pente résiduelle `r` donne la vitesse
+    totale `vitesse appliquée × (1 − r)`, rapportée aux conversions connues (jamais `applied` elle-même).
+    """
     import numpy as np
 
     valid = [s for s in samples if s.get("confidence", 0) >= 0.25]
     if len(valid) < 3:
-        return None
+        return ()
 
     t = np.array([float(s["start_ms"]) for s in valid])
     y = np.array([float(s["shift_ms"]) for s in valid])
 
     span = float(np.max(t) - np.min(t))
     if span < min_span_ms:
-        return None
+        return ()
 
     # Régression linéaire y = slope * t + intercept
     denom = np.sum((t - np.mean(t)) ** 2)
     if denom <= 0:
-        return None
+        return ()
 
     slope = float(np.sum((t - np.mean(t)) * (y - np.mean(y))) / denom)
     intercept = float(np.mean(y) - slope * np.mean(t))
@@ -314,36 +334,54 @@ def detect_cadence_from_acoustic_samples(
     r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
 
     if r2 < r2_threshold:
-        return None
+        return ()
 
-    # Pente d'une conversion = 1 / vitesse − 1 (PAL 25 → 23,976 : +0,0427 ; 25 → 24 : +0,0417 ;
-    # 24 → 23,976, piste d'un master 24 i/s posée sur une vidéo 23,976 : +0,001). Rapport le plus
-    # proche de la pente mesurée, dans la plage de sa famille.
-    candidates = [
-        mismatch for mismatch, low, high in _acoustic_slope_candidates()
-        if low <= abs(slope) <= high and (1.0 / mismatch.speed_factor - 1.0) * slope > 0
-    ]
-    if not candidates:
-        return None
-    best = min(candidates, key=lambda item: abs(1.0 / item.speed_factor - 1.0 - slope))
-    return replace(best, confidence=round(min(1.0, float(r2)), 3), detection_method="acoustic_slope")
+    current = active_cadence(applied)
+    applied_speed = current.speed_factor if current is not None else 1.0
+    applied_ratio = _ratio_of(current) if current is not None else None
+    total_slope = 1.0 - applied_speed * (1.0 - slope)
+    found = []
+    for mismatch, low, high, min_drift_ms, min_samples in _acoustic_slope_candidates():
+        expected = 1.0 - mismatch.speed_factor
+        if not (low <= abs(total_slope) <= high and expected * total_slope > 0):
+            continue
+        # Dérive totale trop faible ou trop peu de mesures : une coupe ou une dérive d'horloge
+        # s'y confondrait avec la conversion.
+        if abs(slope) * span < min_drift_ms or len(valid) < min_samples:
+            continue
+        if applied_ratio is not None and _ratio_of(mismatch) == applied_ratio:
+            continue
+        found.append(mismatch)
+    found.sort(key=lambda item: abs(1.0 - item.speed_factor - total_slope))
+    confidence = round(min(1.0, float(r2)), 3)
+    return tuple(replace(item, confidence=confidence, detection_method="acoustic_slope") for item in found)
 
 
-# Familles de conversions reconnues par la pente acoustique (plage de |pente| en ms/ms).
+def _ratio_of(mismatch: CadenceMismatch) -> Fraction:
+    """Rapport exact d'une conversion (fraction publiée, sinon vitesse arrondie)."""
+    try:
+        return Fraction(mismatch.speed_ratio)
+    except (ValueError, ZeroDivisionError):
+        return Fraction(mismatch.speed_factor).limit_denominator(100_000)
+
+
+# Familles reconnues par la pente acoustique : |pente totale| (ms/ms), dérive minimale observée (ms)
+# et nombre minimal de mesures. 1000/1001 : rapport exact, plage étroite (±10 %).
 _ACOUSTIC_SLOPE_FAMILIES = (
-    ((("24000/1001", "25/1"), ("24/1", "25/1"), ("25/1", "24000/1001"), ("25/1", "24/1")), 0.035, 0.050),
-    ((("24000/1001", "24/1"), ("24/1", "24000/1001")), 0.0007, 0.0013),
+    ((("24000/1001", "25/1"), ("24/1", "25/1"), ("25/1", "24000/1001"), ("25/1", "24/1")),
+     0.035, 0.050, 0.0, 3),
+    ((("24000/1001", "24/1"), ("24/1", "24000/1001")), 0.0009, 0.0011, 500.0, 4),
 )
 
 
-def _acoustic_slope_candidates() -> tuple[tuple[CadenceMismatch, float, float], ...]:
-    """Conversions candidates de la détection acoustique, avec la plage de pente de leur famille."""
+def _acoustic_slope_candidates() -> tuple[tuple[CadenceMismatch, float, float, float, int], ...]:
+    """Conversions candidates de la détection acoustique, avec les bornes de leur famille."""
     found = []
-    for pairs, low, high in _ACOUSTIC_SLOPE_FAMILIES:
+    for pairs, low, high, min_drift_ms, min_samples in _ACOUSTIC_SLOPE_FAMILIES:
         for master, donor in pairs:
             mismatch = detect_cadence_from_metadata(master, donor)
             if mismatch is not None:
-                found.append((mismatch, low, high))
+                found.append((mismatch, low, high, min_drift_ms, min_samples))
     return tuple(found)
 
 
