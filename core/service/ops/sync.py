@@ -233,6 +233,12 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
                              request.stream_target or default)
     except StreamSelectionError as exc:
         raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
+    # Type imposé par le préfixe d'un sélecteur donné : contrôlé avant toute sonde (aucune ne peut le contredire).
+    allowed_target = {"audio": ("audio",), "subtitle": ("subtitle",)}.get(request.type, ("audio", "subtitle"))
+    require_kind(selector_kind(request.stream_target), allowed_target, str(request.stream_target), request.target)
+    target_prefix = selector_kind(request.stream_target)
+    allowed_ref = ("audio",) if request.type == "audio" or target_prefix == "audio" else ("audio", "subtitle")
+    require_kind(selector_kind(request.stream_ref), allowed_ref, str(request.stream_ref), request.ref)
     # Playlist Blu-ray non analysable : refus explicite avant toute sonde (motif transmis tel quel).
     for source in (request.ref, request.target):
         try:
@@ -269,12 +275,6 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
             raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
 
     given = (request.stream_ref is not None, request.stream_target is not None)
-    # Type imposé par le préfixe d'un sélecteur donné : contrôlé avant toute sonde (aucune ne peut le contredire).
-    allowed_target = {"audio": ("audio",), "subtitle": ("subtitle",)}.get(request.type, ("audio", "subtitle"))
-    require_kind(selector_kind(request.stream_target), allowed_target, str(request.stream_target), request.target)
-    target_prefix = selector_kind(request.stream_target)
-    allowed_ref = ("audio",) if request.type == "audio" or target_prefix == "audio" else ("audio", "subtitle")
-    require_kind(selector_kind(request.stream_ref), allowed_ref, str(request.stream_ref), request.ref)
 
     log = ctx.events.log
     stream_ref, stream_target = request.stream_ref, request.stream_target

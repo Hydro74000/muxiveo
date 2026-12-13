@@ -216,6 +216,7 @@ class SyncStudioDialog(QDialog):
     _segment_audio_ready = Signal(object, object, object, float, object)
     _auto_sub_sync_ready = Signal(object)
     _auto_sub_sync_failed = Signal(str)
+    _auto_sub_sync_warnings = Signal(object)
     _auto_sync_review = Signal(object, object)
     _preview_ready = Signal(int, str)
     _preview_error = Signal(int, str)
@@ -391,6 +392,7 @@ class SyncStudioDialog(QDialog):
         self._segment_audio_ready.connect(self._on_segment_audio_ready)
         self._auto_sub_sync_ready.connect(self._on_auto_sub_sync_ready)
         self._auto_sub_sync_failed.connect(self._on_auto_sub_sync_failed)
+        self._auto_sub_sync_warnings.connect(self._on_auto_sub_sync_warnings)
         self._auto_sync_review.connect(self._on_auto_sync_review)
         self._preview_ready.connect(self._on_preview_ready)
         self._preview_error.connect(self._on_preview_error)
@@ -1752,10 +1754,17 @@ class SyncStudioDialog(QDialog):
         # conversions usuelles (rapport retenu s'il l'emporte nettement).
         from core.subtitles.match import CadenceOptions
 
-        # Conversion d'après les vidéos non appliquée (réglage désactivé) : simple candidate, comme les jobs.
-        options = (CadenceOptions(explicit=cadence) if cadence is not None
-                   else CadenceOptions(refused=True) if self.cadence_declined
-                   else CadenceOptions(video=self._video_cadence))
+        # Conversion cochée = celle des vidéos : prioritaire mais pas imposée (comme les jobs avec la conversion
+        # automatique : les rapports concurrents sont évalués, un conflit net est signalé) ; conversion d'après les
+        # vidéos non appliquée (réglage désactivé) : simple candidate.
+        video = self._video_cadence
+        if cadence is not None and video is not None \
+                and abs(cadence.time_stretch_ratio - video.time_stretch_ratio) < 1e-9:
+            options = CadenceOptions(video=video, video_auto=True)
+        else:
+            options = (CadenceOptions(explicit=cadence) if cadence is not None
+                       else CadenceOptions(refused=True) if self.cadence_declined
+                       else CadenceOptions(video=video))
         method_default = self._cadence_method_default
         reference_info = self._subtitle_info(self.reference_entry, "ref")
         target_info = self._subtitle_info(self.target_entry, "tgt")
@@ -1784,6 +1793,8 @@ class SyncStudioDialog(QDialog):
                         self._auto_sync_review.emit(cal, measurement.review_ranges_ms())
                     else:
                         self._auto_sub_sync_ready.emit(cal)
+                    if measurement.warnings:  # après le résultat : ajoutés à son message
+                        self._auto_sub_sync_warnings.emit(list(measurement.warnings))
             except Exception as exc:
                 if not self._closing:
                     self._auto_sub_sync_failed.emit(str(exc))
@@ -1797,6 +1808,13 @@ class SyncStudioDialog(QDialog):
         if entry is None or not entry.is_subtitle:
             return None
         return SubtitleTrackInfo.of(entry, element_count=self._cue_counts.get(role))
+
+    def _on_auto_sub_sync_warnings(self, warnings: list) -> None:
+        """Avertissements de la mesure (conflit de cadence, répliques…) ajoutés au message du résultat."""
+        if getattr(self, "_closing", False) or not warnings:
+            return
+        lines = [self.listen_status.text(), *(translate_text(str(item)) for item in warnings)]
+        self.listen_status.setText("\n".join(line for line in lines if line))
 
     def _on_auto_sub_sync_ready(self, cal: SyncCalibration) -> bool:
         """Résultat d'une synchro automatique appliqué ; faux s'il est écarté."""

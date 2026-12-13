@@ -122,8 +122,9 @@ def _probed_streams(ffprobe: str, path: Path, cancel_event, cache: PreparationCa
     :class:`SubtitleSyncError`."""
     from core.subtitles.cues import cached_subtitle_payload
 
-    if _text_file(path):
-        return [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip", "tags": {}}]
+    if _text_file(path):  # lu par les parseurs natifs (sans FFprobe) : codec de son extension
+        codec = {".vtt": "webvtt", ".ass": "ass", ".ssa": "ass"}.get(Path(path).suffix.lower(), "subrip")
+        return [{"index": 0, "codec_type": "subtitle", "codec_name": codec, "tags": {}}]
     payload = cached_subtitle_payload(Path(path), ffprobe, cancel_event, cache)
     items = payload.get("streams")
     return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []

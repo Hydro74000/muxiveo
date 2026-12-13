@@ -1898,3 +1898,65 @@ def test_attachment_established_by_the_probe_is_refused(probed, tmp_path, kind):
     assert "pièce jointe" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
                                           "type": kind, "stream_ref": "0:2" if kind != "audio" else "0:0",
                                           "stream_target": "0:1"})
+
+
+# ── Relecture n° 19 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_studio_video_cadence_is_preferred_not_imposed_and_warnings_shown(qt_app, tmp_path, monkeypatch):
+    """Conversion d'après les vidéos précochée : prioritaire (conflit signalé comme les jobs), jamais imposée ; une
+    autre conversion cochée reste imposée ; avertissements de la mesure ajoutés au message du résultat."""
+    from typing import Any, cast
+
+    from PySide6.QtCore import QCoreApplication
+
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as studio_module
+
+    monkeypatch.setattr(studio_module.SyncStudioDialog, "_load_segment_audio_async", lambda *_a, **_k: None)
+    monkeypatch.setattr(studio_module.SyncStudioDialog, "_resolve_cadence_method", lambda *_a, **_k: None)
+    hint = detect_cadence_from_metadata("24/1", "25/1")
+    options: list = []
+
+    def measure(_self, *_a, cadence=None, **_k):
+        options.append(cadence)
+        measured = replace(SyncCalibration.linear(0), cadence_mismatch=hint)
+        return replace(SubtitleSyncMeasurement.unpaired(measured, method="text", confidence=1.0),
+                       warnings=("Cadence des répliques en conflit avec celle des vidéos.",))
+
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", measure)
+    dialog = studio_module.SyncStudioDialog(
+        target_entry=TrackEntry(3, "subtitle", "SubRip", "", "fre", "", file_id="B"),
+        target_source_path=tmp_path / "b.mkv", target_stream_index=3,
+        reference_entry=TrackEntry(2, "subtitle", "SubRip", "", "fre", "", file_id="A"),
+        reference_source_path=tmp_path / "a.mkv", reference_stream_index=2,
+        cadence_hint=hint, apply_cadence_hint=True,
+    )
+    dialog._executor = cast(Any, SimpleNamespace(submit=lambda callback: callback(), shutdown=lambda **_k: None))
+    dialog._run_auto_subtitle_sync()
+    QCoreApplication.processEvents()
+    assert options[0].video == hint and options[0].video_auto and options[0].explicit is None
+    assert "conflit" in dialog.listen_status.text()
+    dialog.close()
+
+
+def test_selector_prefix_is_checked_before_opening_a_bluray(monkeypatch, tmp_path):
+    from core.service.ops import sync as sync_ops
+
+    monkeypatch.setattr(sync_ops, "require_bluray_opens", lambda *_a, **_k: pytest.fail("ouverture Blu-ray"))
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    assert "attendu pour cette analyse" in _validation(
+        {"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "subtitle",
+         "stream_target": "0:v:0"})
+
+
+@pytest.mark.parametrize(("suffix", "codec"), [(".srt", "subrip"), (".vtt", "webvtt"), (".ass", "ass")])
+def test_text_file_stream_has_the_codec_of_its_format(tmp_path, suffix, codec):
+    from core.workflows.subtitle_sync_scan import check_explicit_streams
+
+    ref, tgt = tmp_path / f"ref{suffix}", tmp_path / f"tgt{suffix}"
+    for path in (ref, tgt):
+        path.write_text("", encoding="utf-8")
+    items = check_explicit_streams("ffprobe", ref, tgt, "0:s:0", "0:0")
+    assert items["ref"]["codec_name"] == codec and items["target"]["codec_name"] == codec
