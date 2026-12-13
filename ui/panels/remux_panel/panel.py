@@ -3744,7 +3744,11 @@ class RemuxPanel(QWidget):
                         log=lambda msg: self.log_message.emit("INFO", f"Analyse sous-titres : {msg}"),
                     )
                 except SubtitleSyncReviewRequired as exc:
-                    # Jonction sans position sûre : proposée à l'utilisateur (« Synchro à valider »).
+                    # Jonction sans position sûre : proposée à l'utilisateur (« Synchro à valider ») ; autres
+                    # avertissements de la mesure (conflit de cadence…) publiés d'abord, comme sans jonction.
+                    for warning in exc.measurement.warnings:
+                        self.log_message.emit("WARN", translate_text("Analyse sous-titres : {warning}",
+                                                                     warning=translate_text(warning)))
                     self._subtitle_sync_review.emit(
                         target_entry_id, reference_entry_id, with_cadence_method(exc.calibration, cadence_method),
                         exc.output_ranges_ms(), exc,

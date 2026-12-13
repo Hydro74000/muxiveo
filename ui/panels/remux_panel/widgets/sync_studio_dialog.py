@@ -1754,11 +1754,12 @@ class SyncStudioDialog(QDialog):
         # conversions usuelles (rapport retenu s'il l'emporte nettement).
         from core.subtitles.match import CadenceOptions
 
-        # Conversion cochée = celle des vidéos : prioritaire mais pas imposée (comme les jobs avec la conversion
-        # automatique : les rapports concurrents sont évalués, un conflit net est signalé) ; conversion d'après les
-        # vidéos non appliquée (réglage désactivé) : simple candidate.
+        # Référence sous-titre, conversion cochée = celle des vidéos : prioritaire mais pas imposée (comme les jobs
+        # avec la conversion automatique : les rapports concurrents sont évalués, un conflit net est signalé) ;
+        # référence audio (mesure acoustique, rapport imposé seul) ou autre conversion cochée : imposée ; conversion
+        # d'après les vidéos non appliquée (réglage désactivé) : simple candidate.
         video = self._video_cadence
-        if cadence is not None and video is not None \
+        if cadence is not None and video is not None and self.reference_entry.is_subtitle \
                 and abs(cadence.time_stretch_ratio - video.time_stretch_ratio) < 1e-9:
             options = CadenceOptions(video=video, video_auto=True)
         else:
@@ -1789,12 +1790,12 @@ class SyncStudioDialog(QDialog):
                 if cadence is None:
                     cal = with_cadence_method(cal, method_default)  # rapport retenu par l'appariement
                 if not self._closing:
+                    # Avant le résultat (ordre des signaux conservé) : affichés seulement s'il est appliqué.
+                    self._auto_sub_sync_warnings.emit(list(measurement.warnings))
                     if measurement.review_junctions:
                         self._auto_sync_review.emit(cal, measurement.review_ranges_ms())
                     else:
                         self._auto_sub_sync_ready.emit(cal)
-                    if measurement.warnings:  # après le résultat : ajoutés à son message
-                        self._auto_sub_sync_warnings.emit(list(measurement.warnings))
             except Exception as exc:
                 if not self._closing:
                     self._auto_sub_sync_failed.emit(str(exc))
@@ -1810,11 +1811,9 @@ class SyncStudioDialog(QDialog):
         return SubtitleTrackInfo.of(entry, element_count=self._cue_counts.get(role))
 
     def _on_auto_sub_sync_warnings(self, warnings: list) -> None:
-        """Avertissements de la mesure (conflit de cadence, répliques…) ajoutés au message du résultat."""
-        if getattr(self, "_closing", False) or not warnings:
-            return
-        lines = [self.listen_status.text(), *(translate_text(str(item)) for item in warnings)]
-        self.listen_status.setText("\n".join(line for line in lines if line))
+        """Avertissements de la mesure (conflit de cadence, répliques…) gardés pour le message de son résultat
+        (jamais affichés s'il est écarté)."""
+        self._sub_sync_warnings = [translate_text(str(item)) for item in warnings]
 
     def _on_auto_sub_sync_ready(self, cal: SyncCalibration) -> bool:
         """Résultat d'une synchro automatique appliqué ; faux s'il est écarté."""
@@ -1826,6 +1825,7 @@ class SyncStudioDialog(QDialog):
         self._set_auto_sync_buttons_enabled(True)
         launch = self.__dict__.pop("_sub_sync_launch", None)
         settings = self.__dict__.pop("_auto_sync_launch", None)
+        warnings = self.__dict__.pop("_sub_sync_warnings", None) or []
         current_cadence = self.current_calibration.active_cadence
         if settings is not None and settings != self._cadence_settings():
             # Conversion cochée, décochée, rapport ou méthode changés pendant l'analyse : résultat écarté.
@@ -1833,11 +1833,12 @@ class SyncStudioDialog(QDialog):
                 "Conversion de cadence changée pendant l'analyse : résultat écarté, relancer la synchro."
             ))
             return False
-        if launch is not None and current_cadence is not None and cal.cadence_mismatch == current_cadence:
-            # Rapport imposé passé à la mesure, qui le rend tel quel : seuls les réglages audio de la conversion
-            # (méthode, hauteur), inconnus de la mesure, sont repris du brouillon.
+        if launch is not None and current_cadence is not None and cal.cadence_mismatch is not None \
+                and abs(cal.cadence_mismatch.time_stretch_ratio - current_cadence.time_stretch_ratio) < 1e-9:
+            # Même rapport que la conversion du brouillon (imposée, ou celle des vidéos retenue) : conversion et
+            # réglages audio (méthode, hauteur), inconnus de la mesure, repris du brouillon (provenance comprise).
             current = self.current_calibration
-            cal = replace(cal, cadence_audio_method=current.cadence_audio_method,
+            cal = replace(cal, cadence_mismatch=current_cadence, cadence_audio_method=current.cadence_audio_method,
                           cadence_method_auto=current.cadence_method_auto,
                           cadence_pitch_analysis=current.cadence_pitch_analysis)
 
@@ -1879,6 +1880,8 @@ class SyncStudioDialog(QDialog):
                     conf=conf_pct,
                 )
             )
+        if warnings:
+            self.listen_status.setText("\n".join([self.listen_status.text(), *warnings]))
         self._emit_calibration("measurement")
         return True
 

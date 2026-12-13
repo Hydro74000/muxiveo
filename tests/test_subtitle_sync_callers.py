@@ -1960,3 +1960,102 @@ def test_text_file_stream_has_the_codec_of_its_format(tmp_path, suffix, codec):
         path.write_text("", encoding="utf-8")
     items = check_explicit_streams("ffprobe", ref, tgt, "0:s:0", "0:0")
     assert items["ref"]["codec_name"] == codec and items["target"]["codec_name"] == codec
+
+
+# ── Relecture n° 20 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _studio(studio_module, tmp_path, hint, *, reference_subtitle: bool = True, calibration=None):
+    from typing import Any, cast
+
+    reference = (TrackEntry(2, "subtitle", "SubRip", "", "fre", "", file_id="A") if reference_subtitle
+                 else TrackEntry(1, "audio", "AC3", "", "fre", "", file_id="A"))
+    dialog = studio_module.SyncStudioDialog(
+        target_entry=TrackEntry(3, "subtitle", "SubRip", "", "fre", "", file_id="B"),
+        target_source_path=tmp_path / "b.mkv", target_stream_index=3,
+        reference_entry=reference, reference_source_path=tmp_path / "a.mkv",
+        reference_stream_index=reference.mkv_tid, cadence_hint=hint, apply_cadence_hint=calibration is None,
+        calibration=calibration,
+    )
+    dialog._executor = cast(Any, SimpleNamespace(submit=lambda callback: callback(), shutdown=lambda **_k: None))
+    return dialog
+
+
+@pytest.fixture
+def studio_env(qt_app, monkeypatch):
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as studio_module
+
+    monkeypatch.setattr(studio_module.SyncStudioDialog, "_load_segment_audio_async", lambda *_a, **_k: None)
+    monkeypatch.setattr(studio_module.SyncStudioDialog, "_resolve_cadence_method", lambda *_a, **_k: None)
+    return studio_module, detect_cadence_from_metadata("24/1", "25/1")
+
+
+def test_studio_audio_reference_keeps_the_checked_video_cadence_imposed(studio_env, tmp_path, monkeypatch):
+    """Référence audio : la branche acoustique n'applique que le rapport imposé ; la conversion cochée (celle des
+    vidéos) reste donc imposée."""
+    studio_module, hint = studio_env
+    options: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda _self, *_a, cadence=None, **_k: options.append(cadence)
+                        or SubtitleSyncMeasurement.unpaired(replace(SyncCalibration.linear(0), cadence_mismatch=hint),
+                                                            method="acoustic", confidence=1.0))
+    dialog = _studio(studio_module, tmp_path, hint, reference_subtitle=False)
+    dialog._run_auto_subtitle_sync()
+    assert options[0].explicit == hint
+    dialog.close()
+
+
+def test_studio_keeps_the_audio_settings_of_a_restored_conversion_of_the_same_ratio(studio_env, tmp_path,
+                                                                                   monkeypatch):
+    from PySide6.QtCore import QCoreApplication
+
+    studio_module, hint = studio_env
+    restored_cadence = replace(hint, detection_method="acoustic_slope")  # même rapport, autre provenance
+    restored = replace(SyncCalibration.linear(200), cadence_mismatch=restored_cadence, cadence_audio_method="asetrate",
+                       cadence_method_auto=False)
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: SubtitleSyncMeasurement.unpaired(
+        replace(SyncCalibration.linear(300), cadence_mismatch=hint, cadence_audio_method="atempo"),
+        method="text", confidence=1.0))
+    dialog = _studio(studio_module, tmp_path, hint, calibration=restored)
+    dialog._run_auto_subtitle_sync()
+    QCoreApplication.processEvents()
+    result = dialog.current_calibration
+    assert result.cadence_audio_method == "asetrate" and result.cadence_mismatch == restored_cadence
+    assert round(result.segments[0].shift_ms) == 300
+    dialog.close()
+
+
+def test_studio_warnings_of_a_discarded_result_are_not_shown(studio_env, tmp_path, monkeypatch):
+    from PySide6.QtCore import QCoreApplication
+
+    studio_module, hint = studio_env
+    dialog = _studio(studio_module, tmp_path, hint)
+    dialog._executor = SimpleNamespace(submit=lambda _callback: None, shutdown=lambda **_k: None)  # type: ignore
+    dialog._run_auto_subtitle_sync()
+    dialog.cadence_check.setChecked(False)  # conversion changée pendant l'analyse
+    dialog._on_auto_sub_sync_warnings(["Cadence des répliques en conflit avec celle des vidéos."])
+    assert dialog._on_auto_sub_sync_ready(replace(SyncCalibration.linear(0), cadence_mismatch=hint)) is False
+    QCoreApplication.processEvents()
+    status = dialog.listen_status.text()
+    assert ("écarté" in status or "discarded" in status) and "conflit" not in status
+    dialog.close()
+
+
+def test_right_click_review_still_logs_the_other_warnings(mirror, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    panel, tracks, logs, _finished = mirror
+    srt = tracks["B"][1]
+    measurement = replace(SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(400), method="text",
+                                                           confidence=1.0),
+                          review_junctions=(ReviewJunction(1, 60_000.0, 1_200.0, 0.0),),
+                          warnings=("Cadence des répliques en conflit avec celle des vidéos.",))
+    monkeypatch.setattr(SubtitleSyncScanner, "measure",
+                        lambda *_a, **_k: (_ for _ in ()).throw(SubtitleSyncReviewRequired(measurement)))
+    monkeypatch.setattr(panel._executor, "submit", lambda callback: callback())
+    monkeypatch.setattr(panel, "_on_subtitle_sync_review", lambda *_a, **_k: None)
+    monkeypatch.setattr("ui.panels.remux_panel.panel._AudioSyncReferenceDialog",
+                        lambda choices, **_k: SimpleNamespace(exec=lambda: QDialog.DialogCode.Accepted,
+                                                              selected_entry=lambda: tracks["A"][1]))
+    panel._on_subtitle_sync_requested(srt)
+    assert any(level == "WARN" and "conflit" in text for level, text in logs)
