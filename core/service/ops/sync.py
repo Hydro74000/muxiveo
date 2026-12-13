@@ -201,15 +201,18 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     def detect(*args: Any, default: str) -> str:  # jeton transmis à toute fonction qui l'accepte (port CLI compris)
         return str(call_supported(port, *args, default=default, cancel_event=ctx.cancel.event, cache=probe_cache))
 
-    def check_streams(ref_selector: str | None, target_selector: str | None) -> None:
-        """Sélecteurs explicites d'une cible sous-titre : flux absent ou même flux des deux côtés → ``validation``."""
+    def check_streams(ref_selector: str, target_selector: str, explicit: tuple[bool, bool]) -> None:
+        """Sélecteurs donnés : flux absent ou sous-titre non éligible ; sélecteurs effectifs : même flux des deux côtés
+        d'un même fichier → ``validation``."""
         from core.workflows.subtitle_sync_scan import StreamSelectionError, check_explicit_streams
 
         try:
             check_explicit_streams(ffprobe, request.ref, request.target, ref_selector, target_selector,
-                                   cancel_event=ctx.cancel.event, cache=probe_cache)
+                                   explicit=explicit, cancel_event=ctx.cancel.event, cache=probe_cache)
         except StreamSelectionError as exc:
             raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
+
+    given = (request.stream_ref is not None, request.stream_target is not None)
 
     log = ctx.events.log
     stream_ref, stream_target = request.stream_ref, request.stream_target
@@ -217,8 +220,9 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
         tgt_kind = detect(ffprobe, request.target, stream_target, default="audio")
         ref_kind = detect(ffprobe, request.ref, stream_ref, default="audio")
-        if tgt_kind == "subtitle":  # sélecteurs donnés seulement (défaut « 0:a:0 » : historique, la mesure tranche)
-            check_streams(request.stream_ref, request.stream_target)
+        # Même flux jamais comparé à lui-même (type détecté ou non) ; cible sous-titre : sélecteurs donnés contrôlés
+        # (défaut « 0:a:0 » : historique, la mesure tranche).
+        check_streams(stream_ref, stream_target, given if tgt_kind == "subtitle" else (False, False))
     elif request.type == "subtitle":
         tgt_kind = ref_kind = ""
         # Sélecteur omis : sous-titre texte éligible (cible), même langue d'abord (référence), sinon audio ;
@@ -236,8 +240,8 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
             if omitted or isinstance(exc, StreamSelectionError):
                 raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
             ref_kind = ""  # sélecteurs explicites : la lecture tranche (diagnostic de la mesure)
-        check_streams(stream_ref if request.stream_ref is not None else None,
-                      stream_target if request.stream_target is not None else None)
+        assert stream_ref is not None and stream_target is not None
+        check_streams(stream_ref, stream_target, given)
         tgt_kind = "subtitle"
         ref_kind = ref_kind or detect(ffprobe, request.ref, stream_ref, default="subtitle")
     else:

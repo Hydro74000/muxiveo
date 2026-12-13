@@ -1093,3 +1093,56 @@ def test_jobs_and_hybrid_pass_the_inspected_element_count(tmp_path, monkeypatch)
                  options=None, logger=SimpleNamespace(emit=lambda *a, **k: None))
     ((reference, target),) = seen
     assert reference.element_count == target.element_count == 1_234
+
+
+# ── Relecture n° 8 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _validation(request: dict) -> str:
+    from core.service.errors import ApiError, ErrorCode
+
+    with pytest.raises(ApiError) as caught:
+        _call(request, ports={"video_fps": lambda _path: None})
+    assert caught.value.code is ErrorCode.VALIDATION
+    return str(caught.value)
+
+
+@pytest.mark.parametrize("selectors", [{}, {"stream_target": "0:s:0"}, {"stream_ref": "0:s"}])
+def test_auto_never_compares_a_text_file_with_itself_when_selectors_are_omitted(tmp_path, selectors):
+    srt = str(_srt(tmp_path / "one.srt", _film(seed=4)))
+    assert "même flux" in _validation({"ref": srt, "target": srt, "type": "auto", **selectors})
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+@pytest.mark.parametrize("selector", ["0:s:m:language:xyz?", "0:s:invalide?", "0:s:3"])
+def test_text_file_selector_without_match_is_refused(monkeypatch, tmp_path, kind, selector):
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda *_a: [])  # FFprobe : aucun flux ne correspond
+    ref, tgt = _srt(tmp_path / "ref.srt", _film(seed=5)), _srt(tmp_path / "tgt.srt", _film(seed=5))
+    message = _validation({"ref": str(ref), "target": str(tgt), "type": kind, "stream_target": selector})
+    assert selector in message
+
+
+def test_auto_numeric_selectors_of_the_same_stream_refused_without_probes(monkeypatch, tmp_path):
+    from core.service.ops import sync as sync_ops
+
+    one = tmp_path / "one.mkv"
+    one.write_bytes(b"x")
+
+    def failed(*_a, **_k):
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", failed)
+    monkeypatch.setattr(cues_mod, "_select_streams", failed)
+    monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: (_ for _ in ()).throw(OSError("délai")))
+    assert "même flux" in _validation({"ref": str(one), "target": str(one), "type": "auto", "stream_ref": "0:1",
+                                       "stream_target": "1?"})
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_explicit_subtitle_outside_the_text_rewrite_codecs_is_diagnosed(probed, tmp_path, kind):
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).touch()
+        probed[name] = _streams((0, "subtitle", "text", "eng"))
+    message = _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
+                           "stream_ref": "0:s:0", "stream_target": "0:s:0"})
+    assert "non pris en charge par la synchro automatique" in message
