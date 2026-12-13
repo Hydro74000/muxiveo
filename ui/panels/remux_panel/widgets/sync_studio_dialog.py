@@ -1710,6 +1710,8 @@ class SyncStudioDialog(QDialog):
         # Correction de cadence existante et méthode audio choisie dans le studio.
         cadence_mismatch = self.current_calibration.cadence_mismatch
         cadence_method = self._requested_cadence_method()
+        # Conversion proposée refusée (case décochée) : aucune déduite de la dérive non plus.
+        acoustic_cadence = not self.cadence_declined
 
         def _worker() -> None:
             try:
@@ -1719,6 +1721,7 @@ class SyncStudioDialog(QDialog):
                 cal = scanner.scan(
                     reference, target, detect_cuts=True,
                     cadence_mismatch=cadence_mismatch, cadence_audio_method=cadence_method,
+                    acoustic_cadence=acoustic_cadence,
                 )
                 if not self._closing:
                     self._auto_sub_sync_ready.emit(cal)

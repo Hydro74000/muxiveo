@@ -347,8 +347,10 @@ def test_acoustic_cadence_pitch_reads_the_target_where_it_plays(monkeypatch):
     calibration = scanner.scan(AudioSyncTrack(Path("ref.mkv"), 1), AudioSyncTrack(Path("donor.mkv"), 2),
                                cadence_audio_method="auto")
     assert calibration.cadence_mismatch is not None and calibration.cadence_mismatch.speed_ratio == "24/25"
-    p_ref, offset_ms, donor_start = calls[-1]
+    p_ref, offset_ms, donor_start = calls[0]
     assert (p_ref, offset_ms, donor_start) == (28.0, 5000.0, None)
+    # Analyse inexploitable (passage muet…) : les autres fenêtres mesurées sont essayées.
+    assert len(calls) == 6
 
 
 @pytest.mark.parametrize("atempo_measurable", [True, False])

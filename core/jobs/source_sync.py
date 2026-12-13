@@ -171,6 +171,7 @@ def _measure_pair(reference: SourceInput, reference_track: TrackEntry, target: S
             drift_threshold_ms=getattr(options, "drift_threshold_ms", 25) or 25,
             cadence_mismatch=cadence_mismatch,
             cadence_audio_method=cadence_method,
+            acoustic_cadence=bool(cadence_auto),
             log=lambda msg: logger.emit("info", msg),
             warn=lambda msg, **fields: logger.emit("warning", msg, **fields),
         )

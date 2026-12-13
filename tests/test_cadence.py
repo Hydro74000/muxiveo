@@ -955,3 +955,53 @@ def test_output_method_bias_keeps_each_window_mix(monkeypatch):
         lambda _m: None, None, mixes)
     assert calibration.segments[0].shift_ms == pytest.approx(82.0)
     assert all(mix == ("fl+fr", "fl+fr") for p, mix in calls if p == 1000.0)
+
+
+def test_audio_sync_scanner_acoustic_cadence_disabled_by_setting(monkeypatch):
+    from core.workflows.audio_sync import AudioSyncError, AudioSyncTrack
+
+    # Conversion de cadence automatique désactivée : la dérive 1000/1001 n'est pas convertie.
+    scanner = _drifting_scanner(monkeypatch, 1000 / 1001)
+    with pytest.raises(AudioSyncError, match="Dérive détectée"):
+        scanner.scan(AudioSyncTrack(Path("r.mkv"), 1), AudioSyncTrack(Path("d.mkv"), 1),
+                     detect_cuts=False, drift_threshold_ms=25, cadence_audio_method="asetrate",
+                     acoustic_cadence=False, log=lambda _m: None)
+
+
+def test_cadence_pitch_on_silent_window_is_unusable(monkeypatch):
+    import numpy as np
+
+    from core.workflows.audio_sync import AudioSyncTrack
+    from core.workflows.audio_sync_scan import AudioSyncScanner
+
+    scanner = AudioSyncScanner("ffmpeg", "ffprobe")
+    monkeypatch.setattr(scanner, "pitch_samples", lambda *_a, **_k: np.zeros(64000))
+    pal = detect_cadence_from_metadata("24/1", "25/1")
+    assert scanner._analyze_cadence_pitch(AudioSyncTrack(Path("r.mkv"), 1), AudioSyncTrack(Path("d.mkv"), 1),
+                                          28.0, 0.0, pal) is None
+
+
+def test_output_method_bias_honours_cancellation_after_last_measure(monkeypatch):
+    import threading
+
+    from core.workflows.audio_sync import AudioSyncError, AudioSyncTrack
+    from core.workflows.audio_sync_scan import AudioSyncScanner
+
+    cancel = threading.Event()
+    scanner = AudioSyncScanner("ffmpeg", "ffprobe", cancel_event=cancel)
+
+    def measure(_r, _d, p, _w, cadence_filter=None, speed_factor=1.0, **_k):
+        if "atempo" in (cadence_filter or "") and p == 2000.0:
+            cancel.set()
+        return (82.0 if "atempo" in (cadence_filter or "") else 100.0), 0.9
+
+    monkeypatch.setattr(scanner, "measure", measure)
+    film = detect_cadence_from_metadata("24000/1001", "24/1")
+    samples = _points((0, 1000, 2000), lambda t: 100.0)
+    samples[2]["confidence"] = 0.1  # mesurée en dernier
+    with pytest.raises(AudioSyncError, match="annulée"):
+        scanner._with_output_method_bias(
+            SyncCalibration((SyncSegment(0, 100.0),), 0.9, tuple(samples), cadence_mismatch=film,
+                            cadence_audio_method="atempo"),
+            AudioSyncTrack(Path("r.mkv"), 1), AudioSyncTrack(Path("d.mkv"), 1), samples, 60.0, "asetrate", {},
+            lambda _m: None)

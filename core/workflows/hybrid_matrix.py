@@ -1426,6 +1426,7 @@ def prepare_matrix_episode(
                     drift_threshold_ms=drift_threshold_ms,
                     cadence_mismatch=cadence_mismatch if cadence_auto_apply else None,
                     cadence_audio_method=cadence_audio_method,
+                    acoustic_cadence=bool(cadence_auto_apply),
                     log=lambda msg: logger.emit("info", f"[{episode.display_name}] {msg}"),
                     warn=lambda msg, **fields: logger.emit("warning", f"[{episode.display_name}] {msg}", **fields),
                 )

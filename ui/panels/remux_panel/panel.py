@@ -3167,6 +3167,7 @@ class RemuxPanel(QWidget):
             ))
         quick_check = not deep and bool(getattr(self._config, "sync_quick_audio_check", True))
         cadence_mismatch = self._audio_sync_cadence(reference_entry, entry)
+        acoustic_cadence = bool(getattr(self._config, "sync_cadence_auto_apply", True))
         cadence_method = str(getattr(self._config, "sync_cadence_audio_method", "auto") or "auto")
         if cadence_mismatch is not None:
             self.log_message.emit("INFO", translate_text(
@@ -3192,6 +3193,7 @@ class RemuxPanel(QWidget):
                     detect_cuts=True,
                     cadence_mismatch=cadence_mismatch,
                     cadence_audio_method=cadence_method,
+                    acoustic_cadence=acoustic_cadence,
                     log=lambda msg: self.log_message.emit("INFO", f"Analyse acoustique : {msg}"),
                     warn=lambda msg, **_fields: self.log_message.emit("WARN", f"Analyse acoustique : {msg}"),
                 )

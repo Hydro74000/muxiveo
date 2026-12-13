@@ -317,6 +317,7 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
             drift_threshold_ms=request.drift_threshold_ms,
             cadence_mismatch=cadence_mismatch,
             cadence_audio_method=cadence_method,
+            acoustic_cadence=bool(cadence_auto),
             log=lambda message: log("info", message),
             warn=lambda message, **fields: log("warning", message, **fields),
         ))

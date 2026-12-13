@@ -490,6 +490,7 @@ class AudioSyncScanner:
 
         `donor_start` : instant de la cible à analyser, si `offset_ms` n'a pas été mesuré sur la
         chronologie convertie (sinon déduit de `p_ref`, `offset_ms` et de la cadence).
+        None : analyse impossible à cet endroit (extrait trop court, passage muet, échec d'outil).
         """
         from core.workflows.cadence_pitch import inaudible_pitch_choice
 
@@ -512,6 +513,9 @@ class AudioSyncScanner:
             donor_ate_samples = self.pitch_samples(donor, p_donor, duration, cadence_filter=filter_ate)
 
             if len(ref_samples) < 16000 or len(donor_ase_samples) < 16000 or len(donor_ate_samples) < 16000:
+                return None
+            if _mostly_silent_samples(ref_samples) or _mostly_silent_samples(donor_ase_samples):
+                # Passage muet (ouverture, logos) : hauteur inexploitable, une autre fenêtre est essayée.
                 return None
 
             return analyze_cadence_pitch(
@@ -570,7 +574,9 @@ class AudioSyncScanner:
                 applied, _ = self.measure(reference, donor, position, window, cadence_filter=output_filter,
                                           speed_factor=mismatch.speed_factor, **kwargs)
             except AudioSyncError:
+                self._check_cancelled()
                 continue
+            self._check_cancelled()
             differences.append(applied - exact)
         if not differences and exact_measured and calibration.cadence_method_auto:
             # Mode auto : la méthode de sortie ne corrèle nulle part, la mesure oui ; la corrélation
@@ -798,8 +804,12 @@ class AudioSyncScanner:
 
     def scan(self, reference: AudioSyncTrack, donor: AudioSyncTrack, *, detect_cuts=False,
              drift_threshold_ms=25, cadence_mismatch=None, cadence_audio_method="auto",
-             log=lambda message: None, warn=None, _downmixes: tuple[str, str] | None = None):
-        """`warn` : avertissements (synchro cohérente acceptée) ; défaut : `log`."""
+             log=lambda message: None, warn=None, _downmixes: tuple[str, str] | None = None,
+             acoustic_cadence: bool = True):
+        """`warn` : avertissements (synchro cohérente acceptée) ; défaut : `log`.
+
+        `acoustic_cadence` : conversion de cadence déduite de la dérive des mesures (réglage
+        « conversion de cadence automatique » ; faux : seule `cadence_mismatch` est appliquée)."""
         import numpy as np
         from core.workflows.cadence import CadenceAudioMethod, build_cadence_audio_filter
         if drift_threshold_ms <= 0:
@@ -972,7 +982,7 @@ class AudioSyncScanner:
 
         from core.workflows.cadence import acoustic_cadence_candidates
         candidates = acoustic_cadence_candidates(
-            samples, applied=cadence_mismatch) if spread > drift_threshold_ms else ()
+            samples, applied=cadence_mismatch) if acoustic_cadence and spread > drift_threshold_ms else ()
         verified = self._verify_acoustic_cadence(
             reference, donor, candidates, samples, sample_mixes, window, drift_threshold_ms, detect_cuts,
             measure_kwargs, log)
@@ -988,10 +998,15 @@ class AudioSyncScanner:
                 # Seule cette méthode corrèle avec la conversion retenue : elle prime sur la hauteur.
                 active_cadence_method, pitch_analysis = measure_method, None
             elif is_auto_method:
-                # Analyse de hauteur refaite pour la conversion retenue (celle des métadonnées périmée).
-                pitch_analysis = self._analyze_cadence_pitch(
-                    reference, donor, samples[0]["start_ms"] / 1000.0 + window / 2 - 2.0,
-                    samples[0]["shift_ms"], acoustic_mismatch)
+                # Analyse de hauteur refaite pour la conversion retenue (celle des métadonnées périmée),
+                # sur la première fenêtre exploitable (pas un passage muet).
+                pitch_analysis = None
+                for sample in samples:
+                    pitch_analysis = self._analyze_cadence_pitch(
+                        reference, donor, sample["start_ms"] / 1000.0 + window / 2 - 2.0,
+                        sample["shift_ms"], acoustic_mismatch)
+                    if pitch_analysis is not None:
+                        break
                 active_cadence_method = (pitch_analysis.selected_method if pitch_analysis is not None
                                          else "atempo")
                 if pitch_analysis is not None:

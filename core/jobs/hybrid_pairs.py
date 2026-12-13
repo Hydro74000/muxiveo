@@ -205,6 +205,7 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
             drift_threshold_ms=common.drift_threshold_ms,
             cadence_mismatch=cadence_mismatch,
             cadence_audio_method=cadence_method,
+            acoustic_cadence=bool(cadence_auto),
             log=lambda text: logger.emit("info", text),
             warn=lambda text, **fields: logger.emit("warning", text, **fields),
         )
