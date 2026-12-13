@@ -2232,7 +2232,12 @@ class RemuxPanel(QWidget):
             return
         self._following_mirror = True
         try:
-            if self._propagate_sync(changed):
+            # Une source à la fois : `propagate` ne recalcule pas les sources qu'on lui donne, or une source dont le
+            # miroir a changé peut être la cible liée d'une autre (référence et cible recochées ensemble).
+            moved = False
+            for file_id in sorted(changed):
+                moved = self._propagate_sync({file_id}) or moved
+            if moved:
                 self._track_table.refresh_all_entries_info()
         finally:
             self._following_mirror = False
@@ -3502,10 +3507,12 @@ class RemuxPanel(QWidget):
         position de la référence composée, sauf boucle (sa synchro sera retirée)."""
         if reference.file_id == target.file_id:
             return measured
-        # Boucle jugée comme à l'application : piste propre → dépendance envers la piste elle-même
-        # (`_apply_track_only_sync`), héritière → envers sa source (`_link_measured_sync`).
-        loop = (self._track_depends_on(reference, target.file_id) if self._track_inherits_source_sync(target)
-                else self._track_depends_on(reference, entry_id=target.entry_id))
+        # Boucle jugée comme à l'application : sous-titre à synchro propre → dépendance envers la piste elle-même
+        # (`_apply_track_only_sync`) ; sinon (héritière, audio propre qui rejoint sa source) → envers sa source
+        # (`_link_measured_sync`).
+        own_subtitle = target.is_subtitle and not self._track_inherits_source_sync(target)
+        loop = (self._track_depends_on(reference, entry_id=target.entry_id) if own_subtitle
+                else self._track_depends_on(reference, target.file_id))
         if loop:
             position = self._released_track_position(reference)
             if effective_calibration(position) is None and not position.segments[0].shift_ms:

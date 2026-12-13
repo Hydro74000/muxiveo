@@ -1211,7 +1211,9 @@ class SyncStudioDialog(QDialog):
         if not 0 <= index < len(self.review_ranges_ms) or self._closing:
             return
         start, stop = self.review_ranges_ms[index]
+        status = self.listen_status.text()  # message des zones (et du résultat) : gardé après le saut
         self._seek_timeline(round(min(start + _GOTO_HALF_WINDOW_S * 1000.0, (start + stop) / 2.0)))
+        self.listen_status.setText(status)
 
     def _seek_timeline(self, position_ms: int) -> None:
         self.goto_edit.setText(SyncCalibration.format_timestamp(position_ms))
@@ -1903,11 +1905,11 @@ class SyncStudioDialog(QDialog):
             return
         if not self._on_auto_sub_sync_ready(cal):
             return
-        status = self.listen_status.text()  # message du résultat et avertissements : gardés après le saut
+        status = self.listen_status.text()  # message du résultat et avertissements : gardés sous celui des zones
         self._set_review_ranges(self._projected_ranges(ranges_ms), kind=kind)
-        self._goto_review_range(0)
         if status:
-            self.listen_status.setText(status)
+            self.listen_status.setText("\n".join([self.listen_status.text(), status]))
+        self._goto_review_range(0)
 
     def _on_auto_sub_sync_failed(self, err: str) -> None:
         if getattr(self, "_closing", False):

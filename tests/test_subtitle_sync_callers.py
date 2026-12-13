@@ -2421,3 +2421,54 @@ def test_studio_describes_subtitle_junctions_as_such(studio_env, tmp_path):
     assert "jonction" in dialog.listen_status.text() or "junction" in dialog.listen_status.text()
     dialog._set_review_ranges(((58_000.0, 62_000.0),))
     assert "acousti" in dialog.listen_status.text()
+
+
+# ── Relecture n° 30 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_reference_and_target_mirrors_changed_together_still_follow(mirror):
+    """Audios de la référence et de la cible décochés puis recochés ensemble (case d'en-tête) : la cible suit sa
+    référence à chaque fois (+400 ms, puis +1 000 ms)."""
+    panel, tracks, _logs, _finished = mirror
+    _ref_audio, ref_srt = _reference_in_physical_mirror(panel, tracks)
+    _audio, srt, _pgs = tracks["B"]
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -900)))
+    panel._on_subtitle_sync_done(srt.entry_id, ref_srt.entry_id, 400, 0.97, cuts)
+    assert panel._source_calibration("B").segments[0].shift_ms == 1_000
+    panel._set_all_tracks(False)
+    assert panel._source_calibration("B").segments[0].shift_ms == 400
+    panel._set_all_tracks(True)
+    assert panel._source_calibration("B").segments[0].shift_ms == 1_000
+
+
+def test_review_preview_of_an_own_audio_target_judges_the_loop_on_its_source(mirror):
+    """Audio de B à synchro propre (il rejoint sa source à l'application), référence A synchronisée sur le SRT de B :
+    boucle entre sources dans les deux parcours → aperçu = application."""
+    panel, tracks, _logs, _finished = mirror
+    ref_audio, ref_srt = tracks["A"]
+    b_audio, b_srt, _pgs = tracks["B"]
+    panel._on_subtitle_sync_done(ref_srt.entry_id, b_srt.entry_id, 600, 0.97, None)
+    assert panel._source_calibration("A").segments[0].shift_ms == 600
+    b_audio.sync_own, b_audio.sync_calibration, b_audio.time_shift_ms = "user", SyncCalibration.linear(100).to_dict(), 100
+    panel._own_sync_entry_ids.add(b_audio.entry_id)
+    proposed = panel._proposed_sync(_current(panel, b_audio), _current(panel, ref_audio), SyncCalibration.linear(400))
+    panel._on_audio_sync_done(b_audio.entry_id, ref_audio.entry_id, 400, 0.95, None)
+    assert proposed.segments[0].shift_ms == panel._source_calibration("B").segments[0].shift_ms
+
+
+def test_studio_keeps_the_junction_message_after_the_jump_and_with_a_measurement(studio_env, tmp_path, monkeypatch):
+    studio_module, hint = studio_env
+    dialog = _studio(studio_module, tmp_path, hint)
+    junction = ("jonction", "junction")
+    dialog._set_review_ranges(((58_000.0, 62_000.0),), kind="junctions")
+    dialog._goto_review_range(0)
+    assert any(word in dialog.listen_status.text() for word in junction)
+
+    def ready(_cal):
+        dialog.listen_status.setText("Résultat de la mesure")
+        return True
+
+    monkeypatch.setattr(dialog, "_on_auto_sub_sync_ready", ready)
+    dialog._on_auto_sync_review(SyncCalibration.linear(0), ((58_000.0, 62_000.0),), "junctions")
+    text = dialog.listen_status.text()
+    assert any(word in text for word in junction) and "Résultat de la mesure" in text
