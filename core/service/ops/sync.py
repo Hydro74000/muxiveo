@@ -181,6 +181,18 @@ def known_kind(known: dict[str, dict | None], side: str) -> str:
     return kind if kind in {"audio", "subtitle", "video"} else ""
 
 
+_KIND_LABELS = {"audio": "audio", "subtitle": "sous-titre", "video": "vidéo"}
+
+
+def require_kind(kind: str, allowed: tuple[str, ...], selector: str, path: Path) -> None:
+    """Flux de nature connue (``kind`` non vide) que la mesure ne sait pas lire → ``validation`` (diagnostic explicite
+    plutôt que l'échec de FFmpeg)."""
+    if kind and kind not in allowed:
+        expected = " ou ".join(_KIND_LABELS[item] for item in allowed)
+        raise ApiError(ErrorCode.VALIDATION, f"Flux « {selector} » de {Path(path).name} : {_KIND_LABELS.get(kind, kind)}, "
+                                             f"{expected} attendu pour cette analyse.")
+
+
 def _audio_scanner(request: SyncScanRequest, ctx: ExecutionContext) -> Any:
     return AudioSyncScanner(ctx.tool("ffmpeg"), ctx.tool("ffprobe"), cancel_event=ctx.cancel.event,
                             quick_check=quick_check_enabled(request, ctx.config),
@@ -265,11 +277,16 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
             known = check_streams(stream_ref, stream_target, given)  # réponses obtenues entre-temps
         tgt_kind = known_kind(known, "target") or detected["target"]
         ref_kind = known_kind(known, "ref") or detected["ref"]
+        # Cible audio : référence audio seule ; cible sous-titre : référence audio ou sous-titre ; jamais de vidéo.
+        require_kind(tgt_kind, ("audio", "subtitle"), stream_target, request.target)
+        require_kind(ref_kind, ("audio",) if tgt_kind == "audio" else ("audio", "subtitle"), stream_ref, request.ref)
     elif request.type == "subtitle":
         tgt_kind = ref_kind = ""
         # Sélecteur omis : sous-titre texte éligible (cible), même langue d'abord (référence), sinon audio ;
         # sélecteurs donnés : nature de la référence lue dans les sondes partagées avec la mesure.
-        from core.workflows.subtitle_sync_scan import StreamSelectionError, SubtitleSyncError, default_sync_streams
+        from core.workflows.subtitle_sync_scan import (
+            NoEligibleStreamError, StreamSelectionError, SubtitleSyncError, default_sync_streams,
+        )
 
         choose = ctx.port("sync_streams", default_sync_streams)
         omitted = stream_ref is None or stream_target is None
@@ -279,17 +296,23 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
                 cancel_event=ctx.cancel.event, cache=probe_cache)
         except SubtitleSyncError as exc:
             ctx.cancel.raise_if_cancelled()
-            if omitted or isinstance(exc, StreamSelectionError):
+            if isinstance(exc, (StreamSelectionError, NoEligibleStreamError)):
                 raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
+            if omitted:
+                raise  # sonde impossible : échec de l'analyse, pas une requête à corriger
             ref_kind = ""  # sélecteurs explicites : la lecture tranche (diagnostic de la mesure)
         assert stream_ref is not None and stream_target is not None
         known = check_streams(stream_ref, stream_target, given)
         tgt_kind = "subtitle"
         # Nature établie par le contrôle d'abord (jamais contredite), puis choix des flux, puis détection.
         ref_kind = known_kind(known, "ref") or ref_kind or detect(ffprobe, request.ref, stream_ref, default="subtitle")
+        require_kind(known_kind(known, "target"), ("subtitle",), stream_target, request.target)
+        require_kind(ref_kind, ("audio", "subtitle"), stream_ref, request.ref)
     else:
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
-        check_streams(stream_ref, stream_target, given)  # sélecteurs donnés ; même fichier : flux distincts établis
+        known = check_streams(stream_ref, stream_target, given)  # sélecteurs donnés ; même fichier : flux distincts
+        require_kind(known_kind(known, "target"), ("audio",), stream_target, request.target)
+        require_kind(known_kind(known, "ref"), ("audio",), stream_ref, request.ref)
         tgt_kind = ref_kind = "audio"
     assert stream_ref is not None and stream_target is not None
 

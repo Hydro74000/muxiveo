@@ -65,8 +65,12 @@ def video_cadence_options(reference_fps: str | float | Fraction | None, target_f
 
 
 class StreamSelectionError(SubtitleSyncError):
-    """Sélecteur explicite inutilisable pour la mesure (flux absent, même flux des deux côtés) : toujours refusé, la
-    lecture ne tranche pas (FFmpeg ignorerait un flux facultatif absent ou lirait deux fois la même piste)."""
+    """Sélecteur explicite inutilisable pour la mesure (flux absent, de nature inattendue, même flux des deux côtés) :
+    refusé avant toute lecture (diagnostic explicite plutôt qu'un échec de FFmpeg ou une mesure sans objet)."""
+
+
+class NoEligibleStreamError(SubtitleSyncError):
+    """Sélecteur omis : aucun flux du fichier ne convient (requête à corriger, jamais un échec de sonde)."""
 
 
 class SameStreamError(StreamSelectionError):
@@ -195,14 +199,15 @@ def unusable_selector(selector: str | int | None) -> str | None:
 
 
 def normalized_selector(selector: str | None) -> str | None:
-    """Sélecteur tel que FFmpeg et FFprobe le lisent de la même façon : espaces retirés, index nu (« 1 », « 1? »)
-    préfixé de l'entrée (« 0:1? » : ``-map 1?`` désigne le fichier d'entrée 1)."""
+    """Sélecteur tel que FFmpeg et FFprobe le lisent de la même façon : espaces et « ? » final retirés (flux
+    obligatoire : absent, la mesure échoue au lieu d'être ignoré ; ``-select_streams`` refuse le « ? »), index nu
+    (« 1 ») préfixé de l'entrée (« 0:1 » : ``-map 1`` désigne le fichier d'entrée 1)."""
     from core.subtitles.cues import CANONICAL_INDEX
 
     if selector is None:
         return None
-    text = str(selector).strip()
-    return f"0:{text}" if re.fullmatch(rf"{CANONICAL_INDEX}\??", text) else text
+    text = str(selector).strip().removesuffix("?")
+    return f"0:{text}" if re.fullmatch(CANONICAL_INDEX, text) else text
 
 
 def check_same_selectors(reference: Path, target: Path, stream_ref: str | int | None,
@@ -229,8 +234,8 @@ def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_r
     Sélecteur **donné** (``explicit``) : refusé s'il ne désigne aucun flux d'après la sonde, ou un sous-titre non
     éligible à la synchro automatique (image, codec hors réécriture texte ou inconnu : diagnostic, jamais de bascule).
     Même fichier des deux côtés : :func:`check_same_selectors`, puis les deux flux effectifs (donnés ou par défaut)
-    doivent être établis par la sonde et distincts — sinon refus (FFmpeg ignorerait un flux facultatif absent et
-    relirait celui de l'autre côté). Fichiers distincts, sélecteur non résolu : la lecture tranche. Rend les flux
+    doivent être établis par la sonde et distincts — sinon refus (la mesure relirait la même piste). Fichiers
+    distincts, sélecteur non résolu : la lecture tranche. Rend les flux
     établis par la sonde (``ref`` / ``target`` ; ``None`` : non établi ou non contrôlé)."""
     from core.subtitles.cues import IMAGE_CODECS
     from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
@@ -305,7 +310,7 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         target_item = next((item for item in streams(target)
                             if eligible(item) and str(item.get("index")) != excluded), None)
         if target_item is None:
-            raise SubtitleSyncError(f"Aucune autre piste de sous-titres texte dans {Path(target).name}."
+            raise NoEligibleStreamError(f"Aucune autre piste de sous-titres texte dans {Path(target).name}."
                                     if excluded is not None else
                                     f"Aucune piste de sous-titres texte dans {Path(target).name}.")
         stream_target = f"0:{target_item['index']}"
@@ -327,7 +332,8 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         return f"0:{found['index']}", stream_target, "subtitle"
     audio = next((item for item in items if item.get("codec_type") == "audio"), None)
     if audio is None:
-        raise SubtitleSyncError(f"Aucune piste de référence (sous-titres texte ou audio) dans {Path(reference).name}.")
+        raise NoEligibleStreamError(
+            f"Aucune piste de référence (sous-titres texte ou audio) dans {Path(reference).name}.")
     return f"0:{audio['index']}", stream_target, "audio"
 
 

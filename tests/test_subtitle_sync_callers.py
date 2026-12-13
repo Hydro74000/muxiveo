@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.service.errors import ApiError, ErrorCode
 from core.subtitles import cues as cues_mod
 from core.subtitles.match import CadenceOptions, ReviewJunction, SubtitleSyncMeasurement
 from core.workflows.remux_models import SourceInput, TrackEntry
@@ -1057,7 +1058,7 @@ def test_absent_optional_selector_is_refused_instead_of_reading_another_stream(p
     with pytest.raises(ApiError) as caught:
         _call({"ref": one, "target": one, "type": kind, "stream_ref": "0:s:0", "stream_target": "0:s:7?"},
               ports={"video_fps": lambda _path: None})
-    assert caught.value.code is ErrorCode.VALIDATION and "0:s:7?" in str(caught.value)
+    assert caught.value.code is ErrorCode.VALIDATION and "0:s:7" in str(caught.value)
 
 
 @pytest.mark.parametrize("kind", ["subtitle", "auto"])
@@ -1125,7 +1126,7 @@ def test_text_file_selector_without_match_is_refused(monkeypatch, tmp_path, kind
     monkeypatch.setattr(cues_mod, "_select_streams", lambda *_a: [])  # FFprobe : aucun flux ne correspond
     ref, tgt = _srt(tmp_path / "ref.srt", _film(seed=5)), _srt(tmp_path / "tgt.srt", _film(seed=5))
     message = _validation({"ref": str(ref), "target": str(tgt), "type": kind, "stream_target": selector})
-    assert selector in message
+    assert selector.removesuffix("?") in message
 
 
 def test_auto_numeric_selectors_of_the_same_stream_refused_without_probes(monkeypatch, tmp_path):
@@ -1202,7 +1203,7 @@ def test_auto_same_file_with_an_absent_optional_audio_selector_is_refused(probed
     probed["one.mkv"] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "fre"))
     (tmp_path / "one.mkv").touch()
     one = str(tmp_path / "one.mkv")
-    assert "0:a:99?" in _validation({"ref": one, "target": one, "type": "auto", **selectors})
+    assert "0:a:99" in _validation({"ref": one, "target": one, "type": "auto", **selectors})
 
 
 def test_auto_same_file_with_unestablished_streams_is_refused(monkeypatch, tmp_path):
@@ -1279,7 +1280,7 @@ def test_selective_probe_answering_no_stream_is_refused_when_the_shared_probe_fa
     monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: (_ for _ in ()).throw(OSError("délai")))
     for name in ("ref.mkv", "tgt.mkv"):
         (tmp_path / name).write_bytes(b"x")
-    assert "0:s:99?" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+    assert "0:s:99" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
                                      "type": kind, "stream_ref": "0:s:0", "stream_target": "0:s:99?"})
 
 
@@ -1310,7 +1311,7 @@ def test_auto_absent_optional_audio_selector_refused_between_distinct_files(prob
     for name in ("ref.mkv", "tgt.mkv"):
         (tmp_path / name).touch()
         probed[name] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "fre"))
-    assert "0:a:99?" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+    assert "0:a:99" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
                                      "type": "auto", "stream_target": "0:a:99?"})
 
 
@@ -1448,7 +1449,7 @@ def test_audio_type_refuses_an_absent_optional_selector(probed, tmp_path):
     for name in ("ref.mkv", "tgt.mkv"):
         (tmp_path / name).touch()
         probed[name] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "fre"))
-    assert "0:a:99?" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+    assert "0:a:99" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
                                      "type": "audio", "stream_target": "0:a:99?"})
 
 
@@ -1501,8 +1502,8 @@ def test_hard_linked_playlists_of_two_discs_are_distinct_media(tmp_path):
 # ── Relecture n° 13 ─────────────────────────────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(("selector", "expected"), [("1?", "0:1?"), ("1", "0:1"), (" 0:a:0 ", "0:a:0"),
-                                                     ("a:1", "a:1"), (None, None)])
+@pytest.mark.parametrize(("selector", "expected"), [("1?", "0:1"), ("1", "0:1"), (" 0:a:0 ", "0:a:0"),
+                                                     ("a:1", "a:1"), ("0:a:1?", "0:a:1"), (None, None)])
 def test_selectors_are_written_once_for_ffmpeg_and_ffprobe(selector, expected):
     from core.workflows.subtitle_sync_scan import normalized_selector
 
@@ -1521,7 +1522,7 @@ def test_normalized_selectors_reach_the_audio_reader(probed, monkeypatch, tmp_pa
     _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
            "stream_ref": "1?", "stream_target": " 0:a:0 ", "cadence_auto": False},
           ports={"audio_scanner": lambda: scanner, "video_fps": lambda _path: None})
-    assert seen == [("0:1?", "0:a:0")]
+    assert seen == [("0:1", "0:a:0")]
 
 
 def test_auto_kind_follows_the_stream_established_by_the_check(monkeypatch, tmp_path):
@@ -1600,7 +1601,7 @@ def test_auto_absent_selector_never_falls_back_after_timeouts(monkeypatch, tmp_p
     _first_attempt_times_out(monkeypatch, {"ref.mkv": audio, "tgt.mkv": audio}, lambda *_a: [])
     for name in ("ref.mkv", "tgt.mkv"):
         (tmp_path / name).write_bytes(b"x")
-    assert "0:99?" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+    assert "0:99" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
                                    "type": "auto", "stream_target": "0:99?"})
 
 
@@ -1773,3 +1774,44 @@ def test_backup_request_follows_the_playlist_libbluray_opens(monkeypatch, tmp_pa
     before = file_identity(backup)
     main.write_bytes(b"version modifiee")
     assert file_identity(backup) != before
+
+
+# ── Relecture indépendante (agent) ───────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("kind", "target", "ref"), [("subtitle", "0:1", "0:2"), ("audio", "0:2", "0:1"),
+                                                     ("auto", "0:0", "0:1"), ("auto", "0:1", "0:2")])
+def test_stream_of_unexpected_nature_is_refused(probed, monkeypatch, tmp_path, kind, target, ref):
+    """Cible audio en type subtitle, sous-titre en type audio, vidéo, référence sous-titre d'une cible audio :
+    ``validation`` avant toute lecture (jamais « Encoder not found » de FFmpeg)."""
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).touch()
+        probed[name] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "fre"), (2, "subtitle", "subrip", "fre"))
+    scanner = SimpleNamespace(scan=lambda *_a, **_k: pytest.fail("aucune lecture attendue"))
+    with pytest.raises(ApiError) as exc:
+        _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
+               "stream_ref": ref, "stream_target": target, "cadence_auto": False},
+              ports={"audio_scanner": lambda: scanner, "video_fps": lambda _path: None})
+    assert exc.value.code == ErrorCode.VALIDATION
+    assert "attendu pour cette analyse" in str(exc.value)
+
+
+def test_default_stream_probe_failure_is_not_a_validation_error(monkeypatch, tmp_path):
+    """Sélecteurs omis, sonde des flux impossible : échec de l'analyse (``workflow_failed``), pas une requête à
+    corriger ; aucun flux éligible : ``validation``."""
+    from core.workflows import subtitle_sync_scan as scan_mod
+
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).touch()
+
+    def failing(*_a, **_k):
+        raise SubtitleSyncError("Flux de tgt.mkv illisibles : délai dépassé")
+
+    monkeypatch.setattr(scan_mod, "_probed_streams", failing)
+    with pytest.raises(SubtitleSyncError, match="illisibles"):
+        _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "subtitle"})
+    monkeypatch.setattr(scan_mod, "_probed_streams",
+                        lambda *_a, **_k: [{"index": 0, "codec_type": "video", "codec_name": "hevc", "tags": {}}])
+    with pytest.raises(ApiError) as exc:
+        _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "subtitle"})
+    assert exc.value.code == ErrorCode.VALIDATION

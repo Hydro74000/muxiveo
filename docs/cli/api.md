@@ -352,11 +352,13 @@ sous-titre) et Hybrid.
 
 - `stream_ref` / `stream_target` omis (≠ explicites) : `0:a:0` pour les types `audio` et `auto` ; type `subtitle` :
   cible = premier sous-titre texte, référence = sous-titre texte de la langue de la cible, sinon premier sous-titre
-  texte, sinon premier audio. Sélecteur donné : espaces retirés, index nu préfixé de l'entrée (`1?` = `0:1?`).
-  Refusés avant lecture (`validation`) : un sous-titre désigné explicitement hors des codecs texte de la synchro
-  automatique (image, autre codec ou codec inconnu) ; un sélecteur donné vide, dont le premier élément est un index
-  non décimal (`0x8`, `010` : écrire `0:8`) ou finit par `??`, ou qui ne désigne aucun flux du fichier sondé
-  (« ? » final compris) ;
+  texte, sinon premier audio. Sélecteur donné : espaces et « ? » final retirés (flux toujours obligatoire), index
+  nu préfixé de l'entrée (`1?` = `0:1`). Refusés avant lecture (`validation`) : un sous-titre désigné explicitement
+  hors des codecs texte de la synchro automatique (image, autre codec ou codec inconnu) ; un flux de nature
+  inattendue (vidéo, cible audio en type `subtitle`, sous-titre en type `audio`, référence sous-titre d'une cible
+  audio) ; un sélecteur donné vide, dont le premier élément est un index non décimal (`0x8`, `010` : écrire `0:8`)
+  ou finit par `??`, ou qui ne désigne aucun flux du fichier sondé ; aucun flux convenable pour un sélecteur omis
+  (sonde impossible : `workflow_failed`) ;
   référence et cible dans un même fichier (liens physiques et copie `BACKUP` d'une playlist du même disque compris)
   : fichier texte ou sélecteurs égaux une fois normalisés refusés sans sonde, sinon les deux flux effectifs (donnés
   ou par défaut) doivent être établis par la sonde (ni absents, ni ambigus) et distincts.
