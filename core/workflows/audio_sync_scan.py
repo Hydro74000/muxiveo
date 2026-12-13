@@ -152,7 +152,8 @@ def _stream_spec(track) -> str:
     index = track.stream_index
     if isinstance(index, int):
         return f"0:{index}"
-    raw = str(index).strip()
+    # Sans « ? » final : un flux absent fait échouer FFmpeg au lieu d'être ignoré (une autre piste serait lue).
+    raw = str(index).strip().rstrip("?")
     if raw.isdigit():
         return f"0:{raw}"
     return raw

@@ -1715,3 +1715,61 @@ def test_two_titles_of_one_disc_and_retained_playlists(tmp_path):
     cache.store_subtitle_cues(identity, ("select", "s"), (True, ()))
     cache.retain([first])
     assert cache.subtitle_cues(identity, ("select", "s")) == (True, ())
+
+
+# ── Relecture n° 16 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("selector", ["0:s:99?", "s:99?", "3?"])
+def test_ffmpeg_readers_never_receive_the_optional_suffix(selector):
+    from core.workflows.audio_sync import AudioSyncTrack
+    from core.workflows.audio_sync_scan import _stream_spec
+
+    assert not cues_mod._ffmpeg_map(selector).endswith("?")
+    assert not _stream_spec(AudioSyncTrack(Path("x.mkv"), selector)).endswith("?")
+
+
+def test_historic_reader_turns_an_unmatched_map_into_a_missing_stream(tmp_path):
+    mkv = tmp_path / "film.mkv"
+    mkv.write_bytes(b"x")
+    commands: list = []
+
+    def run(command, **_k):
+        commands.append(command)
+        import subprocess
+
+        return subprocess.CompletedProcess(command, 1, b"", b"Stream map '0:s:99' matches no streams.\n")
+
+    scanner = SubtitleSyncScanner()
+    scanner._run = run
+    with pytest.raises(cues_mod.MissingStreamError):
+        scanner.historic_cues(mkv, "0:s:99?")
+    assert commands[0][commands[0].index("-map") + 1] == "0:s:99"
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_missing_stream_found_while_reading_is_a_validation_error(monkeypatch, tmp_path, kind):
+    """Absence établie seulement à la lecture (sondes du contrôle en échec) : même code qu'au contrôle."""
+    _probes_fail(monkeypatch)
+    monkeypatch.setattr(SubtitleSyncScanner, "measure",
+                        lambda *_a, **_k: (_ for _ in ()).throw(cues_mod.missing_stream("0:s:99?", tmp_path / "t")))
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    assert "Aucun flux" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+                                        "type": kind, "stream_ref": "0:s:0", "stream_target": "0:s:99?"})
+
+
+def test_backup_request_follows_the_playlist_libbluray_opens(monkeypatch, tmp_path):
+    from core import bluray
+    from core.workflows.preparation_cache import file_identity
+
+    root = tmp_path / "DISC"
+    main = root / "BDMV" / "PLAYLIST" / "00800.mpls"
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00800.mpls"
+    for path in (main, backup, root / "BDMV" / "index.bdmv"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    monkeypatch.setattr(bluray, "effective_playlist", lambda _path: main)  # principale valide : ouverte
+    before = file_identity(backup)
+    main.write_bytes(b"version modifiee")
+    assert file_identity(backup) != before

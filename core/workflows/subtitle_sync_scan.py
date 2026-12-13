@@ -467,12 +467,9 @@ class SubtitleSyncScanner:
             media_source = analysis_input_args(source_path)
         except ValueError as exc:
             raise SubtitleSyncError(str(exc)) from exc
-        if isinstance(stream_index, str) and (stream_index.startswith("0:") or ":" in stream_index):
-            map_arg = stream_index
-        elif stream_index is not None:
-            map_arg = f"0:{stream_index}"
-        else:
-            map_arg = "0:s:0"
+        from core.subtitles.cues import _ffmpeg_map, ffmpeg_failure
+
+        map_arg = _ffmpeg_map(stream_index)  # sans « ? » final : un flux absent n'est jamais remplacé par un autre
         cmd = [
             self.ffmpeg,
             "-nostdin",
@@ -488,10 +485,8 @@ class SubtitleSyncScanner:
         result = self._run(cmd, timeout=45.0, **subprocess_windows_no_window_kwargs())
         if result.returncode != 0:
             err = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else str(result.stderr)
-            if "from text to text or bitmap to bitmap" in err:
-                # Sous-titres image (PGS, VobSub, DVB) : aucune réplique texte à corréler.
-                raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
-            raise SubtitleSyncError(f"Échec de l'extraction des sous-titres : {err}")
+            # Sous-titres image (PGS, VobSub, DVB) : aucune réplique texte ; flux sans correspondance : refus.
+            raise ffmpeg_failure(err, stream_index, source_path)
 
         text = result.stdout.decode("utf-8", errors="replace") if isinstance(result.stdout, bytes) else str(result.stdout)
         cues = self.extract_cues_from_text(text, suffix=".srt")

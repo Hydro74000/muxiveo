@@ -319,8 +319,12 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
                 accept_review=coherent_sync_accepted(request), log=lambda message: log("info", message),
                 cache=probe_cache))
         except SubtitleSyncError as exc:
+            from core.subtitles.cues import MissingStreamError
+
             if str(exc) == IMAGE_SUBTITLES_UNSUPPORTED:
                 raise ApiError(ErrorCode.VALIDATION, f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.") from exc
+            if isinstance(exc, MissingStreamError):  # absence établie à la lecture : même code qu'au contrôle
+                raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
             raise
         for warning in measurement.warnings:
             log("warning", warning)

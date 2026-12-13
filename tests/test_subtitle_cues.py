@@ -548,7 +548,7 @@ def test_historic_scan_feeds_both_branches_with_the_historic_reader(monkeypatch)
     assert used == ["historic"] and seen == [cues] and measurement.confidence == pytest.approx(0.9)
 
 
-def test_optional_selector_suffix_is_resolved_and_kept_for_ffmpeg(tmp_path, probe, monkeypatch) -> None:
+def test_optional_selector_suffix_is_resolved_and_dropped_for_ffmpeg(tmp_path, probe, monkeypatch) -> None:
     film = tmp_path / "film.mkv"
     _srt_film(film)
     assert read_subtitle_cues(film, "0:s:0?", element_count=3, run=_no_ffmpeg).reader == "matroska-cues"
@@ -564,7 +564,8 @@ def test_optional_selector_suffix_is_resolved_and_kept_for_ffmpeg(tmp_path, prob
     other = tmp_path / "other.mkv"
     _srt_film(other)
     read_subtitle_cues(other, "0:s:5?", run=run)
-    assert commands[0][commands[0].index("-map") + 1] == "0:s:5?"
+    # Sans « ? » : un flux absent fait échouer FFmpeg, qui ne lit jamais une autre piste à sa place.
+    assert commands[0][commands[0].index("-map") + 1] == "0:s:5"
 
 
 def test_fallback_base_comes_from_the_ffmpeg_stream_first_packet(tmp_path, probe, monkeypatch) -> None:

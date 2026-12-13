@@ -36,6 +36,17 @@ def identity_key(path: Path) -> str:
     return key
 
 
+def _opened_playlist(path: Path) -> Path:
+    from core.bluray import effective_playlist, is_bluray_playlist
+
+    if not is_bluray_playlist(path):
+        return path
+    try:
+        return effective_playlist(path)
+    except ValueError:
+        return path
+
+
 def file_identity(path: Path) -> FileIdentity | None:
     """Chemin résolu, inode, taille et dates ; None si le fichier est illisible.
 
@@ -43,7 +54,8 @@ def file_identity(path: Path) -> FileIdentity | None:
     ou réécrit à taille égale avec une date de modification préservée.
     """
     try:
-        stat = path.stat()
+        # Playlist : état de la MPLS que libbluray ouvre réellement (principale valide, sinon sa copie BACKUP).
+        stat = _opened_playlist(path).stat()
         return (identity_key(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     except OSError:
         return None

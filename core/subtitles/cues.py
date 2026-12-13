@@ -68,6 +68,24 @@ class SubtitleSyncError(Exception):
     """Erreur survenue pendant la lecture, l'analyse ou la synchronisation de sous-titres."""
 
 
+class MissingStreamError(SubtitleSyncError):
+    """Aucun flux ne correspond au sélecteur (établi par FFprobe, ou ``-map`` sans correspondance) : requête à
+    corriger (``validation``), jamais une autre piste lue."""
+
+
+def missing_stream(selector: object, path: Path) -> MissingStreamError:
+    return MissingStreamError(f"Aucun flux ne correspond à « {selector} » dans {Path(path).name}.")
+
+
+def ffmpeg_failure(err: str, selector: object, path: Path) -> SubtitleSyncError:
+    """Erreur d'une extraction FFmpeg : sous-titres image, flux sans correspondance, sinon échec générique."""
+    if "from text to text or bitmap to bitmap" in err:
+        return SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
+    if "matches no streams" in err:
+        return missing_stream(selector, path)
+    return SubtitleSyncError(f"Échec de l'extraction des sous-titres : {err}")
+
+
 @dataclass(frozen=True)
 class SubtitleCue:
     """Réplique sur l'axe source de sa piste (ms).
@@ -711,7 +729,10 @@ def packet_times_s(path: Path, index: int, ffprobe: str,
 
 
 def _ffmpeg_map(selector: int | str | None) -> str:
-    """Argument ``-map`` historique."""
+    """Argument ``-map`` historique, sans « ? » final : un flux absent fait échouer FFmpeg (flux sans correspondance)
+    au lieu d'être ignoré, ce qui laisserait lire une autre piste."""
+    if isinstance(selector, str):
+        selector = selector.strip().rstrip("?")
     if isinstance(selector, str) and (selector.startswith("0:") or ":" in selector):
         return selector
     if selector is not None:
@@ -757,9 +778,7 @@ def ffmpeg_cues(path: Path, selector: int | str | None, *, ffmpeg: str, run: Run
     if result.returncode != 0:
         err = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) \
             else str(result.stderr)
-        if "from text to text or bitmap to bitmap" in err:
-            raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
-        raise SubtitleSyncError(f"Échec de l'extraction des sous-titres : {err}")
+        raise ffmpeg_failure(err, selector, path)
     text = result.stdout.decode("utf-8", errors="replace") if isinstance(result.stdout, bytes) else str(result.stdout)
     cues, _canvas = parse_subtitle_text(text, ".srt", track_key)
     if extraction is not None:
@@ -858,7 +877,7 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
     if index is not None and not any(str(item.get("index")) == str(index) for item in _payload_streams(payload)):
         # Flux absent de la sonde : jamais confié à FFmpeg, qui ignorerait un flux facultatif (« ? ») et lirait
         # une autre piste.
-        raise SubtitleSyncError(f"Aucun flux ne correspond à « {stream} » dans {path.name}.")
+        raise missing_stream(stream, path)
     if index is None and isinstance(probe_spec, str):
         try:
             answered, entries = select_stream_probe(path, ffprobe_stream_spec(probe_spec), ffprobe, cancel_event,
@@ -866,7 +885,7 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
         except _NativeUnavailable:
             answered, entries = False, []
         if answered and not entries:  # FFprobe a lu le fichier : aucun flux ne correspond (même règle)
-            raise SubtitleSyncError(f"Aucun flux ne correspond à « {stream} » dans {path.name}.")
+            raise missing_stream(stream, path)
         index = int(entries[0]["index"]) if len(entries) == 1 else None
     key = (index if index is not None else stream, READER_VERSION)
     if cache is not None and identity is not None and index is not None:
