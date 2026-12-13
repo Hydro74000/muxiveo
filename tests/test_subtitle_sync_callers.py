@@ -2059,3 +2059,49 @@ def test_right_click_review_still_logs_the_other_warnings(mirror, monkeypatch):
                                                               selected_entry=lambda: tracks["A"][1]))
     panel._on_subtitle_sync_requested(srt)
     assert any(level == "WARN" and "conflit" in text for level, text in logs)
+
+
+# ── Relecture n° 21 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_studio_review_keeps_the_result_message_and_warnings(studio_env, tmp_path, monkeypatch):
+    from PySide6.QtCore import QCoreApplication
+
+    studio_module, hint = studio_env
+    measurement = replace(SubtitleSyncMeasurement.unpaired(replace(SyncCalibration.linear(400), cadence_mismatch=hint),
+                                                           method="text", confidence=1.0),
+                          review_junctions=(ReviewJunction(1, 60_000.0, 1_200.0, 0.0),),
+                          warnings=("Cadence des répliques en conflit avec celle des vidéos.",))
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: measurement)
+    dialog = _studio(studio_module, tmp_path, hint)
+    dialog._run_auto_subtitle_sync()
+    QCoreApplication.processEvents()
+    assert dialog.review_ranges_ms and "conflit" in dialog.listen_status.text()
+    dialog.close()
+
+
+def test_studio_keeps_the_pitch_factor_of_a_conversion_of_the_same_ratio(studio_env, tmp_path, monkeypatch):
+    from PySide6.QtCore import QCoreApplication
+
+    studio_module, hint = studio_env
+    restored = replace(SyncCalibration.linear(200), cadence_mismatch=hint, cadence_audio_method="asetrate",
+                       cadence_method_auto=False, cadence_pitch_factor=1.02)
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: SubtitleSyncMeasurement.unpaired(
+        replace(SyncCalibration.linear(300), cadence_mismatch=hint), method="text", confidence=1.0))
+    dialog = _studio(studio_module, tmp_path, hint, calibration=restored)
+    dialog._run_auto_subtitle_sync()
+    QCoreApplication.processEvents()
+    assert dialog.current_calibration.cadence_pitch_factor == 1.02
+    dialog.close()
+
+
+def test_studio_discarded_result_keeps_the_loaded_review_zones(studio_env, tmp_path):
+    studio_module, hint = studio_env
+    dialog = _studio(studio_module, tmp_path, hint)
+    dialog._executor = SimpleNamespace(submit=lambda _callback: None, shutdown=lambda **_k: None)  # type: ignore
+    dialog._set_review_ranges(((10_000.0, 14_000.0),))
+    dialog._run_auto_subtitle_sync()
+    dialog.cadence_check.setChecked(False)  # conversion changée pendant l'analyse : résultat écarté
+    assert dialog._on_auto_sub_sync_ready(replace(SyncCalibration.linear(0), cadence_mismatch=hint)) is False
+    assert dialog.review_ranges_ms
+    dialog.close()

@@ -1819,8 +1819,6 @@ class SyncStudioDialog(QDialog):
         """Résultat d'une synchro automatique appliqué ; faux s'il est écarté."""
         if getattr(self, "_closing", False):
             return False
-        # Nouveau résultat : les zones d'une proposition précédente ne valent plus.
-        self._set_review_ranges(())
         self._is_sub_sync_running = False
         self._set_auto_sync_buttons_enabled(True)
         launch = self.__dict__.pop("_sub_sync_launch", None)
@@ -1833,6 +1831,9 @@ class SyncStudioDialog(QDialog):
                 "Conversion de cadence changée pendant l'analyse : résultat écarté, relancer la synchro."
             ))
             return False
+        # Nouveau résultat appliqué : les zones d'une proposition précédente ne valent plus (un résultat écarté
+        # laisse la proposition chargée intacte).
+        self._set_review_ranges(())
         if launch is not None and current_cadence is not None and cal.cadence_mismatch is not None \
                 and abs(cal.cadence_mismatch.time_stretch_ratio - current_cadence.time_stretch_ratio) < 1e-9:
             # Même rapport que la conversion du brouillon (imposée, ou celle des vidéos retenue) : conversion et
@@ -1840,6 +1841,7 @@ class SyncStudioDialog(QDialog):
             current = self.current_calibration
             cal = replace(cal, cadence_mismatch=current_cadence, cadence_audio_method=current.cadence_audio_method,
                           cadence_method_auto=current.cadence_method_auto,
+                          cadence_pitch_factor=current.cadence_pitch_factor,
                           cadence_pitch_analysis=current.cadence_pitch_analysis)
 
         measured_ms = cal.segments[0].shift_ms
@@ -1892,8 +1894,11 @@ class SyncStudioDialog(QDialog):
             return
         if not self._on_auto_sub_sync_ready(cal):
             return
+        status = self.listen_status.text()  # message du résultat et avertissements : gardés après le saut
         self._set_review_ranges(self._projected_ranges(ranges_ms))
         self._goto_review_range(0)
+        if status:
+            self.listen_status.setText(status)
 
     def _on_auto_sub_sync_failed(self, err: str) -> None:
         if getattr(self, "_closing", False):
