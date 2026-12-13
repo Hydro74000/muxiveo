@@ -287,6 +287,7 @@ class SyncStudioDialog(QDialog):
         self._position_notice = position_notice
         self.quick_validated = bool(quick_validated)
         self.review_ranges_ms: tuple[tuple[float, float], ...] = ()
+        self._review_message = ""  # consignes des zones à relire (et résultat de la mesure), réaffichées à chaque saut
         self._apply_btn: QPushButton | None = None
         self._embedded = embedded
         self.crossfade_ms = crossfade_ms
@@ -1170,6 +1171,7 @@ class SyncStudioDialog(QDialog):
         """Affiche les zones à relire (boutons de navigation) et le libellé de validation."""
         self.review_ranges_ms = tuple((float(start), float(stop)) for start, stop in ranges_ms)
         junctions = kind == "junctions"
+        self._review_message = ""
         while self._review_layout.count():
             item = self._review_layout.takeAt(0)
             widget = item.widget() if item is not None else None
@@ -1199,6 +1201,7 @@ class SyncStudioDialog(QDialog):
                 "d'autre. Relire ces zones puis « Valider la synchro des pistes ».",
                 count=len(self.review_ranges_ms),
             ))
+            self._review_message = self.listen_status.text()
         self._review_row.setVisible(bool(self.review_ranges_ms))
         if self._apply_btn is not None:
             self._apply_btn.setText(
@@ -1211,9 +1214,10 @@ class SyncStudioDialog(QDialog):
         if not 0 <= index < len(self.review_ranges_ms) or self._closing:
             return
         start, stop = self.review_ranges_ms[index]
-        status = self.listen_status.text()  # message des zones (et du résultat) : gardé après le saut
         self._seek_timeline(round(min(start + _GOTO_HALF_WINDOW_S * 1000.0, (start + stop) / 2.0)))
-        self.listen_status.setText(status)
+        if self._review_message:
+            # Consignes de relecture (et résultat de la mesure) réaffichées : le saut arrête la lecture et vide l'état.
+            self.listen_status.setText(self._review_message)
 
     def _seek_timeline(self, position_ms: int) -> None:
         self.goto_edit.setText(SyncCalibration.format_timestamp(position_ms))
@@ -1907,8 +1911,9 @@ class SyncStudioDialog(QDialog):
             return
         status = self.listen_status.text()  # message du résultat et avertissements : gardés sous celui des zones
         self._set_review_ranges(self._projected_ranges(ranges_ms), kind=kind)
-        if status:
-            self.listen_status.setText("\n".join([self.listen_status.text(), status]))
+        if status and self._review_message:
+            self._review_message = "\n".join([self._review_message, status])
+            self.listen_status.setText(self._review_message)
         self._goto_review_range(0)
 
     def _on_auto_sub_sync_failed(self, err: str) -> None:

@@ -770,8 +770,11 @@ class SubtitleSyncScanner:
         ``accept_review`` faux → :class:`SubtitleSyncReviewRequired`.
         """
         from core.subtitles.match import measure_subtitle_sync
+        from core.workflows.preparation_cache import PreparationCache
 
         _log = log or (lambda _: None)
+        if cache is None:
+            cache = PreparationCache()  # une sonde par fichier pour toute la mesure (référence et cible)
         reference_source, target_source = Path(reference_source), Path(target_source)
         target = target or SubtitleTrackInfo()
         if not is_ref_sub:

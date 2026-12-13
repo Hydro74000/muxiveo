@@ -2472,3 +2472,68 @@ def test_studio_keeps_the_junction_message_after_the_jump_and_with_a_measurement
     dialog._on_auto_sync_review(SyncCalibration.linear(0), ((58_000.0, 62_000.0),), "junctions")
     text = dialog.listen_status.text()
     assert any(word in text for word in junction) and "Résultat de la mesure" in text
+
+
+# ── Relecture n° 31 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_mirror_changes_are_followed_references_first(mirror):
+    """Chaîne C → A → B : sources au miroir changé recalculées des références vers les dépendantes (B n'est
+    recalculée qu'une fois, sur l'état final)."""
+    panel, _tracks, _logs, _finished = mirror
+    from core.workflows.sync_links import SyncLink
+
+    panel._sync_links["A"] = SyncLink("C", "c", SyncCalibration.linear(0), "audio")
+    panel._sync_links["B"] = SyncLink("A", "a", SyncCalibration.linear(0), "subtitle")
+    order: list[str] = []
+    panel._propagate_sync = lambda changed, *_a, **_k: order.extend(sorted(changed)) or False
+    panel._mirror_snapshot = {"A": 1, "B": 1, "C": 1}
+    panel._mirror_offsets = lambda: {"A": None, "B": None, "C": None}
+    panel._follow_mirror_changes()
+    assert order == ["C", "A", "B"]
+
+
+def test_review_preview_of_an_own_audio_directly_referenced_sees_the_loop(mirror):
+    """Référence A calée sur l'audio propre de B lui-même : il rejoint sa source à l'application (boucle, synchro de A
+    retirée) → aperçu = application."""
+    panel, tracks, _logs, _finished = mirror
+    ref_audio, _ref_srt = tracks["A"]
+    b_audio, _b_srt, _pgs = tracks["B"]
+    b_audio.sync_own, b_audio.sync_calibration, b_audio.time_shift_ms = "user", SyncCalibration.linear(100).to_dict(), 100
+    panel._own_sync_entry_ids.add(b_audio.entry_id)
+    panel._on_audio_sync_done(ref_audio.entry_id, b_audio.entry_id, 600, 0.95, None)
+    proposed = panel._proposed_sync(_current(panel, b_audio), _current(panel, ref_audio), SyncCalibration.linear(400))
+    panel._on_audio_sync_done(b_audio.entry_id, ref_audio.entry_id, 400, 0.95, None)
+    assert proposed.segments[0].shift_ms == panel._source_calibration("B").segments[0].shift_ms
+
+
+def test_studio_review_jump_shows_the_review_message_not_a_stale_state(studio_env, tmp_path):
+    studio_module, hint = studio_env
+    dialog = _studio(studio_module, tmp_path, hint)
+    dialog._set_review_ranges(((58_000.0, 62_000.0), (90_000.0, 95_000.0)), kind="junctions")
+    message = dialog.listen_status.text()
+    dialog.listen_status.setText("Lecture de la référence…")
+    dialog._goto_review_range(1)
+    assert dialog.listen_status.text() == message
+    dialog.listen_status.setText("")
+    dialog._goto_review_range(0)
+    assert dialog.listen_status.text() == message
+
+
+def test_measure_probes_each_file_once_without_a_given_cache(monkeypatch, tmp_path):
+    """Sans cache fourni (adaptateur ``scan``) : la référence et la cible sont lues avec un même cache (une sonde
+    par fichier, deux pistes d'un même MKV comprises)."""
+    import core.workflows.subtitle_sync_scan as scan_module
+
+    caches: list = []
+    original = scan_module.read_subtitle_cues
+
+    def recording(*args, cache=None, **kwargs):
+        caches.append(cache)
+        return original(*args, cache=cache, **kwargs)
+
+    monkeypatch.setattr(scan_module, "read_subtitle_cues", recording)
+    film = _film(40)
+    ref, tgt = _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", film)
+    _scanner().measure(ref, 0, tgt, 0)
+    assert len(caches) == 2 and caches[0] is not None and caches[0] is caches[1]

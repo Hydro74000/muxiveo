@@ -2234,14 +2234,26 @@ class RemuxPanel(QWidget):
         try:
             # Une source à la fois : `propagate` ne recalcule pas les sources qu'on lui donne, or une source dont le
             # miroir a changé peut être la cible liée d'une autre (référence et cible recochées ensemble).
+            # Références avant leurs dépendantes : une source n'est recalculée qu'une fois, sur l'état final (un
+            # recalcul intermédiaire déplacerait des chapitres édités).
             moved = False
-            for file_id in sorted(changed):
+            for file_id in sorted(changed, key=lambda file_id: (self._link_depth(file_id), file_id)):
                 moved = self._propagate_sync({file_id}) or moved
             if moved:
                 self._track_table.refresh_all_entries_info()
         finally:
             self._following_mirror = False
             self._mirror_snapshot = self._mirror_offsets()
+
+    def _link_depth(self, file_id: str) -> int:
+        """Nombre de liens entre sources au-dessus de ``file_id`` (0 : source sans lien)."""
+        depth, seen = 0, {file_id}
+        link = self._sync_links.get(file_id)
+        while link is not None and link.reference_file_id not in seen:
+            seen.add(link.reference_file_id)
+            depth += 1
+            link = self._sync_links.get(link.reference_file_id)
+        return depth
 
     def _output_calibration(self, entry: TrackEntry) -> SyncCalibration:
         """Position d'une piste dans la sortie, comme la route la place : sous-titre placé par le miroir de la
@@ -3510,9 +3522,13 @@ class RemuxPanel(QWidget):
         # Boucle jugée comme à l'application : sous-titre à synchro propre → dépendance envers la piste elle-même
         # (`_apply_track_only_sync`) ; sinon (héritière, audio propre qui rejoint sa source) → envers sa source
         # (`_link_measured_sync`).
-        own_subtitle = target.is_subtitle and not self._track_inherits_source_sync(target)
-        loop = (self._track_depends_on(reference, entry_id=target.entry_id) if own_subtitle
-                else self._track_depends_on(reference, target.file_id))
+        inherits = self._track_inherits_source_sync(target)
+        if target.is_subtitle and not inherits:
+            loop = self._track_depends_on(reference, entry_id=target.entry_id)
+        else:
+            # Audio propre : il rejoint d'abord sa source, une référence calée sur lui dépend alors de cette source.
+            loop = self._track_depends_on(reference, target.file_id) or (
+                not inherits and self._track_depends_on(reference, entry_id=target.entry_id))
         if loop:
             position = self._released_track_position(reference)
             if effective_calibration(position) is None and not position.segments[0].shift_ms:
