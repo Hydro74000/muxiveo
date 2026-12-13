@@ -184,3 +184,24 @@ def test_simultaneous_tmdb_requests_are_shared(monkeypatch):
         left, right = first.result(timeout=5), second.result(timeout=5)
     left[0].title = "Modifié"
     assert right[0].title == "Serie" and len(calls) == 1
+
+
+def test_playlist_identity_follows_the_requested_mpls_and_the_opened_one(tmp_path, monkeypatch):
+    """Inspection d'une copie BACKUP (durée et clips lus dans la MPLS demandée) : sa modification change l'identité
+    même quand libbluray ouvrirait la principale."""
+    from core.workflows import preparation_cache
+
+    root = tmp_path / "DISC"
+    (root / "BDMV" / "PLAYLIST").mkdir(parents=True)
+    (root / "BDMV" / "BACKUP" / "PLAYLIST").mkdir(parents=True)
+    main = root / "BDMV" / "PLAYLIST" / "00001.mpls"
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00001.mpls"
+    main.write_bytes(b"MPLS0200principale")
+    backup.write_bytes(b"MPLS0200copie")
+    monkeypatch.setattr(preparation_cache, "_opened_playlist", lambda _path: main)
+    before = preparation_cache.file_identity(backup)
+    backup.write_bytes(b"MPLS0200copie modifiee")
+    assert preparation_cache.file_identity(backup) != before
+    same = preparation_cache.file_identity(main)
+    backup.write_bytes(b"MPLS0200autre copie")
+    assert preparation_cache.file_identity(main) == same  # principale ouverte et demandée : inchangée

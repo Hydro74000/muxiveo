@@ -2362,7 +2362,8 @@ def test_sync_scan_analysis_under_the_token(monkeypatch, tmp_path, kind, ending)
     output.write_text('{"existant": true}', encoding="utf-8")
     ref = tmp_path / ("ref.srt" if kind == "subtitle" else "ref.mkv")
     request = {"ref": str(ref), "target": str(tmp_path / "tgt.mkv"), "type": kind, "cadence_auto": False,
-               "output_json": str(output), "stream_ref": "0:s:0", "stream_target": "0:s:0"}
+               "output_json": str(output), **({"stream_ref": "0:a:0", "stream_target": "0:a:0"} if kind == "audio"
+                                               else {"stream_ref": "0:s:0", "stream_target": "0:s:0"})}
     with pytest.raises(Exception) as caught:
         call(CATALOG, "sync.scan", request, ctx)
     code = ApiError.from_exception(caught.value).code

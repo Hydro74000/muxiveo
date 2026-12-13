@@ -174,10 +174,15 @@ class ShiftSubtitlesResult(Model):
     output: str
 
 
-def known_kind(known: dict[str, dict | None], side: str) -> str:
-    """Type (``audio`` / ``subtitle`` / ``video``) d'un flux établi par le contrôle des flux, ``""`` sinon."""
+def known_kind(known: dict[str, dict | None], side: str, selector: str | None = None) -> str:
+    """Type (``audio`` / ``subtitle`` / ``video``) d'un flux établi par le contrôle des flux, sinon celui que le
+    sélecteur impose par son préfixe (``0:v:0``, ``s:1`` : vrai quelles que soient les sondes), ``""`` sinon."""
     item = known.get(side)
     kind = str(item.get("codec_type") or "") if item is not None else ""
+    if kind not in {"audio", "subtitle", "video"} and selector is not None:
+        spec = str(selector)
+        kind = {"a": "audio", "s": "subtitle", "v": "video", "V": "video"}.get(
+            spec.removeprefix("0:").split(":", 1)[0], "")
     return kind if kind in {"audio", "subtitle", "video"} else ""
 
 
@@ -255,7 +260,8 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
 
         try:
             return check_explicit_streams(ffprobe, request.ref, request.target, ref_selector, target_selector,
-                                          explicit=explicit, cancel_event=ctx.cancel.event, cache=probe_cache)
+                                          explicit=explicit, cancel_event=ctx.cancel.event, cache=probe_cache,
+                                          ffmpeg=ffmpeg)
         except StreamSelectionError as exc:
             raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
 
@@ -305,14 +311,14 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
         known = check_streams(stream_ref, stream_target, given)
         tgt_kind = "subtitle"
         # Nature établie par le contrôle d'abord (jamais contredite), puis choix des flux, puis détection.
-        ref_kind = known_kind(known, "ref") or ref_kind or detect(ffprobe, request.ref, stream_ref, default="subtitle")
-        require_kind(known_kind(known, "target"), ("subtitle",), stream_target, request.target)
+        ref_kind = known_kind(known, "ref", stream_ref) or ref_kind or detect(ffprobe, request.ref, stream_ref, default="subtitle")
+        require_kind(known_kind(known, "target", stream_target), ("subtitle",), stream_target, request.target)
         require_kind(ref_kind, ("audio", "subtitle"), stream_ref, request.ref)
     else:
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
         known = check_streams(stream_ref, stream_target, given)  # sélecteurs donnés ; même fichier : flux distincts
-        require_kind(known_kind(known, "target"), ("audio",), stream_target, request.target)
-        require_kind(known_kind(known, "ref"), ("audio",), stream_ref, request.ref)
+        require_kind(known_kind(known, "target", stream_target), ("audio",), stream_target, request.target)
+        require_kind(known_kind(known, "ref", stream_ref), ("audio",), stream_ref, request.ref)
         tgt_kind = ref_kind = "audio"
     assert stream_ref is not None and stream_target is not None
 

@@ -180,6 +180,26 @@ def designated_stream(ffprobe: str, path: Path, selector: str | int, *, cancel_e
     return _stream_status(ffprobe, path, selector, cancel_event, cache)[1]
 
 
+def ffmpeg_stream_absent(ffmpeg: str, path: Path, selector: str | int, cancel_event=None) -> bool | None:
+    """Réponse de FFmpeg, lecteur des mesures, quand les sondes n'ont rien établi : ``True`` si le sélecteur ne
+    désigne aucun flux (« matches no streams »), ``False`` s'il en désigne, ``None`` si FFmpeg ne tranche pas
+    (délai, autre erreur). Aucun décodage : ``-map`` en copie, durée nulle."""
+    from core.subprocess_utils import ProbeCancelledError, run_probe
+    from core.subtitles.cues import _ffmpeg_map
+
+    try:
+        result = run_probe([str(ffmpeg), "-nostdin", "-v", "error", *analysis_input_args(Path(path)),
+                            "-map", _ffmpeg_map(selector), "-c", "copy", "-t", "0", "-f", "null", "-"],
+                           timeout=30, cancel_event=cancel_event)
+    except ProbeCancelledError as exc:
+        raise SubtitleSyncError(str(exc) or "Analyse annulée.") from exc
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if result.returncode == 0:
+        return False
+    return True if "matches no streams" in (result.stderr or "") else None
+
+
 def unusable_selector(selector: str | int | None) -> str | None:
     """Motif du refus d'un sélecteur que FFmpeg lirait autrement que FFprobe, sinon ``None`` : vide, ou premier
     élément numérique non décimal canonique (« 0x8 », « 010 » : ``-map`` y lit un numéro de fichier d'entrée)."""
@@ -188,7 +208,7 @@ def unusable_selector(selector: str | int | None) -> str | None:
     if selector is None or isinstance(selector, int):
         return None
     text = str(selector).strip()
-    if not text:
+    if not text.removesuffix("?").strip():  # « ? » seul : vide une fois normalisé, jamais remplacé par le défaut
         return "Sélecteur de flux vide."
     if text.endswith("??"):
         return f"Sélecteur de flux « {text} » non pris en charge : un seul « ? » final."
@@ -228,14 +248,16 @@ def check_same_selectors(reference: Path, target: Path, stream_ref: str | int | 
 
 def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | int,
                            stream_target: str | int, *, explicit: tuple[bool, bool] = (True, True),
-                           cancel_event=None, cache: PreparationCache | None = None) -> dict[str, dict | None]:
+                           cancel_event=None, cache: PreparationCache | None = None,
+                           ffmpeg: str | None = None) -> dict[str, dict | None]:
     """Contrôle des flux d'une mesure avant lecture (:class:`StreamSelectionError`).
 
     Sélecteur **donné** (``explicit``) : refusé s'il ne désigne aucun flux d'après la sonde, ou un sous-titre non
     éligible à la synchro automatique (image, codec hors réécriture texte ou inconnu : diagnostic, jamais de bascule).
     Même fichier des deux côtés : :func:`check_same_selectors`, puis les deux flux effectifs (donnés ou par défaut)
     doivent être établis par la sonde et distincts — sinon refus (la mesure relirait la même piste). Fichiers
-    distincts, sélecteur non résolu : la lecture tranche. Rend les flux
+    distincts, sondes sans réponse : FFmpeg (``ffmpeg``, lecteur des mesures) établit l'absence, sinon la lecture
+    tranche ; fichier texte : jamais (ses lecteurs lisent la piste unique quel que soit le sélecteur), refus. Rend les flux
     établis par la sonde (``ref`` / ``target`` ; ``None`` : non établi ou non contrôlé)."""
     from core.subtitles.cues import IMAGE_CODECS
     from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
@@ -249,6 +271,13 @@ def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_r
         if not (given or same_file):
             continue
         status, item = _stream_status(ffprobe, path, selector, cancel_event, cache)
+        if status == "unknown" and ffmpeg is not None \
+                and ffmpeg_stream_absent(ffmpeg, path, selector, cancel_event):
+            status = "missing"
+        if status == "unknown" and given and _text_file(path):
+            raise StreamSelectionError(
+                f"Flux « {selector} » de {Path(path).name} non établi par la sonde : un fichier de sous-titres n'a "
+                "qu'une piste (« 0:s:0 »).")
         items[side] = item
         if status == "missing" and (given or same_file):
             raise StreamSelectionError(f"Aucun flux ne correspond à « {selector} » dans {Path(path).name}.")

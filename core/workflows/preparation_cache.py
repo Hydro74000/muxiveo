@@ -21,7 +21,8 @@ from core.session_cache import SessionCache
 if TYPE_CHECKING:
     from core.inspector import FileInfo, FileInspector
 
-FileIdentity = tuple[str, int, int, int, int, int]
+#: Clé, puis inode, taille et dates (playlist : de la MPLS ouverte par libbluray, puis de la MPLS demandée).
+FileIdentity = tuple[str | int, ...]
 
 
 def identity_key(path: Path) -> str:
@@ -54,9 +55,12 @@ def file_identity(path: Path) -> FileIdentity | None:
     ou réécrit à taille égale avec une date de modification préservée.
     """
     try:
-        # Playlist : état de la MPLS que libbluray ouvre réellement (principale valide, sinon sa copie BACKUP).
-        stat = _opened_playlist(path).stat()
-        return (identity_key(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        # Playlist : état de la MPLS que libbluray ouvre réellement (principale valide, sinon sa copie BACKUP) pour
+        # les sondes, et de la MPLS demandée, que l'inspection lit (durée, clips).
+        opened = _opened_playlist(path)
+        stats = [opened.stat()] + ([Path(path).stat()] if opened != Path(path) else [])
+        return (identity_key(path), *(value for stat in stats for value in (
+            stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)))
     except OSError:
         return None
 

@@ -1815,3 +1815,67 @@ def test_default_stream_probe_failure_is_not_a_validation_error(monkeypatch, tmp
     with pytest.raises(ApiError) as exc:
         _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "subtitle"})
     assert exc.value.code == ErrorCode.VALIDATION
+
+
+# ── Relecture n° 17 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _probes_time_out(monkeypatch) -> None:
+    def failed(*_a, **_k):
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", failed)
+    monkeypatch.setattr(cues_mod, "_select_streams", failed)
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_text_file_selector_unestablished_by_probes_is_refused(monkeypatch, tmp_path, kind):
+    """Sonde sélective en délai dépassé sur un SRT autonome, FFmpeg sans réponse : ses lecteurs liraient la piste
+    unique quel que soit le sélecteur → refus ; FFmpeg établissant l'absence : refus aussi."""
+    from core.workflows import subtitle_sync_scan as scan_mod
+
+    monkeypatch.setattr(cues_mod, "_select_streams",
+                        lambda *_a: (_ for _ in ()).throw(cues_mod._NativeUnavailable("délai dépassé")))
+    ref, tgt = _srt(tmp_path / "ref.srt", _film(seed=5)), _srt(tmp_path / "tgt.srt", _film(seed=5))
+    request = {"ref": str(ref), "target": str(tgt), "type": kind, "stream_target": "0:s:m:language:fra?"}
+    assert "non établi" in _validation(request)
+    monkeypatch.setattr(scan_mod, "ffmpeg_stream_absent", lambda *_a, **_k: True)
+    assert "Aucun flux ne correspond" in _validation(request)
+
+
+@pytest.mark.parametrize("kind", ["audio", "auto", "subtitle"])
+def test_absence_established_by_ffmpeg_when_probes_fail(monkeypatch, tmp_path, kind):
+    from core.workflows import subtitle_sync_scan as scan_mod
+
+    _probes_time_out(monkeypatch)
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    seen: list = []
+    monkeypatch.setattr(scan_mod, "ffmpeg_stream_absent",
+                        lambda _ffmpeg, path, selector, *_a: seen.append((Path(path).name, selector))
+                        or selector.endswith(":99"))
+    selector = "0:s:99" if kind == "subtitle" else "0:a:99"
+    assert "Aucun flux ne correspond" in _validation(
+        {"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
+         "stream_ref": "0:s:0" if kind == "subtitle" else "0:a:0", "stream_target": f"{selector}?"})
+    assert ("tgt.mkv", selector) in seen
+
+
+@pytest.mark.parametrize("selector", ["?", " ? "])
+def test_lone_question_mark_is_an_empty_selector(selector):
+    from core.workflows.subtitle_sync_scan import unusable_selector
+
+    assert unusable_selector(selector) == "Sélecteur de flux vide."
+
+
+@pytest.mark.parametrize(("kind", "field", "selector"), [("subtitle", "stream_target", "0:v:0"),
+                                                         ("subtitle", "stream_ref", "v:0"),
+                                                         ("audio", "stream_target", "0:s:0")])
+def test_type_imposed_by_the_selector_is_checked_when_probes_fail(monkeypatch, tmp_path, kind, field, selector):
+    _probes_time_out(monkeypatch)
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    other = "stream_ref" if field == "stream_target" else "stream_target"
+    request = {"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
+               field: selector, other: "0:s:0" if kind == "subtitle" else "0:a:0"}
+    assert "attendu pour cette analyse" in _validation(request)

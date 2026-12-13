@@ -142,6 +142,17 @@ def _no_audio_start_probe_by_default(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_ffmpeg_stream_check_by_default(request, monkeypatch):
+    """Contrôle des flux de ``sync.scan`` : aucun FFmpeg réel hors ``tests/integration`` quand les sondes n'ont rien
+    établi (réponse « ne tranche pas »)."""
+    if "integration" in request.node.path.parts:
+        return
+    from core.workflows import subtitle_sync_scan
+
+    monkeypatch.setattr(subtitle_sync_scan, "ffmpeg_stream_absent", lambda *_a, **_k: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_matroska_timestamp_scale_probe_by_default(request, monkeypatch):
     """Commandes FFmpeg indépendantes du binaire installé : ``-timestamp_scale`` absent par défaut.
 
