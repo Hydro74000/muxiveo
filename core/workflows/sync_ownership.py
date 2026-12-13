@@ -164,15 +164,15 @@ def apply_subtitle_measurement(
 
 def follows_physical_mirror(track: Any, sync_mode: str, sync_subtitles: str) -> bool:
     """Sous-titre placé par le miroir de la préparation physique (sans décalage ni calibration propres ; jamais en
-    mode « offset », dont la piste n'est pas préparée). Calibration héritée sans effet sur un sous-titre (hauteur
-    seule, décalage nul) : miroir appliqué, comme ``_planned_calibration`` de la préparation physique."""
+    mode « offset », dont la piste n'est pas préparée)."""
     return (sync_mode == "physical" and sync_subtitles == "mirror" and track.track_type == "subtitle"
-            and follows_source(track) and not track.time_shift_ms and not _moves_subtitle(track.sync_calibration)
+            and follows_source(track) and not track.time_shift_ms and track.sync_calibration is None
             and not sync_rewrite_forced_offset(track))
 
 
-def _moves_subtitle(payload: Any) -> bool:
-    """Calibration qui déplace un sous-titre : coupes, cadence ou décalage non nul (une hauteur seule n'y compte pas)."""
+def moves_subtitle(payload: Any) -> bool:
+    """Calibration qui déplace un sous-titre : coupes, cadence ou décalage non nul (une hauteur seule n'y compte pas,
+    comme ``_planned_calibration`` de la préparation physique)."""
     if payload is None:
         return False
     from core.workflows.sync_calibration import effective_calibration

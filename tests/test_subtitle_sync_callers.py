@@ -2258,8 +2258,6 @@ def test_inherited_pitch_only_calibration_keeps_the_bitmap_mirror_position(mirro
     coché à +600 ms : la préparation place le PGS à +600 ms (miroir) ; la protection le garde à +600 ms."""
     from dataclasses import replace
 
-    from core.workflows.sync_ownership import follows_physical_mirror
-
     panel, tracks, _logs, _finished = mirror
     audio, srt, pgs = tracks["B"]
     panel._workflow_options["sync_mode"] = "physical"
@@ -2267,7 +2265,7 @@ def test_inherited_pitch_only_calibration_keeps_the_bitmap_mirror_position(mirro
     current_audio, current_pgs = _current(panel, audio), _current(panel, pgs)
     current_audio.time_shift_ms, current_audio.sync_calibration = 600, pitch
     current_pgs.time_shift_ms, current_pgs.sync_calibration, current_pgs.sync_rewrite_mode = 0, pitch, ""
-    assert follows_physical_mirror(current_pgs, "physical", "mirror")
+    assert panel._output_calibration(current_pgs) == SyncCalibration.linear(600)
     cuts = SyncCalibration((SyncSegment(0, 600), SyncSegment(60_000, -900)))
     panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, cuts)
     pgs = _current(panel, pgs)
@@ -2292,3 +2290,34 @@ def test_audio_measure_keeps_the_forced_offset_of_a_bitmap_shift_typed_by_the_us
     current = _current(panel, pgs)
     assert current.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
     assert panel._track_calibration(current) == SyncCalibration.linear(450)
+
+
+# ── Relecture n° 27 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_explicit_zero_track_calibration_without_marker_is_not_a_physical_mirror():
+    """Ancien job sans marqueur : SRT à calibration individuelle explicite à 0 ms → synchro propre (règle historique),
+    jamais placé par le miroir (sinon décalé avec la source par la matrice Hybrid)."""
+    from types import SimpleNamespace
+
+    from core.workflows.sync_ownership import follows_physical_mirror
+
+    srt = SimpleNamespace(track_type="subtitle", sync_own="", time_shift_ms=0, sync_rewrite_mode="", codec="SRT",
+                          sync_calibration=SyncCalibration.linear(0).to_dict())
+    assert not follows_physical_mirror(srt, "physical", "mirror")
+
+
+def test_subtitle_reference_in_physical_mirror_composes_with_its_output_position(mirror):
+    """Référence SRT placée à +600 ms par le miroir physique (0 ms au tableau) : une proposition à coupes relative à
+    +400 ms place la cible à +1 000 ms."""
+    panel, tracks, _logs, _finished = mirror
+    ref_audio, ref_srt = tracks["A"]
+    panel._workflow_options["sync_mode"] = "physical"
+    panel._on_audio_sync_done(ref_audio.entry_id, tracks["C"][0].entry_id, 600, 0.95, None)
+    current = _current(panel, ref_srt)
+    current.time_shift_ms, current.sync_calibration, current.sync_rewrite_mode = 0, None, ""
+    assert panel._output_calibration(current) == SyncCalibration.linear(600)
+    _audio, srt, _pgs = tracks["B"]
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -900)))
+    panel._on_subtitle_sync_done(srt.entry_id, ref_srt.entry_id, 400, 0.97, cuts)
+    assert panel._source_calibration("B").segments[0].shift_ms == 1_000

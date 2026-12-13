@@ -2036,7 +2036,7 @@ class RemuxPanel(QWidget):
             (track for track in self._track_table.current_tracks() if track.entry_id == link.reference_entry_id),
             None,
         )
-        return self._track_calibration(entry) if entry is not None else self._source_calibration(link.reference_file_id)
+        return self._output_calibration(entry) if entry is not None else self._source_calibration(link.reference_file_id)
 
     def _sync_depends_on(self, file_id: str, other_file_id: str) -> bool:
         """La synchro de `file_id` découle-t-elle, même indirectement, de celle de `other_file_id` ?"""
@@ -2200,21 +2200,27 @@ class RemuxPanel(QWidget):
                 and self._track_inherits_source_sync(track)]
 
     def _bitmap_positions(self, file_id: str) -> dict[str, SyncCalibration]:
-        """Positions de sortie des sous-titres image qui suivent leur source, avant le changement, comme la route les
-        place : miroir de la préparation physique (piste sans décalage ni calibration, hors mode « offset ») →
-        décalage de l'audio de la source ; sinon leur calibration ou leur décalage (``track_sync_payload``)."""
-        from core.workflows.sync_ownership import follows_physical_mirror
+        """Positions de sortie des sous-titres image qui suivent leur source, avant le changement."""
+        return {track.entry_id: self._output_calibration(track) for track in self._subtitle_policy_bitmaps(file_id)}
 
-        sync_mode = str(self._workflow_options.get("sync_mode", "") or "")
-        sync_subtitles = str(self._workflow_options.get("sync_subtitles", "mirror") or "mirror")
-        # Audio de sortie seulement (pistes cochées), comme ``_mirror_offset`` de la préparation physique.
-        audio = next((track for track in self._track_table.current_tracks()
-                      if track.file_id == file_id and track.is_audio and track.enabled
-                      and self._track_inherits_source_sync(track)), None)
-        mirror = SyncCalibration.linear(int(audio.time_shift_ms or 0)) if audio is not None else None
-        return {track.entry_id: mirror if mirror is not None and follows_physical_mirror(track, sync_mode, sync_subtitles)
-                else self._track_calibration(track)
-                for track in self._subtitle_policy_bitmaps(file_id)}
+    def _output_calibration(self, entry: TrackEntry) -> SyncCalibration:
+        """Position d'une piste dans la sortie, comme la route la place : sous-titre placé par le miroir de la
+        préparation physique (héritier sans décalage, calibration héritée sans effet sur un sous-titre, hors mode
+        « offset ») → décalage des audios de sortie (cochés) qui suivent sa source (``_mirror_offset``) ; sinon sa
+        calibration ou son décalage (``track_sync_payload``)."""
+        from core.workflows.common.sync_rewrite import sync_rewrite_forced_offset
+        from core.workflows.sync_ownership import moves_subtitle
+
+        if (str(self._workflow_options.get("sync_mode", "") or "") == "physical"
+                and str(self._workflow_options.get("sync_subtitles", "mirror") or "mirror") == "mirror"
+                and entry.is_subtitle and self._track_inherits_source_sync(entry) and not entry.time_shift_ms
+                and not moves_subtitle(entry.sync_calibration) and not sync_rewrite_forced_offset(entry)):
+            audio = next((track for track in self._track_table.current_tracks()
+                          if track.file_id == entry.file_id and track.is_audio and track.enabled
+                          and self._track_inherits_source_sync(track)), None)
+            if audio is not None:
+                return SyncCalibration.linear(int(audio.time_shift_ms or 0))
+        return self._track_calibration(entry)
 
     def _bitmap_cannot_follow_source(self, entry: TrackEntry) -> bool:
         """Sous-titre image d'une source à coupes ou cadence (instants des sous-titres) : il ne peut pas la suivre."""
