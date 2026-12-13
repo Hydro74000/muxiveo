@@ -7,6 +7,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests._subtitle_measure import measured
+
 from core.config import AppConfig
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
@@ -217,11 +219,11 @@ def test_prepare_pair_with_subtitle_only_donor(tmp_path, monkeypatch):
 
     _mock_inspected(monkeypatch, src0, src1)
 
-    # Mocker SubtitleSyncScanner.scan
+    # Mesure de sous-titres simulée
     mock_calib = SyncCalibration.linear(-450)
     monkeypatch.setattr(
-        "core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
-        lambda self, *a, **k: mock_calib,
+        "core.workflows.subtitle_sync_scan.SubtitleSyncScanner.measure",
+        measured(mock_calib),
     )
 
     result, calibration = prepare_pair(pair, args, config, logger)
@@ -261,8 +263,8 @@ def test_prepare_pair_with_subtitle_only_donor_physical_mode(tmp_path, monkeypat
 
     mock_calib = SyncCalibration((SyncSegment(0.0, -120.0), SyncSegment(30000.0, -550.0)), 0.95)
     monkeypatch.setattr(
-        "core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
-        lambda self, *a, **k: mock_calib,
+        "core.workflows.subtitle_sync_scan.SubtitleSyncScanner.measure",
+        measured(mock_calib),
     )
 
     result, calibration = prepare_pair(pair, args, config, logger)
@@ -538,8 +540,8 @@ def test_cmd_sync_scan_subtitles_cuts_detection(tmp_path, capsys, monkeypatch):
         confidence=0.92,
     )
     monkeypatch.setattr(
-        "core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
-        lambda self, *a, **k: expected_calib,
+        "core.workflows.subtitle_sync_scan.SubtitleSyncScanner.measure",
+        measured(expected_calib),
     )
 
     parser = build_parser()
@@ -574,16 +576,16 @@ def test_perform_dynamic_sync_audio_vs_subtitles(tmp_path, monkeypatch):
 
     mock_calib = SyncCalibration.linear(-800.0)
     monkeypatch.setattr(
-        "core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
-        lambda self, ref_path, ref_tid, tgt_path, tgt_tid, is_ref_sub, detect_cuts, log: mock_calib,
+        "core.workflows.subtitle_sync_scan.SubtitleSyncScanner.measure",
+        measured(mock_calib),
     )
 
     logger = Logger(fmt="text")
     options = CommonOptions(auto_sync=True)
-    measured = perform_dynamic_sync([src0, src1], [ref_audio, tgt_sub], AppConfig(), options, logger)
+    result = perform_dynamic_sync([src0, src1], [ref_audio, tgt_sub], AppConfig(), options, logger)
 
-    assert measured is not None and measured.calibration == mock_calib
-    assert measured.kind == "subtitle" and measured.measured_track is tgt_sub
+    assert result is not None and result.calibration == mock_calib
+    assert result.kind == "subtitle" and result.measured_track is tgt_sub
 
 
 def test_build_remux_config_auto_sync_flag_runs_dynamic_sync(tmp_path, monkeypatch):

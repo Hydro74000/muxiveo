@@ -26,12 +26,16 @@ class SyncLink:
     """Synchro d'une source mesurée face à la piste d'une autre source : elle suit sa référence.
 
     ``relative`` : source → audio d'origine de la référence ; la synchro appliquée est
-    ``compose_calibrations(relative, position de la référence dans la sortie)``.
+    ``compose_calibrations(relative, position de la référence dans la sortie)``. ``measured_kind`` : nature de la
+    piste mesurée (``audio`` | ``subtitle``) ; une mesure faite sur un sous-titre réapplique à chaque recomposition la
+    politique des sous-titres non éligibles de la source (image : décalage conteneur forcé si la synchro reste
+    constante, sinon position conservée).
     """
 
     reference_file_id: str
     reference_entry_id: str
     relative: SyncCalibration
+    measured_kind: str = "audio"
 
 
 class SyncLoopError(ValueError):

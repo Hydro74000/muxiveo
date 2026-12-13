@@ -1121,8 +1121,8 @@ muxiveo --cli sync-scan [-h] [--sync-mode {physical,container}] [--sync-subtitle
 | `--verbose` | Affiche la sortie ffmpeg en direct (progression, codecs, timing). Par défaut, seule la progression des étapes de workflow est affichée. |
 | `--ref` | Fichier de référence (master : vidéo, chapitres). |
 | `--target` | Fichier à caler. |
-| `--stream-ref` | Flux de référence (spécificateur FFmpeg, ex. 0:a:0). (défaut : `0:a:0`) |
-| `--stream-target` | Flux à caler (spécificateur FFmpeg). (défaut : `0:a:0`) |
+| `--stream-ref` | Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle un sous-titre texte de la langue de la cible, sinon le premier sous-titre texte, sinon le premier audio. |
+| `--stream-target` | Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle le premier sous-titre texte. |
 | `--type` | Type d'analyse : auto (détection par extension/flux), audio ou subtitle. (défaut : `auto`) — `auto`, `audio`, `subtitle` |
 | `--output-json` | Calibration écrite dans ce fichier JSON. |
 

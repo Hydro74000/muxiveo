@@ -2350,7 +2350,7 @@ def test_sync_scan_analysis_under_the_token(monkeypatch, tmp_path, kind, ending)
             raise error_type("Analyse annulée." if ending == "raises" else "corrélation impossible")
         return SyncCalibration.linear(120.0)  # revenue malgré le jeton
 
-    scanner = SimpleNamespace(scan=analyse)
+    scanner = SimpleNamespace(scan=analyse, measure=analyse)
     monkeypatch.setattr(subtitle_sync_scan, "SubtitleSyncScanner", lambda *a, **k: scanner)
     ctx, sink = _sync_ctx(tmp_path, scanner if kind == "audio" else None)
     holder["ctx"] = ctx
@@ -2358,7 +2358,7 @@ def test_sync_scan_analysis_under_the_token(monkeypatch, tmp_path, kind, ending)
     output.write_text('{"existant": true}', encoding="utf-8")
     ref = tmp_path / ("ref.srt" if kind == "subtitle" else "ref.mkv")
     request = {"ref": str(ref), "target": str(tmp_path / "tgt.mkv"), "type": kind, "cadence_auto": False,
-               "output_json": str(output)}
+               "output_json": str(output), "stream_ref": "0:s:0", "stream_target": "0:s:0"}
     with pytest.raises(Exception) as caught:
         call(CATALOG, "sync.scan", request, ctx)
     code = ApiError.from_exception(caught.value).code

@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+from tests._subtitle_measure import measured
+
 from cli.logging import Logger
 from cli.options import CommonOptions
 from core.service import ExecutionContext, ListSink
@@ -48,7 +50,7 @@ def _prepare(tmp_path: Path, monkeypatch, master_tracks: list[TrackEntry], donor
     audio = audio_calibration or SyncCalibration.linear(40)
     subtitle = subtitle_calibration or SyncCalibration.linear(40)
     monkeypatch.setattr(AudioSyncScanner, "scan", lambda self, *a, **k: audio)
-    monkeypatch.setattr(SubtitleSyncScanner, "scan", lambda self, *a, **k: subtitle)
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", measured(subtitle))
     return prepare_matrix_episode(episode, HybridRecipe(sync_strategy="auto", sync_mode=sync_mode), tmp_path / "out",
                                   SimpleNamespace(tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe"),
                                   CommonOptions(sync_mode=sync_mode), Logger(), calibrate=calibrate)

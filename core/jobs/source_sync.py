@@ -173,15 +173,40 @@ def _measure_pair(reference: SourceInput, reference_track: TrackEntry, target: S
             log=lambda msg: logger.emit("info", msg),
             warn=lambda msg, **fields: logger.emit("warning", msg, **fields),
         )
-    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+    from core.workflows.subtitle_sync_scan import (
+        SubtitleSyncScanner, SubtitleTrackInfo, review_warning, video_cadence_options, with_cadence_method,
+    )
 
     is_ref_sub = reference_track.is_subtitle
     logger.emit("info", ("Synchronisation sous-titres dynamique : " if is_ref_sub else
                          "Synchronisation audio vs sous-titre dynamique : ")
                 + f"{reference.path.name} #{reference_track.mkv_tid} vs {target.path.name} #{target_track.mkv_tid}…")
-    return SubtitleSyncScanner(ffmpeg, ffprobe, cancel_event=cancel_event).scan(
-        reference.path, reference_track.mkv_tid, target.path, target_track.mkv_tid, is_ref_sub=is_ref_sub,
-        detect_cuts=detect_cuts if is_ref_sub else False, log=lambda msg: logger.emit("info", msg))
+    cadence = None
+    if is_ref_sub:
+        cadence = video_cadence_options(_source_fps(reference), _source_fps(target),
+                                        auto=_option(options, config, "cadence_auto", "sync_cadence_auto_apply", True))
+    measurement = SubtitleSyncScanner(ffmpeg, ffprobe, cancel_event=cancel_event).measure(
+        reference.path, reference_track.mkv_tid, target.path, target_track.mkv_tid,
+        reference=SubtitleTrackInfo.of(reference_track) if is_ref_sub else None,
+        target=SubtitleTrackInfo.of(target_track), is_ref_sub=is_ref_sub,
+        detect_cuts=detect_cuts if is_ref_sub else False, cadence=cadence,
+        accept_review=coherent_sync_accepted(options), log=lambda msg: logger.emit("info", msg))
+    for warning in measurement.warnings:
+        logger.emit("warning", warning)
+    if measurement.review_junctions:
+        message, fields = review_warning(measurement)
+        logger.emit("warning", message, **fields)
+    # Méthode explicite seulement : « auto » resterait non tranchée (aucune analyse de hauteur dans un job).
+    method = getattr(options, "cadence_method", None) or getattr(config, "sync_cadence_audio_method", "auto") or "auto"
+    return with_cadence_method(measurement.calibration, None if method == "auto" else method)
+
+
+def _option(options: Any, config: Any, name: str, setting: str, default: Any) -> Any:
+    """Option de la requête, sinon réglage de la configuration, sinon défaut."""
+    value = getattr(options, name, None)
+    if value is None:
+        value = getattr(config, setting, default)
+    return default if value is None else value
 
 
 def _gives_calibration(spec: Mapping[str, Any]) -> bool:
@@ -282,6 +307,10 @@ def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[s
         if reference_index == index:
             raise JobError(f"{context}.reference : une source ne se synchronise pas sur elle-même.", EXIT_ARGS)
         kind = "subtitle" if spec.get("type") == "subtitle" else None
+        if kind is None and _auto_pair(spec):
+            target_tracks = ([pick_track(sources[index], spec["track"], context=context)]
+                             if spec.get("track") is not None else sources[index].tracks)
+            kind = _pair_kind(sources[reference_index].tracks, target_tracks)
         reference_track = pick_track(sources[reference_index], spec.get("reference_track"), kind=kind, context=context,
                                      measurable=not _gives_calibration(spec))
         nodes[f"s{index}"] = _SyncNode(f"s{index}", context, spec, index, reference_index, reference_track)
@@ -297,6 +326,8 @@ def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[s
         if source_index is None or reference_index >= len(sources):
             raise JobError(f"{context}.reference : source {reference_index} absente.", EXIT_ARGS)
         kind = "subtitle" if sync.get("type") == "subtitle" else None
+        if kind is None and _auto_pair(sync):
+            kind = _pair_kind(sources[reference_index].tracks, [track])
         reference_track = pick_track(sources[reference_index], sync.get("reference_track"), kind=kind, context=context,
                                      measurable=not _gives_calibration(sync))
         if reference_track is track:
@@ -304,6 +335,28 @@ def _sync_nodes(sources: list[SourceInput], source_specs: Mapping[int, Mapping[s
         nodes[f"t{position}"] = _SyncNode(f"t{position}", context, sync, source_index, reference_index,
                                           reference_track, track)
     return nodes
+
+
+def _auto_pair(spec: Mapping[str, Any]) -> bool:
+    """Référence choisie d'office pour une mesure (ni piste de référence, ni type imposé, ni calibration fournie)."""
+    return (spec.get("reference_track") is None and spec.get("type") in (None, "auto")
+            and not _gives_calibration(spec))
+
+
+def _pair_kind(reference_tracks: Sequence[TrackEntry], target_tracks: Sequence[TrackEntry]) -> str | None:
+    """Nature de la paire mesurée d'office : audio ↔ audio d'abord, puis sous-titre ↔ sous-titre éligibles
+    (appariement), sinon ``None`` (règle de :func:`pick_track` : audio de la référence, mesure acoustique d'un
+    sous-titre)."""
+    def has(tracks: Sequence[TrackEntry], kind: str) -> bool:
+        tracks = [track for track in tracks if not track.is_new]
+        if kind == "subtitle":
+            return first_eligible_subtitle(tracks, enabled_first=False) is not None
+        return any(track.track_type == kind for track in tracks)
+
+    for kind in ("audio", "subtitle"):
+        if has(reference_tracks, kind) and has(target_tracks, kind):
+            return kind
+    return None
 
 
 def _target_track(node: _SyncNode, sources: list[SourceInput]) -> TrackEntry:

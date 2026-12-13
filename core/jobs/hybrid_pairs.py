@@ -206,23 +206,29 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
             warn=lambda text, **fields: logger.emit("warning", text, **fields),
         )
     elif target_sub is not None:
-        from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+        from core.subtitles.match import CadenceOptions
+        from core.workflows.audio_sync_scan import coherent_sync_accepted
+        from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, SubtitleTrackInfo, review_warning
 
         sub_scanner = SubtitleSyncScanner(common.ffmpeg or config.tool_ffmpeg, common.ffprobe or config.tool_ffprobe)
         measured_track = target_sub
         measured_reference = ref_sub if ref_sub is not None else ref_audio
-        if ref_sub is not None:
-            calibration = sub_scanner.scan(
-                pair.reference, ref_sub.mkv_tid, pair.donor, target_sub.mkv_tid, is_ref_sub=True,
-                detect_cuts=common.detect_cuts, log=lambda text: logger.emit("info", text),
-            )
-        elif ref_audio is not None:
-            calibration = sub_scanner.scan(
-                pair.reference, ref_audio.mkv_tid, pair.donor, target_sub.mkv_tid, is_ref_sub=False,
-                detect_cuts=False, log=lambda text: logger.emit("info", text),
-            )
-        else:
+        if measured_reference is None:
             raise JobError("Une piste de référence audio ou sous-titre est requise.", EXIT_ARGS)
+        is_ref_sub = ref_sub is not None
+        measurement = sub_scanner.measure(
+            pair.reference, measured_reference.mkv_tid, pair.donor, target_sub.mkv_tid,
+            reference=SubtitleTrackInfo.of(ref_sub) if is_ref_sub else None, target=SubtitleTrackInfo.of(target_sub),
+            is_ref_sub=is_ref_sub, detect_cuts=common.detect_cuts if is_ref_sub else False,
+            cadence=(CadenceOptions(video=cadence_mismatch, video_auto=cadence_mismatch is not None)
+                     if is_ref_sub else None),
+            accept_review=coherent_sync_accepted(common), log=lambda text: logger.emit("info", text))
+        for warning in measurement.warnings:
+            logger.emit("warning", warning)
+        if measurement.review_junctions:
+            message, fields = review_warning(measurement)
+            logger.emit("warning", message, **fields)
+        calibration = measurement.calibration
     else:
         raise JobError("Une piste donneuse audio ou sous-titre est requise.", EXIT_ARGS)
 

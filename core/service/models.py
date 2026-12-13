@@ -43,19 +43,21 @@ def field(
     min_items: int | None = None,
     pattern: str | None = None,
     schema: dict[str, Any] | None = None,
+    omit_none: bool = False,
 ) -> Any:
     """Champ documenté et contraint (bornes numériques, nombre minimal d'éléments, motif d'un texte).
 
     ``pattern`` : expression complète (ancres comprises), vérifiée par ``re.fullmatch`` sur le texte tel quel
     et publiée avec une fin de texte stricte en ECMA-262 comme en Python (``portable_pattern``). ``schema`` : schéma JSON publié du champ (document décrit
     ailleurs, ``$ref`` vers une définition partagée), prioritaire sur celui déduit du type ; ``null`` reste
-    annoncé si le type l'admet. Publication seule : la lecture suit le type.
+    annoncé si le type l'admet. Publication seule : la lecture suit le type. ``omit_none`` : champ facultatif
+    **omis** (jamais ``null``) quand il ne s'applique pas, dans ``to_dict`` comme dans le schéma publié.
     """
     metadata = {
         key: value
         for key, value in (("description", description), ("minimum", minimum),
                            ("maximum", maximum), ("min_items", min_items), ("pattern", pattern),
-                           ("schema", schema))
+                           ("schema", schema), ("omit_none", omit_none or None))
         if value not in (None, "")
     }
     if default_factory is not dataclasses.MISSING:
@@ -126,7 +128,7 @@ class Model:
         payload = {}
         for item in dataclasses.fields(typing.cast(Any, self)):
             value = getattr(self, item.name)
-            if omit_none and value is None:
+            if value is None and (omit_none or item.metadata.get("omit_none")):
                 continue
             payload[item.name] = _dump(value, omit_none)
         return payload
@@ -359,8 +361,11 @@ def _model_schema(cls: type) -> dict[str, Any]:
         if not item.init:
             continue
         meta = item.metadata
-        schema = _declared_schema(meta["schema"], hints[item.name]) if "schema" in meta \
-            else _type_schema(hints[item.name])
+        hint = hints[item.name]
+        if meta.get("omit_none") and _is_union(hint):
+            # Champ omis plutôt que nul : publié sans « null ».
+            hint = next(arg for arg in typing.get_args(hint) if arg is not _NONE_TYPE)
+        schema = _declared_schema(meta["schema"], hint) if "schema" in meta else _type_schema(hint)
         if meta.get("description"):
             schema["description"] = meta["description"]
         if "pattern" in meta:
@@ -375,7 +380,7 @@ def _model_schema(cls: type) -> dict[str, Any]:
             schema["minItems"] = meta["min_items"]
         if item.default is not dataclasses.MISSING:
             default = _dump(item.default, False)
-            if default is None or isinstance(default, (bool, int, float, str)):
+            if (default is None and not meta.get("omit_none")) or isinstance(default, (bool, int, float, str)):
                 schema["default"] = default
         elif item.default_factory is dataclasses.MISSING:
             required.append(item.name)

@@ -10359,13 +10359,13 @@
     "fra": "Flux : index ffprobe ou spécificateur (défaut 0:a:0).",
     "eng": "Stream: ffprobe index or specifier (default 0:a:0)."
   },
-  "Flux de référence (spécificateur FFmpeg, ex. 0:a:0).": {
-    "fra": "Flux de référence (spécificateur FFmpeg, ex. 0:a:0).",
-    "eng": "Reference stream (FFmpeg specifier, e.g. 0:a:0)."
+  "Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle un sous-titre texte de la langue de la cible, sinon le premier sous-titre texte, sinon le premier audio.": {
+    "fra": "Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle un sous-titre texte de la langue de la cible, sinon le premier sous-titre texte, sinon le premier audio.",
+    "eng": "Reference stream (FFmpeg specifier); omitted: 0:a:0, or with --type subtitle a text subtitle in the target's language, else the first text subtitle, else the first audio."
   },
-  "Flux à caler (spécificateur FFmpeg).": {
-    "fra": "Flux à caler (spécificateur FFmpeg).",
-    "eng": "Stream to align (FFmpeg specifier)."
+  "Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle le premier sous-titre texte.": {
+    "fra": "Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle le premier sous-titre texte.",
+    "eng": "Stream to align (FFmpeg specifier); omitted: 0:a:0, or with --type subtitle the first text subtitle."
   },
   "Fondu aux raccords de synchro (ms, 0–1000).": {
     "fra": "Fondu aux raccords de synchro (ms, 0–1000).",
@@ -12582,5 +12582,41 @@
   "Relevé des paquets de sous-titres incomplet : instants non vérifiés.": {
     "fra": "Relevé des paquets de sous-titres incomplet : instants non vérifiés.",
     "eng": "Incomplete subtitle packet survey: times not verified."
+  },
+  "Sous-titre image #{track} de {source} non recalé : coupes ou cadence (position conservée, synchro propre protégée).": {
+    "fra": "Sous-titre image #{track} de {source} non recalé : coupes ou cadence (position conservée, synchro propre protégée).",
+    "eng": "Image subtitle #{track} of {source} not retimed: cuts or cadence (position kept, own sync protected)."
+  },
+  "Synchro de sous-titres à valider : {count} jonction(s) sans position sûre ({zones}).": {
+    "fra": "Synchro de sous-titres à valider : {count} jonction(s) sans position sûre ({zones}).",
+    "eng": "Subtitle sync to confirm: {count} junction(s) without a safe position ({zones})."
+  },
+  "{count} jonction(s) sans position sûre (une réplique y serait coupée, retirée ou tombe dans un silence ajouté) : {zones}. Appliquer directement, ou relire ces zones dans le Synchro Studio avant de valider.": {
+    "fra": "{count} jonction(s) sans position sûre (une réplique y serait coupée, retirée ou tombe dans un silence ajouté) : {zones}. Appliquer directement, ou relire ces zones dans le Synchro Studio avant de valider.",
+    "eng": "{count} junction(s) without a safe position (a cue would be cut, removed or fall into added silence): {zones}. Apply directly, or review these zones in the Sync Studio before confirming."
+  },
+  "Analyse sous-titres : {warning}": {
+    "fra": "Analyse sous-titres : {warning}",
+    "eng": "Subtitle analysis: {warning}"
+  },
+  "Ancrage peu marqué : plusieurs écarts possibles, confiance réduite.": {
+    "fra": "Ancrage peu marqué : plusieurs écarts possibles, confiance réduite.",
+    "eng": "Weak anchoring: several offsets possible, reduced confidence."
+  },
+  "Les répliques suggèrent une autre conversion de cadence que celle des vidéos : conversion des vidéos conservée.": {
+    "fra": "Les répliques suggèrent une autre conversion de cadence que celle des vidéos : conversion des vidéos conservée.",
+    "eng": "The cues suggest a different cadence conversion than the videos: video conversion kept."
+  },
+  "Piste très longue : corrélation d'activité sur des créneaux élargis.": {
+    "fra": "Piste très longue : corrélation d'activité sur des créneaux élargis.",
+    "eng": "Very long track: activity correlation on wider slots."
+  },
+  "Jonction à relire : aucune position ne laisse toutes les répliques intactes.": {
+    "fra": "Jonction à relire : aucune position ne laisse toutes les répliques intactes.",
+    "eng": "Junction to review: no position leaves every cue intact."
+  },
+  "Appariement insuffisant et piste trop longue pour la corrélation historique : résultat de l'appariement conservé.": {
+    "fra": "Appariement insuffisant et piste trop longue pour la corrélation historique : résultat de l'appariement conservé.",
+    "eng": "Insufficient matching and track too long for the historic correlation: matching result kept."
   }
 }

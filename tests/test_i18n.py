@@ -255,3 +255,12 @@ def test_subtitle_reading_warnings_are_translated() -> None:
     from core.subtitles.cues import IMAGE_SUBTITLES_UNSUPPORTED, READING_WARNINGS
 
     _assert_catalog_entries([(Path(__file__), 0, text) for text in (*READING_WARNINGS, IMAGE_SUBTITLES_UNSUPPORTED)])
+
+
+def test_subtitle_sync_policy_messages_are_translated() -> None:
+    """Avertissements de l'appariement et de la politique d'une mesure sous-titre (sous-titre image conservé),
+    traduits dynamiquement par le panneau Conteneur."""
+    from core.subtitles.match import MATCH_WARNINGS
+    from core.workflows.sync_ownership import PROTECTED_WARNING
+
+    _assert_catalog_entries([(Path(__file__), 0, text) for text in (PROTECTED_WARNING, *MATCH_WARNINGS)])

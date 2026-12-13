@@ -29,6 +29,7 @@ from core.workflows.sync_ownership import (
     apply_subtitle_measurement,
     compose_with_reference,
     first_eligible_subtitle,
+    subtitle_sync_eligible,
     follows_physical_mirror,
     is_linear,
     inherits_source_sync,
@@ -1213,7 +1214,8 @@ def prepare_matrix_episode(
     from core.jobs.options import CommonOptions
     from core.workflows.audio_sync import AudioSyncTrack
     from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
-    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+    from core.subtitles.match import CadenceOptions
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, SubtitleTrackInfo, review_warning
 
     started = time.perf_counter()
     context = PreparationContext(cache=cache, cancel_event=getattr(options, "cancel_event", None))
@@ -1430,24 +1432,35 @@ def prepare_matrix_episode(
         elif target_sub and sub_scanner is not None:
             logger.emit("info", f"[{episode.display_name}] Synchronisation sous-titre donneur #{donor_idx}…")
             measured_on_subtitle = True
-            measured_reference = ref_sub or ref_audio
-            with context.measure("synchro"):
-                if ref_sub:
-                    donor_calib = sub_scanner.scan(
-                        master_source.path, ref_sub.mkv_tid,
+            # Paire sous-titre ↔ sous-titre éligibles (même langue d'abord, appariement), sinon référence audio
+            # (mesure acoustique).
+            reference_sub = next((track for track in master_source.tracks if subtitle_sync_eligible(track)
+                                  and _language_key(track.language)
+                                  and _language_key(track.language) == _language_key(target_sub.language)),
+                                 None) or ref_sub
+            measured_reference = reference_sub or ref_audio
+            if measured_reference is not None:
+                with context.measure("synchro"):
+                    measurement = sub_scanner.measure(
+                        master_source.path, measured_reference.mkv_tid,
                         donor_source.path, target_sub.mkv_tid,
-                        is_ref_sub=True,
-                        detect_cuts=detect_cuts,
+                        reference=SubtitleTrackInfo.of(reference_sub) if reference_sub is not None else None,
+                        target=SubtitleTrackInfo.of(target_sub),
+                        is_ref_sub=reference_sub is not None,
+                        detect_cuts=detect_cuts if reference_sub is not None else False,
+                        cadence=(CadenceOptions(video=cadence_mismatch,
+                                                video_auto=bool(cadence_auto_apply and cadence_mismatch))
+                                 if reference_sub is not None else None),
+                        accept_review=coherent_sync_accepted(options),
                         log=lambda msg: logger.emit("info", f"[{episode.display_name}] {msg}"),
+                        cache=context.cache,
                     )
-                elif ref_audio:
-                    donor_calib = sub_scanner.scan(
-                        master_source.path, ref_audio.mkv_tid,
-                        donor_source.path, target_sub.mkv_tid,
-                        is_ref_sub=False,
-                        detect_cuts=False,
-                        log=lambda msg: logger.emit("info", f"[{episode.display_name}] {msg}"),
-                    )
+                for warning in measurement.warnings:
+                    logger.emit("warning", f"[{episode.display_name}] {warning}")
+                if measurement.review_junctions:
+                    message, fields = review_warning(measurement)
+                    logger.emit("warning", f"[{episode.display_name}] {message}", **fields)
+                donor_calib = measurement.calibration
 
         if donor_calib:
             raw_measurements.append((donor_idx, donor_calib, measured_reference,

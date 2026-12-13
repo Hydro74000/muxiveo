@@ -1,0 +1,498 @@
+"""Appariement des répliques activé partout (lot A4) : ``measure`` et son adaptateur ``scan``, choix des flux de
+``sync-scan``, opération ``sync.scan`` (champ ``subtitle_match`` omis), CLI (stdout, ``--output-json``, événements),
+paires des jobs, Hybrid, panneau Conteneur (nature du lien, politique des sous-titres image), budget."""
+from __future__ import annotations
+
+import json
+import random
+import time
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from core.subtitles import cues as cues_mod
+from core.subtitles.match import CadenceOptions, ReviewJunction, SubtitleSyncMeasurement
+from core.workflows.remux_models import SourceInput, TrackEntry
+from core.workflows.subtitle_sync_scan import (
+    SubtitleSyncError,
+    SubtitleSyncReviewRequired,
+    SubtitleSyncScanner,
+    default_sync_streams,
+    review_warning,
+)
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+
+_WORDS = ("maison", "rivière", "lumière", "silence", "voyage", "matin", "orage", "chemin", "fenêtre", "secret",
+          "jardin", "musique", "horizon", "promesse", "colline", "souvenir", "tempête", "village", "étoile", "miroir")
+
+
+def _sentences(count: int, seed: int) -> list[str]:
+    rng = random.Random(seed)
+    seen: set[str] = set()
+    out: list[str] = []
+    while len(out) < count:
+        text = " ".join(rng.sample(_WORDS, 4)).capitalize() + f" {rng.randint(10, 999)}."
+        if text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def _stamp(ms: float) -> str:
+    ms = int(round(ms))
+    return f"{ms // 3_600_000:02d}:{ms // 60_000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
+def _srt(path: Path, cues: list[tuple[float, float, str]]) -> Path:
+    path.write_text("".join(f"{i}\n{_stamp(a)} --> {_stamp(b)}\n{text}\n\n" for i, (a, b, text) in enumerate(cues, 1)),
+                    encoding="utf-8")
+    return path
+
+
+def _film(count: int = 120, seed: int = 1) -> list[tuple[float, float, str]]:
+    rng = random.Random(seed)
+    start, cues = 5_000.0, []
+    for text in _sentences(count, seed):
+        cues.append((start, start + 1_800 + rng.randint(0, 600), text))
+        start += 3_500 + rng.randint(0, 2_000)
+    return cues
+
+
+def _shifted(cues, shift_ms: float):
+    return [(a + shift_ms, b + shift_ms, text) for a, b, text in cues]
+
+
+def _scanner() -> SubtitleSyncScanner:
+    scanner = SubtitleSyncScanner("ffmpeg", "ffprobe")
+
+    def no_ffmpeg(*_a, **_k):
+        raise AssertionError("FFmpeg inattendu : fichiers texte lus nativement")
+
+    scanner._run = no_ffmpeg  # type: ignore[method-assign]
+    return scanner
+
+
+# ── measure / scan ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_measure_pairs_text_cues_and_scan_returns_the_same_calibration(tmp_path):
+    film = _film()
+    ref = _srt(tmp_path / "ref.srt", film)
+    tgt = _srt(tmp_path / "tgt.srt", _shifted(film, 1_500))
+    measurement = _scanner().measure(ref, 0, tgt, 0, cadence=CadenceOptions(refused=True))
+    assert measurement.method == "text" and len(measurement.pairs) >= 100
+    assert abs(measurement.calibration.output_time_ms(film[40][0] + 1_500) - film[40][0]) <= 1
+    assert 0.5 <= measurement.confidence <= 1 and not measurement.review_junctions
+    assert _scanner().scan(ref, 0, tgt, 0) == measurement.calibration  # adaptateur : retour historique
+
+
+def test_too_few_pairs_fall_back_to_the_historic_correlation_unchanged(tmp_path):
+    film = _film(12, seed=3)
+    ref = _srt(tmp_path / "ref.srt", film)
+    tgt = _srt(tmp_path / "tgt.srt", [(a, b, text) for (a, b, _), text
+                                      in zip(_shifted(film, -700), _sentences(12, seed=99))])
+    measurement = _scanner().measure(ref, 0, tgt, 0, cadence=CadenceOptions(refused=True))
+    assert measurement.method == "correlation" and measurement.correlation_confidence is not None
+    assert measurement.calibration == _scanner().historic_scan(ref, 0, tgt, 0)
+    assert _scanner().scan(ref, 0, tgt, 0) == _scanner().historic_scan(ref, 0, tgt, 0)
+
+
+def test_scan_with_a_time_scale_keeps_the_historic_contract(monkeypatch, tmp_path):
+    seen: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "historic_scan",
+                        lambda self, *a, **k: seen.append(k["target_time_scale"]) or SyncCalibration.linear(9))
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *a, **k: pytest.fail("mesure inattendue"))
+    assert SubtitleSyncScanner().scan(tmp_path / "r.srt", 0, tmp_path / "t.srt", 0,
+                                      target_time_scale=25 / 24) == SyncCalibration.linear(9)
+    assert seen == [25 / 24]
+
+
+def _with_junction(measurement: SubtitleSyncMeasurement) -> SubtitleSyncMeasurement:
+    return replace(measurement, review_junctions=(ReviewJunction(1, 60_000.0, 1_200.0, 0.0),))
+
+
+def test_review_junctions_raise_when_refused_and_warning_lists_the_zones(monkeypatch, tmp_path):
+    import core.subtitles.match as match
+
+    film = _film(40)
+    ref, tgt = _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", film)
+    original = match.measure_subtitle_sync
+    monkeypatch.setattr(match, "measure_subtitle_sync", lambda *a, **k: _with_junction(original(*a, **k)))
+    with pytest.raises(SubtitleSyncReviewRequired) as caught:
+        _scanner().measure(ref, 0, tgt, 0, accept_review=False)
+    assert caught.value.kind == "junctions" and caught.value.output_ranges_ms() == ((58_000.0, 62_000.0),)
+    accepted = _scanner().measure(ref, 0, tgt, 0)
+    message, fields = review_warning(accepted)
+    assert fields == {"code": "sync_unverified", "kind": "junctions",
+                      "zones": [{"start_ms": 58_000.0, "end_ms": 62_000.0}]}
+    assert "1 jonction(s)" in message
+
+
+def test_acoustic_branch_is_unpaired_and_bitmaps_are_refused(monkeypatch, tmp_path):
+    from core.workflows.subtitle_sync_scan import SubtitleTrackInfo
+
+    target = _srt(tmp_path / "tgt.srt", _film(10))
+    monkeypatch.setattr(SubtitleSyncScanner, "acoustic_calibration",
+                        lambda self, *a, **k: (SyncCalibration.linear(250), 0.4))
+    measurement = _scanner().measure(tmp_path / "ref.mkv", "0:a:0", target, 0, is_ref_sub=False)
+    assert measurement.method == "acoustic" and not measurement.pairs and measurement.confidence == 0.4
+    with pytest.raises(SubtitleSyncError, match="Sous-titres image"):
+        _scanner().measure(tmp_path / "ref.mkv", "0:a:0", tmp_path / "t.mkv", 2, is_ref_sub=False,
+                           target=SubtitleTrackInfo(codec="hdmv_pgs_subtitle"))
+
+
+def test_budget_indexed_matroska_measure_under_three_seconds(tmp_path, monkeypatch):
+    from tests.test_subtitle_cues import _block, _mkv, _payload
+    from tests.test_subtitle_cues import _track as _ebml_track
+
+    film = _film(1_500, seed=7)
+
+    def write(path: Path, cues) -> Path:
+        clusters, per = [], 5  # Clusters ≤ 30 s : horodatages relatifs sur 16 bits
+        for first in range(0, len(cues), per):
+            base = int(cues[first][0])
+            clusters.append((base, [(_block(1, int(a) - base, 0x80, text.encode()), int(b - a))
+                                    for a, b, text in cues[first:first + per]]))
+        _mkv(path, [_ebml_track(1, "S_TEXT/UTF8")], clusters)
+        return path
+
+    ref, tgt = write(tmp_path / "ref.mkv", film), write(tmp_path / "tgt.mkv", _shifted(film, 2_000))
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda *_a: _payload(origin="0.000000"))
+    started = time.perf_counter()
+    measurement = _scanner().measure(ref, 0, tgt, 0)
+    assert time.perf_counter() - started < 3.0
+    assert measurement.method == "text" and len(measurement.pairs) >= 1_400
+
+
+# ── Flux choisis par sync-scan ──────────────────────────────────────────────────────────────────────────────────
+
+
+def _streams(*items: tuple[int, str, str, str]) -> dict:
+    return {"format": {"start_time": "0.000000", "format_name": "matroska,webm"},
+            "streams": [{"index": index, "codec_type": kind, "codec_name": codec, "tags": {"language": language}}
+                        for index, kind, codec, language in items]}
+
+
+@pytest.fixture
+def probed(monkeypatch):
+    payloads: dict[str, dict] = {}
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda path, *_a: payloads[Path(path).name])
+    return payloads
+
+
+def test_omitted_selectors_choose_eligible_subtitles_of_the_target_language(probed, tmp_path):
+    probed["ref.mkv"] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "eng"),
+                                 (2, "subtitle", "hdmv_pgs_subtitle", "fre"), (3, "subtitle", "subrip", "eng"),
+                                 (4, "subtitle", "subrip", "fre"))
+    probed["tgt.mkv"] = _streams((0, "audio", "ac3", "fre"), (1, "subtitle", "hdmv_pgs_subtitle", "fre"),
+                                 (2, "subtitle", "ass", "fre"))
+    ref, tgt = tmp_path / "ref.mkv", tmp_path / "tgt.mkv"
+    # PGS placé avant le texte de même langue : jamais choisi d'office.
+    assert default_sync_streams("ffprobe", ref, tgt, None, None) == ("0:4", "0:2", "subtitle")
+    # Cible explicite : sa langue guide la référence ; référence explicite gardée telle quelle.
+    probed["tgt.mkv"]["streams"][2]["tags"]["language"] = "eng"
+    assert default_sync_streams("ffprobe", ref, tgt, None, "0:2") == ("0:3", "0:2", "subtitle")
+    assert default_sync_streams("ffprobe", ref, tgt, "0:1", None) == ("0:1", "0:2", "")
+
+
+def test_language_specifier_target_resolved_by_the_probe(probed, monkeypatch, tmp_path):
+    probed["ref.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "eng"))
+    probed["tgt.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "eng"))
+    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda path, spec, *_a: [1] if "eng" in spec else [])
+    assert default_sync_streams("ffprobe", tmp_path / "ref.mkv", tmp_path / "tgt.mkv", None,
+                                "0:s:m:language:eng") == ("0:1", "0:s:m:language:eng", "subtitle")
+
+
+def test_reference_without_text_subtitles_falls_back_to_audio_and_target_without_is_refused(probed, tmp_path):
+    probed["ref.mkv"] = _streams((0, "audio", "truehd", "eng"), (1, "subtitle", "hdmv_pgs_subtitle", "eng"))
+    probed["tgt.mkv"] = _streams((0, "subtitle", "subrip", "eng"))
+    assert default_sync_streams("ffprobe", tmp_path / "ref.mkv", tmp_path / "tgt.mkv", None, None) == (
+        "0:0", "0:0", "audio")
+    with pytest.raises(SubtitleSyncError, match="Aucune piste de sous-titres texte"):
+        default_sync_streams("ffprobe", tmp_path / "tgt.mkv", tmp_path / "ref.mkv", None, None)
+
+
+# ── Opération sync.scan et CLI ──────────────────────────────────────────────────────────────────────────────────
+
+
+def _ctx(ports=None):
+    from core.service import ExecutionContext, ListSink
+
+    sink = ListSink()
+    config = SimpleNamespace(tool_ffprobe="ffprobe", tool_ffmpeg="ffmpeg", tool_mediainfo="mediainfo",
+                             sync_cadence_auto_apply=True, sync_cadence_audio_method="auto")
+    return ExecutionContext.create(config, sink, ports=ports or {}), sink
+
+
+def _call(request: dict, ports=None):
+    from core.service.catalog import CATALOG
+    from core.service.operations import call
+
+    ctx, sink = _ctx(ports)
+    return call(CATALOG, "sync.scan", request, ctx), sink
+
+
+def test_service_text_measure_reports_subtitle_match_and_audio_omits_it(tmp_path):
+    film = _film()
+    ref, tgt = _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", _shifted(film, -400))
+    result, _sink = _call({"ref": str(ref), "target": str(tgt), "type": "subtitle", "cadence_auto": False})
+    payload = result.to_dict()
+    match = payload["subtitle_match"]
+    assert match["method"] == "text" and match["pairs"] >= 100 and abs(match["median_delta_ms"]) <= 1
+    assert match["review_zones"] == [] and match["cadence_provenance"] == "none"
+    assert abs(payload["calibration"]["segments"][0]["shift_ms"] - 400) <= 1
+
+    scanner = SimpleNamespace(scan=lambda *a, **k: SyncCalibration.linear(120.0))
+    (tmp_path / "a.mkv").touch()
+    (tmp_path / "b.mkv").touch()
+    audio, _sink = _call({"ref": str(tmp_path / "a.mkv"), "target": str(tmp_path / "b.mkv"), "type": "audio",
+                          "cadence_auto": False}, ports={"audio_scanner": lambda: scanner})
+    assert "subtitle_match" not in audio.to_dict()  # omis, jamais null
+
+
+def test_result_schema_never_announces_null_for_subtitle_match():
+    from core.service.ops.sync import SyncScanResult
+
+    schema = SyncScanResult.json_schema()
+    prop = schema["properties"]["subtitle_match"]
+    assert "subtitle_match" not in schema.get("required", [])
+    assert prop["type"] == "object" and "anyOf" not in prop and "default" not in prop  # jamais null
+
+
+def test_service_explicit_bitmap_target_is_a_validation_error(probed, tmp_path):
+    from core.service.errors import ApiError, ErrorCode
+
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).touch()
+        probed[name] = _streams((0, "subtitle", "subrip", "eng"), (1, "subtitle", "hdmv_pgs_subtitle", "eng"))
+    with pytest.raises(ApiError) as caught:
+        _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "subtitle",
+               "stream_ref": "0:0", "stream_target": "0:1"}, ports={"video_fps": lambda _path: None})
+    assert caught.value.code is ErrorCode.VALIDATION and "bitmap" in str(caught.value)
+
+
+def _cli(argv: list[str], capsys, fmt: str = "text"):
+    from cli.hybrid import cmd_sync_scan
+    from cli.logging import Logger
+    from cli.parser import build_parser
+    from core.config import AppConfig
+
+    args = build_parser().parse_args(argv)
+    assert cmd_sync_scan(args, AppConfig(), Logger(fmt=fmt)) == 0
+    return capsys.readouterr().out.strip()  # stdout : réponse seule (journal et événements sur stderr)
+
+
+def test_cli_stdout_and_output_json_keep_the_calibration_only(tmp_path, capsys):
+    film = _film()
+    ref, tgt = _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", _shifted(film, 300))
+    out = tmp_path / "cal.json"
+    line = _cli(["sync-scan", "--ref", str(ref), "--target", str(tgt), "--type", "subtitle", "--no-cadence-auto",
+                 "--output-json", str(out)], capsys)
+    printed = json.loads(line)
+    assert printed == json.loads(out.read_text(encoding="utf-8")) and "subtitle_match" not in printed
+    assert SyncCalibration.from_dict(printed).segments == (SyncSegment(0, printed["segments"][0]["shift_ms"]),)
+
+
+def test_cli_events_envelope_carries_subtitle_match_only_when_it_applies(tmp_path, capsys, monkeypatch):
+    film = _film(10, seed=5)  # repli historique : champ présent, méthode « correlation »
+    ref, tgt = _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", _shifted(film, 300))
+    envelope = json.loads(_cli(["sync-scan", "--ref", str(ref), "--target", str(tgt), "--type", "subtitle",
+                                "--no-cadence-auto", "--log-format", "events"], capsys, fmt="events"))
+    assert envelope["result"]["subtitle_match"]["method"] == "correlation"
+    assert "segments" in envelope["result"]["calibration"]
+
+    scanner = SimpleNamespace(scan=lambda *a, **k: SyncCalibration.linear(80.0))
+    monkeypatch.setattr("cli.hybrid.scanner", lambda args, conf: scanner)
+    monkeypatch.setattr("cli.hybrid.detect_stream_kind", lambda *a, **k: "audio")
+    (tmp_path / "a.mkv").touch()
+    (tmp_path / "b.mkv").touch()
+    envelope = json.loads(_cli(["sync-scan", "--ref", str(tmp_path / "a.mkv"), "--target", str(tmp_path / "b.mkv"),
+                                "--no-cadence-auto", "--log-format", "events"], capsys, fmt="events"))
+    assert "subtitle_match" not in envelope["result"]
+
+
+# ── Jobs : nature de la paire mesurée d'office ──────────────────────────────────────────────────────────────────
+
+
+def _entry(tid: int, kind: str, codec: str, language: str, file_id: str) -> TrackEntry:
+    return TrackEntry(tid, kind, codec.upper(), "", language, "", file_id=file_id, orig_codec=codec)
+
+
+def test_pair_kind_prefers_audio_then_eligible_subtitles():
+    from core.jobs.source_sync import _pair_kind
+
+    audio = _entry(0, "audio", "eac3", "eng", "a")
+    srt = _entry(1, "subtitle", "subrip", "eng", "a")
+    pgs = _entry(2, "subtitle", "hdmv_pgs_subtitle", "eng", "a")
+    assert _pair_kind([audio, srt], [audio, srt]) == "audio"
+    assert _pair_kind([audio, srt], [pgs, srt]) == "subtitle"
+    assert _pair_kind([audio, pgs], [srt]) is None  # référence audio : mesure acoustique (règle de pick_track)
+    assert _pair_kind([audio, srt], [pgs]) is None
+
+
+def _resolve_all(tmp_path, master: list[TrackEntry], donor: list[TrackEntry]) -> list:
+    from core.jobs import source_sync
+    from core.jobs.source_sync import resolve_syncs, sync_specs
+
+    seen: list = []
+    sources = [SourceInput(tmp_path / "m.mkv", 0, master), SourceInput(tmp_path / "d.mkv", 1, donor)]
+    original = source_sync.measure_pair
+    source_sync.measure_pair = lambda ref, ref_track, target, target_track, **k: (
+        seen.append((ref_track, target_track, k["kind"])) or SyncCalibration.linear(200))
+    try:
+        resolve_syncs({"sync_subtitles": "mirror", "sync_mode": "container"}, sources,
+                      sync_specs({"sources": [{}, {}]}, auto_sync_all=True), [], config=None, options=None,
+                      logger=SimpleNamespace(emit=lambda *a, **k: None), apply=lambda *_a: None)
+    finally:
+        source_sync.measure_pair = original
+    return seen
+
+
+def test_auto_sync_all_measures_audio_pairs_first_and_subtitle_only_donors_on_subtitles(tmp_path):
+    master = [_entry(0, "audio", "eac3", "eng", "m"), _entry(1, "subtitle", "hdmv_pgs_subtitle", "fre", "m"),
+              _entry(2, "subtitle", "subrip", "fre", "m")]
+    donor = [_entry(0, "audio", "ac3", "fre", "d"), _entry(1, "subtitle", "subrip", "fre", "d")]
+    assert [(r.mkv_tid, t.mkv_tid) for r, t, _k in _resolve_all(tmp_path, master, donor)] == [(0, 0)]
+    subtitles_only = [_entry(0, "subtitle", "hdmv_pgs_subtitle", "fre", "d"), _entry(1, "subtitle", "ass", "fre", "d")]
+    ((reference, target, _kind),) = _resolve_all(tmp_path, master, subtitles_only)
+    assert (reference.mkv_tid, target.mkv_tid) == (2, 1)  # SRT de la référence, jamais son PGS ni son audio
+
+
+# ── Hybrid : sous-titre texte choisi avant un PGS de même langue ────────────────────────────────────────────────
+
+
+def test_hybrid_matrix_measures_text_subtitles_before_bitmaps(tmp_path, monkeypatch):
+    from tests.test_hybrid_sync_unavailable import _prepare
+
+    seen: list = []
+
+    def spy(_self, ref_path, ref_tid, donor_path, target_tid, **kwargs):
+        seen.append((ref_tid, target_tid, kwargs["is_ref_sub"]))
+        return SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(40), method="text", confidence=1.0)
+
+    master = [TrackEntry(0, "video", "HEVC", "", "", "", file_id="src0"),
+              _entry(1, "subtitle", "hdmv_pgs_subtitle", "fre", "src0"), _entry(2, "subtitle", "subrip", "fre", "src0")]
+    donor = [_entry(0, "subtitle", "hdmv_pgs_subtitle", "fre", "src1"), _entry(1, "subtitle", "subrip", "fre", "src1")]
+    monkeypatch.setattr("tests.test_hybrid_sync_unavailable.measured", lambda _result, **_k: spy)
+    _prepare(tmp_path, monkeypatch, master, [donor])
+    assert seen == [(2, 1, True)]
+
+
+# ── Panneau Conteneur : mesure sous-titre en miroir, politique des sous-titres image ────────────────────────────
+
+
+@pytest.fixture
+def mirror(qt_app, tmp_path):
+    from core.config import AppConfig
+    from tests.test_remux import _COLOR_A, _audio, _file_info, _subtitle, _track
+    from ui.panels.remux_panel import RemuxPanel, SourceFile
+
+    panel = RemuxPanel(AppConfig())
+    tracks: dict[str, list[TrackEntry]] = {}
+    for name in ("A", "B", "C"):
+        path = tmp_path / f"{name}.mkv"
+        path.touch()
+        entries = [_track(1, "audio", file_id=name), _track(2, "subtitle", codec="SRT", file_id=name)]
+        entries[1].orig_codec = "subrip"
+        subs = [_subtitle(index=2)]
+        if name == "B":
+            pgs = _track(3, "subtitle", codec="PGS", file_id=name)
+            pgs.orig_codec = "hdmv_pgs_subtitle"
+            entries.append(pgs)
+            subs.append(_subtitle(index=3, codec="hdmv_pgs_subtitle"))
+        info = _file_info(path=path, audios=[_audio(index=1)], subs=subs)
+        panel._source_files.append(SourceFile(id=name, path=path, color=_COLOR_A, info=info, tracks=entries))
+        panel._source_names[name] = f"{name}.mkv"
+        panel._source_colors[name] = _COLOR_A
+        panel._track_table.append_tracks(_COLOR_A, entries)
+        tracks[name] = entries
+    logs: list[tuple[str, str]] = []
+    panel.log_message.connect(lambda level, text: logs.append((level, text)))
+    finished: list = []
+    panel.subtitle_sync_finished.connect(lambda ok, info: finished.append(ok))
+    yield panel, tracks, logs, finished
+    panel.close()
+
+
+def _current(panel, entry: TrackEntry) -> TrackEntry:
+    return next(track for track in panel._track_table.current_tracks() if track.entry_id == entry.entry_id)
+
+
+def test_subtitle_measure_in_mirror_moves_the_source_and_forces_bitmaps_offset(mirror):
+    panel, tracks, _logs, finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    assert finished == [True]
+    assert panel._sync_links["B"].measured_kind == "subtitle"
+    assert audio.time_shift_ms == srt.time_shift_ms == pgs.time_shift_ms == 600
+    assert pgs.sync_rewrite_mode == "offset" and not pgs.sync_own
+
+
+def test_proposal_on_an_own_subtitle_keeps_it_own(mirror):
+    panel, tracks, _logs, finished = mirror
+    audio, srt, _pgs = tracks["B"]
+    # Synchro propre (`user`) en miroir, comme restaurée d'une session ou d'un job exact.
+    srt.sync_own, srt.sync_calibration, srt.time_shift_ms = "user", SyncCalibration.linear(100).to_dict(), 100
+    panel._own_sync_entry_ids.add(srt.entry_id)
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 450, 0.9, None)
+    assert finished == [True] and srt.time_shift_ms == 450 and srt.sync_own == "user"
+    assert audio.time_shift_ms == 0 and "B" not in panel._sync_links  # jamais rattachée à sa source
+
+
+def test_subtitle_link_survives_the_session_and_a_cut_reference_protects_the_bitmap(mirror, tmp_path):
+    from ui.panels.remux_panel.functions import workflow
+
+    panel, tracks, logs, _finished = mirror
+    _audio, srt, pgs = tracks["B"]
+    panel._output_edit.setText(str(tmp_path / "out.mkv"))
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    session = workflow._session_job(panel)
+    links = session["_muxiveo_session"]["sync_links"]
+    assert links["1"]["measured_kind"] == "subtitle"
+    workflow.restore(panel, panel.collect_config(), [source.info for source in panel._source_files],
+                     session["_muxiveo_session"])
+    assert panel._sync_links[panel._source_files[1].id].measured_kind == "subtitle"
+    pgs = _current(panel, pgs)
+    # La référence reçoit une coupe : la source B redevient complexe, le PGS garde sa position (protégé).
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    pgs = _current(panel, pgs)
+    assert pgs.sync_own == "protected" and panel._track_calibration(pgs) == SyncCalibration.linear(600)
+    assert any(level == "WARN" and "#3" in text for level, text in logs)
+    from core.workflows.remux import RemuxWorkflow
+
+    errors = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(panel.collect_config())
+    assert not [error for error in errors if "incompatible avec la piste" in error]
+
+
+def test_old_sessions_without_nature_are_audio_links(mirror):
+    from core.workflows.sync_links import SyncLink
+
+    panel, _tracks, _logs, _finished = mirror
+    assert SyncLink("A", "x", SyncCalibration.linear(0)).measured_kind == "audio"
+    panel._sync_links["B"] = SyncLink("A", "x", SyncCalibration.linear(0))
+    assert panel._subtitle_policy_bitmaps("B") == []
+
+
+# ── Parité : même paire, mêmes options ──────────────────────────────────────────────────────────────────────────
+
+
+def test_jobs_service_and_direct_measure_agree_on_the_same_pair(tmp_path):
+    """Clic droit et Synchro Studio appellent ``measure`` avec ces options : jobs et ``sync.scan`` en rendent la
+    même calibration."""
+    from core.jobs.source_sync import measure_pair
+
+    film = _film(seed=11)
+    ref, tgt = _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", _shifted(film, -900))
+    direct = _scanner().measure(ref, 0, tgt, 0, detect_cuts=False).calibration
+    ref_track = _entry(0, "subtitle", "subrip", "fre", "r")
+    tgt_track = _entry(0, "subtitle", "subrip", "fre", "t")
+    job = measure_pair(SourceInput(ref, 0, [ref_track]), ref_track, SourceInput(tgt, 1, [tgt_track]), tgt_track,
+                       kind="subtitle", mode="auto", config=SimpleNamespace(tool_ffmpeg="ffmpeg",
+                                                                            tool_ffprobe="ffprobe"),
+                       options=None, logger=SimpleNamespace(emit=lambda *a, **k: None))
+    service, _sink = _call({"ref": str(ref), "target": str(tgt), "type": "subtitle"})
+    assert job == direct == SyncCalibration.from_dict(service.calibration)
+    assert abs(direct.segments[0].shift_ms - 900) <= 1

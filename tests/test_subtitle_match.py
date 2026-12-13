@@ -212,11 +212,11 @@ def test_fallback_keeps_the_historic_scan_calibration_and_checks_its_junctions(m
                         lambda path, index=None: reference if Path(path).name == "r.srt" else target)
 
     def fallback(ratio: float):
-        calibration = scanner.scan(Path("r.srt"), 0, Path("t.srt"), 0, target_time_scale=ratio)
+        calibration = scanner.historic_scan(Path("r.srt"), 0, Path("t.srt"), 0, target_time_scale=ratio)
         return calibration, scanner.correlate_cues(reference, [SubtitleCue(c.start_ms * ratio, c.end_ms * ratio)
                                                               for c in target])[1]
 
-    historic = scanner.scan(Path("r.srt"), 0, Path("t.srt"), 0)
+    historic = scanner.historic_scan(Path("r.srt"), 0, Path("t.srt"), 0)
     measurement = measure_subtitle_sync(reference, target, reference_language="fre", target_language="fre",
                                         fallback=fallback)
     assert measurement.method == "correlation" and measurement.calibration == historic  # oracle : ancien scan

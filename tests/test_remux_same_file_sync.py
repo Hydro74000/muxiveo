@@ -1838,7 +1838,7 @@ def test_subtitle_scan_compares_converted_times():
     target = [SubtitleCue((cue.start_ms - 800.0) / scale, (cue.end_ms - 800.0) / scale, cue.text) for cue in reference]
     scanner = SubtitleSyncScanner()
     scanner.historic_cues = lambda path, index=None: reference if "ref" in str(path) else target
-    calibration = scanner.scan(Path("ref.srt"), 0, Path("tgt.srt"), 0, target_time_scale=scale)
+    calibration = scanner.historic_scan(Path("ref.srt"), 0, Path("tgt.srt"), 0, target_time_scale=scale)
     assert abs(calibration.segments[0].shift_ms - 800.0) <= 40.0
 
 
@@ -1850,13 +1850,15 @@ def test_studio_subtitle_alignment_keeps_the_chosen_cadence(qt_app, tmp_path, mo
 
     monkeypatch.setattr(studio_module.SyncStudioDialog, "_load_segment_audio_async", lambda *_a, **_k: None)
     monkeypatch.setattr(studio_module.SyncStudioDialog, "_resolve_cadence_method", lambda *_a, **_k: None)
-    scales: list = []
+    from core.subtitles.match import SubtitleSyncMeasurement
 
-    def scan(_self, *_a, target_time_scale=1.0, **_k):
-        scales.append(target_time_scale)
-        return SyncCalibration.linear(150)
+    options: list = []
 
-    monkeypatch.setattr(SubtitleSyncScanner, "scan", scan)
+    def measure(_self, *_a, cadence=None, **_k):
+        options.append(cadence)
+        return SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(150), method="text", confidence=1.0)
+
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", measure)
     sub = TrackEntry(3, "subtitle", "SubRip", "", "fre", "VF", file_id="B")
     ref = TrackEntry(4, "subtitle", "SubRip", "", "eng", "VO", file_id="B")
     choices = manual_cadence_choices()
@@ -1871,7 +1873,7 @@ def test_studio_subtitle_alignment_keeps_the_chosen_cadence(qt_app, tmp_path, mo
     dialog._run_auto_subtitle_sync()
     from PySide6.QtCore import QCoreApplication
     QCoreApplication.processEvents()
-    assert scales == [pytest.approx(choices[1].time_stretch_ratio)]
+    assert [option.explicit for option in options] == [choices[1]]  # rapport coché imposé à l'appariement
     assert dialog.current_calibration.cadence_mismatch == choices[1]
     assert dialog.current_calibration.segments[0].shift_ms == 150
     dialog.close()

@@ -17,7 +17,7 @@ from core.jobs.options import call_supported
 from core.service.context import ExecutionContext
 from core.service.documents import publish_request_document
 from core.subprocess_utils import ProbeCancelledError, run_probe
-from core.service.errors import ErrorCode, error_code
+from core.service.errors import ApiError, ErrorCode, error_code
 from core.service.models import Model, field
 from core.service.operations import operation
 from core.workflows.audio_sync import AudioSyncError, AudioSyncTrack
@@ -63,8 +63,13 @@ class SyncScanRequest(Model):
 
     ref: Path = field(description="Fichier de référence.")
     target: Path = field(description="Fichier à caler.")
-    stream_ref: str = field(default="0:a:0", description="Flux de référence (spécificateur FFmpeg).")
-    stream_target: str = field(default="0:a:0", description="Flux cible (spécificateur FFmpeg).")
+    stream_ref: str | None = field(
+        default=None, description="Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0 (types audio, auto), "
+                                  "sous-titre texte de la langue de la cible puis premier sous-titre texte, sinon "
+                                  "premier audio (type subtitle).")
+    stream_target: str | None = field(
+        default=None, description="Flux cible (spécificateur FFmpeg) ; omis : 0:a:0 (types audio, auto), premier "
+                                  "sous-titre texte (type subtitle).")
     type: Literal["auto", "audio", "subtitle"] = field(default="auto", description="Nature de l'analyse.")
     detect_cuts: bool = field(default=False, description="Détecter coupures et ruptures (multi-segments).")
     drift_threshold_ms: int = field(default=25, description="Seuil de dérive d'une coupure (ms).")
@@ -77,8 +82,47 @@ class SyncScanRequest(Model):
 
 
 @dataclass(frozen=True)
+class SyncReviewZone(Model):
+    """Zone à relire (axe de sortie, ms)."""
+
+    start_ms: float
+    end_ms: float
+
+
+@dataclass(frozen=True)
+class SubtitleMatchResult(Model):
+    """Appariement des répliques d'une mesure sous-titre ↔ sous-titre."""
+
+    method: Literal["text", "layout", "correlation"] = field(
+        description="text : texte des répliques ; layout : indices neutres (langues différentes) ; correlation : "
+                    "corrélation historique (repli).")
+    pairs: int = field(description="Couples de répliques retenus.", minimum=0)
+    median_delta_ms: float | None = field(description="Écart médian des débuts sous la calibration (null sans couple).")
+    review_zones: tuple[SyncReviewZone, ...] = field(description="Jonctions sans position sûre, à relire.")
+    confidence: float = field(description="Confiance mesurée (0–1).", minimum=0, maximum=1)
+    cadence_provenance: Literal["none", "explicit", "video", "inferred"] = field(
+        description="Origine du rapport de cadence retenu.")
+
+    @classmethod
+    def of(cls, measurement: Any) -> SubtitleMatchResult:
+        deltas = sorted(pair.delta_start_ms for pair in measurement.pairs)
+        median = None
+        if deltas:
+            middle = len(deltas) // 2
+            median = round(deltas[middle] if len(deltas) % 2 else (deltas[middle - 1] + deltas[middle]) / 2, 3)
+        return cls(method=measurement.method, pairs=len(measurement.pairs), median_delta_ms=median,
+                   review_zones=tuple(SyncReviewZone(round(float(a), 1), round(float(b), 1))
+                                      for a, b in measurement.review_ranges_ms()),
+                   confidence=round(max(0.0, min(1.0, float(measurement.confidence))), 4),
+                   cadence_provenance=measurement.cadence_provenance)
+
+
+@dataclass(frozen=True)
 class SyncScanResult(Model):
     calibration: dict[str, Any] = field(description="Calibration (contrat `sync-calibration`).")
+    subtitle_match: SubtitleMatchResult | None = field(
+        default=None, omit_none=True,
+        description="Appariement des répliques (sous-titre ↔ sous-titre seulement ; omis sinon).")
 
 
 @dataclass(frozen=True)
@@ -106,7 +150,7 @@ def _audio_scanner(request: SyncScanRequest, ctx: ExecutionContext) -> Any:
 @operation("sync.scan", request=SyncScanRequest, result=SyncScanResult,
            summary="Analyser le calage d'une piste (audio ou sous-titres) face à une référence.",
            long_running=True, mutating=True,
-           errors=(ErrorCode.TOOL_MISSING, ErrorCode.WORKFLOW_FAILED, ErrorCode.CANCELLED))
+           errors=(ErrorCode.TOOL_MISSING, ErrorCode.VALIDATION, ErrorCode.WORKFLOW_FAILED, ErrorCode.CANCELLED))
 def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult:
     # Playlist Blu-ray non analysable : refus explicite avant toute sonde (motif transmis tel quel).
     for source in (request.ref, request.target):
@@ -132,29 +176,68 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
         return str(call_supported(port, *args, default=default, cancel_event=ctx.cancel.event))
 
     log = ctx.events.log
+    stream_ref, stream_target = request.stream_ref, request.stream_target
     if request.type == "auto":
-        tgt_kind = detect(ffprobe, request.target, request.stream_target, default="audio")
-        ref_kind = detect(ffprobe, request.ref, request.stream_ref, default="audio")
+        stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
+        tgt_kind = detect(ffprobe, request.target, stream_target, default="audio")
+        ref_kind = detect(ffprobe, request.ref, stream_ref, default="audio")
     elif request.type == "subtitle":
-        tgt_kind = "subtitle"
-        ref_kind = detect(ffprobe, request.ref, request.stream_ref, default="subtitle")
-    else:
-        tgt_kind = ref_kind = "audio"
+        tgt_kind = ref_kind = ""
+        if stream_ref is None or stream_target is None:
+            # Sélecteur omis : sous-titre texte éligible (cible), même langue d'abord (référence), sinon audio.
+            from core.workflows.subtitle_sync_scan import SubtitleSyncError, default_sync_streams
 
+            choose = ctx.port("sync_streams", default_sync_streams)
+            try:
+                stream_ref, stream_target, ref_kind = choose(ffprobe, request.ref, request.target, stream_ref,
+                                                             stream_target, cancel_event=ctx.cancel.event)
+            except SubtitleSyncError as exc:
+                ctx.cancel.raise_if_cancelled()
+                raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
+        tgt_kind = "subtitle"
+        ref_kind = ref_kind or detect(ffprobe, request.ref, stream_ref, default="subtitle")
+    else:
+        stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
+        tgt_kind = ref_kind = "audio"
+    assert stream_ref is not None and stream_target is not None
+
+    cadence_auto = request.cadence_auto
+    if cadence_auto is None:
+        cadence_auto = getattr(ctx.config, "sync_cadence_auto_apply", True)
+    cadence_method = request.cadence_method or getattr(ctx.config, "sync_cadence_audio_method", "auto") or "auto"
+    subtitle_match: SubtitleMatchResult | None = None
     if tgt_kind == "subtitle":
-        from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+        from core.subtitles.cues import IMAGE_SUBTITLES_UNSUPPORTED
+        from core.workflows.subtitle_sync_scan import (
+            SubtitleSyncError, SubtitleSyncScanner, review_warning, video_cadence_options, with_cadence_method,
+        )
+        from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
 
         is_ref_sub = ref_kind == "subtitle"
-        result = _cancellable_analysis(ctx, lambda: SubtitleSyncScanner(ffmpeg, ffprobe, cancel_event=ctx.cancel.event).scan(
-            request.ref, request.stream_ref, request.target, request.stream_target, is_ref_sub=is_ref_sub,
-            detect_cuts=request.detect_cuts if is_ref_sub else False, log=lambda message: log("info", message),
-        ))
+        cadence = None
+        if is_ref_sub:
+            cadence = video_cadence_options(_video_fps(ctx, request.ref, log), _video_fps(ctx, request.target, log),
+                                            auto=bool(cadence_auto))
+        try:
+            measurement = _cancellable_analysis(ctx, lambda: SubtitleSyncScanner(
+                ffmpeg, ffprobe, cancel_event=ctx.cancel.event).measure(
+                request.ref, stream_ref, request.target, stream_target, is_ref_sub=is_ref_sub,
+                detect_cuts=request.detect_cuts if is_ref_sub else False, cadence=cadence,
+                accept_review=coherent_sync_accepted(request), log=lambda message: log("info", message)))
+        except SubtitleSyncError as exc:
+            if str(exc) == IMAGE_SUBTITLES_UNSUPPORTED:
+                raise ApiError(ErrorCode.VALIDATION, f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.") from exc
+            raise
+        for warning in measurement.warnings:
+            log("warning", warning)
+        if measurement.review_junctions:
+            message, fields = review_warning(measurement)
+            log("warning", message, **fields)
+        result = with_cadence_method(measurement.calibration, cadence_method)
+        if measurement.method != "acoustic":
+            subtitle_match = SubtitleMatchResult.of(measurement)
     else:
         cadence_mismatch = None
-        cadence_auto = request.cadence_auto
-        if cadence_auto is None:
-            cadence_auto = getattr(ctx.config, "sync_cadence_auto_apply", True)
-        cadence_method = request.cadence_method or getattr(ctx.config, "sync_cadence_audio_method", "auto") or "auto"
         if cadence_auto:
             try:
                 from core.inspector import FileInspector
@@ -178,8 +261,8 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
                 log("warning", f"Impossible d'analyser les cadences vidéo : {exc}")
         make_scanner = ctx.port("audio_scanner", lambda: _audio_scanner(request, ctx))
         result = _cancellable_analysis(ctx, lambda: make_scanner().scan(
-            AudioSyncTrack(request.ref, request.stream_ref),
-            AudioSyncTrack(request.target, request.stream_target),
+            AudioSyncTrack(request.ref, stream_ref),
+            AudioSyncTrack(request.target, stream_target),
             detect_cuts=request.detect_cuts,
             drift_threshold_ms=request.drift_threshold_ms,
             cadence_mismatch=cadence_mismatch,
@@ -192,7 +275,31 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
         guard.write_text(Path(request.output_json),
                          json.dumps(calibration, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         ctx.events.artifact("calibration", str(request.output_json))
-    return SyncScanResult(calibration=calibration)
+    return SyncScanResult(calibration=calibration, subtitle_match=subtitle_match)
+
+
+def _video_fps(ctx: ExecutionContext, path: Path, log: Any) -> Any:
+    """Cadence de la première vidéo d'un fichier (``None`` : fichier de sous-titres, aucune vidéo, inspection
+    impossible — avertissement ; l'annulation remonte)."""
+    from core.subtitles.cues import IMAGE_FILE_SUFFIXES, TEXT_FILE_SUFFIXES
+
+    if Path(path).suffix.lower() in TEXT_FILE_SUFFIXES | IMAGE_FILE_SUFFIXES:
+        return None
+    inspect = ctx.ports.get("video_fps")
+    try:
+        if inspect is not None:
+            return inspect(path)
+        from core.inspector import FileInspector
+
+        info = FileInspector(ffprobe_bin=ctx.tool("ffprobe"), mediainfo_bin=ctx.tool("mediainfo"),
+                             cancel_event=ctx.cancel.event, ffmpeg_bin=ctx.tool("ffmpeg"),
+                             dovi_tool_bin=ctx.tool("dovi_tool")).inspect(path)
+        return next((video.frame_rate for video in info.video_tracks if video.frame_rate), None)
+    except Exception as exc:
+        if error_code(exc) is ErrorCode.CANCELLED:
+            raise
+        log("warning", f"Impossible d'analyser la cadence vidéo de {Path(path).name} : {exc}")
+        return None
 
 
 def _cancellable_analysis(ctx: ExecutionContext, analyse: Any) -> Any:

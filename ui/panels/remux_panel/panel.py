@@ -199,6 +199,8 @@ class RemuxPanel(QWidget):
     _cadence_method_resolved = Signal(str, str, object, object, object)
     _subtitle_sync_done = Signal(str, str, int, float, object)
     _subtitle_sync_error = Signal(str, str)
+    # (piste, référence, calibration proposée, zones sur l'axe de sortie, SubtitleSyncReviewRequired)
+    _subtitle_sync_review = Signal(str, str, object, object, object)
     _preview_compiled = Signal(int, str)
 
     video_tracks_changed = Signal(object)
@@ -247,6 +249,8 @@ class RemuxPanel(QWidget):
         self._auto_sync_entry_ids: set[str] = set()
         # Pistes à synchro propre importée (audio, sous-titre en miroir) : elles ne suivent plus leur source.
         self._own_sync_entry_ids: set[str] = set()
+        # Sous-titres image passés en décalage conteneur forcé par la politique d'une mesure sous-titre.
+        self._policy_offset_ids: set[str] = set()
         # Piste recalée dans le Synchro Studio face à une autre piste de son fichier (synchro propre) :
         # piste → lien ; elle suit la position de sa référence (`_follow_track_links`).
         self._track_sync_links: dict[str, SyncLink] = {}
@@ -334,6 +338,9 @@ class RemuxPanel(QWidget):
         )
         self._subtitle_sync_done.connect(
             self._on_subtitle_sync_done, Qt.ConnectionType.QueuedConnection
+        )
+        self._subtitle_sync_review.connect(
+            self._on_subtitle_sync_review, Qt.ConnectionType.QueuedConnection
         )
         self._subtitle_sync_error.connect(
             self._on_subtitle_sync_error, Qt.ConnectionType.QueuedConnection
@@ -1361,6 +1368,7 @@ class RemuxPanel(QWidget):
         self._sync_links.clear()
         self._auto_sync_entry_ids.clear()
         self._own_sync_entry_ids.clear()
+        self._policy_offset_ids.clear()
         self._track_sync_links.clear()
         self._last_reference_ids.clear()
         self._source_reference_ids.clear()
@@ -2141,6 +2149,8 @@ class RemuxPanel(QWidget):
         source_index = self._source_index_for_file_id(file_id)
         previous = self._chapter_sync_calibration_for_index(source_index)
         stored = None if negligible else effective_calibration(calibration)
+        # Positions des sous-titres image d'une source mesurée sur un sous-titre, lues avant tout changement.
+        kept = self._bitmap_positions(file_id) if stored is not None else {}
         if source_index is not None:
             if stored is not None:
                 self._workflow_options.setdefault("sync_calibrations", {})[str(source_index)] = stored.to_dict()
@@ -2149,7 +2159,49 @@ class RemuxPanel(QWidget):
         offset = 0 if negligible else round(calibration.segments[0].shift_ms)
         updated = self._apply_source_sync_offset(file_id, offset, previous_calibration=previous)
         self._sync_entry_calibrations()
+        self._apply_bitmap_policy(file_id, kept, constant=stored is None)
         return updated
+
+    def _subtitle_policy_bitmaps(self, file_id: str) -> list[TrackEntry]:
+        """Sous-titres image qui suivent une source synchronisée par une mesure faite sur un sous-titre."""
+        from core.workflows.sync_ownership import subtitle_sync_eligible
+
+        link = self._sync_links.get(file_id)
+        if link is None or link.measured_kind != "subtitle":
+            return []
+        return [track for track in self._track_table.current_tracks()
+                if track.file_id == file_id and track.is_subtitle and not subtitle_sync_eligible(track)
+                and self._track_inherits_source_sync(track)]
+
+    def _bitmap_positions(self, file_id: str) -> dict[str, SyncCalibration]:
+        return {track.entry_id: self._track_calibration(track) for track in self._subtitle_policy_bitmaps(file_id)}
+
+    def _apply_bitmap_policy(self, file_id: str, kept: dict[str, SyncCalibration], *, constant: bool) -> None:
+        """Politique d'une mesure sous-titre (réappliquée à chaque recomposition du lien) : synchro de source constante
+        → sous-titres image en décalage conteneur forcé ; à coupes ou cadence → position conservée (synchro propre
+        ``protected``) et avertissement. Lien d'une autre nature : décalage forcé posé par cette politique retiré."""
+        from core.workflows.sync_ownership import (
+            PROTECTED_WARNING, SYNC_OWN_PROTECTED, SYNC_REWRITE_MODE_OFFSET, own_track_payload,
+        )
+
+        bitmaps = self._subtitle_policy_bitmaps(file_id)
+        if not bitmaps:
+            for track in self._track_table.current_tracks():
+                if track.file_id == file_id and track.entry_id in self._policy_offset_ids:
+                    self._policy_offset_ids.discard(track.entry_id)
+                    track.sync_rewrite_mode = ""
+            return
+        for track in bitmaps:
+            if constant:
+                if track.sync_rewrite_mode != SYNC_REWRITE_MODE_OFFSET:
+                    track.sync_rewrite_mode = SYNC_REWRITE_MODE_OFFSET
+                    self._policy_offset_ids.add(track.entry_id)
+                continue
+            position = kept.get(track.entry_id) or SyncCalibration.linear(int(track.time_shift_ms or 0))
+            own_track_payload(track, position, SYNC_OWN_PROTECTED)
+            self._own_sync_entry_ids.add(track.entry_id)
+            self.log_message.emit("WARN", translate_text(
+                PROTECTED_WARNING, track=track.mkv_tid, source=self._source_label(file_id)))
 
     def _apply_track_only_sync(self, entry: TrackEntry, reference: TrackEntry | None,
                                measured: SyncCalibration, origin: str, *, manual: bool = False) -> bool:
@@ -2520,7 +2572,7 @@ class RemuxPanel(QWidget):
         return recomputed
 
     def _link_measured_sync(self, target_file_id: str, reference: TrackEntry | None,
-                            measured: SyncCalibration) -> tuple[SyncCalibration, str]:
+                            measured: SyncCalibration, measured_kind: str = "audio") -> tuple[SyncCalibration, str]:
         """Synchro de la cible sur la sortie, d'après une mesure faite face à l'audio d'origine de `reference`.
 
         Référence synchronisée par ailleurs (autre source, décalage saisi) : la cible suit sa
@@ -2545,7 +2597,7 @@ class RemuxPanel(QWidget):
                 "sa synchro est retirée, la nouvelle mesure prime.",
                 reference=self._source_label(released), target=self._source_label(target_file_id),
             ))
-        link = SyncLink(reference.file_id, reference.entry_id, measured)
+        link = SyncLink(reference.file_id, reference.entry_id, measured, measured_kind)
         self._sync_links[target_file_id] = link
         self._source_reference_ids[target_file_id] = reference.entry_id
         position = self._reference_calibration(link)
@@ -2949,6 +3001,7 @@ class RemuxPanel(QWidget):
         self._sync_links.clear()
         self._auto_sync_entry_ids.clear()
         self._own_sync_entry_ids.clear()
+        self._policy_offset_ids.clear()
         self._track_sync_links.clear()
         self._audio_sync_results.clear()
         self._chapter_sync_cancelled_source_ids.clear()
@@ -3199,7 +3252,8 @@ class RemuxPanel(QWidget):
             ))
         return reference_id
 
-    def _apply_measured_sync(self, entry_id: str, reference_entry_id: str, offset_ms: int, calibration: object):
+    def _apply_measured_sync(self, entry_id: str, reference_entry_id: str, offset_ms: int, calibration: object,
+                             measured_kind: str = "audio"):
         """Préambule commun des synchros mesurées (audio, sous-titres).
 
         Retourne (pistes par identifiant, piste cible, synchro de la cible sur la sortie,
@@ -3221,7 +3275,7 @@ class RemuxPanel(QWidget):
         measured = measured or SyncCalibration.linear(offset_ms)
         if target_entry is None:
             return tracks_by_id, None, measured, ""
-        result, released = self._link_measured_sync(target_entry.file_id, reference_entry, measured)
+        result, released = self._link_measured_sync(target_entry.file_id, reference_entry, measured, measured_kind)
         return tracks_by_id, target_entry, result, released
 
     def _on_audio_sync_done(
@@ -3390,7 +3444,14 @@ class RemuxPanel(QWidget):
                 "Synchro proposée : {offset} ms (piste #{target}, référence #{reference}).",
                 offset=offset, target=target.mkv_tid, reference=reference.mkv_tid,
             ))
-        if getattr(proposal, "kind", "gaps") == "samples":
+        if getattr(proposal, "kind", "gaps") == "junctions":
+            box.setInformativeText(translate_text(
+                "{count} jonction(s) sans position sûre (une réplique y serait coupée, retirée ou tombe dans un "
+                "silence ajouté) : {zones}. Appliquer directement, ou relire ces zones dans le Synchro Studio avant "
+                "de valider.",
+                count=len(ranges_ms), zones=format_sync_ranges(ranges_ms),
+            ))
+        elif getattr(proposal, "kind", "gaps") == "samples":
             measured, total = proposal.windows
             box.setInformativeText(translate_text(
                 "Analyse continue sans conclusion (autre langue ou mixages différents) : décalage tiré de "
@@ -3532,12 +3593,15 @@ class RemuxPanel(QWidget):
         ))
 
     def _review_sync_proposal(self, target: TrackEntry, reference: TrackEntry,
-                              calibration: SyncCalibration, ranges_ms: tuple[tuple[float, float], ...]) -> None:
+                              calibration: SyncCalibration, ranges_ms: tuple[tuple[float, float], ...], *,
+                              subtitle: bool = False) -> None:
         """Relecture d'une synchro proposée dans le Synchro Studio, au sein de l'opération de synchro.
 
-        Validée, elle est appliquée comme « Appliquer » (`_on_audio_sync_done` : même lien à la
-        référence, résultat enregistré) ; sinon la piste reste inchangée.
+        Validée, elle est appliquée comme « Appliquer » (`_on_audio_sync_done`, ou `_on_subtitle_sync_done` pour
+        une mesure de sous-titres : même lien à la référence, résultat enregistré) ; sinon la piste reste inchangée.
         """
+        finished = self.subtitle_sync_finished if subtitle else self.audio_sync_finished
+        apply = self._on_subtitle_sync_done if subtitle else self._on_audio_sync_done
         applied = False
         try:
             target_source = self._find_source(target.file_id)
@@ -3553,13 +3617,13 @@ class RemuxPanel(QWidget):
             self._note_cadence_choice(target.file_id, dialog, new_calibration)
             self._log_sync_reviewed(ranges_ms)
             applied = True
-            self._on_audio_sync_done(
+            apply(
                 target.entry_id, reference.entry_id, int(new_offset), float(new_calibration.confidence), new_calibration,
             )
         finally:
             if not applied:
                 self._log_sync_proposal_dropped(target)
-                self.audio_sync_finished.emit(False, {"entry_id": target.entry_id})
+                finished.emit(False, {"entry_id": target.entry_id})
 
     def _on_audio_sync_error(self, _entry_id: str, detail: str) -> None:
         try:
@@ -3623,29 +3687,54 @@ class RemuxPanel(QWidget):
         ref_tid = int(reference_entry.mkv_tid)
         tgt_path = target_source.path
         ref_path = reference_source.path
+        from core.subtitles.match import CadenceOptions
+        from core.workflows.subtitle_sync_scan import SubtitleTrackInfo
+
+        # Conversion d'après les vidéos : candidate, imposée si la conversion automatique est active (sauf refus
+        # mémorisé pour la source).
+        video = self._source_cadence(reference_entry, entry) if is_ref_sub else None
+        declined = entry.file_id in self._cadence_declined_source_ids
+        auto = bool(getattr(self._config, "sync_cadence_auto_apply", True)) and not declined
+        cadence = (CadenceOptions(refused=True) if declined and video is not None
+                   else CadenceOptions(video=video, video_auto=auto and video is not None))
+        cadence_method = str(getattr(self._config, "sync_cadence_audio_method", "auto") or "auto")
+        reference_info = (SubtitleTrackInfo.of(reference_entry, element_count=self._subtitle_element_count(
+            reference_source, reference_entry)) if is_ref_sub else None)
+        target_info = SubtitleTrackInfo.of(entry, element_count=self._subtitle_element_count(target_source, entry))
 
         def _task() -> None:
             try:
-                from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+                from core.workflows.subtitle_sync_scan import (
+                    SubtitleSyncReviewRequired, SubtitleSyncScanner, with_cadence_method,
+                )
                 scanner = SubtitleSyncScanner(
                     ffmpeg=self._config.tool_ffmpeg,
                     ffprobe=self._config.tool_ffprobe,
                     cancel_event=self._scan_cancel,
                 )
-                cal = scanner.scan(
-                    reference_source=ref_path,
-                    reference_stream_index=ref_tid,
-                    target_source=tgt_path,
-                    target_stream_index=target_tid,
-                    is_ref_sub=is_ref_sub,
-                    detect_cuts=True,
-                    log=lambda msg: self.log_message.emit("INFO", f"Analyse sous-titres : {msg}"),
-                )
+                try:
+                    measurement = scanner.measure(
+                        ref_path, ref_tid, tgt_path, target_tid,
+                        reference=reference_info, target=target_info, is_ref_sub=is_ref_sub, detect_cuts=True,
+                        cadence=cadence if is_ref_sub else None, accept_review=False, cache=self._cue_cache,
+                        log=lambda msg: self.log_message.emit("INFO", f"Analyse sous-titres : {msg}"),
+                    )
+                except SubtitleSyncReviewRequired as exc:
+                    # Jonction sans position sûre : proposée à l'utilisateur (« Synchro à valider »).
+                    self._subtitle_sync_review.emit(
+                        target_entry_id, reference_entry_id, with_cadence_method(exc.calibration, cadence_method),
+                        exc.output_ranges_ms(), exc,
+                    )
+                    return
+                for warning in measurement.warnings:
+                    self.log_message.emit("WARN", translate_text("Analyse sous-titres : {warning}",
+                                                                 warning=translate_text(warning)))
+                cal = with_cadence_method(measurement.calibration, cadence_method)
                 self._subtitle_sync_done.emit(
                     target_entry_id,
                     reference_entry_id,
                     round(cal.segments[0].shift_ms),
-                    cal.confidence or 1.0,
+                    float(measurement.confidence),
                     cal,
                 )
             except Exception as exc:
@@ -3676,7 +3765,7 @@ class RemuxPanel(QWidget):
                                             translate_text("Synchronisation des sous-titres"))
                 return
             _tracks_by_id, target_entry, cal_obj, released = self._apply_measured_sync(
-                entry_id, reference_entry_id, offset_ms, calibration,
+                entry_id, reference_entry_id, offset_ms, calibration, measured_kind="subtitle",
             )
             target_file_id = target_entry.file_id if target_entry is not None else ""
             offset_ms = round(cal_obj.segments[0].shift_ms)
@@ -3716,6 +3805,44 @@ class RemuxPanel(QWidget):
                 self._emit_signals()
         finally:
             self.subtitle_sync_finished.emit(True, {"entry_id": entry_id})
+
+    def _on_subtitle_sync_review(self, entry_id: str, reference_entry_id: str,
+                                 calibration: SyncCalibration, ranges_ms, proposal=None) -> None:
+        """Mesure de sous-titres dont des jonctions n'ont pas de position sûre : proposée à l'utilisateur, appliquée
+        par le parcours des sous-titres (piste propre : reste propre ; miroir : synchro de la source, sous-titres
+        image selon la politique d'une mesure sous-titre)."""
+        resolved_reference = self._discard_orphan_measure(entry_id, reference_entry_id)
+        if resolved_reference is None:
+            self.subtitle_sync_finished.emit(False, {"entry_id": entry_id})
+            return
+        reference_entry_id = resolved_reference
+        ranges_ms = tuple(ranges_ms)
+        zones = format_sync_ranges(ranges_ms)
+        tracks_by_id = {track.entry_id: track for track in self._track_table.current_tracks()}
+        target = tracks_by_id.get(entry_id)
+        reference = tracks_by_id.get(reference_entry_id)
+        self.log_message.emit("WARN", translate_text(
+            "Synchro de sous-titres à valider : {count} jonction(s) sans position sûre ({zones}).",
+            count=len(ranges_ms), zones=zones,
+        ))
+        if target is None or reference is None:
+            self.subtitle_sync_finished.emit(False, {"entry_id": entry_id})
+            return
+        choice = self._confirm_coherent_sync(target, reference, calibration, ranges_ms, proposal)
+        if choice == "apply":
+            self.log_message.emit("INFO", translate_text(
+                "Synchro validée par l'utilisateur, sans relecture des zones ({zones}).", zones=zones,
+            ))
+            self._on_subtitle_sync_done(
+                entry_id, reference_entry_id, round(calibration.segments[0].shift_ms),
+                float(calibration.confidence), calibration,
+            )
+            return
+        if choice == "review":
+            self._review_sync_proposal(target, reference, calibration, ranges_ms, subtitle=True)
+            return
+        self._log_sync_proposal_dropped(target)
+        self.subtitle_sync_finished.emit(False, {"entry_id": entry_id})
 
     def _on_subtitle_sync_error(self, _entry_id: str, detail: str) -> None:
         try:

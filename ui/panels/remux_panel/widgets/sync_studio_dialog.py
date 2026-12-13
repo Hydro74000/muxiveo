@@ -1739,11 +1739,19 @@ class SyncStudioDialog(QDialog):
         # Marqueur propre à cet alignement (le gestionnaire du résultat sert aussi la synchro audio).
         self._sub_sync_launch = (cadence,)
         self._auto_sync_launch = self._cadence_settings()
-        scale = cadence.time_stretch_ratio if cadence is not None else 1.0
+        # Rapports évalués par l'appariement : conversion cochée = imposée, proposée décochée = refusée, sinon
+        # conversions usuelles (rapport retenu s'il l'emporte nettement).
+        from core.subtitles.match import CadenceOptions
+
+        options = (CadenceOptions(explicit=cadence) if cadence is not None
+                   else CadenceOptions(refused=True) if self.cadence_declined else CadenceOptions())
+        method_default = self._cadence_method_default
+        reference_info = self._subtitle_info(self.reference_entry, "ref")
+        target_info = self._subtitle_info(self.target_entry, "tgt")
 
         def _worker() -> None:
             try:
-                from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+                from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, with_cadence_method
                 for source in (self.reference_source_path or self.target_source_path, self.target_source_path):
                     analysis_title(source)
                     require_bluray_opens(self.ffprobe_bin, source, cancel_event=self._cancel_event)
@@ -1751,22 +1759,33 @@ class SyncStudioDialog(QDialog):
                 is_ref_sub = self.reference_entry is not None and self.reference_entry.is_subtitle
                 ref_src = self.reference_source_path or self.target_source_path
                 ref_idx = self.reference_stream_index if self.reference_stream_index is not None else 0
-                cal = scanner.scan(
-                    reference_source=ref_src,
-                    reference_stream_index=ref_idx,
-                    target_source=self.target_source_path,
-                    target_stream_index=self.target_stream_index,
-                    is_ref_sub=is_ref_sub,
-                    detect_cuts=True,
-                    target_time_scale=scale,
+                measurement = scanner.measure(
+                    ref_src, ref_idx, self.target_source_path, self.target_stream_index,
+                    reference=reference_info if is_ref_sub else None, target=target_info,
+                    is_ref_sub=is_ref_sub, detect_cuts=True, cadence=options if is_ref_sub else None,
+                    cache=self._cue_cache,
                 )
+                cal = measurement.calibration
+                if cadence is None:
+                    cal = with_cadence_method(cal, method_default)  # rapport retenu par l'appariement
                 if not self._closing:
-                    self._auto_sub_sync_ready.emit(cal)
+                    if measurement.review_junctions:
+                        self._auto_sync_review.emit(cal, measurement.review_ranges_ms())
+                    else:
+                        self._auto_sub_sync_ready.emit(cal)
             except Exception as exc:
                 if not self._closing:
                     self._auto_sub_sync_failed.emit(str(exc))
 
         self._executor.submit(_worker)
+
+    def _subtitle_info(self, entry, role: str):
+        """Codec, langue et nombre d'éléments d'une piste de sous-titres (``None`` hors sous-titres)."""
+        from core.workflows.subtitle_sync_scan import SubtitleTrackInfo
+
+        if entry is None or not entry.is_subtitle:
+            return None
+        return SubtitleTrackInfo.of(entry, element_count=self._cue_counts.get(role))
 
     def _on_auto_sub_sync_ready(self, cal: SyncCalibration) -> bool:
         """Résultat d'une synchro automatique appliqué ; faux s'il est écarté."""

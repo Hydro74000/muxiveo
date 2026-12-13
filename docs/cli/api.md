@@ -341,6 +341,26 @@ secrets (`metadata.tmdb_api_key`, `metadata.tmdb_bearer_token`) sont masqués pa
 d'un client local de confiance** (réseau, utilisateurs multiples) exige d'isoler le worker par l'OS :
 utilisateur dédié, conteneur, dossiers montés — rôle d'une extension, avec authentification et TLS.
 
+## Synchro des sous-titres (`sync.scan`)
+
+Sous-titre ↔ sous-titre (texte) : **appariement réplique par réplique** (texte, ou indices neutres entre langues
+différentes), rapport de cadence évalué d'abord (conversion des vidéos prioritaire si `cadence_auto`), coupes et
+silences placés là où aucune réplique n'est coupée ; corrélation historique en repli. Référence audio : corrélation
+acoustique, inchangée. Mêmes règles que le Synchro Studio, le clic droit du panneau Conteneur, les jobs
+(`sources[i].sync`, `--auto-sync-all` : paire audio ↔ audio d'abord, puis sous-titre ↔ sous-titre, puis audio →
+sous-titre) et Hybrid.
+
+- `stream_ref` / `stream_target` omis (≠ explicites) : `0:a:0` pour les types `audio` et `auto` ; type
+  `subtitle` : cible = premier sous-titre texte, référence = sous-titre texte de la langue de la cible, sinon
+  premier sous-titre texte, sinon premier audio. Un sous-titre image désigné explicitement est refusé
+  (`validation`).
+- Résultat : `calibration` et, pour une mesure sous-titre ↔ sous-titre, `subtitle_match` (méthode `text` |
+  `layout` | `correlation`, couples, écart médian, `review_zones`, confiance mesurée, provenance de la cadence) ;
+  champ **omis** (jamais `null`) sinon. Le CLI écrit toujours la seule calibration sur stdout et dans
+  `--output-json` ; l'enveloppe du mode `events` porte le résultat complet.
+- Jonction sans position sûre : avertissement `sync_unverified` (`kind: junctions`, `zones`), calibration
+  appliquée ; `reject_coherent_sync` la refuse (`workflow_failed`).
+
 ## Versions et compatibilité
 
 `api_version` (catalogue), `event_version` (événements) et `protocol` (`serve`) : un ajout compatible

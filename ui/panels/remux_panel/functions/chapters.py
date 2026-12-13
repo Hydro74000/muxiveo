@@ -35,6 +35,7 @@ def reset_empty_state(panel: "RemuxPanel") -> None:
     panel._sync_links.clear()
     panel._auto_sync_entry_ids.clear()
     panel._own_sync_entry_ids.clear()
+    panel._policy_offset_ids.clear()
     panel._track_sync_links.clear()
     panel._last_reference_ids.clear()
     panel._source_reference_ids.clear()

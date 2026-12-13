@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._subtitle_measure import measured as fake_measure
+
 from core.jobs.contract import validate_job_contract
 from core.jobs.errors import JobError
 from core.jobs.remux_config import apply_donor_calibration, apply_measured_sync
@@ -478,9 +480,9 @@ def test_hybrid_pair_with_profile_measures_once_after_filtering(tmp_path, monkey
         return RemuxConfig(sources, tmp_path / "o.mkv", [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)]), None
 
     measured: list = []
-    monkeypatch.setattr("core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
-                        lambda self, ref, ref_id, target, target_id, **k: measured.append(target_id)
-                        or SyncCalibration.linear(700))
+    monkeypatch.setattr("core.workflows.subtitle_sync_scan.SubtitleSyncScanner.measure",
+                        fake_measure(lambda ref, ref_id, donor, target_id, **k: measured.append(target_id)
+                                     or SyncCalibration.linear(700)))
     steps = HybridSteps(build=None, load_profile=lambda *_a: {"auto_sync": True, "sync": True, "rules": []},  # type: ignore[arg-type]
                         build_profile=build_profile, audio_scanner=None, run=None, preview=None)  # type: ignore[arg-type]
     options = HybridOptions(tmp_path, CommonOptions(auto_sync=True, sync_mode="container"), profile="p")
@@ -555,8 +557,8 @@ def test_hybrid_pair_without_profile_builds_without_measuring(tmp_path, monkeypa
         sources = [SourceInput(tmp_path / "m.mkv", 0, master), SourceInput(tmp_path / "d.mkv", 1, donor)]
         return RemuxConfig(sources, tmp_path / "o.mkv", [])
 
-    monkeypatch.setattr("core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
-                        lambda self, *a, **k: SyncCalibration.linear(700))
+    monkeypatch.setattr("core.workflows.subtitle_sync_scan.SubtitleSyncScanner.measure",
+                        fake_measure(SyncCalibration.linear(700)))
     steps = HybridSteps(build=build, load_profile=None, build_profile=None, audio_scanner=None,  # type: ignore[arg-type]
                         run=None, preview=None)  # type: ignore[arg-type]
     options = HybridOptions(tmp_path, CommonOptions(auto_sync=True, auto_sync_all=True, sync_mode="container"))
@@ -843,8 +845,8 @@ def test_hybrid_pair_composes_with_the_reference_position(tmp_path, monkeypatch)
         sources = [SourceInput(tmp_path / "m.mkv", 0, master), SourceInput(tmp_path / "d.mkv", 1, donor)]
         return RemuxConfig(sources, tmp_path / "o.mkv", [])
 
-    monkeypatch.setattr("core.workflows.subtitle_sync_scan.SubtitleSyncScanner.scan",
-                        lambda self, *a, **k: SyncCalibration.linear(700))
+    monkeypatch.setattr("core.workflows.subtitle_sync_scan.SubtitleSyncScanner.measure",
+                        fake_measure(SyncCalibration.linear(700)))
     steps = HybridSteps(build=build, load_profile=None, build_profile=None, audio_scanner=None,  # type: ignore[arg-type]
                         run=None, preview=None)  # type: ignore[arg-type]
     options = HybridOptions(tmp_path, CommonOptions(auto_sync=True, sync_mode="container"))

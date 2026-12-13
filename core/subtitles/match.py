@@ -256,13 +256,23 @@ class SubtitleSyncMeasurement:
     #: ``none``, ``explicit``, ``video`` ou ``inferred``.
     cadence_provenance: str
     confidence: float
-    #: ``text``, ``layout`` ou ``correlation`` (repli).
+    #: ``text``, ``layout``, ``correlation`` (repli) ou ``acoustic`` (référence audio, cible sous-titre).
     method: str
     correlation_confidence: float | None = None
     warnings: tuple[str, ...] = ()
 
     def review_ranges_ms(self) -> tuple[tuple[float, float], ...]:
         return tuple(junction.output_range_ms() for junction in self.review_junctions)
+
+    @classmethod
+    def unpaired(cls, calibration: SyncCalibration, *, method: str, confidence: float,
+                 warnings: tuple[str, ...] = ()) -> SubtitleSyncMeasurement:
+        """Mesure sans couple (branche acoustique, résultat historique) : calibration et confiance seules."""
+        return cls(calibration=calibration, pairs=(), unmatched_reference=(), unmatched_target=(),
+                   review_junctions=(), cadence=calibration.cadence_mismatch,
+                   cadence_provenance="none" if calibration.cadence_mismatch is None else "explicit",
+                   confidence=float(confidence), method=method, correlation_confidence=float(confidence),
+                   warnings=warnings)
 
 
 @dataclass(frozen=True)

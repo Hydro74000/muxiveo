@@ -284,8 +284,10 @@ def _restored_sync_links(panel, config, payload) -> dict[str, SyncLink]:
             track = _session_track(tracks_by_key, item.get("reference_track"))
         except (KeyError, TypeError, ValueError):
             continue
+        kind = item.get("measured_kind")
         links[panel._source_files[target].id] = SyncLink(
             panel._source_files[reference].id, track.entry_id if track is not None else "", relative,
+            kind if kind in ("audio", "subtitle") else "audio",
         )
     return links
 
@@ -394,6 +396,8 @@ def _session_job(panel, *, identity_selectors=True):
                     None,
                 ),
                 "calibration": link.relative.to_dict(),
+                # Nature de la mesure (absente des sessions antérieures : audio).
+                "measured_kind": link.measured_kind,
             }
             for file_id, link in panel._sync_links.items()
             if file_id in source_index and link.reference_file_id in source_index
@@ -638,6 +642,7 @@ def restore(panel, config, infos, session=None):
     }
     panel._sync_links = _restored_sync_links(panel, config, session.get("sync_links"))
     panel._own_sync_entry_ids = set()
+    panel._policy_offset_ids = set()
     panel._adopt_own_sync_calibrations(ordered)
     panel._track_sync_links = _restored_track_sync_links(panel, config, session.get("track_sync_links"))
     panel._own_sync_entry_ids.update(

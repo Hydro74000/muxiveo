@@ -512,8 +512,8 @@ def test_linear_metadata_walk_checks_cancellation_at_each_cluster(tmp_path) -> N
     assert len(seen) == 10
 
 
-def test_scan_feeds_both_branches_with_the_historic_reader(monkeypatch) -> None:
-    from core.workflows import audio_sync_scan
+def test_historic_scan_feeds_both_branches_with_the_historic_reader(monkeypatch) -> None:
+    from core.workflows import audio_sync_scan, subtitle_sync_scan
     from core.workflows.subtitle_sync_scan import SubtitleCue, SubtitleSyncScanner
 
     scanner = SubtitleSyncScanner()
@@ -521,7 +521,7 @@ def test_scan_feeds_both_branches_with_the_historic_reader(monkeypatch) -> None:
     cues = [SubtitleCue(1000.0 + i * 4000.0, 2500.0 + i * 4000.0, f"r{i}") for i in range(40)]
     monkeypatch.setattr(scanner, "historic_cues", lambda path, index=None: used.append("historic") or cues)
     monkeypatch.setattr(scanner, "extract_cues", lambda *_a, **_k: pytest.fail("lecteur natif dans scan"))
-    assert scanner.scan(Path("r.mkv"), 0, Path("t.mkv"), 0, detect_cuts=False).segments[0].shift_ms == 0
+    assert scanner.historic_scan(Path("r.mkv"), 0, Path("t.mkv"), 0, detect_cuts=False).segments[0].shift_ms == 0
     assert used == ["historic", "historic"]
     # Branche acoustique (référence audio) : même lecteur historique pour la cible, résultat de la corrélation.
     monkeypatch.setattr(audio_sync_scan.AudioSyncScanner, "duration", lambda _self, _track: 60.0)
@@ -530,8 +530,16 @@ def test_scan_feeds_both_branches_with_the_historic_reader(monkeypatch) -> None:
     monkeypatch.setattr(scanner, "correlate_audio_and_cues",
                         lambda samples, target, **_kw: seen.append(target) or (120.0, 0.9))
     used.clear()
-    assert scanner.scan(Path("a.mkv"), 1, Path("t.mkv"), 0, is_ref_sub=False).segments[0].shift_ms == 120
+    assert scanner.historic_scan(Path("a.mkv"), 1, Path("t.mkv"), 0, is_ref_sub=False).segments[0].shift_ms == 120
     assert used == ["historic"] and seen == [cues]
+    # Mesure (acoustique) : même lecteur historique pour la cible, résultat inchangé.
+    used.clear()
+    seen.clear()
+    monkeypatch.setattr(subtitle_sync_scan, "read_subtitle_cues",
+                        lambda *_a, **_k: pytest.fail("lecteur natif (acoustique)"))
+    measurement = scanner.measure(Path("a.mkv"), 1, Path("t.mkv"), 0, is_ref_sub=False)
+    assert measurement.method == "acoustic" and measurement.calibration.segments[0].shift_ms == 120
+    assert used == ["historic"] and seen == [cues] and measurement.confidence == pytest.approx(0.9)
 
 
 def test_optional_selector_suffix_is_resolved_and_kept_for_ffmpeg(tmp_path, probe, monkeypatch) -> None:

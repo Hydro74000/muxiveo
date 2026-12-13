@@ -46,7 +46,7 @@ Opérations publiées : toutes les commandes existantes du CLI, plus l'encodage 
 | Tout extraire d'une source | `extract --all` | `media.extract` (`all`) | ✅ CLI seul |
 | Inspecter le HDR d'une piste | `inspect --hdr` | `hdr.inspect` | ✅ |
 | Synchronisation automatique / approfondie d'une source | `--auto-sync` (source 1), `--auto-sync-all`, `sources[i].sync.mode quick\|deep` | `media.run` | ✅ |
-| Synchroniser une piste de sous-titres | `sync-scan --type subtitle` | `sync.scan` | ✅ |
+| Synchroniser une piste de sous-titres (clic droit, Synchro Studio : appariement réplique par réplique) | `sync-scan --type subtitle` (sélecteurs omis : sous-titres texte éligibles ; `subtitle_match` en mode `events`) | `sync.scan` | ✅ |
 | Références de synchro en chaîne (source synchronisée sur une autre source) | job JSON `sources[i].sync` (boucle refusée) | `media.run` | ✅ |
 | Synchro propre à une piste, décalage manuel | job JSON (`tracks[].sync`, `time_shift_ms`) | `media.run` | ✅ |
 | Synchro Studio : coupes, silences, jonctions, décalage depuis un segment | `calibration edit` (+ `show`, `compose`, `invert`) | `calibration.*` | ✅ |

@@ -40,7 +40,6 @@ def cmd_sync_scan(args, config, logger):
     """``sync-scan`` : opération ``sync.scan`` ; analyseur et détection de flux remplaçables (``scanner``…)."""
     payload = {
         "ref": args.ref, "target": args.target,
-        "stream_ref": str(args.stream_ref), "stream_target": str(args.stream_target),
         "type": getattr(args, "type", "auto") or "auto",
         "detect_cuts": bool(args.detect_cuts), "drift_threshold_ms": args.drift_threshold_ms,
         "reject_coherent_sync": bool(getattr(args, "reject_coherent_sync", False)),
@@ -48,6 +47,10 @@ def cmd_sync_scan(args, config, logger):
         "cadence_auto": getattr(args, "cadence_auto", None),
         "cadence_method": getattr(args, "cadence_method", None) or None,
     }
+    # Sélecteur absent ≠ explicite : omis, le service choisit selon le type.
+    for key in ("stream_ref", "stream_target"):
+        if getattr(args, key, None) is not None:
+            payload[key] = str(getattr(args, key))
     if args.output_json:
         payload["output_json"] = args.output_json
     ports = {

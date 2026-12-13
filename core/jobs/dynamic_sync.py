@@ -7,7 +7,7 @@ from typing import Any
 
 from core.jobs.source_sync import measure_pair
 from core.workflows.audio_sync_scan import AudioSyncScanner
-from core.workflows.sync_ownership import MeasuredSync, first_eligible_subtitle
+from core.workflows.sync_ownership import MeasuredSync, first_eligible_subtitle, subtitle_sync_eligible
 
 
 def perform_dynamic_sync(
@@ -47,9 +47,12 @@ def perform_dynamic_sync(
         return (MeasuredSync(calibration, "audio", sync_audio, reference_track=ref_audio)
                 if calibration is not None else None)
 
-    # 2. Sous-titre donneur si pas d'audio
+    # 2. Sous-titre donneur si pas d'audio : référence sous-titre éligible (même langue d'abord), sinon audio
+    #    (mesure acoustique).
     if target_sub:
-        reference_track = ref_sub if ref_sub is not None else ref_audio
+        same_language = next((track for track in ref_source.tracks if subtitle_sync_eligible(track)
+                              and target_sub.language and track.language == target_sub.language), None)
+        reference_track = same_language or (ref_sub if ref_sub is not None else ref_audio)
         if reference_track is not None:
             calibration = measure_pair(ref_source, reference_track, donor_source, target_sub, kind="subtitle",
                                        mode="auto", config=config, options=options, logger=logger,

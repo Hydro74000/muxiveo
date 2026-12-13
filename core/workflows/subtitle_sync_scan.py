@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 import re
 import subprocess
+from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -12,6 +14,7 @@ import numpy as np
 from core.bluray import analysis_input_args
 from core.subprocess_utils import run_interruptible, subprocess_windows_no_window_kwargs
 from core.subtitles.cues import (  # noqa: F401  (réexportés : API historique de ce module)
+    IMAGE_CODECS,
     IMAGE_SUBTITLES_UNSUPPORTED,
     SubtitleCue,
     SubtitleCueTrack,
@@ -22,7 +25,139 @@ from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 if TYPE_CHECKING:
+    from core.subtitles.match import CadenceOptions, SubtitleSyncMeasurement
     from core.workflows.preparation_cache import PreparationCache
+
+
+@dataclass(frozen=True)
+class SubtitleTrackInfo:
+    """Informations de l'inspection d'une piste de sous-titres, passées par l'appelant (aucune sonde de plus) :
+    codec, langue (ISO 639-2), nombre d'éléments des statistiques (seul garant des Cues)."""
+
+    codec: str | None = None
+    language: str | None = None
+    element_count: int | None = None
+
+
+    @classmethod
+    def of(cls, track: object, *, element_count: int | None = None) -> SubtitleTrackInfo:
+        """Informations d'une piste (``TrackEntry``) : codec d'origine, langue (éditée, sinon lue dans le fichier)."""
+        languages = (getattr(track, "language", None), getattr(track, "physical_language", None))
+        return cls(codec=None, language=_known_language(*languages), element_count=element_count)
+
+
+def video_cadence_options(reference_fps: str | float | Fraction | None, target_fps: str | float | Fraction | None, *,
+                          auto: bool = True) -> CadenceOptions:
+    """Rapports à évaluer d'après les vidéos des deux sources : conversion des vidéos (si leurs cadences diffèrent),
+    prioritaire si la conversion automatique est active (``auto``), sinon simple candidat."""
+    from core.subtitles.match import CadenceOptions
+    from core.workflows.cadence import detect_cadence_from_metadata
+
+    video = detect_cadence_from_metadata(reference_fps, target_fps) if reference_fps and target_fps else None
+    return CadenceOptions(video=video, video_auto=bool(auto and video is not None))
+
+
+def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | None,
+                         stream_target: str | None, *, cancel_event=None) -> tuple[str, str, str]:
+    """Flux d'une mesure de sous-titres dont un sélecteur est omis : ``(référence, cible, nature de la référence)``.
+
+    Cible omise : premier sous-titre **éligible** (texte). Référence omise : premier sous-titre éligible de la langue
+    de la cible, sinon premier éligible, sinon premier audio (mesure acoustique). Sélecteur donné : conservé tel quel
+    (nature de la référence lue par le spécificateur ou la sonde)."""
+    from core.subtitles.cues import (
+        TEXT_FILE_SUFFIXES, probe_subtitle_payload, resolve_subtitle_stream, select_subtitle_streams,
+    )
+    from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
+
+    def streams(path: Path) -> list[dict]:
+        if Path(path).suffix.lower() in TEXT_FILE_SUFFIXES:
+            return [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip", "tags": {}}]
+        try:
+            payload = probe_subtitle_payload(Path(path), ffprobe, cancel_event)
+        except SubtitleSyncError:
+            raise
+        except Exception as exc:  # sonde impossible : aucun choix d'office
+            raise SubtitleSyncError(f"Flux de {Path(path).name} illisibles : {exc}") from exc
+        items = payload.get("streams")
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    def language(item: dict) -> str:
+        tags = item.get("tags")
+        return str(tags.get("language") or "und").lower() if isinstance(tags, dict) else "und"
+
+    def eligible(item: dict) -> bool:
+        return (item.get("codec_type") == "subtitle"
+                and normalized_rewrite_codec(str(item.get("codec_name") or "")) in REWRITE_SUBTITLE_CODECS)
+
+    target_language = "und"
+    if stream_target is None:
+        found = next((item for item in streams(target) if eligible(item)), None)
+        if found is None:
+            raise SubtitleSyncError(f"Aucune piste de sous-titres texte dans {Path(target).name}.")
+        stream_target = f"0:{found['index']}"
+        target_language = language(found)
+    elif stream_ref is None:
+        items = streams(target)
+        index = resolve_subtitle_stream({"streams": items}, stream_target)
+        if index is None and Path(target).suffix.lower() not in TEXT_FILE_SUFFIXES:
+            # Spécificateur FFmpeg (``0:s:m:language:eng``…) : flux désigné par la sonde, sinon langue inconnue.
+            try:
+                found_indexes = select_subtitle_streams(Path(target), str(stream_target), ffprobe, cancel_event)
+            except SubtitleSyncError:
+                raise
+            except Exception:
+                found_indexes = []
+            index = found_indexes[0] if found_indexes else None
+        chosen = next((item for item in items if str(item.get("index")) == str(index)), None)
+        target_language = language(chosen) if chosen is not None else "und"
+    if stream_ref is not None:
+        return stream_ref, stream_target, ""
+    items = streams(reference)
+    subtitles = [item for item in items if eligible(item)]
+    found = (next((item for item in subtitles if target_language != "und" and language(item) == target_language), None)
+             or next(iter(subtitles), None))
+    if found is not None:
+        return f"0:{found['index']}", stream_target, "subtitle"
+    audio = next((item for item in items if item.get("codec_type") == "audio"), None)
+    if audio is None:
+        raise SubtitleSyncError(f"Aucune piste de référence (sous-titres texte ou audio) dans {Path(reference).name}.")
+    return f"0:{audio['index']}", stream_target, "audio"
+
+
+def with_cadence_method(calibration: SyncCalibration, method: str | None) -> SyncCalibration:
+    """Méthode audio demandée posée sur une calibration à cadence mesurée (« auto » : tranchée plus tard)."""
+    if calibration.cadence_mismatch is None or not method:
+        return calibration
+    return replace(calibration, cadence_audio_method=method, cadence_method_auto=method == "auto")
+
+
+def review_warning(measurement: SubtitleSyncMeasurement) -> tuple[str, dict]:
+    """Avertissement d'une mesure acceptée malgré des jonctions à relire (CLI, jobs, Hybrid) : message listant les
+    zones (axe de sortie) et champs structurés (code ``sync_unverified``, comme l'audio)."""
+    from core.workflows.audio_sync import format_sync_ranges
+
+    ranges = measurement.review_ranges_ms()
+    message = (f"Synchro de sous-titres : {len(ranges)} jonction(s) sans position sûre ({format_sync_ranges(ranges)}). "
+               "Acceptée, à vérifier dans le Synchro Studio.")
+    zones = [{"start_ms": round(float(start), 1), "end_ms": round(float(stop), 1)} for start, stop in ranges]
+    return message, {"code": "sync_unverified", "kind": "junctions", "zones": zones}
+
+
+class SubtitleSyncReviewRequired(SubtitleSyncError):
+    """Mesure de sous-titres dont des jonctions n'ont pas de position sûre, à valider par l'utilisateur
+    (refusée par un appelant qui ne la traite pas). ``calibration`` : synchro proposée ; zones à relire sur l'axe de
+    sortie (``output_ranges_ms``)."""
+
+    def __init__(self, measurement: SubtitleSyncMeasurement) -> None:
+        ranges = measurement.review_ranges_ms()
+        super().__init__(f"Synchro de sous-titres à relire : {len(ranges)} jonction(s) sans position sûre.")
+        self.measurement = measurement
+        self.calibration = measurement.calibration
+        self.kind = "junctions"
+        self._ranges = ranges
+
+    def output_ranges_ms(self) -> tuple[tuple[float, float], ...]:
+        return self._ranges
 
 
 class SubtitleSyncScanner:
@@ -272,7 +407,7 @@ class SubtitleSyncScanner:
         confidence = max(0.0, min(1.0, conf * 1.5))  # normalisation empirique pour audio/texte
         return offset_ms, confidence
 
-    def scan(
+    def historic_scan(
         self,
         reference_source: Path,
         reference_stream_index: int | str = 0,
@@ -284,7 +419,8 @@ class SubtitleSyncScanner:
         log: Callable[[str], None] | None = None,
         target_time_scale: float = 1.0,
     ) -> SyncCalibration:
-        """Effectue une analyse complète et retourne un SyncCalibration prêt à l'emploi.
+        """Ancien ``scan`` (corrélation d'activité, ou corrélation acoustique pour une référence audio), inchangé :
+        repli de l'appariement et oracle historique.
 
         `target_time_scale` : allongement des temps de la cible (conversion de cadence appliquée) ;
         répliques comparées sur les temps convertis, débuts de segments rendus dans le temps de la cible.
@@ -301,79 +437,229 @@ class SubtitleSyncScanner:
             _log(f"Extraction des sous-titres de référence ({reference_source.name} #{reference_stream_index})…")
             ref_cues = self.historic_cues(reference_source, reference_stream_index)
             _log(f"{len(ref_cues)} répliques extraites pour la référence.")
+            return self.correlation_calibration(ref_cues, tgt_cues, detect_cuts=detect_cuts, log=_log,
+                                                scale=scale)[0]
+        return self.acoustic_calibration(reference_source, reference_stream_index, tgt_cues, log=_log)[0]
 
-            # Analyse globale initiale
-            offset_ms, confidence = self.correlate_cues(ref_cues, tgt_cues)
-            _log(f"Alignement global : {offset_ms:+.1f} ms (confiance {confidence:.0%})")
+    @classmethod
+    def correlation_calibration(cls, ref_cues: list[SubtitleCue], tgt_cues: list[SubtitleCue], *,
+                                detect_cuts: bool = True, log: Callable[[str], None] | None = None,
+                                scale: float = 1.0) -> tuple[SyncCalibration, float]:
+        """Corrélation historique (globale puis fenêtres de 3 min) : calibration et confiance de la corrélation
+        globale. ``tgt_cues`` déjà mis à l'échelle de ``scale`` ; débuts de segments rendus dans le temps de la
+        cible."""
+        _log = log or (lambda _: None)
+        # Analyse globale initiale
+        offset_ms, confidence = cls.correlate_cues(ref_cues, tgt_cues)
+        _log(f"Alignement global : {offset_ms:+.1f} ms (confiance {confidence:.0%})")
 
-            if not detect_cuts:
-                return SyncCalibration.linear(round(offset_ms))
+        if not detect_cuts:
+            return SyncCalibration.linear(round(offset_ms)), confidence
 
-            # Recherche de coupures multi-segments
-            max_t = min(max(c.end_ms for c in ref_cues), max(c.end_ms for c in tgt_cues))
-            window_ms = 180000.0  # 3 minutes
-            step_ms = 120000.0    # pas de 2 minutes
-            samples: list[dict] = []
+        # Recherche de coupures multi-segments
+        max_t = min(max(c.end_ms for c in ref_cues), max(c.end_ms for c in tgt_cues))
+        window_ms = 180000.0  # 3 minutes
+        step_ms = 120000.0    # pas de 2 minutes
+        samples: list[dict] = []
 
-            cur_start = 0.0
-            while cur_start + window_ms <= max_t:
-                cur_end = cur_start + window_ms
-                sub_ref = [c for c in ref_cues if cur_start <= c.start_ms < cur_end]
-                sub_tgt = [c for c in tgt_cues if cur_start - 30000.0 <= c.start_ms < cur_end + 30000.0]
-                if len(sub_ref) >= 8 and len(sub_tgt) >= 8:
-                    try:
-                        off, conf = self.correlate_cues(sub_ref, sub_tgt, max_offset_ms=45000.0)
-                        if conf >= 0.25:
-                            samples.append({
-                                "start_ms": cur_start,
-                                "end_ms": cur_end,
-                                "shift_ms": round(off, 1),
-                                "confidence": conf,
-                            })
-                            _log(f"  Fenêtre {cur_start/1000:.0f}s-{cur_end/1000:.0f}s : {off:+.1f} ms ({conf:.0%})")
-                    except Exception:  # nosec B110
-                        pass
-                cur_start += step_ms
+        cur_start = 0.0
+        while cur_start + window_ms <= max_t:
+            cur_end = cur_start + window_ms
+            sub_ref = [c for c in ref_cues if cur_start <= c.start_ms < cur_end]
+            sub_tgt = [c for c in tgt_cues if cur_start - 30000.0 <= c.start_ms < cur_end + 30000.0]
+            if len(sub_ref) >= 8 and len(sub_tgt) >= 8:
+                try:
+                    off, conf = cls.correlate_cues(sub_ref, sub_tgt, max_offset_ms=45000.0)
+                    if conf >= 0.25:
+                        samples.append({
+                            "start_ms": cur_start,
+                            "end_ms": cur_end,
+                            "shift_ms": round(off, 1),
+                            "confidence": conf,
+                        })
+                        _log(f"  Fenêtre {cur_start/1000:.0f}s-{cur_end/1000:.0f}s : {off:+.1f} ms ({conf:.0%})")
+                except Exception:  # nosec B110
+                    pass
+            cur_start += step_ms
 
-            if len(samples) < 2:
-                return SyncCalibration.linear(round(offset_ms))
+        if len(samples) < 2:
+            return SyncCalibration.linear(round(offset_ms)), confidence
 
-            spread = max(s["shift_ms"] for s in samples) - min(s["shift_ms"] for s in samples)
-            if spread <= 40.0:
-                median_offset = float(np.median([s["shift_ms"] for s in samples]))
-                return SyncCalibration.linear(round(median_offset))
+        spread = max(s["shift_ms"] for s in samples) - min(s["shift_ms"] for s in samples)
+        if spread <= 40.0:
+            median_offset = float(np.median([s["shift_ms"] for s in samples]))
+            return SyncCalibration.linear(round(median_offset)), confidence
 
-            # Construction des segments de coupures
-            segments = [SyncSegment(0.0, float(samples[0]["shift_ms"]))]
-            for prev_s, next_s in zip(samples, samples[1:]):
-                diff = next_s["shift_ms"] - segments[-1].shift_ms
-                if abs(diff) > 40.0:
-                    # Trouver la position de coupure entre les répliques
-                    cut_pos_ms = (prev_s["end_ms"] + next_s["start_ms"]) / 2.0
-                    segments.append(SyncSegment(round(cut_pos_ms, 1), float(next_s["shift_ms"])))
-                    _log(f"  ✂ Coupure détectée à {SyncCalibration.format_timestamp(cut_pos_ms)} -> saut de {diff:+.1f} ms")
+        # Construction des segments de coupures
+        segments = [SyncSegment(0.0, float(samples[0]["shift_ms"]))]
+        for prev_s, next_s in zip(samples, samples[1:]):
+            diff = next_s["shift_ms"] - segments[-1].shift_ms
+            if abs(diff) > 40.0:
+                # Trouver la position de coupure entre les répliques
+                cut_pos_ms = (prev_s["end_ms"] + next_s["start_ms"]) / 2.0
+                segments.append(SyncSegment(round(cut_pos_ms, 1), float(next_s["shift_ms"])))
+                _log(f"  ✂ Coupure détectée à {SyncCalibration.format_timestamp(cut_pos_ms)} -> saut de {diff:+.1f} ms")
 
-            if scale != 1.0:
-                # Coupures repérées sur les temps convertis : début de segment dans le temps de la cible.
-                segments = [SyncSegment(round(segment.start_ms / scale, 1), segment.shift_ms) for segment in segments]
-            return SyncCalibration(tuple(segments), confidence)
+        if scale != 1.0:
+            # Coupures repérées sur les temps convertis : début de segment dans le temps de la cible.
+            segments = [SyncSegment(round(segment.start_ms / scale, 1), segment.shift_ms) for segment in segments]
+        return SyncCalibration(tuple(segments), confidence), confidence
 
-        else:
-            # Référence audio vs cible sous-titres
-            _log(f"Extraction audio de référence ({reference_source.name} #{reference_stream_index})…")
-            from core.workflows.audio_sync_scan import AudioSyncScanner
-            audio_scanner = AudioSyncScanner(self.ffmpeg, self.ffprobe, cancel_event=self.cancel_event)
-            from core.workflows.audio_sync import AudioSyncTrack
-            ref_track = AudioSyncTrack(reference_source, reference_stream_index)
-            # Analyser les premières minutes (ou fenêtres significatives)
-            duration_s = min(300.0, audio_scanner.duration(ref_track))
-            ref_samples = audio_scanner.samples(ref_track, 0.0, duration_s)
-            offset_ms, confidence = self.correlate_audio_and_cues(
-                ref_samples,
-                tgt_cues,
-                sample_rate=16000,
-                start_time_ms=0.0,
-                max_offset_ms=30000.0,
-            )
-            _log(f"Alignement audio/sous-titres : {offset_ms:+.1f} ms (confiance {confidence:.0%})")
-            return SyncCalibration.linear(round(offset_ms))
+    def acoustic_calibration(self, reference_source: Path, reference_stream_index: int | str,
+                             tgt_cues: list[SubtitleCue], *, log: Callable[[str], None] | None = None,
+                             ) -> tuple[SyncCalibration, float]:
+        """Référence audio vs cible sous-titres (corrélation de l'énergie vocale, 5 premières minutes), inchangée :
+        calibration constante et confiance de la corrélation."""
+        _log = log or (lambda _: None)
+        # Référence audio vs cible sous-titres
+        _log(f"Extraction audio de référence ({reference_source.name} #{reference_stream_index})…")
+        from core.workflows.audio_sync_scan import AudioSyncScanner
+        audio_scanner = AudioSyncScanner(self.ffmpeg, self.ffprobe, cancel_event=self.cancel_event)
+        from core.workflows.audio_sync import AudioSyncTrack
+        ref_track = AudioSyncTrack(reference_source, reference_stream_index)
+        # Analyser les premières minutes (ou fenêtres significatives)
+        duration_s = min(300.0, audio_scanner.duration(ref_track))
+        ref_samples = audio_scanner.samples(ref_track, 0.0, duration_s)
+        offset_ms, confidence = self.correlate_audio_and_cues(
+            ref_samples,
+            tgt_cues,
+            sample_rate=16000,
+            start_time_ms=0.0,
+            max_offset_ms=30000.0,
+        )
+        _log(f"Alignement audio/sous-titres : {offset_ms:+.1f} ms (confiance {confidence:.0%})")
+        return SyncCalibration.linear(round(offset_ms)), confidence
+
+    def measure(
+        self,
+        reference_source: Path,
+        reference_stream_index: int | str | None,
+        target_source: Path,
+        target_stream_index: int | str | None,
+        *,
+        reference: SubtitleTrackInfo | None = None,
+        target: SubtitleTrackInfo | None = None,
+        is_ref_sub: bool = True,
+        detect_cuts: bool = True,
+        cadence: CadenceOptions | None = None,
+        accept_review: bool = True,
+        log: Callable[[str], None] | None = None,
+        cache: PreparationCache | None = None,
+    ) -> SubtitleSyncMeasurement:
+        """Mesure de la synchro d'une piste de sous-titres texte.
+
+        Sous-titre ↔ sous-titre : appariement réplique par réplique (:func:`core.subtitles.match.measure_subtitle_sync`,
+        répliques lues nativement), corrélation historique en repli (lue seulement si elle sert). Référence audio :
+        corrélation acoustique historique, inchangée (méthode ``acoustic``). ``reference`` / ``target`` : codec, langue
+        et nombre d'éléments de l'inspection ; sans eux, la sonde du lecteur (mise en cache) les fournit.
+        ``cadence`` : rapports à évaluer (choix explicite, refus, conversion des vidéos). Jonctions à relire :
+        ``accept_review`` faux → :class:`SubtitleSyncReviewRequired`.
+        """
+        from core.subtitles.match import measure_subtitle_sync
+
+        _log = log or (lambda _: None)
+        reference_source, target_source = Path(reference_source), Path(target_source)
+        target = target or SubtitleTrackInfo()
+        if not is_ref_sub:
+            # Branche acoustique inchangée : entrée historique de la cible.
+            if (target.codec or "").lower() in IMAGE_CODECS:
+                raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
+            _log(f"Extraction des sous-titres cibles ({target_source.name} #{target_stream_index})…")
+            calibration, confidence = self.acoustic_calibration(
+                reference_source, 0 if reference_stream_index is None else reference_stream_index,
+                self.historic_cues(target_source, target_stream_index), log=_log)
+            measurement = _unpaired(calibration, "acoustic", confidence)
+            _log(_measurement_summary(measurement))
+            return measurement
+        _log(f"Lecture des sous-titres cibles ({target_source.name} #{target_stream_index})…")
+        warnings: list[str] = []
+        tgt_track = read_subtitle_cues(
+            target_source, target_stream_index, codec=target.codec, element_count=target.element_count,
+            ffmpeg=self.ffmpeg, ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
+        warnings.extend(tgt_track.warnings)
+        _log(f"{len(tgt_track.cues)} répliques lues pour la cible.")
+        reference = reference or SubtitleTrackInfo()
+        _log(f"Lecture des sous-titres de référence ({reference_source.name} #{reference_stream_index})…")
+        ref_track = read_subtitle_cues(
+            reference_source, reference_stream_index, codec=reference.codec, element_count=reference.element_count,
+            ffmpeg=self.ffmpeg, ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
+        warnings.extend(ref_track.warnings)
+        _log(f"{len(ref_track.cues)} répliques lues pour la référence.")
+        historic: dict[str, list[SubtitleCue]] = {}
+
+        def fallback(ratio: float) -> tuple[SyncCalibration, float]:
+            # Ancien scan sur l'entrée historique (lue une seule fois, au premier repli).
+            _log("Appariement insuffisant : corrélation historique.")
+            if not historic:
+                historic["ref"] = self.historic_cues(reference_source, reference_stream_index)
+                historic["tgt"] = self.historic_cues(target_source, target_stream_index)
+            scaled = [SubtitleCue(cue.start_ms * ratio, cue.end_ms * ratio, cue.text) for cue in historic["tgt"]]
+            return self.correlation_calibration(historic["ref"], scaled, detect_cuts=detect_cuts, log=_log,
+                                                scale=ratio)
+
+        measurement = measure_subtitle_sync(
+            list(ref_track.cues), list(tgt_track.cues),
+            reference_language=_known_language(reference.language, ref_track.language),
+            target_language=_known_language(target.language, tgt_track.language),
+            detect_cuts=detect_cuts, cadence=cadence, fallback=fallback,
+            cancel=(self.cancel_event.is_set if self.cancel_event is not None else None),
+        )
+        if warnings:
+            measurement = replace(measurement, warnings=tuple(dict.fromkeys((*measurement.warnings, *warnings))))
+        _log(_measurement_summary(measurement))
+        if measurement.review_junctions and not accept_review:
+            raise SubtitleSyncReviewRequired(measurement)
+        return measurement
+
+    def scan(
+        self,
+        reference_source: Path,
+        reference_stream_index: int | str = 0,
+        target_source: Path = Path("."),
+        target_stream_index: int | str = 0,
+        *,
+        is_ref_sub: bool = True,
+        detect_cuts: bool = True,
+        log: Callable[[str], None] | None = None,
+        target_time_scale: float = 1.0,
+    ) -> SyncCalibration:
+        """Adaptateur historique : calibration de :meth:`measure` (sans cadence évaluée, jonctions à relire
+        comprises). Avec ``target_time_scale`` (conversion déjà appliquée par l'appelant) : ancien contrat,
+        calibration sans cadence sérialisée (:meth:`historic_scan`)."""
+        if target_time_scale and target_time_scale > 0 and float(target_time_scale) != 1.0:
+            return self.historic_scan(reference_source, reference_stream_index, target_source, target_stream_index,
+                                      is_ref_sub=is_ref_sub, detect_cuts=detect_cuts, log=log,
+                                      target_time_scale=target_time_scale)
+        from core.subtitles.match import CadenceOptions
+
+        return self.measure(reference_source, reference_stream_index, target_source, target_stream_index,
+                            is_ref_sub=is_ref_sub, detect_cuts=detect_cuts, log=log,
+                            cadence=CadenceOptions(refused=True)).calibration
+
+
+def _unpaired(calibration: SyncCalibration, method: str, confidence: float,
+              warnings: tuple[str, ...] = ()) -> SubtitleSyncMeasurement:
+    from core.subtitles.match import SubtitleSyncMeasurement
+
+    return SubtitleSyncMeasurement.unpaired(calibration, method=method, confidence=confidence, warnings=warnings)
+
+
+def _known_language(*candidates: str | None) -> str | None:
+    """Première langue connue (``und`` / vide = inconnue : tranchée par les répliques)."""
+    return next((str(value) for value in candidates if value and str(value).lower() not in ("und", "")), None)
+
+
+def _measurement_summary(measurement: SubtitleSyncMeasurement) -> str:
+    calibration = measurement.calibration
+    method = {"text": "texte", "layout": "mise en page", "correlation": "corrélation", "acoustic": "acoustique"}.get(
+        measurement.method, measurement.method)
+    parts = [f"Appariement ({method}) : {calibration.segments[0].shift_ms:+.1f} ms"]
+    if measurement.pairs:
+        parts.append(f"{len(measurement.pairs)} couples")
+    if calibration.cuts_count:
+        parts.append(f"{calibration.cuts_count} jonction(s)")
+    if measurement.cadence is not None:
+        parts.append(f"cadence {measurement.cadence.description}")
+    parts.append(f"confiance {measurement.confidence:.0%}")
+    return ", ".join(parts) + "."
+
