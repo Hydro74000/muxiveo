@@ -991,11 +991,12 @@ def test_kind_detection_falls_back_to_the_selective_probe_when_the_shared_probe_
         raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
 
     monkeypatch.setattr(cues_mod, "probe_subtitle_payload", general)
-    commands: list[list[str]] = []
-    monkeypatch.setattr(sync_ops, "run_probe", lambda command, **_k: commands.append(command) or SimpleNamespace(
-        returncode=0, stdout='{"streams": [{"codec_type": "audio"}]}'))
+    selected: list[str] = []
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda _p, spec, *_a: selected.append(spec) or [
+        {"index": 1, "codec_type": "audio", "codec_name": "eac3"}])
+    monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: pytest.fail("sonde sélective hors mémoire"))
     assert sync_ops.detect_stream_kind("ffprobe", path, "0:1", default="subtitle", cache=PreparationCache()) == "audio"
-    assert commands and "-select_streams" in commands[-1]
+    assert selected == ["1"]
 
 
 # ── Relecture n° 6 ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -1034,10 +1035,13 @@ def test_optional_selector_suffix_is_dropped_before_the_selective_probe(monkeypa
     commands: list[list[str]] = []
     monkeypatch.setattr(sync_ops, "run_probe", lambda command, **_k: commands.append(command) or SimpleNamespace(
         returncode=0, stdout='{"streams": [{"codec_type": "audio"}]}'))
-    for cache in (None, PreparationCache()):
-        commands.clear()
-        assert sync_ops.detect_stream_kind("ffprobe", path, "0:1?", default="subtitle", cache=cache) == "audio"
-        assert commands[-1][commands[-1].index("-select_streams") + 1] == "1"
+    assert sync_ops.detect_stream_kind("ffprobe", path, "0:1?", default="subtitle") == "audio"
+    assert commands[-1][commands[-1].index("-select_streams") + 1] == "1"
+    selected: list[str] = []  # avec mémoire : sonde sélective partagée de cues
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda _p, spec, *_a: selected.append(spec) or [
+        {"index": 1, "codec_type": "audio", "codec_name": "eac3"}])
+    assert sync_ops.detect_stream_kind("ffprobe", path, "0:1?", default="subtitle", cache=PreparationCache()) == "audio"
+    assert selected == ["1"]
 
 
 # ── Relecture n° 7 ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -1308,3 +1312,95 @@ def test_auto_absent_optional_audio_selector_refused_between_distinct_files(prob
         probed[name] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "fre"))
     assert "0:a:99?" in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
                                      "type": "auto", "stream_target": "0:a:99?"})
+
+
+# ── Relecture n° 11 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_non_canonical_indexes_are_left_to_ffprobe():
+    """FFmpeg lit « 010 » en octal et « 0x8 » en hexadécimal : jamais résolus localement en décimal."""
+    payload = _streams(*((index, "subtitle", "subrip", "eng") for index in range(12)))
+    assert cues_mod.resolve_subtitle_stream(payload, "0:8") == 8
+    for selector in ("0:010", "010", "0:s:010", "s:0x8", "0:s:08"):
+        assert cues_mod.resolve_subtitle_stream(payload, selector) is None
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_octal_selector_of_the_same_stream_is_refused(probed, monkeypatch, tmp_path, kind):
+    one = tmp_path / "one.mkv"
+    one.touch()
+    probed["one.mkv"] = _streams(*((index, "audio", "eac3", "eng") for index in range(11)),
+                                 (11, "subtitle", "subrip", "eng"))
+    # FFprobe : « a:010 » = a:8 (octal).
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda _p, spec, *_a: [
+        {"index": 8, "codec_type": "audio", "codec_name": "eac3"}] if spec == "a:010" else [])
+    assert "même flux" in _validation({"ref": str(one), "target": str(one), "type": kind, "stream_ref": "0:a:8",
+                                       "stream_target": "0:a:010"})
+
+
+def test_octal_selector_of_another_file_is_resolved_by_ffprobe(probed, monkeypatch, tmp_path):
+    from core.workflows.subtitle_sync_scan import check_explicit_streams
+
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).touch()
+        probed[name] = _streams(*((index, "audio", "eac3", "eng") for index in range(9)))
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda _p, spec, *_a: [
+        {"index": 8, "codec_type": "audio", "codec_name": "eac3"}] if spec == "a:010" else [])
+    check_explicit_streams("ffprobe", tmp_path / "ref.mkv", tmp_path / "tgt.mkv", "0:a:0", "0:a:010")
+
+
+def test_backup_copy_of_a_playlist_is_the_same_media(tmp_path):
+    from core.workflows.subtitle_sync_scan import same_media_file
+
+    root = tmp_path / "DISC"
+    main = root / "BDMV" / "PLAYLIST" / "00800.mpls"
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00800.mpls"
+    other = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00801.mpls"
+    for path in (main, backup, other, root / "BDMV" / "index.bdmv"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    assert same_media_file(main, backup) and not same_media_file(main, other)
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_backup_copy_with_equal_selectors_is_refused_before_the_playlist_checks(monkeypatch, tmp_path, kind):
+    from core.service.ops import sync as sync_ops
+
+    monkeypatch.setattr(sync_ops, "analysis_title", lambda *_a: pytest.fail("playlist sondée avant le refus"))
+    root = tmp_path / "DISC"
+    main = root / "BDMV" / "PLAYLIST" / "00800.mpls"
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00800.mpls"
+    for path in (main, backup, root / "BDMV" / "index.bdmv"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    assert "même flux" in _validation({"ref": str(main), "target": str(backup), "type": kind,
+                                       "stream_ref": "0:a:0", "stream_target": "a:0"})
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto", "audio"])
+@pytest.mark.parametrize("field", ["stream_ref", "stream_target"])
+def test_empty_selector_is_refused_instead_of_the_default(tmp_path, kind, field):
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    assert field in _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"),
+                                 "type": kind, field: " "})
+
+
+def test_kind_detection_reuses_the_remembered_selective_answer(monkeypatch, tmp_path):
+    from core.service.ops import sync as sync_ops
+    from core.service.ops.sync import detect_stream_kind
+    from core.workflows.preparation_cache import PreparationCache
+
+    def failed(*_a, **_k):
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+
+    calls: list[str] = []
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", failed)
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda _p, spec, *_a: calls.append(spec) or [])
+    monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: pytest.fail("seconde sonde du même sélecteur"))
+    one = tmp_path / "one.mkv"
+    one.write_bytes(b"x")
+    cache = PreparationCache()
+    for _ in range(2):
+        assert detect_stream_kind("ffprobe", one, "0:m:language:xyz?", default="audio", cache=cache) == "audio"
+    assert calls == ["m:language:xyz"]

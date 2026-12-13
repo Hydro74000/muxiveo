@@ -631,6 +631,9 @@ def _payload_streams(payload: dict) -> list[dict]:
     return [item for item in streams if isinstance(item, dict)] if isinstance(streams, list) else []
 
 
+CANONICAL_INDEX = r"(?:0|[1-9]\d*)"
+
+
 def resolve_subtitle_stream(payload: dict, selector: int | str | None) -> int | None:
     """Index FFmpeg désigné par un sélecteur simple (entier, ``0:N``, ``0:s:N``, ``s:N``, absent = premier
     sous-titre) d'après la sonde ; ``None`` pour un autre spécificateur (voir :func:`select_subtitle_streams`)."""
@@ -639,9 +642,11 @@ def resolve_subtitle_stream(payload: dict, selector: int | str | None) -> int | 
         return selector
     spec = "s:0" if selector is None else str(selector).strip()
     spec = spec[2:] if spec.startswith("0:") else spec
-    if spec.isdigit():
+    # Entiers décimaux canoniques seuls : FFmpeg lit « 010 » en octal (strtol base 0), « 0x8 » en hexadécimal ; tout
+    # autre écrit est confié à la sonde sélective.
+    if re.fullmatch(CANONICAL_INDEX, spec):
         return int(spec)
-    match = re.fullmatch(r"s:(\d+)", spec)
+    match = re.fullmatch(rf"s:({CANONICAL_INDEX})", spec)
     if not match:
         return None
     subtitles = [item for item in streams if item.get("codec_type") == "subtitle"]

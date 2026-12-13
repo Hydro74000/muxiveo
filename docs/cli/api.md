@@ -354,8 +354,8 @@ sous-titre) et Hybrid.
   `subtitle` : cible = premier sous-titre texte, référence = sous-titre texte de la langue de la cible, sinon
   premier sous-titre texte, sinon premier audio. Refusés avant lecture (`validation`) : un sous-titre désigné
   explicitement hors des codecs texte de la synchro automatique (image, autre codec ou codec inconnu), un sélecteur
-  donné qui ne désigne aucun flux du fichier sondé (« ? » final compris) ; référence et cible dans un même fichier
-  (types `subtitle` et `auto`) : fichier texte ou sélecteurs égaux une fois normalisés (`0:1` = `1?`) refusés sans
+  donné vide ou qui ne désigne aucun flux du fichier sondé (« ? » final compris) ; référence et cible dans un même
+  fichier (liens physiques et copie `BACKUP` d'une playlist compris ; types `subtitle` et `auto`) : fichier texte ou sélecteurs égaux une fois normalisés (`0:1` = `1?`) refusés sans
   sonde, sinon les deux flux effectifs (donnés ou par défaut) doivent être établis par la sonde (ni absents, ni
   ambigus) et distincts.
 - Résultat : `calibration` et, pour une mesure sous-titre ↔ sous-titre, `subtitle_match` (méthode `text` |

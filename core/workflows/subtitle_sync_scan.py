@@ -78,14 +78,28 @@ def _text_file(path: Path) -> bool:
     return Path(path).suffix.lower() in TEXT_FILE_SUFFIXES
 
 
-def same_media_file(first: Path, second: Path) -> bool:
-    """Même fichier des deux côtés : même chemin résolu, ou même fichier sur le disque (liens physiques)."""
+def _same_path(first: Path, second: Path) -> bool:
     if Path(first).resolve() == Path(second).resolve():
         return True
     try:
         return Path(first).samefile(Path(second))
     except OSError:
         return False
+
+
+def same_media_file(first: Path, second: Path) -> bool:
+    """Même média des deux côtés : même chemin résolu, même fichier sur le disque (liens physiques), ou même
+    playlist d'un même disque Blu-ray (principale ou copie ``BACKUP`` : libbluray ouvre le même titre). Sans sonde."""
+    if _same_path(first, second):
+        return True
+    from core.bluray import find_disc_root, is_bluray_playlist, playlist_id_from_path
+
+    if not (is_bluray_playlist(first) and is_bluray_playlist(second)):
+        return False
+    if playlist_id_from_path(Path(first)) != playlist_id_from_path(Path(second)):
+        return False
+    roots = find_disc_root(first), find_disc_root(second)
+    return roots[0] is not None and roots[1] is not None and _same_path(roots[0], roots[1])
 
 
 def _probed_streams(ffprobe: str, path: Path, cancel_event, cache: PreparationCache | None) -> list[dict]:
@@ -105,7 +119,7 @@ def _stream_status(ffprobe: str, path: Path, selector: str | int, cancel_event,
     """``("found", flux)`` ; ``("missing", None)`` : la sonde du fichier établit qu'aucun flux ne correspond (ou
     refuse le sélecteur) ; ``("ambiguous", None)`` : plusieurs flux ; ``("unknown", None)`` : sondes impossibles (la
     lecture tranche). Sonde générale en échec : sonde sélective seule (index, type et codec). Annulation propagée."""
-    from core.subtitles.cues import ffprobe_stream_spec, resolve_subtitle_stream, select_stream_probe
+    from core.subtitles.cues import CANONICAL_INDEX, ffprobe_stream_spec, resolve_subtitle_stream, select_stream_probe
 
     def cancelled() -> bool:
         return cancel_event is not None and cancel_event.is_set()
@@ -123,9 +137,9 @@ def _stream_status(ffprobe: str, path: Path, selector: str | int, cancel_event,
             item = next((entry for entry in items if str(entry.get("index")) == str(index)), None)
             return ("found", item) if item is not None else ("missing", None)
         simple = spec[2:] if spec.startswith("0:") else spec
-        if re.fullmatch(r"(s:)?\d+", simple):
+        if re.fullmatch(rf"(s:)?{CANONICAL_INDEX}", simple):
             return "missing", None  # index ou rang de sous-titre hors des flux sondés
-        ranked = re.fullmatch(r"a:(\d+)", simple)
+        ranked = re.fullmatch(rf"a:({CANONICAL_INDEX})", simple)
         if ranked:  # rang audio (défaut « 0:a:0 » des types auto / audio) : lu dans la sonde partagée
             audio = [entry for entry in items if entry.get("codec_type") == "audio"]
             rank = int(ranked.group(1))

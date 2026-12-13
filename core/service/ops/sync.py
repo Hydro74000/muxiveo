@@ -47,11 +47,12 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
         return kind
     if cache is not None and title is None:
         from core.subtitles.cues import (
-            SubtitleSyncError, cached_subtitle_payload, ffprobe_stream_spec, select_stream_entries,
+            SubtitleSyncError, cached_subtitle_payload, ffprobe_stream_spec, select_stream_probe,
         )
 
         payload: dict | None = None
         found: list[dict] = []
+        probed = False
         try:
             payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
         except SubtitleSyncError as exc:
@@ -60,7 +61,8 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
         except Exception:  # nosec B110 — sonde partagée impossible : sonde sélective seule
             payload = None
         try:  # sonde sélective mémorisée (index, type, codec), partagée avec le contrôle des flux
-            found = select_stream_entries(path, ffprobe_stream_spec(raw_spec), ffprobe, cancel_event, cache)
+            _answered, found = select_stream_probe(path, ffprobe_stream_spec(raw_spec), ffprobe, cancel_event, cache)
+            probed = True  # réponse ou refus mémorisés : jamais de seconde sonde du même sélecteur
         except SubtitleSyncError as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise ProbeCancelledError(str(exc)) from exc
@@ -73,7 +75,7 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
             entry = next((item for item in items if isinstance(item, dict) and entry is not None
                           and str(item.get("index")) == str(entry.get("index"))), None)
         output = str(entry.get("codec_type") or "").lower() if entry is not None else ""
-        if payload is not None or output in {"audio", "subtitle", "video"}:
+        if payload is not None or probed or output in {"audio", "subtitle", "video"}:
             return output if output in {"audio", "subtitle", "video"} else default
     try:
         cmd = [str(ffprobe), "-v", "error", "-select_streams", selector,
@@ -185,6 +187,11 @@ def _audio_scanner(request: SyncScanRequest, ctx: ExecutionContext) -> Any:
            long_running=True, mutating=True,
            errors=(ErrorCode.TOOL_MISSING, ErrorCode.VALIDATION, ErrorCode.WORKFLOW_FAILED, ErrorCode.CANCELLED))
 def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult:
+    for name in ("stream_ref", "stream_target"):
+        value = getattr(request, name)
+        if value is not None and not str(value).strip():
+            # Sélecteur fourni mais vide : jamais confondu avec un champ omis (défaut appliqué).
+            raise ApiError(ErrorCode.VALIDATION, f"Sélecteur de flux vide ({name}).")
     if request.type in ("auto", "subtitle"):
         # Même flux évident d'un même fichier (fichier texte, sélecteurs égaux une fois normalisés) : refus avant
         # toute sonde, playlists comprises (type auto : sélecteurs par défaut « 0:a:0 »).
