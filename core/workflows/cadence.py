@@ -7,7 +7,7 @@ Fournit :
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 import re
@@ -286,7 +286,7 @@ def detect_cadence_from_acoustic_samples(
     min_span_ms: float = 120_000.0,
     r2_threshold: float = 0.93,
 ) -> CadenceMismatch | None:
-    """Détection B (fallback) : Calcule la pente linéaire des décalages acoustiques pour identifier une dérive PAL."""
+    """Détection B (fallback) : pente linéaire des décalages acoustiques → conversion PAL ou 1000/1001."""
     import numpy as np
 
     valid = [s for s in samples if s.get("confidence", 0) >= 0.25]
@@ -316,33 +316,35 @@ def detect_cadence_from_acoustic_samples(
     if r2 < r2_threshold:
         return None
 
-    # Pente théorique PAL 25 -> 23.976 : ~ +0.0427 (ou +0.0417 pour 24)
-    # Pente inverse 23.976 -> PAL 25 : ~ -0.041
-    if 0.035 <= slope <= 0.050:
-        return CadenceMismatch(
-            cadence_type=CadenceType.PAL_TO_FILM_23976,
-            source_fps=25.0,
-            target_fps=23.976,
-            speed_factor=24000.0 / 25025.0,
-            confidence=round(min(1.0, float(r2)), 3),
-            detection_method="acoustic_slope",
-            description="PAL 25 -> 23.976 FPS (+4,1 %)",
-            speed_ratio="24000/25025",
-        )
+    # Pente d'une conversion = 1 / vitesse − 1 (PAL 25 → 23,976 : +0,0427 ; 25 → 24 : +0,0417 ;
+    # 24 → 23,976, piste d'un master 24 i/s posée sur une vidéo 23,976 : +0,001). Rapport le plus
+    # proche de la pente mesurée, dans la plage de sa famille.
+    candidates = [
+        mismatch for mismatch, low, high in _acoustic_slope_candidates()
+        if low <= abs(slope) <= high and (1.0 / mismatch.speed_factor - 1.0) * slope > 0
+    ]
+    if not candidates:
+        return None
+    best = min(candidates, key=lambda item: abs(1.0 / item.speed_factor - 1.0 - slope))
+    return replace(best, confidence=round(min(1.0, float(r2)), 3), detection_method="acoustic_slope")
 
-    if -0.050 <= slope <= -0.035:
-        return CadenceMismatch(
-            cadence_type=CadenceType.FILM_23976_TO_PAL,
-            source_fps=23.976,
-            target_fps=25.0,
-            speed_factor=25025.0 / 24000.0,
-            confidence=round(min(1.0, float(r2)), 3),
-            detection_method="acoustic_slope",
-            description="23.976 -> PAL 25 FPS (-4,1 %)",
-            speed_ratio="25025/24000",
-        )
 
-    return None
+# Familles de conversions reconnues par la pente acoustique (plage de |pente| en ms/ms).
+_ACOUSTIC_SLOPE_FAMILIES = (
+    ((("24000/1001", "25/1"), ("24/1", "25/1"), ("25/1", "24000/1001"), ("25/1", "24/1")), 0.035, 0.050),
+    ((("24000/1001", "24/1"), ("24/1", "24000/1001")), 0.0007, 0.0013),
+)
+
+
+def _acoustic_slope_candidates() -> tuple[tuple[CadenceMismatch, float, float], ...]:
+    """Conversions candidates de la détection acoustique, avec la plage de pente de leur famille."""
+    found = []
+    for pairs, low, high in _ACOUSTIC_SLOPE_FAMILIES:
+        for master, donor in pairs:
+            mismatch = detect_cadence_from_metadata(master, donor)
+            if mismatch is not None:
+                found.append((mismatch, low, high))
+    return tuple(found)
 
 
 def build_cadence_audio_filter(

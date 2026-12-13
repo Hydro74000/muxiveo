@@ -93,9 +93,8 @@ def test_detect_cadence_matching_or_missing_fps():
 # ── 3. detect_cadence_from_acoustic_samples (Méthode B) ───────────────────────
 
 def test_detect_cadence_acoustic_pal_to_film():
-    # Pente théorique PAL 25 -> 23.976 : ~ +0.041666 à +0.04271
-    # Dérive sur 30 minutes (1800 s = 1 800 000 ms)
-    # y(t) = 150 + 0.04167 * t
+    # Pente 1 / vitesse − 1 : PAL 25 -> 24 = +0.041667, PAL 25 -> 23.976 = +0.04271.
+    # Dérive sur 30 minutes (1800 s = 1 800 000 ms), y(t) = 150 + 0.04167 * t : rapport 24/25.
     samples = []
     times_s = [0, 300, 600, 900, 1200, 1500, 1800]
     for ts in times_s:
@@ -105,13 +104,19 @@ def test_detect_cadence_acoustic_pal_to_film():
 
     mismatch = detect_cadence_from_acoustic_samples(samples)
     assert mismatch is not None
-    assert mismatch.cadence_type == CadenceType.PAL_TO_FILM_23976
+    assert mismatch.cadence_type == CadenceType.PAL_TO_FILM_24
+    assert mismatch.speed_ratio == "24/25"
     assert mismatch.detection_method == "acoustic_slope"
     assert mismatch.confidence >= 0.95
 
+    samples_23976 = [{**item, "shift_ms": 150.0 + 0.04271 * item["start_ms"]} for item in samples]
+    mismatch = detect_cadence_from_acoustic_samples(samples_23976)
+    assert mismatch is not None and mismatch.cadence_type == CadenceType.PAL_TO_FILM_23976
+    assert mismatch.speed_ratio == "24000/25025"
+
 
 def test_detect_cadence_acoustic_film_to_pal():
-    # Pente inverse 23.976 -> PAL 25 : ~ -0.040
+    # Pente inverse 24 -> PAL 25 : -0.040 (23.976 -> PAL 25 : -0.041)
     samples = []
     times_s = [0, 200, 400, 600, 800, 1000]
     for ts in times_s:
@@ -121,8 +126,24 @@ def test_detect_cadence_acoustic_film_to_pal():
 
     mismatch = detect_cadence_from_acoustic_samples(samples)
     assert mismatch is not None
-    assert mismatch.cadence_type == CadenceType.FILM_23976_TO_PAL
+    assert mismatch.cadence_type == CadenceType.FILM_24_TO_PAL
     assert mismatch.detection_method == "acoustic_slope"
+
+
+def test_detect_cadence_acoustic_film_1000_1001():
+    # Wildwood (2026) : anglais WEB 1080p (master 24 i/s) face au WEB iT 23,976, vidéos toutes deux
+    # annoncées 23,976 : +1 ms/s, mesures réelles de l'analyse ponctuelle.
+    measured = [(0.0, -2772.0), (1546.1, -1249.0), (3092.1, 297.0), (4638.2, 1835.0),
+                (6180.2, 3366.0), (7730.3, 4923.0)]
+    samples = [{"start_ms": ts * 1000.0, "shift_ms": shift, "confidence": 0.6} for ts, shift in measured]
+    mismatch = detect_cadence_from_acoustic_samples(samples)
+    assert mismatch is not None
+    assert mismatch.speed_ratio == "1000/1001"
+    assert mismatch.detection_method == "acoustic_slope"
+
+    inverse = [{**item, "shift_ms": -item["shift_ms"]} for item in samples]
+    mismatch = detect_cadence_from_acoustic_samples(inverse)
+    assert mismatch is not None and mismatch.speed_ratio == "1001/1000"
 
 
 def test_detect_cadence_acoustic_no_drift_or_cut_jump():
@@ -355,7 +376,7 @@ def test_audio_sync_scanner_detects_acoustic_cadence(monkeypatch):
     monkeypatch.setattr(scanner, "_dialogue_free_downmixes", lambda *_a: None)
     monkeypatch.setattr(scanner, "_decoder_args", lambda _track: [])
 
-    # Simuler measure retournant une dérive PAL (+0.04167 ms/ms = ~41.67 ms/s)
+    # Simuler measure retournant une dérive PAL 25 -> 24 (+0.04167 ms/ms = ~41.67 ms/s)
     # y = 200.0 + 0.04167 * (p * 1000)
     def fake_measure(ref, don, p, win, cadence_filter=None, speed_factor=1.0, **kwargs):
         shift = 200.0 + 0.04167 * (p * 1000.0)
@@ -373,7 +394,7 @@ def test_audio_sync_scanner_detects_acoustic_cadence(monkeypatch):
     )
 
     assert calib.cadence_mismatch is not None
-    assert calib.cadence_mismatch.cadence_type == CadenceType.PAL_TO_FILM_23976
+    assert calib.cadence_mismatch.cadence_type == CadenceType.PAL_TO_FILM_24
     assert calib.cadence_mismatch.detection_method == "acoustic_slope"
     assert any("Différence de cadence détectée acoustiquement" in line for line in logs)
 
