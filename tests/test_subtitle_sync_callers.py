@@ -2207,3 +2207,44 @@ def test_second_cut_recomposition_keeps_the_protected_bitmap_offset_in_physical_
         current = _current(panel, pgs)
         assert current.sync_own == "protected" and current.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
         assert panel._track_calibration(current) == SyncCalibration.linear(600)
+
+
+# ── Relecture n° 25 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_unchecked_audio_does_not_give_the_bitmap_its_mirror_position(mirror):
+    """Miroir physique, audio de la source décoché à +600 ms (hors sortie : aucun miroir) : le PGS sort à 0 ms et la
+    protection le garde à 0 ms."""
+    from PySide6.QtCore import Qt
+
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._workflow_options["sync_mode"] = "physical"
+    table = panel._track_table
+    row = next(row for row in range(table.rowCount())
+               if table.item(row, table.COL_CHECK).data(Qt.ItemDataRole.UserRole).entry_id == audio.entry_id)
+    table.item(row, table.COL_CHECK).setCheckState(Qt.CheckState.Unchecked)
+    _current(panel, audio).time_shift_ms = 600
+    cuts = SyncCalibration((SyncSegment(0, 600), SyncSegment(60_000, -900)))
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, cuts)
+    pgs = _current(panel, pgs)
+    assert pgs.sync_own == "protected" and panel._track_calibration(pgs) == SyncCalibration.linear(0)
+
+
+def test_audio_measure_replacing_the_subtitle_link_keeps_the_protected_bitmap_offset(mirror):
+    """PGS protégé à +600 ms (lien sous-titre puis coupe de la référence), puis mesure audio constante de la source :
+    la protection reste (une mesure audio ne la lève pas), avec son décalage conteneur forcé (jamais préparé)."""
+    from core.workflows.sync_ownership import SYNC_REWRITE_MODE_OFFSET
+
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._workflow_options["sync_mode"] = "physical"
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    assert _current(panel, pgs).sync_own == "protected"
+    panel._on_audio_sync_done(audio.entry_id, tracks["C"][0].entry_id, 700, 0.95, None)
+    assert panel._sync_links["B"].measured_kind == "audio"
+    current = _current(panel, pgs)
+    assert current.sync_own == "protected" and current.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
+    assert panel._track_calibration(current) == SyncCalibration.linear(600)

@@ -2207,9 +2207,10 @@ class RemuxPanel(QWidget):
 
         sync_mode = str(self._workflow_options.get("sync_mode", "") or "")
         sync_subtitles = str(self._workflow_options.get("sync_subtitles", "mirror") or "mirror")
+        # Audio de sortie seulement (pistes cochées), comme ``_mirror_offset`` de la préparation physique.
         audio = next((track for track in self._track_table.current_tracks()
-                      if track.file_id == file_id and track.is_audio and self._track_inherits_source_sync(track)),
-                     None)
+                      if track.file_id == file_id and track.is_audio and track.enabled
+                      and self._track_inherits_source_sync(track)), None)
         mirror = SyncCalibration.linear(int(audio.time_shift_ms or 0)) if audio is not None else None
         return {track.entry_id: mirror if mirror is not None and follows_physical_mirror(track, sync_mode, sync_subtitles)
                 else self._track_calibration(track)
@@ -2236,7 +2237,10 @@ class RemuxPanel(QWidget):
             if link is not None and link.measured_kind == "subtitle":
                 return  # sous-titres image déjà protégés : position et décalage conteneur forcé gardés
             for track in self._track_table.current_tracks():
-                if track.file_id == file_id and track.entry_id in self._policy_offset_ids:
+                # Sous-titre image protégé (position constante gardée, une mesure audio ne le lève pas) : jamais
+                # préparé, son décalage conteneur forcé reste.
+                if (track.file_id == file_id and track.entry_id in self._policy_offset_ids
+                        and not (track.sync_own == SYNC_OWN_PROTECTED and track.entry_id in self._own_sync_entry_ids)):
                     self._policy_offset_ids.discard(track.entry_id)
                     track.sync_rewrite_mode = ""
             return
