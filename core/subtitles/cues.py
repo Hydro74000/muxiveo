@@ -582,6 +582,14 @@ def select_stream_entries(path: Path, spec: str, ffprobe: str, cancel_event: thr
                           cache: PreparationCache | None = None) -> list[dict]:
     """Flux désignés par un spécificateur FFmpeg (index, type, codec : même sonde que
     :func:`select_subtitle_streams`, même mémoire)."""
+    return select_stream_probe(path, spec, ffprobe, cancel_event, cache)[1]
+
+
+def select_stream_probe(path: Path, spec: str, ffprobe: str, cancel_event: threading.Event | None,
+                        cache: PreparationCache | None = None) -> tuple[bool, list[dict]]:
+    """``(réponse, flux)`` de la sonde sélective : ``réponse`` vraie si FFprobe a lu le fichier et appliqué le
+    sélecteur (liste vide = aucun flux ne correspond), fausse s'il l'a refusé (code non nul : sélecteur invalide ou
+    fichier illisible, liste vide). Les deux sont mémorisés ; échec de lancement ou délai dépassé : exception."""
     from core.workflows.preparation_cache import file_identity
 
     identity = file_identity(Path(path)) if cache is not None else None
@@ -589,13 +597,14 @@ def select_stream_entries(path: Path, spec: str, ffprobe: str, cancel_event: thr
     cached = cache.subtitle_cues(identity, key) if cache is not None and identity else None
     if cached is None:
         try:
-            found = _select_streams(path, spec, ffprobe, cancel_event)
+            found, answered = _select_streams(path, spec, ffprobe, cancel_event), True
         except _ProbeRejected:
-            found = []
-        cached = tuple(_stream_record(item) for item in found)
+            found, answered = [], False
+        cached = (answered, tuple(_stream_record(item) for item in found))
         if cache is not None and identity is not None and file_identity(Path(path)) == identity:
             cache.store_subtitle_cues(identity, key, cached)
-    return [{"index": index, "codec_type": kind, "codec_name": codec} for index, kind, codec in cached]
+    answered, records = cached
+    return answered, [{"index": index, "codec_type": kind, "codec_name": codec} for index, kind, codec in records]
 
 
 def _stream_record(item: int | dict) -> tuple[int, str, str]:

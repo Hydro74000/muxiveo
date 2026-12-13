@@ -227,6 +227,10 @@
     "fra": "{count} piste(s) à synchro propre",
     "eng": "{count} track(s) with their own sync"
   },
+  "Sous-titre « {codec} » non pris en charge par la synchro automatique.": {
+    "fra": "Sous-titre « {codec} » non pris en charge par la synchro automatique.",
+    "eng": "“{codec}” subtitle not supported by automatic sync."
+  },
   "Sous-titre bitmap non pris en charge par la synchro automatique.": {
     "fra": "Sous-titre bitmap non pris en charge par la synchro automatique.",
     "eng": "Bitmap subtitle not supported by automatic sync."

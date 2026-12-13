@@ -171,7 +171,7 @@ def test_sigint_during_the_stream_kind_probe_of_sync_scan_stops_it(tmp_path, mon
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     proc = subprocess.Popen(
         [sys.executable, str(ROOT / "main.py"), "--cli", "sync-scan", "--ref", str(source), "--target", str(source),
-         "--stream-ref", "1", "--stream-target", "1", "--no-cadence-auto", "--ffprobe", str(ffprobe),
+         "--stream-ref", "1", "--stream-target", "0", "--no-cadence-auto", "--ffprobe", str(ffprobe),
          "--mediainfo", "/bin/false", "--work-dir", str(tmp_path / "work")],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         errors="replace",

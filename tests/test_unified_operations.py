@@ -188,6 +188,10 @@ def test_single_calibration_refreshes_offset_and_waveform(window, tmp_path, monk
         assert _args[4].tag == "nouveau"  # Les options d'un ancien scan ne doivent pas survivre.
         started.set()
         assert release.wait(5)
+        # Comme prepare_matrix_episode : la mesure est enregistrée dans le plan avant d'être rendue.
+        from core.workflows.hybrid_matrix import store_plan_calibration
+
+        store_plan_calibration(config, 1, calibration)
         return config, calibration
 
     monkeypatch.setattr("ui.panels.hybrid_studio.prepare_matrix_episode", prepare)

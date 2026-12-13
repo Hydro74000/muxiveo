@@ -78,6 +78,16 @@ def _text_file(path: Path) -> bool:
     return Path(path).suffix.lower() in TEXT_FILE_SUFFIXES
 
 
+def same_media_file(first: Path, second: Path) -> bool:
+    """Même fichier des deux côtés : même chemin résolu, ou même fichier sur le disque (liens physiques)."""
+    if Path(first).resolve() == Path(second).resolve():
+        return True
+    try:
+        return Path(first).samefile(Path(second))
+    except OSError:
+        return False
+
+
 def _probed_streams(ffprobe: str, path: Path, cancel_event, cache: PreparationCache | None) -> list[dict]:
     """Flux d'un fichier (sonde partagée avec la mesure) ; fichier texte : son flux unique. Sonde impossible :
     :class:`SubtitleSyncError`."""
@@ -95,7 +105,7 @@ def _stream_status(ffprobe: str, path: Path, selector: str | int, cancel_event,
     """``("found", flux)`` ; ``("missing", None)`` : la sonde du fichier établit qu'aucun flux ne correspond (ou
     refuse le sélecteur) ; ``("ambiguous", None)`` : plusieurs flux ; ``("unknown", None)`` : sondes impossibles (la
     lecture tranche). Sonde générale en échec : sonde sélective seule (index, type et codec). Annulation propagée."""
-    from core.subtitles.cues import ffprobe_stream_spec, resolve_subtitle_stream, select_stream_entries
+    from core.subtitles.cues import ffprobe_stream_spec, resolve_subtitle_stream, select_stream_probe
 
     def cancelled() -> bool:
         return cancel_event is not None and cancel_event.is_set()
@@ -123,7 +133,7 @@ def _stream_status(ffprobe: str, path: Path, selector: str | int, cancel_event,
         if _text_file(path) and simple == "s":
             return "found", items[0]  # « s » / « 0:s » : le flux unique d'un fichier texte
     try:
-        found = select_stream_entries(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
+        answered, found = select_stream_probe(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
     except SubtitleSyncError:
         if cancelled():
             raise
@@ -132,8 +142,8 @@ def _stream_status(ffprobe: str, path: Path, selector: str | int, cancel_event,
         return "unknown", None
     if len(found) > 1:
         return "ambiguous", None
-    if items is None:  # fichier non sondé : un refus de la sonde sélective ne prouve pas l'absence du flux
-        return ("found", found[0]) if found else ("unknown", None)
+    if items is None:  # sonde générale impossible : seule une réponse de FFprobe prouve l'absence du flux
+        return ("found", found[0]) if found else ("missing", None) if answered else ("unknown", None)
     if not found:
         return "missing", None
     item = next((entry for entry in items if str(entry.get("index")) == str(found[0]["index"])), None)
@@ -154,7 +164,7 @@ def check_same_selectors(reference: Path, target: Path, stream_ref: str | int | 
     égaux une fois normalisés (``0:1`` = ``1?``)."""
     from core.subtitles.cues import ffprobe_stream_spec
 
-    if Path(reference).resolve() != Path(target).resolve():
+    if not same_media_file(reference, target):
         return
     if _text_file(reference):
         raise SameStreamError("La référence et la cible désignent le même flux (fichier texte à piste unique).")
@@ -178,7 +188,7 @@ def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_r
     from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
 
     check_same_selectors(reference, target, stream_ref, stream_target)
-    same_file = Path(reference).resolve() == Path(target).resolve()
+    same_file = same_media_file(reference, target)
     items: dict[str, dict | None] = {}
     for side, path, selector, given in (("ref", reference, stream_ref, explicit[0]),
                                         ("target", target, stream_target, explicit[1])):
@@ -238,7 +248,7 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         return (item.get("codec_type") == "subtitle"
                 and normalized_rewrite_codec(str(item.get("codec_name") or "")) in REWRITE_SUBTITLE_CODECS)
 
-    same_file = Path(reference).resolve() == Path(target).resolve()
+    same_file = same_media_file(reference, target)
     ref_item = designated(reference, stream_ref) if stream_ref is not None else None
     if stream_target is None:
         excluded = str(ref_item.get("index")) if same_file and ref_item is not None else None
