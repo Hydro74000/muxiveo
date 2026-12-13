@@ -238,8 +238,9 @@ EVENT_SCHEMA: dict[str, Any] = {
             "code": {"type": "string", "description": "Codes connus : " + ", ".join(WARNING_CODES) + "."},
             "path": {"type": "string", "description": "unknown_key : chemin de la clé ignorée."},
             "origin": {"type": "string"},
-            "kind": {"enum": ["gaps", "samples"], "description": "sync_unverified : zones sans correspondance "
-                                                                  "(gaps) ou tout le film (samples)."},
+            "kind": {"enum": ["gaps", "samples", "junctions"],
+                     "description": "sync_unverified : zones sans correspondance (gaps), tout le film (samples) ou "
+                                    "jonctions de sous-titres sans position sûre (junctions)."},
             "zones": {"type": "array", "description": "sync_unverified : zones à relire (axe de sortie, ms).",
                       "items": {"type": "object", "required": ["start_ms", "end_ms"],
                                 "properties": {"start_ms": {"type": "number"}, "end_ms": {"type": "number"}}}},

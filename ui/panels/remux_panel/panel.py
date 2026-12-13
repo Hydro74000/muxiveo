@@ -931,6 +931,12 @@ class RemuxPanel(QWidget):
         # EncodePanel maintient des listes vidéo et audio indépendantes. Ne
         # reconstruire que celle affectée évite une seconde vague de widgets à
         # chaque clic ; l'ordre global reste synchronisé dans le handler DnD.
+        if (isinstance(entry, TrackEntry) and entry.track_type == "audio" and _item.column() == _TrackTable.COL_CHECK
+                and str(self._workflow_options.get("sync_mode", "") or "") == "physical"):
+            # Audio de sortie ajouté ou retiré : il porte le miroir physique des sous-titres de sa source (position de
+            # sortie d'une référence) ; les synchros liées à cette source suivent.
+            if self._propagate_sync({entry.file_id}):
+                self._track_table.refresh_all_entries_info()
         if isinstance(entry, TrackEntry) and entry.track_type == "video":
             self._emit_video_tracks()
         elif isinstance(entry, TrackEntry) and entry.track_type == "audio":
@@ -2294,7 +2300,7 @@ class RemuxPanel(QWidget):
                 "sa synchro est retirée, la nouvelle mesure prime.",
                 reference=self._source_label(released), target=self._source_label(entry.file_id),
             ))
-        position = self._track_calibration(reference) if reference is not None else SyncCalibration.linear(0)
+        position = self._output_calibration(reference) if reference is not None else SyncCalibration.linear(0)
         calibration = compose_calibrations(measured, position).for_track(entry.track_type)
         stored = effective_calibration(calibration, entry.track_type)
         offset = round(calibration.segments[0].shift_ms)
@@ -2552,7 +2558,7 @@ class RemuxPanel(QWidget):
                     # Source détachée de sa référence retirée (lien abandonné) : sa méthode reste à
                     # trancher, appliquée face à la position de la référence au retrait. Lien conservé
                     # (il suit la position de sa source) : position figée seulement au détachement.
-                    self._cadence_frozen_references[token] = self._track_calibration(removed[reference_id])
+                    self._cadence_frozen_references[token] = self._output_calibration(removed[reference_id])
                 # Le même flux porte l'analyse.
                 reference_id = stream[0].entry_id
             # Analyse d'une source lancée depuis une piste retirée : elle vaut encore pour la source.
@@ -2583,7 +2589,7 @@ class RemuxPanel(QWidget):
                 if entry is None or reference is None:
                     continue
                 calibration = compose_calibrations(
-                    link.relative, self._track_calibration(reference),
+                    link.relative, self._output_calibration(reference),
                 ).for_track(entry.track_type)
                 offset = round(calibration.segments[0].shift_ms)
                 # Comme `_apply_track_only_sync` : constante gardée (piste annulable, jamais
@@ -2855,8 +2861,9 @@ class RemuxPanel(QWidget):
         self._propagate_sync({file_id})
 
     def _relative_sync_calibration(self, entry: TrackEntry, reference: TrackEntry | None) -> SyncCalibration:
-        """Synchro de la piste exprimée face à l'audio d'origine de la référence (affichage du Synchro Studio)."""
-        current = self._track_calibration(entry)
+        """Synchro de la piste exprimée face à l'audio d'origine de la référence (affichage du Synchro Studio) :
+        positions de sortie (miroir physique compris), comme la validation."""
+        current = self._output_calibration(entry)
         inherits = self._track_inherits_source_sync(entry)
         if reference is None:
             return current
@@ -2864,17 +2871,17 @@ class RemuxPanel(QWidget):
             track_link = self._track_sync_links.get(entry.entry_id)
             if track_link is not None and track_link.reference_entry_id == reference.entry_id:
                 return track_link.relative
-            if same_applied_sync(current, self._track_calibration(reference)):
+            if same_applied_sync(current, self._output_calibration(reference)):
                 # Même fichier, même synchro appliquée (source, coupures, cadence) : aucun écart.
                 return SyncCalibration.linear(0)
         link = self._sync_links.get(entry.file_id) if inherits else None
         if link is not None and link.reference_file_id == reference.file_id and (
             link.reference_entry_id == reference.entry_id
             # Autre piste de la référence, à la même position (non recalée dans son fichier).
-            or same_applied_sync(self._reference_calibration(link), self._track_calibration(reference))
+            or same_applied_sync(self._reference_calibration(link), self._output_calibration(reference))
         ):
             return link.relative
-        position = self._track_calibration(reference)
+        position = self._output_calibration(reference)
         if effective_calibration(position) is None and not position.segments[0].shift_ms:
             return current
         return compose_calibrations(current, invert_calibration(position))
@@ -3471,7 +3478,7 @@ class RemuxPanel(QWidget):
             if effective_calibration(position) is None and not position.segments[0].shift_ms:
                 return measured
             return compose_calibrations(measured, position)
-        return compose_calibrations(measured, self._track_calibration(reference))
+        return compose_calibrations(measured, self._output_calibration(reference))
 
     def _released_track_position(self, entry: TrackEntry) -> SyncCalibration:
         """Position de la piste une fois la synchro de sa source retirée : nulle si elle suit sa
@@ -4387,7 +4394,7 @@ class RemuxPanel(QWidget):
                     and self._track_inherits_source_sync(analysed) else self._source_audio_track(file_id))
             if kept is not None:
                 applied = SyncCalibration.linear(int(kept.time_shift_ms or 0))
-        position = frozen_reference if frozen_reference is not None else self._track_calibration(reference)
+        position = frozen_reference if frozen_reference is not None else self._output_calibration(reference)
         calibration = self._keep_frozen_segments(
             compose_calibrations(self._decided_relative(resolved), position), applied, before, resolved,
         )
@@ -4461,7 +4468,7 @@ class RemuxPanel(QWidget):
                     moved.add(linked_id)
         else:
             calibration = self._keep_frozen_segments(
-                compose_calibrations(decided, self._track_calibration(reference)).for_track(entry.track_type),
+                compose_calibrations(decided, self._output_calibration(reference)).for_track(entry.track_type),
                 self._track_calibration(entry), before, resolved,
             )
             stored = (effective_calibration(calibration, entry.track_type)

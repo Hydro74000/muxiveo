@@ -153,3 +153,21 @@ def test_real_coherent_sync_warning_is_fully_declared(monkeypatch):
     (event,) = [event.to_dict() for event in sink.events]
     check_event(event, declared=tuple(key for key in event if key not in ("v", "job", "parent", "seq", "ts")))
     assert event["code"] == "sync_unverified" and event["zones"]
+
+
+def test_real_subtitle_junction_warning_is_fully_declared(monkeypatch, tmp_path):
+    """Jonction de sous-titres sans position sûre (``kind: junctions``) → événement conforme au schéma publié."""
+    import core.subtitles.match as match
+    from core.workflows.subtitle_sync_scan import review_warning
+    from tests.test_subtitle_sync_callers import _film, _scanner, _srt, _with_junction
+
+    film = _film(40)
+    ref, tgt = _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", film)
+    original = match.measure_subtitle_sync
+    monkeypatch.setattr(match, "measure_subtitle_sync", lambda *a, **k: _with_junction(original(*a, **k)))
+    message, fields = review_warning(_scanner().measure(ref, 0, tgt, 0))
+    sink = ListSink()
+    Emitter(sink).warning(message, **fields)
+    (event,) = [event.to_dict() for event in sink.events]
+    check_event(event, declared=tuple(key for key in event if key not in ("v", "job", "parent", "seq", "ts")))
+    assert event["kind"] == "junctions"

@@ -2321,3 +2321,53 @@ def test_subtitle_reference_in_physical_mirror_composes_with_its_output_position
     cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -900)))
     panel._on_subtitle_sync_done(srt.entry_id, ref_srt.entry_id, 400, 0.97, cuts)
     assert panel._source_calibration("B").segments[0].shift_ms == 1_000
+
+
+# ── Relecture n° 28 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _reference_in_physical_mirror(panel, tracks):
+    """Référence SRT de A placée à +600 ms par le miroir physique (0 ms au tableau)."""
+    ref_audio, ref_srt = tracks["A"]
+    panel._workflow_options["sync_mode"] = "physical"
+    panel._on_audio_sync_done(ref_audio.entry_id, tracks["C"][0].entry_id, 600, 0.95, None)
+    current = _current(panel, ref_srt)
+    current.time_shift_ms, current.sync_calibration, current.sync_rewrite_mode = 0, None, ""
+    return ref_audio, current
+
+
+def test_proposal_on_an_own_track_composes_with_the_reference_output_position(mirror):
+    panel, tracks, _logs, _finished = mirror
+    _ref_audio, ref_srt = _reference_in_physical_mirror(panel, tracks)
+    _audio, srt, _pgs = tracks["B"]
+    srt.sync_own, srt.sync_calibration, srt.time_shift_ms = "user", SyncCalibration.linear(100).to_dict(), 100
+    panel._own_sync_entry_ids.add(srt.entry_id)
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -900)))
+    panel._on_subtitle_sync_done(srt.entry_id, ref_srt.entry_id, 400, 0.97, cuts)
+    current = _current(panel, srt)
+    assert current.sync_own == "user" and panel._track_calibration(current).segments[0].shift_ms == 1_000
+
+
+def test_studio_relative_position_uses_the_reference_output_position(mirror):
+    """Cible héritière à 0 ms, référence en miroir à +600 ms : le Studio affiche −600 ms (relatif), comme la
+    validation le recompose."""
+    panel, tracks, _logs, _finished = mirror
+    _ref_audio, ref_srt = _reference_in_physical_mirror(panel, tracks)
+    _audio, srt, _pgs = tracks["B"]
+    assert panel._relative_sync_calibration(_current(panel, srt), ref_srt) == SyncCalibration.linear(-600)
+
+
+def test_unchecking_the_mirror_audio_recomputes_the_linked_target(mirror):
+    from PySide6.QtCore import Qt
+
+    panel, tracks, _logs, _finished = mirror
+    ref_audio, ref_srt = _reference_in_physical_mirror(panel, tracks)
+    _audio, srt, _pgs = tracks["B"]
+    cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -900)))
+    panel._on_subtitle_sync_done(srt.entry_id, ref_srt.entry_id, 400, 0.97, cuts)
+    assert panel._source_calibration("B").segments[0].shift_ms == 1_000
+    table = panel._track_table
+    row = next(row for row in range(table.rowCount())
+               if table.item(row, table.COL_CHECK).data(Qt.ItemDataRole.UserRole).entry_id == ref_audio.entry_id)
+    table.item(row, table.COL_CHECK).setCheckState(Qt.CheckState.Unchecked)
+    assert panel._source_calibration("B").segments[0].shift_ms == 400
