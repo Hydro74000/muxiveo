@@ -529,14 +529,17 @@ class AudioSyncScanner:
     def _with_output_method_bias(self, calibration: SyncCalibration, reference: AudioSyncTrack,
                                  donor: AudioSyncTrack, samples, window: float, measure_method: str,
                                  measure_kwargs: dict[str, Any], log,
-                                 samples_filter: str | None = None) -> SyncCalibration:
+                                 samples_filter: str | None = None,
+                                 sample_mixes=None) -> SyncCalibration:
         """Synchro mesurée en `measure_method`, sortie dans une autre méthode : l'écart propre à
         celle-ci (atempo : avance de 6 à 22 ms selon cadence et débit, fenêtres WSOLA), mesuré aux
         positions les plus sûres, est ajouté à toute la synchro. Moins de 3 mesures
         concordantes : synchro de la mesure conservée (écart inférieur au seuil de perception).
 
         `samples_filter` : filtre des mesures ponctuelles ; égal au filtre exact, elles sont reprises
-        telles quelles (même position, fenêtre et options) au lieu d'être refaites."""
+        telles quelles (même position, fenêtre et options) au lieu d'être refaites.
+        `sample_mixes` : mixage hors dialogues de chaque mesure (aligné sur `samples`), repris par
+        les deux mesures de sa position."""
         import numpy as np
         from core.workflows.cadence import build_cadence_audio_filter
 
@@ -550,18 +553,22 @@ class AudioSyncScanner:
         differences: list[float] = []
         exact_measured = 0
         reuse = samples_filter == exact_filter
-        for sample in sorted(samples, key=lambda item: -item["confidence"])[:_OUTPUT_BIAS_POSITIONS]:
+        mixes = list(sample_mixes) if sample_mixes is not None and len(sample_mixes) == len(samples) \
+            else [None] * len(samples)
+        ranked = sorted(zip(samples, mixes), key=lambda item: -item[0]["confidence"])
+        for sample, mix in ranked[:_OUTPUT_BIAS_POSITIONS]:
             self._check_cancelled()
             position = sample["start_ms"] / 1000.0
+            kwargs = {"downmixes": mix} if mix else measure_kwargs
             try:
                 if reuse:
                     exact = sample["shift_ms"]
                 else:
                     exact, _ = self.measure(reference, donor, position, window, cadence_filter=exact_filter,
-                                            speed_factor=mismatch.speed_factor, **measure_kwargs)
+                                            speed_factor=mismatch.speed_factor, **kwargs)
                 exact_measured += 1
                 applied, _ = self.measure(reference, donor, position, window, cadence_filter=output_filter,
-                                          speed_factor=mismatch.speed_factor, **measure_kwargs)
+                                          speed_factor=mismatch.speed_factor, **kwargs)
             except AudioSyncError:
                 continue
             differences.append(applied - exact)
@@ -705,61 +712,64 @@ class AudioSyncScanner:
         """(conversion, méthode de mesure, mesures) d'une conversion déduite de la pente, confirmée
         par de nouvelles mesures sur les mêmes fenêtres ; None si aucune ne tient.
 
-        Chaque fenêtre est remesurée (même mixage ; asetrate puis atempo), dans la durée commune du
-        rapport essayé : une fenêtre perdue écarte la conversion. Décalages constants : retenue.
-        Sinon, avec l'analyse continue (coupes possibles), celle dont le plus de mesures voisines
-        restent égales, si c'est au moins la moitié et davantage que sans elle : une dispersion
-        réduite ne suffit pas (une coupe inclinée par un faux rapport s'y réduit aussi).
+        Chaque fenêtre est remesurée (même mixage) dans la durée commune du rapport essayé, en
+        asetrate puis, si une fenêtre échoue, en atempo sur toutes : une fenêtre perdue écarte la
+        conversion. Décalages constants : retenue. Sinon, avec l'analyse continue (coupes
+        possibles), celle dont le plus de mesures voisines restent égales (au moins la moitié et
+        davantage que sans elle ; à égalité, la plus faible dérive entre ces voisines) : une
+        dispersion réduite ne suffit pas (une coupe inclinée par un faux rapport s'y réduit aussi).
         """
         from core.workflows.cadence import build_cadence_audio_filter
 
-        def steady_pairs(items) -> int:
-            return sum(1 for first, second in zip(items, items[1:])
-                       if abs(first["shift_ms"] - second["shift_ms"]) <= drift_threshold_ms)
+        def steady(items) -> tuple[int, float]:
+            """(paires voisines égales, −dérive cumulée entre elles) : plus grand = meilleur."""
+            deltas = [abs(first["shift_ms"] - second["shift_ms"]) for first, second in zip(items, items[1:])]
+            kept = [delta for delta in deltas if delta <= drift_threshold_ms]
+            return len(kept), -sum(kept)
 
-        baseline = steady_pairs(samples)
-        reference_duration, donor_duration = self.duration(reference), self.duration(donor)
-        best = None
-        for candidate in candidates[:2]:
-            limit = min(reference_duration, donor_duration / candidate.speed_factor)
-            method: str | None = None
-            remeasured: list[dict[str, Any]] = []
+        def remeasure(candidate, method: str, limit: float):
+            cadence_filter = build_cadence_audio_filter(candidate, method)
+            measured = []
             for sample, mix in zip(samples, sample_mixes):
                 self._check_cancelled()
                 position = sample["start_ms"] / 1000.0
                 if position + window > limit:
+                    return None
+                try:
+                    offset, confidence = self.measure(
+                        reference, donor, position, window, cadence_filter=cadence_filter,
+                        speed_factor=candidate.speed_factor, **({"downmixes": mix} if mix else measure_kwargs))
+                except AudioSyncError:
+                    self._check_cancelled()
+                    return None
+                self._check_cancelled()
+                measured.append({"start_ms": sample["start_ms"], "shift_ms": offset, "confidence": confidence})
+            return measured
+
+        baseline = steady(samples)
+        pairs = len(samples) - 1
+        reference_duration, donor_duration = self.duration(reference), self.duration(donor)
+        best = None
+        for candidate in candidates[:2]:
+            limit = min(reference_duration, donor_duration / candidate.speed_factor)
+            remeasured = None
+            for method in ("asetrate", "atempo"):
+                remeasured = remeasure(candidate, method, limit)
+                if remeasured is not None:
                     break
-                kwargs = {"downmixes": mix} if mix else measure_kwargs
-                measured = None
-                for attempt in ((method,) if method else ("asetrate", "atempo")):
-                    try:
-                        measured = self.measure(
-                            reference, donor, position, window,
-                            cadence_filter=build_cadence_audio_filter(candidate, attempt),
-                            speed_factor=candidate.speed_factor, **kwargs)
-                    except AudioSyncError:
-                        self._check_cancelled()
-                        continue
-                    method = attempt
-                    break
-                if measured is None:
-                    break
-                offset, confidence = measured
-                remeasured.append({"start_ms": sample["start_ms"], "shift_ms": offset, "confidence": confidence})
-            if method is None or len(remeasured) < len(samples):
-                log(f"Cadence {candidate.description} : {len(samples) - len(remeasured)} fenêtre(s) "
-                    "non remesurée(s) après conversion, écartée.")
+            if remeasured is None:
+                log(f"Cadence {candidate.description} : fenêtre(s) non remesurée(s) après conversion, écartée.")
                 continue
             shifts = [item["shift_ms"] for item in remeasured]
             new_spread = max(shifts) - min(shifts)
-            steady = steady_pairs(remeasured)
+            score = steady(remeasured)
             log(f"Cadence {candidate.description} : écart {new_spread:.1f} ms après conversion, "
-                f"{steady}/{len(samples) - 1} mesures voisines égales (contre {baseline}).")
+                f"{score[0]}/{pairs} mesures voisines égales (contre {baseline[0]}).")
             if new_spread <= drift_threshold_ms:
                 return candidate, method, remeasured
-            if (detect_cuts and steady > baseline and 2 * steady >= len(samples) - 1
-                    and (best is None or steady > best[0])):
-                best = (steady, candidate, method, remeasured)
+            if (detect_cuts and score[0] > baseline[0] and 2 * score[0] >= pairs
+                    and (best is None or score > best[0])):
+                best = (score, candidate, method, remeasured)
         return best[1:] if best is not None else None
 
     def _uncertain_sync(self, calibration: SyncCalibration, samples, total: int, spread: float,
@@ -952,7 +962,8 @@ class AudioSyncScanner:
                 cadence_pitch_analysis=pitch_analysis,
                 quick_check=quick,
                 cadence_method_auto=is_auto_method,
-            ), reference, donor, samples, window, measure_method, measure_kwargs, log, samples_filter)
+            ), reference, donor, samples, window, measure_method, measure_kwargs, log, samples_filter,
+            sample_mixes)
             if not unmeasured:
                 return calibration
             # Sans analyse continue (--detect-cuts absent), des fenêtres non mesurées rendent le résultat incertain.
@@ -986,7 +997,7 @@ class AudioSyncScanner:
                 if pitch_analysis is not None:
                     log(f"Analyse acoustique de cadence : méthode '{pitch_analysis.selected_method}' sélectionnée — {pitch_analysis.details}")
             if not detect_cuts:
-                return self._with_output_method_bias(SyncCalibration(
+                calibration = self._with_output_method_bias(SyncCalibration(
                     (SyncSegment(0, float(np.median(shifts))),),
                     weakest,
                     tuple(samples),
@@ -994,7 +1005,12 @@ class AudioSyncScanner:
                     cadence_audio_method=active_cadence_method,
                     cadence_pitch_analysis=pitch_analysis,
                     cadence_method_auto=is_auto_method,
-                ), reference, donor, samples, window, measure_method, measure_kwargs, log, samples_filter)
+                ), reference, donor, samples, window, measure_method, measure_kwargs, log, samples_filter,
+                    sample_mixes)
+                if not unmeasured:
+                    return calibration
+                return self._uncertain_sync(calibration, samples, len(positions), spread, donor,
+                                            f"{unmeasured} fenêtre(s) non mesurée(s)", log, warn)
 
         if not detect_cuts:
             raise AudioSyncError("Dérive détectée ; utiliser --detect-cuts ou une calibration manuelle.")
@@ -1072,7 +1088,8 @@ class AudioSyncScanner:
                 cadence_audio_method=active_cadence_method,
                 cadence_pitch_analysis=pitch_analysis,
                 cadence_method_auto=is_auto_method,
-            ), reference, donor, samples, window, measure_method, measure_kwargs, log, samples_filter),
+            ), reference, donor, samples, window, measure_method, measure_kwargs, log, samples_filter,
+                sample_mixes),
                 samples, len(positions), spread, donor, str(exc).removesuffix(" ; calibration manuelle requise."),
                 log, warn)
         calibration = self._with_output_method_bias(SyncCalibration(
@@ -1081,7 +1098,8 @@ class AudioSyncScanner:
             cadence_audio_method=active_cadence_method,
             cadence_pitch_analysis=pitch_analysis,
             cadence_method_auto=is_auto_method,
-        ), reference, donor, samples, window, measure_method, measure_kwargs, log, samples_filter)
+        ), reference, donor, samples, window, measure_method, measure_kwargs, log, samples_filter,
+            sample_mixes)
         if unverified:
             proposal = AudioSyncReviewRequired(
                 f"Synchro cohérente à valider : {len(unverified)} zone(s) sans correspondance, "

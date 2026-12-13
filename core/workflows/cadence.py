@@ -320,41 +320,52 @@ def acoustic_cadence_candidates(
     if span < min_span_ms:
         return ()
 
-    # Régression linéaire y = slope * t + intercept
+    slopes = []
+    # Régression linéaire y = slope * t + intercept, retenue si les mesures s'alignent (R²).
     denom = np.sum((t - np.mean(t)) ** 2)
-    if denom <= 0:
-        return ()
-
-    slope = float(np.sum((t - np.mean(t)) * (y - np.mean(y))) / denom)
-    intercept = float(np.mean(y) - slope * np.mean(t))
-
-    y_pred = slope * t + intercept
-    ss_res = float(np.sum((y - y_pred) ** 2))
-    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
-    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
-
-    if r2 < r2_threshold:
-        return ()
+    if denom > 0:
+        slope = float(np.sum((t - np.mean(t)) * (y - np.mean(y))) / denom)
+        intercept = float(np.mean(y) - slope * np.mean(t))
+        ss_res = float(np.sum((y - (slope * t + intercept)) ** 2))
+        ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+        r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
+        if r2 >= r2_threshold:
+            slopes.append((slope, r2))
+    # Pente robuste à une coupe : médiane des pentes entre mesures voisines, toutes concordantes
+    # sauf une (la coupe inclinerait la régression hors de la plage du rapport).
+    order = np.argsort(t)
+    ts, ys = t[order], y[order]
+    gaps = np.diff(ts)
+    if len(gaps) >= 3 and np.all(gaps > 0):
+        neighbours = np.diff(ys) / gaps
+        median = float(np.median(neighbours))
+        agreeing = int(np.sum(np.abs(neighbours - median) <= 0.1 * abs(median)))
+        if median != 0 and agreeing >= len(neighbours) - 1:
+            slopes.append((median, agreeing / len(neighbours)))
 
     current = active_cadence(applied)
     applied_speed = current.speed_factor if current is not None else 1.0
     applied_ratio = _ratio_of(current) if current is not None else None
-    total_slope = 1.0 - applied_speed * (1.0 - slope)
-    found = []
-    for mismatch, low, high, min_drift_ms, min_samples in _acoustic_slope_candidates():
-        expected = 1.0 - mismatch.speed_factor
-        if not (low <= abs(total_slope) <= high and expected * total_slope > 0):
-            continue
-        # Dérive totale trop faible ou trop peu de mesures : une coupe ou une dérive d'horloge
-        # s'y confondrait avec la conversion.
-        if abs(slope) * span < min_drift_ms or len(valid) < min_samples:
-            continue
-        if applied_ratio is not None and _ratio_of(mismatch) == applied_ratio:
-            continue
-        found.append(mismatch)
-    found.sort(key=lambda item: abs(1.0 - item.speed_factor - total_slope))
-    confidence = round(min(1.0, float(r2)), 3)
-    return tuple(replace(item, confidence=confidence, detection_method="acoustic_slope") for item in found)
+    found: dict[Fraction, tuple[float, float, CadenceMismatch]] = {}
+    for slope, fit in slopes:
+        total_slope = 1.0 - applied_speed * (1.0 - slope)
+        for mismatch, low, high, min_drift_ms, min_samples in _acoustic_slope_candidates():
+            expected = 1.0 - mismatch.speed_factor
+            if not (low <= abs(total_slope) <= high and expected * total_slope > 0):
+                continue
+            # Dérive totale trop faible ou trop peu de mesures : une coupe ou une dérive d'horloge
+            # s'y confondrait avec la conversion.
+            if abs(slope) * span < min_drift_ms or len(valid) < min_samples:
+                continue
+            ratio = _ratio_of(mismatch)
+            if applied_ratio is not None and ratio == applied_ratio:
+                continue
+            distance = abs(expected - total_slope)
+            if ratio not in found or distance < found[ratio][0]:
+                found[ratio] = (distance, fit, mismatch)
+    ranked = sorted(found.values(), key=lambda item: item[0])
+    return tuple(replace(mismatch, confidence=round(min(1.0, float(fit)), 3), detection_method="acoustic_slope")
+                 for _distance, fit, mismatch in ranked)
 
 
 def _ratio_of(mismatch: CadenceMismatch) -> Fraction:

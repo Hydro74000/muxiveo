@@ -876,3 +876,82 @@ def test_inaudible_pitch_choice_only_below_threshold():
     silent = np.zeros(10)
     assert analyze_cadence_pitch(silent, silent, silent, mismatch=film).selected_method == "asetrate"
     assert inaudible_pitch_choice(detect_cadence_from_metadata("24/1", "25/1")) is None
+
+
+def test_verify_acoustic_cadence_tie_broken_by_residual_drift(monkeypatch):
+    # Clip court, vrai 24/25 + coupe de 120 ms : les deux rapports PAL laissent 4/5 voisines égales ;
+    # le faux (essayé en premier) y garde ≈ 20 ms de dérive par intervalle, le bon aucune.
+    speed = 24 / 25
+
+    def measure(_r, _d, p, _w, cadence_filter=None, speed_factor=1.0, **_k):
+        return (1 - speed / speed_factor) * p * 1000.0 + (120.0 if p >= 50 else 0.0), 0.9
+
+    samples = _points((0, 20, 40, 60, 80, 100), lambda t: (1 - speed) * t * 1000.0 + (120.0 if t >= 50 else 0.0))
+    wrong, right = detect_cadence_from_metadata("24000/1001", "25/1"), detect_cadence_from_metadata("24/1", "25/1")
+    candidate, _method, _ = _verify(monkeypatch, measure, samples, [wrong, right], durations=(190.0, 190.0))
+    assert candidate.speed_ratio == "24/25"
+
+
+def test_detect_cadence_acoustic_robust_to_one_cut():
+    # Épisode de 40 min, vrai 1000/1001 + coupe médiane de 600 ms : la régression sort de la plage
+    # (≈ 1,3 ms/s), la pente entre voisines reste celle du rapport.
+    times = (0, 460, 920, 1380, 1840, 2300)
+    samples = _points(times, lambda t: (1 - 1000 / 1001) * t * 1000.0 + (600.0 if t >= 1150 else 0.0))
+    assert detect_cadence_from_acoustic_samples(samples).speed_ratio == "1000/1001"
+
+
+def test_verify_acoustic_cadence_retries_every_window_in_atempo(monkeypatch):
+    from core.workflows.audio_sync import AudioSyncError
+
+    def measure(_r, _d, p, _w, cadence_filter=None, speed_factor=1.0, **_k):
+        if p >= 4000 and "atempo" not in (cadence_filter or ""):
+            raise AudioSyncError("asetrate ne corrèle plus")
+        return 5.0, 0.9
+
+    samples = _points((0, 2000, 4000, 6000), lambda t: 0.001 * t * 1000.0)
+    candidate, method, remeasured = _verify(
+        monkeypatch, measure, samples, [detect_cadence_from_metadata("24000/1001", "24/1")])
+    assert method == "atempo" and len(remeasured) == 4
+
+
+def test_audio_sync_scanner_acoustic_cadence_with_unmeasured_windows_needs_review(monkeypatch):
+    from core.workflows.audio_sync import AudioSyncError, AudioSyncReviewRequired, AudioSyncTrack
+
+    scanner = _drifting_scanner(monkeypatch, 1000 / 1001)
+    base = scanner.measure
+
+    def measure(ref, don, p, win, cadence_filter=None, speed_factor=1.0, **kwargs):
+        if p >= 5000:
+            raise AudioSyncError("corrélation insuffisante")
+        return base(ref, don, p, win, cadence_filter=cadence_filter, speed_factor=speed_factor, **kwargs)
+
+    monkeypatch.setattr(scanner, "measure", measure)
+    with pytest.raises(AudioSyncReviewRequired):
+        scanner.scan(AudioSyncTrack(Path("r.mkv"), 1), AudioSyncTrack(Path("d.mkv"), 1),
+                     detect_cuts=False, drift_threshold_ms=25, cadence_audio_method="asetrate",
+                     log=lambda _m: None)
+    assert issubclass(AudioSyncReviewRequired, AudioSyncError)
+
+
+def test_output_method_bias_keeps_each_window_mix(monkeypatch):
+    from core.workflows.audio_sync import AudioSyncTrack
+    from core.workflows.audio_sync_scan import AudioSyncScanner
+
+    scanner = AudioSyncScanner("ffmpeg", "ffprobe")
+    calls = []
+
+    def measure(_r, _d, p, _w, cadence_filter=None, speed_factor=1.0, downmixes=None, **_k):
+        calls.append((p, downmixes))
+        return (82.0 if "atempo" in (cadence_filter or "") else 100.0), 0.9
+
+    monkeypatch.setattr(scanner, "measure", measure)
+    film = detect_cadence_from_metadata("24000/1001", "24/1")
+    samples = _points((0, 1000, 2000), lambda t: 100.0)
+    mixes = [None, ("fl+fr", "fl+fr"), None]
+    calibration = scanner._with_output_method_bias(
+        SyncCalibration((SyncSegment(0, 100.0),), 0.9, tuple(samples), cadence_mismatch=film,
+                        cadence_audio_method="atempo"),
+        AudioSyncTrack(Path("r.mkv"), 1), AudioSyncTrack(Path("d.mkv"), 1), samples, 60.0, "asetrate", {},
+        lambda _m: None, None, mixes)
+    assert calibration.segments[0].shift_ms == pytest.approx(82.0)
+    assert all(mix == ("fl+fr", "fl+fr") for p, mix in calls if p == 1000.0)
