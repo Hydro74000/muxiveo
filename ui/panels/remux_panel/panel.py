@@ -2149,8 +2149,12 @@ class RemuxPanel(QWidget):
         source_index = self._source_index_for_file_id(file_id)
         previous = self._chapter_sync_calibration_for_index(source_index)
         stored = None if negligible else effective_calibration(calibration)
+        # Instants des sous-titres seuls : une correction de hauteur audio sans coupe ni cadence reste un décalage.
+        subtitle_constant = stored is None or effective_calibration(stored, "subtitle") is None
+        if subtitle_constant:
+            self._release_policy_protections(file_id)  # sous-titres image protégés : de nouveau décalés
         # Positions des sous-titres image d'une source mesurée sur un sous-titre, lues avant tout changement.
-        kept = self._bitmap_positions(file_id) if stored is not None else {}
+        kept = {} if subtitle_constant else self._bitmap_positions(file_id)
         if source_index is not None:
             if stored is not None:
                 self._workflow_options.setdefault("sync_calibrations", {})[str(source_index)] = stored.to_dict()
@@ -2159,8 +2163,22 @@ class RemuxPanel(QWidget):
         offset = 0 if negligible else round(calibration.segments[0].shift_ms)
         updated = self._apply_source_sync_offset(file_id, offset, previous_calibration=previous)
         self._sync_entry_calibrations()
-        self._apply_bitmap_policy(file_id, kept, constant=stored is None)
+        self._apply_bitmap_policy(file_id, kept, constant=subtitle_constant)
         return updated
+
+    def _release_policy_protections(self, file_id: str) -> None:
+        """Lien mesuré sur un sous-titre redevenu constant : les sous-titres image que la politique avait protégés
+        (coupes ou cadence) suivent de nouveau leur source (décalage conteneur forcé ensuite)."""
+        from core.workflows.sync_ownership import SYNC_OWN_PROTECTED, subtitle_sync_eligible
+
+        link = self._sync_links.get(file_id)
+        if link is None or link.measured_kind != "subtitle":
+            return
+        for track in self._track_table.current_tracks():
+            if (track.file_id == file_id and track.is_subtitle and not subtitle_sync_eligible(track)
+                    and track.sync_own == SYNC_OWN_PROTECTED and track.entry_id in self._own_sync_entry_ids
+                    and self._track_type_inherits_source_sync(track)):
+                self._release_track_sync(track)
 
     def _release_policy_offsets(self) -> None:
         """Décalages conteneur forcés par la politique d'une mesure sous-titre retirés (annulation de toutes les

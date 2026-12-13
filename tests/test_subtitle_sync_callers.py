@@ -2105,3 +2105,33 @@ def test_studio_discarded_result_keeps_the_loaded_review_zones(studio_env, tmp_p
     assert dialog._on_auto_sub_sync_ready(replace(SyncCalibration.linear(0), cadence_mismatch=hint)) is False
     assert dialog.review_ranges_ms
     dialog.close()
+
+
+# ── Relecture n° 22 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_bitmap_protection_is_lifted_when_the_link_becomes_constant_again(mirror):
+    from core.workflows.sync_ownership import SYNC_REWRITE_MODE_OFFSET
+
+    panel, tracks, _logs, _finished = mirror
+    _audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    assert _current(panel, pgs).sync_own == "protected"
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 300, 0.95, None)
+    srt, pgs = _current(panel, srt), _current(panel, pgs)
+    assert srt.time_shift_ms == pgs.time_shift_ms == 900
+    assert pgs.sync_own == "" and pgs.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
+
+
+def test_pitch_only_source_calibration_still_shifts_the_bitmaps(mirror):
+    from core.workflows.sync_ownership import SYNC_REWRITE_MODE_OFFSET
+
+    panel, tracks, _logs, _finished = mirror
+    _audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    pitch_only = replace(SyncCalibration.linear(576), cadence_pitch_factor=0.96)
+    panel._set_source_calibration("B", pitch_only)
+    pgs = _current(panel, pgs)
+    assert pgs.sync_own == "" and pgs.time_shift_ms == 576 and pgs.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
