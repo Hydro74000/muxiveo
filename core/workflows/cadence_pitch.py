@@ -167,6 +167,27 @@ def spectral_pitch_shift_cents(
     return float(max_cents - best), float(scores[best])
 
 
+def inaudible_pitch_choice(mismatch: CadenceMismatch | None) -> CadencePitchAnalysis | None:
+    """Choix de méthode, sans mesure, d'une conversion dont l'écart de hauteur est inaudible
+    (1000/1001 : 1,7 cent) : 'asetrate', rééchantillonnage exact sans étirement. None sinon."""
+    if mismatch is None or mismatch.speed_factor <= 0:
+        return None
+    cents = 1200.0 * math.log2(1.0 / mismatch.speed_factor)
+    if abs(cents) >= _INAUDIBLE_PITCH_CENTS:
+        return None
+    return CadencePitchAnalysis(
+        selected_method="asetrate",
+        pitch_shift_semitones=0.0,
+        spectral_corr_asetrate=0.0,
+        spectral_corr_atempo=0.0,
+        f0_ref_hz=0.0,
+        f0_donor_hz=0.0,
+        confidence=1.0,
+        details=(f"choix de méthode, écart de hauteur de la conversion ({cents:+.1f} cent) sous le seuil "
+                 "audible : 'asetrate' (rééchantillonnage exact, sans étirement)"),
+    )
+
+
 def analyze_cadence_pitch(
     ref_samples: ndarray,
     donor_ase_samples: ndarray,
@@ -175,6 +196,8 @@ def analyze_cadence_pitch(
     mismatch: CadenceMismatch | None = None,
 ) -> CadencePitchAnalysis:
     """Analyse acoustique comparant les hypothèses 'asetrate' et 'atempo' contre la référence."""
+    if (inaudible := inaudible_pitch_choice(mismatch)) is not None:
+        return inaudible
     if np is None:
         raise ImportError("numpy est requis pour l'analyse acoustique de pitch.")
     n = min(len(ref_samples), len(donor_ase_samples), len(donor_ate_samples))
@@ -241,12 +264,6 @@ def analyze_cadence_pitch(
             details=details,
         )
 
-    if abs(expected_shift) * 100.0 < _INAUDIBLE_PITCH_CENTS:
-        return result("asetrate", pitch_shift, 0.9, (
-            f"Écart de hauteur de la conversion ({expected_shift * 100.0:+.1f} cent) sous le seuil "
-            "audible : méthode 'asetrate' (rééchantillonnage exact, sans étirement)"
-        ))
-
     # Transposition mesurée sur le spectre : tranche seule quand elle est nette et proche
     # de l'une des deux hypothèses (hauteur d'origine ou montée de la conversion).
     shift_cents, shift_score = spectral_pitch_shift_cents(ref, ate, sr)
@@ -258,7 +275,7 @@ def analyze_cadence_pitch(
     if spectral:
         selected = "asetrate" if abs(shift_cents - expected_cents) < abs(shift_cents) else "atempo"
         state = (
-            "accélération non compensée : la méthode 'asetrate' rétablit le pitch naturel d'origine"
+            "hauteur de la conversion non compensée : la méthode 'asetrate' rétablit le pitch naturel d'origine"
             if selected == "asetrate"
             else "hauteur déjà compensée : la méthode 'atempo' la conserve"
         )
@@ -286,7 +303,7 @@ def analyze_cadence_pitch(
         selected = "asetrate"
         conf = min(1.0, max(0.7, 0.7 + abs(delta_corr)))
         details = (
-            f"Accélération non compensée détectée (écart de {pitch_shift:+.2f} demi-ton) : "
+            f"Hauteur de la conversion non compensée (écart de {pitch_shift:+.2f} demi-ton) : "
             f"la méthode 'asetrate' rétablit le pitch naturel d'origine "
             f"(corrélation spectrale : {corr_ase:.3f} vs {corr_ate:.3f})"
         )

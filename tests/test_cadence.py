@@ -761,3 +761,118 @@ def test_real_speed_changes_are_still_detected():
     from core.workflows.cadence import detect_cadence_from_metadata
     assert detect_cadence_from_metadata("24000/1001", "25").cadence_type == CadenceType.PAL_TO_FILM_23976
     assert detect_cadence_from_metadata("24", "24000/1001").speed_factor == pytest.approx(1.001)
+
+
+# ── 8 bis. Confirmation d'une conversion déduite de la pente (_verify_acoustic_cadence) ───────
+
+def _verify(monkeypatch, measure, samples, candidates, *, detect_cuts=True, mixes=None, durations=(7800.0, 7800.0),
+            cancel=None):
+    from core.workflows.audio_sync import AudioSyncTrack
+    from core.workflows.audio_sync_scan import AudioSyncScanner
+
+    scanner = AudioSyncScanner("ffmpeg", "ffprobe", cancel_event=cancel)
+    ref, donor = AudioSyncTrack(Path("r.mkv"), 1), AudioSyncTrack(Path("d.mkv"), 1)
+    monkeypatch.setattr(scanner, "duration", lambda track: durations[0] if track is ref else durations[1])
+    monkeypatch.setattr(scanner, "measure", measure)
+    return scanner._verify_acoustic_cadence(
+        ref, donor, tuple(candidates), samples, mixes or [None] * len(samples), 60.0, 25.0, detect_cuts, {},
+        lambda _m: None)
+
+
+def _points(times_s, shift):
+    return [{"start_ms": t * 1000.0, "shift_ms": shift(t), "confidence": 0.9} for t in times_s]
+
+
+def test_verify_acoustic_cadence_cut_is_not_a_conversion(monkeypatch):
+    # Une coupe de 850 ms vue par 4 mesures (pente proche de 1000/1001) : le rapport incline les
+    # paliers, aucune paire voisine ne reste égale → écarté malgré une dispersion réduite.
+    def cut(t):
+        return 850.0 if t >= 500 else 0.0
+
+    def measure(_r, _d, p, _w, cadence_filter=None, speed_factor=1.0, **_k):
+        return (1 - 1 / speed_factor) * p * 1000.0 + cut(p), 0.9
+
+    samples = _points((0, 200, 800, 1000), cut)
+    assert _verify(monkeypatch, measure, samples, [detect_cadence_from_metadata("24000/1001", "24/1")]) is None
+
+
+def test_verify_acoustic_cadence_pal_with_cut_keeps_the_right_ratio(monkeypatch):
+    # Vrai 24/25 + coupe de 600 ms : le bon rapport laisse deux paliers, le faux (24000/25025) les incline.
+    speed = 24 / 25
+
+    def measure(_r, _d, p, _w, cadence_filter=None, speed_factor=1.0, **_k):
+        return (1 - speed / speed_factor) * p * 1000.0 + (600.0 if p >= 3000 else 0.0), 0.9
+
+    samples = _points((0, 1500, 3000, 4500, 6000, 7500), lambda t: (1 - speed) * t * 1000.0)
+    wrong, right = detect_cadence_from_metadata("24000/1001", "25/1"), detect_cadence_from_metadata("24/1", "25/1")
+    candidate, method, remeasured = _verify(monkeypatch, measure, samples, [wrong, right], durations=(7800.0, 7600.0))
+    assert candidate.speed_ratio == "24/25" and method == "asetrate"
+    assert [round(item["shift_ms"]) for item in remeasured] == [0, 0, 600, 600, 600, 600]
+    # Sans analyse continue, une coupe n'est jamais confirmée.
+    assert _verify(monkeypatch, measure, samples, [wrong, right], detect_cuts=False, durations=(7800.0, 7600.0)) is None
+
+
+def test_verify_acoustic_cadence_lost_windows_reject(monkeypatch):
+    # Remesures perdues après une coupe : la conversion n'est pas confirmée sur les seules premières.
+    from core.workflows.audio_sync import AudioSyncError
+
+    def measure(_r, _d, p, _w, cadence_filter=None, speed_factor=1.0, **_k):
+        if p >= 4000:
+            raise AudioSyncError("corrélation insuffisante")
+        return -2830.0, 0.9
+
+    samples = _points((0, 1500, 3000, 4500, 6000, 7500), lambda t: 0.001 * t * 1000.0)
+    assert _verify(monkeypatch, measure, samples, [detect_cadence_from_metadata("24000/1001", "24/1")]) is None
+
+
+def test_verify_acoustic_cadence_keeps_window_mix_and_falls_back_to_atempo(monkeypatch):
+    from core.workflows.audio_sync import AudioSyncError
+
+    calls = []
+    mixes = [None, ("fl+fr", "fl+fr"), None, None]
+
+    def measure(_r, _d, p, _w, cadence_filter=None, speed_factor=1.0, downmixes=None, **_k):
+        calls.append((p, downmixes, cadence_filter))
+        if "atempo" not in (cadence_filter or ""):
+            raise AudioSyncError("seul atempo corrèle")
+        if p == 2000 and downmixes is None:
+            raise AudioSyncError("dialogues différents")
+        return 10.0, 0.9
+
+    samples = _points((0, 2000, 4000, 6000), lambda t: 0.001 * t * 1000.0)
+    candidate, method, _ = _verify(monkeypatch, measure, samples, [detect_cadence_from_metadata("24000/1001", "24/1")],
+                                   mixes=mixes)
+    assert candidate.speed_ratio == "1000/1001" and method == "atempo"
+    assert (2000.0, ("fl+fr", "fl+fr")) in [(p, mix) for p, mix, _f in calls]
+
+
+def test_verify_acoustic_cadence_bounded_by_candidate_duration_and_cancellable(monkeypatch):
+    import threading
+
+    from core.workflows.audio_sync import AudioSyncError
+
+    def measure(_r, _d, p, _w, cadence_filter=None, speed_factor=1.0, **_k):
+        return 0.0, 0.9
+
+    # 25/24 sur deux pistes de 1000 s : la cible convertie ne dure que 960 s, la fenêtre à 910 s déborde.
+    samples = _points((0, 300, 600, 910), lambda t: 0.0)
+    pal = detect_cadence_from_metadata("25/1", "24/1")
+    assert _verify(monkeypatch, measure, samples, [pal], durations=(1000.0, 1000.0)) is None
+
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(AudioSyncError, match="annulée"):
+        _verify(monkeypatch, measure, samples, [pal], cancel=cancel)
+
+
+def test_inaudible_pitch_choice_only_below_threshold():
+    from core.workflows.cadence_pitch import analyze_cadence_pitch, inaudible_pitch_choice
+    import numpy as np
+
+    film = detect_cadence_from_metadata("24000/1001", "24/1")
+    choice = inaudible_pitch_choice(film)
+    assert choice is not None and choice.selected_method == "asetrate" and "choix de méthode" in choice.details
+    # Sans échantillon exploitable : même choix, aucune mesure présentée.
+    silent = np.zeros(10)
+    assert analyze_cadence_pitch(silent, silent, silent, mismatch=film).selected_method == "asetrate"
+    assert inaudible_pitch_choice(detect_cadence_from_metadata("24/1", "25/1")) is None
