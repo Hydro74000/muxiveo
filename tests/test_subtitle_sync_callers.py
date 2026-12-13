@@ -1647,3 +1647,71 @@ def test_playlists_of_two_discs_never_share_their_cache_identity(tmp_path):
     first, second = (file_identity(path) for path in playlists)
     assert first is not None and second is not None and first != second
     assert file_identity(playlists[0]) == first  # identité stable
+
+
+# ── Relecture n° 15 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_reader_refuses_an_optional_stream_ffprobe_declares_absent(monkeypatch, tmp_path):
+    """Sondes du contrôle en délai dépassé puis lecture : l'absence établie par FFprobe est refusée par le lecteur."""
+    from core.workflows.preparation_cache import PreparationCache
+
+    mkv = tmp_path / "film.mkv"
+    mkv.write_bytes(b"x")
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda *_a: _streams((0, "subtitle", "subrip", "eng")))
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda *_a: [])
+    with pytest.raises(cues_mod.SubtitleSyncError, match="Aucun flux"):
+        cues_mod.read_subtitle_cues(mkv, "0:s:m:language:ita?", run=lambda *_a, **_k: pytest.fail("FFmpeg lancé"),
+                                    cache=PreparationCache())
+
+
+def test_auto_kind_follows_the_second_check(monkeypatch, tmp_path):
+    srt_pair = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "eng"), (2, "audio", "eac3", "fre"),
+                        (3, "subtitle", "subrip", "eng"))
+
+    def failing_select(*_a):
+        raise cues_mod._NativeUnavailable("délai")
+
+    _first_attempt_times_out(monkeypatch, {"ref.mkv": srt_pair, "tgt.mkv": srt_pair}, lambda *_a: [])
+    monkeypatch.setattr(cues_mod, "_select_streams", failing_select)
+    measured: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: measured.append(1) or
+                        SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(900), method="text", confidence=1.0))
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "auto",
+           "stream_ref": "3", "stream_target": "3?"},
+          ports={"video_fps": lambda _path: None, "audio_scanner": lambda: pytest.fail("mesure acoustique")})
+    assert measured == [1]
+
+
+def test_subtitle_type_takes_the_reference_nature_from_the_check(monkeypatch, tmp_path):
+    payload = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "eng"), (2, "subtitle", "subrip", "eng"))
+    _first_attempt_times_out(monkeypatch, {"ref.mkv": payload, "tgt.mkv": payload}, lambda *_a: [])
+    natures: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, is_ref_sub=None, **_k: natures.append(is_ref_sub)
+                        or SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(0), method="acoustic",
+                                                            confidence=1.0))
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "subtitle",
+           "stream_ref": "0:1", "stream_target": "0:2"}, ports={"video_fps": lambda _path: None})
+    assert natures == [False]  # référence audio : mesure acoustique, jamais lue comme un SRT
+
+
+def test_two_titles_of_one_disc_and_retained_playlists(tmp_path):
+    from core.workflows.preparation_cache import PreparationCache, file_identity
+
+    root = tmp_path / "DISC"
+    (root / "BDMV" / "PLAYLIST").mkdir(parents=True)
+    (root / "BDMV" / "index.bdmv").write_bytes(b"x")
+    first, second = (root / "BDMV" / "PLAYLIST" / name for name in ("00800.mpls", "00801.mpls"))
+    first.write_bytes(b"x")
+    second.symlink_to(first)
+    assert file_identity(first) != file_identity(second)
+    cache = PreparationCache()
+    identity = file_identity(first)
+    assert identity is not None
+    cache.store_subtitle_cues(identity, ("select", "s"), (True, ()))
+    cache.retain([first])
+    assert cache.subtitle_cues(identity, ("select", "s")) == (True, ())

@@ -342,18 +342,24 @@ def test_ffmpeg_specifiers_are_resolved_by_ffprobe_else_passed_unchanged(tmp_pat
     film = tmp_path / "film.mkv"
     _srt_film(film)
     commands: list[list[str]] = []
-    selected: dict[str, list[int]] = {"ids": [0]}
-    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda *_args: selected["ids"])
+    # (réponse de FFprobe, flux) : refus de FFprobe = sélecteur non résoluble, confié tel quel à FFmpeg.
+    selected: dict[str, tuple[bool, list[dict]]] = {"ids": (True, [{"index": 0, "codec_type": "subtitle",
+                                                                    "codec_name": "subrip"}])}
+    monkeypatch.setattr(cues_mod, "select_stream_probe", lambda *_args: selected["ids"])
 
     def run(command, **_kwargs):
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
 
     assert read_subtitle_cues(film, "0:s:m:language:fre", run=run).reader == "matroska"  # une piste : native
-    selected["ids"] = []
+    selected["ids"] = (False, [])
     assert read_subtitle_cues(film, "0:s:m:language:eng", run=run).reader == "ffmpeg"
     command = commands[0]
     assert command[command.index("-map") + 1] == "0:s:m:language:eng" and "-copyts" not in command
+    # FFprobe a lu le fichier sans flux correspondant : refus, jamais une autre piste lue par FFmpeg.
+    selected["ids"] = (True, [])
+    with pytest.raises(SubtitleSyncError, match="Aucun flux"):
+        read_subtitle_cues(film, "0:s:m:language:ita?", run=run)
 
 
 def test_scanner_extract_cues_delegates_and_historic_cues_keeps_the_old_result(tmp_path, probe) -> None:
@@ -548,7 +554,7 @@ def test_optional_selector_suffix_is_resolved_and_kept_for_ffmpeg(tmp_path, prob
     assert read_subtitle_cues(film, "0:s:0?", element_count=3, run=_no_ffmpeg).reader == "matroska-cues"
     state, _calls = probe
     state["payload"] = {"format": {"start_time": "0", "format_name": "matroska,webm"}, "streams": []}
-    monkeypatch.setattr(cues_mod, "select_subtitle_streams", lambda *_a: [])
+    monkeypatch.setattr(cues_mod, "select_stream_probe", lambda *_a: (False, []))  # sélecteur refusé par FFprobe
     commands: list[list[str]] = []
 
     def run(command, **_kwargs):
@@ -664,18 +670,12 @@ def test_out_of_order_packets_give_a_warning_and_are_not_cached(tmp_path, probe,
     assert len(runs) == 2
 
 
-def test_optional_index_absent_from_the_probe_keeps_its_suffix(tmp_path, probe) -> None:
+def test_optional_index_absent_from_the_probe_is_refused(tmp_path, probe) -> None:
+    """Index absent des flux sondés : refus (FFmpeg ignorerait « ? » et lirait une autre piste)."""
     film = tmp_path / "film.mkv"
     _srt_film(film)
-    commands: list[list[str]] = []
-
-    def run(command, **_kwargs):
-        commands.append(command)
-        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nX\n", b"")
-
-    track = read_subtitle_cues(film, "0:5?", run=run)
-    assert commands[0][commands[0].index("-map") + 1] == "0:5?"
-    assert cues_mod.UNVERIFIED_STREAM_WARNING in track.warnings  # FFmpeg choisit : instants non vérifiés
+    with pytest.raises(SubtitleSyncError, match="Aucun flux"):
+        read_subtitle_cues(film, "0:5?", run=_no_ffmpeg)
 
 
 def test_undated_packets_keep_the_dated_minimum_and_flag_the_times(tmp_path, probe, monkeypatch) -> None:

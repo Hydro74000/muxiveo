@@ -856,13 +856,18 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
     probe_spec = stream.rstrip("?") if isinstance(stream, str) else stream
     index = resolve_subtitle_stream(payload, probe_spec)
     if index is not None and not any(str(item.get("index")) == str(index) for item in _payload_streams(payload)):
-        index = None  # flux absent : FFmpeg tranche avec le sélecteur d'origine (« ? » compris)
+        # Flux absent de la sonde : jamais confié à FFmpeg, qui ignorerait un flux facultatif (« ? ») et lirait
+        # une autre piste.
+        raise SubtitleSyncError(f"Aucun flux ne correspond à « {stream} » dans {path.name}.")
     if index is None and isinstance(probe_spec, str):
         try:
-            selected = select_subtitle_streams(path, ffprobe_stream_spec(probe_spec), ffprobe, cancel_event, cache)
+            answered, entries = select_stream_probe(path, ffprobe_stream_spec(probe_spec), ffprobe, cancel_event,
+                                                    cache)
         except _NativeUnavailable:
-            selected = []
-        index = selected[0] if len(selected) == 1 else None
+            answered, entries = False, []
+        if answered and not entries:  # FFprobe a lu le fichier : aucun flux ne correspond (même règle)
+            raise SubtitleSyncError(f"Aucun flux ne correspond à « {stream} » dans {path.name}.")
+        index = int(entries[0]["index"]) if len(entries) == 1 else None
     key = (index if index is not None else stream, READER_VERSION)
     if cache is not None and identity is not None and index is not None:
         cached = cache.subtitle_cues(identity, key)

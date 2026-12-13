@@ -174,6 +174,13 @@ class ShiftSubtitlesResult(Model):
     output: str
 
 
+def known_kind(known: dict[str, dict | None], side: str) -> str:
+    """Type (``audio`` / ``subtitle`` / ``video``) d'un flux établi par le contrôle des flux, ``""`` sinon."""
+    item = known.get(side)
+    kind = str(item.get("codec_type") or "") if item is not None else ""
+    return kind if kind in {"audio", "subtitle", "video"} else ""
+
+
 def _audio_scanner(request: SyncScanRequest, ctx: ExecutionContext) -> Any:
     return AudioSyncScanner(ctx.tool("ffmpeg"), ctx.tool("ffprobe"), cancel_event=ctx.cancel.event,
                             quick_check=quick_check_enabled(request, ctx.config),
@@ -251,18 +258,13 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
         # celui de la sonde (jamais contredit) ; sinon détection, puis contrôle rejoué sur les réponses qu'elle a
         # obtenues (un flux absent n'est jamais remplacé par la piste par défaut).
         known = check_streams(stream_ref, stream_target, given)
-
-        def kind_of(side: str, path: Path, selector: str) -> tuple[str, bool]:
-            item = known.get(side)
-            kind = str(item.get("codec_type") or "") if item is not None else ""
-            if kind in {"audio", "subtitle", "video"}:
-                return kind, True
-            return detect(ffprobe, path, selector, default="audio"), False
-
-        tgt_kind, tgt_known = kind_of("target", request.target, stream_target)
-        ref_kind, ref_known = kind_of("ref", request.ref, stream_ref)
-        if not (tgt_known and ref_known) and any(given):
-            check_streams(stream_ref, stream_target, given)
+        detected = {side: known_kind(known, side) or detect(ffprobe, path, selector, default="audio")
+                    for side, path, selector in (("target", request.target, stream_target),
+                                                 ("ref", request.ref, stream_ref))}
+        if not (known_kind(known, "target") and known_kind(known, "ref")) and any(given):
+            known = check_streams(stream_ref, stream_target, given)  # réponses obtenues entre-temps
+        tgt_kind = known_kind(known, "target") or detected["target"]
+        ref_kind = known_kind(known, "ref") or detected["ref"]
     elif request.type == "subtitle":
         tgt_kind = ref_kind = ""
         # Sélecteur omis : sous-titre texte éligible (cible), même langue d'abord (référence), sinon audio ;
@@ -281,9 +283,10 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
                 raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
             ref_kind = ""  # sélecteurs explicites : la lecture tranche (diagnostic de la mesure)
         assert stream_ref is not None and stream_target is not None
-        check_streams(stream_ref, stream_target, given)
+        known = check_streams(stream_ref, stream_target, given)
         tgt_kind = "subtitle"
-        ref_kind = ref_kind or detect(ffprobe, request.ref, stream_ref, default="subtitle")
+        # Nature établie par le contrôle d'abord (jamais contredite), puis choix des flux, puis détection.
+        ref_kind = known_kind(known, "ref") or ref_kind or detect(ffprobe, request.ref, stream_ref, default="subtitle")
     else:
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
         check_streams(stream_ref, stream_target, given)  # sélecteurs donnés ; même fichier : flux distincts établis

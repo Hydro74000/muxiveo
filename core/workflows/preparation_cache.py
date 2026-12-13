@@ -24,6 +24,18 @@ if TYPE_CHECKING:
 FileIdentity = tuple[str, int, int, int, int, int]
 
 
+def identity_key(path: Path) -> str:
+    """Clé de chemin d'une identité : chemin résolu ; playlist Blu-ray : racine de son disque et numéro du titre en
+    plus (le titre est ouvert depuis la racine, jamais depuis le MPLS, qui peut être un lien)."""
+    from core.bluray import find_disc_root, is_bluray_playlist, playlist_id_from_path
+
+    key = str(Path(path).resolve())
+    if is_bluray_playlist(path):
+        root = find_disc_root(path)
+        key = f"{Path(root).resolve() if root is not None else ''}|{playlist_id_from_path(Path(path))}|{key}"
+    return key
+
+
 def file_identity(path: Path) -> FileIdentity | None:
     """Chemin résolu, inode, taille et dates ; None si le fichier est illisible.
 
@@ -32,14 +44,7 @@ def file_identity(path: Path) -> FileIdentity | None:
     """
     try:
         stat = path.stat()
-        key = str(path.resolve())
-        from core.bluray import find_disc_root, is_bluray_playlist
-
-        if is_bluray_playlist(path):
-            # Playlist : titre ouvert depuis la racine de son disque, jamais depuis le MPLS (lien possible).
-            root = find_disc_root(path)
-            key = f"{Path(root).resolve() if root is not None else ''}|{key}"
-        return (key, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return (identity_key(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     except OSError:
         return None
 
@@ -73,7 +78,7 @@ class PreparationCache:
         kept: set[str] = set()
         for path in paths:
             try:
-                kept.add(str(Path(path).resolve()))
+                kept.add(identity_key(Path(path)))  # même clé que les identités mémorisées (playlists comprises)
             except (OSError, TypeError, ValueError):
                 continue
         self._results.retain(lambda key: bool(key[1] and key[1][0] in kept))
