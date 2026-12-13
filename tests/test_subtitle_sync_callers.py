@@ -206,8 +206,10 @@ def test_language_specifier_target_resolved_by_the_probe(probed, monkeypatch, tm
     probed["ref.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "eng"))
     probed["tgt.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "eng"))
     seen: list[str] = []
-    monkeypatch.setattr(cues_mod, "select_subtitle_streams",
-                        lambda path, spec, *_a: seen.append(spec) or ([1] if spec == "s:m:language:eng" else []))
+    monkeypatch.setattr(cues_mod, "select_stream_entries",
+                        lambda path, spec, *_a: seen.append(spec) or ([{"index": 1, "codec_type": "subtitle",
+                                                                         "codec_name": "subrip"}]
+                                                                       if spec == "s:m:language:eng" else []))
     assert default_sync_streams("ffprobe", tmp_path / "ref.mkv", tmp_path / "tgt.mkv", None,
                                 "0:s:m:language:eng") == ("0:1", "0:s:m:language:eng", "subtitle")
     assert seen == ["s:m:language:eng"]  # forme acceptée par `ffprobe -select_streams` (sans index d'entrée)
@@ -1146,3 +1148,109 @@ def test_explicit_subtitle_outside_the_text_rewrite_codecs_is_diagnosed(probed, 
     message = _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
                            "stream_ref": "0:s:0", "stream_target": "0:s:0"})
     assert "non pris en charge par la synchro automatique" in message
+
+
+# ── Relecture n° 9 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _probes_fail(monkeypatch, calls: list | None = None) -> None:
+    """Sondes FFprobe en échec (délai dépassé) ; ``calls`` : sondes tentées."""
+    from core.service.ops import sync as sync_ops
+
+    def failed(*_a, **_k):
+        if calls is not None:
+            calls.append(_a)
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+
+    def run_probe(*_a, **_k):
+        if calls is not None:
+            calls.append(_a)
+        raise OSError("délai")
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", failed)
+    monkeypatch.setattr(cues_mod, "_select_streams", failed)
+    monkeypatch.setattr(sync_ops, "run_probe", run_probe)
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+@pytest.mark.parametrize("selectors", [{"stream_ref": "0:s", "stream_target": "0:s:u"}, {"stream_target": "0:s:u"}])
+def test_same_text_file_is_refused_before_any_probe(monkeypatch, tmp_path, kind, selectors):
+    calls: list = []
+    _probes_fail(monkeypatch, calls)
+    srt = str(_srt(tmp_path / "one.srt", _film(seed=6)))
+    assert "même flux" in _validation({"ref": srt, "target": srt, "type": kind, **selectors})
+    assert calls == []
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_equal_normalized_selectors_are_refused_before_any_probe(monkeypatch, tmp_path, kind):
+    calls: list = []
+    _probes_fail(monkeypatch, calls)
+    one = tmp_path / "one.mkv"
+    one.write_bytes(b"x")
+    assert "même flux" in _validation({"ref": str(one), "target": str(one), "type": kind, "stream_ref": "0:1",
+                                       "stream_target": "1?"})
+    assert calls == []
+
+
+@pytest.mark.parametrize("selectors", [{"stream_target": "0:a:99?"}, {"stream_ref": "0:a:99?"}])
+def test_auto_same_file_with_an_absent_optional_audio_selector_is_refused(probed, tmp_path, selectors):
+    probed["one.mkv"] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "fre"))
+    (tmp_path / "one.mkv").touch()
+    one = str(tmp_path / "one.mkv")
+    assert "0:a:99?" in _validation({"ref": one, "target": one, "type": "auto", **selectors})
+
+
+def test_auto_same_file_with_unestablished_streams_is_refused(monkeypatch, tmp_path):
+    _probes_fail(monkeypatch)
+    one = tmp_path / "one.mkv"
+    one.write_bytes(b"x")
+    assert "non établi" in _validation({"ref": str(one), "target": str(one), "type": "auto",
+                                        "stream_target": "0:a:1"})
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_selective_fallback_keeps_the_codec_check(monkeypatch, tmp_path, kind):
+    """Sonde générale en échec : la sonde sélective porte type et codec, le diagnostic reste le même."""
+    from core.service.ops import sync as sync_ops
+
+    def failed(*_a, **_k):
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", failed)
+    monkeypatch.setattr(cues_mod, "_select_streams",
+                        lambda *_a: [{"index": 0, "codec_type": "subtitle", "codec_name": "text"}])
+    monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: (_ for _ in ()).throw(OSError("délai")))
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    message = _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
+                           "stream_ref": "0:s:0", "stream_target": "0:s:0"})
+    assert "« text »" in message
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_subtitle_without_codec_name_is_diagnosed(probed, tmp_path, kind):
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).touch()
+        probed[name] = _streams((0, "subtitle", "", "eng"))
+    message = _validation({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
+                           "stream_ref": "0:s:0", "stream_target": "0:s:0"})
+    assert "codec inconnu" in message
+
+
+@pytest.mark.parametrize("ineligible", ["target", "reference"])
+def test_right_click_never_measures_an_ineligible_subtitle(mirror, monkeypatch, ineligible):
+    panel, tracks, logs, finished = mirror
+    srt, reference = tracks["B"][1], tracks["A"][1]
+    (srt if ineligible == "target" else reference).orig_codec = "text"
+    for name in ("A", "C"):  # référence unique : la seule éligible écartée
+        if name != "A" or ineligible == "reference":
+            tracks[name][1].orig_codec = "text"
+    measured: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: measured.append(1))
+    monkeypatch.setattr(panel._executor, "submit", lambda callback: callback())
+    monkeypatch.setattr("ui.panels.remux_panel.panel._AudioSyncReferenceDialog",
+                        lambda *_a, **_k: pytest.fail("aucune référence éligible à proposer"))
+    panel._on_subtitle_sync_requested(srt)
+    assert measured == [] and finished == []
+    assert logs and logs[-1][0] in ("WARN", "ERROR")

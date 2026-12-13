@@ -575,32 +575,45 @@ def select_subtitle_streams(path: Path, spec: str, ffprobe: str, cancel_event: t
     """Index des flux qu'un spécificateur FFmpeg désigne (``ffprobe -select_streams``), mémorisés par identité du
     fichier dans ``cache`` (choix des flux et lecture d'une même mesure). Sélecteur refusé par FFprobe : aucun flux,
     réponse mémorisée aussi ; échec de lancement ou délai dépassé : exception, jamais mémorisée."""
+    return [int(item["index"]) for item in select_stream_entries(path, spec, ffprobe, cancel_event, cache)]
+
+
+def select_stream_entries(path: Path, spec: str, ffprobe: str, cancel_event: threading.Event | None,
+                          cache: PreparationCache | None = None) -> list[dict]:
+    """Flux désignés par un spécificateur FFmpeg (index, type, codec : même sonde que
+    :func:`select_subtitle_streams`, même mémoire)."""
     from core.workflows.preparation_cache import file_identity
 
     identity = file_identity(Path(path)) if cache is not None else None
     key = ("select", spec)
     cached = cache.subtitle_cues(identity, key) if cache is not None and identity else None
-    if cached is not None:
-        return list(cached)
-    try:
-        indexes = _select_streams(path, spec, ffprobe, cancel_event)
-    except _ProbeRejected:
-        indexes = []
-    if cache is not None and identity is not None and file_identity(Path(path)) == identity:
-        cache.store_subtitle_cues(identity, key, tuple(indexes))
-    return indexes
+    if cached is None:
+        try:
+            found = _select_streams(path, spec, ffprobe, cancel_event)
+        except _ProbeRejected:
+            found = []
+        cached = tuple(_stream_record(item) for item in found)
+        if cache is not None and identity is not None and file_identity(Path(path)) == identity:
+            cache.store_subtitle_cues(identity, key, cached)
+    return [{"index": index, "codec_type": kind, "codec_name": codec} for index, kind, codec in cached]
 
 
-def _select_streams(path: Path, spec: str, ffprobe: str, cancel_event: threading.Event | None) -> list[int]:
+def _stream_record(item: int | dict) -> tuple[int, str, str]:
+    if isinstance(item, int):
+        return item, "", ""
+    return int(item["index"]), str(item.get("codec_type") or ""), str(item.get("codec_name") or "")
+
+
+def _select_streams(path: Path, spec: str, ffprobe: str, cancel_event: threading.Event | None) -> list[dict]:
     from core.bluray import ffprobe_input_args
 
     try:
         source = ffprobe_input_args(path)
     except ValueError as exc:
         raise _NativeUnavailable(str(exc)) from exc
-    command = [ffprobe, "-v", "error", "-select_streams", spec, "-show_entries", "stream=index", "-of", "json",
-               *source]
-    return [int(item["index"]) for item in _payload_streams(_probe_json(command, cancel_event))
+    command = [ffprobe, "-v", "error", "-select_streams", spec, "-show_entries", "stream=index,codec_type,codec_name",
+               "-of", "json", *source]
+    return [item for item in _payload_streams(_probe_json(command, cancel_event))
             if str(item.get("index", "")).isdigit()]
 
 

@@ -47,25 +47,33 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
         return kind
     if cache is not None and title is None:
         from core.subtitles.cues import (
-            SubtitleSyncError, cached_subtitle_payload, ffprobe_stream_spec, select_subtitle_streams,
+            SubtitleSyncError, cached_subtitle_payload, ffprobe_stream_spec, select_stream_entries,
         )
 
         payload: dict | None = None
+        found: list[dict] = []
         try:
             payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
-            found = select_subtitle_streams(path, ffprobe_stream_spec(raw_spec), ffprobe, cancel_event, cache)
         except SubtitleSyncError as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise ProbeCancelledError(str(exc)) from exc
+        except Exception:  # nosec B110 — sonde partagée impossible : sonde sélective seule
             payload = None
-        except Exception:  # nosec B110 — sonde partagée impossible : sonde sélective ci-dessous
-            payload = None
+        try:  # sonde sélective mémorisée (index, type, codec), partagée avec le contrôle des flux
+            found = select_stream_entries(path, ffprobe_stream_spec(raw_spec), ffprobe, cancel_event, cache)
+        except SubtitleSyncError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProbeCancelledError(str(exc)) from exc
+        except Exception:  # nosec B110
+            found = []
+        entry: dict | None = found[0] if found else None
         if payload is not None:
             raw = payload.get("streams")
             items: list = raw if isinstance(raw, list) else []
-            entry = next((item for item in items if isinstance(item, dict) and found
-                          and str(item.get("index")) == str(found[0])), None)
-            output = str(entry.get("codec_type") or "").lower() if entry is not None else ""
+            entry = next((item for item in items if isinstance(item, dict) and entry is not None
+                          and str(item.get("index")) == str(entry.get("index"))), None)
+        output = str(entry.get("codec_type") or "").lower() if entry is not None else ""
+        if payload is not None or output in {"audio", "subtitle", "video"}:
             return output if output in {"audio", "subtitle", "video"} else default
     try:
         cmd = [str(ffprobe), "-v", "error", "-select_streams", selector,
@@ -201,14 +209,18 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     def detect(*args: Any, default: str) -> str:  # jeton transmis à toute fonction qui l'accepte (port CLI compris)
         return str(call_supported(port, *args, default=default, cancel_event=ctx.cancel.event, cache=probe_cache))
 
-    def check_streams(ref_selector: str, target_selector: str, explicit: tuple[bool, bool]) -> None:
-        """Sélecteurs donnés : flux absent ou sous-titre non éligible ; sélecteurs effectifs : même flux des deux côtés
-        d'un même fichier → ``validation``."""
-        from core.workflows.subtitle_sync_scan import StreamSelectionError, check_explicit_streams
+    def check_streams(ref_selector: str | None, target_selector: str | None, explicit: tuple[bool, bool] | None) -> None:
+        """Sélecteurs donnés : flux absent ou sous-titre non éligible ; même fichier : flux effectifs établis et
+        distincts → sinon ``validation``. ``explicit`` absent : seul le refus sans sonde (fichier texte, sélecteurs
+        égaux) s'applique."""
+        from core.workflows.subtitle_sync_scan import StreamSelectionError, check_explicit_streams, check_same_selectors
 
         try:
-            check_explicit_streams(ffprobe, request.ref, request.target, ref_selector, target_selector,
-                                   explicit=explicit, cancel_event=ctx.cancel.event, cache=probe_cache)
+            if explicit is None or ref_selector is None or target_selector is None:
+                check_same_selectors(request.ref, request.target, ref_selector, target_selector)
+            else:
+                check_explicit_streams(ffprobe, request.ref, request.target, ref_selector, target_selector,
+                                       explicit=explicit, cancel_event=ctx.cancel.event, cache=probe_cache)
         except StreamSelectionError as exc:
             raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
 
@@ -218,10 +230,11 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     stream_ref, stream_target = request.stream_ref, request.stream_target
     if request.type == "auto":
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
+        check_streams(stream_ref, stream_target, None)  # même flux évident : refusé avant toute sonde
         tgt_kind = detect(ffprobe, request.target, stream_target, default="audio")
         ref_kind = detect(ffprobe, request.ref, stream_ref, default="audio")
-        # Même flux jamais comparé à lui-même (type détecté ou non) ; cible sous-titre : sélecteurs donnés contrôlés
-        # (défaut « 0:a:0 » : historique, la mesure tranche).
+        # Même fichier : flux effectifs établis et distincts (type détecté ou non) ; cible sous-titre : sélecteurs
+        # donnés contrôlés (défaut « 0:a:0 » : historique, la mesure tranche).
         check_streams(stream_ref, stream_target, given if tgt_kind == "subtitle" else (False, False))
     elif request.type == "subtitle":
         tgt_kind = ref_kind = ""
@@ -231,6 +244,7 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
 
         choose = ctx.port("sync_streams", default_sync_streams)
         omitted = stream_ref is None or stream_target is None
+        check_streams(stream_ref, stream_target, None)  # même flux évident : refusé avant toute sonde
         try:
             stream_ref, stream_target, ref_kind = call_supported(
                 choose, ffprobe, request.ref, request.target, stream_ref, stream_target,

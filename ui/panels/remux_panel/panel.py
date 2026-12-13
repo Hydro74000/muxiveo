@@ -3649,8 +3649,15 @@ class RemuxPanel(QWidget):
             return
         if entry.track_type != "subtitle":
             return
+        from core.workflows.sync_ownership import subtitle_sync_eligible
 
-        choices = self._subtitle_sync_reference_choices(entry)
+        # Mesure automatique : cible et référence éligibles seules (phase A : sous-titres texte), comme le Studio.
+        if not subtitle_sync_eligible(entry):
+            self.log_message.emit("WARN", translate_text(
+                "Sous-titre bitmap non pris en charge par la synchro automatique."))
+            return
+        choices = [(label, ref) for label, ref in self._subtitle_sync_reference_choices(entry)
+                   if subtitle_sync_eligible(ref)]
         if not choices:
             self.log_message.emit(
                 "ERROR",

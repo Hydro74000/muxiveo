@@ -93,9 +93,9 @@ def _probed_streams(ffprobe: str, path: Path, cancel_event, cache: PreparationCa
 def _stream_status(ffprobe: str, path: Path, selector: str | int, cancel_event,
                    cache: PreparationCache | None) -> tuple[str, dict | None]:
     """``("found", flux)`` ; ``("missing", None)`` : la sonde du fichier établit qu'aucun flux ne correspond (ou
-    refuse le sélecteur) ; ``("unknown", None)`` : sondes impossibles ou sélecteur ambigu (la lecture tranche). Sonde générale
-    en échec : sonde sélective seule (index, sans nature). Annulation propagée."""
-    from core.subtitles.cues import ffprobe_stream_spec, resolve_subtitle_stream, select_subtitle_streams
+    refuse le sélecteur) ; ``("ambiguous", None)`` : plusieurs flux ; ``("unknown", None)`` : sondes impossibles (la
+    lecture tranche). Sonde générale en échec : sonde sélective seule (index, type et codec). Annulation propagée."""
+    from core.subtitles.cues import ffprobe_stream_spec, resolve_subtitle_stream, select_stream_entries
 
     def cancelled() -> bool:
         return cancel_event is not None and cancel_event.is_set()
@@ -115,23 +115,28 @@ def _stream_status(ffprobe: str, path: Path, selector: str | int, cancel_event,
         simple = spec[2:] if spec.startswith("0:") else spec
         if re.fullmatch(r"(s:)?\d+", simple):
             return "missing", None  # index ou rang de sous-titre hors des flux sondés
+        ranked = re.fullmatch(r"a:(\d+)", simple)
+        if ranked:  # rang audio (défaut « 0:a:0 » des types auto / audio) : lu dans la sonde partagée
+            audio = [entry for entry in items if entry.get("codec_type") == "audio"]
+            rank = int(ranked.group(1))
+            return ("found", audio[rank]) if rank < len(audio) else ("missing", None)
         if _text_file(path) and simple == "s":
             return "found", items[0]  # « s » / « 0:s » : le flux unique d'un fichier texte
     try:
-        found = select_subtitle_streams(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
+        found = select_stream_entries(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
     except SubtitleSyncError:
         if cancelled():
             raise
         return "unknown", None
     except Exception:
         return "unknown", None
+    if len(found) > 1:
+        return "ambiguous", None
     if items is None:  # fichier non sondé : un refus de la sonde sélective ne prouve pas l'absence du flux
-        return ("found", {"index": found[0]}) if len(found) == 1 else ("unknown", None)
+        return ("found", found[0]) if found else ("unknown", None)
     if not found:
         return "missing", None
-    if len(found) > 1:
-        return "unknown", None
-    item = next((entry for entry in items if str(entry.get("index")) == str(found[0])), None)
+    item = next((entry for entry in items if str(entry.get("index")) == str(found[0]["index"])), None)
     return ("found", item) if item is not None else ("unknown", None)
 
 
@@ -142,47 +147,66 @@ def designated_stream(ffprobe: str, path: Path, selector: str | int, *, cancel_e
     return _stream_status(ffprobe, path, selector, cancel_event, cache)[1]
 
 
+def check_same_selectors(reference: Path, target: Path, stream_ref: str | int | None,
+                         stream_target: str | int | None) -> None:
+    """Refus sans sonde (:class:`SameStreamError`) d'une mesure d'un fichier face à lui-même quand elle ne peut
+    porter que sur un seul flux : fichier texte (flux unique, quels que soient les sélecteurs) ou deux sélecteurs
+    égaux une fois normalisés (``0:1`` = ``1?``)."""
+    from core.subtitles.cues import ffprobe_stream_spec
+
+    if Path(reference).resolve() != Path(target).resolve():
+        return
+    if _text_file(reference):
+        raise SameStreamError("La référence et la cible désignent le même flux (fichier texte à piste unique).")
+    if stream_ref is not None and stream_target is not None \
+            and ffprobe_stream_spec(str(stream_ref)) == ffprobe_stream_spec(str(stream_target)):
+        raise SameStreamError("La référence et la cible désignent le même flux.")
+
+
 def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | int,
                            stream_target: str | int, *, explicit: tuple[bool, bool] = (True, True),
                            cancel_event=None, cache: PreparationCache | None = None) -> None:
-    """Contrôle des flux d'une mesure avant lecture. Sélecteur **donné** (``explicit``) : :class:`StreamSelectionError`
-    s'il ne désigne aucun flux d'après la sonde, ou un sous-titre non éligible à la synchro automatique (image, codec
-    hors réécriture texte : diagnostic, jamais de bascule). Sélecteurs effectifs (donnés ou par défaut) :
-    :class:`SameStreamError` si les deux désignent le même flux d'un même fichier (même spécificateur, ou même index
-    résolu). Sélecteurs non résolus : rien n'est tranché ici."""
-    from core.subtitles.cues import IMAGE_CODECS, ffprobe_stream_spec
+    """Contrôle des flux d'une mesure avant lecture (:class:`StreamSelectionError`).
+
+    Sélecteur **donné** (``explicit``) : refusé s'il ne désigne aucun flux d'après la sonde, ou un sous-titre non
+    éligible à la synchro automatique (image, codec hors réécriture texte ou inconnu : diagnostic, jamais de bascule).
+    Même fichier des deux côtés : :func:`check_same_selectors`, puis les deux flux effectifs (donnés ou par défaut)
+    doivent être établis par la sonde et distincts — sinon refus (FFmpeg ignorerait un flux facultatif absent et
+    relirait celui de l'autre côté). Fichiers distincts, sélecteur non résolu : la lecture tranche."""
+    from core.subtitles.cues import IMAGE_CODECS
     from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
     from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
 
+    check_same_selectors(reference, target, stream_ref, stream_target)
     same_file = Path(reference).resolve() == Path(target).resolve()
     items: dict[str, dict | None] = {}
     for side, path, selector, given in (("ref", reference, stream_ref, explicit[0]),
                                         ("target", target, stream_target, explicit[1])):
         if not (given or same_file):
             continue
-        if not given and _text_file(path):
-            # Sélecteur par défaut sur un fichier texte : le lecteur lit son flux unique, quel que soit le sélecteur.
-            items[side] = _probed_streams(ffprobe, path, cancel_event, cache)[0]
-            continue
         status, item = _stream_status(ffprobe, path, selector, cancel_event, cache)
         items[side] = item
-        if not given:
-            continue
-        if status == "missing":
+        if status == "missing" and (given or same_file):
             raise StreamSelectionError(f"Aucun flux ne correspond à « {selector} » dans {Path(path).name}.")
-        codec = str((item or {}).get("codec_name") or "").lower()
-        if item is not None and item.get("codec_type") == "subtitle" and codec:
-            if codec in IMAGE_CODECS:
-                raise StreamSelectionError(f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.")
-            if normalized_rewrite_codec(codec) not in REWRITE_SUBTITLE_CODECS:
-                raise StreamSelectionError(
-                    f"Sous-titre « {codec} » ({Path(path).name}) non pris en charge par la synchro automatique.")
+        if same_file and status != "found":
+            raise StreamSelectionError(
+                f"« {selector} » désigne plusieurs flux de {Path(path).name} : précisez la piste."
+                if status == "ambiguous" else
+                f"Flux « {selector} » de {Path(path).name} non établi par la sonde : impossible de vérifier que la "
+                "référence et la cible sont distinctes.")
+        if not given or item is None or item.get("codec_type") != "subtitle":
+            continue
+        codec = str(item.get("codec_name") or "").lower()
+        if codec in IMAGE_CODECS:
+            raise StreamSelectionError(f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.")
+        if normalized_rewrite_codec(codec) not in REWRITE_SUBTITLE_CODECS:
+            raise StreamSelectionError(
+                f"Sous-titre « {codec or 'codec inconnu'} » ({Path(path).name}) non pris en charge par la synchro "
+                "automatique.")
     if not same_file:
         return
     ref_item, target_item = items.get("ref"), items.get("target")
-    same_index = (ref_item is not None and target_item is not None
-                  and str(ref_item.get("index")) == str(target_item.get("index")))
-    if same_index or ffprobe_stream_spec(str(stream_ref)) == ffprobe_stream_spec(str(stream_target)):
+    if ref_item is not None and target_item is not None and str(ref_item.get("index")) == str(target_item.get("index")):
         raise SameStreamError("La référence et la cible désignent le même flux.")
 
 
