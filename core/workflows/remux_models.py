@@ -118,6 +118,8 @@ class TrackEntry:
     #: PID MPEG-TS lu à l'inspection (``id`` de FFprobe) ; ``None`` hors transport MPEG-TS. Une playlist Blu-ray
     #: préparée le confronte au flux du même index au lancement.
     stream_pid: int | None = field(default=None, repr=False)
+    #: Nombre d'éléments d'un sous-titre lu à l'inspection (lecture des répliques par les Cues) ; ``None`` sinon.
+    element_count: int | None = field(default=None, repr=False)
 
     @property
     def physical_language(self) -> str:
@@ -518,6 +520,7 @@ def tracks_from_file_info(info: FileInfo, file_id: str = "") -> list[TrackEntry]
             orig_language=s.language or "",
             orig_title=s.title or "",
             file_id=file_id,
+            element_count=s.element_count,
             **disp_flags,
         ))
 

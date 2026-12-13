@@ -42,9 +42,13 @@ class SubtitleTrackInfo:
     @classmethod
     def of(cls, track: object, *, element_count: int | None = None) -> SubtitleTrackInfo:
         """Informations d'une piste (``TrackEntry``) : codec d'origine (nom FFprobe, refus immédiat d'un sous-titre
-        image), langue (éditée, sinon lue dans le fichier), nombre d'éléments de l'inspection."""
+        image), langue (éditée, sinon lue dans le fichier), nombre d'éléments de l'inspection (donné, sinon porté par
+        la piste)."""
         languages = (getattr(track, "language", None), getattr(track, "physical_language", None))
         codec = str(getattr(track, "orig_codec", "") or getattr(track, "codec", "") or "").lower() or None
+        if element_count is None:
+            count = getattr(track, "element_count", None)
+            element_count = count if isinstance(count, int) and count > 0 else None
         return cls(codec=codec, language=_known_language(*languages), element_count=element_count)
 
 
@@ -59,8 +63,13 @@ def video_cadence_options(reference_fps: str | float | Fraction | None, target_f
     return CadenceOptions(video=video, video_auto=bool(auto and video is not None))
 
 
-class SameStreamError(SubtitleSyncError):
-    """Référence et cible désignent le même flux d'un même fichier : mesure sans objet (toujours refusée)."""
+class StreamSelectionError(SubtitleSyncError):
+    """Sélecteur explicite inutilisable pour la mesure (flux absent, même flux des deux côtés) : toujours refusé, la
+    lecture ne tranche pas (FFmpeg ignorerait un flux facultatif absent ou lirait deux fois la même piste)."""
+
+
+class SameStreamError(StreamSelectionError):
+    """Référence et cible désignent le même flux d'un même fichier : mesure sans objet."""
 
 
 def _text_file(path: Path) -> bool:
@@ -81,11 +90,11 @@ def _probed_streams(ffprobe: str, path: Path, cancel_event, cache: PreparationCa
     return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
 
-def designated_stream(ffprobe: str, path: Path, selector: str | int, *, cancel_event=None,
-                      cache: PreparationCache | None = None) -> dict | None:
-    """Flux désigné par un sélecteur (simple, sinon spécificateur FFmpeg résolu par la sonde, mémorisée) ; fichier
-    texte : son flux unique. Sonde impossible ou sélecteur ambigu : ``None`` (la lecture tranche), annulation
-    propagée."""
+def _stream_status(ffprobe: str, path: Path, selector: str | int, cancel_event,
+                   cache: PreparationCache | None) -> tuple[str, dict | None]:
+    """``("found", flux)`` ; ``("missing", None)`` : la sonde du fichier établit qu'aucun flux ne correspond (ou
+    refuse le sélecteur) ; ``("unknown", None)`` : sondes impossibles ou sélecteur ambigu (la lecture tranche). Sonde générale
+    en échec : sonde sélective seule (index, sans nature). Annulation propagée."""
     from core.subtitles.cues import ffprobe_stream_spec, resolve_subtitle_stream, select_subtitle_streams
 
     def cancelled() -> bool:
@@ -97,37 +106,65 @@ def designated_stream(ffprobe: str, path: Path, selector: str | int, *, cancel_e
     except SubtitleSyncError:
         if cancelled():
             raise
-        items = None  # sonde générale impossible : sonde sélective seule (index, sans nature)
-    if items is not None and _text_file(path):
-        return items[0]
-    index = resolve_subtitle_stream({"streams": items}, spec) if items is not None else None
-    if index is None:
-        try:
-            found = select_subtitle_streams(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
-        except SubtitleSyncError:
-            if cancelled():
-                raise
-            found = []
-        except Exception:
-            found = []
-        index = found[0] if len(found) == 1 else None
-    if index is None:
-        return None
-    if items is None:
-        return {"index": index}
-    return next((item for item in items if str(item.get("index")) == str(index)), None)
+        items = None
+    if items is not None:
+        index = resolve_subtitle_stream({"streams": items}, spec)
+        if index is not None:
+            item = next((entry for entry in items if str(entry.get("index")) == str(index)), None)
+            return ("found", item) if item is not None else ("missing", None)
+        simple = spec[2:] if spec.startswith("0:") else spec
+        if re.fullmatch(r"(s:)?\d+", simple):
+            return "missing", None  # index ou rang de sous-titre hors des flux sondés
+        if _text_file(path):
+            # Flux unique d'un fichier texte : « s », « 0:s », spécificateur de métadonnées… (FFmpeg tranche).
+            return "found", items[0]
+    try:
+        found = select_subtitle_streams(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
+    except SubtitleSyncError:
+        if cancelled():
+            raise
+        return "unknown", None
+    except Exception:
+        return "unknown", None
+    if items is None:  # fichier non sondé : un refus de la sonde sélective ne prouve pas l'absence du flux
+        return ("found", {"index": found[0]}) if len(found) == 1 else ("unknown", None)
+    if not found:
+        return "missing", None
+    if len(found) > 1:
+        return "unknown", None
+    item = next((entry for entry in items if str(entry.get("index")) == str(found[0])), None)
+    return ("found", item) if item is not None else ("unknown", None)
 
 
-def check_distinct_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | int,
-                           stream_target: str | int, *, cancel_event=None,
+def designated_stream(ffprobe: str, path: Path, selector: str | int, *, cancel_event=None,
+                      cache: PreparationCache | None = None) -> dict | None:
+    """Flux désigné par un sélecteur (simple, sinon spécificateur FFmpeg résolu par la sonde, mémorisée) ; fichier
+    texte : son flux unique. Flux absent, sonde impossible ou sélecteur ambigu : ``None``, annulation propagée."""
+    return _stream_status(ffprobe, path, selector, cancel_event, cache)[1]
+
+
+def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | int | None,
+                           stream_target: str | int | None, *, cancel_event=None,
                            cache: PreparationCache | None = None) -> None:
-    """:class:`SameStreamError` si référence et cible désignent le même flux d'un même fichier (sélecteurs non
-    résolus : rien n'est tranché ici)."""
-    if Path(reference).resolve() != Path(target).resolve():
+    """Sélecteurs donnés (``None`` : omis) : :class:`StreamSelectionError` si l'un ne désigne aucun flux d'après la
+    sonde, :class:`SameStreamError` si les deux désignent le même flux d'un même fichier (même spécificateur, ou même
+    index résolu). Sélecteurs non résolus : rien n'est tranché ici."""
+    from core.subtitles.cues import ffprobe_stream_spec
+
+    statuses = {}
+    for side, path, selector in (("ref", reference, stream_ref), ("target", target, stream_target)):
+        if selector is None:
+            continue
+        status, item = _stream_status(ffprobe, path, selector, cancel_event, cache)
+        if status == "missing":
+            raise StreamSelectionError(f"Aucun flux ne correspond à « {selector} » dans {Path(path).name}.")
+        statuses[side] = item
+    if stream_ref is None or stream_target is None or Path(reference).resolve() != Path(target).resolve():
         return
-    ref_item = designated_stream(ffprobe, reference, stream_ref, cancel_event=cancel_event, cache=cache)
-    target_item = designated_stream(ffprobe, target, stream_target, cancel_event=cancel_event, cache=cache)
-    if ref_item is not None and target_item is not None and str(ref_item.get("index")) == str(target_item.get("index")):
+    ref_item, target_item = statuses.get("ref"), statuses.get("target")
+    same_index = (ref_item is not None and target_item is not None
+                  and str(ref_item.get("index")) == str(target_item.get("index")))
+    if same_index or ffprobe_stream_spec(str(stream_ref)) == ffprobe_stream_spec(str(stream_target)):
         raise SameStreamError("La référence et la cible désignent le même flux.")
 
 

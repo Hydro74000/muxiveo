@@ -1036,3 +1036,60 @@ def test_optional_selector_suffix_is_dropped_before_the_selective_probe(monkeypa
         commands.clear()
         assert sync_ops.detect_stream_kind("ffprobe", path, "0:1?", default="subtitle", cache=cache) == "audio"
         assert commands[-1][commands[-1].index("-select_streams") + 1] == "1"
+
+
+# ── Relecture n° 7 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_absent_optional_selector_is_refused_instead_of_reading_another_stream(probed, tmp_path, kind):
+    from core.service.errors import ApiError, ErrorCode
+
+    probed["one.mkv"] = _streams((0, "video", "hevc", "und"), (1, "subtitle", "subrip", "eng"))
+    (tmp_path / "one.mkv").touch()
+    one = str(tmp_path / "one.mkv")
+    with pytest.raises(ApiError) as caught:
+        _call({"ref": one, "target": one, "type": kind, "stream_ref": "0:s:0", "stream_target": "0:s:7?"},
+              ports={"video_fps": lambda _path: None})
+    assert caught.value.code is ErrorCode.VALIDATION and "0:s:7?" in str(caught.value)
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_identical_selectors_are_refused_even_without_any_probe(monkeypatch, tmp_path, kind):
+    from core.service.errors import ApiError, ErrorCode
+    from core.service.ops import sync as sync_ops
+
+    one = tmp_path / "one.mkv"
+    one.write_bytes(b"x")
+
+    def failed(*_a):
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", failed)
+    monkeypatch.setattr(cues_mod, "_select_streams", failed)
+    monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: (_ for _ in ()).throw(OSError("délai")))
+    with pytest.raises(ApiError) as caught:
+        _call({"ref": str(one), "target": str(one), "type": kind, "stream_ref": "0:s:0", "stream_target": "0:s:0?"},
+              ports={"video_fps": lambda _path: None})
+    assert caught.value.code is ErrorCode.VALIDATION and "même flux" in str(caught.value)
+
+
+def test_jobs_and_hybrid_pass_the_inspected_element_count(tmp_path, monkeypatch):
+    from core.jobs.source_sync import measure_pair
+    from core.workflows.remux_models import tracks_from_file_info
+    from tests.test_remux import _file_info, _subtitle
+
+    info = _file_info(path=tmp_path / "f.mkv", subs=[_subtitle(index=2, element_count=1_234)])
+    (entry,) = tracks_from_file_info(info, "f")
+    assert entry.element_count == 1_234 and SubtitleTrackInfo.of(entry).element_count == 1_234
+    seen: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda _self, *_a, reference=None, target=None, **_k:
+                        seen.append((reference, target))
+                        or SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(0), method="text", confidence=1.0))
+    other = replace(entry, entry_id="other", file_id="g")
+    measure_pair(SourceInput(tmp_path / "g.mkv", 0, [other]), other, SourceInput(tmp_path / "f.mkv", 1, [entry]),
+                 entry, kind="subtitle", mode="auto", config=SimpleNamespace(tool_ffmpeg="ffmpeg",
+                                                                             tool_ffprobe="ffprobe"),
+                 options=None, logger=SimpleNamespace(emit=lambda *a, **k: None))
+    ((reference, target),) = seen
+    assert reference.element_count == target.element_count == 1_234
