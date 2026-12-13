@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import subprocess
 from dataclasses import dataclass, replace
@@ -96,12 +97,14 @@ def same_media_file(first: Path, second: Path) -> bool:
     playlists = is_bluray_playlist(first), is_bluray_playlist(second)
     if not any(playlists):
         return _same_path(first, second)
-    if Path(first).resolve() == Path(second).resolve():
-        return True  # même chemin (un inode partagé ne dit rien : le titre est ouvert depuis la racine du disque)
     if not all(playlists) or playlist_id_from_path(Path(first)) != playlist_id_from_path(Path(second)):
         return False
+    # Le titre est ouvert depuis la racine du disque trouvée à partir du chemin donné (jamais résolu) : un MPLS
+    # partagé (lien physique ou symbolique) ne dit rien ; sans racine, même chemin écrit seulement.
     roots = find_disc_root(first), find_disc_root(second)
-    return roots[0] is not None and roots[1] is not None and _same_path(roots[0], roots[1])
+    if roots[0] is None or roots[1] is None:
+        return os.path.normpath(os.path.abspath(first)) == os.path.normpath(os.path.abspath(second))
+    return _same_path(roots[0], roots[1])
 
 
 def _probed_streams(ffprobe: str, path: Path, cancel_event, cache: PreparationCache | None) -> list[dict]:
@@ -187,6 +190,17 @@ def unusable_selector(selector: str | int | None) -> str | None:
     if head[:1].isdigit() and not re.fullmatch(CANONICAL_INDEX, head.rstrip("?")):
         return f"Sélecteur de flux « {text} » non pris en charge : écrire l'index en décimal (ex. « 0:8 »)."
     return None
+
+
+def normalized_selector(selector: str | None) -> str | None:
+    """Sélecteur tel que FFmpeg et FFprobe le lisent de la même façon : espaces retirés, index nu (« 1 », « 1? »)
+    préfixé de l'entrée (« 0:1? » : ``-map 1?`` désigne le fichier d'entrée 1)."""
+    from core.subtitles.cues import CANONICAL_INDEX
+
+    if selector is None:
+        return None
+    text = str(selector).strip()
+    return f"0:{text}" if re.fullmatch(rf"{CANONICAL_INDEX}\??", text) else text
 
 
 def check_same_selectors(reference: Path, target: Path, stream_ref: str | int | None,

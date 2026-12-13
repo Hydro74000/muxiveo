@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -185,13 +185,16 @@ def _audio_scanner(request: SyncScanRequest, ctx: ExecutionContext) -> Any:
            long_running=True, mutating=True,
            errors=(ErrorCode.TOOL_MISSING, ErrorCode.VALIDATION, ErrorCode.WORKFLOW_FAILED, ErrorCode.CANCELLED))
 def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult:
-    from core.workflows.subtitle_sync_scan import unusable_selector
+    from core.workflows.subtitle_sync_scan import normalized_selector, unusable_selector
 
     for name in ("stream_ref", "stream_target"):
         # Sélecteur fourni mais vide (jamais confondu avec un champ omis), ou lu autrement par FFmpeg et FFprobe.
         reason = unusable_selector(getattr(request, name))
         if reason is not None:
             raise ApiError(ErrorCode.VALIDATION, f"{reason} ({name})")
+    # Une seule écriture du sélecteur pour le contrôle, la sonde et la lecture (espaces, index nu préfixé).
+    request = replace(request, stream_ref=normalized_selector(request.stream_ref),
+                      stream_target=normalized_selector(request.stream_target))
     # Même flux évident d'un même fichier (fichier texte, sélecteurs égaux une fois normalisés) : refus avant toute
     # sonde, playlists comprises (types audio et auto : sélecteurs par défaut « 0:a:0 »).
     from core.workflows.subtitle_sync_scan import StreamSelectionError, check_same_selectors
@@ -243,11 +246,12 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     stream_ref, stream_target = request.stream_ref, request.stream_target
     if request.type == "auto":
         stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
+        # Sélecteurs donnés contrôlés (flux absent, sous-titre non éligible ; défaut « 0:a:0 » : historique, la
+        # mesure tranche) ; même fichier : flux effectifs établis et distincts. Avant la détection du type, qui
+        # reprend ainsi les réponses mémorisées par ce contrôle (jamais un type contredit par la sonde).
+        check_streams(stream_ref, stream_target, given)
         tgt_kind = detect(ffprobe, request.target, stream_target, default="audio")
         ref_kind = detect(ffprobe, request.ref, stream_ref, default="audio")
-        # Sélecteurs donnés contrôlés (flux absent, sous-titre non éligible ; défaut « 0:a:0 » : historique, la
-        # mesure tranche) ; même fichier : flux effectifs établis et distincts, type détecté ou non.
-        check_streams(stream_ref, stream_target, given)
     elif request.type == "subtitle":
         tgt_kind = ref_kind = ""
         # Sélecteur omis : sous-titre texte éligible (cible), même langue d'abord (référence), sinon audio ;

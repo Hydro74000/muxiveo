@@ -1496,3 +1496,72 @@ def test_hard_linked_playlists_of_two_discs_are_distinct_media(tmp_path):
     playlists[0].write_bytes(b"x")
     playlists[1].hardlink_to(playlists[0])
     assert not same_media_file(*playlists)
+
+
+# ── Relecture n° 13 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("selector", "expected"), [("1?", "0:1?"), ("1", "0:1"), (" 0:a:0 ", "0:a:0"),
+                                                     ("a:1", "a:1"), (None, None)])
+def test_selectors_are_written_once_for_ffmpeg_and_ffprobe(selector, expected):
+    from core.workflows.subtitle_sync_scan import normalized_selector
+
+    assert normalized_selector(selector) == expected
+
+
+@pytest.mark.parametrize("kind", ["audio", "auto"])
+def test_normalized_selectors_reach_the_audio_reader(probed, monkeypatch, tmp_path, kind):
+    """« 1? » et « 0:a:0 » entourés d'espaces : contrôlés et lus sous la même écriture que FFmpeg comprend."""
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).touch()
+        probed[name] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "fre"))
+    seen: list = []
+    scanner = SimpleNamespace(scan=lambda ref, tgt, **_k: seen.append((ref.stream_index, tgt.stream_index))
+                              or SyncCalibration.linear(0))
+    _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": kind,
+           "stream_ref": "1?", "stream_target": " 0:a:0 ", "cadence_auto": False},
+          ports={"audio_scanner": lambda: scanner, "video_fps": lambda _path: None})
+    assert seen == [("0:1?", "0:a:0")]
+
+
+def test_auto_kind_follows_the_stream_established_by_the_check(monkeypatch, tmp_path):
+    """Sondes de la cible d'abord en délai dépassé : le type retenu est celui que le contrôle des flux établit."""
+    from core.service.ops import sync as sync_ops
+
+    attempts: dict[str, int] = {}
+
+    def general(path, *_a):
+        name = Path(path).name
+        attempts[name] = attempts.get(name, 0) + 1
+        if attempts[name] == 1:
+            raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+        return _streams((0, "subtitle", "subrip", "eng"))
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", general)
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda *_a: [
+        {"index": 0, "codec_type": "subtitle", "codec_name": "subrip"}])
+    monkeypatch.setattr(sync_ops, "run_probe", lambda *_a, **_k: pytest.fail("sonde directe"))
+    measured: list = []
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda *_a, **_k: measured.append(1) or
+                        SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(900), method="text", confidence=1.0))
+    for name in ("ref.mkv", "tgt.mkv"):
+        (tmp_path / name).write_bytes(b"x")
+    _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "auto",
+           "stream_ref": "0:m:language:eng", "stream_target": "0:m:language:eng"},
+          ports={"video_fps": lambda _path: None,
+                 "audio_scanner": lambda: pytest.fail("mesure acoustique malgré un sous-titre établi")})
+    assert measured == [1]
+
+
+def test_symlinked_playlists_of_two_discs_are_distinct_media(tmp_path):
+    from core.workflows.subtitle_sync_scan import same_media_file
+
+    playlists = []
+    for disc in ("DISC1", "DISC2"):
+        root = tmp_path / disc
+        (root / "BDMV" / "PLAYLIST").mkdir(parents=True)
+        (root / "BDMV" / "index.bdmv").write_bytes(b"x")
+        playlists.append(root / "BDMV" / "PLAYLIST" / "00800.mpls")
+    playlists[0].write_bytes(b"x")
+    playlists[1].symlink_to(playlists[0])
+    assert not same_media_file(*playlists)
