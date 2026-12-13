@@ -20,6 +20,7 @@ from core.jobs.options import CommonOptions
 from core.jobs.remux_config import build_remux_config
 from core.matroska.reader import MatroskaReader
 from core.workflows.remux import RemuxWorkflow
+from core.workflows.workflow_store import load_workflow, save_workflow
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 from ._synth import wait_task
@@ -369,24 +370,37 @@ def test_panel_subtitle_link_saved_then_cut_reference_keeps_the_pgs_in_the_muxed
         panel._output_edit.setText(str(output))
         _audio_b, srt_b, pgs_b = tracks["B"]
         panel._on_subtitle_sync_done(srt_b.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
-        session = panel_workflow._session_job(panel)
-        panel_workflow.restore(panel, panel.collect_config(), [source.info for source in panel._source_files],
-                               session["_muxiveo_session"])
+        infos = [source.info for source in panel._source_files]
+        # Session écrite sur disque puis rouverte dans un panneau neuf, comme « Charger un workflow… » (inspection
+        # des sources remplacée par les mêmes FileInfo).
+        session_path = tmp_path / "session.json"
+        save_workflow(session_path, panel_workflow._session_job(panel))
+    finally:
+        panel.close()
+    panel = RemuxPanel(AppConfig())
+    try:
+        job = load_workflow(session_path)
+        loaded = build_remux_config(job, panel._config, CommonOptions(), _Logger())
+        panel_workflow.restore(panel, loaded, infos, job["_muxiveo_session"])
+        paths = {source.id: source.path.name for source in panel._source_files}
 
-        def current(entry):
-            return next(track for track in panel._track_table.current_tracks() if track.entry_id == entry.entry_id)
+        def current(name: str, tid: int):
+            return next(track for track in panel._track_table.current_tracks()
+                        if paths[track.file_id] == f"{name}.mkv" and int(track.mkv_tid) == tid)
 
+        assert panel._sync_links[current("B", 2).file_id].measured_kind == "subtitle"
         # Coupe de 1 s à 3 s sur la référence (A, recalée sur C) : la source B redevient complexe.
         cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(3000, -1000)))
-        panel._on_audio_sync_done(current(tracks["A"][0]).entry_id, current(tracks["C"][0]).entry_id, 0, 0.95, cuts)
-        pgs_b = current(pgs_b)
+        panel._on_audio_sync_done(current("A", 1).entry_id, current("C", 1).entry_id, 0, 0.95, cuts)
+        pgs_b = current("B", 3)
         assert pgs_b.sync_own == "protected"
         config = panel.collect_config()
         config.mux_backend = backend
         config.output = output
         config.work_dir = tmp_path / "work"
         remux = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True)
-        plan = remux.compile_plan(config)  # aperçu
+        assert remux.preview_command(config)  # aperçu
+        plan = remux.compile_plan(config)
         assert remux.validate(config, plan=plan) == []
         index = next(i for i, source in enumerate(config.sources)
                      if any(track.entry_id == pgs_b.entry_id for track in source.tracks))

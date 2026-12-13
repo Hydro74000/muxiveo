@@ -38,7 +38,8 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
     title = analysis_title(path)
     if path.suffix.lower() in {".srt", ".vtt", ".ass", ".ssa"}:
         return "subtitle"
-    raw_spec = str(stream_spec).strip()
+    # « ? » final (flux facultatif) : accepté par `-map`, refusé par `-select_streams`.
+    raw_spec = str(stream_spec).strip().rstrip("?")
     # `-select_streams` attend « 11 » ou « a:1 », pas le « 0:11 » de `-map` ; casse conservée (m:title:…).
     selector = raw_spec[2:] if raw_spec.startswith("0:") else raw_spec
     kind = {"s": "subtitle", "a": "audio", "v": "video", "V": "video"}.get(selector.split(":", 1)[0])

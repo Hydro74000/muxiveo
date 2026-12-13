@@ -994,3 +994,45 @@ def test_kind_detection_falls_back_to_the_selective_probe_when_the_shared_probe_
         returncode=0, stdout='{"streams": [{"codec_type": "audio"}]}'))
     assert sync_ops.detect_stream_kind("ffprobe", path, "0:1", default="subtitle", cache=PreparationCache()) == "audio"
     assert commands and "-select_streams" in commands[-1]
+
+
+# ── Relecture n° 6 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("kind", ["subtitle", "auto"])
+def test_same_stream_refused_even_when_the_shared_probe_fails(monkeypatch, tmp_path, kind):
+    from core.service.errors import ApiError, ErrorCode
+    from core.service.ops import sync as sync_ops
+
+    one = tmp_path / "one.mkv"
+    one.write_bytes(b"x")
+
+    def general(*_a):
+        raise cues_mod._NativeUnavailable("sonde FFprobe (délai dépassé)")
+
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", general)
+    monkeypatch.setattr(cues_mod, "_select_streams", lambda _p, spec, *_a: [3] if spec in ("3", "s:m:language:eng")
+                        else [])
+    monkeypatch.setattr(sync_ops, "run_probe", lambda command, **_k: SimpleNamespace(
+        returncode=0, stdout='{"streams": [{"codec_type": "subtitle"}]}'))
+    with pytest.raises(ApiError) as caught:
+        _call({"ref": str(one), "target": str(one), "type": kind, "stream_ref": "0:3",
+               "stream_target": "0:s:m:language:eng"}, ports={"video_fps": lambda _path: None})
+    assert caught.value.code is ErrorCode.VALIDATION and "même flux" in str(caught.value)
+
+
+def test_optional_selector_suffix_is_dropped_before_the_selective_probe(monkeypatch, tmp_path):
+    from core.service.ops import sync as sync_ops
+    from core.workflows.preparation_cache import PreparationCache
+
+    path = tmp_path / "master.mkv"
+    path.write_bytes(b"x")
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload",
+                        lambda *_a: (_ for _ in ()).throw(cues_mod._NativeUnavailable("délai")))
+    commands: list[list[str]] = []
+    monkeypatch.setattr(sync_ops, "run_probe", lambda command, **_k: commands.append(command) or SimpleNamespace(
+        returncode=0, stdout='{"streams": [{"codec_type": "audio"}]}'))
+    for cache in (None, PreparationCache()):
+        commands.clear()
+        assert sync_ops.detect_stream_kind("ffprobe", path, "0:1?", default="subtitle", cache=cache) == "audio"
+        assert commands[-1][commands[-1].index("-select_streams") + 1] == "1"

@@ -88,24 +88,33 @@ def designated_stream(ffprobe: str, path: Path, selector: str | int, *, cancel_e
     propagée."""
     from core.subtitles.cues import ffprobe_stream_spec, resolve_subtitle_stream, select_subtitle_streams
 
+    def cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    spec = str(selector).rstrip("?")
     try:
         items = _probed_streams(ffprobe, path, cancel_event, cache)
-        if _text_file(path):
-            return items[0]
-        spec = str(selector).rstrip("?")
-        index = resolve_subtitle_stream({"streams": items}, spec)
-        if index is None:
-            try:
-                found = select_subtitle_streams(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
-            except SubtitleSyncError:
-                raise
-            except Exception:
-                found = []
-            index = found[0] if len(found) == 1 else None
     except SubtitleSyncError:
-        if cancel_event is not None and cancel_event.is_set():
+        if cancelled():
             raise
+        items = None  # sonde générale impossible : sonde sélective seule (index, sans nature)
+    if items is not None and _text_file(path):
+        return items[0]
+    index = resolve_subtitle_stream({"streams": items}, spec) if items is not None else None
+    if index is None:
+        try:
+            found = select_subtitle_streams(Path(path), ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
+        except SubtitleSyncError:
+            if cancelled():
+                raise
+            found = []
+        except Exception:
+            found = []
+        index = found[0] if len(found) == 1 else None
+    if index is None:
         return None
+    if items is None:
+        return {"index": index}
     return next((item for item in items if str(item.get("index")) == str(index)), None)
 
 
