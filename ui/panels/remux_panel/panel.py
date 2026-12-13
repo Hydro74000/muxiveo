@@ -2200,7 +2200,19 @@ class RemuxPanel(QWidget):
                 and self._track_inherits_source_sync(track)]
 
     def _bitmap_positions(self, file_id: str) -> dict[str, SyncCalibration]:
-        return {track.entry_id: self._track_calibration(track) for track in self._subtitle_policy_bitmaps(file_id)}
+        """Positions de sortie des sous-titres image qui suivent leur source, avant le changement : celle de la
+        source (miroir physique compris, où le tableau garde 0 ms), sinon leur décalage."""
+        source = self._source_calibration(file_id)
+        inherited = source.for_track("subtitle") if effective_calibration(source, "subtitle") is None else None
+        return {track.entry_id: inherited or self._track_calibration(track)
+                for track in self._subtitle_policy_bitmaps(file_id)}
+
+    def _bitmap_cannot_follow_source(self, entry: TrackEntry) -> bool:
+        """Sous-titre image d'une source à coupes ou cadence (instants des sous-titres) : il ne peut pas la suivre."""
+        from core.workflows.sync_ownership import subtitle_sync_eligible
+
+        return (entry.is_subtitle and not subtitle_sync_eligible(entry) and self._track_type_inherits_source_sync(entry)
+                and effective_calibration(self._source_calibration(entry.file_id), "subtitle") is not None)
 
     def _apply_bitmap_policy(self, file_id: str, kept: dict[str, SyncCalibration], *, constant: bool) -> None:
         """Politique d'une mesure sous-titre (réappliquée à chaque recomposition du lien) : synchro de source constante
@@ -2885,8 +2897,17 @@ class RemuxPanel(QWidget):
         if entry.track_type not in {"audio", "subtitle"}:
             return
         if not self._track_inherits_source_sync(entry):
-            # Synchro propre à la piste : la source n'est pas touchée ; la piste suit de nouveau sa source.
-            self._release_track_sync(entry)
+            # Synchro propre à la piste : la source n'est pas touchée ; la piste suit de nouveau sa source, sauf un
+            # sous-titre image d'une source à coupes ou cadence (refusé au lancement) : position 0 ms propre.
+            if self._bitmap_cannot_follow_source(entry):
+                from core.workflows.sync_ownership import SYNC_OWN_USER, own_track_payload
+
+                self._forget_track_link(entry.entry_id)
+                own_track_payload(entry, SyncCalibration.linear(0), SYNC_OWN_USER)
+                self._track_table.update_time_shift(entry.entry_id, 0)
+                self._auto_sync_entry_ids.discard(entry.entry_id)
+            else:
+                self._release_track_sync(entry)
             self._propagate_sync(set(), {entry.entry_id})
             self._track_table.refresh_all_entries_info()
             self._refresh_sync_action_buttons()

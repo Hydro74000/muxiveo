@@ -2135,3 +2135,43 @@ def test_pitch_only_source_calibration_still_shifts_the_bitmaps(mirror):
     panel._set_source_calibration("B", pitch_only)
     pgs = _current(panel, pgs)
     assert pgs.sync_own == "" and pgs.time_shift_ms == 576 and pgs.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
+
+
+# ── Relecture n° 23 ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _validated(panel, tmp_path) -> list:
+    from core.workflows.remux import RemuxWorkflow
+
+    panel._output_edit.setText(str(tmp_path / "out.mkv"))
+    config = panel.collect_config()
+    remux = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True)
+    remux._is_dir_writable = lambda *_a: True  # type: ignore[method-assign]
+    return remux.validate(config, plan=remux.compile_plan(config))
+
+
+def test_cancelling_a_protected_bitmap_keeps_the_remux_valid(mirror, tmp_path):
+    panel, tracks, _logs, _finished = mirror
+    _audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    panel._on_auto_sync_cancel_requested(_current(panel, pgs))
+    pgs = _current(panel, pgs)
+    assert pgs.sync_own == "user" and pgs.time_shift_ms == 0
+    assert panel._track_calibration(pgs) == SyncCalibration.linear(0)
+    assert _validated(panel, tmp_path) == []
+
+
+def test_bitmap_protected_in_physical_mirror_keeps_its_output_position(mirror):
+    """Miroir physique : le tableau garde 0 ms pour le PGS, sa sortie suit la source (+600 ms) ; la protection
+    conserve cette position de sortie."""
+    panel, tracks, _logs, _finished = mirror
+    _audio, srt, pgs = tracks["B"]
+    panel._workflow_options["sync_mode"] = "physical"
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    _current(panel, pgs).time_shift_ms = 0  # miroir physique : position portée par la source
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    pgs = _current(panel, pgs)
+    assert pgs.sync_own == "protected" and panel._track_calibration(pgs) == SyncCalibration.linear(600)
