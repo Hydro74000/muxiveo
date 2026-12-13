@@ -95,9 +95,11 @@ def test_sdh_is_detected_without_selected_audio(monkeypatch, tmp_path):
 
 def test_pairing_case_order_and_missing(tmp_path):
     ref, donor = tmp_path / "Référence", tmp_path / "Donneur"
-    ref.mkdir(); donor.mkdir()
+    ref.mkdir()
+    donor.mkdir()
     for name in ("B.s01e02.MKV", "A.S01E01.mkv"):
-        (ref / name).touch(); (donor / name).touch()
+        (ref / name).touch()
+        (donor / name).touch()
     pairs = pair_directories(ref, donor)
     assert [pair.episode for pair in pairs] == [1, 2]
     (donor / "extra.S01E03.mkv").touch()
@@ -115,8 +117,10 @@ def test_pairing_rejects_ambiguous_names(name):
 
 def test_pairing_refuses_multi_episode_donor_with_version_suffix(tmp_path):
     ref, donor = tmp_path / "ref", tmp_path / "donor"
-    ref.mkdir(); donor.mkdir()
-    (ref / "Show.S01E01.mkv").touch(); (donor / "Show.S01E01E02v2.mkv").touch()
+    ref.mkdir()
+    donor.mkdir()
+    (ref / "Show.S01E01.mkv").touch()
+    (donor / "Show.S01E01E02v2.mkv").touch()
     with pytest.raises(ValueError, match="ambigu"):
         pair_directories(ref, donor)
 
@@ -745,8 +749,7 @@ def test_panel_on_sync_studio_requested_multiple_choices_dialog(qt_app, monkeypa
 
 def test_waveform_view_zoom_and_pan_and_paint(qt_app):
     from ui.widgets.waveform_view import WaveformView
-    from PySide6.QtGui import QImage, QPainter, QWheelEvent
-    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QImage
 
     wv = WaveformView()
     wv.resize(800, 200)
@@ -1065,7 +1068,7 @@ def test_sync_studio_dialog_button_scaling_and_padding(qt_app, tmp_path):
 # =============================================================================
 
 def test_subtitle_cue_extraction():
-    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, SubtitleCue
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
 
     # Test SRT
     srt_content = """1
@@ -1139,7 +1142,7 @@ def test_subtitle_correlation_and_scan(tmp_path):
 def test_waveform_view_subtitles_and_playhead(qt_app):
     from ui.widgets.waveform_view import WaveformView
     from core.workflows.subtitle_sync_scan import SubtitleCue
-    from PySide6.QtGui import QPixmap, QPainter
+    from PySide6.QtGui import QPixmap
 
     view = WaveformView()
     view.resize(600, 250)

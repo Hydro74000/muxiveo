@@ -5,7 +5,6 @@ Tests for core/workflows/encode/runtime/crop_detector.py
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from core.dovi_profile_detector import DoviDetectionResult, DoviSubProfile
 from core.workflows.encode.runtime.crop_detector import (
     align_crop_for_codec,
     detect_black_bars_ffmpeg,

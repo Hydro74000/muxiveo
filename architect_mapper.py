@@ -69,12 +69,14 @@ def parse_gitignore(root_path):
         with open(gitignore_path, 'r') as f:
             for line in f:
                 line = line.strip()
-                if line and not line.startswith('#'): patterns.append(line.rstrip('/'))
+                if line and not line.startswith('#'):
+                    patterns.append(line.rstrip('/'))
     return list(set(patterns))
 
 def is_ignored(path, patterns, root_path):
     rel_path = os.path.relpath(path, root_path)
-    if rel_path == ".": return False
+    if rel_path == ".":
+        return False
     parts = rel_path.split(os.sep)
     for pattern in patterns:
         if fnmatch.fnmatch(rel_path, pattern) or \

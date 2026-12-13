@@ -352,7 +352,7 @@ class TestMatroskaDoviBlockAdditionEditor:
                 assert b"dvvC" in data  # Profile 8 -> dvvC
 
     def test_native_muxer_respects_explicit_dvcc_fourcc(self):
-        from core.matroska.native_muxer import _build_dovi_block_addition_mapping, _FOURCC_DVCC, _FOURCC_DVVC
+        from core.matroska.native_muxer import _build_dovi_block_addition_mapping
 
         rec_dvcc = DolbyVisionConfigRecord(
             profile=8, level=6,

@@ -282,7 +282,6 @@ def test_encode_workflow_derives_passthrough_statistics(tmp_path: Path) -> None:
     src = tmp_path / "src.mkv"
     _write_mkv(src)
     # Tags avec statistiques
-    from core.workflows.common.track_statistics import derive_output_statistics
     stats = MatroskaTrackStatisticsEditor().apply(src)
     assert stats.applied
 
