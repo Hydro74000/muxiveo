@@ -2193,6 +2193,22 @@ class RemuxPanel(QWidget):
                     and self._track_type_inherits_source_sync(track)):
                 self._release_track_sync(track)
 
+    def _release_source_policy(self, file_id: str) -> None:
+        """Synchro de la source annulée : les sous-titres image que la politique d'une mesure sous-titre avait
+        protégés la suivent de nouveau, et le décalage conteneur forcé de ceux qui la suivent est retiré."""
+        from core.workflows.sync_ownership import SYNC_OWN_PROTECTED, subtitle_sync_eligible
+
+        for track in self._track_table.current_tracks():
+            if (track.file_id == file_id and track.is_subtitle and not subtitle_sync_eligible(track)
+                    and track.sync_own == SYNC_OWN_PROTECTED and track.entry_id in self._own_sync_entry_ids
+                    and self._track_type_inherits_source_sync(track)):
+                self._release_track_sync(track)
+        for track in self._track_table.current_tracks():
+            if (track.file_id == file_id and track.entry_id in self._policy_offset_ids
+                    and self._track_inherits_source_sync(track)):
+                self._policy_offset_ids.discard(track.entry_id)
+                track.sync_rewrite_mode = ""
+
     def _release_policy_offsets(self) -> None:
         """Décalages conteneur forcés par la politique d'une mesure sous-titre retirés (annulation de toutes les
         synchros, réinitialisation) : mode de réécriture des pistes rendu à son défaut."""
@@ -3077,6 +3093,7 @@ class RemuxPanel(QWidget):
         previous = self._chapter_sync_calibration_for_index(source_index)
         if source_index is not None and "sync_calibrations" in self._workflow_options:
             self._workflow_options["sync_calibrations"].pop(str(source_index), None)
+        self._release_source_policy(entry.file_id)
         affected = [
             track for track in self._track_table.current_tracks()
             if track.file_id == entry.file_id and track.track_type in {"audio", "subtitle"}
@@ -3773,7 +3790,9 @@ class RemuxPanel(QWidget):
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             new_calibration, new_offset = dialog.result_calibration()
-            self._note_cadence_choice(target.file_id, dialog, new_calibration)
+            if reference.file_id != target.file_id and self._track_inherits_source_sync(target):
+                # Refus de conversion propre à la synchro de la source, comme à l'ouverture manuelle.
+                self._note_cadence_choice(target.file_id, dialog, new_calibration)
             self._log_sync_reviewed(ranges_ms)
             applied = True
             apply(

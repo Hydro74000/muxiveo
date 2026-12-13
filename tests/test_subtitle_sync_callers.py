@@ -2760,3 +2760,69 @@ def test_review_applied_logs_the_measured_confidence(mirror, monkeypatch):
     panel._on_subtitle_sync_review(srt.entry_id, ref_srt.entry_id, SyncCalibration.linear(300),
                                    ((58_000.0, 62_000.0),), SubtitleSyncReviewRequired(measurement))
     assert confidences == [0.73]
+
+
+# ── Relecture complémentaire du lot ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_cancelling_a_cut_source_releases_its_policy_protected_bitmap(mirror):
+    """B mesurée sur son SRT (+600 ms, PGS en décalage conteneur forcé), puis rendue à coupes par sa référence (PGS
+    protégé à +600) : annuler la synchro de B rend le PGS à sa source, à 0 avec ses voisines, sans décalage forcé."""
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    assert _current(panel, pgs).sync_own == "protected"
+    panel._on_auto_sync_cancel_requested(_current(panel, srt))
+    released = _current(panel, pgs)
+    assert not released.sync_own and released.entry_id not in panel._own_sync_entry_ids
+    assert not released.sync_rewrite_mode and released.entry_id not in panel._policy_offset_ids
+    assert panel._output_calibration(released) == panel._output_calibration(_current(panel, srt)) \
+        == panel._output_calibration(_current(panel, audio)) == SyncCalibration.linear(0)
+
+
+def test_refused_junctions_fail_every_caller_and_the_refusal_lists_the_zones(monkeypatch, tmp_path):
+    """``--reject-coherent-sync`` : jonction de sous-titres refusée par ``sync.scan`` et par les jobs (message avec
+    les zones) ; acceptée, un seul avertissement de jonction, structuré."""
+    import core.subtitles.match as match
+    from core.jobs.source_sync import measure_pair
+
+    film = _film(40)
+    ref, tgt = _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", film)
+    original = match.measure_subtitle_sync
+    monkeypatch.setattr(match, "measure_subtitle_sync", lambda *a, **k: _with_junction(original(*a, **k)))
+    request = {"ref": str(ref), "target": str(tgt), "type": "subtitle", "cadence_auto": False}
+    _result, sink = _call(request)
+    warnings = [event.data for event in sink.events if event.type.value == "warning"]
+    junctions = [data for data in warnings if "jonction" in str(data.get("message", "")).lower()]
+    assert len(junctions) == 1 and junctions[0].get("code") == "sync_unverified"
+    with pytest.raises(Exception, match=r"58,0 s|58\.0|0:58|58 s") as caught:
+        _call({**request, "reject_coherent_sync": True})
+    assert "jonction" in str(caught.value)
+    ref_track = _entry(0, "subtitle", "subrip", "fre", "r")
+    tgt_track = _entry(0, "subtitle", "subrip", "fre", "t")
+    emitted: list[tuple] = []
+    with pytest.raises(Exception, match="jonction"):
+        measure_pair(SourceInput(ref, 0, [ref_track]), ref_track, SourceInput(tgt, 1, [tgt_track]), tgt_track,
+                     kind="subtitle", mode="auto", config=SimpleNamespace(tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe"),
+                     options=SimpleNamespace(reject_coherent_sync=True),
+                     logger=SimpleNamespace(emit=lambda *a, **k: emitted.append(a)))
+
+
+def test_review_of_an_own_track_does_not_decline_the_source_cadence(mirror, monkeypatch):
+    """Relecture d'une proposition sur une piste propre, conversion décochée : le refus ne vaut pas pour sa source."""
+    from PySide6.QtWidgets import QDialog
+
+    panel, tracks, _logs, _finished = mirror
+    _audio, srt, _pgs = tracks["B"]
+    panel._own_sync_entry_ids.add(srt.entry_id)
+    panel._apply_track_only_sync(_current(panel, srt), None, SyncCalibration.linear(200), "Synchro Studio",
+                                 manual=True)
+    assert not panel._track_inherits_source_sync(_current(panel, srt))
+    dialog = SimpleNamespace(exec=lambda: QDialog.DialogCode.Accepted, cadence_declined=True,
+                             result_calibration=lambda: (SyncCalibration.linear(300), 300))
+    monkeypatch.setattr(panel, "_sync_studio_dialog", lambda *a, **k: dialog)
+    panel._review_sync_proposal(_current(panel, srt), _current(panel, tracks["A"][1]), SyncCalibration.linear(300),
+                                ((58_000.0, 62_000.0),), subtitle=True)
+    assert "B" not in panel._cadence_declined_source_ids

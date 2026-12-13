@@ -213,7 +213,7 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
         from core.workflows.audio_sync_scan import coherent_sync_accepted
         from core.workflows.preparation_cache import PreparationCache
         from core.workflows.subtitle_sync_scan import (
-            SubtitleSyncScanner, SubtitleTrackInfo, review_warning, video_cadence_options,
+            SubtitleSyncScanner, SubtitleTrackInfo, measurement_warnings, video_cadence_options,
         )
 
         sub_scanner = SubtitleSyncScanner(common.ffmpeg or config.tool_ffmpeg, common.ffprobe or config.tool_ffprobe)
@@ -231,10 +231,7 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
             cadence=video_cadence_options(ref_fps, donor_fps, auto=bool(cadence_auto)) if is_ref_sub else None,
             accept_review=coherent_sync_accepted(common), log=lambda text: logger.emit("info", text),
             cache=PreparationCache())
-        for warning in measurement.warnings:
-            logger.emit("warning", warning)
-        if measurement.review_junctions:
-            message, fields = review_warning(measurement)
+        for message, fields in measurement_warnings(measurement):
             logger.emit("warning", message, **fields)
         calibration = measurement.calibration
     else:

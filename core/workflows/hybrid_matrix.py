@@ -1215,7 +1215,7 @@ def prepare_matrix_episode(
     from core.workflows.audio_sync import AudioSyncTrack
     from core.workflows.audio_sync_scan import AudioSyncScanner, coherent_sync_accepted, quick_check_enabled
     from core.subtitles.match import CadenceOptions
-    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, SubtitleTrackInfo, review_warning
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, SubtitleTrackInfo, measurement_warnings
 
     started = time.perf_counter()
     context = PreparationContext(cache=cache, cancel_event=getattr(options, "cancel_event", None))
@@ -1453,10 +1453,7 @@ def prepare_matrix_episode(
                         log=lambda msg: logger.emit("info", f"[{episode.display_name}] {msg}"),
                         cache=context.cache,
                     )
-                for warning in measurement.warnings:
-                    logger.emit("warning", f"[{episode.display_name}] {warning}")
-                if measurement.review_junctions:
-                    message, fields = review_warning(measurement)
+                for message, fields in measurement_warnings(measurement):
                     logger.emit("warning", f"[{episode.display_name}] {message}", **fields)
                 donor_calib = measurement.calibration
 

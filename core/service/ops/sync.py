@@ -333,7 +333,7 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     if tgt_kind == "subtitle":
         from core.subtitles.cues import IMAGE_SUBTITLES_UNSUPPORTED
         from core.workflows.subtitle_sync_scan import (
-            SubtitleSyncError, SubtitleSyncScanner, review_warning, video_cadence_options, with_cadence_method,
+            SubtitleSyncError, SubtitleSyncScanner, measurement_warnings, video_cadence_options, with_cadence_method,
         )
         from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
 
@@ -358,10 +358,7 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
             if isinstance(exc, MissingStreamError):  # absence établie à la lecture : même code qu'au contrôle
                 raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
             raise
-        for warning in measurement.warnings:
-            log("warning", warning)
-        if measurement.review_junctions:
-            message, fields = review_warning(measurement)
+        for message, fields in measurement_warnings(measurement):
             log("warning", message, **fields)
         result = with_cadence_method(measurement.calibration, cadence_method)
         if measurement.method != "acoustic":

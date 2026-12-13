@@ -177,7 +177,7 @@ def _measure_pair(reference: SourceInput, reference_track: TrackEntry, target: S
         )
     from core.workflows.preparation_cache import PreparationCache
     from core.workflows.subtitle_sync_scan import (
-        SubtitleSyncScanner, SubtitleTrackInfo, review_warning, video_cadence_options, with_cadence_method,
+        SubtitleSyncScanner, SubtitleTrackInfo, measurement_warnings, video_cadence_options, with_cadence_method,
     )
 
     is_ref_sub = reference_track.is_subtitle
@@ -195,10 +195,7 @@ def _measure_pair(reference: SourceInput, reference_track: TrackEntry, target: S
         detect_cuts=detect_cuts if is_ref_sub else False, cadence=cadence,
         accept_review=coherent_sync_accepted(options), log=lambda msg: logger.emit("info", msg),
         cache=PreparationCache())  # une sonde par fichier
-    for warning in measurement.warnings:
-        logger.emit("warning", warning)
-    if measurement.review_junctions:
-        message, fields = review_warning(measurement)
+    for message, fields in measurement_warnings(measurement):
         logger.emit("warning", message, **fields)
     # Méthode explicite seulement : « auto » resterait non tranchée (aucune analyse de hauteur dans un job).
     method = getattr(options, "cadence_method", None) or getattr(config, "sync_cadence_audio_method", "auto") or "auto"

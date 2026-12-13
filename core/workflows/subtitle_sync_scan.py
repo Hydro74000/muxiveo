@@ -361,14 +361,30 @@ def review_warning(measurement: SubtitleSyncMeasurement) -> tuple[str, dict]:
     return message, {"code": "sync_unverified", "kind": "junctions", "zones": zones}
 
 
+def measurement_warnings(measurement: SubtitleSyncMeasurement) -> list[tuple[str, dict]]:
+    """Avertissements d'une mesure à journaliser (CLI, jobs, Hybrid) : jonctions à relire signalées une seule fois,
+    par l'avertissement structuré de ``review_warning`` (le message court de la mesure est alors omis)."""
+    from core.subtitles.match import REVIEW_JUNCTION_WARNING
+
+    junctions = bool(measurement.review_junctions)
+    warnings: list[tuple[str, dict]] = [(warning, {}) for warning in measurement.warnings
+                                        if not (junctions and warning == REVIEW_JUNCTION_WARNING)]
+    if junctions:
+        warnings.append(review_warning(measurement))
+    return warnings
+
+
 class SubtitleSyncReviewRequired(SubtitleSyncError):
     """Mesure de sous-titres dont des jonctions n'ont pas de position sûre, à valider par l'utilisateur
     (refusée par un appelant qui ne la traite pas). ``calibration`` : synchro proposée ; zones à relire sur l'axe de
     sortie (``output_ranges_ms``)."""
 
     def __init__(self, measurement: SubtitleSyncMeasurement) -> None:
+        from core.workflows.audio_sync import format_sync_ranges
+
         ranges = measurement.review_ranges_ms()
-        super().__init__(f"Synchro de sous-titres à relire : {len(ranges)} jonction(s) sans position sûre.")
+        super().__init__(f"Synchro de sous-titres à relire : {len(ranges)} jonction(s) sans position sûre "
+                         f"({format_sync_ranges(ranges)}).")
         self.measurement = measurement
         self.calibration = measurement.calibration
         self.kind = "junctions"
