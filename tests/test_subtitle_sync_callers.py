@@ -2930,3 +2930,30 @@ def test_cancelling_every_track_of_the_source_releases_the_forced_offset(mirror)
     assert "B" not in panel._sync_links and "B" not in panel._subtitle_sync_sources
     assert released.time_shift_ms == 0 and not released.sync_rewrite_mode
     assert released.entry_id not in panel._policy_offset_ids
+
+
+# ── Relecture n° 37 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_bitmap_rejoining_a_cancelled_source_loses_the_old_forced_offset(mirror):
+    """PGS protégé puis saisi (+300, propre) ; synchro de B annulée, puis synchro propre du PGS annulée : il rejoint une
+    source qui n'est plus mesurée sur un sous-titre, son décalage forcé disparaît et il suit le miroir (+700)."""
+    panel, tracks, _logs, _finished = mirror
+    panel._workflow_options["sync_mode"] = "physical"
+    audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    edited = _current(panel, pgs)
+    edited.time_shift_ms = 300
+    panel._track_table.time_shift_edited.emit(edited)
+    assert _current(panel, pgs).sync_own == "user"
+    panel._on_auto_sync_cancel_requested(_current(panel, srt))
+    panel._on_auto_sync_cancel_requested(_current(panel, pgs))
+    rejoined = _current(panel, pgs)
+    assert not rejoined.sync_own and not rejoined.sync_rewrite_mode
+    assert rejoined.entry_id not in panel._policy_offset_ids
+    typed = _current(panel, audio)
+    typed.time_shift_ms = 700
+    panel._track_table.time_shift_edited.emit(typed)
+    assert panel._output_calibration(_current(panel, pgs)) == panel._output_calibration(_current(panel, srt))

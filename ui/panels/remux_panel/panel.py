@@ -2561,9 +2561,9 @@ class RemuxPanel(QWidget):
 
     def _reapply_subtitle_link_policy(self, file_id: str) -> None:
         """Piste revenue à une source synchronisée par une mesure sous-titre : politique de la mesure appliquée aux
-        sous-titres image qui la suivent (décalage conteneur forcé, protection si coupes ou cadence)."""
-        if not self._measured_on_subtitle(file_id):
-            return
+        sous-titres image qui la suivent (décalage conteneur forcé, protection si coupes ou cadence). Source qui ne
+        l'est plus (synchro annulée pendant que la piste était propre) : décalage forcé d'une ancienne politique
+        retiré."""
         constant = effective_calibration(self._source_calibration(file_id), "subtitle") is None
         self._apply_bitmap_policy(file_id, {}, constant=constant)
 
