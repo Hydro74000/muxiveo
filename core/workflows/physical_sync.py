@@ -72,22 +72,23 @@ def played_pieces(calibration: SyncCalibration, crossfade_ms: float = 80, *,
     de moins d'une milliseconde : absent, sa place en silence)."""
     segments = calibration.segments
     pieces: list[PlayedPiece] = []
-    previous_end = 0.0
+    covered = rendered = 0.0  # fin en sortie : de tout segment (recouvrement rogné), du dernier joué (silence à ajouter)
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
     for index, segment in enumerate(segments):
         stop = segments[index + 1].start_ms * ratio if index + 1 < len(segments) else None
-        start = max(segment.start_ms * ratio, previous_end - segment.shift_ms, -segment.shift_ms)
-        if stop is not None and stop - start < _MIN_PIECE_MS:
-            continue
+        start = max(segment.start_ms * ratio, covered - segment.shift_ms, -segment.shift_ms)
+        if stop is not None:
+            covered = max(covered, stop + segment.shift_ms)
+            if stop - start < _MIN_PIECE_MS:
+                continue
         fade = max(0, crossfade_ms / 1000 / 2)
         if stop is not None:
             fade = min(fade, (stop - start) / 2000)
         pieces.append(PlayedPiece(
-            index, start, stop, max(0, start + segment.shift_ms - previous_end), fade,
+            index, start, stop, max(0, start + segment.shift_ms - rendered), fade,
             bool(fade and (index or first_fade_in)),
             max(0, (stop - start) / 1000 - fade) if fade and stop is not None else None))
-        if stop is not None:
-            previous_end = max(previous_end, stop + segment.shift_ms)
+        rendered = covered
     return pieces
 
 

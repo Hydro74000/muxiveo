@@ -16,8 +16,8 @@ près (son de film, fenêtres de 0,5 s : médiane 0,2 ms, p90 3 ms, p99 8 ms ; l
 position nominale de 4 ms en médiane, 14 ms au p99). Horodatages d'un Matroska arrondis à la milliseconde : trames dont
 la durée n'est pas entière lues à 0,5 ms près, 1 ms avec un pré-roll (Opus, AAC). Trou d'horodatage de moins de 100 ms
 dans la piste avant la fenêtre : ``aresample`` ne le comble pas dans le rendu complet, dont la suite avance d'autant ;
-la fenêtre, placée d'après les horodatages, n'en sait rien sans lire tout ce qui précède (écart borné à 100 ms ; aucun
-trou relevé dans dix pistes de films réels). Un trou plus long est comblé des deux côtés.
+la fenêtre, placée d'après les horodatages, n'en sait rien sans lire tout ce qui précède (écart borné à 100 ms de la
+source, avant conversion de cadence ; aucun trou relevé dans dix pistes de films réels). Un trou plus long est comblé des deux côtés.
 """
 from __future__ import annotations
 

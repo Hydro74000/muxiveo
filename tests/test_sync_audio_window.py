@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import random
 import re
 from fractions import Fraction
 from pathlib import Path
@@ -52,6 +53,32 @@ def test_segment_shorter_than_a_millisecond_leaves_its_place_silent():
     assert [(piece.output, piece.source) for piece in sample_plan(calibration, 80, RATE)] == [(0, 0), (76_843, 48_043)]
     calibration = SyncCalibration((SyncSegment(0, -999), SyncSegment(1_000, 0)))  # 1 ms juste : joué, fondus compris
     assert [(piece.length, piece.fade) for piece in sample_plan(calibration, 80, RATE)] == [(48, 24), (None, 1_920)]
+
+
+def test_dropped_segment_still_cuts_what_it_covers():
+    """Segment d'une demi-milliseconde repoussé de 5 s : non joué, mais la suite reprend après lui."""
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 5_000), SyncSegment(10_000.5, 0)))
+    assert [(piece.output, piece.source) for piece in sample_plan(calibration, 80, RATE)] == [(0, 0), (720_024, 720_024)]
+
+
+def test_played_segments_stand_where_the_calibration_places_them():
+    """Positions de sortie = ``SyncCalibration.output_ranges``, segments de moins d'une milliseconde exceptés."""
+    rng = random.Random(7)
+    for _ in range(3_000):
+        start, segments = 0.0, []
+        for _ in range(rng.randint(1, 6)):
+            segments.append(SyncSegment(start, rng.choice([0, 400, -400, rng.uniform(-6_000, 6_000)])))
+            start += rng.choice([0.2, 0.9, 1, 50, rng.uniform(0.1, 5_000)])
+        calibration = SyncCalibration(tuple(segments), cadence_mismatch=rng.choice([None, _PAL]))
+        expected = [item for item in calibration.output_ranges() if item[1] - item[0] >= 1.001]
+        end, placed = 0.0, {}
+        for piece in played_pieces(calibration):
+            begin = end + piece.gap_ms
+            end = begin + (math.inf if piece.stop_ms is None else piece.stop_ms - piece.start_ms)
+            placed[piece.index] = (begin, end)
+        for begin, stop, index in expected:
+            assert placed[index] == (pytest.approx(begin, abs=1e-6), pytest.approx(stop, abs=1e-6))
+        assert all(stop - begin >= 0.999 for begin, stop in placed.values())
 
 
 def test_silence_is_counted_in_single_precision_like_adelay():
