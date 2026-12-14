@@ -95,20 +95,19 @@ class CadenceMismatch:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> CadenceMismatch:
-        """Conversion lue d'un document : valeurs finies, vitesse et rapport exact positifs (``ValueError``
-        sinon ; un débordement ne devient jamais une vitesse infinie)."""
+        """Conversion lue d'un document : valeurs finies, vitesse et rapport exact positifs dont l'inverse est fini
+        (``ValueError`` sinon ; un débordement ou un dénominateur nul ne devient jamais une vitesse infinie)."""
         values = {name: float(payload.get(name, default)) for name, default in (
             ("source_fps", 0.0), ("target_fps", 0.0), ("speed_factor", 1.0), ("confidence", 1.0))}
-        if not all(math.isfinite(value) for value in values.values()) or values["speed_factor"] <= 0:
+        if not all(math.isfinite(value) for value in values.values()) or not _invertible(values["speed_factor"]):
             raise ValueError("Conversion de cadence invalide : valeurs finies et vitesse positive requises.")
         speed_ratio = str(payload.get("speed_ratio", ""))
         if speed_ratio:
-            ratio = Fraction(speed_ratio)
             try:
-                finite = math.isfinite(float(ratio))
-            except OverflowError:
-                finite = False
-            if ratio <= 0 or not finite:
+                ratio = float(Fraction(speed_ratio))
+            except (ZeroDivisionError, OverflowError):
+                ratio = math.inf
+            if not _invertible(ratio):
                 raise ValueError("Conversion de cadence invalide : rapport exact positif requis.")
         return cls(
             cadence_type=CadenceType(payload.get("cadence_type", "none")),
@@ -117,6 +116,11 @@ class CadenceMismatch:
             speed_ratio=speed_ratio,
             **values,
         )
+
+
+def _invertible(value: float) -> bool:
+    """Vitesse utilisable : finie, positive, d'inverse fini (rapport d'allongement de la durée)."""
+    return math.isfinite(value) and value > 0 and math.isfinite(1.0 / value)
 
 
 def active_cadence(mismatch: CadenceMismatch | None) -> CadenceMismatch | None:

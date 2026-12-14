@@ -44,21 +44,19 @@ class CadencePitchAnalysis:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> CadencePitchAnalysis | None:
+        """Analyse lue d'un document ; illisible ou à valeur non finie : écartée (``None``), comme une absence."""
         if not payload or not isinstance(payload, dict):
             return None
         try:
-            return cls(
-                selected_method=str(payload.get("selected_method", "atempo")),
-                pitch_shift_semitones=float(payload.get("pitch_shift_semitones", 0.0)),
-                spectral_corr_asetrate=float(payload.get("spectral_corr_asetrate", 0.0)),
-                spectral_corr_atempo=float(payload.get("spectral_corr_atempo", 0.0)),
-                f0_ref_hz=float(payload.get("f0_ref_hz", 0.0)),
-                f0_donor_hz=float(payload.get("f0_donor_hz", 0.0)),
-                confidence=float(payload.get("confidence", 1.0)),
-                details=str(payload.get("details", "")),
-            )
+            values = {name: float(payload.get(name, default)) for name, default in (
+                ("pitch_shift_semitones", 0.0), ("spectral_corr_asetrate", 0.0), ("spectral_corr_atempo", 0.0),
+                ("f0_ref_hz", 0.0), ("f0_donor_hz", 0.0), ("confidence", 1.0))}
         except (KeyError, TypeError, ValueError):
             return None
+        if not all(math.isfinite(value) for value in values.values()):
+            return None
+        return cls(selected_method=str(payload.get("selected_method", "atempo")),
+                   details=str(payload.get("details", "")), **values)
 
 
 def compute_welch_psd(x: ndarray, sr: int, nperseg: int = 2048) -> ndarray:

@@ -290,6 +290,9 @@ def test_cli_keeps_an_empty_calibration_path_for_the_service(pair):
     {"cadence_type": "custom", "speed_factor": 0},
     {"cadence_type": "custom", "speed_factor": 1.0, "speed_ratio": "1e999"},
     {"cadence_type": "custom", "speed_factor": 1.0, "speed_ratio": "-24/25"},
+    {"cadence_type": "custom", "speed_factor": 1.0, "speed_ratio": "1/0"},
+    {"cadence_type": "custom", "speed_factor": 1.0, "speed_ratio": "1/1" + "0" * 400},
+    {"cadence_type": "custom", "speed_factor": "1e-320"},
 ])
 @pytest.mark.parametrize("key", ["calibration", "reference_calibration"])
 def test_calibrations_with_a_non_finite_cadence_are_refused_at_loading(pair, cadence, key):
@@ -309,3 +312,16 @@ def test_calibrations_with_a_non_finite_cadence_are_refused_at_loading(pair, cad
 def test_subtitle_cues_publishes_its_progress(pair):
     _result, sink = _call("subtitle.cues", {"input": str(pair[0])})
     assert [event.data["pct"] for event in sink.events if event.type.value == "progress"] == [0.0, 100.0]
+
+
+def test_a_non_finite_pitch_analysis_is_dropped_like_an_unreadable_one(pair):
+    """Analyse de hauteur d'une calibration lue : valeur non finie écartée comme une analyse illisible ; le résultat
+    reste du JSON strict."""
+    ref, tgt = pair
+    cadence = {"cadence_type": "pal_to_film_23976", "speed_factor": 24000 / 25025, "speed_ratio": "24000/25025"}
+    payload = {**SyncCalibration.linear(-1500).to_dict(), "cadence_mismatch": cadence,
+               "cadence_pitch_analysis": {"selected_method": "asetrate", "confidence": "1e999"}}
+    assert SyncCalibration.from_dict(payload).cadence_pitch_analysis is None
+    result, _sink = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt),
+                                                    "calibration": {"value": payload}})
+    json.dumps(result.to_dict(), allow_nan=False)
