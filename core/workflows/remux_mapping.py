@@ -144,6 +144,12 @@ def resolve_mapped_tracks(config: RemuxConfig) -> list[MappedTrack]:
     return mapped
 
 
+def offset_map_key(mapped_track: MappedTrack) -> tuple[int, int, str, int]:
+    """Clé d'une piste de sortie dans les entrées décalées (:class:`OffsetInputSpec`)."""
+    return (int(mapped_track.source_file_index), int(mapped_track.stream_index), str(mapped_track.track.track_type),
+            int(mapped_track.out_type_index))
+
+
 def offset_input_specs_from_mapped_tracks(mapped_tracks: list[MappedTrack]) -> list[OffsetInputSpec]:
     specs: list[OffsetInputSpec] = []
     for mapped_track in mapped_tracks:
@@ -156,12 +162,7 @@ def offset_input_specs_from_mapped_tracks(mapped_tracks: list[MappedTrack]) -> l
                 f"file_index={mapped_track.source_file_index}, stream={mapped_track.stream_index}, offset={offset_ms} ms"
             )
         specs.append(OffsetInputSpec(
-            map_key=(
-                int(mapped_track.source_file_index),
-                int(mapped_track.stream_index),
-                str(mapped_track.track.track_type),
-                int(mapped_track.out_type_index),
-            ),
+            map_key=offset_map_key(mapped_track),
             input_path=mapped_track.source_path,
             input_stream_index=int(mapped_track.stream_index),
             offset_ms=offset_ms,
@@ -202,8 +203,8 @@ def append_offset_inputs(
         remap[spec.map_key] = (int(input_idx), int(spec.input_stream_index))
 
     if any(spec.offset_ms < 0 for spec in specs):
-        # Les paquets audio en copie peuvent précéder la coupe demandée.
-        # Ne pas déplacer la vidéo pour rendre ces PTS de pré-roll positifs.
+        # Un sous-titre copié peut précéder la coupe demandée (audio : copied_audio_cut_args).
+        # Ne pas déplacer la vidéo pour rendre son horodatage positif.
         cmd.extend(["-avoid_negative_ts", "disabled"])
     return next_input_index, remap
 

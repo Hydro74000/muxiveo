@@ -244,6 +244,21 @@ class TestRemuxWorkflowBuildCommand:
         map_values = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
         assert "1:2" in map_values
 
+    def test_copied_audio_moved_earlier_starts_at_the_requested_instant(self, tmp_path):
+        """Paquets d'avant l'instant cherché écartés pour la seule piste audio avancée (sinon FFmpeg les copie)."""
+        src = tmp_path / "in.mkv"
+        src.touch()
+        cfg = RemuxConfig(
+            sources=[SourceInput(path=src, file_index=0, tracks=[
+                _track(0, "video"), _track(1, "audio"), _track(2, "audio", time_shift_ms=-1500),
+                _track(3, "audio", time_shift_ms=200), _track(4, "subtitle", time_shift_ms=-1500)])],
+            output=tmp_path / "out.mkv", track_order=[(0, n) for n in range(5)], keep_chapters=False,
+        )
+        cmd = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").build_command(cfg)
+        assert [(cmd[i], cmd[i + 1]) for i, arg in enumerate(cmd) if arg.startswith("-copypriorss")] == [
+            ("-copypriorss:a:1", "0")]
+        assert cmd.index("-copypriorss:a:1") > max(i for i, arg in enumerate(cmd) if arg == "-i")
+
     def test_build_command_external_srt_subtitle_is_mapped_and_offset_applied(self, tmp_path):
         wf = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
         src_video = tmp_path / "in.mkv"

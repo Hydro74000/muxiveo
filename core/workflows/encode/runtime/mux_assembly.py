@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from core.bluray import append_ffmpeg_input_args
+from core.workflows.common.audio_timestamps import copied_audio_cut_args
 from core.workflows.common.attachments import canonical_attachment_output_name, mime_for_path
 from core.workflows.common.metadata import (
     disposition_value as _common_disposition_value,
@@ -62,6 +63,8 @@ class EncodeStreamMappingService:
                 stream_idx = int(audio.stream_index)
             cmd.extend(["-map", f"{mapped_audio_inp_idx}:{stream_idx}"])
             cmd.extend(_audio_codec_args_domain(i, audio))
+            if key in offset_remap and audio.codec == "copy":
+                cmd.extend(copied_audio_cut_args(cmd, mapped_audio_inp_idx, i))
 
         subtitle_tracks = (
             subtitle_tracks_override

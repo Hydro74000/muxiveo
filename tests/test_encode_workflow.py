@@ -4584,6 +4584,20 @@ class TestEncodeRuntimeMultiSourceSync:
         assert "2:1" in map_values
         assert "3:3" in map_values
 
+    @pytest.mark.parametrize("codec,expected", [("copy", ["-copypriorss:a:0"]), ("aac", [])])
+    def test_copied_audio_moved_earlier_starts_at_the_requested_instant(self, tmp_path, codec, expected):
+        """Copie : paquets d'avant l'instant cherché écartés ; réencodage : la recherche est déjà exacte."""
+        src = tmp_path / "in.mkv"
+        src.touch()
+        cfg = _make_config(
+            src, tmp_path / "out.mkv", video=_make_video_settings(codec="libx265"),
+            audio_tracks=[AudioTrackSettings(stream_index=1, codec=codec, source_path=src)], copy_subtitles=False,
+            track_time_offsets=[TrackTimeOffset(track_type="audio", source_path=src, stream_index=1, offset_ms=-1500)],
+        )
+        cmd = _make_workflow().build_command_single(cfg)
+        assert cmd[cmd.index("-ss") + 1] == "1.500"
+        assert [arg for arg in cmd if arg.startswith("-copypriorss")] == expected
+
     def test_runtime_two_pass_applies_foreign_audio_offset(self, tmp_path):
         src_main = tmp_path / "main.mkv"
         src_alt = tmp_path / "alt.mkv"

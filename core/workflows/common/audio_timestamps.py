@@ -54,13 +54,26 @@ def preroll_input_offset(payload: Mapping[str, object]) -> float:
     return start - common_timestamp_origin(payload)
 
 
+def _input_options_range(cmd: Sequence[str], input_index: int) -> tuple[int, int]:
+    """Bornes, dans un argv existant, des options propres à une entrée."""
+    positions = [index for index, arg in enumerate(cmd) if arg == "-i"]
+    return positions[input_index - 1] + 2 if input_index else 1, positions[input_index]
+
+
+def copied_audio_cut_args(cmd: Sequence[str], input_index: int, output_audio_index: int) -> list[str]:
+    """Piste audio copiée d'une entrée avancée (``-ss``) : commence au premier paquet situé après l'instant cherché.
+
+    Sans cela, FFmpeg copie aussi ceux qui vont du point d'accès du fichier à cet instant (une image clé vidéo plus
+    tôt : jusqu'à plusieurs secondes), à des horodatages négatifs que les lecteurs replacent au début du film."""
+    start, position = _input_options_range(cmd, input_index)
+    return [f"-copypriorss:a:{output_audio_index}", "0"] if "-ss" in cmd[start:position] else []
+
+
 def adjust_input_timestamp(cmd: list[str], input_index: int, offset_s: float) -> None:
     """Compose la correction avec l'offset éventuel de cette entrée, dans un argv existant."""
     if not offset_s:
         return
-    positions = [index for index, arg in enumerate(cmd) if arg == "-i"]
-    position = positions[input_index]
-    start = positions[input_index - 1] + 2 if input_index else 1
+    start, position = _input_options_range(cmd, input_index)
     options = cmd[start:position]
     if "-itsoffset" in options:
         value_index = start + options.index("-itsoffset") + 1

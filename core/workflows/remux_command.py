@@ -5,7 +5,11 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from core.workflows.common.audio_timestamps import adjust_input_timestamp, input_timestamp_offset_args
+from core.workflows.common.audio_timestamps import (
+    adjust_input_timestamp,
+    copied_audio_cut_args,
+    input_timestamp_offset_args,
+)
 from typing import Callable
 
 from core.bluray import append_ffmpeg_input_args
@@ -29,6 +33,7 @@ from core.workflows.remux_mapping import (
     disposition_value_for_track,
     metadata_context,
     normalized_language_value,
+    offset_map_key,
     offset_input_specs_from_mapped_tracks,
     resolve_mapped_tracks,
 )
@@ -127,13 +132,7 @@ def build_remux_command(
             adjusted_inputs.add(index)
 
     for mapped_track in mapped_tracks:
-        map_key = (
-            int(mapped_track.source_file_index),
-            int(mapped_track.stream_index),
-            str(mapped_track.track.track_type),
-            int(mapped_track.out_type_index),
-        )
-        remapped = offset_remap.get(map_key)
+        remapped = offset_remap.get(offset_map_key(mapped_track))
         if remapped is None:
             cmd.extend(["-map", f"{mapped_track.source_input_idx}:{mapped_track.stream_index}"])
         else:
@@ -159,7 +158,10 @@ def build_remux_command(
             cmd.extend([f"-c:s:{mapped_track.out_type_index}", codec_arg])
 
     for mapped_track in mapped_tracks:
-        cmd.extend(_audio_variant_codec_args(mapped_track))
+        if codec_args := _audio_variant_codec_args(mapped_track):
+            cmd.extend(codec_args)
+        elif (map_key := offset_map_key(mapped_track)) in offset_remap and mapped_track.track.track_type == "audio":
+            cmd.extend(copied_audio_cut_args(cmd, offset_remap[map_key][0], mapped_track.out_type_index))
 
     if needs_strict_interleave:
         append_strict_interleave_mux_flags(cmd)
