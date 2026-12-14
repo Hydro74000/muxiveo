@@ -334,6 +334,9 @@ _UNUSABLE = {
     # Jonction au-delà des répliques dont la fin projetée du segment précédent est infinie.
     "overflowing_junction": SyncCalibration((SyncSegment(0, 0), SyncSegment(500_000, 1e308),
                                              SyncSegment(1e308, 0))).to_dict(),
+    # Seule la fin projetée du segment intermédiaire dépasse la borne, de 1 ms (contrôle de la borne supérieure).
+    "intermediate_end_beyond": SyncCalibration((SyncSegment(0, 0), SyncSegment(500_000, 1001),
+                                                SyncSegment(1e10 - 1000, 0))).to_dict(),
     # Décalage fini qui rend débuts et fins indiscernables en double précision.
     "precision_loss": SyncCalibration.linear(1e20).to_dict(),
 }
