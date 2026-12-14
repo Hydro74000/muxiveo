@@ -29,7 +29,11 @@ def _alpha(color: str, alpha: int) -> QColor:
 def column_peaks(raw_samples: Any, sample_rate: int, origin_ms: float, t_start_ms: float, t_end_ms: float,
                  width_px: int) -> Any:
     """Crête d'amplitude (maximum absolu) de chaque colonne de pixels sur [t_start_ms, t_end_ms] ; ``origin_ms`` :
-    instant du premier échantillon ; zéros hors des échantillons."""
+    instant du premier échantillon ; zéros hors des échantillons.
+
+    Bornes des colonnes proportionnelles à la plage (colonne ``c`` : échantillons ``⌊c·n/w⌋`` à ``⌊(c+1)·n/w⌋``,
+    au moins un) : une attaque est dessinée à son instant jusqu'au bord droit, aucun échantillon de la plage n'est
+    laissé de côté. Seule la partie de la plage couverte par le tampon est lue (jamais de remplissage de zéros)."""
     if np is None:
         return []
     if len(raw_samples) == 0 or width_px <= 0:
@@ -37,47 +41,29 @@ def column_peaks(raw_samples: Any, sample_rate: int, origin_ms: float, t_start_m
 
     sr = sample_rate
     origin = float(origin_ms)
-    # Indices dans le tampon raw_samples (plage demandée, débordements comptés comme du silence)
+    # Indices dans le tampon raw_samples (plage demandée ; hors tampon : silence)
     idx_start = int((t_start_ms - origin) / 1000.0 * sr)
     idx_end = int((t_end_ms - origin) / 1000.0 * sr)
+    n = idx_end - idx_start
     total_samples = len(raw_samples)
     valid_start = max(0, min(total_samples, idx_start))
     valid_end = max(0, min(total_samples, idx_end))
-    if valid_end <= valid_start:
-        # Aucun recouvrement : silence, sans allouer la distance qui sépare la plage du tampon.
-        return np.zeros(width_px, dtype=np.float32)
-
-    # Plage complétée de zéros : n échantillons, le premier valide au rang `offset`.
     dtype = np.result_type(np.float32, np.asarray(raw_samples[:1]).dtype)
-    offset = valid_start - idx_start
-    n = idx_end - idx_start
-    chunk_size = n // width_px
-    if chunk_size == 0:
-        return np.zeros(width_px, dtype=np.float32)
-
-    if chunk_size > 1:
-        # Réduction par max absolu de chaque sous-fenêtre ; seules les colonnes qui touchent le tampon sont
-        # construites (zéros de bord limités à une colonne).
-        usable = chunk_size * width_px
-        peaks = np.zeros(width_px, dtype=dtype)
-        last = min(offset + (valid_end - valid_start), usable)
-        if last <= offset:
-            return peaks
-        first_col, last_col = offset // chunk_size, -(-last // chunk_size)
-        parts = []
-        if offset > first_col * chunk_size:
-            parts.append(np.zeros(offset - first_col * chunk_size, dtype=dtype))
-        parts.append(np.abs(raw_samples[valid_start:valid_start + (last - offset)]))
-        if last_col * chunk_size > last:
-            parts.append(np.zeros(last_col * chunk_size - last, dtype=dtype))
-        block = np.concatenate(parts) if len(parts) > 1 else parts[0]
-        peaks[first_col:last_col] = np.max(block.reshape(last_col - first_col, chunk_size), axis=1)
+    peaks = np.zeros(width_px, dtype=dtype)
+    if n <= 0 or valid_end <= valid_start:
         return peaks
-    # Cas d'un zoom extrême (moins de deux échantillons par colonne) : interpolation pour couvrir tous les pixels
-    chunk = np.zeros(n, dtype=dtype)
-    chunk[offset:offset + (valid_end - valid_start)] = raw_samples[valid_start:valid_end]
-    indices = np.linspace(0, n - 1, width_px).astype(int)
-    return np.abs(chunk[indices])
+
+    edges = idx_start + (np.arange(width_px + 1, dtype=np.int64) * n) // width_px
+    lows = np.clip(edges[:-1], valid_start, valid_end)
+    highs = np.clip(np.maximum(edges[1:], edges[:-1] + 1), valid_start, valid_end)
+    touched = np.flatnonzero(highs > lows)
+    if len(touched) == 0:
+        return peaks
+    # Colonnes touchées contiguës (le tampon l'est) : maximum par tranche, la dernière arrêtée à sa borne.
+    first, last = int(touched[0]), int(touched[-1])
+    values = np.abs(np.asarray(raw_samples[valid_start:int(highs[last])]))
+    peaks[first:last + 1] = np.maximum.reduceat(values, lows[first:last + 1] - valid_start)
+    return peaks
 
 
 class WaveformView(QWidget):

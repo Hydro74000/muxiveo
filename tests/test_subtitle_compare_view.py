@@ -376,29 +376,23 @@ def test_time_labels_are_rounded_before_being_split():
     assert format_time_tick(7_012.4, True) == "00:07.012"
 
 
-def _padded_peaks(raw, rate, origin, t_start, t_end, width):
-    """Calcul d'origine de la forme d'onde (tampon complété de zéros), oracle de :func:`column_peaks`."""
+def _naive_peaks(raw, rate, origin, t_start, t_end, width):
+    """Oracle direct : colonne ``c`` = échantillons ``⌊c·n/w⌋`` à ``⌊(c+1)·n/w⌋`` (au moins un) de la plage,
+    silence hors du tampon."""
     idx_start, idx_end = int((t_start - origin) / 1000.0 * rate), int((t_end - origin) / 1000.0 * rate)
-    total = len(raw)
-    pad_left, pad_right = max(0, -idx_start), max(0, idx_end - total)
-    valid_start, valid_end = max(0, min(total, idx_start)), max(0, min(total, idx_end))
-    parts = []
-    if pad_left > 0:
-        parts.append(np.zeros(pad_left, dtype=np.float32))
-    if valid_end > valid_start:
-        parts.append(raw[valid_start:valid_end])
-    if pad_right > 0:
-        parts.append(np.zeros(pad_right, dtype=np.float32))
-    chunk = np.concatenate(parts) if parts else np.zeros(max(1, idx_end - idx_start), dtype=np.float32)
-    size = len(chunk) // width
-    if size == 0:
-        return np.zeros(width, dtype=np.float32)
-    if size > 1:
-        return np.max(np.abs(chunk[:size * width].reshape(width, size)), axis=1)
-    return np.abs(chunk[np.linspace(0, len(chunk) - 1, width).astype(int)])
+    n = idx_end - idx_start
+    peaks = np.zeros(width, dtype=np.float32)
+    if n <= 0:
+        return peaks
+    for column in range(width):
+        low = idx_start + column * n // width
+        high = max(idx_start + (column + 1) * n // width, low + 1)
+        inside = raw[max(0, low):max(0, min(len(raw), high))]
+        peaks[column] = np.abs(inside).max() if len(inside) else 0.0
+    return peaks
 
 
-def test_column_peaks_match_the_padded_computation_without_allocating_the_gap():
+def test_column_peaks_match_proportional_columns_without_allocating_the_gap():
     import tracemalloc
 
     rng = np.random.default_rng(7)
@@ -407,9 +401,9 @@ def test_column_peaks_match_the_padded_computation_without_allocating_the_gap():
         origin = float(rng.uniform(-20_000, 20_000))
         start = float(rng.uniform(-30_000, 40_000))
         end = start + float(rng.choice([5.0, 50.0, 900.0, 4_000.0, 25_000.0, 90_000.0]))
-        width = int(rng.choice([1, 7, 300, 1000]))
+        width = int(rng.choice([1, 7, 300, 980, 1000]))
         assert np.array_equal(column_peaks(raw, 16_000, origin, start, end, width),
-                              _padded_peaks(raw, 16_000, origin, start, end, width))
+                              _naive_peaks(raw, 16_000, origin, start, end, width))
     tracemalloc.start()
     try:
         far = column_peaks(raw, 16_000, 0.0, 7_000_000.0, 7_300_000.0, 1000)  # deux heures plus loin
@@ -421,6 +415,21 @@ def test_column_peaks_match_the_padded_computation_without_allocating_the_gap():
         tracemalloc.stop()
     assert not far.any() and peak_far < 1_000_000
     assert whole[:2].any() and not whole[2:].any() and peak_whole < 4_000_000
+
+
+def test_column_peaks_draw_each_attack_at_its_time_up_to_the_right_edge():
+    rate, width = 16_000, 980
+    raw = np.zeros(rate * 2, dtype=np.float32)
+    pulses_ms = (0.0, 735.0, 1_500.0, 1_950.0, 1_980.0, 1_995.0)
+    for pulse in pulses_ms:
+        raw[int(pulse * rate / 1000):int((pulse + 5) * rate / 1000)] = 1.0
+    peaks = column_peaks(raw, rate, 0.0, 0.0, 2_000.0, width)
+    lit = set(np.flatnonzero(peaks).tolist())
+    expected = {int(pulse / 2_000 * width) for pulse in pulses_ms}
+    assert expected <= lit and all(min(abs(x - c) for c in expected) <= 3 for x in lit)
+    # Même attaque dans une vue décalée et à une autre origine : même colonne relative.
+    shifted = column_peaks(raw, rate, 10_000.0, 10_500.0, 12_500.0, width)
+    assert int((1_950 - 500) / 2_000 * width) in set(np.flatnonzero(shifted).tolist())
 
 
 def test_reference_can_be_projected_by_its_position_or_hidden(view):
