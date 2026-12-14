@@ -48,6 +48,10 @@ def cadence_chain(calibration: SyncCalibration, sample_rate: int | None = None) 
     return build_speed_pitch_audio_filter(speed, calibration.audio_pitch_factor, sample_rate)
 
 
+#: Segment plus court (ms) : jamais joué. Inaudible, et FFmpeg échoue sur un morceau ou un fondu arrondi à zéro échantillon.
+_MIN_PIECE_MS = 1.0
+
+
 @dataclass(frozen=True)
 class PlayedPiece:
     """Segment joué par :func:`audio_filter` : bornes dans la piste convertie (ms, ``stop_ms`` ``None`` : jusqu'à la
@@ -64,7 +68,8 @@ class PlayedPiece:
 
 def played_pieces(calibration: SyncCalibration, crossfade_ms: float = 80, *,
                   first_fade_in: bool = False) -> list[PlayedPiece]:
-    """Segments d'une calibration réellement joués, dans l'ordre de la sortie (segment entièrement rogné : absent)."""
+    """Segments d'une calibration réellement joués, dans l'ordre de la sortie (segment entièrement rogné ou
+    de moins d'une milliseconde : absent, sa place en silence)."""
     segments = calibration.segments
     pieces: list[PlayedPiece] = []
     previous_end = 0.0
@@ -72,8 +77,7 @@ def played_pieces(calibration: SyncCalibration, crossfade_ms: float = 80, *,
     for index, segment in enumerate(segments):
         stop = segments[index + 1].start_ms * ratio if index + 1 < len(segments) else None
         start = max(segment.start_ms * ratio, previous_end - segment.shift_ms, -segment.shift_ms)
-        if stop is not None and start >= stop:
-            previous_end = max(previous_end, stop + segment.shift_ms)
+        if stop is not None and stop - start < _MIN_PIECE_MS:
             continue
         fade = max(0, crossfade_ms / 1000 / 2)
         if stop is not None:

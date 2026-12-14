@@ -46,6 +46,14 @@ def test_plan_skips_a_segment_wholly_cut():
     assert [(piece.output, piece.source) for piece in sample_plan(calibration, 80, RATE)] == [(0, 144_000), (240_000, 240_000)]
 
 
+def test_segment_shorter_than_a_millisecond_leaves_its_place_silent():
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(1_000, 500), SyncSegment(1_000.9, 600)))
+    assert [piece.index for piece in played_pieces(calibration)] == [0, 2]
+    assert [(piece.output, piece.source) for piece in sample_plan(calibration, 80, RATE)] == [(0, 0), (76_843, 48_043)]
+    calibration = SyncCalibration((SyncSegment(0, -999), SyncSegment(1_000, 0)))  # 1 ms juste : joué, fondus compris
+    assert [(piece.length, piece.fade) for piece in sample_plan(calibration, 80, RATE)] == [(48, 24), (None, 1_920)]
+
+
 def test_silence_is_counted_in_single_precision_like_adelay():
     """Silence de 123 456,789 ms : 5 925 925,87 échantillons, que la simple précision d'adelay porte à 5 925 926."""
     plan = sample_plan(SyncCalibration((SyncSegment(0, 123_456.789),)), 80, RATE)

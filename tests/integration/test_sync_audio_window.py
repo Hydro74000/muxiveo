@@ -156,6 +156,24 @@ def test_many_junctions_accumulate_no_rounding(short: WindowTrack) -> None:
     _assert_same_sound(short, _cal(*segments), 70, 20)
 
 
+@pytest.mark.parametrize("segments", [
+    ((0, -999.988), (1_000, 0)),  # un échantillon : fondu arrondi à zéro, refusé par afade
+    ((0, 0), (10_000, 5), (10_000.001, 400), (10_000.5, 900)),  # aucun échantillon : morceau vide refusé par concat
+    ((0, -999), (1_000, 0), (10_000, 400), (10_001, 900)),  # 1 ms juste : joué
+], ids=["echantillon", "vide", "milliseconde"])
+def test_segments_of_a_few_samples(short: WindowTrack, segments) -> None:
+    """Coupes presque jointes : le rendu complet et la fenêtre aboutissent, avec le même son."""
+    for start_s in (0, 9):
+        _assert_same_sound(short, _cal(*segments), start_s, 4)
+
+
+def test_timestamp_gap_before_the_window(tmp_path: Path) -> None:
+    """Trame manquante longue avant la fenêtre : comblée de silence dans le rendu complet, même place ici."""
+    path = _write(tmp_path / "trou.mka", 48_000, 60, [(0, 60)], "-c:a", "flac", "-frame_size", "2400", "-strict", "-2",
+                  "-bsf:a", "noise=drop='between(pts*tb,5,5.449)'")
+    _assert_same_sound(_track(path), _cal((0, 300), (30_000, 1_700)), 28)
+
+
 def test_late_window_without_cadence(long: WindowTrack) -> None:
     _assert_same_sound(long, _cal((0, 300), (5_205_000, 1_700)), 5_200)
 
