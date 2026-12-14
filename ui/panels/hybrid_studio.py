@@ -2957,6 +2957,11 @@ class HybridStudio(QWidget):
                 ffprobe_bin=str(self.config.tool_ffprobe),
                 mediainfo_bin=str(self.config.tool_mediainfo),
                 dovi_tool_bin=str(self.config.tool_dovi_tool),
+                # Synchro en conteneur : mêmes réglages que le panneau Conteneur et la commande ``hybrid``.
+                sync_rewrite_enabled=self.config.sync_rewrite_enabled,
+                sync_advanced_audio_rewrite_enabled=self.config.sync_advanced_audio_rewrite_enabled,
+                aac_bitrate_per_channel_kbps=self.config.aac_bitrate_per_channel_kbps,
+                eac3_bitrate_per_channel_kbps=self.config.eac3_bitrate_per_channel_kbps,
             )
         except Exception as exc:
             self.on_failed(str(exc))

@@ -472,6 +472,38 @@ def test_navigation_and_cancellation_keep_the_owner(window, tmp_path, monkeypatc
     assert window._run_btn.text() == "Choisir une opération"
 
 
+def test_hybrid_episodes_follow_the_sync_rewrite_settings(window, tmp_path, monkeypatch, qt_app):
+    """Synchro à coupes en mode conteneur : réécrite si le réglage est actif, comme au Conteneur et en CLI."""
+    panel = ready_hybrid(window, tmp_path)
+    seen, signals = [], TaskSignals()
+
+    class Workflow(QObject):
+        log_message = Signal(str, str)
+
+        def __init__(self, **kwargs):
+            super().__init__()
+            seen.append(kwargs)
+
+        def run(self, _config):
+            return signals
+
+    monkeypatch.setattr("core.workflows.remux.RemuxWorkflow", Workflow)
+    monkeypatch.setattr(panel.config, "sync_rewrite_enabled", True)
+    monkeypatch.setattr(panel.config, "sync_advanced_audio_rewrite_enabled", True)
+    monkeypatch.setattr(panel.config, "eac3_bitrate_per_channel_kbps", 128)
+    source = tmp_path / "source.mkv"
+    panel.jobs[0] = (RemuxConfig([SourceInput(source, 0, [TrackEntry(0, "audio", "EAC3", "", "fra", "")])],
+                                 tmp_path / "out.mkv", [(0, 0)]), None)
+    panel._prepared_signature = panel._settings_signature()
+    panel.run()
+    panel.cancel()
+    signals.cancelled.emit()
+    _wait_until(qt_app, lambda: not window._running)
+    assert seen[0]["sync_rewrite_enabled"] is True and seen[0]["sync_advanced_audio_rewrite_enabled"] is True
+    assert seen[0]["eac3_bitrate_per_channel_kbps"] == 128
+    assert seen[0]["aac_bitrate_per_channel_kbps"] == panel.config.aac_bitrate_per_channel_kbps
+
+
 def test_hybrid_cancel_prevents_the_next_episode_and_relays_logs(window, tmp_path, monkeypatch, qt_app):
     panel = ready_hybrid(window, tmp_path)
     signals = TaskSignals()
