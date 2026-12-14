@@ -520,8 +520,10 @@ class SubtitleCompareView(QWidget):
         franchi depuis le point de pression, décalage de la cible ou défilement ; faux sans geste en cours."""
         if self._press_kind is None:
             return False
-        if pos == self._gesture_pos:
-            return True  # déjà suivi (relâchement au point du dernier mouvement) : aucun signal répété
+        # Position déjà suivie (relâchement au point du dernier mouvement) : rien de répété. Bord de section : seule
+        # l'abscisse compte (un écart vertical ne le déplace pas).
+        if pos == self._gesture_pos or (self._press_kind == "edge" and pos.x() == self._gesture_pos.x()):
+            return True
         self._gesture_pos = QPointF(pos)
         if self._press_kind == "edge":
             self.axis.move(pos)

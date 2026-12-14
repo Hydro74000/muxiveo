@@ -611,3 +611,30 @@ def test_a_gesture_ends_where_the_button_is_released(view, lane):
     assert gesture([], 470) == pytest.approx(-30 * per_px)  # relâché sans mouvement, au-delà du seuil
     if lane == "target":
         assert len(shifts) == 2
+
+
+
+@pytest.mark.parametrize("lane", ["reference", "target"])
+def test_a_section_edge_never_moves_without_a_horizontal_displacement(view, lane):
+    reference, target = _film(count=100, step=3_000.0)
+    view.set_cues(reference, target)
+    view.axis.set_section(150_000.0, 210_000.0)
+    changes: list[tuple] = []
+    view.axis.section_changed.connect(lambda *args: changes.append(args))
+    y = view.lane_rects()[lane].center().y()
+    x = int(round(view.axis.x_at_time(150_000))) + 4  # saisie décentrée, dans la tolérance
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(x, y + 1))
+    assert view.axis.section == (150_000.0, 210_000.0) and changes == []
+    # Dernier mouvement et relâchement à la même abscisse : un seul changement.
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+    QTest.mouseMove(view, QPoint(x - 10, y))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(x - 10, y + 2))
+    assert len(changes) == 1 and view.axis.section[0] < 150_000.0
+
+
+def test_column_peaks_keep_the_most_negative_integer_sample():
+    raw = np.zeros(16_000, dtype=np.int16)
+    raw[8_000] = -32_768
+    peaks = column_peaks(raw, 16_000, 0.0, 0.0, 1_000.0, 100)
+    assert peaks.max() == pytest.approx(32_768.0) and peaks.dtype == np.float32

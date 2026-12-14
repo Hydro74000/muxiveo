@@ -61,7 +61,8 @@ def column_peaks(raw_samples: Any, sample_rate: int, origin_ms: float, t_start_m
         return peaks
     # Colonnes touchées contiguës (le tampon l'est) : maximum par tranche, la dernière arrêtée à sa borne.
     first, last = int(touched[0]), int(touched[-1])
-    values = np.abs(np.asarray(raw_samples[valid_start:int(highs[last])]))
+    # Conversion avant la valeur absolue : |−32 768| déborde en entier 16 bits.
+    values = np.abs(np.asarray(raw_samples[valid_start:int(highs[last])], dtype=dtype))
     peaks[first:last + 1] = np.maximum.reduceat(values, lows[first:last + 1] - valid_start)
     return peaks
 
