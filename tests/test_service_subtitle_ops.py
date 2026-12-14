@@ -327,19 +327,38 @@ def test_a_non_finite_pitch_analysis_is_dropped_like_an_unreadable_one(pair):
     json.dumps(result.to_dict(), allow_nan=False)
 
 
+_UNUSABLE = {
+    # Vitesse d'inverse fini dont le produit par les temps déborde.
+    "overflowing_speed": {**SyncCalibration.linear(0).to_dict(),
+                          "cadence_mismatch": {"cadence_type": "custom", "speed_factor": "1e-306"}},
+    # Jonction au-delà des répliques dont la fin projetée du segment précédent est infinie.
+    "overflowing_junction": SyncCalibration((SyncSegment(0, 0), SyncSegment(500_000, 1e308),
+                                             SyncSegment(1e308, 0))).to_dict(),
+    # Décalage fini qui rend débuts et fins indiscernables en double précision.
+    "precision_loss": SyncCalibration.linear(1e20).to_dict(),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_UNUSABLE))
 @pytest.mark.parametrize("key", ["calibration", "reference_calibration"])
-def test_a_calibration_placing_cues_at_an_overflowing_instant_is_refused(pair, key):
-    """Vitesse d'inverse fini mais dont le produit par les temps déborde : calibration refusée explicitement
-    (jamais d'écart infini ni de réplique classée retirée par erreur de calcul), des deux côtés."""
+def test_a_calibration_placing_cues_beyond_the_representable_range_is_refused(pair, key, case):
+    """Calibration lisible mais qui place répliques ou jonctions hors de ±MAX_PLACED_MS : refusée explicitement (jamais
+    d'écart infini ni de réplique classée retirée par perte de précision), des deux côtés."""
+    from core.subtitles.match import MAX_PLACED_MS
+
     ref, tgt = pair
-    cadence = {"cadence_type": "custom", "speed_factor": "1e-306"}
-    unusable = {**SyncCalibration.linear(0).to_dict(), "cadence_mismatch": cadence}
+    unusable = _UNUSABLE[case]
     SyncCalibration.from_dict(unusable)  # lisible : seule sa projection est inutilisable
     request = {"ref": str(ref), "target": str(tgt), "calibration": {"value": SyncCalibration.linear(-1500).to_dict()},
                key: {"value": unusable}}
     with pytest.raises(ApiError) as caught:
         _call("sync.subtitle_compare", request)
     assert caught.value.code is ErrorCode.INVALID_REQUEST and str(caught.value).startswith(f"{key} :")
+    # Juste sous la borne : les mêmes couples qu'à décalage commun nul.
+    near = SyncCalibration.linear(MAX_PLACED_MS - 1e6).to_dict()
+    data = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt), "calibration": {"value": near},
+                                           "reference_calibration": {"value": near}})[0].to_dict()
+    assert (len(data["pairs"]), data["removed_reference"], data["removed_target"]) == (80, [], [])
 
 
 def test_an_overflowing_pitch_analysis_is_dropped_not_the_calibration():

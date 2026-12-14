@@ -1795,25 +1795,34 @@ class SubtitleComparison:
     warnings: tuple[str, ...] = ()
 
 
+#: Plus grand instant placé admis (ms, ≈ 115 jours) : en double précision, la milliseconde y reste exacte à mieux
+#: que 10⁻⁵ ms ; au-delà (décalage ou jonction absurde), débuts et fins deviennent indiscernables ou infinis.
+MAX_PLACED_MS = 1e10
+
+
 class CalibrationUnusableError(SubtitleSyncError):
-    """Calibration donnée qui place des répliques à un instant non représentable (débordement) : refusée, jamais
-    d'écart infini ni de réplique retirée par erreur de calcul. ``side`` : ``target`` ou ``reference``."""
+    """Calibration donnée qui place des répliques ou ses jonctions hors de ±:data:`MAX_PLACED_MS` : refusée, jamais
+    d'écart infini ni de réplique retirée par perte de précision. ``side`` : ``target`` ou ``reference``."""
 
     def __init__(self, side: str) -> None:
         self.side = side
         what = "de la cible" if side == "target" else "de la référence"
-        super().__init__(f"Calibration {what} inutilisable : elle place des répliques à un instant non représentable.")
+        super().__init__(f"Calibration {what} inutilisable : elle place des répliques ou des jonctions au-delà de "
+                         f"{MAX_PLACED_MS:.0e} ms.")
 
 
 def _check_placeable(calibration: SyncCalibration | None, cues: Sequence[SubtitleCue], side: str) -> None:
-    """Toute réplique placée par ``calibration`` a un instant fini : chaque segment, appliqué à ses bornes et à la
-    réplique la plus lointaine, reste fini (sinon :class:`CalibrationUnusableError`)."""
+    """Chaque segment de ``calibration``, appliqué à ses deux bornes et à la réplique la plus lointaine, place son
+    instant à ±:data:`MAX_PLACED_MS` au plus (sinon :class:`CalibrationUnusableError`)."""
     if calibration is None or not cues:
         return
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
     horizon = max(max(abs(cue.start_ms), abs(cue.end_ms)) for cue in cues)
-    for segment in calibration.segments:
-        if not all(math.isfinite(moment * ratio + segment.shift_ms) for moment in (segment.start_ms, horizon)):
+    segments = calibration.segments
+    for index, segment in enumerate(segments):
+        bounds = (segment.start_ms, segments[index + 1].start_ms if index + 1 < len(segments) else horizon, horizon)
+        # « not <= » : un résultat NaN est refusé comme un débordement.
+        if not all(abs(moment * ratio + segment.shift_ms) <= MAX_PLACED_MS for moment in bounds):
             raise CalibrationUnusableError(side)
 
 
