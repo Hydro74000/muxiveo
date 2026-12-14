@@ -638,3 +638,22 @@ def test_column_peaks_keep_the_most_negative_integer_sample():
     raw[8_000] = -32_768
     peaks = column_peaks(raw, 16_000, 0.0, 0.0, 1_000.0, 100)
     assert peaks.max() == pytest.approx(32_768.0) and peaks.dtype == np.float32
+
+
+
+def test_text_of_a_cue_whose_start_left_the_view_stays_readable(view, monkeypatch):
+    texts: dict[str, int] = {}
+
+    class _Painter(QPainter):
+        def drawText(self, *args):  # noqa: N802
+            if isinstance(args[-1], str) and hasattr(args[0], "left"):
+                texts[args[-1]] = args[0].left()
+            return super().drawText(*args)
+
+    monkeypatch.setattr(view_mod, "QPainter", _Painter)
+    view.set_cues([_cue(0, 1_000, 7_000, "Longue réplique", track="r")], [_cue(0, 1_000, 7_000, "Cible longue")])
+    view.axis.set_zoom(view.axis.window_duration_ms / 2_000)  # 2 s visibles
+    view.axis.set_pan_offset_ms(3_000)  # 3–5 s : réplique sur toute la largeur, début hors de la vue
+    view.render(QImage(1000, view.height(), QImage.Format.Format_ARGB32))
+    # Texte posé dans la partie visible (avant : à gauche de la vue, donc invisible).
+    assert 0 <= texts["Longue réplique"] < 20 and 0 <= texts["Cible longue"] < 20

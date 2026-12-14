@@ -687,8 +687,8 @@ class SubtitleCompareView(QWidget):
         painter.setFont(font)
 
     def _paint_cues(self, painter: QPainter, lane: QRect, side: str) -> None:
-        """Morceaux visibles d'un couloir (cible : décalage du glisser en cours compris) ; texte dans le plus large
-        morceau de chaque réplique."""
+        """Morceaux visibles d'un couloir (cible : décalage du glisser en cours compris) ; texte dans la plus large
+        partie visible des morceaux de chaque réplique."""
         reference = side == "reference"
         pieces = self._reference_pieces if reference else self._pieces
         cues = self._reference_by_id if reference else self._target_by_id
@@ -705,8 +705,10 @@ class SubtitleCompareView(QWidget):
                             pair is not None and pair == self._selected)
             rect = self._box_rect(piece.out_start_ms + shift, piece.out_end_ms + shift, lane)
             painter.drawRoundedRect(rect, _scale(3), _scale(3))
-            if piece.cue_id not in widest or rect.width() > widest[piece.cue_id].width():
-                widest[piece.cue_id] = rect
+            # Texte dans la partie visible du morceau (début sorti de la vue au zoom : texte toujours lisible).
+            shown = rect.intersected(QRect(0, rect.top(), self.width(), rect.height()))
+            if piece.cue_id not in widest or shown.width() > widest[piece.cue_id].width():
+                widest[piece.cue_id] = shown
         for cue_id, rect in widest.items():
             self._draw_cue_content(painter, rect, cues[cue_id])
 
