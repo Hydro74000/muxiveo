@@ -1,4 +1,5 @@
-"""Boîte de dialogue Synchro Studio : visualisation de forme d'onde, micro-ajustement et pré-écoute."""
+"""Boîte de dialogue Synchro Studio : forme d'onde ou répliques (cible et référence texte), micro-ajustement et
+pré-écoute."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -44,6 +45,7 @@ from core.workflows.cadence import CadenceMismatch, active_cadence
 from core.workflows.physical_sync import audio_filter
 from core.workflows.remux_models import TrackEntry
 from core.workflows.sync_calibration import NEGLIGIBLE_SYNC_MS, SyncCalibration, SyncSegment, effective_calibration
+from core.workflows.sync_ownership import is_linear
 from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
 from ui.panels.remux_panel.theme import (
     _card,
@@ -58,14 +60,18 @@ from ui.panels.remux_panel.theme import (
 from ui.styles import _bolt_icon, _slider_style
 from ui.media_player import create_media_player
 from ui.shutdown import Shutdown, defer_close
-from ui.widgets.waveform_view import WaveformView
+from ui.panels.remux_panel.widgets.sync_studio_subtitles import OutputPositions, SubtitleStudio, subtitle_mode
 from ui.widgets.content_table import ContentTableWidget
+from ui.widgets.surface import CollapsibleCard
+from ui.widgets.timeline_axis import TimelineAxis
+from ui.widgets.waveform_view import WaveformView
 
 if TYPE_CHECKING:
     # QtMultimedia est optionnel à l'exécution.
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
     from PySide6.QtWidgets import QPushButton
 
+    from core.subtitles.match import CueId, CuePair, SubtitleComparison
     from core.workflows.preparation_cache import PreparationCache
 
 # Demi-fenêtre affichée autour d'un instant saisi manuellement (20 s au total).
@@ -76,6 +82,8 @@ _DEFAULT_SECTION_MS = 1000.0
 # un réglage du décalage dans cette marge ne recharge rien.
 _WINDOW_S = 20.0
 _TARGET_MARGIN_MS = 2000.0
+# Décalage saisissable (±24 h) : jamais d'écrêtage d'une synchro mesurée ou alignée.
+_MAX_SHIFT_MS = 86_400_000.0
 
 
 def _parse_timestamp_ms(text: str) -> float | None:
@@ -222,6 +230,8 @@ class SyncStudioDialog(QDialog):
     _preview_error = Signal(int, str)
     _duration_ready = Signal(float)
     _cadence_resolved = Signal(object, object)
+    #: Appariement terminé : jeton, couples (``SubtitleComparison`` ou ``None``), motif d'échec.
+    _pairing_ready = Signal(int, object, str)
     calibration_changed = Signal(object)
     #: Même changement que ``calibration_changed``, avec son action (édition ou mesure) et sa portée
     #: (``core.workflows.sync_ownership.StudioResult``) : le Hybrid Studio en décide l'enregistrement.
@@ -257,6 +267,10 @@ class SyncStudioDialog(QDialog):
         measurement_transform: Callable[[SyncCalibration], SyncCalibration] | None = None,
         position_notice: str = "",
         reference_projection: SyncCalibration | None = None,
+        frame_duration_ms: float | None = None,
+        ignored_pairs: set[tuple[CueId, CueId]] | None = None,
+        output_positions: Callable[[SyncStudioDialog], OutputPositions | None] | None = None,
+        rewrite_disabled: bool = False,
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
@@ -282,6 +296,12 @@ class SyncStudioDialog(QDialog):
         `reference_projection` : position de la référence dans la sortie quand le studio est en position absolue
         (axe de sortie) : répliques de référence affichées projetées et zones à relire d'une mesure (relatives à la
         référence brute) converties.
+
+        Vue des répliques (cible et référence texte) : `frame_duration_ms` = durée d'une image de la vidéo de sortie ;
+        `ignored_pairs` = couples ignorés, gardés par l'appelant pour la session ; `output_positions` = positions de
+        sortie (cible ; référence, `None` si le studio est déjà sur l'axe de sortie) si la synchro du studio était
+        validée (répliques placées autrement signalées) ;
+        `rewrite_disabled` = coupes et cadence refusées au lancement (mode conteneur, réécriture désactivée).
         """
         super().__init__(parent)
         self._measurement_transform = measurement_transform
@@ -310,6 +330,20 @@ class SyncStudioDialog(QDialog):
         self.reference_stream_index = reference_stream_index
         self.ffmpeg_bin = str(ffmpeg_bin)
         self.ffprobe_bin = str(ffprobe_bin)
+        #: Vue des répliques (``None`` : forme d'onde).
+        self.cues: SubtitleStudio | None = None
+        self.waveform: WaveformView | None = None
+        self._cue_mode = subtitle_mode(target_entry, reference_entry)
+        self._frame_duration_ms = frame_duration_ms
+        self._ignored_pairs = ignored_pairs if ignored_pairs is not None else set()
+        self._output_positions = output_positions
+        self._rewrite_disabled = rewrite_disabled
+        self._pairing_token = 0
+        self._paired = False  # premier appariement lancé dès que les deux pistes sont lues
+        if cue_cache is None and self._cue_mode:
+            from core.workflows.preparation_cache import PreparationCache
+
+            cue_cache = PreparationCache()  # répliques lues une fois pour l'affichage, l'appariement et la mesure
         self._cue_cache = cue_cache
         self._cue_counts = {"ref": reference_element_count, "tgt": target_element_count}
         self._cue_role_messages: dict[str, str] = {}
@@ -410,6 +444,7 @@ class SyncStudioDialog(QDialog):
         self._preview_error.connect(self._on_preview_error)
         self._duration_ready.connect(self._on_duration_ready)
         self._cadence_resolved.connect(self._on_cadence_resolved)
+        self._pairing_ready.connect(self._on_pairing_ready)
 
         self._init_ui()
         self._push_waveform_calibration()
@@ -679,8 +714,9 @@ class SyncStudioDialog(QDialog):
         )
         if not self._embedded:
             self.resize(_scale(980), _scale(740))
-            self.setMinimumWidth(_scale(850))
-            self.setMinimumHeight(_scale(650))
+            if not self._cue_mode:  # répliques : minimum de la mise en page (cartes affichées à la demande)
+                self.setMinimumWidth(_scale(850))
+                self.setMinimumHeight(_scale(650))
 
         vbox = QVBoxLayout(self)
         vbox.setContentsMargins(_scale(14), _scale(14), _scale(14), _scale(14))
@@ -720,7 +756,8 @@ class SyncStudioDialog(QDialog):
         tgt_info = f"{self.target_source_path.name} (piste #{self.target_stream_index})"
 
         info_lbl = QLabel(
-            f"<b>{translate_text('Référence :')}</b> <span style='color: {_C.WAVE_REF};'>{ref_info}</span><br>"
+            f"<b>{translate_text('Référence :')}</b> <span style='color: {_C.WAVE_REF};'>{ref_info}</span>"
+            f"{' &nbsp;•&nbsp; ' if self._cue_mode else '<br>'}"
             f"<b>{translate_text('Cible :')}</b> <span style='color: {_C.ACCENT};'>{tgt_info}</span>"
         )
         info_lbl.setStyleSheet(f"color: {_C.TEXT_SEC}; font-size: {_font_px(11)}px;")
@@ -748,7 +785,8 @@ class SyncStudioDialog(QDialog):
         wave_header = QHBoxLayout()
         wave_header.setSpacing(_scale(8))
         section_title = (
-            translate_text("FORME D'ONDE & SOUS-TITRES")
+            translate_text("RÉPLIQUES") if self._cue_mode
+            else translate_text("FORME D'ONDE & SOUS-TITRES")
             if (self.target_entry.is_subtitle or (self.reference_entry and self.reference_entry.is_subtitle))
             else translate_text("FORME D'ONDE ACOUSTIQUE")
         )
@@ -774,17 +812,19 @@ class SyncStudioDialog(QDialog):
         self.btn_prev_seg.setVisible(self.current_calibration.cuts_count > 0)
         self.btn_next_seg.setVisible(self.current_calibration.cuts_count > 0)
 
-        wave_header.addStretch()
-        wc_layout.addLayout(wave_header)
-        wave_header = QHBoxLayout()
-        wave_header.setSpacing(_scale(8))
+        if not self._cue_mode:  # répliques : une seule barre d'outils
+            wave_header.addStretch()
+            wc_layout.addLayout(wave_header)
+            wave_header = QHBoxLayout()
+            wave_header.setSpacing(_scale(8))
 
         # Navigation libre vers un instant arbitraire (±10 s autour)
         self.goto_edit = QLineEdit(self)
         self.goto_edit.setStyleSheet(_input_style())
         self.goto_edit.setPlaceholderText(translate_text("hh:mm:ss"))
         self.goto_edit.setFixedWidth(_scale(100))
-        self.goto_edit.setToolTip(translate_text("Aller à un instant précis (affiche ±10 s autour)"))
+        self.goto_edit.setToolTip(translate_text("Aller à un instant précis") if self._cue_mode
+                                  else translate_text("Aller à un instant précis (affiche ±10 s autour)"))
         self.goto_edit.returnPressed.connect(self._goto_timestamp)
         wave_header.addWidget(self.goto_edit)
 
@@ -797,7 +837,7 @@ class SyncStudioDialog(QDialog):
         # Barre d'outils de Zoom
         self.btn_zoom_out = _secondary_button("−", fixed_width=30, padding_h=2)
         self.btn_zoom_out.setToolTip(translate_text("Zoom arrière (Ctrl+Molette bas)"))
-        self.btn_zoom_out.clicked.connect(lambda: self.waveform.zoom_out())
+        self.btn_zoom_out.clicked.connect(lambda: self.axis.zoom_out())
         wave_header.addWidget(self.btn_zoom_out)
 
         self.lbl_zoom = QLabel("1.0x")
@@ -808,12 +848,13 @@ class SyncStudioDialog(QDialog):
 
         self.btn_zoom_in = _secondary_button("+", fixed_width=30, padding_h=2)
         self.btn_zoom_in.setToolTip(translate_text("Zoom avant (Ctrl+Molette haut)"))
-        self.btn_zoom_in.clicked.connect(lambda: self.waveform.zoom_in())
+        self.btn_zoom_in.clicked.connect(lambda: self.axis.zoom_in())
         wave_header.addWidget(self.btn_zoom_in)
 
-        self.btn_zoom_reset = _secondary_button(translate_text("Vue 20s"), padding_h=8)
+        self.btn_zoom_reset = _secondary_button(
+            translate_text("Vue 30 s") if self._cue_mode else translate_text("Vue 20s"), padding_h=8)
         self.btn_zoom_reset.setToolTip(translate_text("Réinitialiser le zoom"))
-        self.btn_zoom_reset.clicked.connect(lambda: self.waveform.reset_zoom())
+        self.btn_zoom_reset.clicked.connect(lambda: self.cues.reset_zoom() if self.cues is not None else self.axis.reset_zoom())
         wave_header.addWidget(self.btn_zoom_reset)
 
         # Bascule Vue Scindée / Superposée
@@ -821,6 +862,7 @@ class SyncStudioDialog(QDialog):
         self.btn_mode_switch.setToolTip(translate_text("Passer en vue superposée (même axe)"))
         self.btn_mode_switch.clicked.connect(self._toggle_waveform_mode)
         wave_header.addWidget(self.btn_mode_switch)
+        self.btn_mode_switch.setVisible(not self._cue_mode)
 
         wc_layout.addLayout(wave_header)
 
@@ -832,7 +874,11 @@ class SyncStudioDialog(QDialog):
         self._review_row.setVisible(False)
         wc_layout.addWidget(self._review_row)
 
-        timeline_row = QHBoxLayout()
+        # Barre de navigation dans la piste ; répliques : la barre de densité de la frise en tient lieu.
+        timeline_bar = QWidget(self)
+        timeline_bar.setVisible(not self._cue_mode)
+        timeline_row = QHBoxLayout(timeline_bar)
+        timeline_row.setContentsMargins(0, 0, 0, 0)
         self.timeline = QSlider(Qt.Orientation.Horizontal)
         self.timeline.setStyleSheet(_slider_style())
         self.timeline.setRange(0, 0)
@@ -845,19 +891,34 @@ class SyncStudioDialog(QDialog):
         self.timeline_label = QLabel(translate_text("Chargement de la durée…"))
         timeline_row.addWidget(self.timeline, 1)
         timeline_row.addWidget(self.timeline_label)
-        wc_layout.addLayout(timeline_row)
+        wc_layout.addWidget(timeline_bar)
 
-        # Widget Waveform
-        self.waveform: WaveformView = WaveformView(
-            self,
-            reference_label=translate_text("Référence"),
-            target_label=translate_text("Cible décalée"),
-        )
-        self.waveform.set_shift(self._current_shift_ms)
-        self.waveform.set_loading(translate_text("Chargement des signaux audio..."))
-        self.waveform.context_requested.connect(self._on_waveform_context)
-        self.waveform.section_changed.connect(lambda start, end: self._set_section(start, end))
-        wc_layout.addWidget(self.waveform)
+        # Frise : répliques (cible et référence texte) ou forme d'onde
+        if self._cue_mode:
+            self.cues = SubtitleStudio(
+                self, has_reference=self.reference_entry is not None, frame_ms=self._frame_duration_ms,
+                ignored=self._ignored_pairs,
+                positions=self._read_output_positions if self._output_positions is not None else None,
+            )
+            self.cues.view.set_reference_calibration(self._reference_projection)
+            self.cues.view.set_message(translate_text("Lecture des répliques…"))
+            self.cues.view.context_requested.connect(self._on_waveform_context)
+            self.cues.shift_requested.connect(self._on_cue_shift_requested)
+            self.cues.rematch_requested.connect(self._run_pairing)
+            self.axis: TimelineAxis = self.cues.view.axis
+            wc_layout.addWidget(self.cues.view, 1)
+        else:
+            self.waveform = WaveformView(
+                self,
+                reference_label=translate_text("Référence"),
+                target_label=translate_text("Cible décalée"),
+            )
+            self.waveform.set_shift(self._current_shift_ms)
+            self.waveform.set_loading(translate_text("Chargement des signaux audio..."))
+            self.waveform.context_requested.connect(self._on_waveform_context)
+            self.axis = self.waveform.axis
+            wc_layout.addWidget(self.waveform)
+        self.axis.section_changed.connect(lambda start, end: self._set_section(start, end))
         # Motif des répliques indisponibles (sous-titres image…) : reste visible après le chargement de la fenêtre.
         self.cue_status = QLabel("")
         self.cue_status.setWordWrap(True)
@@ -886,21 +947,25 @@ class SyncStudioDialog(QDialog):
         """)
         self.zoom_scrollbar.setVisible(False)
         self.zoom_scrollbar.valueChanged.connect(self._on_scrollbar_value_changed)
-        self.waveform.pan_changed.connect(self._on_waveform_pan_changed)
-        self.waveform.zoom_changed.connect(self._on_waveform_zoom_changed)
+        self.axis.pan_changed.connect(self._on_waveform_pan_changed)
+        self.axis.zoom_changed.connect(self._on_waveform_zoom_changed)
+        self._on_waveform_zoom_changed(self.axis.zoom_factor, self.axis.pan_offset_ms)
         wc_layout.addWidget(self.zoom_scrollbar)
 
         # Astuce d'interaction
         hint_lbl = QLabel(
-            "💡 " + translate_text(
+            "💡 " + (translate_text(
+                "Glisser la cible : décaler son segment • Double-clic sur un couple : l'aligner • "
+                "Clic droit : section, couple • Ctrl + Molette : zoomer"
+            ) if self._cue_mode else translate_text(
                 "Astuce : Ctrl + Molette pour zoomer • Glisser pour faire défiler • "
                 "Clic droit pour créer une section à couper ou allonger, bords à glisser"
-            )
+            ))
         )
         hint_lbl.setStyleSheet(f"color: {_C.TEXT_DIM}; font-size: {_font_px(10)}px;")
         wc_layout.addWidget(hint_lbl)
 
-        vbox.addWidget(wave_card)
+        vbox.addWidget(wave_card, 1 if self._cue_mode else 0)
 
         # ── Carte 3 : Micro-ajustement et Pré-écoute ───────────────────────────
         ctrl_card = _card(self)
@@ -918,7 +983,7 @@ class SyncStudioDialog(QDialog):
         self.spin_shift = QDoubleSpinBox(self)
         self.spin_shift.setStyleSheet(_input_style())
         self.spin_shift.setMinimumWidth(_scale(120))
-        self.spin_shift.setRange(-60000.0, 60000.0)
+        self.spin_shift.setRange(-_MAX_SHIFT_MS, _MAX_SHIFT_MS)
         self.spin_shift.setDecimals(1)
         self.spin_shift.setSingleStep(10.0)
         self.spin_shift.setSuffix(" ms")
@@ -927,10 +992,13 @@ class SyncStudioDialog(QDialog):
         ctrl_row.addWidget(self.spin_shift)
 
         # Boutons pas rapide
-        for step in (-10.0, -1.0, 1.0, 10.0):
-            sign = f"{step:+.0f}"
-            btn = _secondary_button(f"{sign} ms", min_width=56, padding_h=6)
-            btn.clicked.connect(lambda _=None, s=step: self.spin_shift.setValue(self.spin_shift.value() + s))
+        steps = [(step, f"{step:+.0f} ms") for step in (-10.0, -1.0, 1.0, 10.0)]
+        if self.cues is not None:
+            frame_ms = self.cues.frame_ms
+            steps = [(-frame_ms, translate_text("−1 image")), *steps, (frame_ms, translate_text("+1 image"))]
+        for step, label in steps:
+            btn = _secondary_button(label, min_width=48 if self._cue_mode else 56, padding_h=4 if self._cue_mode else 6)
+            btn.clicked.connect(lambda _=None, s=step: self._step_shift(s))
             ctrl_row.addWidget(btn)
 
         reset_btn = _secondary_button(translate_text("Réinitialiser"), min_width=75, padding_h=10)
@@ -978,14 +1046,40 @@ class SyncStudioDialog(QDialog):
         self.listen_status = QLabel("")
         self.listen_status.setStyleSheet(f"color: {_C.TEXT_SEC}; font-size: {_font_px(10)}px;")
         cc_layout.addWidget(self.listen_status)
+        self.rewrite_notice = QLabel(translate_text(
+            "Réécriture désactivée : une synchro à coupes ou cadence sera refusée au lancement (Paramètres › Synchro)."))
+        self.rewrite_notice.setWordWrap(True)
+        self.rewrite_notice.setStyleSheet(f"color: {_C.WARN}; font-size: {_font_px(10)}px;")
+        self.rewrite_notice.hide()
+        cc_layout.addWidget(self.rewrite_notice)
         vbox.addWidget(ctrl_card)
 
+        # ── Répliques : correspondances, puis comparaison du couple choisi ─────
+        self._text_card: QWidget | None = None
+        if self.cues is not None and self.cues.has_reference:
+            self.cues.pairs_panel.context_requested.connect(self._on_pair_context)
+            for panel in (self.cues.pairs_panel, self.cues.text_panel):
+                card = _card(self)
+                card_layout = QVBoxLayout(card)
+                card_layout.setContentsMargins(_scale(12), _scale(8), _scale(12), _scale(8))
+                card_layout.addWidget(panel)
+                vbox.addWidget(card)
+                self._text_card = card
+            card.hide()  # comparaison : dès qu'un couple est choisi
+            self.cues.row_chosen.connect(card.setVisible)
+
         # ── Carte 3b : Coupe / allongement manuel ─────────────────────────────
-        edit_card = _card(self)
-        ec_layout = QVBoxLayout(edit_card)
-        ec_layout.setContentsMargins(_scale(12), _scale(8), _scale(12), _scale(8))
-        ec_layout.setSpacing(_scale(6))
-        ec_layout.addWidget(_section_label(translate_text("COUPE / ALLONGEMENT MANUEL")))
+        self._edit_card: CollapsibleCard | None = None
+        if self._cue_mode:  # repliée sans section
+            self._edit_card = CollapsibleCard(translate_text("COUPE / ALLONGEMENT MANUEL"), self)
+            edit_card: QWidget = self._edit_card
+            ec_layout = self._edit_card.body_layout
+        else:
+            edit_card = _card(self)
+            ec_layout = QVBoxLayout(edit_card)
+            ec_layout.setContentsMargins(_scale(12), _scale(8), _scale(12), _scale(8))
+            ec_layout.setSpacing(_scale(6))
+            ec_layout.addWidget(_section_label(translate_text("COUPE / ALLONGEMENT MANUEL")))
         edit_row = QHBoxLayout()
         edit_row.setSpacing(_scale(8))
         timeline_tip = translate_text(
@@ -1020,7 +1114,7 @@ class SyncStudioDialog(QDialog):
             edit_row.addWidget(rb)
         self.rb_section_cut.setChecked(True)
         self.bg_section_kind.buttonClicked.connect(
-            lambda _btn: self.waveform.set_section_kind("silence" if self.rb_section_silence.isChecked() else "cut")
+            lambda _btn: self.axis.set_section_kind("silence" if self.rb_section_silence.isChecked() else "cut")
         )
         edit_row.addStretch()
         self.btn_apply_section = _secondary_button(translate_text("Ajouter à la calibration"), padding_h=10)
@@ -1082,6 +1176,14 @@ class SyncStudioDialog(QDialog):
             btn_bar.addWidget(apply_btn)
             self._apply_btn = apply_btn
             vbox.addLayout(btn_bar)
+            if self._cue_mode:
+                # Tableau entier, place de la comparaison comprise (masquée jusqu'au premier couple choisi).
+                hint, screen, text_card = self.sizeHint(), self.screen(), self._text_card
+                wanted = hint.height()
+                if text_card is not None:
+                    wanted += text_card.sizeHint().height() + vbox.spacing()
+                limit = round(screen.availableGeometry().height() * 0.9) if screen is not None else wanted
+                self.resize(max(self.width(), hint.width()), max(self.height(), min(wanted, limit)))
 
     def _activate_segment(self, idx: int) -> None:
         """Rend le segment `idx` éditable (spin, navigation, tableau)."""
@@ -1128,6 +1230,8 @@ class SyncStudioDialog(QDialog):
         self._current_start_s = start_s
         self._current_cut_ms = cut_ms
         self._update_timeline(cut_ms if cut_ms is not None else 0.0)
+        if self.cues is not None:
+            self.cues.show_moment(cut_ms)
 
         self._load_segment_audio_async(idx, start_s, cut_ms)
 
@@ -1161,6 +1265,8 @@ class SyncStudioDialog(QDialog):
         self._current_start_s = start_s
         self._current_cut_ms = cut_ms
         self._update_timeline(target_ms)
+        if self.cues is not None:
+            self.cues.show_moment(target_ms)
         self._load_segment_audio_async(idx, start_s, cut_ms)
 
     def _on_duration_ready(self, duration_s: float) -> None:
@@ -1188,6 +1294,8 @@ class SyncStudioDialog(QDialog):
     def _set_review_ranges(self, ranges_ms, *, kind: str = "gaps") -> None:
         """Affiche les zones à relire (boutons de navigation) et le libellé de validation."""
         self.review_ranges_ms = tuple((float(start), float(stop)) for start, stop in ranges_ms)
+        if self.cues is not None:
+            self.cues.view.set_review_ranges(self.review_ranges_ms)
         junctions = kind == "junctions"
         self._review_message = ""
         while self._review_layout.count():
@@ -1253,9 +1361,12 @@ class SyncStudioDialog(QDialog):
         self._select_segment(row)
 
     def _on_scrollbar_value_changed(self, value: int) -> None:
-        self.waveform.set_pan_offset_ms(float(value))
+        self.axis.set_pan_offset_ms(float(value))
 
     def _on_waveform_zoom_changed(self, zoom_factor: float, _pan_ms: float) -> None:
+        if self.cues is not None:
+            self.lbl_zoom.setText(f"{self.axis.visible_duration_ms / 1000.0:.0f} s")
+            return
         self.lbl_zoom.setText(f"{zoom_factor:.1f}x")
         self.zoom_scrollbar.setVisible(zoom_factor > 1.05)
 
@@ -1268,6 +1379,8 @@ class SyncStudioDialog(QDialog):
         self.zoom_scrollbar.blockSignals(False)
 
     def _toggle_waveform_mode(self) -> None:
+        if self.waveform is None:
+            return
         new_mode = self.waveform.toggle_display_mode()
         if new_mode == "overlay":
             self.btn_mode_switch.setText(translate_text("Vue : Superposée"))
@@ -1314,10 +1427,30 @@ class SyncStudioDialog(QDialog):
             self.cuts_table.selectRow(self._current_segment_index)
 
     def _on_shift_spin_changed(self, value: float) -> None:
+        self._set_segment_shift(self._current_segment_index, value)
+
+    def _step_shift(self, delta_ms: float) -> None:
+        """Pas rapide ; répliques : ajouté au décalage exact du segment (une image n'est pas un dixième de ms)."""
+        if self.cues is None:
+            self.spin_shift.setValue(self.spin_shift.value() + delta_ms)
+            return
+        index = self._current_segment_index
+        self._on_cue_shift_requested(index, self.current_calibration.segments[index].shift_ms + delta_ms)
+
+    def _on_cue_shift_requested(self, index: int, value: float) -> None:
+        """Décalage demandé hors du champ (cible glissée, alignement sur une réplique, pas) : son segment devient le
+        segment réglé ; champ désactivé (synchro gérée ailleurs) : sans effet."""
+        if self._closing or not self.spin_shift.isEnabled() or not 0 <= index < len(self.current_calibration.segments):
+            return
+        self._set_segment_shift(index, max(-_MAX_SHIFT_MS, min(_MAX_SHIFT_MS, value)))
+        self._activate_segment(index)
+
+    def _set_segment_shift(self, index: int, value: float) -> None:
         self._stop_playback()
-        self.waveform.set_shift(value)
+        if self.waveform is not None:
+            self.waveform.set_shift(value)
         # Écart reporté sur les segments suivants : sauts relatifs conservés.
-        self.current_calibration = self.current_calibration.with_segment_shift(self._current_segment_index, value)
+        self.current_calibration = self.current_calibration.with_segment_shift(index, value)
         self._current_shift_ms = self.current_calibration.segments[0].shift_ms
         self._update_cuts_table()
         self._push_waveform_calibration()
@@ -1338,7 +1471,8 @@ class SyncStudioDialog(QDialog):
         self.spin_shift.blockSignals(True)
         self.spin_shift.setValue(seg.shift_ms)
         self.spin_shift.blockSignals(False)
-        self.waveform.set_shift(seg.shift_ms)
+        if self.waveform is not None:
+            self.waveform.set_shift(seg.shift_ms)
         self._refresh_segment_controls()
         self._select_segment(self._current_segment_index)
         self._show_initial_review()
@@ -1357,6 +1491,12 @@ class SyncStudioDialog(QDialog):
     def _push_waveform_calibration(self) -> None:
         """Cible dessinée telle qu'elle sortira : morceaux décalés, coupes et silences, jonctions."""
         calibration = self.current_calibration
+        self.rewrite_notice.setVisible(self._cue_mode and self._rewrite_disabled and not is_linear(calibration))
+        if self.cues is not None:
+            self.cues.set_calibration(calibration)
+            return
+        if self.waveform is None:
+            return
         ranges = calibration.output_ranges()
         pieces = [(start, stop, calibration.segments[index].shift_ms) for start, stop, index in ranges]
         junctions = [(start, index) for start, _stop, index in ranges if index > 0]
@@ -1365,12 +1505,15 @@ class SyncStudioDialog(QDialog):
 
     # ── Édition manuelle : sections à couper ou allonger ─────────────────────
     def _set_section(self, start_ms: float | None, end_ms: float | None, *, update_fields: bool = True) -> None:
+        had_section = self._section is not None
         if start_ms is None or end_ms is None:
             self._section = None
         else:
             start, end = sorted((round(max(0.0, float(start_ms)), 3), round(max(0.0, float(end_ms)), 3)))
             self._section = (start, max(end, start + 1.0))
-        self.waveform.set_section(*(self._section or (None, None)))
+        self.axis.set_section(*(self._section or (None, None)))
+        if self._edit_card is not None and had_section != (self._section is not None):
+            self._edit_card.set_expanded(self._section is not None)
         if update_fields:
             for edit, value in zip(
                 (self.section_start_edit, self.section_end_edit), self._section or (None, None),
@@ -1424,11 +1567,13 @@ class SyncStudioDialog(QDialog):
     def _exec_menu(menu: QMenu, global_pos):
         return menu.exec(global_pos)
 
-    def _on_waveform_context(self, time_ms: float, global_pos) -> None:
+    def _on_waveform_context(self, time_ms: float, global_pos, pair: CuePair | None = None) -> None:
+        """Menu de la frise ; ``pair`` : couple sous le pointeur (vue des répliques)."""
         if self._closing:
             return
         time_ms = max(0.0, float(time_ms))
         menu = QMenu(self)
+        cue_actions = self._add_cue_actions(menu, pair)
         action_start = menu.addAction(translate_text("Début de section ici"))
         action_end = menu.addAction(translate_text("Fin de section ici"))
         menu.addSeparator()
@@ -1437,13 +1582,15 @@ class SyncStudioDialog(QDialog):
         action_clear = menu.addAction(translate_text("Effacer la section"))
         for action in (action_cut, action_silence, action_clear):
             action.setEnabled(self._section is not None)
-        junction = self.waveform.junction_near(self.waveform.x_at_time(time_ms))
+        junction = self.axis.junction_near(self.axis.x_at_time(time_ms))
         action_remove = None
         if junction is not None:
             menu.addSeparator()
             action_remove = menu.addAction(translate_text("Supprimer la coupure {idx}", idx=junction + 1))
         chosen = self._exec_menu(menu, global_pos)
-        if chosen is action_start:
+        if chosen is not None and chosen in cue_actions:
+            cue_actions[chosen]()
+        elif chosen is action_start:
             end = self._section[1] if self._section and self._section[1] > time_ms else time_ms + _DEFAULT_SECTION_MS
             self._set_section(time_ms, end)
         elif chosen is action_end:
@@ -1451,12 +1598,41 @@ class SyncStudioDialog(QDialog):
             self._set_section(start, time_ms)
         elif chosen is action_cut or chosen is action_silence:
             (self.rb_section_silence if chosen is action_silence else self.rb_section_cut).setChecked(True)
-            self.waveform.set_section_kind("silence" if chosen is action_silence else "cut")
+            self.axis.set_section_kind("silence" if chosen is action_silence else "cut")
             self._apply_section_edit()
         elif chosen is action_clear:
             self._clear_section()
         elif action_remove is not None and chosen is action_remove and junction is not None:
             self._remove_junction(junction)
+
+    def _add_cue_actions(self, menu: QMenu, pair: CuePair | None) -> dict[object, Callable[[], None]]:
+        """Actions d'un couple de répliques en tête du menu (aucune sans vue des répliques ni référence)."""
+        cues = self.cues
+        if cues is None or not cues.has_reference:
+            return {}
+        actions: dict[object, Callable[[], None]] = {}
+        if pair is not None:
+            align = menu.addAction(translate_text("Aligner le segment sur cette réplique"))
+            align.setEnabled(self.spin_shift.isEnabled() and cues.view.pair_delta_ms(pair) is not None)
+            actions[align] = lambda: cues.align(pair)
+            actions[menu.addAction(translate_text("Ignorer ce couple"))] = lambda: cues.ignore(pair)
+        ignored = len(cues.own_ignored())
+        if ignored:
+            actions[menu.addAction(translate_text("Rétablir les couples ignorés"))] = cues.restore_ignored
+        if actions and menu is not None:
+            menu.addSeparator()
+        return actions
+
+    def _on_pair_context(self, global_pos, row) -> None:
+        """Menu d'une ligne des correspondances."""
+        if self._closing:
+            return
+        menu = QMenu(self)
+        actions = self._add_cue_actions(menu, row.pair)
+        if actions:
+            chosen = self._exec_menu(menu, global_pos)
+            if chosen is not None and chosen in actions:
+                actions[chosen]()
 
     def _apply_section_edit(self) -> None:
         """Ajoute la section à la calibration : coupe (contenu cible retiré) ou silence inséré."""
@@ -1547,8 +1723,67 @@ class SyncStudioDialog(QDialog):
         if not self._closing:
             self._load_segment_audio_async(self._current_segment_index, self._current_start_s, self._current_cut_ms)
 
+    def _read_missing_cues(self) -> None:
+        """Lit les répliques des rôles qui n'en ont pas encore (fil de travail). Chaque rôle est (re)tenté, même si
+        l'autre en a déjà : un échec transitoire n'immobilise pas la piste, et le statut suit la dernière tentative."""
+        is_tgt_sub = self.target_entry.is_subtitle
+        is_ref_sub = self.reference_entry is not None and self.reference_entry.is_subtitle
+        if not (is_ref_sub and not self._ref_cues) and not (is_tgt_sub and not self._tgt_cues):
+            return
+        from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+        sub_scanner = SubtitleSyncScanner(
+            self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event,
+        )
+        from core.workflows.subtitle_sync_scan import SubtitleSyncError
+        new_ref_cues = []
+        new_tgt_cues = []
+        role_messages: dict[str, tuple[str, list]] = {}
+        if (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
+                and self.reference_stream_index is not None):
+            ref_messages: list[str] = []
+            try:
+                ref_warnings: list[str] = []
+                new_ref_cues = sub_scanner.extract_cues(
+                    self.reference_source_path, self.reference_stream_index, cache=self._cue_cache,
+                    element_count=self._cue_counts["ref"], warnings=ref_warnings)
+                ref_messages.extend(translate_text("Répliques de la référence : {warning}",
+                                                   warning=translate_text(item)) for item in ref_warnings)
+            except SubtitleSyncError as exc:
+                # Référence image : une référence audio ou une piste texte permet la synchro.
+                ref_messages.append(translate_text(
+                    "Répliques de la référence non disponibles : {error} Choisir une référence audio ou "
+                    "une piste de sous-titres texte.", error=translate_text(str(exc))))
+            except Exception:
+                new_ref_cues = []
+            role_messages["ref"] = ("\n".join(ref_messages), new_ref_cues)
+        if is_tgt_sub and not self._tgt_cues:
+            tgt_messages: list[str] = []
+            try:
+                tgt_warnings: list[str] = []
+                new_tgt_cues = sub_scanner.extract_cues(
+                    self.target_source_path, self.target_stream_index, cache=self._cue_cache,
+                    element_count=self._cue_counts["tgt"], warnings=tgt_warnings)
+                tgt_messages.extend(translate_text("Répliques de la cible : {warning}",
+                                                   warning=translate_text(item)) for item in tgt_warnings)
+            except SubtitleSyncError as exc:
+                # Cible image : la synchro par répliques ne peut pas la recaler, quelle que soit la référence.
+                tgt_messages.append(translate_text(
+                    "Répliques de la cible non disponibles : {error} La synchro par répliques ne peut pas "
+                    "la recaler.", error=translate_text(str(exc))))
+            except Exception:
+                new_tgt_cues = []
+            role_messages["tgt"] = ("\n".join(tgt_messages), new_tgt_cues)
+        if not self._closing:
+            # Répliques et diagnostic de chaque rôle lu à cette tentative, publiés ensemble (lectures
+            # concurrentes : jamais les répliques de l'une avec le diagnostic de l'autre) ; l'autre
+            # rôle garde les siens.
+            self._cue_role_status.emit(role_messages)
+
     def _load_segment_audio_async(self, idx: int, start_s: float, cut_ms: float | None) -> None:
         if self._closing:
+            return
+        if self._cue_mode:
+            self._load_cues_async()
             return
         target_ranges = () if self.target_entry.is_subtitle else self._target_ranges(start_s)
         key = (round(start_s * 1000.0), target_ranges)
@@ -1571,7 +1806,7 @@ class SyncStudioDialog(QDialog):
             else translate_text("Extraction audio du segment {idx}…", idx=idx + 1)
         )
         if not cues_only:
-            self.waveform.set_loading(loading_msg)
+            self._set_loading(loading_msg)
         read_duration = not cues_only and not self._duration_requested and self.target_source_path.is_file()
         if read_duration:
             self._duration_requested = True  # réarmé par `_on_duration_ready` si la durée reste inconnue
@@ -1587,58 +1822,7 @@ class SyncStudioDialog(QDialog):
                 is_tgt_sub = self.target_entry.is_subtitle
                 is_ref_sub = self.reference_entry is not None and self.reference_entry.is_subtitle
 
-                # Extraction des sous-titres si applicable
-                # Chaque rôle sans répliques est (re)tenté, même si l'autre en a déjà : un échec transitoire
-                # n'immobilise pas la piste, et le statut suit la dernière tentative.
-                if (is_ref_sub and not self._ref_cues) or (is_tgt_sub and not self._tgt_cues):
-                    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
-                    sub_scanner = SubtitleSyncScanner(
-                        self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event,
-                    )
-                    from core.workflows.subtitle_sync_scan import SubtitleSyncError
-                    new_ref_cues = []
-                    new_tgt_cues = []
-                    role_messages: dict[str, tuple[str, list]] = {}
-                    if (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
-                            and self.reference_stream_index is not None):
-                        ref_messages: list[str] = []
-                        try:
-                            ref_warnings: list[str] = []
-                            new_ref_cues = sub_scanner.extract_cues(
-                                self.reference_source_path, self.reference_stream_index, cache=self._cue_cache,
-                                element_count=self._cue_counts["ref"], warnings=ref_warnings)
-                            ref_messages.extend(translate_text("Répliques de la référence : {warning}",
-                                                               warning=translate_text(item)) for item in ref_warnings)
-                        except SubtitleSyncError as exc:
-                            # Référence image : une référence audio ou une piste texte permet la synchro.
-                            ref_messages.append(translate_text(
-                                "Répliques de la référence non disponibles : {error} Choisir une référence audio ou "
-                                "une piste de sous-titres texte.", error=translate_text(str(exc))))
-                        except Exception:
-                            new_ref_cues = []
-                        role_messages["ref"] = ("\n".join(ref_messages), new_ref_cues)
-                    if is_tgt_sub and not self._tgt_cues:
-                        tgt_messages: list[str] = []
-                        try:
-                            tgt_warnings: list[str] = []
-                            new_tgt_cues = sub_scanner.extract_cues(
-                                self.target_source_path, self.target_stream_index, cache=self._cue_cache,
-                                element_count=self._cue_counts["tgt"], warnings=tgt_warnings)
-                            tgt_messages.extend(translate_text("Répliques de la cible : {warning}",
-                                                               warning=translate_text(item)) for item in tgt_warnings)
-                        except SubtitleSyncError as exc:
-                            # Cible image : la synchro par répliques ne peut pas la recaler, quelle que soit la référence.
-                            tgt_messages.append(translate_text(
-                                "Répliques de la cible non disponibles : {error} La synchro par répliques ne peut pas "
-                                "la recaler.", error=translate_text(str(exc))))
-                        except Exception:
-                            new_tgt_cues = []
-                        role_messages["tgt"] = ("\n".join(tgt_messages), new_tgt_cues)
-                    if not self._closing:
-                        # Répliques et diagnostic de chaque rôle lu à cette tentative, publiés ensemble (lectures
-                        # concurrentes : jamais les répliques de l'une avec le diagnostic de l'autre) ; l'autre
-                        # rôle garde les siens.
-                        self._cue_role_status.emit(role_messages)
+                self._read_missing_cues()
                 if cues_only:
                     return
 
@@ -1677,6 +1861,72 @@ class SyncStudioDialog(QDialog):
 
         self._executor.submit(_worker)
 
+    def _load_cues_async(self) -> None:
+        """Vue des répliques : pistes lues une fois (celles encore manquantes sont retentées), aucun audio."""
+        if self._tgt_cues and (self._ref_cues or self.reference_entry is None):
+            return
+
+        def _worker() -> None:
+            try:
+                for source in (self.target_source_path, self.reference_source_path):
+                    if source is not None:
+                        analysis_title(source)
+                        require_bluray_opens(self.ffprobe_bin, source, cancel_event=self._cancel_event)
+                self._read_missing_cues()
+            except Exception as exc:
+                if not self._closing:
+                    self._waveform_loading.emit(translate_text("Aperçu non disponible : {error}", error=exc))
+
+        self._executor.submit(_worker)
+
+    def _run_pairing(self) -> None:
+        """Couples cherchés sous la synchro affichée, en arrière-plan, sans la modifier (ouverture, « Réapparier »,
+        mesure appliquée) ; un appariement plus récent remplace celui en cours."""
+        cues = self.cues
+        if (self._closing or cues is None or not cues.has_reference or not self._ref_cues or not self._tgt_cues
+                or self.reference_source_path is None):
+            return
+        self._paired = True
+        self._pairing_token += 1
+        token, calibration, excluded = self._pairing_token, self.current_calibration, frozenset(cues.ignored)
+        reference_path, reference_stream = self.reference_source_path, self.reference_stream_index
+        reference_info = self._subtitle_info(self.reference_entry, "ref")
+        target_info = self._subtitle_info(self.target_entry, "tgt")
+        cues.set_pairing()
+
+        def _worker() -> None:
+            try:
+                from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+
+                comparison = SubtitleSyncScanner(
+                    self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event,
+                ).compare(
+                    reference_path, reference_stream, self.target_source_path, self.target_stream_index, calibration,
+                    reference_calibration=self._reference_projection, reference=reference_info, target=target_info,
+                    cache=self._cue_cache, excluded=excluded,
+                )
+                if not self._closing:
+                    self._pairing_ready.emit(token, comparison, "")
+            except Exception as exc:
+                if not self._closing:
+                    self._pairing_ready.emit(token, None, str(exc))
+
+        self._executor.submit(_worker)
+
+    def _on_pairing_ready(self, token: int, comparison: SubtitleComparison | None, error: str) -> None:
+        if self._closing or self.cues is None or token != self._pairing_token:
+            return
+        if comparison is None:
+            self.cues.set_pairing_failure(translate_text(error))
+        else:
+            self.cues.set_comparison(comparison)
+
+    def _read_output_positions(self) -> OutputPositions | None:
+        """Positions de sortie (cible, référence) si la synchro affichée était validée, données par l'appelant."""
+        if self._closing or self._output_positions is None:
+            return None
+        return self._output_positions(self)
+
     def _on_subtitles_ready(self, ref_cues, tgt_cues) -> None:
         if getattr(self, "_closing", False):
             return
@@ -1688,7 +1938,19 @@ class SyncStudioDialog(QDialog):
 
     def _show_subtitle_cues(self) -> None:
         """Répliques affichées sur l'axe du studio : référence projetée par sa position en position absolue."""
-        self.waveform.set_subtitle_cues(self._projected_reference(self._ref_cues), self._tgt_cues)
+        if self.cues is not None:
+            self.cues.set_cues(self._ref_cues, self._tgt_cues)
+            if not self._paired:
+                self._run_pairing()
+        elif self.waveform is not None:
+            self.waveform.set_subtitle_cues(self._projected_reference(self._ref_cues), self._tgt_cues)
+
+    def _set_loading(self, text: str) -> None:
+        """Message affiché au centre de la frise (vide : aucun)."""
+        if self.cues is not None:
+            self.cues.view.set_message(text)
+        elif self.waveform is not None:
+            self.waveform.set_loading(text)
 
     def _projected_reference(self, cues: list) -> list:
         projection = self._reference_projection
@@ -1740,7 +2002,7 @@ class SyncStudioDialog(QDialog):
             if deep
             else translate_text("Synchronisation rapide en cours…")
         )
-        self.waveform.set_loading(text)
+        self._set_loading(text)
         self.listen_status.setText(text)
         reference = AudioSyncTrack(self.reference_source_path, self.reference_stream_index)
         target = AudioSyncTrack(self.target_source_path, self.analysis_stream_index)
@@ -1777,7 +2039,8 @@ class SyncStudioDialog(QDialog):
             return
         self._is_sub_sync_running = True
         self._set_auto_sync_buttons_enabled(False)
-        self.waveform.set_loading(translate_text("Synchronisation automatique des sous-titres en cours…"))
+        if self.cues is None:  # répliques : la frise reste lisible pendant la mesure
+            self._set_loading(translate_text("Synchronisation automatique des sous-titres en cours…"))
         self.listen_status.setText(translate_text("Synchronisation automatique des sous-titres en cours…"))
         # Conversion de cadence capturée au lancement : répliques comparées sur ses temps ; un rapport
         # changé pendant l'analyse écarte le résultat.
@@ -1802,6 +2065,7 @@ class SyncStudioDialog(QDialog):
                        else CadenceOptions(refused=True) if self.cadence_declined
                        else CadenceOptions(video=video))
         method_default = self._cadence_method_default
+        excluded = frozenset(self.cues.ignored) if self.cues is not None else frozenset()
         reference_info = self._subtitle_info(self.reference_entry, "ref")
         target_info = self._subtitle_info(self.target_entry, "tgt")
 
@@ -1819,7 +2083,7 @@ class SyncStudioDialog(QDialog):
                     ref_src, ref_idx, self.target_source_path, self.target_stream_index,
                     reference=reference_info if is_ref_sub else None, target=target_info,
                     is_ref_sub=is_ref_sub, detect_cuts=True, cadence=options,
-                    cache=self._cue_cache,
+                    cache=self._cue_cache, excluded=excluded,
                 )
                 # Confiance mesurée (celle du repli historique vaut 1,0 dans sa calibration).
                 cal = replace(measurement.calibration, confidence=measurement.confidence)
@@ -1897,7 +2161,8 @@ class SyncStudioDialog(QDialog):
         self.spin_shift.blockSignals(True)
         self.spin_shift.setValue(first_shift)
         self.spin_shift.blockSignals(False)
-        self.waveform.set_shift(first_shift)
+        if self.waveform is not None:
+            self.waveform.set_shift(first_shift)
 
         self._refresh_segment_controls()
 
@@ -1922,6 +2187,7 @@ class SyncStudioDialog(QDialog):
         if warnings:
             self.listen_status.setText("\n".join([self.listen_status.text(), *warnings]))
         self._emit_calibration("measurement")
+        self._run_pairing()
         return True
 
     def _on_auto_sync_review(self, cal: SyncCalibration, ranges_ms, kind: str = "gaps") -> None:
@@ -1944,7 +2210,7 @@ class SyncStudioDialog(QDialog):
         self._is_sub_sync_running = False
         self._set_auto_sync_buttons_enabled(True)
         self.listen_status.setText(translate_text("Échec de l'auto-synchronisation : {error}", error=err))
-        self.waveform.set_loading("")
+        self._set_loading("")
 
     def _on_cue_role_status(self, messages: dict) -> None:
         """``{rôle: (texte, répliques lues)}`` : répliques affichées puis diagnostic de la lecture dont les répliques
@@ -1952,6 +2218,8 @@ class SyncStudioDialog(QDialog):
         ref, tgt = messages.get("ref"), messages.get("tgt")
         if (ref and ref[1]) or (tgt and tgt[1]):
             self._on_subtitles_ready(ref[1] if ref else [], tgt[1] if tgt else [])
+        if self.cues is not None:
+            self._set_loading("")
         current = {"ref": self._ref_cues, "tgt": self._tgt_cues}
         for role, (text, cues) in messages.items():
             if cues is current.get(role) or (not cues and not current.get(role)):
@@ -1968,7 +2236,7 @@ class SyncStudioDialog(QDialog):
     def _on_waveform_loading(self, text: str) -> None:
         if getattr(self, "_closing", False):
             return
-        self.waveform.set_loading(text)
+        self._set_loading(text)
 
     def _on_segment_audio_ready(self, key, ref_samples, tgt_chunks, start_s: float, cut_ms: float | None) -> None:
         if getattr(self, "_closing", False):
@@ -1981,7 +2249,7 @@ class SyncStudioDialog(QDialog):
             )
 
     def _apply_audio_to_waveform(self, idx: int, ref_samples, tgt_chunks, start_s: float, cut_ms: float | None) -> None:
-        if getattr(self, "_closing", False):
+        if getattr(self, "_closing", False) or self.waveform is None:
             return
         seg = self.current_calibration.segments[idx]
         chunks = list(tgt_chunks or [])
@@ -2014,6 +2282,8 @@ class SyncStudioDialog(QDialog):
         is_sub = self.target_entry.is_subtitle
         self._preview_token += 1
         token = self._preview_token
+        if self.cues is not None:
+            self._current_start_s = max(0.0, self.axis.visible_range()[0] / 1000.0)  # extrait depuis le début de la vue
         start_s = self._current_start_s
         calibration = self.current_calibration
 
@@ -2116,7 +2386,12 @@ class SyncStudioDialog(QDialog):
         if getattr(self, "_closing", False) or not self._is_playing:
             return
         cur_time_ms = self._current_start_s * 1000.0 + pos_ms
-        self.waveform.set_playhead_pos_ms(cur_time_ms)
+        self.axis.set_playhead(cur_time_ms)
+        if self.cues is not None:
+            text = self.cues.text_at(cur_time_ms)
+            if text:
+                self.listen_status.setText(f"💬 {text}")
+            return
 
         if self.target_entry.is_subtitle and self._tgt_cues:
             active = [
@@ -2158,7 +2433,7 @@ class SyncStudioDialog(QDialog):
             except Exception:  # nosec B110
                 pass
         self._is_playing = False
-        self.waveform.set_playhead_pos_ms(None)
+        self.axis.set_playhead(None)
         self.listen_btn.setText(translate_text("Pré-écoute calée (15s)"))
         self.listen_btn.setIcon(_play_icon())
         self.listen_status.setText("")
@@ -2207,6 +2482,8 @@ class SyncStudioDialog(QDialog):
             self.setEnabled(False)
             self._cancel_event.set()
             self._stop_playback()
+            if self.cues is not None:
+                self.cues.stop()
             if self._player is not None:
                 self._player.setSource(QUrl())
             self._shutdown = Shutdown(executors=(self._executor,))

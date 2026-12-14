@@ -297,7 +297,9 @@ def test_absolute_mode_projects_reference_cues_and_review_ranges(panel, tmp_path
     config = _config(tmp_path, mode="physical", master_position=master, donor_shift=120)
     editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
     editor._on_subtitles_ready([SubtitleCue(11_000, 12_000, "Réf."), SubtitleCue(2_000, 3_000, "Avant")], [])
-    assert sorted(editor.waveform._ref_cues) == [(2000.0, 3000.0, "Avant"), (16_000.0, 17_000.0, "Réf.")]
+    texts = {cue.cue_id: cue.text for cue in editor.cues.view.cues("reference")}
+    assert [(piece.out_start_ms, piece.out_end_ms, texts[piece.cue_id])
+            for piece in editor.cues.view.reference_pieces()] == [(2000.0, 3000.0, "Avant"), (16_000.0, 17_000.0, "Réf.")]
     editor._on_auto_sync_review(SyncCalibration.linear(0), ((11_000.0, 13_000.0),))
     assert editor.review_ranges_ms == ((16_000.0, 18_000.0),)
 

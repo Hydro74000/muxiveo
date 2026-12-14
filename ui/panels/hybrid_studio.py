@@ -459,6 +459,8 @@ class HybridStudio(QWidget):
         self.extra_sources: list[dict] = []
         self._sync_editor = None
         self._sync_editors: list = []
+        # Couples de répliques ignorés dans le Synchro Studio (identifiants qualifiés par piste), pour la session.
+        self._ignored_cue_pairs: set[tuple[tuple[str, int], tuple[str, int]]] = set()
         self._sync_job_key = None
         self.witness_track_items: list[dict] = []
         self._witness_sources: list[SourceInput] = []
@@ -2556,6 +2558,7 @@ class HybridStudio(QWidget):
             self.sync_hint.show()
             return
         from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+        from ui.panels.remux_panel.widgets.sync_studio_subtitles import frame_duration_ms
         config, primary = self.jobs[row]
         source_index, track = target
         source = config.sources[source_index]
@@ -2568,6 +2571,14 @@ class HybridStudio(QWidget):
         absolute = not is_linear(position)
         offset = 0.0 if absolute else position.segments[0].shift_ms
         calibration = shifted(self._studio_target_position(config, source_index, track, primary), -offset)
+
+        def output_positions(_dialog):
+            """Positions lues dans le plan (chaque changement du studio y est déjà enregistré) ; studio en position
+            absolue : déjà sur l'axe de sortie."""
+            placed = position_config(config)
+            return (output_position(placed, track, source_index),
+                    None if absolute or reference is None else output_position(placed, reference, 0).for_track("subtitle"))
+
         # Conversion d'après les vidéos, proposée décochée : le plan (réglages, choix du studio) en décide.
         cadence_hint = None
         if self.sync_strategy.currentData() != "none":
@@ -2592,6 +2603,10 @@ class HybridStudio(QWidget):
             position_notice=translate_text("Référence du master recalée : studio en position absolue.")
             if absolute else "",
             reference_projection=position if absolute else None,
+            frame_duration_ms=frame_duration_ms(_extract_source_video_fps(config.sources[0])),
+            ignored_pairs=self._ignored_cue_pairs,
+            output_positions=output_positions,
+            rewrite_disabled=config.sync_mode != "physical" and not self.config.sync_rewrite_enabled,
         )
         editor.studio_result.connect(
             lambda result: self._apply_studio_result(row, source_index, track, config, result, offset))

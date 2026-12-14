@@ -1,0 +1,659 @@
+"""Synchro Studio, mode sous-titres : répliques, appariement sous la synchro affichée, mesure, alignement et couples
+ignorés (fenêtre seule, Conteneur, Hybrid ; parité avec ``sync.subtitle_compare``)."""
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from core.subtitles.cues import SubtitleCue
+from core.subtitles.match import CuePair, SubtitleComparison
+from core.workflows.cadence import manual_cadence_choices
+from core.workflows.remux_models import TrackEntry
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment, compose_calibrations
+from core.workflows.sync_ownership import SYNC_OWN_USER
+from tests.test_service_subtitle_ops import _call, _film, _shifted, _srt
+from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+from ui.panels.remux_panel.widgets.sync_studio_subtitles import (
+    alignment_shift, frame_duration_ms, placed_elsewhere, subtitle_mode,
+)
+from ui.widgets.subtitle_pairs_view import (
+    COL_DELTA_START, COL_REF_TEXT, FILTER_GAPS, FILTER_UNMATCHED, PairSummary, SubtitlePairsPanel, build_rows,
+    diff_html, summarize,
+)
+
+_SILENCE = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, 5_000)))
+
+
+def _wait(app, predicate, timeout_s: float = 15.0) -> None:
+    end = time.monotonic() + timeout_s
+    while not predicate() and time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.005)
+    assert predicate()
+
+
+def _entry(file_id: str, *, track_type: str = "subtitle", codec: str = "SRT", orig: str = "subrip") -> TrackEntry:
+    return TrackEntry(0, track_type, codec, "", "fra", "", file_id=file_id, orig_codec=orig)
+
+
+@pytest.fixture
+def studio(qt_app, tmp_path):
+    """Ouvre un studio sur deux SRT réels ; ``calibration_changed`` et ``studio_result`` comptés."""
+    opened: list[SyncStudioDialog] = []
+
+    def build(reference, target, calibration=None, *, wait: bool = True, **options) -> SyncStudioDialog:
+        ref = _srt(tmp_path / "ref.srt", reference) if reference is not None else None
+        dialog = SyncStudioDialog(
+            _entry("tgt"), _srt(tmp_path / "tgt.srt", target), 0, _entry("ref") if ref is not None else None, ref,
+            0 if ref is not None else None, calibration=calibration or SyncCalibration.linear(0), **options)
+        dialog.changes = []
+        dialog.calibration_changed.connect(dialog.changes.append)
+        dialog.studio_result.connect(dialog.changes.append)
+        opened.append(dialog)
+        if wait:
+            _wait(qt_app, lambda: bool(dialog.cues.view.cues("target")) and (
+                ref is None or _settled(dialog)))
+        return dialog
+
+    yield build
+    for dialog in opened:
+        dialog.close()
+        _wait(qt_app, lambda dialog=dialog: dialog._shutdown.done.is_set())
+    qt_app.processEvents()
+
+
+def _settled(dialog) -> bool:
+    """Appariement demandé et terminé."""
+    return dialog._paired and dialog.cues.pairs_panel.rematch_btn.isEnabled()
+
+
+def _ids(pairs) -> set:
+    return {(pair.reference_ids, pair.target_ids) for pair in pairs}
+
+
+def _compare(reference, target, **calibrations: SyncCalibration) -> dict:
+    """``sync.subtitle_compare`` (service) sur les mêmes fichiers."""
+    request = {"ref": str(reference), "target": str(target)}
+    request.update({name: {"value": calibration.to_dict()} for name, calibration in calibrations.items()})
+    return _call("sync.subtitle_compare", request)[0].to_dict()
+
+
+def _service_ids(result: dict) -> set:
+    return {(tuple(pair["reference"]), tuple(pair["target"])) for pair in result["pairs"]}
+
+
+def _ranks(pairs) -> set:
+    """Couples par rangs, comme le contrat publié."""
+    return {(tuple(rank for _key, rank in pair.reference_ids), tuple(rank for _key, rank in pair.target_ids))
+            for pair in pairs}
+
+
+@pytest.fixture(autouse=True)
+def no_process(monkeypatch):
+    """SRT lus nativement : aucun outil lancé."""
+    import subprocess
+
+    def refuse(*args, **_kwargs):
+        raise AssertionError(f"Processus lancé : {args}")
+
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+
+
+# ── Fonctions pures ─────────────────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize(("target", "reference", "expected"), [
+    (_entry("b"), _entry("a"), True),
+    (_entry("b"), None, True),
+    (_entry("b"), _entry("a", track_type="audio", codec="AC3", orig="ac3"), False),
+    (_entry("b"), _entry("a", codec="PGS", orig="hdmv_pgs_subtitle"), False),
+    (_entry("b", codec="PGS", orig="hdmv_pgs_subtitle"), _entry("a"), False),
+    (_entry("b", track_type="audio", codec="AC3", orig="ac3"), None, False),
+])
+def test_cue_view_needs_text_on_both_sides(target, reference, expected):
+    assert subtitle_mode(target, reference) is expected
+
+
+@pytest.mark.parametrize(("rate", "expected"), [
+    ("24000/1001", 1001 / 24), (25, 40.0), ("25/1", 40.0), (None, None), ("0/0", None), ("", None)])
+def test_frame_duration(rate, expected):
+    assert frame_duration_ms(rate) == (pytest.approx(expected) if expected else None)
+
+
+def test_alignment_uses_the_segment_and_ratio_of_the_source_start():
+    """Début source jamais rogné : la réplique à cheval sur une jonction garde le segment où elle commence."""
+    calibration = SyncCalibration((SyncSegment(0, 100), SyncSegment(10_000, -400)))
+    assert alignment_shift(calibration, 9_800, 9_500) == (0, 300)
+    assert alignment_shift(calibration, 12_000, 10_000) == (1, 2_000)
+    assert alignment_shift(calibration, 0, -50) == (0, 50)  # réplique antérieure au départ : premier segment
+    cadence = next(choice for choice in manual_cadence_choices() if choice.time_stretch_ratio > 1.04)
+    index, shift = alignment_shift(SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=cadence),
+                                   50_000, 40_000)
+    assert index == 0 and shift == pytest.approx(50_000 - 40_000 * cadence.time_stretch_ratio)
+
+
+def test_cues_placed_elsewhere_in_the_output():
+    cues = [SubtitleCue(1_000, 2_000, "a", cue_id=("t", 0)), SubtitleCue(20_000, 21_000, "b", cue_id=("t", 1)),
+            SubtitleCue(40_000, 41_000, "c", cue_id=("t", 2))]
+    shown, reference = SyncCalibration.linear(300), SyncCalibration.linear(500)
+    assert placed_elsewhere(cues, shown, SyncCalibration.linear(800), reference) == {}
+    assert placed_elsewhere(cues, shown, SyncCalibration.linear(800.9), reference) == {}  # tolérance d'une ms
+    assert placed_elsewhere(cues, shown, SyncCalibration.linear(300), None) == {}  # studio sur l'axe de sortie
+    protected = SyncCalibration((SyncSegment(0, 800), SyncSegment(10_000, -11_000), SyncSegment(30_000, 800)))
+    assert placed_elsewhere(cues, shown, protected, reference) == {("t", 1): None}  # retirée par la coupe
+    assert placed_elsewhere(cues[:1], shown, SyncCalibration.linear(300), reference) == {("t", 0): 1_300}
+
+
+def _cue(track: str, rank: int, start: float, end: float, text: str) -> SubtitleCue:
+    return SubtitleCue(start, end, text, cue_id=(track, rank))
+
+
+def test_rows_and_summary():
+    """Groupe, réplique seule, couple dont la cible n'est plus jouée, placement différent en sortie."""
+    reference = [_cue("r", 0, 1_000, 3_000, "A B"), _cue("r", 1, 5_000, 6_000, "C"), _cue("r", 2, 9_000, 10_000, "D")]
+    target = [_cue("t", 0, 900, 1_900, "A"), _cue("t", 1, 2_000, 3_100, "B"), _cue("t", 2, 8_000, 8_500, "D"),
+              _cue("t", 3, 20_000, 21_000, "E")]
+    group = CuePair((("r", 0),), (("t", 0), ("t", 1)), 0, 0, 0.9, "group")
+    cut = CuePair((("r", 2),), (("t", 2),), 0, 0, 1.0, "text")
+    unknown = CuePair((("r", 8),), (("t", 3),), 0, 0, 1.0, "text")
+    rows = build_rows(reference, target, [group, cut, unknown], {("r", 0): (1_000, 3_000), ("r", 1): (5_000, 6_000),
+                                                                 ("r", 2): (9_000, 10_000)},
+                      {("t", 0): (900, 1_900), ("t", 1): (2_000, 3_100), ("t", 3): (20_000, 21_000)},
+                      elsewhere={("t", 1): 2_500.0, ("t", 3): None})
+    assert [(row.pair, row.delta_start_ms, row.delta_end_ms) for row in rows] == [
+        (group, -100, 100), (None, None, None), (cut, None, None), (None, None, None)]
+    assert [row.elsewhere for row in rows] == [True, False, False, True] and rows[0].output_ms == 2_500
+    assert rows[0].above_frame(42) and not rows[0].above_frame(100)
+    summary = summarize(rows, 100.0, elsewhere=2)
+    assert summary == PairSummary(pairs=1, median_ms=-100, within_frame=1.0, unmatched=2, elsewhere=2)
+    assert summarize([], 42.0).median_ms is None
+
+
+def test_text_differences_are_escaped_and_need_similar_texts():
+    reference, target = diff_html("Prends la <voiture> & viens", "Prends la <moto> & viens")
+    assert "&lt;" in reference and "&amp; viens" in target
+    assert "line-through;'>voiture<" in reference and "underline;'>moto<" in target
+    assert diff_html("Bonjour à tous\nAmis", "See you")[0] == "Bonjour à tous<br>Amis"
+
+
+def test_table_filters_and_symbols(qt_app):
+    panel = SubtitlePairsPanel()
+    reference = [_cue("r", i, 1_000 * i, 1_000 * i + 500, f"R{i}") for i in range(5)]
+    target = [_cue("t", i, 1_000 * i, 1_000 * i + 500, f"T{i}") for i in range(4)]
+    deltas = [0, 80, 400, -20]
+    pairs = [CuePair((("r", i),), (("t", i),), 0, 0, 0.5, "text") for i in range(4)]
+    rows = build_rows(reference, target, pairs, {cue.cue_id: (cue.start_ms, cue.end_ms) for cue in reference},
+                      {cue.cue_id: (cue.start_ms + deltas[i], cue.end_ms + deltas[i]) for i, cue in enumerate(target)})
+    panel.set_rows(rows, 41.7)
+
+    def shown(column: int) -> list[str]:
+        return [panel.model.index(row, column).data() for row in range(panel.model.rowCount())]
+
+    assert [text.split(" ")[0] for text in shown(COL_DELTA_START)[:4]] == ["✓", "▲", "!", "✓"]
+    panel.table.selectRow(2)
+    panel.filter_combo.setCurrentIndex(panel.filter_combo.findData(FILTER_GAPS))
+    assert shown(COL_REF_TEXT) == ["R1", "R2"] and panel.current_row().reference[0].text == "R2"
+    selected = []
+    panel.row_selected.connect(selected.append)
+    panel.filter_combo.setCurrentIndex(panel.filter_combo.findData(FILTER_UNMATCHED))
+    assert shown(COL_REF_TEXT) == ["R4"] and selected == [None]  # ligne choisie filtrée : plus de sélection
+    panel.next_btn.click()  # écart hors du filtre : toutes les lignes reviennent
+    assert panel.model.rowCount() == 5 and panel.current_row().reference[0].text == "R1"
+    panel.close()
+
+
+# ── Fenêtre ─────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_opening_pairs_without_touching_the_sync(studio):
+    film = _film()
+    started = time.monotonic()
+    dialog = studio(film, _shifted(film, -700), SyncCalibration.linear(690))
+    assert time.monotonic() - started < 3.0
+    assert dialog.waveform is None and len(dialog.cues.pairs) == len(film)
+    assert dialog.changes == [] and dialog.result_action == "manual"
+    assert dialog.result_calibration() == (SyncCalibration.linear(690), 690)
+    assert "80" in dialog.cues.pairs_panel.summary.text() and "-10" in dialog.cues.pairs_panel.summary.text()
+    assert dialog.cues.view.message == "" and not dialog._duration_requested
+
+
+def test_gaps_follow_the_sync_and_rematching_matches_the_service(studio, qt_app, tmp_path):
+    """Couples fixes pendant le réglage, écarts suivis ; « Réapparier » = ``sync.subtitle_compare`` sous la synchro
+    éditée ; la synchro n'est pas modifiée."""
+    film = _film()
+    dialog = studio(film, film)
+    first = dialog.cues.pairs
+    dialog.spin_shift.setValue(1_500)
+    assert dialog.cues.pairs == first
+    assert {round(row.delta_start_ms) for row in dialog.cues.pairs_panel.model.rows} == {1_500}
+    edited = dialog.current_calibration.with_edit(60_000, 64_000, silence=True)
+    dialog.current_calibration = edited
+    dialog._push_waveform_calibration()
+    changes = list(dialog.changes)
+    dialog.cues.pairs_panel.rematch_btn.click()
+    assert not dialog.cues.pairs_panel.rematch_btn.isEnabled()
+    _wait(qt_app, lambda: _settled(dialog))
+    result = _compare(tmp_path / "ref.srt", tmp_path / "tgt.srt", calibration=edited)
+    assert _ranks(dialog.cues.pairs) == _service_ids(result) != _ranks(first)
+    assert dialog.current_calibration is edited and dialog.changes == changes
+
+
+def test_subtitle_sync_equals_the_free_comparison_then_pairs_again(studio, qt_app, tmp_path):
+    film = _film(count=120)
+    cut = [(a, b, text) for a, b, text in film if a < 150_000] + [
+        (a - 4_000, b - 4_000, text) for a, b, text in film if a >= 156_000]
+    dialog = studio(film, cut)
+    before = len(dialog.cues.pairs)
+    dialog._run_auto_subtitle_sync()
+    assert dialog.cues.view.message == ""  # la frise reste lisible pendant la mesure
+    _wait(qt_app, lambda: not dialog._is_sub_sync_running)
+    _wait(qt_app, lambda: _settled(dialog))
+    result = _compare(tmp_path / "ref.srt", tmp_path / "tgt.srt")
+    measured = SyncCalibration.from_dict(result["calibration"])
+    assert dialog.current_calibration.segments == measured.segments and len(measured.segments) == 2
+    assert dialog.result_action == "measurement" and len(dialog.changes) == 2  # un changement, deux signaux
+    assert len(dialog.cues.pairs) == len(cut) > before
+    assert dialog._cuts_card.isVisibleTo(dialog)
+
+
+def test_proposal_to_review_is_kept(studio):
+    film = _film()
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(100_000, 40)))
+    dialog = studio(film, film, calibration, review_ranges_ms=((98_000.0, 102_000.0),), review_kind="junctions")
+    assert dialog.current_calibration is calibration and dialog.changes == []
+    assert dialog.cues.view.density_marks()["review"] == [(98_000.0, 102_000.0)]
+    assert dialog.review_ranges_ms and dialog.result_action == "measurement"
+
+
+def test_stale_pairing_is_dropped(studio):
+    film = _film()
+    dialog = studio(film, film)
+    pairs = dialog.cues.pairs
+    dialog._on_pairing_ready(dialog._pairing_token - 1, SubtitleComparison((), (), (), (), (), "text"), "")
+    assert dialog.cues.pairs == pairs
+    dialog._on_pairing_ready(dialog._pairing_token, None, "motif")
+    assert dialog.cues.pairs == pairs and "motif" in dialog.cues.pairs_panel.status.text()
+
+
+def _pair_of(dialog, rank: int) -> CuePair:
+    return next(pair for pair in dialog.cues.pairs if pair.reference_ids[0][1] == rank)
+
+
+def test_double_click_aligns_the_segment_of_the_cue(studio):
+    """Segment de la réplique seul (et la suite) : décalage exact, ce qui précède reste en place."""
+    film = _film()
+    target = [(a + (137.4 if index >= 40 else 12.0), b, text) for index, (a, b, text) in enumerate(film)]
+    cut_at = target[40][0] - 500
+    dialog = studio(film, target, SyncCalibration((SyncSegment(0, 0), SyncSegment(cut_at, 0.25))))
+    pair = _pair_of(dialog, 50)
+    dialog.cues.view.pair_activated.emit(pair)
+    assert dialog.cues.view.pair_delta_ms(pair) == pytest.approx(0.0, abs=1e-6)
+    assert dialog.current_calibration.segments[0].shift_ms == 0
+    assert dialog._current_segment_index == 1
+    assert dialog.spin_shift.value() == pytest.approx(dialog.current_calibration.segments[1].shift_ms, abs=0.05)
+    dialog.cues.pairs_panel.pair_activated.emit(_pair_of(dialog, 3))  # premier segment : la suite suit
+    assert dialog.current_calibration.segments[0].shift_ms == pytest.approx(-12.0)
+    assert dialog._current_segment_index == 0 and dialog.result_action == "manual"
+
+
+def test_drag_and_frame_steps_use_exact_shifts(studio):
+    film = _film()
+    dialog = studio(film, film, SyncCalibration((SyncSegment(0, 10), SyncSegment(100_000, 60))),
+                    frame_duration_ms=1001 / 24)
+    dialog.cues.view.shift_dragged.emit(-25.5, 1)
+    assert [segment.shift_ms for segment in dialog.current_calibration.segments] == [10, 34.5]
+    for _ in range(3):
+        dialog._step_shift(dialog.cues.frame_ms)
+    assert dialog.current_calibration.segments[1].shift_ms == pytest.approx(34.5 + 3 * 1001 / 24)
+    dialog.spin_shift.setEnabled(False)  # synchro réglée ailleurs (Hybrid sans synchro) : ni glisser ni alignement
+    before = dialog.current_calibration
+    dialog.cues.view.shift_dragged.emit(500.0, 0)
+    dialog.cues.view.pair_activated.emit(_pair_of(dialog, 3))
+    assert dialog.current_calibration is before
+
+
+def test_large_shift_is_not_clamped_by_the_field(studio):
+    film = _film()
+    dialog = studio(film, _shifted(film, 600_000), SyncCalibration.linear(-600_000))
+    assert dialog.spin_shift.value() == -600_000
+    dialog._step_shift(10.0)
+    assert dialog.current_calibration.segments[0].shift_ms == -599_990
+
+
+def _menu_choice(dialog, monkeypatch, pair, label: str | None) -> list[str]:
+    """Menu de la frise ouvert sur ``pair`` ; action ``label`` choisie ; libellés proposés (actions actives)."""
+    from core.i18n import translate_text
+
+    shown: list[str] = []
+
+    def choose(menu, _pos):
+        shown.extend(action.text() for action in menu.actions() if action.isEnabled() and action.text())
+        return next((action for action in menu.actions() if label and action.text() == translate_text(label)), None)
+
+    monkeypatch.setattr(dialog, "_exec_menu", choose)
+    dialog.cues.view.context_requested.emit(10_000.0, None, pair)
+    return shown
+
+
+def test_ignored_pair_leaves_the_summary_the_matching_and_the_measure(studio, qt_app, monkeypatch):
+    from core.i18n import translate_text
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+
+    film, ignored = _film(), set()
+    dialog = studio(film, film, ignored_pairs=ignored)
+    pair = _pair_of(dialog, 7)
+    restore = translate_text("Rétablir les couples ignorés")
+    labels = _menu_choice(dialog, monkeypatch, pair, "Ignorer ce couple")
+    assert translate_text("Aligner le segment sur cette réplique") in labels and restore not in labels
+    assert ignored == {(pair.reference_ids[0], pair.target_ids[0])}
+    assert pair not in dialog.cues.pairs and dialog.cues.view.cue_state("target", pair.target_ids[0]) == "unmatched"
+    assert len(dialog.cues.pairs) == len(film) - 1 and "79" in dialog.cues.pairs_panel.summary.text()
+
+    compared = []
+    real_compare = SubtitleSyncScanner.compare
+    monkeypatch.setattr(SubtitleSyncScanner, "compare", lambda self, *args, **options: (
+        compared.append(options["excluded"]), real_compare(self, *args, **options))[1])
+    dialog._run_pairing()
+    _wait(qt_app, lambda: _settled(dialog))
+    assert compared == [frozenset(ignored)]
+    assert _ids([pair]) & _ids(dialog.cues.pairs) == set() and len(dialog.cues.pairs) == len(film) - 1
+    # Ignoré pendant un appariement lancé avant : écarté à l'arrivée du résultat.
+    dialog._on_pairing_ready(dialog._pairing_token, SubtitleComparison((pair,), (), (), (), (), "text"), "")
+    assert dialog.cues.pairs == ()
+
+    received = []
+    real = SubtitleSyncScanner.measure
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda self, *args, **options: (
+        received.append(options["excluded"]), real(self, *args, **options))[1])
+    dialog._run_auto_subtitle_sync()
+    _wait(qt_app, lambda: not dialog._is_sub_sync_running and _settled(dialog))
+    assert received == [frozenset(ignored)]
+
+    # Gardé pour la session : un studio rouvert sur les mêmes pistes l'écarte encore, puis le rétablit.
+    again = studio(film, film, ignored_pairs=ignored)
+    assert len(again.cues.pairs) == len(film) - 1
+    foreign = (("autre#0", 1), ("autre#1", 1))
+    ignored.add(foreign)
+    assert restore in _menu_choice(again, monkeypatch, None, "Rétablir les couples ignorés")
+    _wait(qt_app, lambda: _settled(again))
+    assert ignored == {foreign} and len(again.cues.pairs) == len(film)  # autres pistes : inchangées
+
+
+def test_pair_chosen_in_the_table_or_the_view_shows_both_texts(studio):
+    film = _film()
+    target = [(a, b, text.replace(text.split()[1], "autrement")) for a, b, text in film]
+    dialog = studio(film, target)
+    card = dialog._text_card
+    assert not card.isVisibleTo(dialog)
+    dialog.cues.view.pair_selected.emit(_pair_of(dialog, 20))
+    assert card.isVisibleTo(dialog) and dialog.cues.pairs_panel.current_row().pair is _pair_of(dialog, 20)
+    reference, shown = (dialog.cues.text_panel.labels[side][1].text() for side in ("reference", "target"))
+    assert "line-through" in reference and "underline" in shown and "autrement" in shown
+    dialog.cues.pairs_panel.table.selectRow(60)
+    row = dialog.cues.pairs_panel.current_row()
+    start, end = dialog.axis.visible_range()
+    assert dialog.cues.view.selected_pair is row.pair and start <= row.position_ms <= end
+    dialog.cues.view.pair_selected.emit(None)
+    assert not card.isVisibleTo(dialog) and dialog.cues.pairs_panel.current_row() is None
+
+
+def test_target_without_reference(studio):
+    film = _film()
+    dialog = studio(None, film)
+    view = dialog.cues.view
+    assert not view.reference_visible and not hasattr(dialog, "btn_auto_sub_sync") and dialog._text_card is None
+    assert not dialog.cues.pairs_panel.isVisibleTo(dialog) and not dialog.cues.text_panel.isVisibleTo(dialog)
+    dialog.show()
+    view.pair_selected.emit(None)
+    assert dialog.isVisible()
+    dialog.spin_shift.setValue(250)
+    assert view.target_pieces()[0].out_start_ms == film[0][0] + 250
+
+
+def test_section_unfolds_its_card(studio):
+    film = _film()
+    dialog = studio(film, film)
+    card = dialog._edit_card
+    assert not card.body.isVisibleTo(dialog)
+    card.set_expanded(True)  # ouverte à la main : des champs vides ne la replient pas
+    dialog._on_section_fields_edited()
+    assert card.body.isVisibleTo(dialog)
+    dialog._set_section(20_000, 22_000)
+    assert card.body.isVisibleTo(dialog) and dialog.axis.section == (20_000.0, 22_000.0)
+    dialog.rb_section_silence.setChecked(True)
+    dialog._apply_section_edit()
+    assert not card.body.isVisibleTo(dialog) and dialog.current_calibration.cuts_count == 1
+
+
+def test_rewrite_notice_only_for_a_sync_that_needs_it(studio):
+    film = _film()
+    dialog = studio(film, film, rewrite_disabled=True)
+    assert not dialog.rewrite_notice.isVisibleTo(dialog)
+    dialog._set_section(20_000, 22_000)
+    dialog._apply_section_edit()
+    assert dialog.rewrite_notice.isVisibleTo(dialog)
+    dialog._reset_shifts()
+    assert not dialog.rewrite_notice.isVisibleTo(dialog)
+
+
+def test_cues_placed_elsewhere_are_reported(studio, qt_app):
+    """Sortie gardée à 0 ms pendant que le studio décale la cible : toutes les répliques signalées, puis plus aucune."""
+    film, output = _film(), [SyncCalibration.linear(0)]
+    dialog = studio(film, film, output_positions=lambda _dialog: (output[0], SyncCalibration.linear(0)))
+    dialog.cues.refresh_positions()
+    assert dialog.cues.elsewhere == {}
+    dialog.spin_shift.setValue(400)
+    _wait(qt_app, lambda: len(dialog.cues.elsewhere) == len(film))  # différé : un réglage continu ne recalcule pas tout
+    row = dialog.cues.pairs_panel.model.rows[0]
+    assert row.elsewhere and row.output_ms == film[0][0]
+    assert len(dialog.cues.view.density_marks()["elsewhere"]) == len(film)
+    output[0] = SyncCalibration.linear(400)
+    dialog.cues.refresh_positions()
+    assert dialog.cues.elsewhere == {} and not dialog.cues.pairs_panel.model.rows[0].elsewhere
+
+
+def test_next_gap_walks_through_the_large_gaps(studio):
+    film = _film()
+    target = [(a + (300 if index in (10, 50) else 0), b + 300, text) for index, (a, b, text) in enumerate(film)]
+    dialog = studio(film, target)
+    seen = []
+    for _ in range(3):
+        dialog.cues.pairs_panel.next_btn.click()
+        seen.append(dialog.cues.pairs_panel.current_row().reference[0].cue_id[1])
+    assert seen == [10, 50, 10]
+
+
+def test_listen_starts_at_the_visible_start(studio, monkeypatch):
+    film = _film()
+    dialog = studio(film, film)
+    monkeypatch.setattr(dialog._executor, "submit", lambda _worker: None)
+    dialog.goto_edit.setText("00:02:00.000")
+    dialog._goto_timestamp()
+    dialog._toggle_listen()
+    assert dialog._current_start_s == pytest.approx(dialog.axis.visible_range()[0] / 1000.0) == pytest.approx(105.0)
+    dialog._is_playing = True
+    cue = next(cue for cue in film if cue[0] > 106_000)
+    dialog._on_player_position_changed(round(cue[0] - 105_000 + 100))
+    assert cue[2] in dialog.listen_status.text()
+    dialog._is_playing = False
+
+
+# ── Conteneur ───────────────────────────────────────────────────────────────────────────────────────────────────
+from tests.test_sync_panel_state import panel_env  # noqa: E402, F401
+
+
+@pytest.mark.parametrize("kind", ["edit", "measure", "own", "unchanged", "review"])
+def test_container_positions_shown_are_those_validated(qt_app, panel_env, tmp_path, monkeypatch, kind):  # noqa: F811
+    """Positions données au studio pendant le réglage = positions du panneau une fois la synchro validée."""
+    from PySide6.QtWidgets import QDialog
+
+    from core.workflows.sync_panel_state import StudioAction
+
+    panel, tracks, _logs = panel_env
+    film = _film()
+    for name in ("A", "B"):
+        source = panel._find_source(name)
+        source.path = _srt(tmp_path / f"{name}.srt", film)
+        tracks[name][1].mkv_tid = 0
+    reference, target = tracks["A"][1], tracks["B"][1]
+    panel._apply_sync_action(StudioAction(entry_id=reference.entry_id, measured=SyncCalibration.linear(500), reference_id=""))
+    if kind == "own":
+        panel._apply_sync_action(StudioAction(entry_id=target.entry_id, measured=SyncCalibration.linear(80),
+                                              reference_id=tracks["B"][2].entry_id))
+    monkeypatch.setattr(panel, "_subtitle_sync_reference_choices", lambda _entry: [("A", reference)])
+    monkeypatch.setattr(panel, "_same_source_reference_choices", lambda _entry: [])
+    seen = {}
+
+    def execute(dialog):
+        _wait(qt_app, lambda: bool(dialog.cues.view.cues("target")) and _settled(dialog))
+        if kind in ("edit", "own"):
+            dialog.spin_shift.setValue(120)
+        elif kind == "measure":
+            dialog._on_auto_sub_sync_ready(SyncCalibration((SyncSegment(0, 40), SyncSegment(100_000, 1_040))))
+        elif kind == "review":  # égale à la synchro affichée après retouches, encore à relire : appliquée
+            dialog._on_auto_sync_review(dialog.current_calibration, ((58_000.0, 62_000.0),), "junctions")
+            dialog._step_shift(10.0)
+            dialog._step_shift(-10.0)
+            assert dialog.review_ranges_ms
+        seen["positions"] = dialog._output_positions(dialog)
+        dialog.cues.refresh_positions()
+        seen["elsewhere"], seen["relative"] = dict(dialog.cues.elsewhere), dialog.current_calibration
+        dialog.close()
+        _wait(qt_app, lambda: dialog._shutdown.done.is_set())
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(SyncStudioDialog, "exec", execute)
+    panel._on_sync_studio_requested(target)
+    live = {track.entry_id: panel._output_calibration(track) for track in panel._track_table.current_tracks()
+            if track.track_type == "subtitle"}
+    output, reference_position = seen["positions"]
+    assert output == live[target.entry_id] and reference_position == live[reference.entry_id]
+    assert seen["elsewhere"] == {}
+    assert output.segments == compose_calibrations(seen["relative"], reference_position).segments
+    assert (target.sync_own == SYNC_OWN_USER) is (kind == "own")
+    assert ("B" in panel._sync_links) is (kind in ("edit", "measure", "review"))  # sans modification : rien d'appliqué
+
+
+def test_container_studio_options(panel_env, monkeypatch):  # noqa: F811
+    """Durée d'image de la vidéo de sortie, réécriture désactivée en mode conteneur, couples ignorés de la session."""
+    import ui.panels.remux_panel.widgets.sync_studio_dialog as module
+
+    panel, tracks, _logs = panel_env
+    seen = []
+    monkeypatch.setattr(module, "SyncStudioDialog", lambda **options: seen.append(options))
+    monkeypatch.setattr(panel, "_output_frame_rate", lambda: "24000/1001")
+    target, reference = tracks["B"][1], tracks["A"][1]
+
+    def build():
+        panel._sync_studio_dialog(target, panel._find_source("B"), reference, panel._find_source("A"),
+                                  SyncCalibration.linear(0))
+        return seen[-1]
+
+    panel._config.sync_rewrite_enabled = False
+    assert build()["rewrite_disabled"] is True
+    assert build()["frame_duration_ms"] == pytest.approx(1001 / 24)
+    assert build()["ignored_pairs"] is panel._ignored_cue_pairs
+    panel._workflow_options["sync_mode"] = "physical"
+    assert build()["rewrite_disabled"] is False
+    panel._workflow_options["sync_mode"] = "container"
+    panel._config.sync_rewrite_enabled = True
+    assert build()["rewrite_disabled"] is False
+
+
+# ── Hybrid ──────────────────────────────────────────────────────────────────────────────────────────────────────
+@pytest.fixture
+def hybrid(qt_app):
+    from core.config import AppConfig
+    from ui.panels.hybrid_studio import HybridStudio
+
+    panel = HybridStudio(AppConfig())
+    yield panel
+    panel.close()
+    _wait(qt_app, lambda: panel._shutdown.done.is_set())
+    qt_app.processEvents()
+
+
+def _hybrid_plan(tmp_path, reference, target, *, master=None, donor_shift: int = 0, mode: str = "physical"):
+    """Master audio + SRT, donneur audio + deux SRT en miroir ; les deux SRT lus sont des fichiers réels."""
+    from tests.test_hybrid_studio_calibration import _config
+
+    config = _config(tmp_path, mode=mode, master_position=master, donor_shift=donor_shift)
+    config.sources[0].path = _srt(tmp_path / "master.srt", reference)
+    config.sources[1].path = _srt(tmp_path / "donor.srt", target)
+    for source in config.sources:
+        source.tracks[0].mkv_tid, source.tracks[1].mkv_tid = 7, 0
+    config.track_order = [(0, 7), (1, 7), (1, 0), (1, 2)]
+    return config
+
+
+def _hybrid_open(qt_app, panel, config):
+    from tests.test_hybrid_studio_calibration import _open
+
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    _wait(qt_app, lambda: bool(editor.cues.view.cues("target")) and _settled(editor))
+    return editor
+
+
+def _output(config, index):
+    from core.workflows.hybrid_matrix import output_position, position_config
+
+    return output_position(position_config(config), config.sources[1].tracks[index], 1)
+
+
+def test_hybrid_master_with_a_silence(qt_app, hybrid, tmp_path):
+    """Master à silence de 5 s, pistes identiques. Appariement sous la position absolue = ``sync.subtitle_compare``
+    avec la position de la référence ; mesure relative à la référence brute convertie une fois ; SRT seul déplacé."""
+    film = _film()
+    config = _hybrid_plan(tmp_path, film, film, master=_SILENCE, donor_shift=120)
+    editor = _hybrid_open(qt_app, hybrid, config)
+    changes = []
+    editor.calibration_changed.connect(changes.append)
+    compared = _compare(tmp_path / "master.srt", tmp_path / "donor.srt", calibration=SyncCalibration.linear(120),
+                        reference_calibration=_SILENCE)
+    assert _ranks(editor.cues.pairs) == _service_ids(compared) and changes == []
+    audio = _output(config, 0)
+
+    editor._run_auto_subtitle_sync()
+    _wait(qt_app, lambda: not editor._is_sub_sync_running and _settled(editor))
+    measured = _compare(tmp_path / "master.srt", tmp_path / "donor.srt")
+    free = SyncCalibration.from_dict(measured["calibration"])
+    assert editor.current_calibration.segments == compose_calibrations(free, _SILENCE).segments
+    assert len(editor.cues.pairs) == len(film)
+    assert all(abs(row.delta_start_ms) < 1 for row in editor.cues.pairs_panel.model.rows if row.placed)
+    assert _output(config, 1).segments == editor.current_calibration.segments
+    assert _output(config, 0) == audio
+    editor.cues.refresh_positions()
+    assert editor.cues.elsewhere == {}
+
+
+def test_hybrid_successive_measures_on_the_designated_target(qt_app, hybrid, tmp_path):
+    """Donneur audio + SRT en miroir : chaque mesure replace la cible désignée ; l'audio du donneur et une piste sœur
+    déjà réglée ne bougent pas."""
+    film = _film()
+    config = _hybrid_plan(tmp_path, film, _shifted(film, -300), donor_shift=100)
+    sister = TrackEntry(3, "subtitle", "SUBRIP", "", "eng", "Sœur", file_id="src1", orig_codec="subrip")
+    sister.sync_own, sister.sync_calibration = SYNC_OWN_USER, SyncCalibration.linear(77).to_dict()
+    sister.time_shift_ms = 77
+    config.sources[1].tracks.append(sister)
+    config.track_order.append((1, 3))
+    editor = _hybrid_open(qt_app, hybrid, config)
+    audio = _output(config, 0)
+    for expected in (300, 450):
+        editor._run_auto_subtitle_sync()
+        _wait(qt_app, lambda: not editor._is_sub_sync_running and _settled(editor))
+        assert _output(config, 1).segments[0].shift_ms == pytest.approx(expected, abs=1)
+        assert _output(config, 0) == audio and _output(config, 3).segments[0].shift_ms == 77
+        # Donneur remplacé entre les deux mesures (autre calage) : lecture neuve dans un nouveau studio.
+        config.sources[1].path = _srt(tmp_path / "donor2.srt", _shifted(film, -450))
+        hybrid._show_sync_editor()
+        editor = hybrid._sync_editor
+        _wait(qt_app, lambda: bool(editor.cues.view.cues("target")) and _settled(editor))
+
+
+def test_hybrid_manual_edit_follows_the_plan(qt_app, hybrid, tmp_path):
+    """Réglage à la main d'une cible en miroir : la sortie suit la frise (aucune réplique signalée)."""
+    film = _film()
+    config = _hybrid_plan(tmp_path, film, film, master=SyncCalibration.linear(500), donor_shift=800, mode="container")
+    editor = _hybrid_open(qt_app, hybrid, config)
+    assert editor.spin_shift.value() == 300
+    editor.cues.view.shift_dragged.emit(-300.0, 0)
+    editor.cues.refresh_positions()
+    assert editor.cues.elsewhere == {} and _output(config, 1).segments[0].shift_ms == 500
+    assert hybrid._sync_editor is editor

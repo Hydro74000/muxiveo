@@ -181,7 +181,7 @@ def test_dragging_the_target_lane_emits_the_wanted_shift_and_elsewhere_pans(view
     view.set_cues(reference, target)
     view.axis.set_zoom(view.axis.zoom_bounds()[0] * 4)
     shifts: list[float] = []
-    view.shift_dragged.connect(shifts.append)
+    view.shift_dragged.connect(lambda shift, _segment: shifts.append(shift))
     lane = view.lane_rects()["target"].center().y()
     QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(500, lane))
     QTest.mouseMove(view, QPoint(600, lane))
@@ -319,7 +319,7 @@ def test_a_section_edge_is_grabbed_before_any_other_gesture(view):
     shifts: list[float] = []
     view.axis.section_changed.connect(lambda *args: sections.append(args))
     view.pair_selected.connect(selected.append)
-    view.shift_dragged.connect(shifts.append)
+    view.shift_dragged.connect(lambda shift, _segment: shifts.append(shift))
     for lane in ("reference", "target"):
         y = view.lane_rects()[lane].center().y()
         x = int(round(view.axis.x_at_time(view.axis.section[0])))
@@ -593,7 +593,7 @@ def test_a_gesture_ends_where_the_button_is_released(view, lane):
     per_px = view.axis.visible_duration_ms / 1000
     y = view.lane_rects()[lane].center().y()
     shifts: list[float] = []
-    view.shift_dragged.connect(shifts.append)
+    view.shift_dragged.connect(lambda shift, _segment: shifts.append(shift))
 
     def gesture(moves: list[int], release: int) -> float:
         """Décalage émis (cible) ou défilement obtenu (référence) par le geste."""
@@ -657,3 +657,67 @@ def test_text_of_a_cue_whose_start_left_the_view_stays_readable(view, monkeypatc
     view.render(QImage(1000, view.height(), QImage.Format.Format_ARGB32))
     # Texte posé dans la partie visible (avant : à gauche de la vue, donc invisible).
     assert 0 <= texts["Longue réplique"] < 20 and 0 <= texts["Cible longue"] < 20
+
+
+# ── Commandes du Synchro Studio ─────────────────────────────────────────────────────────────────────────────────
+
+def test_dragging_a_segment_moves_it_and_what_follows_only(view):
+    """Cible saisie après une jonction : segment signalé, ce qui précède reste en place pendant le glisser."""
+    reference, target = _film(count=20)
+    view.set_cues(reference, target)
+    view.set_calibration(SyncCalibration((SyncSegment(0, 0), SyncSegment(30_500, 200))))
+    view.set_pairs([_pair(i, i) for i in range(20)])
+    grabbed: list[tuple[float, int]] = []
+    view.shift_dragged.connect(lambda shift, segment: grabbed.append((shift, segment)))
+    lane = view.lane_rects()["target"].center().y()
+    x = int(view.axis.x_at_time(45_000))
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(x, lane))
+    QTest.mouseMove(view, QPoint(x + 100, lane))
+    links = {pair.reference_ids[0][1]: line.dx() for pair, _style, line in view._link_lines(view.lane_rects()["links"])}
+    assert links[3] == pytest.approx(0.0) and links[15] > 95
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(x + 100, lane))
+    assert grabbed == [(pytest.approx(100 * view.axis.visible_duration_ms / 1000, abs=0.01), 1)]
+    x = int(view.axis.x_at_time(5_000))
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(x, lane))
+    QTest.mouseMove(view, QPoint(x + 50, lane))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(x + 50, lane))
+    assert grabbed[1][1] == 0
+
+
+def test_view_is_centred_on_a_moment_with_a_chosen_duration(view):
+    view.set_cues(*_film(count=200))
+    view.set_visible_duration(30_000)
+    view.center_on(120_000)
+    assert view.axis.visible_range() == (pytest.approx(105_000), pytest.approx(135_000))
+    view.center_on(0)  # jamais avant le début
+    assert view.axis.visible_range() == (pytest.approx(0), pytest.approx(30_000))
+    view.set_visible_duration(1)
+    assert view.axis.visible_duration_ms == MIN_VISIBLE_MS
+
+
+def test_played_spans_join_the_pieces_of_a_cue(view):
+    view.set_cues([_cue(0, 1_000, 2_000, track="r")], [_cue(0, 9_000, 11_000), _cue(1, 12_000, 13_000)])
+    view.set_calibration(SyncCalibration.linear(0).with_edit(10_000, 15_000, silence=True))
+    assert view.placed_spans("target") == {("t", 0): (9_000, 16_000), ("t", 1): (17_000, 18_000)}
+    assert view.placed_spans("reference") == {("r", 0): (1_000, 2_000)}
+
+
+def test_message_and_cues_placed_elsewhere_are_drawn(view):
+    view.set_cues(*_film())
+
+    def image() -> QImage:
+        shot = QImage(view.size(), QImage.Format.Format_RGB32)
+        view.render(shot)
+        return shot
+
+    plain = image()
+    view.set_elsewhere_ranges([(1_000, 30_000)])
+    assert view.density_marks()["elsewhere"] == [(1_000.0, 30_000.0)]
+    marked = image()
+    density, lane = view.lane_rects()["density"], view.lane_rects()["target"]
+    assert marked.copy(density) != plain.copy(density) and marked.copy(lane) == plain.copy(lane)
+    view.set_elsewhere_ranges([])
+    view.set_message("Lecture")
+    assert view.message == "Lecture" and image() != plain
+    view.set_message("")
+    assert image() == plain

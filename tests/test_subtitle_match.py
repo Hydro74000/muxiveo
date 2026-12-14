@@ -14,6 +14,7 @@ from core.subtitles.match import (
     FALLBACK_TOO_LONG_WARNING,
     REVIEW_JUNCTION_WARNING,
     CadenceOptions,
+    compare_under_calibration,
     junction_touch,
     measure_subtitle_sync,
     normalize_text,
@@ -1259,3 +1260,36 @@ def test_upper_bounds_keep_the_exact_edges() -> None:
     exhaustive.upper = exhaustive.similarity  # type: ignore[method-assign]
     assert [(e.i0, e.i1, e.j0, e.j1, e.score) for e in bounded] == [
         (e.i0, e.i1, e.j0, e.j1, e.score) for e in exhaustive.edges(offsets)]
+
+
+# ── Couples ignorés dans le Synchro Studio ──────────────────────────────────────────────────────────────────────
+def _pairs(measurement) -> set:
+    return {(pair.reference_ids, pair.target_ids) for pair in measurement.pairs}
+
+
+@pytest.mark.parametrize("same_language", [True, False])
+def test_excluded_pair_is_never_matched_again(same_language: bool) -> None:
+    """Couple écarté : absent de la mesure (ancres comprises) et de l'appariement sous calibration ; les autres
+    couples restent ; identifiant inconnu : sans effet."""
+    reference = _track(120)
+    target = _target(reference, lambda cue: (cue.start_ms + 700, cue.end_ms + 700))
+    languages = {"reference_language": "fre", "target_language": "fre" if same_language else "eng"}
+    excluded = {(("r", 30), ("t", 30)), (("r", 999), ("t", 30))}
+    for run in (lambda **options: measure_subtitle_sync(reference, target, **languages, **options),
+                lambda **options: compare_under_calibration(reference, target, SyncCalibration.linear(-700), **languages,
+                                                            **options)):
+        full, kept = _pairs(run()), _pairs(run(excluded=excluded))
+        assert ((("r", 30),), (("t", 30),)) in full
+        assert kept == full - {((("r", 30),), (("t", 30),))}
+
+
+def test_excluded_group_is_not_rebuilt_from_its_members() -> None:
+    """« A B » ↔ « A » + « B » ignoré : ni le groupe ni un de ses membres ne reviennent."""
+    reference = [_cue(5_000, 9_000, "C'est pour toi, ici.", cue_id=("r", 0))]
+    target = [_cue(5_000, 6_900, "C'est pour toi.", cue_id=("t", 0)), _cue(7_000, 9_000, "Ici, pour toi.", cue_id=("t", 1))]
+    found = compare_under_calibration(reference, target, SyncCalibration.linear(0), reference_language="fre",
+                                      target_language="fre").pairs
+    assert [pair.kind for pair in found] == ["group"]
+    excluded = {(ref, tgt) for pair in found for ref in pair.reference_ids for tgt in pair.target_ids}
+    assert not compare_under_calibration(reference, target, SyncCalibration.linear(0), reference_language="fre",
+                                         target_language="fre", excluded=excluded).pairs

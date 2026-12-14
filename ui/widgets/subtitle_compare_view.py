@@ -11,8 +11,9 @@ la fenêtre (répliques, jonctions, écarts > 120 ms, jonctions à relire ; clic
 au-delà = trait épais (erreur) ; réplique sans couple : hachures et bordure pointillée ; réplique dont le couple
 n'est plus joué sous la synchro (l'autre côté entièrement retiré) : quadrillage et bordure tiretée, couple gardé
 (il revient avec une autre calibration) ; plus de 60 liens visibles : seuls ceux dont l'écart dépasse une image.
-Axe partagé : :mod:`ui.widgets.timeline_axis` (Ctrl+molette jusqu'à 5 min visibles). Signaux émis par la vue
-seule : le studio les consomme (lot A9).
+Répliques que la sortie placerait autrement que la vue : liseré en bas de la barre de densité. Axe partagé :
+:mod:`ui.widgets.timeline_axis` (Ctrl+molette jusqu'à 5 min visibles). Signaux consommés par le mode sous-titres du
+studio (``ui/panels/remux_panel/widgets/sync_studio_subtitles.py``).
 """
 from __future__ import annotations
 
@@ -144,8 +145,9 @@ def _cue_label(cue: SubtitleCue) -> str:
 class SubtitleCompareView(QWidget):
     """Frise des répliques de référence et de la cible placée, liens des couples et barre de densité."""
 
-    #: Couloir Cible glissé puis relâché : décalage voulu (ms, positif = cible plus tard).
-    shift_dragged = Signal(float)
+    #: Couloir Cible glissé puis relâché : décalage voulu (ms, positif = cible plus tard) et segment saisi ; la suite
+    #: de la cible suit (sauts conservés), ce qui précède reste en place, comme avec le champ « Décalage ».
+    shift_dragged = Signal(float, int)
     #: Clic sur une réplique : son couple (``None`` : clic hors couple).
     pair_selected = Signal(object)
     #: Double-clic sur une réplique dont le couple est placé (deux côtés joués) : son couple.
@@ -180,6 +182,8 @@ class SubtitleCompareView(QWidget):
         self._target_by_id: dict[CueId, SubtitleCue] = {}
         self._selected: CuePair | None = None
         self._review_ranges: tuple[tuple[float, float], ...] = ()
+        self._elsewhere_ranges: tuple[tuple[float, float], ...] = ()
+        self._message: str = ""
         self.frame_ms: float = DEFAULT_FRAME_MS
         self._audio: Any = None
         self._audio_rate: int = 16000
@@ -195,6 +199,8 @@ class SubtitleCompareView(QWidget):
         self._press_time_ms = 0.0
         self._dragging = False
         self._drag_shift_ms = 0.0
+        self._drag_segment = 0
+        self._drag_from_ms = 0.0  # début de sortie du segment saisi : seule la suite bouge
         self.setMouseTracking(True)
         self.setMinimumHeight(self._total_height())
 
@@ -227,6 +233,10 @@ class SubtitleCompareView(QWidget):
         self._fit_window(grow_only=True)
         self.update()
 
+    @property
+    def reference_calibration(self) -> SyncCalibration | None:
+        return self._reference_calibration
+
     def set_pairs(self, pairs: Sequence[CuePair]) -> None:
         """Couples (fixes : leurs écarts suivent la calibration courante) ; sélection gardée si son couple reste."""
         self._pairs = tuple(pairs)
@@ -250,6 +260,29 @@ class SubtitleCompareView(QWidget):
         self._review_ranges = tuple((float(a), float(b)) for a, b in ranges)
         self._density = None
         self.update()
+
+    def set_elsewhere_ranges(self, ranges: Sequence[tuple[float, float]]) -> None:
+        """Répliques que la sortie placerait autrement que la vue (plages sur l'axe du studio)."""
+        self._elsewhere_ranges = tuple((float(a), float(b)) for a, b in ranges)
+        self._density = None
+        self.update()
+
+    def set_message(self, text: str) -> None:
+        """Message affiché au centre de la frise (lecture en cours, aperçu impossible) ; vide : aucun."""
+        self._message = str(text or "")
+        self.update()
+
+    @property
+    def message(self) -> str:
+        return self._message
+
+    def center_on(self, moment_ms: float) -> None:
+        """Instant centré dans la vue, durée visible conservée."""
+        self.axis.set_pan_offset_ms(moment_ms - self.axis.start_time_ms - self.axis.visible_duration_ms / 2)
+
+    def set_visible_duration(self, duration_ms: float) -> None:
+        """Durée visible (ms, bornée), centre de la vue conservé."""
+        self.axis.set_zoom(self.axis.window_duration_ms / max(1.0, float(duration_ms)))
 
     def set_frame_duration_ms(self, frame_ms: float) -> None:
         """Durée d'une image de la vidéo de sortie (seuil « ≤ 1 image » des liens)."""
@@ -326,6 +359,19 @@ class SubtitleCompareView(QWidget):
             self.axis.reset_zoom()
 
     # ── Lecture de l'état (tests, studio) ──────────────────────────────────────────────────────────────────────
+    def placed_spans(self, side: str) -> dict[CueId, tuple[float, float]]:
+        """Début et fin joués de chaque réplique (``reference`` ou ``target``) sous les placements courants."""
+        spans: dict[CueId, tuple[float, float]] = {}
+        for piece in self._reference_pieces if side == "reference" else self._pieces:
+            known = spans.get(piece.cue_id)
+            spans[piece.cue_id] = ((piece.out_start_ms, piece.out_end_ms) if known is None
+                                   else (min(known[0], piece.out_start_ms), max(known[1], piece.out_end_ms)))
+        return spans
+
+    def cues(self, side: str) -> list[SubtitleCue]:
+        """Répliques d'un côté, triées, identifiants posés."""
+        return list(self._reference if side == "reference" else self._target)
+
     def target_pieces(self) -> tuple[CuePiece, ...]:
         """Morceaux joués de la cible, triés par début de sortie."""
         return self._pieces
@@ -362,15 +408,20 @@ class SubtitleCompareView(QWidget):
             if geometry is None:
                 continue
             reference_start, delta = geometry
+            dragged = self._drag_offset(reference_start + delta)
             x_ref = self.axis.x_at_time(reference_start)
-            x_target = self.axis.x_at_time(reference_start + delta + self._drag_shift_ms)
+            x_target = self.axis.x_at_time(reference_start + delta + dragged)
             if max(x_ref, x_target) < 0 or min(x_ref, x_target) > width:
                 continue
-            style = link_style(delta + self._drag_shift_ms, self.frame_ms)
+            style = link_style(delta + dragged, self.frame_ms)
             links.append((pair, style, QLineF(x_ref, lane.top(), x_target, lane.bottom())))
         if len(links) > MAX_VISIBLE_LINKS:
             links = [link for link in links if link[1] != "fine"]
         return links
+
+    def _drag_offset(self, out_start_ms: float) -> float:
+        """Décalage du glisser en cours pour un morceau de la cible : nul avant le segment saisi."""
+        return self._drag_shift_ms if out_start_ms >= self._drag_from_ms - 1e-6 else 0.0
 
     def visible_links(self) -> list[tuple[CuePair, str]]:
         """Liens tracés et leur motif (voir :meth:`_link_lines`)."""
@@ -379,8 +430,8 @@ class SubtitleCompareView(QWidget):
 
     def density_marks(self) -> dict[str, list[Any]]:
         """Repères de la barre de densité (instants ou plages, ms) : débuts des morceaux de la référence et de la
-        cible, jonctions, couples d'écart > 120 ms (début de la référence), jonctions à relire ; calculés une fois
-        par changement de données."""
+        cible, jonctions, couples d'écart > 120 ms (début de la référence), jonctions à relire, répliques placées
+        autrement en sortie ; calculés une fois par changement de données."""
         if self._density is None:
             large = sorted(geometry[0] for geometry in self._geometry.values()
                            if geometry is not None and abs(geometry[1]) > LINK_WARN_MS)
@@ -390,6 +441,7 @@ class SubtitleCompareView(QWidget):
                 "junctions": [time for time, _index in self.axis.junctions],
                 "large_deltas": large,
                 "review": list(self._review_ranges),
+                "elsewhere": list(self._elsewhere_ranges),
             }
         return self._density
 
@@ -511,6 +563,9 @@ class SubtitleCompareView(QWidget):
             self.axis.press(event.button(), pos)
         elif lane == "target":
             self._press_kind, self._press_time_ms = "target", self.axis.time_at_x(pos.x())
+            self._drag_segment = self._calibration.segment_index_at(max(0.0, self._press_time_ms))
+            self._drag_from_ms = (self._calibration.output_start_ms(self._drag_segment) if self._drag_segment
+                                  else float("-inf"))
         else:
             self._press_kind = "pan"
         event.accept()
@@ -565,7 +620,7 @@ class SubtitleCompareView(QWidget):
             shift, self._drag_shift_ms = self._drag_shift_ms, 0.0
             self.update()
             if abs(shift) > 1e-9:
-                self.shift_dragged.emit(round(shift, 3))
+                self.shift_dragged.emit(round(shift, 3), self._drag_segment)
         elif kind != "edge" and not dragged:
             pair = self.hit(self._press_pos).pair
             if pair is not None or self._selected is not None:
@@ -598,7 +653,7 @@ class SubtitleCompareView(QWidget):
 
     def _jump_to(self, moment_ms: float) -> None:
         """Instant centré dans la vue (clic dans la barre de densité)."""
-        self.axis.set_pan_offset_ms(moment_ms - self.axis.start_time_ms - self.axis.visible_duration_ms / 2)
+        self.center_on(moment_ms)
         self.jumped.emit(float(moment_ms))
 
     # ── Dessin ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -629,6 +684,23 @@ class SubtitleCompareView(QWidget):
         self._paint_lane_labels(painter, rects)
         self.axis.paint_playhead(painter, width, frise)
         self._paint_density(painter, rects["density"])
+        if self._message:
+            self._paint_message(painter, frise - _scale(TICKS_BAND_PX))
+
+    def _paint_message(self, painter: QPainter, height: int) -> None:
+        font = QFont()
+        font.setPixelSize(_font_px(11))
+        painter.setFont(font)
+        area = QRect(0, 0, self.width(), max(1, height))
+        text = painter.fontMetrics().boundingRect(area, int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                                                  self._message).adjusted(-_scale(10), -_scale(5), _scale(10), _scale(5))
+        background = QColor(_C.BG_PANEL)
+        background.setAlpha(225)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(background)
+        painter.drawRoundedRect(text, _scale(5), _scale(5))
+        painter.setPen(QColor(_C.TEXT_SEC))
+        painter.drawText(area, int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap), self._message)
 
     def _paint_review_ranges(self, painter: QPainter, height: int) -> None:
         fill = QColor(_C.WARN)
@@ -694,10 +766,10 @@ class SubtitleCompareView(QWidget):
         cues = self._reference_by_id if reference else self._target_by_id
         pairs = self._pair_of_reference if reference else self._pair_of_target
         color = _C.WAVE_REF if reference else _C.ACCENT
-        shift = 0.0 if reference else self._drag_shift_ms
         start, end = self.axis.visible_range()
         widest: dict[CueId, QRect] = {}
         for piece in pieces:
+            shift = 0.0 if reference else self._drag_offset(piece.out_start_ms)
             if piece.out_end_ms + shift < start or piece.out_start_ms + shift > end:
                 continue
             pair = pairs.get(piece.cue_id)
@@ -735,7 +807,7 @@ class SubtitleCompareView(QWidget):
 
     def _paint_density(self, painter: QPainter, rect: QRect) -> None:
         """Toute la fenêtre : répliques (haut : référence, bas : cible), écarts > 120 ms, jonctions, zones à relire,
-        plage visible encadrée."""
+        répliques placées autrement en sortie (liseré bas), plage visible encadrée."""
         painter.fillRect(rect, QColor(_C.BG_PANEL))
         span = max(1e-9, self.axis.window_duration_ms)
         width = max(1, rect.width())
@@ -765,6 +837,10 @@ class SubtitleCompareView(QWidget):
         painter.setPen(QPen(QColor(_C.SYNC_CUT), _scale(2.0)))
         painter.drawLines([QLineF(x_of(moment), rect.top(), x_of(moment), rect.bottom()) for moment in
                            marks["junctions"]])
+        band = _scale(2)
+        for start, end in marks["elsewhere"]:
+            painter.fillRect(QRect(x_of(start), rect.bottom() - band + 1, max(2, x_of(end) - x_of(start)), band),
+                             QColor(_C.INFO))
         start, end = self.axis.visible_range()
         painter.setPen(QPen(QColor(_C.BORDER_LT), _scale(1.0)))
         painter.setBrush(Qt.BrushStyle.NoBrush)

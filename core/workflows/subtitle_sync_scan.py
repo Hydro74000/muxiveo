@@ -26,7 +26,7 @@ from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 if TYPE_CHECKING:
-    from core.subtitles.match import CadenceOptions, SubtitleComparison, SubtitleSyncMeasurement
+    from core.subtitles.match import CadenceOptions, ExcludedPairs, SubtitleComparison, SubtitleSyncMeasurement
     from core.workflows.preparation_cache import PreparationCache
 
 
@@ -808,6 +808,7 @@ class SubtitleSyncScanner:
         accept_review: bool = True,
         log: Callable[[str], None] | None = None,
         cache: PreparationCache | None = None,
+        excluded: ExcludedPairs = (),
     ) -> SubtitleSyncMeasurement:
         """Mesure de la synchro d'une piste de sous-titres texte.
 
@@ -817,7 +818,8 @@ class SubtitleSyncScanner:
         et nombre d'éléments de l'inspection ; sans eux, la sonde du lecteur (mise en cache) les fournit.
         ``cadence`` : rapports à évaluer (choix explicite, refus, conversion des vidéos) ; référence audio : seule une
         conversion explicite s'applique (temps de la cible convertis avant la corrélation). Jonctions à relire :
-        ``accept_review`` faux → :class:`SubtitleSyncReviewRequired`.
+        ``accept_review`` faux → :class:`SubtitleSyncReviewRequired`. ``excluded`` : couples écartés dans le Synchro
+        Studio (« Ignorer ce couple »).
         """
         from core.subtitles.match import measure_subtitle_sync
         from core.workflows.preparation_cache import PreparationCache
@@ -867,7 +869,7 @@ class SubtitleSyncScanner:
             reference_language=_known_language(reference.language, ref_track.language),
             target_language=_known_language(target.language, tgt_track.language),
             detect_cuts=detect_cuts, cadence=cadence, fallback=fallback,
-            cancel=(self.cancel_event.is_set if self.cancel_event is not None else None),
+            cancel=(self.cancel_event.is_set if self.cancel_event is not None else None), excluded=excluded,
         )
         if warnings:
             measurement = replace(measurement, warnings=tuple(dict.fromkeys((*measurement.warnings, *warnings))))
@@ -909,10 +911,12 @@ class SubtitleSyncScanner:
         target: SubtitleTrackInfo | None = None,
         log: Callable[[str], None] | None = None,
         cache: PreparationCache | None = None,
+        excluded: ExcludedPairs = (),
     ) -> SubtitleComparison:
         """Couples des deux pistes de sous-titres texte sous des calibrations données, sans mesure
         (:func:`core.subtitles.match.compare_under_calibration`) : « Réapparier » du Synchro Studio,
-        ``sync.subtitle_compare`` avec calibration. Mêmes lectures et langues que :meth:`measure`."""
+        ``sync.subtitle_compare`` avec calibration. Mêmes lectures et langues que :meth:`measure` ; ``excluded`` :
+        couples écartés dans le studio."""
         from core.subtitles.match import compare_under_calibration
         from core.workflows.preparation_cache import PreparationCache
 
@@ -930,7 +934,7 @@ class SubtitleSyncScanner:
             list(ref_track.cues), list(tgt_track.cues), calibration, reference_calibration=reference_calibration,
             reference_language=_known_language(reference.language, ref_track.language),
             target_language=_known_language(target.language, tgt_track.language),
-            cancel=(self.cancel_event.is_set if self.cancel_event is not None else None),
+            cancel=(self.cancel_event.is_set if self.cancel_event is not None else None), excluded=excluded,
         )
         comparison = replace(comparison, warnings=tuple(dict.fromkeys(warnings)))
         _log(f"Appariement sous la calibration : {len(comparison.pairs)} couple(s).")

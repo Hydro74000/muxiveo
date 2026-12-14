@@ -28,7 +28,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
-from typing import Callable, Sequence
+from typing import Callable, Collection, Sequence
 
 import numpy as np
 
@@ -90,6 +90,8 @@ MATCH_WARNINGS = (LOW_MARGIN_WARNING, CADENCE_CONFLICT_WARNING, COARSE_ACTIVITY_
                   FALLBACK_TOO_LONG_WARNING)
 
 CueId = tuple[str, int]
+#: Couples écartés par l'utilisateur (« Ignorer ce couple ») : (réplique de référence, réplique cible).
+ExcludedPairs = Collection[tuple[CueId, CueId]]
 
 
 # ── Normalisation et similarité ─────────────────────────────────────────────────────────────────────────────────
@@ -339,6 +341,17 @@ def _items(cues: Sequence[SubtitleCue], cancel: _Cancel) -> list[_Item]:
             item.unique = (bisect.bisect_right(starts, item.start + UNIQUE_WINDOW_MS)
                            - bisect.bisect_left(starts, item.start - UNIQUE_WINDOW_MS)) == 1
     return items
+
+
+def _excluded_positions(reference: Sequence[_Item], target: Sequence[_Item],
+                        excluded: ExcludedPairs) -> frozenset[tuple[int, int]]:
+    """Rangs des couples écartés par l'utilisateur (identifiants inconnus ignorés)."""
+    if not excluded:
+        return frozenset()
+    references = {_cue_id(item): position for position, item in enumerate(reference)}
+    targets = {_cue_id(item): position for position, item in enumerate(target)}
+    return frozenset((references[ref_id], targets[tgt_id]) for ref_id, tgt_id in excluded
+                     if ref_id in references and tgt_id in targets)
 
 
 def _scaled(items: list[_Item], ratio: float) -> list[_Item]:
@@ -601,8 +614,10 @@ class _Aligner:
     """Candidats et arêtes pour un rapport de cadence ; similarités mémorisées (indépendantes de l'écart)."""
 
     def __init__(self, reference: list[_Item], target: list[_Item], same: bool, cancel: _Cancel,
-                 ratio: float, texts: _TextCache | None = None) -> None:
+                 ratio: float, texts: _TextCache | None = None,
+                 excluded: frozenset[tuple[int, int]] = frozenset()) -> None:
         self.reference, self.target, self.same, self.cancel, self.ratio = reference, target, same, cancel, ratio
+        self.excluded = excluded  # rangs (référence, cible) jamais rapprochés, seuls ou dans un groupe
         # Similarités de texte indépendantes du rapport de cadence : partagées par les alignements de la mesure.
         self.texts = texts if texts is not None else _TextCache()
         self.target_starts = [item.start for item in target]
@@ -702,6 +717,8 @@ class _Aligner:
             # peut encore entrer parmi les ``MAX_CANDIDATES`` meilleurs (mêmes arêtes qu'un calcul complet).
             bounded = []
             for order, j in enumerate(positions):
+                if (i, j) in self.excluded:
+                    continue
                 penalty = 0.1 * min(1.0, abs(ref.start - self.target[j].start - offset) / max(band, 1.0))
                 bound = self.upper(i, j) - penalty
                 if bound >= threshold:
@@ -733,7 +750,8 @@ class _Aligner:
                 tgt = self.target[j]
                 if j + 1 < len(self.target):  # 1 ↔ 2 : deux répliques cibles consécutives et rapprochées
                     nxt = self.target[j + 1]
-                    if (nxt.start - tgt.end <= _GROUP_MAX_GAP_MS
+                    if (not self.excluded & {(i, j), (i, j + 1)}
+                            and nxt.start - tgt.end <= _GROUP_MAX_GAP_MS
                             and abs((max(tgt.end, nxt.end) - tgt.start) - (ref.end - ref.start))
                             <= _GROUP_MAX_SPAN_ERROR_MS):
                         best_single = max(singles.get((i, j), 0.0), singles.get((i, j + 1), 0.0))
@@ -742,7 +760,8 @@ class _Aligner:
                             groups.append(_Edge(i, i, j, j + 1, joined, "group"))
                 if i + 1 < len(self.reference):  # 2 ↔ 1
                     nxt_ref = self.reference[i + 1]
-                    if (nxt_ref.start - ref.end <= _GROUP_MAX_GAP_MS
+                    if (not self.excluded & {(i, j), (i + 1, j)}
+                            and nxt_ref.start - ref.end <= _GROUP_MAX_GAP_MS
                             and abs((max(ref.end, nxt_ref.end) - ref.start) - (tgt.end - tgt.start))
                             <= _GROUP_MAX_SPAN_ERROR_MS
                             and abs(ref.start - tgt.start - offset) <= band):
@@ -1582,9 +1601,12 @@ def measure_subtitle_sync(
     cadence: CadenceOptions | None = None,
     fallback: HistoricFallback | None = None,
     cancel: Callable[[], bool] | None = None,
+    excluded: ExcludedPairs = (),
 ) -> SubtitleSyncMeasurement:
     """Mesure la synchro de ``target`` sur ``reference`` (voir le module). ``fallback`` : corrélation historique
-    (ancien ``scan``) utilisée quand l'appariement ne suffit pas ; sans elle, l'appariement est rendu tel quel."""
+    (ancien ``scan``) utilisée quand l'appariement ne suffit pas ; sans elle, l'appariement est rendu tel quel.
+    ``excluded`` : couples écartés par l'utilisateur, ni ancres ni couples (la corrélation historique, sans couple,
+    les ignore)."""
     guard = _Cancel(cancel)
     options = cadence or CadenceOptions()
     if not reference or not target:
@@ -1594,7 +1616,9 @@ def measure_subtitle_sync(
     same = same_language(reference, target, reference_language, target_language)
     ref_items = _items(reference, guard)
     base_targets = _items(target, guard)
-    text_pairs = _text_anchor_pairs(ref_items, base_targets, guard) if same else []
+    forbidden = _excluded_positions(ref_items, base_targets, excluded)
+    text_pairs = ([pair for pair in _text_anchor_pairs(ref_items, base_targets, guard) if pair[:2] not in forbidden]
+                  if same else [])
 
     # 1–2. Rapports de cadence comparés sur un score d'alignement commun (pics de l'histogramme des ancres et de la
     # corrélation d'activité, alignement échantillonné), puis marge et priorités de provenance.
@@ -1616,7 +1640,7 @@ def measure_subtitle_sync(
         for offset, weight in [*text_peaks[:2], *activity[:1], *text_peaks[2:], *activity[1:]]:
             if all(abs(offset - other) > 1000.0 for other, _weight in peaks):
                 peaks.append((offset, weight))
-        aligner = _Aligner(ref_items, tgt_items, same, guard, ratio, texts)
+        aligner = _Aligner(ref_items, tgt_items, same, guard, ratio, texts, forbidden)
         aligners[ratio] = aligner
         score = max((_evaluate(aligner, ref_items, anchors, offset, sample, global_only=True)[0]
                      for offset, _w in peaks[:5]), default=0.0)
@@ -1871,11 +1895,13 @@ def compare_under_calibration(
     reference_language: str | None = None,
     target_language: str | None = None,
     cancel: Callable[[], bool] | None = None,
+    excluded: ExcludedPairs = (),
 ) -> SubtitleComparison:
     """Couples de ``target`` placée par ``calibration`` face à ``reference`` (à ses temps, ou placée par
     ``reference_calibration`` : position de la référence, mode absolu du Hybrid Studio), sans rien mesurer :
     alignement monotone dans une bande de ±2 s autour des positions données, écarts sous ces calibrations (une autre
-    calibration donne d'autres couples). Même similarité que la mesure (texte, ou indices neutres entre langues)."""
+    calibration donne d'autres couples). Même similarité que la mesure (texte, ou indices neutres entre langues).
+    ``excluded`` : couples écartés par l'utilisateur."""
     guard = _Cancel(cancel)
     guard.check()
     reference, target = _identified(reference), _identified(target)
@@ -1891,7 +1917,8 @@ def compare_under_calibration(
                                   tuple(cue.cue_id for cue in tgt_placed if cue.cue_id is not None),
                                   ref_removed, tgt_removed, method)
     ref_items, tgt_items = _items(ref_placed, guard), _items(tgt_placed, guard)
-    aligner = _Aligner(ref_items, tgt_items, same, guard, 1.0)
+    aligner = _Aligner(ref_items, tgt_items, same, guard, 1.0,
+                       excluded=_excluded_positions(ref_items, tgt_items, excluded))
     chain = _best_chain(aligner.edges([(0.0, ANCHORED_BAND_MS)] * len(ref_items)), len(tgt_items), guard)
     pairs = []
     for edge in chain:

@@ -12718,5 +12718,157 @@
   "Référence non jouée sous cette synchro": {
     "fra": "Référence non jouée sous cette synchro",
     "eng": "Reference not played under this sync"
+  },
+  "RÉPLIQUES": {
+    "fra": "RÉPLIQUES",
+    "eng": "CUES"
+  },
+  "CORRESPONDANCES": {
+    "fra": "CORRESPONDANCES",
+    "eng": "MATCHES"
+  },
+  "Toutes les répliques": {
+    "fra": "Toutes les répliques",
+    "eng": "All cues"
+  },
+  "Écarts > 1 image": {
+    "fra": "Écarts > 1 image",
+    "eng": "Gaps > 1 frame"
+  },
+  "Non appariées": {
+    "fra": "Non appariées",
+    "eng": "Unmatched"
+  },
+  "Réapparier": {
+    "fra": "Réapparier",
+    "eng": "Match again"
+  },
+  "Chercher de nouveau les couples sous le calage actuel, sans le modifier.": {
+    "fra": "Chercher de nouveau les couples sous le calage actuel, sans le modifier.",
+    "eng": "Search for pairs again under the current sync, without changing it."
+  },
+  "Écart suivant ▶": {
+    "fra": "Écart suivant ▶",
+    "eng": "Next gap ▶"
+  },
+  "Couple suivant dont l'écart dépasse une image.": {
+    "fra": "Couple suivant dont l'écart dépasse une image.",
+    "eng": "Next pair whose gap exceeds one frame."
+  },
+  "Début réf.": {
+    "fra": "Début réf.",
+    "eng": "Ref. start"
+  },
+  "Début cible": {
+    "fra": "Début cible",
+    "eng": "Target start"
+  },
+  "Écart début": {
+    "fra": "Écart début",
+    "eng": "Start gap"
+  },
+  "Écart fin": {
+    "fra": "Écart fin",
+    "eng": "End gap"
+  },
+  "Score": {
+    "fra": "Score",
+    "eng": "Score"
+  },
+  "non jouée": {
+    "fra": "non jouée",
+    "eng": "not played"
+  },
+  "non appariée": {
+    "fra": "non appariée",
+    "eng": "unmatched"
+  },
+  "Placée à {ts} en sortie.": {
+    "fra": "Placée à {ts} en sortie.",
+    "eng": "Placed at {ts} in the output."
+  },
+  "Non jouée en sortie.": {
+    "fra": "Non jouée en sortie.",
+    "eng": "Not played in the output."
+  },
+  "{count} couple(s)": {
+    "fra": "{count} couple(s)",
+    "eng": "{count} pair(s)"
+  },
+  "écart médian {delta} ms": {
+    "fra": "écart médian {delta} ms",
+    "eng": "median gap {delta} ms"
+  },
+  "{share} à une image près": {
+    "fra": "{share} à une image près",
+    "eng": "{share} within one frame"
+  },
+  "{count} réplique(s) non appariée(s)": {
+    "fra": "{count} réplique(s) non appariée(s)",
+    "eng": "{count} unmatched cue(s)"
+  },
+  "{count} segment(s)": {
+    "fra": "{count} segment(s)",
+    "eng": "{count} segment(s)"
+  },
+  "{count} placée(s) autrement en sortie": {
+    "fra": "{count} placée(s) autrement en sortie",
+    "eng": "{count} placed differently in the output"
+  },
+  "Aucune réplique appariée.": {
+    "fra": "Aucune réplique appariée.",
+    "eng": "No matched cue."
+  },
+  "Appariement en cours…": {
+    "fra": "Appariement en cours…",
+    "eng": "Matching…"
+  },
+  "Appariement impossible : {error}": {
+    "fra": "Appariement impossible : {error}",
+    "eng": "Matching failed: {error}"
+  },
+  "Langues différentes : couples d'après la durée, les nombres et la ponctuation.": {
+    "fra": "Langues différentes : couples d'après la durée, les nombres et la ponctuation.",
+    "eng": "Different languages: pairs based on duration, numbers and punctuation."
+  },
+  "Lecture des répliques…": {
+    "fra": "Lecture des répliques…",
+    "eng": "Reading cues…"
+  },
+  "Aller à un instant précis": {
+    "fra": "Aller à un instant précis",
+    "eng": "Go to a specific time"
+  },
+  "Vue 30 s": {
+    "fra": "Vue 30 s",
+    "eng": "30 s view"
+  },
+  "Glisser la cible : décaler son segment • Double-clic sur un couple : l'aligner • Clic droit : section, couple • Ctrl + Molette : zoomer": {
+    "fra": "Glisser la cible : décaler son segment • Double-clic sur un couple : l'aligner • Clic droit : section, couple • Ctrl + Molette : zoomer",
+    "eng": "Drag the target: shift its segment • Double-click a pair: align it • Right-click: section, pair • Ctrl + Wheel: zoom"
+  },
+  "−1 image": {
+    "fra": "−1 image",
+    "eng": "−1 frame"
+  },
+  "+1 image": {
+    "fra": "+1 image",
+    "eng": "+1 frame"
+  },
+  "Réécriture désactivée : une synchro à coupes ou cadence sera refusée au lancement (Paramètres › Synchro).": {
+    "fra": "Réécriture désactivée : une synchro à coupes ou cadence sera refusée au lancement (Paramètres › Synchro).",
+    "eng": "Rewriting disabled: a sync with cuts or frame-rate conversion will be refused at launch (Settings › Sync)."
+  },
+  "Aligner le segment sur cette réplique": {
+    "fra": "Aligner le segment sur cette réplique",
+    "eng": "Align the segment on this cue"
+  },
+  "Ignorer ce couple": {
+    "fra": "Ignorer ce couple",
+    "eng": "Ignore this pair"
+  },
+  "Rétablir les couples ignorés": {
+    "fra": "Rétablir les couples ignorés",
+    "eng": "Restore ignored pairs"
   }
 }

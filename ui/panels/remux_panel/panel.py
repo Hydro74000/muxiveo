@@ -148,6 +148,17 @@ def _dialog_result(dialog: Any, target: TrackEntry, calibration: SyncCalibration
                         "subtitle" if target.is_subtitle else "audio")
 
 
+def _reviewed_action(dialog: Any, target: TrackEntry, reference: TrackEntry) -> StudioAction:
+    """Action d'une proposition relue dans le Synchro Studio si elle était validée dans son état courant (mêmes données
+    que :meth:`RemuxPanel._review_sync_proposal`)."""
+    calibration, _offset = dialog.result_calibration()
+    return measured_action(
+        target.entry_id, _dialog_result(dialog, target, calibration, action=ORIGIN_MEASUREMENT),
+        reference_id=reference.entry_id, confidence=float(calibration.confidence),
+        cadence_declined=bool(getattr(dialog, "cadence_declined", False)),
+    )
+
+
 _same_applied_sync = same_applied_sync
 
 
@@ -294,6 +305,8 @@ class RemuxPanel(QWidget):
         self._own_sync_entry_ids: set[str] = set()
         # Sous-titres image passés en décalage conteneur forcé par la politique d'une mesure sous-titre.
         self._policy_offset_ids: set[str] = set()
+        # Couples de répliques ignorés dans le Synchro Studio (identifiants qualifiés par piste), pour la session.
+        self._ignored_cue_pairs: set[tuple[tuple[str, int], tuple[str, int]]] = set()
         # Sources dont la synchro conservée vient d'une mesure sous-titre dont le lien a disparu (référence retirée,
         # boucle, saisie) : la politique de la mesure s'applique toujours à leurs sous-titres image.
         self._subtitle_sync_sources: set[str] = set()
@@ -2388,16 +2401,26 @@ class RemuxPanel(QWidget):
         """Analyse approfondie forcée ; reprend la référence de la synchro précédente."""
         self._on_audio_sync_requested(entry, deep=True, reference_entry=self._last_audio_sync_reference(entry))
 
+    def _source_frame_rate(self, entry: TrackEntry):
+        """Cadence vidéo de la source d'une piste (``None`` : inconnue)."""
+        source = self._find_source(entry.file_id)
+        videos = source.info.video_tracks if source is not None and source.info is not None else []
+        return next((video.frame_rate for video in videos if video.frame_rate), None)
+
+    def _output_video(self) -> TrackEntry | None:
+        """Première vidéo retenue dans la sortie."""
+        return next((track for track in self._track_table.current_tracks()
+                     if track.track_type == "video" and track.enabled), None)
+
+    def _output_frame_rate(self):
+        output_video = self._output_video()
+        return self._source_frame_rate(output_video) if output_video is not None else None
+
     def _source_cadence(self, reference: TrackEntry, target: TrackEntry):
         """Écart de cadence vidéo PAL ↔ cinéma entre les sources des deux pistes."""
         from core.workflows.cadence import detect_cadence_from_metadata
 
-        def frame_rate(entry: TrackEntry):
-            source = self._find_source(entry.file_id)
-            videos = source.info.video_tracks if source is not None and source.info is not None else []
-            return next((video.frame_rate for video in videos if video.frame_rate), None)
-
-        return detect_cadence_from_metadata(frame_rate(reference), frame_rate(target))
+        return detect_cadence_from_metadata(self._source_frame_rate(reference), self._source_frame_rate(target))
 
     def _audio_sync_cadence(self, reference: TrackEntry, target: TrackEntry):
         """Écart de cadence vidéo entre les deux sources (réglage « appliquer automatiquement »)."""
@@ -2408,8 +2431,7 @@ class RemuxPanel(QWidget):
     def _warn_offset_without_cadence(self, entry: TrackEntry) -> None:
         """Décalage saisi sur une source dont la vidéo n'a pas la cadence de la vidéo de sortie :
         seul, il dérive au fil du film ; la conversion se règle dans le Synchro Studio."""
-        output_video = next((track for track in self._track_table.current_tracks()
-                             if track.track_type == "video" and track.enabled), None)
+        output_video = self._output_video()
         if output_video is None or output_video.file_id == entry.file_id:
             return
         mismatch = self._source_cadence(output_video, entry)
@@ -2686,10 +2708,16 @@ class RemuxPanel(QWidget):
     def _sync_studio_dialog(self, entry: TrackEntry, target_source, reference_entry: TrackEntry | None,
                             reference_source, calibration, *, quick_validated: bool = False,
                             review_ranges_ms: tuple[tuple[float, float], ...] = (), review_kind: str = "gaps",
-                            review_details: str = ""):
+                            review_details: str = "", action: Callable[[Any], StudioAction] | None = None):
         """Synchro Studio d'une piste face à sa référence (ouvert à la main ou relecture d'une proposition ;
-        ``review_kind`` : « junctions » pour une mesure de sous-titres)."""
+        ``review_kind`` : « junctions » pour une mesure de sous-titres ; ``action`` : action que validerait le studio
+        dans son état courant, pour les positions de sortie)."""
         from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+        from ui.panels.remux_panel.widgets.sync_studio_subtitles import frame_duration_ms
+
+        def output_positions(dialog: Any):
+            positions = self.preview_sync_positions(action(dialog)) if action is not None else None
+            return (positions.target, positions.reference) if positions is not None and positions.target is not None else None
 
         # Piste recalée seule (référence du même fichier, synchro propre) : l'analyse porte sur elle.
         analysed = (
@@ -2730,6 +2758,11 @@ class RemuxPanel(QWidget):
             target_element_count=self._subtitle_element_count(target_source, entry),
             reference_element_count=(self._subtitle_element_count(reference_source, reference_entry)
                                      if reference_entry is not None else None),
+            frame_duration_ms=frame_duration_ms(self._output_frame_rate()),
+            ignored_pairs=self._ignored_cue_pairs,
+            output_positions=output_positions if action is not None else None,
+            rewrite_disabled=(str(self._workflow_options.get("sync_mode", "") or "") != "physical"
+                              and not self._config.sync_rewrite_enabled),
         )
 
     def _log_sync_reviewed(self, ranges_ms) -> None:
@@ -2763,6 +2796,7 @@ class RemuxPanel(QWidget):
             dialog = self._sync_studio_dialog(
                 target, target_source, reference, reference_source, calibration, review_ranges_ms=ranges_ms,
                 review_kind="junctions" if subtitle else "gaps", review_details=review_details,
+                action=lambda studio: _reviewed_action(studio, target, reference),
             )
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
@@ -3037,22 +3071,28 @@ class RemuxPanel(QWidget):
             reference_source = self._find_source(reference_entry.file_id)
 
         shown = self._relative_sync_calibration(entry, reference_entry)
+
+        def action(studio: Any) -> StudioAction:
+            """Action du studio dans son état courant, la même pour l'aperçu des positions et la validation."""
+            measured, _relative_offset = studio.result_calibration()
+            return studio_action(
+                entry.entry_id, _dialog_result(studio, entry, measured, action=ORIGIN_MANUAL), shown=shown,
+                reference_id=reference_entry.entry_id if reference_entry is not None else "",
+                # Proposition à relire validée : appliquée même inchangée (nature de la mesure, politique des
+                # sous-titres image) ; sinon la règle neutre vaut (validé sans modification : rien n'est appliqué).
+                proposal=bool(getattr(studio, "review_ranges_ms", ())),
+                cadence_declined=bool(getattr(studio, "cadence_declined", False)),
+                quick_validated=bool(getattr(studio, "quick_validated", False)),
+            )
+
         dialog = self._sync_studio_dialog(
             entry, target_source, reference_entry, reference_source, shown,
-            quick_validated=self._audio_sync_results.get(entry.entry_id, ("", False))[1],
+            quick_validated=self._audio_sync_results.get(entry.entry_id, ("", False))[1], action=action,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        measured, _relative_offset = dialog.result_calibration()
-        # Proposition à relire validée : appliquée même inchangée (nature de la mesure, politique des sous-titres
-        # image) ; sinon la règle neutre vaut (validé sans modification : rien n'est appliqué).
         proposal = bool(getattr(dialog, "review_ranges_ms", ()))
-        decision = self._apply_sync_action(studio_action(
-            entry.entry_id, _dialog_result(dialog, entry, measured, action=ORIGIN_MANUAL), shown=shown,
-            reference_id=reference_entry.entry_id if reference_entry is not None else "", proposal=proposal,
-            cadence_declined=bool(getattr(dialog, "cadence_declined", False)),
-            quick_validated=bool(getattr(dialog, "quick_validated", False)),
-        ))
+        decision = self._apply_sync_action(action(dialog))
         route = decision.outcome.route
         if route in ("", "unchanged"):
             return
