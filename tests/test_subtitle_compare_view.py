@@ -545,3 +545,32 @@ def test_fractional_positions_use_one_lane_convention_for_jump_menu_and_hit(view
     links = view.lane_rects()["links"]
     assert view.lane_at(QPointF(10, links.top() + links.height() - 0.5)) == "links"
     assert view.hit(QPointF(10, links.top() - 0.5)).lane == "reference"
+
+
+def test_many_small_calibration_steps_never_drift_the_visible_duration(view):
+    reference, target = _film(count=78, step=3_000.0)  # fenêtre ≈ 240 s, entièrement visible
+    view.set_cues(reference, target)
+    visible = view.axis.visible_duration_ms
+    for step in range(1, 101):
+        view.set_calibration(SyncCalibration.linear(step * 10))
+        assert view.axis.visible_duration_ms == pytest.approx(visible, abs=1e-6)
+    # Zoomé à 60 s dans une fenêtre plus longue : 1 000 ajustements de 1 ms.
+    long_reference, long_target = _film(count=300, step=3_000.0)
+    view.set_cues(long_reference, long_target)
+    view.axis.set_zoom(view.axis.window_duration_ms / 60_000)
+    start = view.axis.visible_range()[0]
+    for step in range(1, 1_001):
+        view.set_calibration(SyncCalibration.linear(step))
+    assert view.axis.visible_range() == pytest.approx((start, start + 60_000.0), abs=1e-6)
+
+
+def test_moving_an_imposed_window_repaints_what_the_pointer_hits(view, monkeypatch):
+    view.set_cues([_cue(0, 10_000, 20_000, "A", track="r"), _cue(1, 70_000, 80_000, "B", track="r")], [])
+    view.set_window(0, 60_000)
+    y = view.lane_rects()["reference"].center().y()
+    assert view.hit(QPointF(view.axis.x_at_time(15_000), y)).cue.text == "A"
+    repaints: list[int] = []
+    monkeypatch.setattr(view, "update", lambda *args: repaints.append(1))
+    view.set_window(60_000, 60_000)  # origine seule : zoom et défilement inchangés
+    assert repaints  # redessin demandé : l'image suit ce que le pointeur touche
+    assert view.hit(QPointF(view.width() * 15_000 / 60_000, y)).cue.text == "B"

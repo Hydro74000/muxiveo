@@ -132,10 +132,14 @@ class TimelineAxis(QObject):
         self.start_time_ms = float(start_time_ms)
         self.window_duration_ms = float(duration_ms)
         if keep_visible and visible_ms > 0:
-            self.set_zoom(self.window_duration_ms / visible_ms, center_ratio=0.0)
+            # Facteur recalculé appliqué exactement : la tolérance du zoom interactif laisserait dériver la durée
+            # visible au fil de petits changements de fenêtre.
+            self.set_zoom(self.window_duration_ms / visible_ms, center_ratio=0.0, exact=True)
         else:
             self.set_zoom(self.zoom_factor, center_ratio=0.0)
         self.set_pan_offset_ms(self.pan_offset_ms)
+        # Origine seule changée (zoom et décalage identiques) : les instants affichés changent quand même.
+        self._host.update()
 
     def set_visible_limits(self, min_ms: float | None, max_ms: float | None) -> None:
         """Durée visible bornée (ms) : au plus ``max_ms`` (zoom minimal relevé d'autant), au moins ``min_ms``."""
@@ -150,12 +154,15 @@ class TimelineAxis(QObject):
         return low, max(low, high)
 
     # ── Zoom et défilement ─────────────────────────────────────────────────────────────────────────────────────
-    def set_zoom(self, zoom_factor: float, center_ratio: float = 0.5) -> None:
-        """Zoom borné ; l'instant sous ``center_ratio`` (0 = bord gauche, 1 = bord droit) reste en place."""
+    def set_zoom(self, zoom_factor: float, center_ratio: float = 0.5, *, exact: bool = False) -> None:
+        """Zoom borné ; l'instant sous ``center_ratio`` (0 = bord gauche, 1 = bord droit) reste en place.
+        ``exact`` : facteur appliqué dès qu'il diffère (sans la tolérance du zoom interactif)."""
         low, high = self.zoom_bounds()
         new_zoom = max(low, min(high, float(zoom_factor)))
+        if new_zoom == self.zoom_factor:
+            return
         # Tolérance réservée à un facteur déjà admis : hors bornes (fenêtre agrandie), il est toujours ramené.
-        if abs(new_zoom - self.zoom_factor) < 1e-4 and low <= self.zoom_factor <= high:
+        if not exact and abs(new_zoom - self.zoom_factor) < 1e-4 and low <= self.zoom_factor <= high:
             return
         old_visible_ms = self.visible_duration_ms
         new_visible_ms = self.window_duration_ms / new_zoom
