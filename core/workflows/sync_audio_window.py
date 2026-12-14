@@ -150,11 +150,12 @@ def _tempo_grid(rate: int) -> int:
 
 def window_audio_command(ffmpeg: str, track: WindowTrack, calibration: SyncCalibration, start_ms: float,
                          duration_ms: float, *, crossfade_ms: float, output_args: list[str]) -> list[str]:
-    """Commande qui rend ``duration_ms`` de la sortie recalée à partir de ``start_ms`` (silence hors de la piste)."""
+    """Commande qui rend ``duration_ms`` de la sortie recalée à partir de ``start_ms`` (silence hors de la piste,
+    avant le départ de la sortie compris)."""
     rate = int(track.sample_rate)
     if rate <= 0:
         raise ValueError("Débit d'échantillonnage inconnu.")
-    first, count = round(max(0.0, start_ms) * rate / 1000), max(1, round(duration_ms * rate / 1000))
+    first, count = round(start_ms * rate / 1000), max(1, round(duration_ms * rate / 1000))
     command = [str(ffmpeg), "-y", "-nostdin", "-v", "error"]
     cuts = _cuts(sample_plan(calibration, crossfade_ms, rate), first, count)
     if not cuts:

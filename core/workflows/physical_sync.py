@@ -49,7 +49,7 @@ def cadence_chain(calibration: SyncCalibration, sample_rate: int | None = None) 
 
 
 #: Segment plus court (ms) : jamais joué. Inaudible, et FFmpeg échoue sur un morceau ou un fondu arrondi à zéro échantillon.
-_MIN_PIECE_MS = 1.0
+_MIN_PIECE_MS = 1.0 - 1e-6  # une milliseconde juste est jouée, à l'arrondi flottant près
 
 
 @dataclass(frozen=True)

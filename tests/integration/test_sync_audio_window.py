@@ -145,6 +145,12 @@ def test_window_sounds_like_the_full_render(short: WindowTrack, start_s: float, 
     _assert_same_sound(short, _CUTS, start_s, duration_s)
 
 
+def test_window_opened_before_the_output(short: WindowTrack) -> None:
+    window, start = _window(short, _CUTS, -1, 4), _full(short, _CUTS, 0, 3)
+    assert len(window) == 4 * 48_000 and not window[:48_000].any()
+    assert np.abs(window[48_000:] - start).max() <= 2 ** -13
+
+
 def test_window_inside_an_added_silence_is_silent(short: WindowTrack) -> None:
     """Aucune entrée lue : silence stéréo, de la durée demandée."""
     window = _window(short, _CUTS, 100, 4)

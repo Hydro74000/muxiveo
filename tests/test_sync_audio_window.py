@@ -61,6 +61,18 @@ def test_dropped_segment_still_cuts_what_it_covers():
     assert [(piece.output, piece.source) for piece in sample_plan(calibration, 80, RATE)] == [(0, 0), (720_024, 720_024)]
 
 
+def test_segment_of_exactly_a_millisecond_is_played():
+    """2,3 − 1,3 vaut un peu moins de 1 en virgule flottante."""
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(1.3, 0), SyncSegment(2.3, 0)))
+    assert [piece.length for piece in sample_plan(calibration, 80, RATE)] == [62, 48, None]
+
+
+def test_window_opened_before_the_output_starts_with_silence():
+    graph = _graph(_command(SyncCalibration.linear(0), -1_000, 2_000))
+    assert "atrim=start_sample=0:end_sample=48000" in graph and "adelay=48000S" in graph
+    assert "-i" not in _command(SyncCalibration.linear(0), -5_000, 2_000)
+
+
 def test_played_segments_stand_where_the_calibration_places_them():
     """Positions de sortie = ``SyncCalibration.output_ranges``, segments de moins d'une milliseconde exceptés."""
     rng = random.Random(7)
@@ -70,7 +82,7 @@ def test_played_segments_stand_where_the_calibration_places_them():
             segments.append(SyncSegment(start, rng.choice([0, 400, -400, rng.uniform(-6_000, 6_000)])))
             start += rng.choice([0.2, 0.9, 1, 50, rng.uniform(0.1, 5_000)])
         calibration = SyncCalibration(tuple(segments), cadence_mismatch=rng.choice([None, _PAL]))
-        expected = [item for item in calibration.output_ranges() if item[1] - item[0] >= 1.001]
+        expected = [item for item in calibration.output_ranges() if item[1] - item[0] >= 1 - 1e-9]
         end, placed = 0.0, {}
         for piece in played_pieces(calibration):
             begin = end + piece.gap_ms
@@ -78,7 +90,7 @@ def test_played_segments_stand_where_the_calibration_places_them():
             placed[piece.index] = (begin, end)
         for begin, stop, index in expected:
             assert placed[index] == (pytest.approx(begin, abs=1e-6), pytest.approx(stop, abs=1e-6))
-        assert all(stop - begin >= 0.999 for begin, stop in placed.values())
+        assert all(stop - begin >= 1 - 1e-5 for begin, stop in placed.values())
 
 
 def test_silence_is_counted_in_single_precision_like_adelay():
