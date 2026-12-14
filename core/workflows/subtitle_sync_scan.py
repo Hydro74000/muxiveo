@@ -26,7 +26,7 @@ from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 if TYPE_CHECKING:
-    from core.subtitles.match import CadenceOptions, SubtitleSyncMeasurement
+    from core.subtitles.match import CadenceOptions, SubtitleComparison, SubtitleSyncMeasurement
     from core.workflows.preparation_cache import PreparationCache
 
 
@@ -233,6 +233,60 @@ def check_same_selectors(reference: Path, target: Path, stream_ref: str | int | 
         raise SameStreamError("La référence et la cible désignent le même flux.")
 
 
+def _established_stream(ffprobe: str, path: Path, selector: str | int, cancel_event,
+                        cache: PreparationCache | None) -> dict:
+    """Flux unique désigné par un sélecteur, établi par la sonde ; absent ou ambigu : refus
+    (:class:`StreamSelectionError`), sonde sans réponse : :class:`StreamProbeError`."""
+    status, item = _stream_status(ffprobe, path, selector, cancel_event, cache)
+    if status == "missing":
+        raise StreamSelectionError(f"Aucun flux ne correspond à « {selector} » dans {Path(path).name}.")
+    if status == "ambiguous":
+        raise StreamSelectionError(f"« {selector} » désigne plusieurs flux de {Path(path).name} : précisez la piste.")
+    if status != "found" or item is None:
+        raise StreamProbeError(f"Flux « {selector} » de {Path(path).name} non établi : sonde FFprobe impossible.")
+    return item
+
+
+def _eligible_subtitle(item: dict) -> bool:
+    """Sous-titre texte éligible à la synchro automatique (codec de la réécriture texte)."""
+    from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
+
+    return (item.get("codec_type") == "subtitle"
+            and normalized_rewrite_codec(str(item.get("codec_name") or "")) in REWRITE_SUBTITLE_CODECS)
+
+
+def _require_eligible(item: dict, path: Path) -> None:
+    """Sous-titre non éligible (image, codec hors réécriture texte ou inconnu) : refus explicite."""
+    from core.subtitles.cues import IMAGE_CODECS
+    from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
+
+    codec = str(item.get("codec_name") or "").lower()
+    if codec in IMAGE_CODECS:
+        raise StreamSelectionError(f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.")
+    if not _eligible_subtitle(item):
+        raise StreamSelectionError(
+            f"Sous-titre « {codec or 'codec inconnu'} » ({Path(path).name}) non pris en charge par la synchro "
+            "automatique.")
+
+
+def subtitle_track_stream(ffprobe: str, path: Path, selector: str | None, *, cancel_event=None,
+                          cache: PreparationCache | None = None) -> str:
+    """Flux de sous-titres texte lu seul (``subtitle.cues``) : sélecteur omis → premier sous-titre éligible ; donné →
+    flux unique établi par la sonde, sous-titre éligible (sinon :class:`StreamSelectionError`). Fichier texte : son
+    flux unique."""
+    if selector is None:
+        item = next((item for item in _probed_streams(ffprobe, path, cancel_event, cache) if _eligible_subtitle(item)),
+                    None)
+        if item is None:
+            raise NoEligibleStreamError(f"Aucune piste de sous-titres texte dans {Path(path).name}.")
+        return f"0:{item['index']}"
+    item = _established_stream(ffprobe, path, selector, cancel_event, cache)
+    if item.get("codec_type") != "subtitle":
+        raise StreamSelectionError(f"Flux « {selector} » de {Path(path).name} : sous-titre attendu.")
+    _require_eligible(item, path)
+    return selector
+
+
 def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_ref: str | int,
                            stream_target: str | int, *, explicit: tuple[bool, bool] = (True, True),
                            cancel_event=None, cache: PreparationCache | None = None) -> dict[str, dict | None]:
@@ -243,10 +297,6 @@ def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_r
     de lecture d'un flux inconnu). Sous-titre donné non éligible à la synchro automatique (image, codec hors
     réécriture texte ou inconnu) : refus. Même fichier : :func:`check_same_selectors`, puis flux distincts. Rend les
     flux établis (``ref`` / ``target`` ; absent : non contrôlé)."""
-    from core.subtitles.cues import IMAGE_CODECS
-    from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
-    from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
-
     check_same_selectors(reference, target, stream_ref, stream_target)
     same_file = same_media_file(reference, target)
     items: dict[str, dict | None] = {}
@@ -254,23 +304,10 @@ def check_explicit_streams(ffprobe: str, reference: Path, target: Path, stream_r
                                         ("target", target, stream_target, explicit[1])):
         if not (given or same_file):
             continue
-        status, item = _stream_status(ffprobe, path, selector, cancel_event, cache)
-        if status == "missing":
-            raise StreamSelectionError(f"Aucun flux ne correspond à « {selector} » dans {Path(path).name}.")
-        if status == "ambiguous":
-            raise StreamSelectionError(f"« {selector} » désigne plusieurs flux de {Path(path).name} : précisez la piste.")
-        if status != "found" or item is None:
-            raise StreamProbeError(f"Flux « {selector} » de {Path(path).name} non établi : sonde FFprobe impossible.")
+        item = _established_stream(ffprobe, path, selector, cancel_event, cache)
         items[side] = item
-        if not given or item.get("codec_type") != "subtitle":
-            continue
-        codec = str(item.get("codec_name") or "").lower()
-        if codec in IMAGE_CODECS:
-            raise StreamSelectionError(f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.")
-        if normalized_rewrite_codec(codec) not in REWRITE_SUBTITLE_CODECS:
-            raise StreamSelectionError(
-                f"Sous-titre « {codec or 'codec inconnu'} » ({Path(path).name}) non pris en charge par la synchro "
-                "automatique.")
+        if given and item.get("codec_type") == "subtitle":
+            _require_eligible(item, path)
     if not same_file:
         return items
     ref_item, target_item = items.get("ref"), items.get("target")
@@ -290,7 +327,6 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
     référence lue dans la sonde (``""`` si elle ne la désigne pas). ``cache`` : sondes partagées avec la mesure (une
     par fichier et sélecteur)."""
     from core.lang_tags import language_key
-    from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
 
     def streams(path: Path) -> list[dict]:
         return _probed_streams(ffprobe, path, cancel_event, cache)  # sonde impossible : refus
@@ -303,9 +339,7 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         tags = item.get("tags") if item is not None else None
         return (language_key(str(tags.get("language") or "")) or "und") if isinstance(tags, dict) else "und"
 
-    def eligible(item: dict) -> bool:
-        return (item.get("codec_type") == "subtitle"
-                and normalized_rewrite_codec(str(item.get("codec_name") or "")) in REWRITE_SUBTITLE_CODECS)
+    eligible = _eligible_subtitle
 
     same_file = same_media_file(reference, target)
     ref_item = designated(reference, stream_ref) if stream_ref is not None else None
@@ -813,20 +847,9 @@ class SubtitleSyncScanner:
             measurement = _unpaired(calibration, "acoustic", confidence)
             _log(measurement_summary(measurement))
             return measurement
-        _log(f"Lecture des sous-titres cibles ({target_source.name} #{target_stream_index})…")
-        warnings: list[str] = []
-        tgt_track = read_subtitle_cues(
-            target_source, target_stream_index, codec=target.codec, element_count=target.element_count,
-            ffmpeg=self.ffmpeg, ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
-        warnings.extend(tgt_track.warnings)
-        _log(f"{len(tgt_track.cues)} répliques lues pour la cible.")
         reference = reference or SubtitleTrackInfo()
-        _log(f"Lecture des sous-titres de référence ({reference_source.name} #{reference_stream_index})…")
-        ref_track = read_subtitle_cues(
-            reference_source, reference_stream_index, codec=reference.codec, element_count=reference.element_count,
-            ffmpeg=self.ffmpeg, ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
-        warnings.extend(ref_track.warnings)
-        _log(f"{len(ref_track.cues)} répliques lues pour la référence.")
+        ref_track, tgt_track, warnings = self._read_pair(reference_source, reference_stream_index, reference,
+                                                         target_source, target_stream_index, target, _log, cache)
         historic: dict[str, list[SubtitleCue]] = {}
 
         def fallback(ratio: float) -> tuple[SyncCalibration, float]:
@@ -852,6 +875,66 @@ class SubtitleSyncScanner:
         if measurement.review_junctions and not accept_review:
             raise SubtitleSyncReviewRequired(measurement)
         return measurement
+
+    def _read_pair(self, reference_source: Path, reference_stream_index: int | str | None,
+                   reference: SubtitleTrackInfo, target_source: Path, target_stream_index: int | str | None,
+                   target: SubtitleTrackInfo, log: Callable[[str], None], cache: PreparationCache | None,
+                   ) -> tuple[SubtitleCueTrack, SubtitleCueTrack, list[str]]:
+        """Répliques de la référence et de la cible (lecture native, cible d'abord) et avertissements de lecture."""
+        log(f"Lecture des sous-titres cibles ({target_source.name} #{target_stream_index})…")
+        warnings: list[str] = []
+        tgt_track = read_subtitle_cues(
+            target_source, target_stream_index, codec=target.codec, element_count=target.element_count,
+            ffmpeg=self.ffmpeg, ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
+        warnings.extend(tgt_track.warnings)
+        log(f"{len(tgt_track.cues)} répliques lues pour la cible.")
+        log(f"Lecture des sous-titres de référence ({reference_source.name} #{reference_stream_index})…")
+        ref_track = read_subtitle_cues(
+            reference_source, reference_stream_index, codec=reference.codec, element_count=reference.element_count,
+            ffmpeg=self.ffmpeg, ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
+        warnings.extend(ref_track.warnings)
+        log(f"{len(ref_track.cues)} répliques lues pour la référence.")
+        return ref_track, tgt_track, warnings
+
+    def compare(
+        self,
+        reference_source: Path,
+        reference_stream_index: int | str | None,
+        target_source: Path,
+        target_stream_index: int | str | None,
+        calibration: SyncCalibration,
+        *,
+        reference_calibration: SyncCalibration | None = None,
+        reference: SubtitleTrackInfo | None = None,
+        target: SubtitleTrackInfo | None = None,
+        log: Callable[[str], None] | None = None,
+        cache: PreparationCache | None = None,
+    ) -> SubtitleComparison:
+        """Couples des deux pistes de sous-titres texte sous des calibrations données, sans mesure
+        (:func:`core.subtitles.match.compare_under_calibration`) : « Réapparier » du Synchro Studio,
+        ``sync.subtitle_compare`` avec calibration. Mêmes lectures et langues que :meth:`measure`."""
+        from core.subtitles.match import compare_under_calibration
+        from core.workflows.preparation_cache import PreparationCache
+
+        _log = log or (lambda _: None)
+        if cache is None:
+            cache = PreparationCache()
+        reference, target = reference or SubtitleTrackInfo(), target or SubtitleTrackInfo()
+        for info in (reference, target):
+            if (info.codec or "").lower() in IMAGE_CODECS:
+                raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
+        ref_track, tgt_track, warnings = self._read_pair(Path(reference_source), reference_stream_index, reference,
+                                                         Path(target_source), target_stream_index, target, _log,
+                                                         cache)
+        comparison = compare_under_calibration(
+            list(ref_track.cues), list(tgt_track.cues), calibration, reference_calibration=reference_calibration,
+            reference_language=_known_language(reference.language, ref_track.language),
+            target_language=_known_language(target.language, tgt_track.language),
+            cancel=(self.cancel_event.is_set if self.cancel_event is not None else None),
+        )
+        comparison = replace(comparison, warnings=tuple(dict.fromkeys(warnings)))
+        _log(f"Appariement sous la calibration : {len(comparison.pairs)} couple(s).")
+        return comparison
 
     def scan(
         self,

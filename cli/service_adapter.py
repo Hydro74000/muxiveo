@@ -153,7 +153,7 @@ def overrides_from_options(options: Any) -> Overrides:
 
 
 #: Options de l'argv désignant un document lu avant l'opération (protégé des annexes).
-_DOCUMENT_OPTIONS = ("config", "template", "batch", "request", "recipe", "calibration")
+_DOCUMENT_OPTIONS = ("config", "template", "batch", "request", "recipe", "calibration", "reference_calibration")
 
 
 def argv_documents(args: argparse.Namespace) -> tuple[Path, ...]:

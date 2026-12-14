@@ -10,6 +10,7 @@ from cli.constants import LOG_FORMATS
 from cli.encode_options import add_encode_options
 from cli.admin import add_admin_parsers
 from cli.calibration import add_calibration_parsers
+from cli.subtitles import add_subtitle_parsers
 from cli.extract import add_extract_parser
 from cli.help import add_help_parser
 from cli.help import complete as complete_help
@@ -191,6 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_extract_parser(sub)
     add_hdr_patch_parser(sub)
     add_calibration_parsers(sub)
+    add_subtitle_parsers(sub)
     add_library_parsers(sub)
     add_admin_parsers(sub)
 

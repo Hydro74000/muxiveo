@@ -6,7 +6,7 @@ couche de service (`call <opération>`) et lot du plan de parité qui l'apporte.
 État : ✅ disponible · 🟡 partiel · ⏳ prévu (lot) · ⛔ exclu (motif indiqué)
 
 Opérations publiées : toutes les commandes existantes du CLI, plus l'encodage (`media.run` avec bloc
-`encode`), `system.capabilities`, l'extraction `media.extract`, la correction HDR `hdr.patch`, les calibrations `calibration.*` et `sync.waveform` (voir `Muxiveo-cli operations`).
+`encode`), `system.capabilities`, l'extraction `media.extract`, la correction HDR `hdr.patch`, les calibrations `calibration.*`, `sync.waveform`, `subtitle.cues` et `sync.subtitle_compare` (voir `Muxiveo-cli operations`).
 
 ## Tableau de bord
 
@@ -52,6 +52,8 @@ Opérations publiées : toutes les commandes existantes du CLI, plus l'encodage 
 | Synchro Studio : coupes, silences, jonctions, décalage depuis un segment | `calibration edit` (+ `show`, `compose`, `invert`) | `calibration.*` | ✅ |
 | Synchro Studio : cadence (méthode audio, résolution) | `--cadence-method` ; `calibration edit --cadence-method --resolve-cadence` | `media.run`, `calibration.edit` | ✅ |
 | Synchro Studio : forme d'onde | `sync-waveform` | `sync.waveform` | ✅ (données pour un client graphique) |
+| Synchro Studio : répliques d'une piste de sous-titres texte | `subtitle-cues` | `subtitle.cues` | ✅ (données pour un client graphique) |
+| Synchro Studio : « Synchro sous-titres » (mesure libre), couples sous la synchro éditée (« Réapparier ») | `sync-subtitle-compare` (`--calibration`, `--reference-calibration`) | `sync.subtitle_compare` | ✅ |
 | Synchro Studio : pré-écoute | — | — | ⛔ lecture audio locale |
 | « Synchro à valider » | `--reject-coherent-sync` (refus), avertissement sinon | `media.run` | ✅ décision explicite |
 

@@ -7,14 +7,14 @@ processus), le worker `serve` (JSON-RPC sur stdio, plusieurs jobs) et l'import P
 
 ## Catalogue
 
-56 opérations, par famille :
+58 opérations, par famille :
 
 | Famille | Opérations |
 |---|---|
 | Média | `media.inspect`, `media.validate`, `media.preview`, `media.run`, `media.batch`, `media.extract`, `media.bluray_titles` |
 | Encodage | `encode.preview_capture`, `encode_preset.list/show/save/import/export/delete` |
 | HDR | `hdr.inspect`, `hdr.patch` |
-| Synchro | `sync.scan`, `sync.shift_subtitles`, `sync.waveform`, `calibration.show/edit/compose/invert` |
+| Synchro | `sync.scan`, `sync.subtitle_compare`, `subtitle.cues`, `sync.shift_subtitles`, `sync.waveform`, `calibration.show/edit/compose/invert` |
 | Hybrid | `hybrid.plan`, `hybrid.run` |
 | Profils, TMDB | `profile.validate/preview/apply/batch`, `profile.list/show/save/delete/capture`, `tmdb.search`, `tmdb.details` |
 | Système | `system.version`, `system.tools`, `system.capabilities`, `schema.get`, `config.path/show/get/set/unset/reset`, `workdir.list/clean`, `plugins.list/install/update/remove`, `nvencc.status/install/remove`, `app.update_install` |
@@ -370,6 +370,30 @@ sous-titre) et Hybrid.
 - Jonction sans position sûre : avertissement `sync_unverified` (`kind: junctions`, `zones`), calibration
   appliquée ; `reject_coherent_sync` la refuse (`workflow_failed`). Zones sur l'axe de sortie de la mesure
   (chronologie de la référence mesurée, avant sa propre synchro), comme les zones de l'audio.
+
+## Répliques et comparaison de sous-titres (`subtitle.cues`, `sync.subtitle_compare`)
+
+Données du mode sous-titres du Synchro Studio, pour un client graphique. Temps en millisecondes sur l'axe source
+de chaque piste (sa lecture par FFmpeg sans `-copyts`) ; une réplique est désignée par son rang dans la piste (`id`
+de `subtitle.cues`, rangs des couples), commun aux deux opérations. Pistes texte seulement (SRT, WebVTT, ASS,
+fichier ou piste d'un média) ; sous-titre image : `validation`. File `analysis`.
+
+- `subtitle.cues` : `input`, `stream` facultatif (omis : premier sous-titre texte) ; résultat : flux lu, codec,
+  langue, lecteur (`file`, `matroska-cues`, `matroska`, `ffmpeg`), répliques (`id`, `start_ms`, `end_ms`, `text`,
+  `lines`, `position` `bottom` | `top` | `free`, `italic` = toutes les lignes visibles en italique, `forced`).
+- `sync.subtitle_compare` : `ref`, `target`, `stream_ref` / `stream_target` (règles de `sync.scan --type
+  subtitle`, les deux flux doivent être des sous-titres texte).
+  - Sans `calibration` : **mesure libre** (`mode: free`), mêmes calculs que `sync.scan` sous-titre ↔ sous-titre
+    et que « Synchro sous-titres » du studio : `detect_cuts`, `cadence` (`video` | `candidate` | `off` |
+    `explicit` avec `cadence_reference_fps` et `cadence_target_fps` ; défaut : réglage `[sync]`),
+    `cadence_method` ; résultat relatif à la référence brute, `confidence`, `cadence_provenance`, `review_zones`.
+  - Avec `calibration` (et `reference_calibration` facultative : position de la référence, mode absolu du Hybrid
+    Studio) : **rien n'est mesuré** (`mode: calibrated`) ; couples cherchés à ±2 s des positions que donnent les
+    calibrations, écarts sous elles (« Réapparier » du studio) ; `removed_reference` / `removed_target` : répliques
+    que leur calibration ne joue plus. Options de cadence refusées (`invalid_request`) : la calibration porte la
+    sienne.
+  - Couples : rangs `reference` / `target` (groupes 1↔2 et 2↔1), `delta_start_ms` / `delta_end_ms` (cible placée
+    moins référence placée), `score`, `kind` ; `median_delta_ms` (null sans couple).
 
 ## Versions et compatibilité
 

@@ -138,12 +138,10 @@ class SubtitleMatchResult(Model):
 
     @classmethod
     def of(cls, measurement: Any) -> SubtitleMatchResult:
-        deltas = sorted(pair.delta_start_ms for pair in measurement.pairs)
-        median = None
-        if deltas:
-            middle = len(deltas) // 2
-            median = round(deltas[middle] if len(deltas) % 2 else (deltas[middle - 1] + deltas[middle]) / 2, 3)
-        return cls(method=measurement.method, pairs=len(measurement.pairs), median_delta_ms=median,
+        from core.subtitles.match import median_delta_ms
+
+        return cls(method=measurement.method, pairs=len(measurement.pairs),
+                   median_delta_ms=median_delta_ms(measurement.pairs),
                    review_zones=tuple(SyncReviewZone(round(float(a), 1), round(float(b), 1))
                                       for a, b in measurement.review_ranges_ms()),
                    confidence=round(max(0.0, min(1.0, float(measurement.confidence))), 4),

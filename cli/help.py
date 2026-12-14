@@ -106,7 +106,8 @@ FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Média", ("inspect", "validate", "preview", "remux", "run", "batch", "extract", "bluray-titles")),
     ("Encodage", ("encode", "encode-preset", "capabilities")),
     ("HDR", ("hdr-patch",)),
-    ("Synchro", ("sync-scan", "shift-subs", "calibration", "sync-waveform")),
+    ("Synchro", ("sync-scan", "shift-subs", "calibration", "sync-waveform", "subtitle-cues",
+                 "sync-subtitle-compare")),
     ("Hybrid", ("hybrid",)),
     ("Profils et métadonnées", ("profile", "tmdb")),
     ("Système", ("version", "tools", "config", "workdir", "plugins", "nvencc", "schema", "help")),
@@ -170,6 +171,14 @@ COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
                            ("calibration invert synchro.json -o inverse.json",)),
     "sync-waveform": ("Forme d'onde d'une piste audio sur une plage (pics par tranche, JSON).",
                       ("sync-waveform -i film.mkv --stream 0:a:0 --start 1:00:00 --duration 30",)),
+    "subtitle-cues": ("Répliques d'une piste de sous-titres texte (axe source, ms) : texte, lignes, position, forcé ; "
+                      "JSON.",
+                      ("subtitle-cues -i vf.srt", "subtitle-cues -i film.mkv --stream 0:s:1")),
+    "sync-subtitle-compare": ("Comparer deux pistes de sous-titres texte réplique par réplique : mesure libre "
+                              "(calibration, couples, jonctions à relire) ou couples sous une calibration donnée "
+                              "(Synchro Studio) ; JSON.",
+                              ("sync-subtitle-compare --ref uhd.mkv --target vf.mkv",
+                               "sync-subtitle-compare --ref uhd.mkv --target vf.srt --calibration calib.json")),
     "hybrid": ("Hybrider une paire ou une saison sur le moteur du Hybrid Studio : vidéo du master, audio et "
                "sous-titres des donneurs calés ; plan, exact-jobs, recette, encodage par épisode.",
                ("hybrid --ref-dir /uhd --donor-dir /vf -o /sorties",

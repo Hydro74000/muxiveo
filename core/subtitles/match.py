@@ -1778,6 +1778,109 @@ def _cue_pair(reference: list[_Item], target: list[_Item], edge: _Edge,
     )
 
 
+# ── Couples sous des calibrations données ───────────────────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class SubtitleComparison:
+    """Couples cherchés sous des calibrations données (« Réapparier » du Synchro Studio, ``sync.subtitle_compare``) :
+    écarts sur l'axe où les deux pistes sont placées, répliques sans couple et répliques que leur calibration ne joue
+    plus (retirées par une coupe ou avant le départ)."""
+
+    pairs: tuple[CuePair, ...]
+    unmatched_reference: tuple[CueId, ...]
+    unmatched_target: tuple[CueId, ...]
+    removed_reference: tuple[CueId, ...]
+    removed_target: tuple[CueId, ...]
+    #: ``text`` (même langue) ou ``layout`` (indices neutres).
+    method: str
+    warnings: tuple[str, ...] = ()
+
+
+def median_delta_ms(pairs: Sequence[CuePair]) -> float | None:
+    """Écart médian des débuts des couples (``None`` sans couple)."""
+    deltas = sorted(pair.delta_start_ms for pair in pairs)
+    if not deltas:
+        return None
+    middle = len(deltas) // 2
+    return round(deltas[middle] if len(deltas) % 2 else (deltas[middle - 1] + deltas[middle]) / 2, 3)
+
+
+def _identified(cues: Sequence[SubtitleCue]) -> list[SubtitleCue]:
+    """Répliques triées comme par la mesure, identifiant de rang posé quand la lecture n'en donne pas (mêmes
+    identifiants que les couples d'une mesure libre)."""
+    ordered = sorted(cues, key=lambda cue: (cue.start_ms, cue.end_ms))
+    return [cue if cue.cue_id is not None else replace(cue, cue_id=("", index)) for index, cue in enumerate(ordered)]
+
+
+def _placed(cues: Sequence[SubtitleCue], calibration: SyncCalibration | None
+            ) -> tuple[list[SubtitleCue], tuple[CueId, ...]]:
+    """Répliques placées par ``calibration`` (début et fin réellement joués ; ``None`` : à leurs temps) et
+    identifiants de celles qu'elle ne joue plus."""
+    if calibration is None:
+        return list(cues), ()
+    placed: list[SubtitleCue] = []
+    removed: list[CueId] = []
+    for cue in cues:
+        span = _placed_span(calibration, [cue])
+        if span is None:
+            assert cue.cue_id is not None
+            removed.append(cue.cue_id)
+        else:
+            placed.append(replace(cue, start_ms=span[0], end_ms=span[1]))
+    placed.sort(key=lambda cue: (cue.start_ms, cue.end_ms))
+    return placed, tuple(removed)
+
+
+def compare_under_calibration(
+    reference: Sequence[SubtitleCue],
+    target: Sequence[SubtitleCue],
+    calibration: SyncCalibration,
+    *,
+    reference_calibration: SyncCalibration | None = None,
+    reference_language: str | None = None,
+    target_language: str | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> SubtitleComparison:
+    """Couples de ``target`` placée par ``calibration`` face à ``reference`` (à ses temps, ou placée par
+    ``reference_calibration`` : position de la référence, mode absolu du Hybrid Studio), sans rien mesurer :
+    alignement monotone dans une bande de ±2 s autour des positions données, écarts sous ces calibrations (une autre
+    calibration donne d'autres couples). Même similarité que la mesure (texte, ou indices neutres entre langues)."""
+    guard = _Cancel(cancel)
+    reference, target = _identified(reference), _identified(target)
+    same = same_language(reference, target, reference_language, target_language)
+    ref_placed, ref_removed = _placed(reference, reference_calibration)
+    tgt_placed, tgt_removed = _placed(target, calibration)
+    method = "text" if same else "layout"
+    if not ref_placed or not tgt_placed:
+        return SubtitleComparison((), tuple(cue.cue_id for cue in ref_placed if cue.cue_id is not None),
+                                  tuple(cue.cue_id for cue in tgt_placed if cue.cue_id is not None),
+                                  ref_removed, tgt_removed, method)
+    ref_items, tgt_items = _items(ref_placed, guard), _items(tgt_placed, guard)
+    aligner = _Aligner(ref_items, tgt_items, same, guard, 1.0)
+    chain = _best_chain(aligner.edges([(0.0, ANCHORED_BAND_MS)] * len(ref_items)), len(tgt_items), guard)
+    pairs = []
+    for edge in chain:
+        ref_end = max(ref_items[position].end for position in range(edge.i0, edge.i1 + 1))
+        tgt_end = max(tgt_items[position].end for position in range(edge.j0, edge.j1 + 1))
+        pairs.append(CuePair(
+            tuple(_cue_id(ref_items[position]) for position in range(edge.i0, edge.i1 + 1)),
+            tuple(_cue_id(tgt_items[position]) for position in range(edge.j0, edge.j1 + 1)),
+            round(tgt_items[edge.j0].start - ref_items[edge.i0].start, 3), round(tgt_end - ref_end, 3),
+            round(edge.score, 4), edge.kind,
+        ))
+    matched_ref = {position for edge in chain for position in range(edge.i0, edge.i1 + 1)}
+    matched_tgt = {position for edge in chain for position in range(edge.j0, edge.j1 + 1)}
+    return SubtitleComparison(
+        pairs=tuple(pairs),
+        unmatched_reference=tuple(_cue_id(item) for position, item in enumerate(ref_items)
+                                  if position not in matched_ref),
+        unmatched_target=tuple(_cue_id(item) for position, item in enumerate(tgt_items)
+                               if position not in matched_tgt),
+        removed_reference=ref_removed,
+        removed_target=tgt_removed,
+        method=method,
+    )
+
+
 def _historic(fallback: HistoricFallback, reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue],
               chosen: _RatioResult, provenance: str, warnings: list[str], guard: _Cancel) -> SubtitleSyncMeasurement:
     """Repli : calibration de la corrélation historique, inchangée ; ses jonctions passent le contrôle de sûreté

@@ -1315,6 +1315,72 @@ muxiveo --cli sync-waveform [-h] -i FICHIER [--stream STREAM] [--start INSTANT] 
 muxiveo --cli sync-waveform -i film.mkv --stream 0:a:0 --start 1:00:00 --duration 30
 ```
 
+### `subtitle-cues`
+
+Répliques d'une piste de sous-titres texte (axe source, ms) : texte, lignes, position, forcé ; JSON.
+
+```text
+muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--ffmpeg FFMPEG] [--ffprobe FFPROBE]
+                            [--log-format {text,jsonl,events}] [--verbose]
+```
+
+| Option | Effet |
+|---|---|
+| `-i`, `--input` | Fichier de sous-titres (SRT, WebVTT, ASS) ou média qui en contient. |
+| `--stream` | Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte. |
+| `--ffmpeg` | Chemin ffmpeg override. |
+| `--ffprobe` | Chemin ffprobe override. |
+| `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |
+| `--verbose` | Journal détaillé (sortie brute des outils). |
+
+**Exemples**
+
+```bash
+muxiveo --cli subtitle-cues -i vf.srt
+muxiveo --cli subtitle-cues -i film.mkv --stream 0:s:1
+```
+
+### `sync-subtitle-compare`
+
+Comparer deux pistes de sous-titres texte réplique par réplique : mesure libre (calibration, couples, jonctions à relire) ou couples sous une calibration donnée (Synchro Studio) ; JSON.
+
+```text
+muxiveo --cli sync-subtitle-compare [-h] --ref REF --target TARGET [--stream-ref STREAM_REF]
+                                    [--stream-target STREAM_TARGET] [--calibration FICHIER]
+                                    [--reference-calibration FICHIER] [--no-detect-cuts]
+                                    [--cadence {video,candidate,off,explicit}] [--cadence-fps REF CIBLE]
+                                    [--cadence-method {auto,atempo,asetrate}]
+                                    [--reference-language REFERENCE_LANGUAGE]
+                                    [--target-language TARGET_LANGUAGE] [--ffmpeg FFMPEG] [--ffprobe FFPROBE]
+                                    [--log-format {text,jsonl,events}] [--verbose]
+```
+
+| Option | Effet |
+|---|---|
+| `--ref` | Fichier de référence. |
+| `--target` | Fichier à caler. |
+| `--stream-ref` | Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre texte de la langue de la cible, sinon le premier. |
+| `--stream-target` | Sous-titre à caler (spécificateur FFmpeg) ; omis : premier sous-titre texte. |
+| `--calibration` | Position de la cible (calibration JSON) : couples cherchés sous elle, sans mesure. |
+| `--reference-calibration` | Position de la référence (calibration JSON, mode absolu) ; avec --calibration. |
+| `--no-detect-cuts` | Mesure libre : un seul décalage, sans coupure. (défaut : `True`) |
+| `--cadence` | Mesure libre : conversion des vidéos prioritaire (video), simple candidate, refusée (off) ou imposée (explicit, avec --cadence-fps) ; défaut : réglage [sync]. — `video`, `candidate`, `off`, `explicit` |
+| `--cadence-fps` | Cadences de la conversion imposée (ex. 24000/1001 25). |
+| `--cadence-method` | Méthode audio posée sur une cadence mesurée ; défaut : réglage [sync]. — `auto`, `atempo`, `asetrate` |
+| `--reference-language` | Langue de la référence (défaut : celle de la piste). |
+| `--target-language` | Langue de la cible (défaut : celle de la piste). |
+| `--ffmpeg` | Chemin ffmpeg override. |
+| `--ffprobe` | Chemin ffprobe override. |
+| `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |
+| `--verbose` | Journal détaillé (sortie brute des outils). |
+
+**Exemples**
+
+```bash
+muxiveo --cli sync-subtitle-compare --ref uhd.mkv --target vf.mkv
+muxiveo --cli sync-subtitle-compare --ref uhd.mkv --target vf.srt --calibration calib.json
+```
+
 ## Hybrid
 
 ### `hybrid`
@@ -2680,8 +2746,10 @@ Appelables par `muxiveo --cli call OPÉRATION --request requête.json` ; schéma
 | `profile.show` | Contenu d'un profil décisionnel enregistré. | — |
 | `profile.validate` | Valider un profil décisionnel v1. | — |
 | `schema.get` | Schémas JSON publiés : contrat des jobs, profils, catalogue de l'API. | — |
+| `subtitle.cues` | Lire les répliques d'une piste de sous-titres texte (axe source, ms). | longue |
 | `sync.scan` | Analyser le calage d'une piste (audio ou sous-titres) face à une référence. | longue, écrit |
 | `sync.shift_subtitles` | Recaler un fichier de sous-titres texte (décalage ou calibration). | écrit |
+| `sync.subtitle_compare` | Comparer deux pistes de sous-titres texte : mesure libre ou couples sous des calibrations données (Synchro Studio). | longue |
 | `sync.waveform` | Forme d'onde d'une piste audio sur une plage (pics par tranche), données du Synchro Studio. | longue |
 | `system.capabilities` | Capacités de la machine : encodeurs, préréglages, Vulkan, NVOF / TensorRT, moteur vidéo MVO. | longue, GPU |
 | `system.tools` | Commandes d'outils externes résolues par Muxiveo ; avec versions, build et provenance. | — |

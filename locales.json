@@ -12630,5 +12630,73 @@
   "Appariement insuffisant et piste trop longue pour la corrélation historique : résultat de l'appariement conservé.": {
     "fra": "Appariement insuffisant et piste trop longue pour la corrélation historique : résultat de l'appariement conservé.",
     "eng": "Insufficient matching and track too long for the historic correlation: matching result kept."
+  },
+  "Cadences de la conversion imposée (ex. 24000/1001 25).": {
+    "fra": "Cadences de la conversion imposée (ex. 24000/1001 25).",
+    "eng": "Frame rates of the imposed conversion (e.g. 24000/1001 25)."
+  },
+  "Comparer deux pistes de sous-titres texte réplique par réplique : mesure libre (calibration, couples, jonctions à relire) ou couples sous une calibration donnée (Synchro Studio) ; JSON.": {
+    "fra": "Comparer deux pistes de sous-titres texte réplique par réplique : mesure libre (calibration, couples, jonctions à relire) ou couples sous une calibration donnée (Synchro Studio) ; JSON.",
+    "eng": "Compare two text subtitle tracks cue by cue: free measurement (calibration, pairs, junctions to review) or pairs under a given calibration (Sync Studio); JSON."
+  },
+  "Fichier de référence.": {
+    "fra": "Fichier de référence.",
+    "eng": "Reference file."
+  },
+  "Fichier de sous-titres (SRT, WebVTT, ASS) ou média qui en contient.": {
+    "fra": "Fichier de sous-titres (SRT, WebVTT, ASS) ou média qui en contient.",
+    "eng": "Subtitle file (SRT, WebVTT, ASS) or media containing subtitles."
+  },
+  "Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte.": {
+    "fra": "Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte.",
+    "eng": "Stream: FFmpeg specifier (“0:s:1”); omitted: first text subtitle."
+  },
+  "Langue de la cible (défaut : celle de la piste).": {
+    "fra": "Langue de la cible (défaut : celle de la piste).",
+    "eng": "Target language (default: the track's)."
+  },
+  "Langue de la référence (défaut : celle de la piste).": {
+    "fra": "Langue de la référence (défaut : celle de la piste).",
+    "eng": "Reference language (default: the track's)."
+  },
+  "Mesure libre : conversion des vidéos prioritaire (video), simple candidate, refusée (off) ou imposée (explicit, avec --cadence-fps) ; défaut : réglage [sync].": {
+    "fra": "Mesure libre : conversion des vidéos prioritaire (video), simple candidate, refusée (off) ou imposée (explicit, avec --cadence-fps) ; défaut : réglage [sync].",
+    "eng": "Free measurement: video conversion preferred (video), plain candidate, refused (off) or imposed (explicit, with --cadence-fps); default: [sync] setting."
+  },
+  "Mesure libre : un seul décalage, sans coupure.": {
+    "fra": "Mesure libre : un seul décalage, sans coupure.",
+    "eng": "Free measurement: a single offset, no cuts."
+  },
+  "Méthode audio posée sur une cadence mesurée ; défaut : réglage [sync].": {
+    "fra": "Méthode audio posée sur une cadence mesurée ; défaut : réglage [sync].",
+    "eng": "Audio method set on a measured frame-rate conversion; default: [sync] setting."
+  },
+  "Position de la cible (calibration JSON) : couples cherchés sous elle, sans mesure.": {
+    "fra": "Position de la cible (calibration JSON) : couples cherchés sous elle, sans mesure.",
+    "eng": "Target position (calibration JSON): pairs searched under it, without measuring."
+  },
+  "Position de la référence (calibration JSON, mode absolu) ; avec --calibration.": {
+    "fra": "Position de la référence (calibration JSON, mode absolu) ; avec --calibration.",
+    "eng": "Reference position (calibration JSON, absolute mode); with --calibration."
+  },
+  "Répliques d'une piste de sous-titres texte (axe source, ms) : texte, lignes, position, forcé ; JSON.": {
+    "fra": "Répliques d'une piste de sous-titres texte (axe source, ms) : texte, lignes, position, forcé ; JSON.",
+    "eng": "Cues of a text subtitle track (source axis, ms): text, lines, position, forced; JSON."
+  },
+  "Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre texte de la langue de la cible, sinon le premier.": {
+    "fra": "Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre texte de la langue de la cible, sinon le premier.",
+    "eng": "Reference subtitle (FFmpeg specifier); omitted: text subtitle in the target's language, otherwise the first one."
+  },
+  "Sous-titre à caler (spécificateur FFmpeg) ; omis : premier sous-titre texte.": {
+    "fra": "Sous-titre à caler (spécificateur FFmpeg) ; omis : premier sous-titre texte.",
+    "eng": "Subtitle to align (FFmpeg specifier); omitted: first text subtitle."
+  },
+  "Répliques d'une piste de sous-titres texte (JSON).": {
+    "fra": "Répliques d'une piste de sous-titres texte (JSON).",
+    "eng": "Cues of a text subtitle track (JSON)."
+  },
+  "Comparer deux pistes de sous-titres texte (mesure libre ou sous une calibration).": {
+    "fra": "Comparer deux pistes de sous-titres texte (mesure libre ou sous une calibration).",
+    "eng": "Compare two text subtitle tracks (free measurement or under a calibration)."
   }
 }

@@ -1,0 +1,216 @@
+"""Opérations ``subtitle.cues`` et ``sync.subtitle_compare`` (lot A5) : contrat publié vérifié sur les sorties réelles,
+mesure libre et couples sous calibration égaux aux fonctions communes, CLI = service."""
+
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import core.subtitles.cues as cues_mod
+from core.service.errors import ApiError, ErrorCode
+from core.subtitles.cues import read_subtitle_cues
+from core.subtitles.match import compare_under_calibration
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+from tests._json_schema import result_errors
+
+_WORDS = ("maison", "rivière", "lumière", "silence", "voyage", "matin", "orage", "chemin", "fenêtre", "secret",
+          "jardin", "musique", "horizon", "promesse", "colline", "souvenir", "tempête", "village", "étoile", "miroir")
+
+
+def _film(count: int = 80, seed: int = 3) -> list[tuple[float, float, str]]:
+    rng = random.Random(seed)
+    seen: set[str] = set()
+    start, cues = 5_000.0, []
+    while len(cues) < count:
+        text = " ".join(rng.sample(_WORDS, 4)).capitalize() + f" {rng.randint(10, 999)}."
+        if text in seen:
+            continue
+        seen.add(text)
+        cues.append((start, start + 1_800 + rng.randint(0, 600), text))
+        start += 3_500 + rng.randint(0, 2_000)
+    return cues
+
+
+def _stamp(ms: float) -> str:
+    ms = int(round(ms))
+    return f"{ms // 3_600_000:02d}:{ms // 60_000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
+def _srt(path: Path, cues) -> Path:
+    path.write_text("".join(f"{i}\n{_stamp(a)} --> {_stamp(b)}\n{text}\n\n" for i, (a, b, text) in enumerate(cues, 1)),
+                    encoding="utf-8")
+    return path
+
+
+def _shifted(cues, shift_ms: float):
+    return [(a + shift_ms, b + shift_ms, text) for a, b, text in cues]
+
+
+def _call(operation: str, request: dict):
+    from core.service import ExecutionContext, ListSink
+    from core.service.catalog import CATALOG
+    from core.service.operations import call
+
+    sink = ListSink()
+    config = SimpleNamespace(tool_ffprobe="ffprobe", tool_ffmpeg="ffmpeg", tool_mediainfo="mediainfo",
+                             sync_cadence_auto_apply=True, sync_cadence_audio_method="auto")
+    return call(CATALOG, operation, request, ExecutionContext.create(config, sink)), sink
+
+
+def _cli(argv: list[str], capsys) -> dict:
+    from cli.logging import Logger
+    from cli.parser import build_parser
+    from core.config import AppConfig
+
+    args = build_parser().parse_args(argv)
+    assert args.func(args, AppConfig(), Logger(fmt="text")) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.fixture
+def pair(tmp_path):
+    """Référence et cible SRT : cible en retard de 1,5 s."""
+    film = _film()
+    return _srt(tmp_path / "ref.srt", film), _srt(tmp_path / "tgt.srt", _shifted(film, 1_500))
+
+
+# ── subtitle.cues ───────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_subtitle_cues_lists_the_cues_with_rank_lines_position_and_italic(tmp_path):
+    path = tmp_path / "vf.srt"
+    path.write_text("1\n00:00:01,000 --> 00:00:02,500\n{\\an8}<i>En haut\nseconde ligne</i>\n\n"
+                    "2\n00:00:03,000 --> 00:00:04,000\nEn bas\n\n", encoding="utf-8")
+    result, _sink = _call("subtitle.cues", {"input": str(path)})
+    assert result_errors("subtitle.cues", result) == []
+    data = result.to_dict()
+    assert data["reader"] == "file" and data["codec"] == "subrip"
+    first, second = data["cues"]
+    assert (first["id"], first["start_ms"], first["end_ms"]) == (0, 1000.0, 2500.0)
+    assert first["lines"] == ["En haut", "seconde ligne"] and first["position"] == "top" and first["italic"]
+    assert (second["id"], second["position"], second["italic"], second["forced"]) == (1, "bottom", False, False)
+
+
+def test_subtitle_cues_refuses_bitmaps_and_files_without_text_subtitles(monkeypatch, tmp_path):
+    payload = {"format": {"start_time": "0.000000", "format_name": "matroska,webm"},
+               "streams": [{"index": 0, "codec_type": "video", "codec_name": "hevc", "tags": {}},
+                           {"index": 1, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle",
+                            "tags": {"language": "fre"}}]}
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda *_a: payload)
+    media = tmp_path / "film.mkv"
+    media.write_bytes(b"")
+    with pytest.raises(ApiError) as caught:
+        _call("subtitle.cues", {"input": str(media)})
+    assert caught.value.code is ErrorCode.VALIDATION and "sous-titres texte" in str(caught.value)
+    with pytest.raises(ApiError) as caught:
+        _call("subtitle.cues", {"input": str(media), "stream": "0:1"})
+    assert caught.value.code is ErrorCode.VALIDATION and "bitmap" in str(caught.value).lower()
+
+
+# ── sync.subtitle_compare ───────────────────────────────────────────────────────────────────────────────────────
+
+def test_free_compare_equals_the_scanner_measurement(pair):
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+
+    ref, tgt = pair
+    result, sink = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt), "cadence": "off"})
+    assert result_errors("sync.subtitle_compare", result) == []
+    data = result.to_dict()
+    from core.subtitles.match import CadenceOptions
+
+    measurement = SubtitleSyncScanner("ffmpeg", "ffprobe").measure(ref, None, tgt, None,
+                                                                   cadence=CadenceOptions(refused=True))
+    assert data["mode"] == "free" and data["method"] == "text"
+    assert SyncCalibration.from_dict(data["calibration"]).segments == measurement.calibration.segments
+    assert round(measurement.calibration.segments[0].shift_ms) == -1500
+    assert [(p["reference"], p["target"]) for p in data["pairs"]] == [
+        ([c[1] for c in p.reference_ids], [c[1] for c in p.target_ids]) for p in measurement.pairs]
+    assert [tuple(p["reference"]) for p in data["pairs"]] == [(index,) for index in range(80)]
+    assert data["median_delta_ms"] == 0.0 and data["confidence"] > 0.9 and data["cadence_provenance"] == "none"
+    assert "removed_target" in data and data["removed_target"] == []
+    assert any(event.type.value == "progress" for event in sink.events)
+
+
+def test_pairs_change_under_another_calibration_and_equal_the_common_function(pair, tmp_path):
+    """Sous une calibration donnée, rien n'est mesuré : couples et écarts sous elle (une autre calibration en donne
+    d'autres), identiques à :func:`compare_under_calibration` sur les répliques lues."""
+    ref, tgt = pair
+    free, _sink = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt), "cadence": "off"})
+    near = SyncCalibration.linear(-500)  # cible placée 1 s trop tard : mêmes couples, écart +1000 ms
+    far = SyncCalibration.linear(-9_000)  # 7,5 s trop tôt : hors de la bande, autres couples
+    for calibration in (near, far):
+        result, _sink = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt),
+                                                        "calibration": {"value": calibration.to_dict()}})
+        assert result_errors("sync.subtitle_compare", result) == []
+        data = result.to_dict()
+        assert data["mode"] == "calibrated" and "confidence" not in data and "cadence_provenance" not in data
+        expected = compare_under_calibration(list(read_subtitle_cues(ref).cues), list(read_subtitle_cues(tgt).cues),
+                                             calibration)
+        assert [(p["reference"], p["target"], p["delta_start_ms"]) for p in data["pairs"]] == [
+            ([c[1] for c in p.reference_ids], [c[1] for c in p.target_ids], p.delta_start_ms)
+            for p in expected.pairs]
+    near_data = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt),
+                                                "calibration": {"value": near.to_dict()}})[0].to_dict()
+    far_data = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt),
+                                               "calibration": {"value": far.to_dict()}})[0].to_dict()
+    assert near_data["median_delta_ms"] == 1000.0 and len(near_data["pairs"]) == len(free.to_dict()["pairs"])
+    assert {(tuple(p["reference"]), tuple(p["target"])) for p in far_data["pairs"]} != {
+        (tuple(p["reference"]), tuple(p["target"])) for p in free.to_dict()["pairs"]}
+
+
+def test_reference_calibration_places_the_reference_and_cuts_remove_target_cues(pair):
+    ref, tgt = pair
+    # Mode absolu : référence placée à +700 ms, cible à −1500 + 700 → écarts nuls.
+    data = _call("sync.subtitle_compare", {
+        "ref": str(ref), "target": str(tgt), "calibration": {"value": SyncCalibration.linear(-800).to_dict()},
+        "reference_calibration": {"value": SyncCalibration.linear(700).to_dict()}})[0].to_dict()
+    assert data["median_delta_ms"] == 0.0 and len(data["pairs"]) == 80
+    # Coupe de la cible : saut négatif de 60 s à 200 s (source), les répliques de la plage retirée ne sont plus jouées.
+    cut = SyncCalibration((SyncSegment(0, -1500), SyncSegment(200_000, -61_500)))
+    data = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt),
+                                           "calibration": {"value": cut.to_dict()}})[0].to_dict()
+    target_cues = read_subtitle_cues(tgt).cues
+    removed = {cue.cue_id[1] for cue in target_cues if not list(cut.source_intervals(cue.start_ms, cue.end_ms))}
+    assert removed and set(data["removed_target"]) == removed
+    assert not removed & {index for p in data["pairs"] for index in p["target"]}
+
+
+@pytest.mark.parametrize("request_extra, message", [
+    ({"reference_calibration": {"value": {"segments": [{"start_ms": 0, "shift_ms": 0}]}}}, "reference_calibration"),
+    ({"calibration": {"value": SyncCalibration.linear(0).to_dict()}, "cadence": "off"}, "cadence"),
+    ({"cadence": "explicit"}, "cadence_reference_fps"),
+    ({"cadence_reference_fps": "25"}, "cadence_reference_fps"),
+])
+def test_inconsistent_requests_are_invalid(pair, request_extra, message):
+    ref, tgt = pair
+    with pytest.raises(ApiError) as caught:
+        _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt), **request_extra})
+    assert caught.value.code is ErrorCode.INVALID_REQUEST and message in str(caught.value)
+
+
+def test_explicit_cadence_is_imposed(tmp_path):
+    film = _film()
+    ref = _srt(tmp_path / "ref.srt", film)
+    tgt = _srt(tmp_path / "tgt.srt", [(a * 25 / 23.976, b * 25 / 23.976, text) for a, b, text in film])
+    data = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt), "cadence": "explicit",
+                                           "cadence_reference_fps": "25", "cadence_target_fps": "24000/1001"}
+                 )[0].to_dict()
+    assert data["cadence_provenance"] == "explicit" and abs(data["median_delta_ms"]) < 50
+
+
+# ── CLI ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_cli_outputs_equal_the_service(pair, tmp_path, capsys):
+    ref, tgt = pair
+    assert _cli(["subtitle-cues", "-i", str(ref)], capsys) == _call("subtitle.cues", {"input": str(ref)})[0].to_dict()
+    calibration = tmp_path / "calib.json"
+    calibration.write_text(json.dumps(SyncCalibration.linear(-500).to_dict()), encoding="utf-8")
+    assert _cli(["sync-subtitle-compare", "--ref", str(ref), "--target", str(tgt), "--calibration",
+                 str(calibration)], capsys) == _call(
+        "sync.subtitle_compare", {"ref": str(ref), "target": str(tgt), "calibration": {"file": str(calibration)}}
+    )[0].to_dict()
+    assert _cli(["sync-subtitle-compare", "--ref", str(ref), "--target", str(tgt), "--cadence", "off"], capsys) \
+        == _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt), "cadence": "off"})[0].to_dict()
