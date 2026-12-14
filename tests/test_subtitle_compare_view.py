@@ -268,6 +268,7 @@ def _wide(view: SubtitleCompareView, cues_ref, cues_target) -> None:
     """Fenêtre de plus de 5 min (réplique lointaine) : vue au zoom minimal, 5 min sur 1 000 px (300 ms/px)."""
     view.set_cues(cues_ref + [_cue(999, 400_000, 401_000, track="r")], cues_target + [_cue(999, 400_000, 401_000)])
     assert view.axis.visible_duration_ms == pytest.approx(MAX_VISIBLE_MS)
+    assert view.axis.visible_range()[0] == 0.0  # nouvelles répliques : vue au début
 
 
 def test_the_cue_under_the_pointer_wins_over_a_neighbour_within_the_pixel_tolerance(view):
@@ -440,3 +441,48 @@ def test_reference_can_be_projected_by_its_position_or_hidden(view):
     assert view.minimumHeight() < height and view.hit(QPointF(10, 5)).lane == "target"
     view.resize(1000, view.minimumHeight())
     view.render(QImage(1000, view.height(), QImage.Format.Format_ARGB32))
+
+
+def test_cues_outside_the_view_are_never_hit_even_within_the_tolerance(view):
+    reference, target = _film(count=300, step=3_000.0)  # fenêtre de 15 min, 5 min visibles (300 ms/px)
+    view.set_cues(reference, target)
+    view.set_pairs([_pair(i, i) for i in range(300)])
+    # Réplique 100 finie 100 ms avant la vue, 101 commençant 900 ms après son début : au bord gauche, 100 est la
+    # plus proche par ses bords (400 ms contre 600 ms) mais invisible.
+    view.axis.set_pan_offset_ms(reference[100].end_ms + 100)
+    activated: list[object] = []
+    view.pair_activated.connect(activated.append)
+    for lane in ("reference", "target"):
+        y = view.lane_rects()[lane].center().y()
+        assert view.hit(QPointF(1, y)).cue.cue_id[1] == 101
+        assert "Réplique 101" in view.tooltip_text(QPointF(1, y))
+        QTest.mouseDClick(view, Qt.MouseButton.LeftButton, pos=QPoint(1, y))
+    assert activated == [_pair(101, 101), _pair(101, 101)]
+    # Bord droit : réplique commençant 100 ms après la vue, la précédente finie 900 ms avant sa fin.
+    start, end = view.axis.visible_range()
+    after = next(cue for cue in reference if cue.start_ms > end + 1_000)
+    view.axis.set_pan_offset_ms(after.start_ms - 100 - view.axis.visible_duration_ms)
+    for lane in ("reference", "target"):
+        found = view.hit(QPointF(view.width() - 1, view.lane_rects()[lane].center().y()))
+        assert found.cue.cue_id[1] == after.cue_id[1] - 1
+
+
+def test_right_click_in_the_density_bar_targets_the_whole_window_scale(view):
+    reference, target = _film(count=2_400, step=3_000.0)  # 2 h, 5 min visibles
+    view.set_cues(reference, target)
+    view.axis.set_pan_offset_ms(600_000)
+    menus: list[tuple] = []
+    jumps: list[float] = []
+    view.context_requested.connect(lambda *args: menus.append(args))
+    view.jumped.connect(jumps.append)
+    density = view.lane_rects()["density"]
+    point = QPoint(750, density.center().y())
+    QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, view.mapToGlobal(point)))
+    assert menus[-1][0] == pytest.approx(view.axis.window_duration_ms * 0.75) and menus[-1][2] is None
+    QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=point)
+    assert jumps == [pytest.approx(menus[-1][0])]
+    # Ailleurs : échelle de la plage visible (zoom et défilement compris).
+    point = QPoint(250, view.lane_rects()["reference"].center().y())
+    QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, view.mapToGlobal(point)))
+    start, end = view.axis.visible_range()
+    assert menus[-1][0] == pytest.approx(start + 0.25 * (end - start))

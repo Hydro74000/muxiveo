@@ -109,17 +109,19 @@ def _first_starts(pieces: Sequence[CuePiece]) -> dict[CueId, float]:
     return starts
 
 
-def _piece_at(pieces: Sequence[CuePiece], moment: float, tolerance: float) -> CuePiece | None:
-    """Morceau qui contient l'instant (le dernier dessiné, au-dessus, s'ils se chevauchent) ; sinon le plus proche
-    par ses bords à ``tolerance`` près."""
+def _piece_at(pieces: Sequence[CuePiece], moment: float, tolerance: float,
+              visible: tuple[float, float]) -> CuePiece | None:
+    """Morceau visible (même critère que le dessin) qui contient l'instant (le dernier dessiné, au-dessus, s'ils
+    se chevauchent) ; sinon le plus proche par ses bords à ``tolerance`` près, jamais un morceau hors de la vue."""
+    shown = [piece for piece in pieces if piece.out_end_ms >= visible[0] and piece.out_start_ms <= visible[1]]
     best: CuePiece | None = None
-    for piece in pieces:
+    for piece in shown:
         if piece.out_start_ms <= moment <= piece.out_end_ms:
             best = piece
     if best is not None:
         return best
     nearest: tuple[float, CuePiece] | None = None
-    for piece in pieces:
+    for piece in shown:
         distance = piece.out_start_ms - moment if moment < piece.out_start_ms else moment - piece.out_end_ms
         if distance <= tolerance and (nearest is None or distance < nearest[0]):
             nearest = (distance, piece)
@@ -318,6 +320,9 @@ class SubtitleCompareView(QWidget):
         if grow_only and duration <= self.axis.window_duration_ms:
             return
         self.axis.set_window(0.0, duration)
+        if not grow_only:
+            # Nouvelles répliques : vue au début de la fenêtre (le zoom borné ne recentre pas au milieu du film).
+            self.axis.set_pan_offset_ms(0.0)
 
     # ── Lecture de l'état (tests, studio) ──────────────────────────────────────────────────────────────────────
     def target_pieces(self) -> tuple[CuePiece, ...]:
@@ -425,7 +430,8 @@ class SubtitleCompareView(QWidget):
         moment = self.axis.time_at_x(x)
         if lane in ("reference", "target"):
             reference = lane == "reference"
-            piece = _piece_at(self._reference_pieces if reference else self._pieces, moment, tolerance)
+            piece = _piece_at(self._reference_pieces if reference else self._pieces, moment, tolerance,
+                              self.axis.visible_range())
             if piece is None:
                 return CompareHit(lane)
             cue = (self._reference_by_id if reference else self._target_by_id).get(piece.cue_id)
@@ -488,7 +494,7 @@ class SubtitleCompareView(QWidget):
         pos = event.position()
         rects = self.lane_rects()
         if rects["density"].contains(pos.toPoint()):
-            self._jump_to(self.axis.start_time_ms + pos.x() / max(1, self.width()) * self.axis.window_duration_ms)
+            self._jump_to(self.time_at(pos))
             event.accept()
             return
         self._press_pos, self._dragging = QPointF(pos), False
@@ -560,8 +566,14 @@ class SubtitleCompareView(QWidget):
         event.accept()
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
-        self.context_requested.emit(self.axis.time_at_x(event.pos().x()), event.globalPos(), self.hit(event.pos()).pair)
+        self.context_requested.emit(self.time_at(event.pos()), event.globalPos(), self.hit(event.pos()).pair)
         event.accept()
+
+    def time_at(self, pos: QPointF | QPoint) -> float:
+        """Instant (ms) visé à ``pos`` : barre de densité = toute la fenêtre, ailleurs = plage visible."""
+        if self.lane_rects()["density"].contains(QPoint(int(pos.x()), int(pos.y()))):
+            return self.axis.start_time_ms + pos.x() / max(1, self.width()) * self.axis.window_duration_ms
+        return self.axis.time_at_x(pos.x())
 
     def _jump_to(self, moment_ms: float) -> None:
         """Instant centré dans la vue (clic dans la barre de densité)."""
