@@ -1,7 +1,6 @@
 """Widget de visualisation et de superposition d'enveloppes audio haute précision avec zoom et défilement."""
 from __future__ import annotations
 
-import math
 from types import ModuleType
 from typing import Any
 
@@ -18,53 +17,13 @@ from PySide6.QtWidgets import QWidget
 
 from core.i18n import translate_text
 from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
-
-# Distance (px) sous laquelle un bord de section ou une jonction est « attrapé » à la souris.
-_GRAB_PX = 6
-
+from ui.widgets.timeline_axis import TimelineAxis, format_time_tick
 
 def _alpha(color: str, alpha: int) -> QColor:
     """Couleur du thème avec transparence."""
     qcolor = QColor(color)
     qcolor.setAlpha(alpha)
     return qcolor
-
-
-def _format_time_tick(ms: float, is_subsecond: bool) -> str:
-    total_sec = max(0.0, ms / 1000.0)
-    hours = int(total_sec // 3600)
-    minutes = int((total_sec % 3600) // 60)
-    seconds = int(total_sec % 60)
-    millis = int(round(ms % 1000))
-    if is_subsecond:
-        if hours > 0:
-            return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
-        return f"{minutes:02d}:{seconds:02d}.{millis:03d}"
-    else:
-        if hours > 0:
-            return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-        if minutes > 0:
-            return f"{minutes:02d}:{seconds:02d}"
-        return f"{seconds}s"
-
-
-def _choose_time_step(dur_ms: float) -> tuple[float, bool]:
-    if dur_ms >= 10000:
-        return 2000.0, False
-    elif dur_ms >= 4000:
-        return 1000.0, False
-    elif dur_ms >= 1500:
-        return 500.0, True
-    elif dur_ms >= 600:
-        return 200.0, True
-    elif dur_ms >= 200:
-        return 50.0, True
-    elif dur_ms >= 60:
-        return 20.0, True
-    elif dur_ms >= 20:
-        return 5.0, True
-    else:
-        return 1.0, True
 
 
 class WaveformView(QWidget):
@@ -99,8 +58,6 @@ class WaveformView(QWidget):
             self._ref_samples = []
             self._tgt_samples = []
         self.sample_rate: int = 16000
-        self.start_time_ms: float = 0.0
-        self.window_duration_ms: float = 20000.0
         self.cut_time_ms: float | None = None
         self.shift_ms: float = 0.0
 
@@ -110,29 +67,20 @@ class WaveformView(QWidget):
         # Données de sous-titres (start_ms, end_ms, text)
         self._ref_cues: list[tuple[float, float, str]] = []
         self._tgt_cues: list[tuple[float, float, str]] = []
-        self._playhead_ms: float | None = None
 
-        # État de zoom et de navigation
-        self.zoom_factor: float = 1.0
-        self.pan_offset_ms: float = 0.0
+        # Axe partagé : fenêtre, zoom, défilement, section éditée, jonctions, tête de lecture (signaux relayés).
+        self.axis = TimelineAxis(self)
+        self.axis.zoom_changed.connect(self.zoom_changed)
+        self.axis.pan_changed.connect(self.pan_changed)
+        self.axis.section_changed.connect(self.section_changed)
 
-        # État de glissement
-        self._is_dragging: bool = False
-        self._drag_start_x: float = 0.0
-        self._drag_start_pan: float = 0.0
-
-        # Calibration multi-segments : morceaux (début, fin, décalage) sur l'axe de sortie,
-        # jonctions (instant de sortie, index du segment). Vide : décalage unique `shift_ms`.
+        # Calibration multi-segments : morceaux (début, fin, décalage) sur l'axe de sortie ; jonctions sur l'axe.
+        # Vide : décalage unique `shift_ms`.
         self._pieces: tuple[tuple[float, float, float], ...] = ()
-        self._junctions: tuple[tuple[float, int], ...] = ()
         self.stretch_ratio: float = 1.0
         # Extraits de la cible (instant cible d'origine en ms, échantillons) : un par plage
         # de la piste cible nécessaire à la fenêtre (coupes, silences et cadence compris).
         self._tgt_chunks: list[tuple[float, Any]] = []
-        # Section en cours d'édition (axe de sortie) et nature : "cut" (coupe) ou "silence".
-        self.section: tuple[float, float] | None = None
-        self.section_kind: str = "cut"
-        self._drag_edge: int | None = None
 
         self.loading_text: str = ""
         self.setMouseTracking(True)
@@ -144,9 +92,42 @@ class WaveformView(QWidget):
             }}
         """)
 
+    # ── Axe (état porté par TimelineAxis) ──────────────────────────────────────────────────────────────────
     @property
     def visible_duration_ms(self) -> float:
-        return self.window_duration_ms / max(1.0, self.zoom_factor)
+        return self.axis.visible_duration_ms
+
+    @property
+    def start_time_ms(self) -> float:
+        return self.axis.start_time_ms
+
+    @property
+    def window_duration_ms(self) -> float:
+        return self.axis.window_duration_ms
+
+    @property
+    def zoom_factor(self) -> float:
+        return self.axis.zoom_factor
+
+    @property
+    def pan_offset_ms(self) -> float:
+        return self.axis.pan_offset_ms
+
+    @property
+    def section(self) -> tuple[float, float] | None:
+        return self.axis.section
+
+    @property
+    def section_kind(self) -> str:
+        return self.axis.section_kind
+
+    @property
+    def _junctions(self) -> tuple[tuple[float, int], ...]:
+        return self.axis.junctions
+
+    @property
+    def _playhead_ms(self) -> float | None:
+        return self.axis.playhead_ms
 
     def set_loading(self, text: str) -> None:
         self.loading_text = text
@@ -195,7 +176,7 @@ class WaveformView(QWidget):
             self._ref_samples = list(ref_samples) if ref_samples is not None else []
             self._tgt_samples = list(tgt_samples) if tgt_samples is not None else []
         self.sample_rate = max(1, sample_rate)
-        self.start_time_ms = float(start_time_ms)
+        start_ms = float(start_time_ms)
         self.cut_time_ms = float(cut_time_ms) if cut_time_ms is not None else None
         if target_chunks is not None and np is not None:
             self._tgt_chunks = [
@@ -204,18 +185,16 @@ class WaveformView(QWidget):
                 if samples is not None and len(samples) > 0
             ]
         else:
-            self._tgt_chunks = [(self.start_time_ms, self._tgt_samples)] if len(self._tgt_samples) > 0 else []
+            self._tgt_chunks = [(start_ms, self._tgt_samples)] if len(self._tgt_samples) > 0 else []
 
         max_len = max(len(self._ref_samples), len(self._tgt_samples))
         if window_duration_ms is not None and window_duration_ms > 0:
-            self.window_duration_ms = float(window_duration_ms)
+            duration_ms = float(window_duration_ms)
         elif max_len > 0:
-            self.window_duration_ms = float(max_len / self.sample_rate * 1000.0)
+            duration_ms = float(max_len / self.sample_rate * 1000.0)
         else:
-            self.window_duration_ms = 20000.0
-
-        # Normaliser le pan dans les nouvelles limites
-        self.set_pan_offset_ms(self.pan_offset_ms)
+            duration_ms = 20000.0
+        self.axis.set_window(start_ms, duration_ms)
         self.loading_text = ""
         self.update()
 
@@ -231,49 +210,32 @@ class WaveformView(QWidget):
     ) -> None:
         """Dessine la cible morceau par morceau : coupes et silences de la calibration visibles."""
         self._pieces = tuple((float(a), float(b), float(shift)) for a, b, shift in pieces)
-        self._junctions = tuple((float(t), int(index)) for t, index in junctions)
         self.stretch_ratio = float(stretch_ratio) if stretch_ratio > 0 else 1.0
-        self.update()
+        self.axis.set_junctions(junctions)
 
     def set_section(self, start_ms: float | None, end_ms: float | None = None) -> None:
-        if start_ms is None or end_ms is None:
-            self.section = None
-        else:
-            start, end = sorted((float(start_ms), float(end_ms)))
-            self.section = (start, end)
-        self.update()
+        self.axis.set_section(start_ms, end_ms)
 
     def set_section_kind(self, kind: str) -> None:
-        self.section_kind = "silence" if kind == "silence" else "cut"
-        self.update()
+        self.axis.set_section_kind(kind)
 
     def time_at_x(self, x: float) -> float:
         """Instant de l'axe de sortie (ms) sous l'abscisse `x`."""
-        return self.start_time_ms + self.pan_offset_ms + x / max(1, self.width()) * self.visible_duration_ms
+        return self.axis.time_at_x(x)
 
     def x_at_time(self, time_ms: float) -> float:
-        return (time_ms - self.start_time_ms - self.pan_offset_ms) / self.visible_duration_ms * self.width()
+        return self.axis.x_at_time(time_ms)
 
     def junction_near(self, x: float) -> int | None:
         """Index du segment dont la jonction est sous l'abscisse `x`, sinon None."""
-        near = [(abs(self.x_at_time(t) - x), index) for t, index in self._junctions]
-        near = [item for item in near if item[0] <= _scale(_GRAB_PX)]
-        return min(near)[1] if near else None
-
-    def _section_edge_near(self, x: float) -> int | None:
-        if self.section is None:
-            return None
-        distances = [abs(self.x_at_time(edge) - x) for edge in self.section]
-        best = min(range(2), key=lambda i: distances[i])
-        return best if distances[best] <= _scale(_GRAB_PX) else None
+        return self.axis.junction_near(x)
 
     def contextMenuEvent(self, event) -> None:
         self.context_requested.emit(self.time_at_x(event.pos().x()), event.globalPos())
         event.accept()
 
     def set_playhead_pos_ms(self, pos_ms: float | None) -> None:
-        self._playhead_ms = float(pos_ms) if pos_ms is not None else None
-        self.update()
+        self.axis.set_playhead(pos_ms)
 
     def set_subtitle_cues(
         self,
@@ -309,118 +271,38 @@ class WaveformView(QWidget):
         return self.display_mode
 
     def set_zoom(self, zoom_factor: float, center_ratio: float = 0.5) -> None:
-        new_zoom = max(1.0, min(400.0, float(zoom_factor)))
-        if abs(new_zoom - self.zoom_factor) < 1e-4:
-            return
-
-        old_visible_ms = self.visible_duration_ms
-        new_visible_ms = self.window_duration_ms / new_zoom
-
-        # Ancrer le point sous center_ratio
-        t_fixed = self.pan_offset_ms + center_ratio * old_visible_ms
-        new_pan = t_fixed - center_ratio * new_visible_ms
-        max_pan = max(0.0, self.window_duration_ms - new_visible_ms)
-        self.pan_offset_ms = max(0.0, min(max_pan, new_pan))
-        self.zoom_factor = new_zoom
-
-        self.zoom_changed.emit(self.zoom_factor, self.pan_offset_ms)
-        self.pan_changed.emit(self.pan_offset_ms, self.visible_duration_ms, self.window_duration_ms)
-        self.update()
+        self.axis.set_zoom(zoom_factor, center_ratio)
 
     def zoom_in(self, center_ratio: float = 0.5) -> None:
-        self.set_zoom(self.zoom_factor * 1.5, center_ratio)
+        self.axis.zoom_in(center_ratio)
 
     def zoom_out(self, center_ratio: float = 0.5) -> None:
-        self.set_zoom(self.zoom_factor / 1.5, center_ratio)
+        self.axis.zoom_out(center_ratio)
 
     def reset_zoom(self) -> None:
-        self.set_zoom(1.0, 0.5)
-        self.set_pan_offset_ms(0.0)
+        self.axis.reset_zoom()
 
     def set_pan_offset_ms(self, offset_ms: float) -> None:
-        max_pan = max(0.0, self.window_duration_ms - self.visible_duration_ms)
-        new_pan = max(0.0, min(max_pan, float(offset_ms)))
-        if abs(new_pan - self.pan_offset_ms) > 1e-3:
-            self.pan_offset_ms = new_pan
-            self.pan_changed.emit(self.pan_offset_ms, self.visible_duration_ms, self.window_duration_ms)
-            self.update()
+        self.axis.set_pan_offset_ms(offset_ms)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        mods = event.modifiers()
-        is_zoom = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
-        angle_y = event.angleDelta().y()
-        angle_x = event.angleDelta().x()
-
-        if is_zoom:
-            if angle_y != 0:
-                pos_x = event.position().x()
-                ratio = max(0.0, min(1.0, pos_x / max(1, self.width())))
-                factor = 1.25 if angle_y > 0 else (1.0 / 1.25)
-                self.set_zoom(self.zoom_factor * factor, center_ratio=ratio)
-                event.accept()
-                return
-        else:
-            # Défilement horizontal
-            delta = angle_x if angle_x != 0 else -angle_y
-            if delta != 0 and self.zoom_factor > 1.0:
-                dt_ms = (delta / 120.0) * (self.visible_duration_ms * 0.12)
-                self.set_pan_offset_ms(self.pan_offset_ms + dt_ms)
-                event.accept()
-                return
-
-        super().wheelEvent(event)
+        if not self.axis.wheel(event):
+            super().wheelEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            edge = self._section_edge_near(event.position().x())
-            if edge is not None:
-                self._drag_edge = edge
-                event.accept()
-                return
-            self._drag_start_x = event.position().x()
-            self._drag_start_pan = self.pan_offset_ms
-            self._is_dragging = True
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        if self.axis.press(event.button(), event.position()):
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if self._drag_edge is not None and self.section is not None:
-            bounds = list(self.section)
-            bounds[self._drag_edge] = self.time_at_x(event.position().x())
-            start, end = bounds
-            if end - start < 1.0:
-                # Bords croisés : l'autre bord prend le relais.
-                self._drag_edge = 1 - self._drag_edge
-                start, end = sorted(bounds)
-            self.section = (start, max(end, start + 1.0))
-            self.section_changed.emit(*self.section)
-            self.update()
-            event.accept()
-            return
-        if not self._is_dragging:
-            near_edge = self._section_edge_near(event.position().x()) is not None
-            if near_edge:
-                self.setCursor(Qt.CursorShape.SizeHorCursor)
-            else:
-                self.setCursor(Qt.CursorShape.OpenHandCursor if self.zoom_factor > 1.0 else Qt.CursorShape.ArrowCursor)
-        if self._is_dragging:
-            dx = event.position().x() - self._drag_start_x
-            dt_ms = -dx * (self.visible_duration_ms / max(1, self.width()))
-            self.set_pan_offset_ms(self._drag_start_pan + dt_ms)
+        if self.axis.move(event.position()):
             event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._drag_edge is not None:
-            self._drag_edge = None
-            event.accept()
-            return
-        if event.button() == Qt.MouseButton.LeftButton and self._is_dragging:
-            self._is_dragging = False
-            self.setCursor(Qt.CursorShape.OpenHandCursor if self.zoom_factor > 1.0 else Qt.CursorShape.ArrowCursor)
+        if self.axis.release(event.button()):
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -609,66 +491,12 @@ class WaveformView(QWidget):
             painter.drawLine(0, y_tgt_center, w, y_tgt_center)
 
         # Calcul de la plage temporelle visible
-        t_start_ms = self.start_time_ms + self.pan_offset_ms
-        t_end_ms = t_start_ms + self.visible_duration_ms
+        t_start_ms, t_end_ms = self.axis.visible_range()
 
-        # Grille verticale et axe temporel
-        step_ms, is_subsec = _choose_time_step(self.visible_duration_ms)
-        pen_grid = QPen(QColor(_C.BORDER))
-        pen_grid.setStyle(Qt.PenStyle.DotLine)
-
-        font_tick = QFont()
-        font_tick.setPixelSize(_font_px(9))
-        font_tick.setBold(True)
-        painter.setFont(font_tick)
-
-        first_tick = math.floor(t_start_ms / step_ms) * step_ms
-        cur_tick = first_tick
-        while cur_tick <= t_end_ms + step_ms:
-            x = int((cur_tick - t_start_ms) / self.visible_duration_ms * w)
-            if 0 <= x <= w:
-                painter.setPen(pen_grid)
-                painter.drawLine(x, 0, x, h - _scale(16))
-
-                # Graduations et libellé
-                painter.setPen(QColor(_C.BORDER_LT))
-                painter.drawLine(x, h - _scale(14), x, h)
-                painter.setPen(QColor(_C.TEXT_DIM))
-                label = _format_time_tick(cur_tick, is_subsec)
-                painter.drawText(x + _scale(3), h - _scale(3), label)
-            cur_tick += step_ms
-
-        # Section éditée : coupe (rouge) ou silence inséré (vert), bords à glisser.
-        if self.section is not None:
-            x1 = int(self.x_at_time(self.section[0]))
-            x2 = int(self.x_at_time(self.section[1]))
-            if x2 >= 0 and x1 <= w:
-                is_silence = self.section_kind == "silence"
-                base = QColor(_C.OK if is_silence else _C.ERROR)
-                fill = QColor(base)
-                fill.setAlpha(55)
-                painter.fillRect(QRect(x1, 0, max(1, x2 - x1), h - _scale(16)), fill)
-                painter.setPen(QPen(base, _scale(2.0)))
-                for x_edge in (x1, x2):
-                    painter.drawLine(x_edge, 0, x_edge, h - _scale(16))
-
-        # Jonctions de la calibration (positions de sortie).
-        if self._junctions:
-            pen_junction = QPen(QColor(_C.SYNC_CUT))
-            pen_junction.setStyle(Qt.PenStyle.DashDotLine)
-            pen_junction.setWidthF(_scale(1.8))
-            font_cut = QFont()
-            font_cut.setPixelSize(_font_px(9))
-            font_cut.setBold(True)
-            painter.setFont(font_cut)
-            for t_junction, index in self._junctions:
-                if not t_start_ms <= t_junction <= t_end_ms:
-                    continue
-                x_cut = int(self.x_at_time(t_junction))
-                painter.setPen(pen_junction)
-                painter.drawLine(x_cut, 0, x_cut, h)
-                painter.setPen(QColor(_C.SYNC_CUT))
-                painter.drawText(x_cut + _scale(4), _scale(16), f"✂ {index + 1} ({_format_time_tick(t_junction, True)})")
+        # Grille, section éditée et jonctions de la calibration (axe partagé).
+        self.axis.paint_grid(painter, w, h)
+        self.axis.paint_section(painter, w, h)
+        self.axis.paint_junctions(painter, h)
 
         # Marqueur vertical de coupure (si présent dans la plage visible)
         if not self._junctions and self.cut_time_ms is not None and t_start_ms <= self.cut_time_ms <= t_end_ms:
@@ -680,7 +508,7 @@ class WaveformView(QWidget):
             painter.drawLine(x_cut, 0, x_cut, h)
 
             # Badge de coupure
-            cut_lbl = f"✂ Coupure ({_format_time_tick(self.cut_time_ms, True)})"
+            cut_lbl = f"✂ Coupure ({format_time_tick(self.cut_time_ms, True)})"
             painter.setPen(QColor(_C.SYNC_CUT))
             font_cut = QFont()
             font_cut.setPixelSize(_font_px(9))
@@ -824,20 +652,7 @@ class WaveformView(QWidget):
             self._draw_section_label(painter, w, h, is_overlay)
 
         # ── Curseur de tête de lecture (Playhead) ─────────────────────────
-        if self._playhead_ms is not None:
-            x_play = int((self._playhead_ms - t_start_ms) / self.visible_duration_ms * w)
-            if 0 <= x_play <= w:
-                painter.setPen(QPen(QColor(255, 220, 50, 240), _scale(1.5)))
-                painter.drawLine(x_play, 0, x_play, h)
-                path = QPainterPath()
-                head_w = _scale(5)
-                head_h = _scale(6)
-                path.moveTo(x_play - head_w, 0)
-                path.lineTo(x_play + head_w, 0)
-                path.lineTo(x_play, head_h)
-                path.closeSubpath()
-                painter.setBrush(QBrush(QColor(255, 220, 50, 240)))
-                painter.drawPath(path)
+        self.axis.paint_playhead(painter, w, h)
 
         # Légendes d'en-tête
         font_lbl = QFont()
