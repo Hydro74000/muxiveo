@@ -2477,6 +2477,21 @@ def test_studio_keeps_the_junction_message_after_the_jump_and_with_a_measurement
 # ── Relecture n° 31 ─────────────────────────────────────────────────────────────────────────────────────────────
 
 
+def _mirror_follow_order(panel, offsets: dict[str, int | None], moved_tracks: set[str]) -> list[str]:
+    """Ordre du suivi d'un changement de miroir (décalages d'origine : 1 pour chaque source)."""
+    from dataclasses import replace
+
+    from core.workflows.sync_panel_state import SyncMachine
+
+    order: list[str] = []
+    machine = SyncMachine(replace(panel._capture_sync_state(), followed_mirrors={"A": 1, "B": 1, "C": 1}))
+    machine.mirror_offsets = lambda: offsets
+    machine.follow_track_links = lambda **_k: order.append("pistes") or moved_tracks
+    machine.propagate_sync = lambda changed, *_a, **_k: order.extend(sorted(filter(None, changed))) or False
+    machine.follow_mirror_changes()
+    return order
+
+
 def test_mirror_changes_are_followed_references_first(mirror):
     """Chaîne C → A → B : sources au miroir changé recalculées des références vers les dépendantes (B n'est
     recalculée qu'une fois, sur l'état final)."""
@@ -2485,12 +2500,7 @@ def test_mirror_changes_are_followed_references_first(mirror):
 
     panel._sync_links["A"] = SyncLink("C", "c", SyncCalibration.linear(0), "audio")
     panel._sync_links["B"] = SyncLink("A", "a", SyncCalibration.linear(0), "subtitle")
-    order: list[str] = []
-    panel._propagate_sync = lambda changed, *_a, **_k: order.extend(sorted(changed)) or False
-    panel._mirror_snapshot = {"A": 1, "B": 1, "C": 1}
-    panel._mirror_offsets = lambda: {"A": None, "B": None, "C": None}
-    panel._follow_mirror_changes()
-    assert order == ["C", "A", "B"]
+    assert _mirror_follow_order(panel, {"A": None, "B": None, "C": None}, set()) == ["C", "A", "B"]
 
 
 def test_review_preview_of_an_own_audio_directly_referenced_sees_the_loop(mirror):
@@ -2552,13 +2562,7 @@ def test_mirror_follow_settles_track_links_before_source_links(mirror):
     panel._sync_links["A"] = SyncLink("C", c_srt.entry_id, SyncCalibration.linear(0), "subtitle")
     panel._sync_links["B"] = SyncLink("A", "a", SyncCalibration.linear(0), "subtitle")
     panel._track_sync_links[c_srt.entry_id] = SyncLink("C", tracks["C"][0].entry_id, SyncCalibration.linear(0))
-    order: list[str] = []
-    panel._follow_track_links = lambda **_k: order.append("pistes") or {c_srt.entry_id}
-    panel._propagate_sync = lambda changed, *_a, **_k: order.extend(sorted(changed)) or False
-    panel._mirror_snapshot = {"A": 1, "B": 1, "C": 1}
-    panel._mirror_offsets = lambda: {"A": None, "B": 1, "C": 1}
-    panel._follow_mirror_changes()
-    assert order == ["pistes", "C", "A"]
+    assert _mirror_follow_order(panel, {"A": None, "B": 1, "C": 1}, {c_srt.entry_id}) == ["pistes", "C", "A"]
 
 
 def test_studio_validated_proposal_is_applied_even_unchanged(mirror, monkeypatch):
@@ -2627,7 +2631,7 @@ def test_right_click_review_passes_the_measurement_summary_to_the_studio(studio_
 # ── Relecture n° 33 ─────────────────────────────────────────────────────────────────────────────────────────────
 
 
-def test_chain_through_a_track_relinked_in_the_intermediate_source_recomputes_once(mirror):
+def test_chain_through_a_track_relinked_in_the_intermediate_source_recomputes_once(mirror, monkeypatch):
     """C → A → B, le lien de B porte sur une piste de A recalée dans son fichier : un déplacement de C recalcule B
     une seule fois, sur la position à jour de cette piste (aucun état provisoire, chapitres édités intacts)."""
     panel, tracks, _logs, _finished = mirror
@@ -2641,17 +2645,20 @@ def test_chain_through_a_track_relinked_in_the_intermediate_source_recomputes_on
     assert panel._track_calibration(_current(panel, a_srt)) == SyncCalibration.linear(300)
     panel._on_subtitle_sync_done(b_srt.entry_id, a_srt.entry_id, 50, 0.97, None)
     assert panel._source_calibration("B").segments[0].shift_ms == 350
-    applied: list[float] = []
-    original = panel._set_source_calibration
+    from core.workflows.sync_panel_state import SyncMachine
 
-    def spy(file_id, calibration, **kwargs):
+    # Écart avec la position périmée de la piste : un recalcul provisoire se verrait.
+    panel._set_source_calibration("B", SyncCalibration.linear(0))
+    panel._set_source_calibration("C", SyncCalibration.linear(1_000))
+    applied: list[float] = []
+    original = SyncMachine.set_source_calibration
+
+    def spy(machine, file_id, calibration, **kwargs):
         if file_id == "B":
             applied.append(calibration.segments[0].shift_ms)
-        return original(file_id, calibration, **kwargs)
+        return original(machine, file_id, calibration, **kwargs)
 
-    panel._set_source_calibration = spy
-    original("B", SyncCalibration.linear(0))  # écart avec la position périmée de la piste : un recalcul se verrait
-    original("C", SyncCalibration.linear(1_000))
+    monkeypatch.setattr(SyncMachine, "set_source_calibration", spy)
     panel._propagate_sync({"C"})
     assert applied == [1_350]
 

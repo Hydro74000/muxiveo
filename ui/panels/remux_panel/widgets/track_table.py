@@ -31,7 +31,8 @@ from core.workflows.common.sync_rewrite import (
     ui_sync_rewrite_preview_for_track,
 )
 from core.workflows.remux_models import TrackEntry
-from core.workflows.sync_calibration import SyncCalibration, effective_calibration, format_calibration_summary
+from core.workflows.sync_calibration import SyncCalibration, format_calibration_summary
+from core.workflows.sync_panel_state import track_sync_active
 from ui.panels.remux_panel.models import (
     _TRACK_INFO_CUTS_COLOR,
     _TRACK_INFO_CUTS_LABEL_ROLE,
@@ -52,12 +53,6 @@ from ui.panels.remux_panel.theme import (
     _x_icon,
 )
 from ui.panels.track_edit_dialog import TrackEditDialog
-
-
-def track_sync_active(entry: TrackEntry) -> bool:
-    """Synchro appliquée à une piste : décalage de départ, ou coupures / cadence même sans décalage."""
-    return int(entry.time_shift_ms or 0) != 0 or effective_calibration(
-        entry.sync_calibration, entry.track_type) is not None
 
 
 class _TrackInfoDelegate(QStyledItemDelegate):
