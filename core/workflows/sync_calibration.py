@@ -468,6 +468,15 @@ def _combined_cadence(inner: SyncCalibration, outer: SyncCalibration):
     return cadence, method, analysis, method_auto, 1.0 if abs(residual - 1.0) < 1e-9 else residual
 
 
+def relative_cadence(position: SyncCalibration, reference: SyncCalibration) -> CadenceMismatch | None:
+    """Conversion entre la cible et l'audio d'origine de la référence d'après leurs positions de sortie : celle que
+    `compose_calibrations` a multipliée par la conversion de la référence (``None`` : aucune, même rapport)."""
+    converted = reference.active_cadence
+    if converted is None:
+        return position.active_cadence
+    return _combined_cadence(position, SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=converted.inverse()))[0]
+
+
 def _increasing(segments: list[SyncSegment]) -> tuple[SyncSegment, ...]:
     """Débuts arrondis à la microseconde, strictement croissants ; décalages égaux fusionnés."""
     result: list[SyncSegment] = []

@@ -32,7 +32,7 @@ from tests.test_hybrid_matrix import _selected_plan
 
 def _prepare(tmp_path: Path, monkeypatch, master_tracks: list[TrackEntry], donors: list[list[TrackEntry]],
              *, calibrate: bool = True, sync_mode: str = "physical", audio_calibration: Any = None,
-             subtitle_calibration: Any = None) -> Any:
+             subtitle_calibration: Any = None, options: Any = None) -> Any:
     from core.workflows.audio_sync_scan import AudioSyncScanner
     from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
     from core.workflows.sync_calibration import SyncCalibration
@@ -53,7 +53,7 @@ def _prepare(tmp_path: Path, monkeypatch, master_tracks: list[TrackEntry], donor
     monkeypatch.setattr(SubtitleSyncScanner, "measure", measured(subtitle))
     return prepare_matrix_episode(episode, HybridRecipe(sync_strategy="auto", sync_mode=sync_mode), tmp_path / "out",
                                   SimpleNamespace(tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe"),
-                                  CommonOptions(sync_mode=sync_mode), Logger(), calibrate=calibrate)
+                                  options or CommonOptions(sync_mode=sync_mode), Logger(), calibrate=calibrate)
 
 
 _VIDEO = TrackEntry(0, "video", "HEVC", "", "", "", file_id="src0")

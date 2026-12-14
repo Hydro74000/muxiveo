@@ -130,4 +130,4 @@ Opérations publiées : toutes les commandes existantes du CLI, plus l'encodage 
 | Merge DoVi / HDR10+ | exclu du plan de parité |
 | Thème, disposition, journal à l'écran, glisser-déposer | interface graphique uniquement |
 | Pré-écoute audio (Hybrid Studio, Synchro Studio) | lecture audio locale |
-| Synchro Studio : ignorer un couple de répliques (écarté du bilan, de « Réapparier » et de « Synchro sous-titres ») | choix fait à l'écran, gardé pour la session seulement |
+| Synchro Studio : ignorer un couple de répliques (écarté du bilan, de « Réapparier » et des mesures suivantes) | choix fait à l'écran, gardé pour la session seulement |

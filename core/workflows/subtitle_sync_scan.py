@@ -821,7 +821,7 @@ class SubtitleSyncScanner:
         ``accept_review`` faux → :class:`SubtitleSyncReviewRequired`. ``excluded`` : couples écartés dans le Synchro
         Studio (« Ignorer ce couple »).
         """
-        from core.subtitles.match import measure_subtitle_sync
+        from core.subtitles.match import known_pairs, measure_subtitle_sync
         from core.workflows.preparation_cache import PreparationCache
 
         _log = log or (lambda _: None)
@@ -852,6 +852,9 @@ class SubtitleSyncScanner:
         reference = reference or SubtitleTrackInfo()
         ref_track, tgt_track, warnings = self._read_pair(reference_source, reference_stream_index, reference,
                                                          target_source, target_stream_index, target, _log, cache)
+        ignored = known_pairs(excluded, ref_track.cues, tgt_track.cues)
+        if ignored:
+            _log(f"{len(ignored)} couple(s) de répliques ignoré(s) dans le Synchro Studio, écarté(s) de la mesure.")
         historic: dict[str, list[SubtitleCue]] = {}
 
         def fallback(ratio: float) -> tuple[SyncCalibration, float]:

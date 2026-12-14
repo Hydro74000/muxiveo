@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QWidget
 
 from core.i18n import translate_text
 from core.subtitles.cues import SubtitleCue
-from core.subtitles.match import CueId, CuePair, SubtitleComparison
+from core.subtitles.match import CueId, CuePair, SubtitleComparison, known_pairs
 from core.workflows.cadence import parse_framerate_fraction
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations
 from core.workflows.sync_ownership import subtitle_sync_eligible
@@ -274,9 +274,7 @@ class SubtitleStudio(QObject):
 
     def own_ignored(self) -> set[tuple[CueId, CueId]]:
         """Couples ignorés entre les deux pistes affichées."""
-        references = {cue.cue_id for cue in self.view.cues("reference")}
-        targets = {cue.cue_id for cue in self.view.cues("target")}
-        return {(reference, target) for reference, target in self.ignored if reference in references and target in targets}
+        return known_pairs(self.ignored, self.view.cues("reference"), self.view.cues("target"))
 
     def restore_ignored(self) -> None:
         self.ignored -= self.own_ignored()

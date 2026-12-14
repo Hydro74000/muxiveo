@@ -44,7 +44,9 @@ from core.workflows.audio_sync_scan import AudioSyncScanner
 from core.workflows.cadence import CadenceMismatch, active_cadence
 from core.workflows.physical_sync import audio_filter
 from core.workflows.remux_models import TrackEntry
-from core.workflows.sync_calibration import NEGLIGIBLE_SYNC_MS, SyncCalibration, SyncSegment, effective_calibration
+from core.workflows.sync_calibration import (
+    NEGLIGIBLE_SYNC_MS, SyncCalibration, SyncSegment, effective_calibration, relative_cadence,
+)
 from core.workflows.sync_ownership import is_linear
 from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
 from ui.panels.remux_panel.theme import (
@@ -360,7 +362,9 @@ class SyncStudioDialog(QDialog):
             self._initial_calibration = SyncCalibration.linear(target_entry.time_shift_ms or 0)
 
         hint = active_cadence(cadence_hint)
-        if hint is not None and apply_cadence_hint and self._initial_calibration.active_cadence is None:
+        # Proposition à relire : gardée telle que mesurée (conversion proposée décochée).
+        if (hint is not None and apply_cadence_hint and not review_ranges_ms
+                and self._initial_calibration.active_cadence is None):
             self._initial_calibration = replace(
                 self._initial_calibration, cadence_mismatch=hint,
                 cadence_audio_method=cadence_audio_method or "auto", quick_check=False,
@@ -1987,6 +1991,14 @@ class SyncStudioDialog(QDialog):
             if button is not None:
                 button.setEnabled(enabled and (name != "btn_auto_sub_sync" or self._subtitle_sync_measurable()))
 
+    def _measured_cadence(self):
+        """Conversion du brouillon entre les deux pistes telles qu'elles sont lues par une mesure. Studio en position
+        absolue : sans celle de la référence, que la position de sortie ajoute de nouveau au résultat."""
+        draft = self.current_calibration
+        if self._reference_projection is None or draft.active_cadence is None:
+            return draft.cadence_mismatch
+        return relative_cadence(draft, self._reference_projection)
+
     def _run_auto_audio_sync(self, deep: bool) -> None:
         """Synchro rapide (bascule seule vers l'analyse continue) ou approfondie, reprise dans le studio."""
         if self._closing or self._is_sub_sync_running:
@@ -2007,7 +2019,7 @@ class SyncStudioDialog(QDialog):
         reference = AudioSyncTrack(self.reference_source_path, self.reference_stream_index)
         target = AudioSyncTrack(self.target_source_path, self.analysis_stream_index)
         # Correction de cadence existante et méthode audio choisie dans le studio.
-        cadence_mismatch = self.current_calibration.cadence_mismatch
+        cadence_mismatch = self._measured_cadence()
         cadence_method = self._requested_cadence_method()
         # Conversion proposée refusée (case décochée) : aucune déduite de la dérive non plus.
         acoustic_cadence = not self.cadence_declined
@@ -2044,7 +2056,7 @@ class SyncStudioDialog(QDialog):
         self.listen_status.setText(translate_text("Synchronisation automatique des sous-titres en cours…"))
         # Conversion de cadence capturée au lancement : répliques comparées sur ses temps ; un rapport
         # changé pendant l'analyse écarte le résultat.
-        cadence = self.current_calibration.active_cadence
+        cadence = active_cadence(self._measured_cadence())
         # Marqueur propre à cet alignement (le gestionnaire du résultat sert aussi la synchro audio).
         self._sub_sync_launch = (cadence,)
         self._auto_sync_launch = self._cadence_settings()
@@ -2124,7 +2136,7 @@ class SyncStudioDialog(QDialog):
         launch = self.__dict__.pop("_sub_sync_launch", None)
         settings = self.__dict__.pop("_auto_sync_launch", None)
         warnings = self.__dict__.pop("_sub_sync_warnings", None) or []
-        current_cadence = self.current_calibration.active_cadence
+        current_cadence = active_cadence(self._measured_cadence())
         if settings is not None and settings != self._cadence_settings():
             # Conversion cochée, décochée, rapport ou méthode changés pendant l'analyse : résultat écarté.
             self.listen_status.setText(translate_text(
@@ -2138,11 +2150,13 @@ class SyncStudioDialog(QDialog):
                 and abs(cal.cadence_mismatch.time_stretch_ratio - current_cadence.time_stretch_ratio) < 1e-9:
             # Même rapport que la conversion du brouillon (imposée, ou celle des vidéos retenue) : conversion et
             # réglages audio (méthode, hauteur), inconnus de la mesure, repris du brouillon (provenance comprise).
+            # Position absolue : méthode seule, la hauteur et son analyse comptent aussi la position de la référence.
             current = self.current_calibration
             cal = replace(cal, cadence_mismatch=current_cadence, cadence_audio_method=current.cadence_audio_method,
-                          cadence_method_auto=current.cadence_method_auto,
-                          cadence_pitch_factor=current.cadence_pitch_factor,
-                          cadence_pitch_analysis=current.cadence_pitch_analysis)
+                          cadence_method_auto=current.cadence_method_auto)
+            if self._reference_projection is None:
+                cal = replace(cal, cadence_pitch_factor=current.cadence_pitch_factor,
+                              cadence_pitch_analysis=current.cadence_pitch_analysis)
 
         measured_ms = cal.segments[0].shift_ms
         # Décalage constant seul : une conversion de cadence reste à appliquer, quel que soit le départ.

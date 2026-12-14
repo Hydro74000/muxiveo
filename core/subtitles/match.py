@@ -28,7 +28,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
-from typing import Callable, Collection, Sequence
+from typing import Callable, Collection, Iterable, Sequence
 
 import numpy as np
 
@@ -341,6 +341,15 @@ def _items(cues: Sequence[SubtitleCue], cancel: _Cancel) -> list[_Item]:
             item.unique = (bisect.bisect_right(starts, item.start + UNIQUE_WINDOW_MS)
                            - bisect.bisect_left(starts, item.start - UNIQUE_WINDOW_MS)) == 1
     return items
+
+
+def known_pairs(excluded: ExcludedPairs, reference: Iterable[SubtitleCue],
+                target: Iterable[SubtitleCue]) -> set[tuple[CueId, CueId]]:
+    """Couples écartés dont les deux répliques appartiennent à ces pistes."""
+    if not excluded:
+        return set()
+    references, targets = {cue.cue_id for cue in reference}, {cue.cue_id for cue in target}
+    return {pair for pair in excluded if pair[0] in references and pair[1] in targets}
 
 
 def _excluded_positions(reference: Sequence[_Item], target: Sequence[_Item],

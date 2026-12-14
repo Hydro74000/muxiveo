@@ -2413,8 +2413,14 @@ class RemuxPanel(QWidget):
                      if track.track_type == "video" and track.enabled), None)
 
     def _output_frame_rate(self):
+        """Cadence de la vidéo retenue (fichier à plusieurs vidéos : la sienne) ; inconnue : celle de sa source."""
         output_video = self._output_video()
-        return self._source_frame_rate(output_video) if output_video is not None else None
+        if output_video is None:
+            return None
+        source = self._find_source(output_video.file_id)
+        videos = source.info.video_tracks if source is not None and source.info is not None else []
+        own = next((video.frame_rate for video in videos if video.index == int(output_video.mkv_tid)), None)
+        return own or self._source_frame_rate(output_video)
 
     def _source_cadence(self, reference: TrackEntry, target: TrackEntry):
         """Écart de cadence vidéo PAL ↔ cinéma entre les sources des deux pistes."""
@@ -2903,6 +2909,8 @@ class RemuxPanel(QWidget):
             reference_source, reference_entry)) if is_ref_sub else None)
         target_info = SubtitleTrackInfo.of(entry, element_count=self._subtitle_element_count(target_source, entry))
 
+        excluded = frozenset(self._ignored_cue_pairs)  # couples écartés dans le Synchro Studio (session)
+
         def _task() -> None:
             try:
                 from core.workflows.subtitle_sync_scan import (
@@ -2918,6 +2926,7 @@ class RemuxPanel(QWidget):
                         ref_path, ref_tid, tgt_path, target_tid,
                         reference=reference_info, target=target_info, is_ref_sub=is_ref_sub, detect_cuts=True,
                         cadence=cadence if is_ref_sub else None, accept_review=False, cache=self._cue_cache,
+                        excluded=excluded,
                         log=lambda msg: self.log_message.emit("INFO", f"Analyse sous-titres : {msg}"),
                     )
                 except SubtitleSyncReviewRequired as exc:

@@ -1677,6 +1677,7 @@ class HybridStudio(QWidget):
                 # laisser son verrou d'exécution actif.
                 raise ValueError(errors.getvalue().strip().splitlines()[-1]) from exc
         args.cancel_event = self.cancel_event
+        args.excluded_cue_pairs = frozenset(self._ignored_cue_pairs)  # écartés dans le Synchro Studio (session)
         from core.jobs.profile import snapshot_decision_profile
         args.profile_version, args.profile_snapshot = (
             snapshot_decision_profile(args.profile, self.config) if args.profile else ((), None)
@@ -2603,7 +2604,10 @@ class HybridStudio(QWidget):
             position_notice=translate_text("Référence du master recalée : studio en position absolue.")
             if absolute else "",
             reference_projection=position if absolute else None,
-            frame_duration_ms=frame_duration_ms(_extract_source_video_fps(config.sources[0])),
+            frame_duration_ms=frame_duration_ms(
+                next((item.frame_rate for item in config.sources[0].tracks
+                      if item.is_video and item.enabled and item.frame_rate), None)  # vidéo retenue du master
+                or _extract_source_video_fps(config.sources[0])),
             ignored_pairs=self._ignored_cue_pairs,
             output_positions=output_positions,
             rewrite_disabled=config.sync_mode != "physical" and not self.config.sync_rewrite_enabled,

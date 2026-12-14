@@ -262,6 +262,20 @@ def test_proposal_to_review_is_kept(studio):
     assert dialog.review_ranges_ms and dialog.result_action == "measurement"
 
 
+def test_proposal_to_review_never_receives_the_conversion_of_the_videos(studio):
+    """Vidéos de cadences différentes, conversion automatique active : la proposition reste telle que mesurée, la
+    conversion est proposée décochée (studio ouvert à la main : cochée d'office, comme avec la forme d'onde)."""
+    from core.workflows.cadence import detect_cadence_from_metadata
+
+    film, hint = _film(), detect_cadence_from_metadata("24000/1001", "25/1")
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(100_000, 40)))
+    options = {"cadence_hint": hint, "apply_cadence_hint": True}
+    review = studio(film, film, calibration, review_ranges_ms=((98_000.0, 102_000.0),), **options)
+    assert review.current_calibration is calibration and review.changes == []
+    assert not review.cadence_check.isChecked() and not review.cadence_declined
+    assert studio(film, film, calibration, **options).cadence_check.isChecked()
+
+
 def test_stale_pairing_is_dropped(studio):
     film = _film()
     dialog = studio(film, film)
@@ -460,6 +474,18 @@ def test_next_gap_walks_through_the_large_gaps(studio):
     assert seen == [10, 50, 10]
 
 
+def test_next_gap_visits_every_pair_starting_at_the_same_moment(studio):
+    film = _film()
+    film.insert(11, (film[10][0], film[10][1], "Une autre voix parle exactement au même instant, loin derrière."))
+    target = [(a + (300 if index in (10, 11) else 0), b + 300, text) for index, (a, b, text) in enumerate(film)]
+    dialog = studio(film, target)
+    seen = []
+    for _ in range(3):
+        dialog.cues.pairs_panel.next_btn.click()
+        seen.append(dialog.cues.pairs_panel.current_row().reference[0].text)
+    assert len(set(seen[:2])) == 2 and seen[2] == seen[0]
+
+
 def test_listen_starts_at_the_visible_start(studio, monkeypatch):
     film = _film()
     dialog = studio(film, film)
@@ -557,6 +583,44 @@ def test_container_studio_options(panel_env, monkeypatch):  # noqa: F811
     assert build()["rewrite_disabled"] is False
 
 
+def test_frame_rate_is_the_one_of_the_kept_video(panel_env, monkeypatch):  # noqa: F811
+    """Fichier à deux vidéos : la cadence de celle qui est retenue, pas de la première."""
+    from types import SimpleNamespace
+
+    panel, _tracks, _logs = panel_env
+    videos = [SimpleNamespace(index=0, frame_rate="25/1"), SimpleNamespace(index=4, frame_rate="50/1")]
+    monkeypatch.setattr(panel, "_find_source", lambda _file_id: SimpleNamespace(info=SimpleNamespace(video_tracks=videos)))
+    for tid, expected in ((4, "50/1"), (0, "25/1"), (9, "25/1")):
+        kept = TrackEntry(tid, "video", "HEVC", "", "", "", file_id="A")
+        monkeypatch.setattr(panel, "_output_video", lambda kept=kept: kept)
+        assert panel._output_frame_rate() == expected
+
+
+def test_container_measure_outside_the_studio_skips_the_ignored_pairs(qt_app, panel_env, tmp_path, monkeypatch):  # noqa: F811
+    """Couple ignoré dans le studio puis synchro lancée par le clic droit : écarté aussi, et journalisé."""
+    panel, tracks, logs = panel_env
+    film = _film()
+    for name in ("A", "B"):
+        panel._find_source(name).path = _srt(tmp_path / f"{name}.srt", film)
+        tracks[name][1].mkv_tid = 0
+    reference, target = tracks["A"][1], tracks["B"][1]
+    from core.subtitles.cues import read_subtitle_cues
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+
+    own = [read_subtitle_cues(panel._find_source(name).path, 0, codec="subrip").cues[7].cue_id for name in ("A", "B")]
+    panel._ignored_cue_pairs.update({(own[0], own[1]), (("autre#0", 1), ("autre#1", 1))})
+    received = []
+    real = SubtitleSyncScanner.measure
+    monkeypatch.setattr(SubtitleSyncScanner, "measure", lambda self, *args, **options: (
+        received.append(options["excluded"]), real(self, *args, **options))[1])
+    monkeypatch.setattr(panel, "_subtitle_sync_reference_choices", lambda _entry: [("A", reference)])
+    monkeypatch.setattr(panel, "_same_source_reference_choices", lambda _entry: [])
+    monkeypatch.setattr(panel._executor, "submit", lambda callback: callback())
+    panel._on_subtitle_sync_requested(target)
+    assert received == [frozenset(panel._ignored_cue_pairs)]
+    assert any("1 couple(s) de répliques ignoré(s)" in text for _level, text in logs)
+
+
 # ── Hybrid ──────────────────────────────────────────────────────────────────────────────────────────────────────
 @pytest.fixture
 def hybrid(qt_app):
@@ -621,6 +685,43 @@ def test_hybrid_master_with_a_silence(qt_app, hybrid, tmp_path):
     assert _output(config, 0) == audio
     editor.cues.refresh_positions()
     assert editor.cues.elsewhere == {}
+
+
+def test_hybrid_master_with_a_conversion_is_measured_twice_at_the_same_rate(qt_app, hybrid, tmp_path):
+    """Référence convertie (25 → 23,976), pistes brutes identiques : la conversion de la référence n'est jamais prise
+    pour celle de la cible, une seconde mesure rend la même position (jamais le rapport au carré)."""
+    from core.workflows.cadence import detect_cadence_from_metadata
+
+    film = _film()
+    converted = SyncCalibration((SyncSegment(0, 200),), cadence_audio_method="atempo",
+                                cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    editor = _hybrid_open(qt_app, hybrid, _hybrid_plan(tmp_path, film, film, master=converted))
+    ratio = converted.cadence_mismatch.time_stretch_ratio
+    for _ in range(2):
+        editor._run_auto_subtitle_sync()
+        _wait(qt_app, lambda: not editor._is_sub_sync_running and _settled(editor))
+        placed = editor.current_calibration
+        assert placed.active_cadence.time_stretch_ratio == pytest.approx(ratio, abs=1e-9)
+        assert [segment.shift_ms for segment in placed.segments] == pytest.approx([200], abs=1)
+        assert len(editor.cues.pairs) == len(film)
+
+
+def test_relative_conversion_of_two_output_positions():
+    from core.workflows.cadence import detect_cadence_from_metadata
+    from core.workflows.sync_calibration import relative_cadence
+
+    pal, film = detect_cadence_from_metadata("24000/1001", "25/1"), detect_cadence_from_metadata("24/1", "24000/1001")
+    target, reference = (SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=item) for item in (film, pal))
+    both = compose_calibrations(target, reference)
+    assert relative_cadence(both, reference).time_stretch_ratio == pytest.approx(film.time_stretch_ratio, abs=1e-12)
+    assert relative_cadence(reference, reference) is None
+    assert relative_cadence(target, SyncCalibration.linear(500)) is film
+
+
+def test_hybrid_preparation_receives_the_ignored_pairs(hybrid):
+    pair = (("master#0", 4), ("donor#0", 4))
+    hybrid._ignored_cue_pairs.add(pair)
+    assert hybrid._parse_preparation_args("/sortie").excluded_cue_pairs == frozenset({pair})
 
 
 def test_hybrid_successive_measures_on_the_designated_target(qt_app, hybrid, tmp_path):

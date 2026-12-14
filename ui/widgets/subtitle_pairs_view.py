@@ -466,8 +466,10 @@ class SubtitlePairsPanel(QWidget):
         if not gaps:
             return
         current = self.current_row()
-        following = next((row for row in gaps if current is None or row.position_ms > current.position_ms + 1e-6
-                          and row.key != current.key), gaps[0])
+        # D'après le rang de la ligne (plusieurs couples peuvent commencer au même instant).
+        ranks = {row.key: rank for rank, row in enumerate(self.model.rows)}
+        after = ranks.get(current.key, -1) if current is not None else -1
+        following = next((row for row in gaps if ranks[row.key] > after), gaps[0])
         if self.model.index_of(following.key) < 0:
             self.filter_combo.setCurrentIndex(self.filter_combo.findData(FILTER_ALL))
         position = self.model.index_of(following.key)

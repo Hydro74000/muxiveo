@@ -219,7 +219,11 @@ class SubtitleCompareView(QWidget):
 
     def set_calibration(self, calibration: SyncCalibration | None) -> None:
         """Calibration ``R`` de la cible vers l'axe du studio (``None`` : aucun décalage)."""
-        self._calibration = calibration if calibration is not None else SyncCalibration.linear(0)
+        calibration = calibration if calibration is not None else SyncCalibration.linear(0)
+        if self._press_kind == "target" and calibration != self._calibration:
+            # Synchro remplacée (mesure terminée) pendant un glisser : le geste ne vaut plus pour ses segments.
+            self._press_kind, self._dragging, self._drag_shift_ms = "stale", False, 0.0
+        self._calibration = calibration
         self._place_target()
         self.axis.set_junctions([(start, index) for start, _end, index in self._calibration.output_ranges() if index])
         self._fit_window(grow_only=True)
@@ -580,6 +584,8 @@ class SubtitleCompareView(QWidget):
         if pos == self._gesture_pos or (self._press_kind == "edge" and pos.x() == self._gesture_pos.x()):
             return True
         self._gesture_pos = QPointF(pos)
+        if self._press_kind == "stale":
+            return True
         if self._press_kind == "edge":
             self.axis.move(pos)
             return True
@@ -621,7 +627,7 @@ class SubtitleCompareView(QWidget):
             self.update()
             if abs(shift) > 1e-9:
                 self.shift_dragged.emit(round(shift, 3), self._drag_segment)
-        elif kind != "edge" and not dragged:
+        elif kind not in ("edge", "stale") and not dragged:
             pair = self.hit(self._press_pos).pair
             if pair is not None or self._selected is not None:
                 self._selected = pair

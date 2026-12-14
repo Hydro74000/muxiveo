@@ -721,3 +721,28 @@ def test_message_and_cues_placed_elsewhere_are_drawn(view):
     assert view.message == "Lecture" and image() != plain
     view.set_message("")
     assert image() == plain
+
+
+def test_drag_started_before_a_replaced_sync_is_dropped(view):
+    """Mesure terminée pendant un glisser (coupures remplacées) : le geste ne vaut plus, aucun décalage demandé."""
+    view.set_cues(*_film())
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(6_000, 500)))
+    view.set_calibration(cuts)
+    shifts, pairs = [], []
+    view.shift_dragged.connect(lambda delta, segment: shifts.append((delta, segment)))
+    view.pair_selected.connect(pairs.append)
+    start = _at(view, "target", 12_000)
+    for moved_first in (True, False):
+        view.set_calibration(cuts)
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)
+        if moved_first:
+            QTest.mouseMove(view, start + QPoint(80, 0))
+        view.set_calibration(SyncCalibration.linear(40))
+        QTest.mouseMove(view, start + QPoint(120, 0))
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=start + QPoint(120, 0))
+        assert shifts == [] and pairs == []
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)  # geste suivant : normal
+    view.set_calibration(SyncCalibration.linear(40))  # même synchro : le geste reste valable
+    QTest.mouseMove(view, start + QPoint(120, 0))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=start + QPoint(120, 0))
+    assert len(shifts) == 1 and shifts[0][1] == 0

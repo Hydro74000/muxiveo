@@ -381,14 +381,21 @@ def test_hybrid_matrix_measures_text_subtitles_before_bitmaps(tmp_path, monkeypa
 
     def spy(_self, ref_path, ref_tid, donor_path, target_tid, **kwargs):
         seen.append((ref_tid, target_tid, kwargs["is_ref_sub"]))
+        excluded.append(kwargs["excluded"])
         return SubtitleSyncMeasurement.unpaired(SyncCalibration.linear(40), method="text", confidence=1.0)
 
+    excluded: list = []
     master = [TrackEntry(0, "video", "HEVC", "", "", "", file_id="src0"),
               _entry(1, "subtitle", "hdmv_pgs_subtitle", "fre", "src0"), _entry(2, "subtitle", "subrip", "fre", "src0")]
     donor = [_entry(0, "subtitle", "hdmv_pgs_subtitle", "fre", "src1"), _entry(1, "subtitle", "subrip", "fre", "src1")]
     monkeypatch.setattr("tests.test_hybrid_sync_unavailable.measured", lambda _result, **_k: spy)
     _prepare(tmp_path, monkeypatch, master, [donor])
     assert seen == [(2, 1, True)]
+    # Couples ignorés dans le Synchro Studio (options du Hybrid Studio seulement) : transmis à la mesure.
+    ignored = frozenset({(("m#2", 4), ("d#1", 4))})
+    options = SimpleNamespace(sync_mode="physical", excluded_cue_pairs=ignored)
+    _prepare(tmp_path, monkeypatch, master, [donor], options=options)
+    assert excluded == [(), ignored]
 
 
 # ── Panneau Conteneur : mesure sous-titre en miroir, politique des sous-titres image ────────────────────────────

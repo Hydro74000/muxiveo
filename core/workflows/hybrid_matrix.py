@@ -1451,7 +1451,7 @@ def prepare_matrix_episode(
                                  if reference_sub is not None else None),
                         accept_review=coherent_sync_accepted(options),
                         log=lambda msg: logger.emit("info", f"[{episode.display_name}] {msg}"),
-                        cache=context.cache,
+                        cache=context.cache, excluded=getattr(options, "excluded_cue_pairs", ()),
                     )
                 for message, fields in measurement_warnings(measurement):
                     logger.emit("warning", f"[{episode.display_name}] {message}", **fields)
