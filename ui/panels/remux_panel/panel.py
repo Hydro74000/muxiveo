@@ -2191,7 +2191,7 @@ class RemuxPanel(QWidget):
             if (track.file_id == file_id and track.is_subtitle and not subtitle_sync_eligible(track)
                     and track.sync_own == SYNC_OWN_PROTECTED and track.entry_id in self._own_sync_entry_ids
                     and self._track_type_inherits_source_sync(track)):
-                self._release_track_sync(track)
+                self._release_track_sync(track, reapply_policy=False)
 
     def _release_source_policy(self, file_id: str) -> None:
         """Synchro de la source annulée : les sous-titres image que la politique d'une mesure sous-titre avait
@@ -2202,7 +2202,7 @@ class RemuxPanel(QWidget):
             if (track.file_id == file_id and track.is_subtitle and not subtitle_sync_eligible(track)
                     and track.sync_own == SYNC_OWN_PROTECTED and track.entry_id in self._own_sync_entry_ids
                     and self._track_type_inherits_source_sync(track)):
-                self._release_track_sync(track)
+                self._release_track_sync(track, reapply_policy=False)
         for track in self._track_table.current_tracks():
             if (track.file_id == file_id and track.entry_id in self._policy_offset_ids
                     and self._track_inherits_source_sync(track)):
@@ -2368,6 +2368,8 @@ class RemuxPanel(QWidget):
             released = reference.file_id
             self._sync_links.pop(released, None)
             self._forget_source_analyses(released)
+            # Sous-titres image protégés par la politique de son lien : rendus à la source libérée.
+            self._release_source_policy(released)
             self._set_source_calibration(released, SyncCalibration.linear(0))
             # Pistes recalées de la source libérée : à jour avant de lire la position de la référence.
             self._follow_track_links()
@@ -2515,8 +2517,12 @@ class RemuxPanel(QWidget):
         # Source liée à cette piste dont dépend désormais la référence : boucle, son lien est abandonné.
         self._break_sync_loops(entry.entry_id)
 
-    def _release_track_sync(self, entry: TrackEntry) -> None:
-        """Synchro propre de la piste retirée : une piste qui suivait sa source la suit de nouveau."""
+    def _release_track_sync(self, entry: TrackEntry, *, reapply_policy: bool = True) -> None:
+        """Synchro propre de la piste retirée : une piste qui suivait sa source la suit de nouveau.
+
+        `reapply_policy` faux : l'appelant applique lui-même la politique d'une mesure sous-titre, sur la synchro de
+        source qu'il s'apprête à poser (levée d'une protection, annulation de la source).
+        """
         self._forget_track_link(entry.entry_id)
         entry.sync_calibration = None
         entry.sync_own = ""
@@ -2532,6 +2538,18 @@ class RemuxPanel(QWidget):
         else:
             self._auto_sync_entry_ids.discard(entry.entry_id)
         self._break_sync_loops(entry.entry_id)
+        if reapply_policy and entry.is_subtitle and self._track_inherits_source_sync(entry):
+            # Sous-titre image revenu à une source mesurée sur un sous-titre : politique de la mesure.
+            self._reapply_subtitle_link_policy(entry.file_id)
+
+    def _reapply_subtitle_link_policy(self, file_id: str) -> None:
+        """Piste revenue à une source synchronisée par une mesure sous-titre : politique de la mesure appliquée aux
+        sous-titres image qui la suivent (décalage conteneur forcé, protection si coupes ou cadence)."""
+        link = self._sync_links.get(file_id)
+        if link is None or link.measured_kind != "subtitle":
+            return
+        constant = effective_calibration(self._source_calibration(file_id), "subtitle") is None
+        self._apply_bitmap_policy(file_id, {}, constant=constant)
 
     def _prune_track_sync_links(self, present: set[str]) -> None:
         """Pistes retirées : leurs liens disparaissent ; une piste dont la référence a disparu garde sa synchro.
@@ -2733,6 +2751,8 @@ class RemuxPanel(QWidget):
             released = reference.file_id
             self._sync_links.pop(released, None)
             self._forget_source_analyses(released)
+            # Sous-titres image protégés par la politique de son lien : rendus à la source libérée.
+            self._release_source_policy(released)
             self._set_source_calibration(released, SyncCalibration.linear(0))
             # Pistes recalées de la source libérée : à jour avant de lire la position de la référence.
             self._follow_track_links()

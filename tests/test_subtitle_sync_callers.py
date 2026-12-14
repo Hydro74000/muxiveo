@@ -2826,3 +2826,41 @@ def test_review_of_an_own_track_does_not_decline_the_source_cadence(mirror, monk
     panel._review_sync_proposal(_current(panel, srt), _current(panel, tracks["A"][1]), SyncCalibration.linear(300),
                                 ((58_000.0, 62_000.0),), subtitle=True)
     assert "B" not in panel._cadence_declined_source_ids
+
+
+# ── Relecture n° 35 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_bitmap_rejoining_a_subtitle_measured_source_gets_the_forced_offset(mirror):
+    """Mode physique : PGS propre à 0 ms, source mesurée sur son SRT (+600) ; annuler la synchro propre du PGS le rend
+    à sa source avec le décalage conteneur forcé (sinon préparation physique d'un sous-titre image, refusée)."""
+    panel, tracks, _logs, _finished = mirror
+    panel._workflow_options["sync_mode"] = "physical"
+    _audio, srt, pgs = tracks["B"]
+    panel._own_sync_entry_ids.add(pgs.entry_id)
+    panel._apply_track_only_sync(_current(panel, pgs), None, SyncCalibration.linear(0), "Synchro Studio",
+                                 manual=True)
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    assert _current(panel, pgs).sync_own == "user"
+    panel._on_auto_sync_cancel_requested(_current(panel, pgs))
+    rejoined = _current(panel, pgs)
+    assert not rejoined.sync_own and rejoined.time_shift_ms == 600
+    assert rejoined.sync_rewrite_mode == "offset" and rejoined.entry_id in panel._policy_offset_ids
+
+
+def test_loop_release_of_a_source_releases_its_policy_protected_bitmap(mirror):
+    """B mesurée sur son SRT (+600), PGS protégé par des coupes de sa référence A ; A synchronisée ensuite sur B
+    (boucle) : la synchro de B est retirée, son PGS revient à sa source avec ses voisines, sans décalage forcé."""
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, tracks["C"][0].entry_id, 0, 0.95, cuts)
+    assert _current(panel, pgs).sync_own == "protected"
+    panel._on_audio_sync_done(tracks["A"][0].entry_id, audio.entry_id, 300, 0.95, None)
+    assert "B" not in panel._sync_links
+    released = _current(panel, pgs)
+    assert not released.sync_own and released.entry_id not in panel._own_sync_entry_ids
+    assert not released.sync_rewrite_mode and released.entry_id not in panel._policy_offset_ids
+    assert panel._output_calibration(released) == panel._output_calibration(_current(panel, srt)) \
+        == panel._output_calibration(_current(panel, audio)) == SyncCalibration.linear(0)
