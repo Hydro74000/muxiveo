@@ -51,7 +51,7 @@ class CadencePitchAnalysis:
             values = {name: float(payload.get(name, default)) for name, default in (
                 ("pitch_shift_semitones", 0.0), ("spectral_corr_asetrate", 0.0), ("spectral_corr_atempo", 0.0),
                 ("f0_ref_hz", 0.0), ("f0_donor_hz", 0.0), ("confidence", 1.0))}
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return None
         if not all(math.isfinite(value) for value in values.values()):
             return None

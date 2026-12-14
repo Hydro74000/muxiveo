@@ -325,3 +325,26 @@ def test_a_non_finite_pitch_analysis_is_dropped_like_an_unreadable_one(pair):
     result, _sink = _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt),
                                                     "calibration": {"value": payload}})
     json.dumps(result.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize("key", ["calibration", "reference_calibration"])
+def test_a_calibration_placing_cues_at_an_overflowing_instant_is_refused(pair, key):
+    """Vitesse d'inverse fini mais dont le produit par les temps déborde : calibration refusée explicitement
+    (jamais d'écart infini ni de réplique classée retirée par erreur de calcul), des deux côtés."""
+    ref, tgt = pair
+    cadence = {"cadence_type": "custom", "speed_factor": "1e-306"}
+    unusable = {**SyncCalibration.linear(0).to_dict(), "cadence_mismatch": cadence}
+    SyncCalibration.from_dict(unusable)  # lisible : seule sa projection est inutilisable
+    request = {"ref": str(ref), "target": str(tgt), "calibration": {"value": SyncCalibration.linear(-1500).to_dict()},
+               key: {"value": unusable}}
+    with pytest.raises(ApiError) as caught:
+        _call("sync.subtitle_compare", request)
+    assert caught.value.code is ErrorCode.INVALID_REQUEST and str(caught.value).startswith(f"{key} :")
+
+
+def test_an_overflowing_pitch_analysis_is_dropped_not_the_calibration():
+    cadence = {"cadence_type": "pal_to_film_23976", "speed_factor": 24000 / 25025, "speed_ratio": "24000/25025"}
+    payload = json.loads(json.dumps({**SyncCalibration.linear(0).to_dict(), "cadence_mismatch": cadence,
+                                     "cadence_pitch_analysis": {"confidence": 10 ** 400}}))
+    calibration = SyncCalibration.from_dict(payload)
+    assert calibration.cadence_pitch_analysis is None and calibration.cadence_mismatch is not None

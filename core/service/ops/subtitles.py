@@ -78,12 +78,18 @@ def _open_analysis(ctx: ExecutionContext, *sources: Path) -> None:
 
 
 def _subtitle_errors(exc: Exception, ctx: ExecutionContext) -> Exception:
-    """Refus de lecture d'une piste (image, flux absent, sélection) : ``validation`` ; FFmpeg ou FFprobe
-    introuvable au lancement : ``tool_missing`` ; le reste tel quel."""
+    """Refus de lecture d'une piste (image, flux absent, sélection) : ``validation`` ; calibration donnée
+    inutilisable : ``invalid_request`` ; FFmpeg ou FFprobe introuvable au lancement : ``tool_missing`` ; le reste
+    tel quel."""
     from core.subtitles.cues import IMAGE_SUBTITLES_UNSUPPORTED, MissingStreamError
     from core.workflows.subtitle_sync_scan import NoEligibleStreamError, StreamSelectionError
     from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
 
+    from core.subtitles.match import CalibrationUnusableError
+
+    if isinstance(exc, CalibrationUnusableError):
+        field_name = "calibration" if exc.side == "target" else "reference_calibration"
+        return ApiError(ErrorCode.INVALID_REQUEST, f"{field_name} : {exc}")
     if isinstance(exc, FileNotFoundError):
         tool = next((name for name in ("ffmpeg", "ffprobe") if exc.filename == ctx.tool(name)), None)
         return ApiError(ErrorCode.TOOL_MISSING, f"Outil introuvable : {tool} ({exc.filename}).") if tool else exc

@@ -1795,6 +1795,28 @@ class SubtitleComparison:
     warnings: tuple[str, ...] = ()
 
 
+class CalibrationUnusableError(SubtitleSyncError):
+    """Calibration donnée qui place des répliques à un instant non représentable (débordement) : refusée, jamais
+    d'écart infini ni de réplique retirée par erreur de calcul. ``side`` : ``target`` ou ``reference``."""
+
+    def __init__(self, side: str) -> None:
+        self.side = side
+        what = "de la cible" if side == "target" else "de la référence"
+        super().__init__(f"Calibration {what} inutilisable : elle place des répliques à un instant non représentable.")
+
+
+def _check_placeable(calibration: SyncCalibration | None, cues: Sequence[SubtitleCue], side: str) -> None:
+    """Toute réplique placée par ``calibration`` a un instant fini : chaque segment, appliqué à ses bornes et à la
+    réplique la plus lointaine, reste fini (sinon :class:`CalibrationUnusableError`)."""
+    if calibration is None or not cues:
+        return
+    ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
+    horizon = max(max(abs(cue.start_ms), abs(cue.end_ms)) for cue in cues)
+    for segment in calibration.segments:
+        if not all(math.isfinite(moment * ratio + segment.shift_ms) for moment in (segment.start_ms, horizon)):
+            raise CalibrationUnusableError(side)
+
+
 def median_delta_ms(pairs: Sequence[CuePair]) -> float | None:
     """Écart médian des débuts des couples (``None`` sans couple)."""
     deltas = sorted(pair.delta_start_ms for pair in pairs)
@@ -1848,6 +1870,8 @@ def compare_under_calibration(
     guard = _Cancel(cancel)
     guard.check()
     reference, target = _identified(reference), _identified(target)
+    _check_placeable(reference_calibration, reference, "reference")
+    _check_placeable(calibration, target, "target")
     same = same_language(reference, target, reference_language, target_language)
     ref_placed, ref_removed = _placed(reference, reference_calibration, guard)
     tgt_placed, tgt_removed = _placed(target, calibration, guard)

@@ -392,7 +392,8 @@ File `analysis`. `codec` : celui de la piste lue (jamais le format intermédiair
     Studio) : **rien n'est mesuré** (`mode: calibrated`) ; couples cherchés à ±2 s des positions que donnent les
     calibrations, écarts sous elles (« Réapparier » du studio) ; `removed_reference` / `removed_target` : répliques
     que leur calibration ne joue plus. Options de cadence (`cadence`, `cadence_*_fps`, `cadence_method`) refusées
-    (`invalid_request`) : la calibration porte la sienne.
+    (`invalid_request`) : la calibration porte la sienne. Calibration qui place des répliques à un instant non
+    représentable (débordement) : `invalid_request`.
   - Couples : rangs `reference` / `target` (groupes 1↔2 et 2↔1), `delta_start_ms` / `delta_end_ms` (cible placée
     moins référence placée), `score`, `kind` ; `median_delta_ms` (null sans couple).
 
