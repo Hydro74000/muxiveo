@@ -6,7 +6,7 @@ d'un calcul qui la modifierait ; ils restent fixes pendant les réglages, seuls 
 """
 from __future__ import annotations
 
-from typing import Callable, Mapping, MutableSet, Sequence
+from typing import Callable, Iterable, Mapping, MutableSet, Sequence
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QWidget
@@ -170,7 +170,7 @@ class SubtitleStudio(QObject):
             translate_text("Langues différentes : couples d'après la durée, les nombres et la ponctuation.")
             if comparison.method == "layout" else "")
         self._method = comparison.method
-        self._set_pairs([pair for pair in comparison.pairs if not self.ignored & self._members(pair)])
+        self._drop_ignored_pairs(comparison.pairs)
 
     def set_pairing_failure(self, message: str) -> None:
         self.pairs_panel.rematch_btn.setEnabled(True)
@@ -270,7 +270,12 @@ class SubtitleStudio(QObject):
     def ignore(self, pair: CuePair) -> None:
         """Couple écarté du bilan et des couleurs tout de suite, puis des appariements et des mesures de la session."""
         self.ignored |= self._members(pair)
-        self._set_pairs([kept for kept in self._pairs if kept is not pair])
+        self._drop_ignored_pairs(self._pairs)
+
+    def _drop_ignored_pairs(self, pairs: Iterable[CuePair]) -> None:
+        """Couples affichés, ignorés écartés d'après leurs répliques (un appariement terminé entre-temps en crée de
+        nouveaux objets)."""
+        self._set_pairs([pair for pair in pairs if not self.ignored & self._members(pair)])
 
     def own_ignored(self) -> set[tuple[CueId, CueId]]:
         """Couples ignorés entre les deux pistes affichées."""

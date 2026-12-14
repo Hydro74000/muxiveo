@@ -3,6 +3,7 @@ ignorés (fenêtre seule, Conteneur, Hybrid ; parité avec ``sync.subtitle_compa
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -368,9 +369,16 @@ def test_ignored_pair_leaves_the_summary_the_matching_and_the_measure(studio, qt
     _wait(qt_app, lambda: _settled(dialog))
     assert compared == [frozenset(ignored)]
     assert _ids([pair]) & _ids(dialog.cues.pairs) == set() and len(dialog.cues.pairs) == len(film) - 1
+    older = _pair_of(dialog, 9)
     # Ignoré pendant un appariement lancé avant : écarté à l'arrivée du résultat.
     dialog._on_pairing_ready(dialog._pairing_token, SubtitleComparison((pair,), (), (), (), (), "text"), "")
     assert dialog.cues.pairs == ()
+    # Réappariement terminé pendant que le menu du couple est ouvert : nouveaux objets, même couple écarté.
+    dialog._on_pairing_ready(dialog._pairing_token, SubtitleComparison((replace(older),), (), (), (), (), "text"), "")
+    assert dialog.cues.pairs == (older,)
+    dialog.cues.ignore(older)
+    assert dialog.cues.pairs == ()
+    ignored.difference_update(dialog.cues._members(older))
 
     received = []
     real = SubtitleSyncScanner.measure
