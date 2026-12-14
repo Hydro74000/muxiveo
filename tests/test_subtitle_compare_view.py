@@ -486,3 +486,62 @@ def test_right_click_in_the_density_bar_targets_the_whole_window_scale(view):
     QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, view.mapToGlobal(point)))
     start, end = view.axis.visible_range()
     assert menus[-1][0] == pytest.approx(start + 0.25 * (end - start))
+
+
+def test_a_calibration_that_enlarges_the_window_keeps_the_visible_start_and_duration(view):
+    reference, target = _film(count=300, step=3_000.0)
+    view.set_cues(reference, target)
+    assert view.axis.visible_range() == (0.0, MAX_VISIBLE_MS)
+    view.set_calibration(SyncCalibration.linear(30_000))
+    assert view.axis.visible_range() == pytest.approx((0.0, MAX_VISIBLE_MS))
+    view.axis.set_pan_offset_ms(300_000)
+    view.set_calibration(SyncCalibration.linear(60_000))
+    assert view.axis.visible_range() == pytest.approx((300_000.0, 600_000.0))
+    # Zoomé à 60 s : la durée visible reste 60 s quand la fenêtre grandit.
+    view.axis.set_zoom(view.axis.window_duration_ms / 60_000)
+    start = view.axis.visible_range()[0]
+    view.set_calibration(SyncCalibration.linear(90_000))
+    assert view.axis.visible_range() == pytest.approx((start, start + 60_000.0))
+
+
+def test_new_cues_open_at_the_start_even_in_an_imposed_window(qt_app):
+    view = SubtitleCompareView()
+    view.resize(1000, view.minimumHeight())
+    view.set_window(0, 7_200_000)
+    view.axis.set_pan_offset_ms(3_000_000)
+    reference, target = _film(count=20)
+    view.set_cues(reference, target)
+    assert view.axis.window_duration_ms == 7_200_000
+    assert view.axis.visible_range() == pytest.approx((0.0, MAX_VISIBLE_MS))
+    view.close()
+
+
+def test_fractional_positions_use_one_lane_convention_for_jump_menu_and_hit(view):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QMouseEvent
+
+    reference, target = _film(count=2_400, step=3_000.0)
+    view.set_cues(reference, target)
+    view.axis.set_pan_offset_ms(600_000)
+    density = view.lane_rects()["density"]
+    jumps: list[float] = []
+    view.jumped.connect(jumps.append)
+
+    def press(point: QPointF) -> None:
+        global_point = QPointF(view.mapToGlobal(point.toPoint()))
+        for kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+            QApplication.sendEvent(view, QMouseEvent(kind, point, global_point, Qt.MouseButton.LeftButton,
+                                                     Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+
+    above, inside = QPointF(750, density.top() - 1 / 3), QPointF(750, density.top() + 1 / 3)
+    assert view.lane_at(above) == "ticks" and view.lane_at(inside) == "density"
+    assert view.time_at(above) == pytest.approx(view.axis.time_at_x(750))
+    press(above)
+    assert jumps == []
+    press(inside)
+    assert jumps == [pytest.approx(view.time_at(inside))]
+    assert jumps[0] == pytest.approx(view.axis.window_duration_ms * 0.75)
+    # Aucune bande morte entre deux couloirs.
+    links = view.lane_rects()["links"]
+    assert view.lane_at(QPointF(10, links.top() + links.height() - 0.5)) == "links"
+    assert view.hit(QPointF(10, links.top() - 0.5)).lane == "reference"

@@ -124,11 +124,17 @@ class TimelineAxis(QObject):
     def x_at_time(self, time_ms: float) -> float:
         return (time_ms - self.start_time_ms - self.pan_offset_ms) / self.visible_duration_ms * self._host.width()
 
-    def set_window(self, start_time_ms: float, duration_ms: float) -> None:
-        """Fenêtre affichée (début, durée en ms) ; zoom et décalage ramenés dans leurs nouvelles limites."""
+    def set_window(self, start_time_ms: float, duration_ms: float, *, keep_visible: bool = False) -> None:
+        """Fenêtre affichée (début, durée en ms) ; zoom et décalage ramenés dans leurs nouvelles limites, début de
+        la plage visible conservé (défilement inchangé, borné). ``keep_visible`` : durée visible conservée (bornée)
+        plutôt que le facteur de zoom."""
+        visible_ms = self.visible_duration_ms
         self.start_time_ms = float(start_time_ms)
         self.window_duration_ms = float(duration_ms)
-        self.set_zoom(self.zoom_factor)
+        if keep_visible and visible_ms > 0:
+            self.set_zoom(self.window_duration_ms / visible_ms, center_ratio=0.0)
+        else:
+            self.set_zoom(self.zoom_factor, center_ratio=0.0)
         self.set_pan_offset_ms(self.pan_offset_ms)
 
     def set_visible_limits(self, min_ms: float | None, max_ms: float | None) -> None:

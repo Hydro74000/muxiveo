@@ -282,9 +282,9 @@ class SubtitleCompareView(QWidget):
         return self._reference_visible
 
     def set_window(self, start_ms: float, duration_ms: float) -> None:
-        """Fenêtre imposée par l'appelant (sinon : de 0 à la dernière réplique + 5 s)."""
+        """Fenêtre imposée par l'appelant (sinon : de 0 à la dernière réplique + 5 s) ; durée visible conservée."""
         self._window_fixed = True
-        self.axis.set_window(start_ms, max(float(duration_ms), MIN_VISIBLE_MS))
+        self.axis.set_window(start_ms, max(float(duration_ms), MIN_VISIBLE_MS), keep_visible=True)
         self._density = None
 
     def set_playhead_pos_ms(self, pos_ms: float | None) -> None:
@@ -312,17 +312,17 @@ class SubtitleCompareView(QWidget):
         self._density = None
 
     def _fit_window(self, *, grow_only: bool) -> None:
+        """Fenêtre de 0 à la dernière réplique + 5 s (sauf fenêtre imposée). Nouvelles répliques : vue d'ensemble
+        au début (5 min au plus) ; sinon (calibration) fenêtre seulement agrandie, début et durée visibles
+        conservés."""
         self._density = None
-        if self._window_fixed:
-            return
-        ends = [piece.out_end_ms for piece in self._reference_pieces] + [piece.out_end_ms for piece in self._pieces]
-        duration = max(MIN_VISIBLE_MS, (max(ends) if ends else 0.0) + WINDOW_TAIL_MS)
-        if grow_only and duration <= self.axis.window_duration_ms:
-            return
-        self.axis.set_window(0.0, duration)
+        if not self._window_fixed:
+            ends = [piece.out_end_ms for piece in self._reference_pieces] + [piece.out_end_ms for piece in self._pieces]
+            duration = max(MIN_VISIBLE_MS, (max(ends) if ends else 0.0) + WINDOW_TAIL_MS)
+            if not grow_only or duration > self.axis.window_duration_ms:
+                self.axis.set_window(0.0, duration, keep_visible=True)
         if not grow_only:
-            # Nouvelles répliques : vue au début de la fenêtre (le zoom borné ne recentre pas au milieu du film).
-            self.axis.set_pan_offset_ms(0.0)
+            self.axis.reset_zoom()
 
     # ── Lecture de l'état (tests, studio) ──────────────────────────────────────────────────────────────────────
     def target_pieces(self) -> tuple[CuePiece, ...]:
@@ -420,12 +420,19 @@ class SubtitleCompareView(QWidget):
     def _frise_height(self) -> int:
         return self.lane_rects()["density"].top()
 
+    def lane_at(self, pos: QPointF | QPoint) -> str:
+        """Couloir sous ``pos`` (``""`` hors couloir) : intervalles verticaux semi-ouverts en coordonnées réelles,
+        convention unique de la pression, de :meth:`time_at` et de :meth:`hit` (aucun arrondi)."""
+        y = float(pos.y())
+        return next((name for name, rect in self.lane_rects().items()
+                     if rect.top() <= y < rect.top() + rect.height()), "")
+
     def hit(self, pos: QPointF | QPoint) -> CompareHit:
         """Couloir, réplique, morceau et couple sous ``pos`` (réplique qui contient l'instant d'abord ; la tolérance
         de quelques pixels ne sert qu'hors de toute réplique)."""
         x, y = float(pos.x()), float(pos.y())
         rects = self.lane_rects()
-        lane = next((name for name, rect in rects.items() if rect.top() <= y <= rect.bottom()), "")
+        lane = self.lane_at(pos)
         tolerance = _scale(_HIT_PX) * self.axis.visible_duration_ms / max(1, self.width())
         moment = self.axis.time_at_x(x)
         if lane in ("reference", "target"):
@@ -492,8 +499,8 @@ class SubtitleCompareView(QWidget):
             super().mousePressEvent(event)
             return
         pos = event.position()
-        rects = self.lane_rects()
-        if rects["density"].contains(pos.toPoint()):
+        lane = self.lane_at(pos)
+        if lane == "density":
             self._jump_to(self.time_at(pos))
             event.accept()
             return
@@ -501,7 +508,7 @@ class SubtitleCompareView(QWidget):
         if self.axis.section_edge_near(pos.x()) is not None:
             self._press_kind = "edge"
             self.axis.press(event.button(), pos)
-        elif rects["target"].contains(pos.toPoint()):
+        elif lane == "target":
             self._press_kind, self._press_time_ms = "target", self.axis.time_at_x(pos.x())
         else:
             self._press_kind = "pan"
@@ -525,7 +532,7 @@ class SubtitleCompareView(QWidget):
                 self.axis.pan_to(pos.x())
             event.accept()
             return
-        if self.axis.section_edge_near(pos.x()) is None and self.lane_rects()["target"].contains(pos.toPoint()):
+        if self.axis.section_edge_near(pos.x()) is None and self.lane_at(pos) == "target":
             self.setCursor(Qt.CursorShape.SizeHorCursor)
             return
         if not self.axis.move(pos):
@@ -571,7 +578,7 @@ class SubtitleCompareView(QWidget):
 
     def time_at(self, pos: QPointF | QPoint) -> float:
         """Instant (ms) visé à ``pos`` : barre de densité = toute la fenêtre, ailleurs = plage visible."""
-        if self.lane_rects()["density"].contains(QPoint(int(pos.x()), int(pos.y()))):
+        if self.lane_at(pos) == "density":
             return self.axis.start_time_ms + pos.x() / max(1, self.width()) * self.axis.window_duration_ms
         return self.axis.time_at_x(pos.x())
 
