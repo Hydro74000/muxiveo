@@ -96,7 +96,7 @@ def _subtitle_errors(exc: Exception, ctx: ExecutionContext) -> Exception:
 
 @operation("subtitle.cues", request=SubtitleCuesRequest, result=SubtitleCuesResult,
            summary="Lire les répliques d'une piste de sous-titres texte (axe source, ms).",
-           long_running=True, errors=_ERRORS)
+           long_running=True, progress=True, errors=_ERRORS)
 def subtitle_cues(request: SubtitleCuesRequest, ctx: ExecutionContext) -> SubtitleCuesResult:
     from core.subtitles.cues import SubtitleSyncError, read_subtitle_cues
     from core.workflows.subtitle_sync_scan import normalized_selector, subtitle_track_stream, unusable_selector
@@ -106,6 +106,7 @@ def subtitle_cues(request: SubtitleCuesRequest, ctx: ExecutionContext) -> Subtit
         raise ApiError(ErrorCode.VALIDATION, f"{reason} (stream)")
     _open_analysis(ctx, request.input)
     ffprobe, cache = ctx.tool("ffprobe"), PreparationCache()
+    ctx.events.progress(pct=0.0, stage="lecture")
     try:
         stream = _cancellable_analysis(ctx, lambda: subtitle_track_stream(
             ffprobe, request.input, normalized_selector(request.stream), cancel_event=ctx.cancel.event, cache=cache))
@@ -114,6 +115,7 @@ def subtitle_cues(request: SubtitleCuesRequest, ctx: ExecutionContext) -> Subtit
             cache=cache))
     except (SubtitleSyncError, FileNotFoundError) as exc:
         raise _subtitle_errors(exc, ctx) from exc
+    ctx.events.progress(pct=100.0, stage="lecture")
     for warning in track.warnings:
         ctx.events.log("warning", warning)
     cues = tuple(

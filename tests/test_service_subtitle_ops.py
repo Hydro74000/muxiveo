@@ -282,3 +282,30 @@ def test_cli_keeps_an_empty_calibration_path_for_the_service(pair):
         with pytest.raises(ApiError) as caught:
             _call("sync.subtitle_compare", request)
         assert caught.value.code is ErrorCode.INVALID_REQUEST
+
+
+@pytest.mark.parametrize("cadence", [
+    {"cadence_type": "custom", "speed_factor": "1e999"},
+    {"cadence_type": "custom", "speed_factor": 1.0, "source_fps": "nan"},
+    {"cadence_type": "custom", "speed_factor": 0},
+    {"cadence_type": "custom", "speed_factor": 1.0, "speed_ratio": "1e999"},
+    {"cadence_type": "custom", "speed_factor": 1.0, "speed_ratio": "-24/25"},
+])
+@pytest.mark.parametrize("key", ["calibration", "reference_calibration"])
+def test_calibrations_with_a_non_finite_cadence_are_refused_at_loading(pair, cadence, key):
+    """Cadence d'une calibration fournie : valeurs finies et vitesse positive, sinon refus au chargement (jamais
+    un résultat portant « Infinity »)."""
+    ref, tgt = pair
+    invalid = {**SyncCalibration.linear(0).to_dict(), "cadence_mismatch": cadence}
+    request = {"ref": str(ref), "target": str(tgt), "calibration": {"value": SyncCalibration.linear(0).to_dict()},
+               key: {"value": invalid}}
+    with pytest.raises(ApiError) as caught:
+        _call("sync.subtitle_compare", request)
+    assert caught.value.code is ErrorCode.INVALID_REQUEST and key in str(caught.value)
+    with pytest.raises(ValueError):
+        SyncCalibration.from_dict(invalid)
+
+
+def test_subtitle_cues_publishes_its_progress(pair):
+    _result, sink = _call("subtitle.cues", {"input": str(pair[0])})
+    assert [event.data["pct"] for event in sink.events if event.type.value == "progress"] == [0.0, 100.0]

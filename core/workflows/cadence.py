@@ -7,6 +7,8 @@ Fournit :
 """
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
@@ -93,15 +95,27 @@ class CadenceMismatch:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> CadenceMismatch:
+        """Conversion lue d'un document : valeurs finies, vitesse et rapport exact positifs (``ValueError``
+        sinon ; un débordement ne devient jamais une vitesse infinie)."""
+        values = {name: float(payload.get(name, default)) for name, default in (
+            ("source_fps", 0.0), ("target_fps", 0.0), ("speed_factor", 1.0), ("confidence", 1.0))}
+        if not all(math.isfinite(value) for value in values.values()) or values["speed_factor"] <= 0:
+            raise ValueError("Conversion de cadence invalide : valeurs finies et vitesse positive requises.")
+        speed_ratio = str(payload.get("speed_ratio", ""))
+        if speed_ratio:
+            ratio = Fraction(speed_ratio)
+            try:
+                finite = math.isfinite(float(ratio))
+            except OverflowError:
+                finite = False
+            if ratio <= 0 or not finite:
+                raise ValueError("Conversion de cadence invalide : rapport exact positif requis.")
         return cls(
             cadence_type=CadenceType(payload.get("cadence_type", "none")),
-            source_fps=float(payload.get("source_fps", 0.0)),
-            target_fps=float(payload.get("target_fps", 0.0)),
-            speed_factor=float(payload.get("speed_factor", 1.0)),
-            confidence=float(payload.get("confidence", 1.0)),
             detection_method=str(payload.get("detection_method", "metadata")),
             description=str(payload.get("description", "")),
-            speed_ratio=str(payload.get("speed_ratio", "")),
+            speed_ratio=speed_ratio,
+            **values,
         )
 
 
