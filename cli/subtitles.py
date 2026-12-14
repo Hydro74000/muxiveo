@@ -82,10 +82,11 @@ def build_compare_request(args: argparse.Namespace) -> dict[str, Any]:
     for key in ("stream_ref", "stream_target", "cadence", "cadence_method", "reference_language", "target_language"):
         if getattr(args, key, None) is not None:
             request[key] = str(getattr(args, key))
-    if args.cadence_fps:
+    if args.cadence_fps is not None:
         request["cadence_reference_fps"], request["cadence_target_fps"] = (str(value) for value in args.cadence_fps)
+    # Calibration donnée, même vide : transmise au contrôle du service (jamais une mesure libre à la place).
     for key in ("calibration", "reference_calibration"):
-        if getattr(args, key, None):
+        if getattr(args, key, None) is not None:
             request[key] = {"file": getattr(args, key)}
     return request
 

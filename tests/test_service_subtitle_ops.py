@@ -50,13 +50,13 @@ def _shifted(cues, shift_ms: float):
     return [(a + shift_ms, b + shift_ms, text) for a, b, text in cues]
 
 
-def _call(operation: str, request: dict):
+def _call(operation: str, request: dict, *, ffmpeg: str = "ffmpeg"):
     from core.service import ExecutionContext, ListSink
     from core.service.catalog import CATALOG
     from core.service.operations import call
 
     sink = ListSink()
-    config = SimpleNamespace(tool_ffprobe="ffprobe", tool_ffmpeg="ffmpeg", tool_mediainfo="mediainfo",
+    config = SimpleNamespace(tool_ffprobe="ffprobe", tool_ffmpeg=ffmpeg, tool_mediainfo="mediainfo",
                              sync_cadence_auto_apply=True, sync_cadence_audio_method="auto")
     return call(CATALOG, operation, request, ExecutionContext.create(config, sink)), sink
 
@@ -108,6 +108,41 @@ def test_subtitle_cues_refuses_bitmaps_and_files_without_text_subtitles(monkeypa
     with pytest.raises(ApiError) as caught:
         _call("subtitle.cues", {"input": str(media), "stream": "0:1"})
     assert caught.value.code is ErrorCode.VALIDATION and "bitmap" in str(caught.value).lower()
+
+
+@pytest.fixture
+def ass_in_mp4(monkeypatch, tmp_path):
+    """Piste ASS d'un conteneur non Matroska : lue par le repli FFmpeg (``-f srt``), sonde simulée."""
+    payload = {"format": {"start_time": "0.000000", "format_name": "mov,mp4"},
+               "streams": [{"index": 0, "codec_type": "video", "codec_name": "hevc", "tags": {}},
+                           {"index": 1, "codec_type": "subtitle", "codec_name": "ass", "tags": {"language": "fre"}}]}
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda *_a: payload)
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a, **_k: ([1.0], True))
+    media = tmp_path / "film.mp4"
+    media.write_bytes(b"")
+    return media
+
+
+def test_ffmpeg_fallback_reports_the_track_codec_not_the_intermediate_format(monkeypatch, ass_in_mp4):
+    import subprocess
+
+    srt = b"1\n00:00:01,000 --> 00:00:02,000\nBonjour\n\n"
+    monkeypatch.setattr(cues_mod, "_default_run", lambda _cancel: lambda command, **_k: subprocess.CompletedProcess(
+        command, 0, srt, b""))
+    data = _call("subtitle.cues", {"input": str(ass_in_mp4)})[0].to_dict()
+    assert (data["reader"], data["codec"], data["language"], data["stream"]) == ("ffmpeg", "ass", "fre", "0:1")
+    assert [cue["text"] for cue in data["cues"]] == ["Bonjour"]
+
+
+def test_missing_ffmpeg_is_tool_missing(ass_in_mp4, pair, tmp_path):
+    missing = str(tmp_path / "absent" / "ffmpeg")
+    with pytest.raises(ApiError) as caught:
+        _call("subtitle.cues", {"input": str(ass_in_mp4)}, ffmpeg=missing)
+    assert caught.value.code is ErrorCode.TOOL_MISSING and "ffmpeg" in str(caught.value)
+    for extra in ({"cadence": "off"}, {"calibration": {"value": SyncCalibration.linear(0).to_dict()}}):
+        with pytest.raises(ApiError) as caught:
+            _call("sync.subtitle_compare", {"ref": str(pair[0]), "target": str(ass_in_mp4), **extra}, ffmpeg=missing)
+        assert caught.value.code is ErrorCode.TOOL_MISSING
 
 
 # ── sync.subtitle_compare ───────────────────────────────────────────────────────────────────────────────────────
@@ -183,6 +218,8 @@ def test_reference_calibration_places_the_reference_and_cuts_remove_target_cues(
     ({"calibration": {"value": SyncCalibration.linear(0).to_dict()}, "cadence": "off"}, "cadence"),
     ({"cadence": "explicit"}, "cadence_reference_fps"),
     ({"cadence_reference_fps": "25"}, "cadence_reference_fps"),
+    ({"calibration": {"value": SyncCalibration.linear(0).to_dict()}, "cadence_method": "asetrate"}, "cadence"),
+    ({"cadence": "explicit", "cadence_reference_fps": "1e999", "cadence_target_fps": "25"}, "Cadences illisibles"),
 ])
 def test_inconsistent_requests_are_invalid(pair, request_extra, message):
     ref, tgt = pair
@@ -214,3 +251,34 @@ def test_cli_outputs_equal_the_service(pair, tmp_path, capsys):
     )[0].to_dict()
     assert _cli(["sync-subtitle-compare", "--ref", str(ref), "--target", str(tgt), "--cadence", "off"], capsys) \
         == _call("sync.subtitle_compare", {"ref": str(ref), "target": str(tgt), "cadence": "off"})[0].to_dict()
+
+
+def test_comparison_under_calibration_honours_cancellation(pair):
+    """Fonction commune du studio : annulée avant et pendant les projections, même quand la calibration retire
+    toutes les répliques (aucun résultat rendu malgré l'annulation)."""
+    from core.subtitles.cues import CANCELLED_MESSAGE, SubtitleSyncError
+
+    ref, tgt = pair
+    reference, target = list(read_subtitle_cues(ref).cues), list(read_subtitle_cues(tgt).cues)
+    everything_removed = SyncCalibration((SyncSegment(0, 0), SyncSegment(1, -10_000_000)))
+    for calibration in (SyncCalibration.linear(-1500), everything_removed):
+        with pytest.raises(SubtitleSyncError, match=CANCELLED_MESSAGE):
+            compare_under_calibration(reference, target, calibration, cancel=lambda: True)
+    calls = iter([False, False] + [True] * 10_000)
+    with pytest.raises(SubtitleSyncError, match=CANCELLED_MESSAGE):
+        compare_under_calibration(reference, target, everything_removed, cancel=lambda: next(calls))
+
+
+def test_cli_keeps_an_empty_calibration_path_for_the_service(pair):
+    """``--calibration ""`` : jamais une mesure libre à la place, le service refuse le chemin."""
+    from cli.parser import build_parser
+    from cli.subtitles import build_compare_request
+
+    ref, tgt = pair
+    for option, key in (("--calibration", "calibration"), ("--reference-calibration", "reference_calibration")):
+        args = build_parser().parse_args(["sync-subtitle-compare", "--ref", str(ref), "--target", str(tgt), option, ""])
+        request = build_compare_request(args)
+        assert request[key] == {"file": ""}
+        with pytest.raises(ApiError) as caught:
+            _call("sync.subtitle_compare", request)
+        assert caught.value.code is ErrorCode.INVALID_REQUEST

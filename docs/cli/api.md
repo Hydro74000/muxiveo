@@ -376,7 +376,8 @@ sous-titre) et Hybrid.
 Données du mode sous-titres du Synchro Studio, pour un client graphique. Temps en millisecondes sur l'axe source
 de chaque piste (sa lecture par FFmpeg sans `-copyts`) ; une réplique est désignée par son rang dans la piste (`id`
 de `subtitle.cues`, rangs des couples), commun aux deux opérations. Pistes texte seulement (SRT, WebVTT, ASS,
-fichier ou piste d'un média) ; sous-titre image : `validation`. File `analysis`.
+fichier ou piste d'un média) ; sous-titre image : `validation` ; FFmpeg ou FFprobe introuvable : `tool_missing`.
+File `analysis`. `codec` : celui de la piste lue (jamais le format intermédiaire du repli FFmpeg).
 
 - `subtitle.cues` : `input`, `stream` facultatif (omis : premier sous-titre texte) ; résultat : flux lu, codec,
   langue, lecteur (`file`, `matroska-cues`, `matroska`, `ffmpeg`), répliques (`id`, `start_ms`, `end_ms`, `text`,
@@ -390,8 +391,8 @@ fichier ou piste d'un média) ; sous-titre image : `validation`. File `analysis`
   - Avec `calibration` (et `reference_calibration` facultative : position de la référence, mode absolu du Hybrid
     Studio) : **rien n'est mesuré** (`mode: calibrated`) ; couples cherchés à ±2 s des positions que donnent les
     calibrations, écarts sous elles (« Réapparier » du studio) ; `removed_reference` / `removed_target` : répliques
-    que leur calibration ne joue plus. Options de cadence refusées (`invalid_request`) : la calibration porte la
-    sienne.
+    que leur calibration ne joue plus. Options de cadence (`cadence`, `cadence_*_fps`, `cadence_method`) refusées
+    (`invalid_request`) : la calibration porte la sienne.
   - Couples : rangs `reference` / `target` (groupes 1↔2 et 2↔1), `delta_start_ms` / `delta_end_ms` (cible placée
     moins référence placée), `score`, `kind` ; `median_delta_ms` (null sans couple).
 

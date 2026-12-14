@@ -77,12 +77,16 @@ def _open_analysis(ctx: ExecutionContext, *sources: Path) -> None:
             raise _validation(exc) from exc
 
 
-def _subtitle_errors(exc: Exception) -> Exception:
-    """Refus de lecture d'une piste (image, flux absent, sélection) : ``validation`` ; le reste tel quel."""
+def _subtitle_errors(exc: Exception, ctx: ExecutionContext) -> Exception:
+    """Refus de lecture d'une piste (image, flux absent, sélection) : ``validation`` ; FFmpeg ou FFprobe
+    introuvable au lancement : ``tool_missing`` ; le reste tel quel."""
     from core.subtitles.cues import IMAGE_SUBTITLES_UNSUPPORTED, MissingStreamError
     from core.workflows.subtitle_sync_scan import NoEligibleStreamError, StreamSelectionError
     from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
 
+    if isinstance(exc, FileNotFoundError):
+        tool = next((name for name in ("ffmpeg", "ffprobe") if exc.filename == ctx.tool(name)), None)
+        return ApiError(ErrorCode.TOOL_MISSING, f"Outil introuvable : {tool} ({exc.filename}).") if tool else exc
     if str(exc) == IMAGE_SUBTITLES_UNSUPPORTED:
         return ApiError(ErrorCode.VALIDATION, f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.")
     if isinstance(exc, (MissingStreamError, StreamSelectionError, NoEligibleStreamError)):
@@ -108,8 +112,8 @@ def subtitle_cues(request: SubtitleCuesRequest, ctx: ExecutionContext) -> Subtit
         track = _cancellable_analysis(ctx, lambda: read_subtitle_cues(
             request.input, stream, ffmpeg=ctx.tool("ffmpeg"), ffprobe=ffprobe, cancel_event=ctx.cancel.event,
             cache=cache))
-    except SubtitleSyncError as exc:
-        raise _subtitle_errors(exc) from exc
+    except (SubtitleSyncError, FileNotFoundError) as exc:
+        raise _subtitle_errors(exc, ctx) from exc
     for warning in track.warnings:
         ctx.events.log("warning", warning)
     cues = tuple(
@@ -230,7 +234,7 @@ def _cadence_options(request: SubtitleCompareRequest, ctx: ExecutionContext, cac
     if mode == "explicit":
         try:
             explicit = detect_cadence_from_metadata(fps[0], fps[1])
-        except (ValueError, ZeroDivisionError) as exc:
+        except (ValueError, ZeroDivisionError, OverflowError) as exc:
             raise ApiError(ErrorCode.INVALID_REQUEST, f"Cadences illisibles : {exc}") from exc
         if explicit is None:
             raise ApiError(ErrorCode.INVALID_REQUEST, f"Aucune conversion de cadence entre {fps[0]} et {fps[1]}.")
@@ -289,8 +293,8 @@ def sync_subtitle_compare(request: SubtitleCompareRequest, ctx: ExecutionContext
     calibration = load_calibration(request.calibration) if request.calibration is not None else None
     reference_calibration = (load_calibration(request.reference_calibration, "reference_calibration")
                              if request.reference_calibration is not None else None)
-    if calibration is not None and (request.cadence is not None or request.cadence_reference_fps is not None
-                                    or request.cadence_target_fps is not None):
+    if calibration is not None and any(value is not None for value in (
+            request.cadence, request.cadence_reference_fps, request.cadence_target_fps, request.cadence_method)):
         raise ApiError(ErrorCode.INVALID_REQUEST, "cadence : mesure libre seulement (la calibration porte la sienne).")
     cache = PreparationCache()
     log = ctx.events.log
@@ -311,9 +315,9 @@ def sync_subtitle_compare(request: SubtitleCompareRequest, ctx: ExecutionContext
                 request.ref, stream_ref, request.target, stream_target, reference=reference, target=target,
                 detect_cuts=request.detect_cuts, cadence=options, log=lambda message: log("info", message),
                 cache=cache))
-    except SubtitleSyncError as exc:
+    except (SubtitleSyncError, FileNotFoundError) as exc:
         ctx.cancel.raise_if_cancelled()
-        raise _subtitle_errors(exc) from exc
+        raise _subtitle_errors(exc, ctx) from exc
     ctx.events.progress(pct=100.0, stage="appariement")
     if calibration is not None:
         for warning in comparison.warnings:

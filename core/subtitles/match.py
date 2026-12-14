@@ -1811,7 +1811,7 @@ def _identified(cues: Sequence[SubtitleCue]) -> list[SubtitleCue]:
     return [cue if cue.cue_id is not None else replace(cue, cue_id=("", index)) for index, cue in enumerate(ordered)]
 
 
-def _placed(cues: Sequence[SubtitleCue], calibration: SyncCalibration | None
+def _placed(cues: Sequence[SubtitleCue], calibration: SyncCalibration | None, guard: _Cancel
             ) -> tuple[list[SubtitleCue], tuple[CueId, ...]]:
     """Répliques placées par ``calibration`` (début et fin réellement joués ; ``None`` : à leurs temps) et
     identifiants de celles qu'elle ne joue plus."""
@@ -1820,6 +1820,7 @@ def _placed(cues: Sequence[SubtitleCue], calibration: SyncCalibration | None
     placed: list[SubtitleCue] = []
     removed: list[CueId] = []
     for cue in cues:
+        guard.tick()
         span = _placed_span(calibration, [cue])
         if span is None:
             assert cue.cue_id is not None
@@ -1845,11 +1846,13 @@ def compare_under_calibration(
     alignement monotone dans une bande de ±2 s autour des positions données, écarts sous ces calibrations (une autre
     calibration donne d'autres couples). Même similarité que la mesure (texte, ou indices neutres entre langues)."""
     guard = _Cancel(cancel)
+    guard.check()
     reference, target = _identified(reference), _identified(target)
     same = same_language(reference, target, reference_language, target_language)
-    ref_placed, ref_removed = _placed(reference, reference_calibration)
-    tgt_placed, tgt_removed = _placed(target, calibration)
+    ref_placed, ref_removed = _placed(reference, reference_calibration, guard)
+    tgt_placed, tgt_removed = _placed(target, calibration, guard)
     method = "text" if same else "layout"
+    guard.check()
     if not ref_placed or not tgt_placed:
         return SubtitleComparison((), tuple(cue.cue_id for cue in ref_placed if cue.cue_id is not None),
                                   tuple(cue.cue_id for cue in tgt_placed if cue.cue_id is not None),
@@ -1869,6 +1872,7 @@ def compare_under_calibration(
         ))
     matched_ref = {position for edge in chain for position in range(edge.i0, edge.i1 + 1)}
     matched_tgt = {position for edge in chain for position in range(edge.j0, edge.j1 + 1)}
+    guard.check()
     return SubtitleComparison(
         pairs=tuple(pairs),
         unmatched_reference=tuple(_cue_id(item) for position, item in enumerate(ref_items)

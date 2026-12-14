@@ -938,6 +938,10 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
             extraction = _Extraction(base_s, origin_s)
         result = ffmpeg_cues(path, index if index is not None else stream, ffmpeg=ffmpeg, run=run,
                              track_key=track_key, language=language, extraction=extraction)
+        # Codec de la piste lue, jamais celui du format intermédiaire (« -f srt ») ; inconnu : celui du repli.
+        source_codec = str(entry.get("codec_name") or codec or "")
+        if source_codec:
+            result = replace(result, codec=source_codec)
         if warnings:
             result = replace(result, warnings=(*result.warnings, *warnings))
     checked(result)
