@@ -126,12 +126,13 @@ def test_coherent_sync_accepted_unless_rejected():
 
 
 def _review_panel(choice, proposal=None):
+    from core.workflows.sync_panel_state import SyncPanelState, SyncView
     from ui.panels.remux_panel import panel
     target = SimpleNamespace(entry_id="target", mkv_tid=2, file_id="f1")
     reference = SimpleNamespace(entry_id="reference", mkv_tid=1, file_id="f0")
     calls: dict[str, list] = {"log": [], "finished": [], "done": [], "studio": []}
     fake = SimpleNamespace(
-        _track_table=SimpleNamespace(current_tracks=lambda: [target, reference]),
+        _sync_view=lambda: SyncView(SyncPanelState(tracks=(target, reference))),  # type: ignore[arg-type]
         log_message=SimpleNamespace(emit=lambda level, text: calls["log"].append((level, text))),
         audio_sync_finished=SimpleNamespace(emit=lambda ok, _meta: calls["finished"].append(ok)),
         _confirm_coherent_sync=lambda *args: calls.setdefault("confirm", []).append(args) or choice,

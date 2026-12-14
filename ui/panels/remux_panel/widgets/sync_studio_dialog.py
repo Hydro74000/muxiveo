@@ -292,6 +292,9 @@ class SyncStudioDialog(QDialog):
         #: ``manual`` (retouchée, ou synchro actuelle) ; lue par le Conteneur à la validation.
         self._initial_action = "measurement" if review_ranges_ms else "manual"
         self.result_action = self._initial_action
+        #: Proposition et validation rapide d'ouverture, rétablies par « Réinitialiser » (zones, nature, résumé).
+        self._initial_review = (tuple(review_ranges_ms), review_kind, review_details)
+        self._initial_quick = self.quick_validated
         self.review_ranges_ms: tuple[tuple[float, float], ...] = ()
         self._review_message = ""  # consignes des zones à relire (et résultat de la mesure), réaffichées à chaque saut
         self._apply_btn: QPushButton | None = None
@@ -417,11 +420,16 @@ class SyncStudioDialog(QDialog):
                 "Synchro actuelle validée par la vérification rapide (mesures ponctuelles)."
             ))
         if review_ranges_ms:
-            self._set_review_ranges(review_ranges_ms, kind=review_kind)
-            if review_details and self._review_message:
-                self._review_message = "\n".join([self._review_message, review_details])
-                self.listen_status.setText(self._review_message)
+            self._show_initial_review()
             QTimer.singleShot(0, lambda: self._goto_review_range(0))
+
+    def _show_initial_review(self) -> None:
+        """Zones à relire de la proposition d'ouverture (aucune : celles d'une mesure abandonnée sont retirées)."""
+        ranges, kind, details = self._initial_review
+        self._set_review_ranges(ranges, kind=kind)
+        if details and self._review_message:
+            self._review_message = "\n".join([self._review_message, details])
+            self.listen_status.setText(self._review_message)
 
     def _build_cadence_frame(self, mismatch) -> QFrame:
         """Conversion de cadence : case d'application, hauteur analysée et méthode audio."""
@@ -1320,6 +1328,7 @@ class SyncStudioDialog(QDialog):
     def _reset_shifts(self) -> None:
         self._stop_playback()
         self.current_calibration = self._initial_calibration
+        self.quick_validated = self._initial_quick
         self._cadence_method_set = self._initial_calibration.active_cadence is not None
         self._cadence_unchecked = self._initial_declined
         self._sync_cadence_controls()
@@ -1332,6 +1341,7 @@ class SyncStudioDialog(QDialog):
         self.waveform.set_shift(seg.shift_ms)
         self._refresh_segment_controls()
         self._select_segment(self._current_segment_index)
+        self._show_initial_review()
         self._emit_calibration(self._initial_action)
         self._clear_section()
 

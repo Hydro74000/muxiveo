@@ -2638,9 +2638,9 @@ class RemuxPanel(QWidget):
         reference_entry_id = resolved_reference
         ranges_ms = tuple(ranges_ms)
         zones = format_sync_ranges(ranges_ms)
-        tracks_by_id = {track.entry_id: track for track in self._track_table.current_tracks()}
-        target = tracks_by_id.get(entry_id)
-        reference = tracks_by_id.get(reference_entry_id)
+        view = self._sync_view()
+        # Référence retirée que suit encore le lien de la source mesurée : acceptée comme pour une mesure définitive.
+        target, reference = view.track(entry_id), view.reference_track(reference_entry_id)
         if getattr(proposal, "kind", "gaps") == "samples":
             measured, total = proposal.windows
             self.log_message.emit("WARN", translate_text(
@@ -2946,9 +2946,9 @@ class RemuxPanel(QWidget):
             calibration = replace(calibration, confidence=float(measurement.confidence))
         ranges_ms = tuple(ranges_ms)
         zones = format_sync_ranges(ranges_ms)
-        tracks_by_id = {track.entry_id: track for track in self._track_table.current_tracks()}
-        target = tracks_by_id.get(entry_id)
-        reference = tracks_by_id.get(reference_entry_id)
+        view = self._sync_view()
+        # Référence retirée que suit encore le lien de la source mesurée : acceptée comme pour une mesure définitive.
+        target, reference = view.track(entry_id), view.reference_track(reference_entry_id)
         self.log_message.emit("WARN", translate_text(
             "Synchro de sous-titres à valider : {count} jonction(s) sans position sûre ({zones}).",
             count=len(ranges_ms), zones=zones,

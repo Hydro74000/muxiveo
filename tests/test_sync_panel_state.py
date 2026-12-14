@@ -487,14 +487,10 @@ def test_proposal_edited_in_the_studio_is_a_manual_setting(panel_env, monkeypatc
     assert target.time_shift_ms == shift and decision.outcome.negligible is (shift == 0)
 
 
-def test_dialog_tells_whether_its_result_was_edited(qt_app, tmp_path, monkeypatch):
+def test_dialog_tells_whether_its_result_was_edited(qt_app, tmp_path, offline_studio):
     """Vrai dialogue : proposition = mesure ; retouche = réglage ; réinitialisation = provenance d'ouverture."""
-    from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
-
-    monkeypatch.setattr(SyncStudioDialog, "_load_segment_audio_async", lambda *_a, **_k: None)
-    monkeypatch.setattr(SyncStudioDialog, "_resolve_cadence_method", lambda *_a, **_k: None)
     for ranges, opened in ((((0.0, 1_000.0),), ORIGIN_MEASUREMENT), ((), ORIGIN_MANUAL)):
-        dialog = SyncStudioDialog(
+        dialog = offline_studio(
             target_entry=TrackEntry(3, "subtitle", "SubRip", "", "fre", "", file_id="B"),
             target_source_path=tmp_path / "b.mkv", target_stream_index=3,
             reference_entry=TrackEntry(2, "subtitle", "SubRip", "", "fre", "", file_id="A"),
@@ -508,6 +504,135 @@ def test_dialog_tells_whether_its_result_was_edited(qt_app, tmp_path, monkeypatc
             assert dialog.result_action == opened and dialog.result_calibration()[1] == 400
         finally:
             dialog.close()
+
+
+@pytest.fixture
+def offline_studio(monkeypatch):
+    """Vrai dialogue du Synchro Studio, sans lecture de média."""
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+
+    monkeypatch.setattr(SyncStudioDialog, "_load_segment_audio_async", lambda *_a, **_k: None)
+    monkeypatch.setattr(SyncStudioDialog, "_resolve_cadence_method", lambda *_a, **_k: None)
+    return SyncStudioDialog
+
+
+def test_reset_drops_the_proposal_measured_in_the_studio(panel_env, monkeypatch, offline_studio):
+    """Studio ouvert à la main, mesure à relire puis « Réinitialiser » et validation : rien n'est appliqué."""
+    from PySide6.QtWidgets import QDialog
+
+    panel, tracks, _logs = panel_env
+    a_srt, (b_audio, srt, _pgs) = tracks["A"][1], tracks["B"]
+    panel._on_audio_sync_done(b_audio.entry_id, tracks["A"][0].entry_id, 600, .95, None)
+    seen, dialogs = _watch(panel, monkeypatch), []
+
+    def validated_after_reset(dialog):
+        quick = dataclasses.replace(_CUTS, quick_check=True)
+        dialog._on_auto_sync_review(quick, ((58_000.0, 62_000.0),), "junctions")
+        assert dialog.review_ranges_ms and dialog.result_action == ORIGIN_MEASUREMENT and dialog.quick_validated
+        dialog._reset_shifts()
+        dialogs.append((dialog.review_ranges_ms, dialog.result_action, dialog.quick_validated))
+        dialog.close()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(offline_studio, "exec", validated_after_reset)
+    monkeypatch.setattr(panel, "_subtitle_sync_reference_choices", lambda _entry: [("A", a_srt)])
+    monkeypatch.setattr(panel, "_same_source_reference_choices", lambda _entry: [])
+    links = dict(panel._sync_links)
+    panel._on_sync_studio_requested(srt)
+    assert dialogs == [((), ORIGIN_MANUAL, False)]
+    ((action, _preview, decision),) = seen
+    assert action.kind == KIND_MANUAL and decision.outcome.route == "unchanged" and panel._sync_links == links
+
+
+def test_reset_restores_the_proposal_the_studio_was_opened_with(qt_app, tmp_path, offline_studio):
+    dialog = offline_studio(
+        target_entry=TrackEntry(3, "subtitle", "SubRip", "", "fre", "", file_id="B"),
+        target_source_path=tmp_path / "b.mkv", target_stream_index=3,
+        reference_entry=TrackEntry(2, "subtitle", "SubRip", "", "fre", "", file_id="A"),
+        reference_source_path=tmp_path / "a.mkv", reference_stream_index=2,
+        calibration=_linear(400), review_ranges_ms=((0.0, 1_000.0),), review_kind="junctions", review_details="résumé")
+    try:
+        message = dialog._review_message
+        dialog._on_auto_sub_sync_ready(_linear(90))
+        assert dialog.review_ranges_ms == ()
+        dialog._reset_shifts()
+        assert dialog.review_ranges_ms == ((0.0, 1_000.0),) and dialog.result_action == ORIGIN_MEASUREMENT
+        assert dialog._review_message == message == dialog.listen_status.text() and message.endswith("résumé")
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize("choice", ["apply", "review"])
+@pytest.mark.parametrize("scope", ["audio", "subtitle"])
+def test_proposal_against_a_removed_reference_is_still_offered(panel_env, monkeypatch, scope, choice):
+    """Référence retirée pendant l'analyse, encore suivie par le lien de la source : la proposition se valide comme une
+    mesure définitive, à la position de la source de la référence."""
+    from PySide6.QtWidgets import QDialog
+
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as studio_module
+
+    panel, tracks, _logs = panel_env
+    target = tracks["B"][0 if scope == "audio" else 1]
+    removed = _removed_variant(panel, monkeypatch, tracks, follows=True)
+    panel._apply_source_sync_offset("A", 200)  # la source de la référence bouge après son retrait
+    opened: list[dict] = []
+
+    class _Dialog:
+        result_action, cadence_declined = ORIGIN_MEASUREMENT, False
+
+        def __init__(self, **kwargs):
+            opened.append(kwargs)
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def result_calibration(self):
+            return _linear(90), 90
+
+    monkeypatch.setattr(studio_module, "SyncStudioDialog", _Dialog)
+    proposed: list[SyncCalibration] = []
+    monkeypatch.setattr(panel, "_confirm_coherent_sync", lambda target_, reference, measured, *_a: (
+        proposed.append(panel._proposed_sync(target_, reference, measured)) or choice))
+    seen, finished = _watch(panel, monkeypatch), []
+    getattr(panel, f"{scope}_sync_finished").connect(lambda ok, _meta: finished.append(ok))
+    getattr(panel, f"_on_{scope}_sync_review")(target.entry_id, removed, _linear(90), ((0.0, 1_000.0),))
+    ((_action, preview, decision),) = seen
+    assert finished == [True] and decision.outcome.reference_id == removed
+    assert preview.target == _linear(290) and [cal.segments for cal in proposed] == [_linear(290).segments]
+    assert [kwargs["reference_source_path"].name for kwargs in opened] == (["A.mkv"] if choice == "review" else [])
+
+
+@pytest.mark.parametrize(("origin", "shift", "applied"), [
+    (ORIGIN_MEASUREMENT, 80, True), (ORIGIN_MEASUREMENT, 3, False), (ORIGIN_MANUAL, 80, True), (ORIGIN_MANUAL, 3, True),
+])
+def test_right_click_result_in_the_file_realigns_the_target_alone(panel_env, monkeypatch, origin, shift, applied):
+    """Mesure ou proposition retouchée face à une piste du même fichier : la cible seule, jamais sa source."""
+    from tests.test_remux import _COLOR_A, _track
+
+    panel, tracks, _logs = panel_env
+    b_audio, b_srt, _pgs = tracks["B"]
+    second = _track(4, "audio", file_id="B")
+    panel._source_files[1].tracks.append(second)
+    panel._track_table.append_tracks(_COLOR_A, [second])
+    seen = _watch(panel, monkeypatch)
+    panel._on_audio_sync_done(b_audio.entry_id, second.entry_id, shift, .95, None, origin=origin)
+    assert seen[-1][2].outcome.route == "track" and seen[-1][2].outcome.applied is applied
+    assert [track.time_shift_ms for track in (b_audio, second, b_srt)] == [shift if applied else 0, 0, 0]
+
+
+def test_cuts_starting_at_zero_stay_cancelable_and_remembered(panel_env, monkeypatch):
+    """Coupes au départ à 0 ms : synchro active, annulable, sa mesure mémorisée (synchro approfondie)."""
+    panel, tracks, _logs = panel_env
+    a_audio, (b_audio, b_srt, pgs) = tracks["A"][0], tracks["B"]
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -1_500)))
+    _watch(panel, monkeypatch)
+    panel._on_audio_sync_done(b_audio.entry_id, a_audio.entry_id, 0, .95, cuts)
+    assert b_audio.time_shift_ms == 0 and panel._audio_sync_results == {b_audio.entry_id: (a_audio.entry_id, False)}
+    assert {b_audio.entry_id, b_srt.entry_id} <= panel._auto_sync_entry_ids
+    assert panel._track_table._has_cancelable_auto_sync(b_audio)
+    panel._on_auto_sync_cancel_requested(b_audio)
+    assert not panel._auto_sync_entry_ids and not panel._audio_sync_results
+    assert not panel._track_table._has_cancelable_auto_sync(b_audio) and not pgs.sync_own
 
 
 def test_measure_without_scope_follows_the_type_of_its_target(panel_env):

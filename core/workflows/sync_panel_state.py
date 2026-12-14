@@ -401,11 +401,6 @@ class SyncView:
     def source_label(self, file_id: str) -> str:
         return self.source_labels.get(file_id, file_id)
 
-    def sync_entry_ids_for_file(self, file_id: str) -> set[str]:
-        if not file_id:
-            return set()
-        return {entry.entry_id for entry in self.tracks if entry.file_id == file_id and self.inherits(entry)}
-
     def file_has_shifted_timeline_tracks(self, file_id: str) -> bool:
         if not file_id:
             return False
@@ -706,7 +701,7 @@ class SyncView:
             if effective_calibration(position) is None and not position.segments[0].shift_ms:
                 return measured
             return compose_calibrations(measured, position)
-        return compose_calibrations(measured, self.output_calibration(reference))
+        return compose_calibrations(measured, self.reference_position(reference))
 
     def reference_track(self, reference_id: str) -> TrackEntry | None:
         """Référence chargée, sinon piste retirée que suit encore un lien (position de sa source)."""
@@ -928,17 +923,21 @@ class SyncMachine(SyncView):
         if not file_id:
             return False
         offset_ms = int(offset_ms)
-        sync_entry_ids = self.sync_entry_ids_for_file(file_id)
         source_index = self.source_index(file_id)
         old_chapter_offset_ms = self.chapter_offset_ms(source_index)
         if offset_ms:
             self.source_offsets_ms[file_id] = offset_ms
-            self.chapter_cancelled_ids.discard(file_id)
-            self.auto_ids.update(sync_entry_ids)
         else:
             self.source_offsets_ms.pop(file_id, None)
-            self.chapter_cancelled_ids.discard(file_id)
-            self.auto_ids.difference_update(sync_entry_ids)
+        self.chapter_cancelled_ids.discard(file_id)
+        # Synchro active (`track_sync_active`) : décalage, ou coupes / cadence même au départ à 0 ms.
+        stored = self.calibrations.get(str(source_index))
+        for track in self.tracks:
+            if track.file_id == file_id and self.inherits(track):
+                if offset_ms or effective_calibration(stored, track.track_type) is not None:
+                    self.auto_ids.add(track.entry_id)
+                else:
+                    self.auto_ids.discard(track.entry_id)
         updated = self.apply_time_shift_to_source_tracks(file_id, offset_ms)
         current = self.chapter_calibration(source_index)
         old = current if previous_calibration is CURRENT else previous_calibration
@@ -1887,8 +1886,8 @@ class SyncMachine(SyncView):
         target, reference = self.track(action.entry_id), self.reference_track(reference_id)
         if target is None:
             outcome = SyncOutcome()
-        elif (action.origin == ORIGIN_MEASUREMENT and reference is not None
-              and reference.file_id == target.file_id):
+        elif (reference is not None and reference.file_id == target.file_id
+              and (action.origin == ORIGIN_MEASUREMENT or not action.studio)):
             outcome = self._apply_same_file_measurement(action, target, reference)
         elif action.studio:
             outcome = self._apply_studio(action, target, reference)
@@ -1973,9 +1972,9 @@ class SyncMachine(SyncView):
 
     def _apply_same_file_measurement(self, action: StudioAction, target: TrackEntry,
                                      reference: TrackEntry) -> SyncOutcome:
-        """Mesure face à une piste du même fichier : la cible est recalée seule et suit sa référence, que sa source
-        porte aussi (déplacer la source déplacerait la référence avec elle)."""
-        if (is_negligible(action.measured)
+        """Mesure (ou proposition retouchée, sans seuil) face à une piste du même fichier : la cible est recalée seule
+        et suit sa référence, que sa source porte aussi (déplacer la source déplacerait la référence avec elle)."""
+        if (action.origin == ORIGIN_MEASUREMENT and is_negligible(action.measured)
                 and same_applied_sync(self.output_calibration(target), self.output_calibration(reference))):
             # Écart imperceptible entre deux pistes déjà à la même position : rien à recaler.
             self.negligible_sync_offset(round(action.measured.segments[0].shift_ms), action.measured, target)
