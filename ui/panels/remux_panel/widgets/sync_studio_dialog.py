@@ -288,6 +288,10 @@ class SyncStudioDialog(QDialog):
         self._reference_projection = reference_projection
         self._position_notice = position_notice
         self.quick_validated = bool(quick_validated)
+        #: Provenance de la calibration affichée : ``measurement`` (proposition à relire, synchro automatique) ou
+        #: ``manual`` (retouchée, ou synchro actuelle) ; lue par le Conteneur à la validation.
+        self._initial_action = "measurement" if review_ranges_ms else "manual"
+        self.result_action = self._initial_action
         self.review_ranges_ms: tuple[tuple[float, float], ...] = ()
         self._review_message = ""  # consignes des zones à relire (et résultat de la mesure), réaffichées à chaque saut
         self._apply_btn: QPushButton | None = None
@@ -649,7 +653,8 @@ class SyncStudioDialog(QDialog):
             cadence_pitch_analysis=resolved.cadence_pitch_analysis, cadence_method_auto=True,
         )
         self._refresh_cadence_info()
-        self._emit_calibration()
+        # Méthode « auto » tranchée en arrière-plan : la provenance de la calibration ne change pas.
+        self._emit_calibration(self.result_action)
 
     def _shift_label_text(self) -> str:
         if len(self.current_calibration.segments) <= 1:
@@ -1327,7 +1332,7 @@ class SyncStudioDialog(QDialog):
         self.waveform.set_shift(seg.shift_ms)
         self._refresh_segment_controls()
         self._select_segment(self._current_segment_index)
-        self._emit_calibration()
+        self._emit_calibration(self._initial_action)
         self._clear_section()
 
     def _refresh_segment_controls(self) -> None:
@@ -2171,6 +2176,7 @@ class SyncStudioDialog(QDialog):
         """Calibration changée : ``calibration_changed`` (Conteneur) et ``studio_result`` (action et portée)."""
         from core.workflows.sync_ownership import StudioResult
 
+        self.result_action = action
         self.calibration_changed.emit(self.current_calibration)
         scope = "subtitle" if self.target_entry.is_subtitle else "audio"
         self.studio_result.emit(StudioResult(self.current_calibration, action, scope))

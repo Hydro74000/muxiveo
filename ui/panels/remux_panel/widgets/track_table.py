@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 
 from PySide6.QtCore import QRect, QSize, QTimer, Qt, Signal
@@ -950,6 +951,16 @@ class _TrackTable(QTableWidget):
                     item.setForeground(color)
 
     def current_tracks(self, *, include_embedded: bool = False) -> list[TrackEntry]:
+        """Pistes du tableau, dans l'ordre ; valeurs saisies (case, langue, titre) reportées sur elles."""
+        return self._read_tracks(lambda entry: entry, include_embedded=include_embedded)
+
+    def snapshot_tracks(self) -> list[TrackEntry]:
+        """Copies des pistes portant les valeurs saisies du tableau : aucune piste du tableau n'est modifiée."""
+        return self._read_tracks(copy.copy)
+
+    def _read_tracks(self, target: Callable[[TrackEntry], TrackEntry], *,
+                     include_embedded: bool = False) -> list[TrackEntry]:
+        """Valeurs saisies du tableau reportées sur ``target(piste)`` (la piste elle-même, ou sa copie)."""
         tracks: list[TrackEntry] = []
         for row in range(self.rowCount()):
             item0 = self.item(row, self.COL_CHECK)
@@ -959,6 +970,7 @@ class _TrackTable(QTableWidget):
             if not isinstance(entry, TrackEntry):
                 continue
 
+            entry = target(entry)
             entry.enabled = item0.checkState() == Qt.CheckState.Checked
             lang_item = self.item(row, self.COL_LANG)
             if lang_item:

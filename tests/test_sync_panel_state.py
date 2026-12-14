@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import ast
 import copy
+import dataclasses
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,8 +17,8 @@ from core.workflows.remux_models import TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from core.workflows.sync_ownership import SYNC_OWN_PROTECTED, SYNC_REWRITE_MODE_OFFSET
 from core.workflows.sync_panel_state import (
-    KIND_MANUAL, KIND_REVIEW, ORIGIN_MANUAL, ORIGIN_MEASUREMENT, ChapterEffect, LogEffect, StudioAction, SyncPanelState,
-    decide,
+    KIND_MANUAL, KIND_REVIEW, ORIGIN_MANUAL, ORIGIN_MEASUREMENT, ORPHAN_MEASURE_WARNING, ChapterEffect, LogEffect,
+    StudioAction, SyncPanelState, SyncView, decide,
 )
 
 _CUTS = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -1_500)))
@@ -54,18 +56,28 @@ def panel_env(qt_app, tmp_path):
 
 
 def _track_fields(track: TrackEntry) -> tuple:
-    return (track.entry_id, track.time_shift_ms, track.sync_calibration, track.sync_own, track.sync_rewrite_mode)
+    return (track.entry_id, track.time_shift_ms, track.sync_calibration, track.sync_own, track.sync_rewrite_mode,
+            track.enabled, track.language, track.title, track.remove_closed_captions)
+
+
+def _live_tracks(panel) -> list[TrackEntry]:
+    """Pistes vivantes du tableau, lues sans ``current_tracks`` (qui y reporte les valeurs saisies)."""
+    from PySide6.QtCore import Qt
+
+    table = panel._track_table
+    return [table.item(row, table.COL_CHECK).data(Qt.ItemDataRole.UserRole) for row in range(table.rowCount())]
 
 
 def _snapshot(panel) -> tuple:
-    """Tout ce qu'une synchro modifie dans le panneau."""
+    """Tout ce qu'une synchro modifie dans le panneau, lu sur les objets vivants."""
     return copy.deepcopy((
-        [_track_fields(track) for track in panel._track_table.current_tracks()],
+        [_track_fields(track) for track in _live_tracks(panel)],
         panel._workflow_options, panel._source_sync_offsets_ms, panel._sync_links, panel._track_sync_links,
         panel._own_sync_entry_ids, panel._auto_sync_entry_ids, panel._policy_offset_ids, panel._subtitle_sync_sources,
         panel._chapter_sync_cancelled_source_ids, panel._cadence_declined_source_ids, panel._source_reference_ids,
-        panel._last_reference_ids, panel._removed_reference_tracks, panel._audio_sync_results,
-        panel._cadence_pending,
+        panel._last_reference_ids, panel._audio_sync_results, panel._cadence_pending, panel._mirror_snapshot,
+        panel._removed_reference_equivalents,
+        {entry_id: _track_fields(track) for entry_id, track in panel._removed_reference_tracks.items()},
     ))
 
 
@@ -74,12 +86,12 @@ def _live_positions(panel) -> dict[str, SyncCalibration]:
             if track.track_type in {"audio", "subtitle"}}
 
 
-def _validated_like_preview(panel, action: StudioAction):
-    """Aperçu puis validation de la même action : mêmes positions, et aucun effet de l'aperçu."""
+def _checked(panel, apply, action: StudioAction):
+    """Aperçu puis validation (``apply``) de la même action : mêmes positions, et aucun effet de l'aperçu."""
     before = _snapshot(panel)
     preview = panel.preview_sync_positions(action)
     assert _snapshot(panel) == before
-    decision = panel._apply_sync_action(action)
+    decision = apply(action)
     live = _live_positions(panel)
     assert dict(preview.tracks) == live
     assert preview.target == live[action.entry_id]
@@ -92,9 +104,59 @@ def _validated_like_preview(panel, action: StudioAction):
     assert [_track_fields(track) for track in state.tracks] == [_track_fields(track) for track in decision.state.tracks]
     for name in ("calibrations", "source_offsets_ms", "links", "track_links", "own_ids", "auto_ids", "policy_offset_ids",
                  "subtitle_sources", "chapter_cancelled_ids", "cadence_declined_ids", "source_reference_ids",
-                 "last_reference_ids"):
+                 "last_reference_ids", "audio_results", "followed_mirrors"):
         assert getattr(state, name) == getattr(decision.state, name), name
     return preview, decision
+
+
+def _validated_like_preview(panel, action: StudioAction):
+    return _checked(panel, panel._apply_sync_action, action)
+
+
+def _watch(panel, monkeypatch) -> list[tuple]:
+    """Actions construites par les vrais parcours du panneau : chacune est aperçue puis validée (``_checked``) ;
+    retourne les (action, aperçu, décision) vus."""
+    apply, seen = panel._apply_sync_action, []
+
+    def checked(action):
+        preview, decision = _checked(panel, apply, action)
+        seen.append((action, preview, decision))
+        return decision
+
+    monkeypatch.setattr(panel, "_apply_sync_action", checked)
+    return seen
+
+
+def _studio(panel, monkeypatch, target, reference, result: SyncCalibration | None, *, action: str = ORIGIN_MANUAL,
+            review=(), quick: bool = False, declined: bool = False) -> None:
+    """Parcours réel du Synchro Studio ouvert à la main, dialogue remplacé ; ``result`` absent : validé tel quel."""
+    from PySide6.QtWidgets import QDialog
+
+    from ui.panels.remux_panel.widgets import sync_studio_dialog as studio_module
+
+    class _Dialog:
+        review_ranges_ms, result_action, quick_validated, cadence_declined = review, action, quick, declined
+
+        def __init__(self, *_a, **kwargs):
+            self.calibration = result if result is not None else kwargs["calibration"]
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def result_calibration(self):
+            return self.calibration, round(self.calibration.segments[0].shift_ms)
+
+    monkeypatch.setattr(studio_module, "SyncStudioDialog", _Dialog)
+    monkeypatch.setattr("ui.panels.remux_panel.panel._AudioSyncReferenceDialog", lambda choices, **_k: SimpleNamespace(
+        exec=lambda: QDialog.DialogCode.Accepted, selected_entry=lambda: reference))
+    panel._on_sync_studio_requested(target)
+
+
+def _own(panel, track: TrackEntry, shift_ms: int) -> None:
+    """Synchro propre saisie par l'utilisateur."""
+    track.sync_own, track.sync_calibration = "user", _linear(shift_ms).to_dict()
+    panel._own_sync_entry_ids.add(track.entry_id)
+    panel._track_table.update_time_shift(track.entry_id, shift_ms)
 
 
 def _linear(shift_ms: float) -> SyncCalibration:
@@ -119,9 +181,7 @@ def test_own_sync_at_zero_leaves_its_source(panel_env):
     panel, tracks, _logs = panel_env
     audio, srt, _pgs = tracks["B"]
     panel._apply_source_sync_offset("B", 300)
-    srt.sync_own, srt.sync_calibration = "user", _linear(0).to_dict()
-    panel._own_sync_entry_ids.add(srt.entry_id)
-    panel._track_table.update_time_shift(srt.entry_id, 0)
+    _own(panel, srt, 0)
     action = StudioAction(srt.entry_id, _linear(0), tracks["A"][1].entry_id, shown=_linear(80))
     preview, decision = _validated_like_preview(panel, action)
     assert decision.outcome.route == "own"
@@ -167,18 +227,64 @@ def test_chain_follows_the_intermediate_source(panel_env):
     assert preview.tracks[c_srt.entry_id] == _linear(720)
 
 
-def test_removed_reference_keeps_the_position_of_its_source(panel_env):
-    panel, tracks, _logs = panel_env
-    b_audio = tracks["B"][0]
-    removed = copy.copy(tracks["A"][1])
-    removed.entry_id = "retirée"
+def _removed_variant(panel, monkeypatch, tracks, *, follows: bool) -> str:
+    """Variante de l'audio de A (source à +150 ms), sur laquelle B a été mesurée, puis retirée. ``follows`` : la piste
+    d'origine, recalée seule, ne peut pas la remplacer, le lien de B suit encore la position de sa source."""
+    a_audio, b_audio = tracks["A"][0], tracks["B"][0]
     panel._apply_source_sync_offset("A", 150)
-    panel._removed_reference_tracks[removed.entry_id] = removed
-    action = StudioAction(tracks["B"][1].entry_id, _linear(90), removed.entry_id, kind=KIND_REVIEW,
-                          origin=ORIGIN_MEASUREMENT, scope="subtitle")
-    preview, _decision = _validated_like_preview(panel, action)
+    panel.add_audio_track_variant(a_audio, entry_id="variante", codec="aac", bitrate_kbps=192)
+    variant = next(track for track in _live_tracks(panel) if track.entry_id == "variante")
+    panel._on_audio_sync_done(b_audio.entry_id, "variante", 20, .95, None)
+    if follows:
+        _studio(panel, monkeypatch, a_audio, variant, _linear(200))
+    panel.remove_audio_track_variant("variante")
+    return "variante"
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_removed_reference_keeps_the_position_of_its_source(panel_env, monkeypatch, own):
+    panel, tracks, _logs = panel_env
+    b_audio, srt, _pgs = tracks["B"]
+    removed = _removed_variant(panel, monkeypatch, tracks, follows=True)
+    assert panel._sync_links["B"].reference_entry_id == removed and panel._source_calibration("A") == _linear(150)
+    if own:
+        _own(panel, srt, 10)
+    seen, finished = _watch(panel, monkeypatch), []
+    panel.subtitle_sync_finished.connect(lambda ok, _meta: finished.append(ok))
+    panel._on_subtitle_sync_done(srt.entry_id, removed, 90, .95, None)
+    ((_action, preview, decision),) = seen
+    assert finished == [True] and decision.outcome.reference_id == removed
+    assert decision.outcome.route == ("own" if own else "source")
     assert preview.reference == _linear(150) and preview.target == _linear(240)
-    assert preview.audio[b_audio.entry_id] == _linear(240)
+    assert preview.audio[b_audio.entry_id] == _linear(170 if own else 240)
+
+
+def test_removed_reference_is_replaced_by_its_equivalent(panel_env, monkeypatch):
+    panel, tracks, _logs = panel_env
+    a_audio, b_audio = tracks["A"][0], tracks["B"][0]
+    removed = _removed_variant(panel, monkeypatch, tracks, follows=False)
+    seen = _watch(panel, monkeypatch)
+    panel._on_audio_sync_done(b_audio.entry_id, removed, 90, .95, None)
+    ((_action, preview, decision),) = seen
+    assert decision.outcome.reference_id == a_audio.entry_id == panel._sync_links["B"].reference_entry_id
+    assert preview.reference == _linear(150) and preview.target == _linear(240)
+    assert panel._audio_sync_results[b_audio.entry_id] == (a_audio.entry_id, False)
+
+
+@pytest.mark.parametrize("scope", ["audio", "subtitle"])
+def test_orphan_measure_is_discarded_by_the_preview_and_the_validation(panel_env, monkeypatch, scope):
+    panel, tracks, logs = panel_env
+    target = tracks["B"][0 if scope == "audio" else 1]
+    panel._apply_source_sync_offset("B", 60)
+    seen, finished = _watch(panel, monkeypatch), []
+    getattr(panel, f"{scope}_sync_finished").connect(lambda ok, _meta: finished.append(ok))
+    before = _snapshot(panel)
+    getattr(panel, f"_on_{scope}_sync_done")(target.entry_id, "inconnue", 900, .95, None)
+    ((_action, preview, decision),) = seen
+    assert decision.outcome.orphan and not decision.outcome.applied
+    assert preview.reference is None and preview.target == _linear(60)
+    assert finished == [False] and _snapshot(panel) == before
+    assert [entry for entry in logs if entry[0] == "WARN"] == [("WARN", translate_text(ORPHAN_MEASURE_WARNING))]
 
 
 def test_physical_mirror_places_the_subtitles_like_the_route(panel_env):
@@ -306,6 +412,138 @@ def test_cut_measure_protects_the_bitmap_of_the_source(panel_env, origin):
     assert any(level == "WARN" and "#3" in text for level, text in logs)
 
 
+# ── Parcours réels du panneau ───────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("subtitles", ["mirror", "none"])
+@pytest.mark.parametrize("mode", ["container", "physical"])
+@pytest.mark.parametrize("caller", ["studio_audio", "studio_subtitle", "studio_measure", "audio", "subtitle"])
+def test_every_validation_path_matches_its_preview(panel_env, monkeypatch, caller, mode, subtitles):
+    """Studio (réglage, mesure) et mesures du clic droit : même action pour l'aperçu et la validation, référence
+    décalée, audio en ``container`` / ``physical``, sous-titres en miroir ou non ; coupes puis décalage constant."""
+    panel, tracks, _logs = panel_env
+    (a_audio, a_srt), (b_audio, b_srt, _pgs) = tracks["A"], tracks["B"]
+    panel._workflow_options.update(sync_mode=mode, sync_subtitles=subtitles)
+    panel._rebuild_preview()
+    panel._apply_source_sync_offset("A", 250)
+    audio = caller in {"audio", "studio_audio"}
+    target, reference = (b_audio, a_audio) if audio else (b_srt, a_srt)
+    origin = ORIGIN_MEASUREMENT if caller in {"audio", "subtitle", "studio_measure"} else ORIGIN_MANUAL
+    seen = _watch(panel, monkeypatch)
+    for calibration in (_CUTS, _linear(-320)):
+        if caller.startswith("studio"):
+            _studio(panel, monkeypatch, target, reference, calibration, action=origin)
+        else:
+            getattr(panel, f"_on_{caller}_sync_done")(target.entry_id, reference.entry_id, 0, .9, calibration)
+        action, preview, decision = seen[-1]
+        assert (action.origin, action.scope, action.studio) == (
+            origin, "audio" if audio else "subtitle", caller.startswith("studio"))
+        position = panel._output_calibration(reference).segments[0].shift_ms
+        assert [segment.shift_ms for segment in preview.target.segments] == [
+            segment.shift_ms + position for segment in calibration.segments]
+        assert decision.outcome.applied
+        # Sous-titre hors miroir : lui seul ; sinon toute sa source.
+        assert decision.outcome.route == ("source" if audio or subtitles == "mirror" else "own")
+    assert len(seen) == 2
+
+
+def test_studio_measurement_keeps_its_origin(panel_env, monkeypatch):
+    """Mesure du studio qui retrouve la calibration affichée : appliquée (nature du lien, sous-titres image placés par la
+    politique) ; même calibration réglée à la main : rien."""
+    panel, tracks, _logs = panel_env
+    (a_audio, a_srt), (b_audio, srt, pgs) = tracks["A"], tracks["B"]
+    panel._on_audio_sync_done(b_audio.entry_id, a_audio.entry_id, 600, .95, None)
+    seen = _watch(panel, monkeypatch)
+    _studio(panel, monkeypatch, srt, a_srt, None)
+    assert seen[-1][2].outcome.route == "unchanged" and panel._sync_links["B"].measured_kind == "audio"
+    _studio(panel, monkeypatch, srt, a_srt, None, action=ORIGIN_MEASUREMENT)
+    assert seen[-1][2].outcome.route == "source" and panel._sync_links["B"].measured_kind == "subtitle"
+    assert pgs.sync_rewrite_mode == SYNC_REWRITE_MODE_OFFSET
+    # Décalage de 3 ms : réglé à la main il vaut, mesuré il est négligeable.
+    _studio(panel, monkeypatch, srt, a_srt, _linear(3))
+    assert srt.time_shift_ms == 3
+    _studio(panel, monkeypatch, srt, a_srt, _linear(4), action=ORIGIN_MEASUREMENT)
+    assert seen[-1][2].outcome.negligible and srt.time_shift_ms == 0
+
+
+@pytest.mark.parametrize(("action", "shift"), [(ORIGIN_MEASUREMENT, 0), (ORIGIN_MANUAL, 3)])
+@pytest.mark.parametrize("scope", ["audio", "subtitle"])
+def test_proposal_edited_in_the_studio_is_a_manual_setting(panel_env, monkeypatch, scope, action, shift):
+    """Proposition relue dans le studio : retouchée à +3 ms, elle est appliquée telle quelle ; mesurée à +3 ms, elle
+    reste négligeable."""
+    from PySide6.QtWidgets import QDialog
+
+    panel, tracks, _logs = panel_env
+    index = 0 if scope == "audio" else 1
+    target, reference = tracks["B"][index], tracks["A"][index]
+    dialog = SimpleNamespace(result_action=action, cadence_declined=False, exec=lambda: QDialog.DialogCode.Accepted,
+                             result_calibration=lambda: (_linear(3), 3))
+    monkeypatch.setattr(panel, "_confirm_coherent_sync", lambda *_a: "review")
+    monkeypatch.setattr(panel, "_sync_studio_dialog", lambda *_a, **_k: dialog)
+    seen = _watch(panel, monkeypatch)
+    getattr(panel, f"_on_{scope}_sync_review")(target.entry_id, reference.entry_id, _linear(400), ((0.0, 1_000.0),))
+    ((seen_action, _preview, decision),) = seen
+    assert (seen_action.origin, seen_action.kind, seen_action.studio) == (action, KIND_REVIEW, False)
+    assert target.time_shift_ms == shift and decision.outcome.negligible is (shift == 0)
+
+
+def test_dialog_tells_whether_its_result_was_edited(qt_app, tmp_path, monkeypatch):
+    """Vrai dialogue : proposition = mesure ; retouche = réglage ; réinitialisation = provenance d'ouverture."""
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+
+    monkeypatch.setattr(SyncStudioDialog, "_load_segment_audio_async", lambda *_a, **_k: None)
+    monkeypatch.setattr(SyncStudioDialog, "_resolve_cadence_method", lambda *_a, **_k: None)
+    for ranges, opened in ((((0.0, 1_000.0),), ORIGIN_MEASUREMENT), ((), ORIGIN_MANUAL)):
+        dialog = SyncStudioDialog(
+            target_entry=TrackEntry(3, "subtitle", "SubRip", "", "fre", "", file_id="B"),
+            target_source_path=tmp_path / "b.mkv", target_stream_index=3,
+            reference_entry=TrackEntry(2, "subtitle", "SubRip", "", "fre", "", file_id="A"),
+            reference_source_path=tmp_path / "a.mkv", reference_stream_index=2,
+            calibration=_linear(400), review_ranges_ms=ranges)
+        try:
+            assert dialog.result_action == opened
+            dialog.spin_shift.setValue(403.0)
+            assert dialog.result_action == ORIGIN_MANUAL and dialog.result_calibration()[1] == 403
+            dialog._reset_shifts()
+            assert dialog.result_action == opened and dialog.result_calibration()[1] == 400
+        finally:
+            dialog.close()
+
+
+def test_measure_without_scope_follows_the_type_of_its_target(panel_env):
+    """Mesure d'un SRT à synchro propre, sans portée : parcours des sous-titres (elle ne rejoint pas sa source)."""
+    panel, tracks, _logs = panel_env
+    srt = tracks["B"][1]
+    _own(panel, srt, 100)
+    state = panel._capture_sync_state()
+    action = StudioAction(srt.entry_id, _linear(600), tracks["A"][1].entry_id, origin=ORIGIN_MEASUREMENT, studio=False)
+    implied = decide(state, action)
+    explicit = decide(state, dataclasses.replace(action, scope="subtitle"))
+    assert implied.outcome == explicit.outcome and implied.outcome.route == "own"
+    assert implied.state == explicit.state and implied.state.track(srt.entry_id).sync_own == "user"
+    assert implied.positions.audio[tracks["B"][0].entry_id] == _linear(0)
+
+
+@pytest.mark.parametrize("caller", ["studio", "measure"])
+def test_realignment_in_the_file_forgets_the_last_external_measure(panel_env, monkeypatch, caller):
+    from tests.test_remux import _COLOR_A, _track
+
+    panel, tracks, _logs = panel_env
+    a_audio, b_audio = tracks["A"][0], tracks["B"][0]
+    second = _track(4, "audio", file_id="B")
+    panel._source_files[1].tracks.append(second)
+    panel._track_table.append_tracks(_COLOR_A, [second])
+    quick = dataclasses.replace(_linear(600), quick_check=True)
+    panel._on_audio_sync_done(b_audio.entry_id, a_audio.entry_id, 600, .95, quick)
+    assert panel._audio_sync_results == {b_audio.entry_id: (a_audio.entry_id, True)}
+    _watch(panel, monkeypatch)
+    if caller == "studio":
+        _studio(panel, monkeypatch, b_audio, second, _linear(45))
+    else:
+        panel._on_audio_sync_done(b_audio.entry_id, second.entry_id, 45, .95, None)
+    assert b_audio.time_shift_ms == 645 and panel._audio_sync_results == {}
+
+
 def test_removed_target_decides_nothing(panel_env):
     panel, tracks, logs = panel_env
     before = _snapshot(panel)
@@ -333,7 +571,7 @@ def test_preview_neither_mutates_nor_signals(panel_env, monkeypatch):
         if isinstance(getattr(panel, name, None), SignalInstance) and name not in {"destroyed", "log_message"}:
             getattr(panel, name).connect(lambda *_a, _name=name: called.append(_name))
     for name in ("_apply_sync_decision", "_update_chapters_from_sources", "_sync_selected_chapters_after_source_offset_change",
-                 "_forget_source_analyses", "_schedule_cadence_method", "_rebuild_preview", "_emit_signals",
+                 "_forget_analyses", "_schedule_cadence_method", "_rebuild_preview", "_emit_signals",
                  "_refresh_sync_action_buttons"):
         spy(panel, name)
     chapters = panel._chapter_panel
@@ -365,6 +603,100 @@ def test_decision_leaves_the_captured_state_untouched(panel_env):
     # État capturé détaché du panneau : une piste modifiée ensuite ne le change pas.
     tracks["B"][0].time_shift_ms = 4_321
     assert state.track(tracks["B"][0].entry_id).time_shift_ms != 4_321
+
+
+def test_capture_leaves_the_edited_cells_out_of_the_live_tracks(panel_env):
+    """Titre saisi avec des espaces, langue et case modifiées sans être encore reportés : l'aperçu les lit sur des
+    copies, les pistes du tableau gardent leurs valeurs."""
+    from PySide6.QtCore import Qt
+
+    panel, tracks, _logs = panel_env
+    srt, table = tracks["B"][1], panel._track_table
+    row = next(row for row in range(table.rowCount())
+               if table.item(row, table.COL_CHECK).data(Qt.ItemDataRole.UserRole) is srt)
+    table.blockSignals(True)
+    table.item(row, table.COL_TITLE).setText("  Forcés  ")
+    table.item(row, table.COL_LANG).setText("eng")
+    table.item(row, table.COL_CHECK).setCheckState(Qt.CheckState.Unchecked)
+    table.blockSignals(False)
+    values = (srt.title, srt.language, srt.enabled)
+    assert values != ("Forcés", "eng", False)
+    before = _snapshot(panel)
+    captured = panel._capture_sync_state().track(srt.entry_id)
+    panel.preview_sync_positions(StudioAction(srt.entry_id, _linear(600), tracks["A"][1].entry_id))
+    assert captured is not srt and (captured.title, captured.language, captured.enabled) == ("Forcés", "eng", False)
+    assert (srt.title, srt.language, srt.enabled) == values and _snapshot(panel) == before
+
+
+def test_captured_state_is_deeply_frozen(panel_env, monkeypatch):
+    """Calibrations à coupes préexistantes (piste, source, piste retirée) modifiées en place après la capture : ni
+    l'état capturé ni l'état décidé ne changent."""
+    panel, tracks, _logs = panel_env
+    removed = _removed_variant(panel, monkeypatch, tracks, follows=True)
+    c_srt = tracks["C"][1]
+    panel._on_subtitle_sync_done(c_srt.entry_id, tracks["A"][1].entry_id, 0, .95, _CUTS)
+    gone = panel._removed_reference_tracks[removed]
+    gone.sync_calibration = _CUTS.to_dict()
+    state = panel._capture_sync_state()
+    decided = decide(state, StudioAction(tracks["B"][1].entry_id, _linear(30), tracks["A"][1].entry_id)).state
+    calibrations = panel._workflow_options["sync_calibrations"]
+    assert calibrations["2"]["segments"] and c_srt.sync_calibration["segments"]
+
+    def values(frozen: SyncPanelState) -> list:
+        return copy.deepcopy([dict(frozen.calibrations), frozen.track(c_srt.entry_id).sync_calibration,
+                              frozen.removed_reference_tracks[removed].sync_calibration])
+
+    expected = values(state), values(decided)
+    for calibration in (calibrations["2"], c_srt.sync_calibration, gone.sync_calibration):
+        calibration["segments"].clear()
+    assert (values(state), values(decided)) == expected
+    # L'état décidé n'est pas non plus partagé avec l'état capturé.
+    state.track(c_srt.entry_id).sync_calibration["segments"].clear()
+    assert values(decided) == expected[1]
+
+
+def test_decided_state_carries_the_followed_mirrors(panel_env):
+    """Décisions enchaînées sur l'état décidé : le miroir physique déjà suivi ne l'est pas une seconde fois."""
+    panel, tracks, _logs = panel_env
+    (a_audio, _a_srt), (b_audio, b_srt, _pgs), (c_audio, c_srt) = tracks["A"], tracks["B"], tracks["C"]
+    panel._workflow_options["sync_mode"] = "physical"
+    panel._rebuild_preview()
+    panel._apply_sync_action(StudioAction(c_srt.entry_id, _linear(1_000), b_srt.entry_id))
+    first = decide(panel._capture_sync_state(), StudioAction(b_audio.entry_id, _linear(120), a_audio.entry_id))
+    assert first.state.followed_mirrors == first.followed_mirrors and not SyncView(first.state).changed_mirrors()
+    assert first.positions.audio[c_audio.entry_id] == _linear(1_120)
+    second = decide(first.state, StudioAction(a_audio.entry_id, _linear(0), shown=_linear(0)))
+    assert second.positions.tracks == first.positions.tracks
+
+
+def test_panel_writes_the_sync_only_through_the_decision():
+    """Champs de synchro des pistes : écrits par ``_apply_sync_decision`` seul (marqueur de synchro propre aussi relevé
+    par ``_reflect_own_sync_markers``) ; liens et décalages de source jamais modifiés ailleurs qu'au retrait, à la
+    remise à zéro et à la création du panneau."""
+    from ui.panels.remux_panel import panel as panel_module
+
+    fields = {
+        "time_shift_ms": {"_apply_sync_decision"}, "sync_calibration": {"_apply_sync_decision"},
+        "sync_own": {"_apply_sync_decision", "_reflect_own_sync_markers"},
+    }
+    kept = {"__init__", "_reset_to_sources", "_prune_track_sync_links"}
+    containers = {"_source_sync_offsets_ms", "_sync_links", "_track_sync_links"}
+    mutators = {"pop", "popitem", "clear", "update", "setdefault"}
+    written: list[tuple[str, str]] = []
+    tree = ast.parse(Path(panel_module.__file__).read_text(encoding="utf-8"))
+    for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        for node in ast.walk(function):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                if function.name not in fields.get(node.attr, kept if node.attr in containers else {function.name}):
+                    written.append((function.name, node.attr))
+            owner = None
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                owner = node.value
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in mutators:
+                owner = node.func.value
+            if isinstance(owner, ast.Attribute) and owner.attr in containers and function.name not in kept:
+                written.append((function.name, owner.attr))
+    assert written == []
 
 
 def test_module_has_no_qt_dependency():

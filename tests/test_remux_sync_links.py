@@ -121,7 +121,7 @@ def test_reference_cuts_are_carried_to_the_dependent(chain):
     _sync(panel, tracks, "C", "B", 100)
     stored = SyncCalibration.from_dict(panel._workflow_options["sync_calibrations"]["2"])
     assert [(s.start_ms, s.shift_ms) for s in stored.segments] == [(0, 100), (59900, -900)]
-    panel._cancel_source_calibration(tracks["B"][0], 1)
+    panel._on_auto_sync_cancel_requested(tracks["B"][0])
     # Coupures de B retirées : C suit l'audio d'origine de B.
     assert "2" not in panel._workflow_options.get("sync_calibrations", {})
     assert _shifts(tracks)["C"] == [100, 100]
@@ -571,7 +571,7 @@ def test_cancelled_source_sync_no_longer_awaits_its_cadence_analysis(chain, monk
     submitted = _capture_cadence_analyses(panel, monkeypatch)
     _sync(panel, tracks, "C", "A", 300, _auto_cadence(300.0))
     assert panel.cadence_resolution_pending() and len(submitted) == 1
-    panel._cancel_source_calibration(tracks["C"][0], panel._source_index_for_file_id("C"))
+    panel._on_auto_sync_cancel_requested(tracks["C"][0])
     assert not panel.cadence_resolution_pending()
     _run_analysis(submitted.pop())
     assert panel._source_calibration("C").cadence_mismatch is None

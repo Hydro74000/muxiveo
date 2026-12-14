@@ -4,7 +4,8 @@ Le panneau capture son état de synchro (:class:`SyncPanelState`, figé) et le c
 ses règles sur une copie (synchro propre, recalage dans le fichier, liens entre sources, propagation, libération de
 boucle, politique des sous-titres image, règle neutre du studio) en consignant les effets à produire (journal,
 chapitres, analyses de hauteur, mémoire de référence) ; le panneau écrit ensuite l'état obtenu et exécute ces effets
-(``_capture_sync_state`` → machine → ``_apply_sync_decision``). Tous les chemins qui appliquent une synchro y passent.
+(``_capture_sync_state`` → machine → ``_apply_sync_decision``). Tous les chemins qui appliquent ou retirent une synchro y
+passent : studio, mesures, décalages saisis, variantes, annulations, méthodes de conversion tranchées.
 
 Un aperçu (Synchro Studio) appelle :func:`decide` sur le même état sans rien appliquer : positions de sortie de la
 cible, de la référence et des pistes audio (:class:`SyncPositions`) identiques, par construction, à celles de la
@@ -20,16 +21,28 @@ from types import MappingProxyType
 from typing import Any
 
 from core.i18n import translate_text
+from core.workflows.common.sync_rewrite import sync_rewrite_forced_offset
 from core.workflows.remux_models import TrackEntry
 from core.workflows.sync_calibration import (
     NEGLIGIBLE_SYNC_MS,
     SyncCalibration,
+    cadence_method_pitch,
     compose_calibrations,
     effective_calibration,
     invert_calibration,
     projected_calibration,
 )
 from core.workflows.sync_links import SyncLink, follows_track, is_negligible, propagate, same_applied_sync
+from core.workflows.sync_ownership import (
+    PROTECTED_WARNING,
+    SYNC_OWN_PROTECTED,
+    SYNC_OWN_USER,
+    SYNC_REWRITE_MODE_OFFSET,
+    StudioResult,
+    moves_subtitle,
+    own_track_payload,
+    subtitle_sync_eligible,
+)
 
 #: Calibration des chapitres avant un changement : l'actuelle (après le changement), comme l'appelant historique.
 CURRENT = object()
@@ -38,6 +51,9 @@ KIND_MANUAL = "manual"
 KIND_REVIEW = "review"
 ORIGIN_MANUAL = "manual"
 ORIGIN_MEASUREMENT = "measurement"
+
+#: Référence d'une mesure retirée entre-temps, sans équivalente (``SyncOutcome.orphan``).
+ORPHAN_MEASURE_WARNING = "Piste de référence retirée pendant l'analyse : résultat écarté, synchro inchangée."
 
 _EMPTY: Mapping[str, Any] = MappingProxyType({})
 
@@ -57,6 +73,47 @@ def track_calibration(entry: TrackEntry) -> SyncCalibration:
 def type_inherits_source_sync(entry: TrackEntry, sync_subtitles: Any) -> bool:
     """L'audio suit sa source ; un sous-titre la suit seulement en miroir."""
     return entry.is_audio or (entry.is_subtitle and sync_subtitles == "mirror")
+
+
+def snapshot_track(entry: TrackEntry) -> TrackEntry:
+    """Copie d'une piste détachée de l'original, calibration imbriquée comprise."""
+    copied = copy.copy(entry)
+    copied.sync_calibration = copy.deepcopy(entry.sync_calibration)
+    return copied
+
+
+def _method_chosen(calibration: SyncCalibration) -> bool:
+    """Méthode de conversion choisie (hors « auto ») sur une synchro qui convertit l'audio ; réduite à un décalage
+    (vitesses réciproques, hauteur ×1), sa méthode n'a pas d'objet."""
+    return calibration.converts_audio and (calibration.cadence_audio_method or "auto") != "auto"
+
+
+def _keep_frozen_segments(fresh: SyncCalibration, frozen: SyncCalibration,
+                          before: SyncCalibration, resolved: SyncCalibration) -> SyncCalibration:
+    """Décision de hauteur portée sur la calibration figée à la saisie (piste ou source détachée) : segments et vitesse
+    figés conservés. Vitesse inchangée depuis : hauteur de la recomposition avec la référence (`fresh`) ; référence
+    accélérée ou ralentie depuis : seule la hauteur de la conversion propre (`before`, tranchée par `resolved`) est
+    ajoutée à la calibration figée."""
+    same_speed = (
+        (fresh.active_cadence is None and frozen.active_cadence is None)
+        or (fresh.active_cadence is not None and frozen.active_cadence is not None
+            and abs(fresh.active_cadence.time_stretch_ratio - frozen.active_cadence.time_stretch_ratio) < 1e-9)
+    )
+    if same_speed:
+        return replace(fresh, segments=frozen.segments)
+    method = resolved.cadence_audio_method
+    pitch = frozen.audio_pitch_factor * cadence_method_pitch(before.active_cadence, method)
+    return replace(
+        frozen, cadence_audio_method=method, cadence_pitch_analysis=resolved.cadence_pitch_analysis,
+        cadence_method_auto=True,
+        cadence_pitch_factor=pitch / cadence_method_pitch(frozen.active_cadence, method),
+    )
+
+
+def _decided_relative(resolved: SyncCalibration) -> SyncCalibration:
+    """Synchro relative tranchée par l'analyse (face à l'audio d'origine de la référence) : sa hauteur est celle de la
+    méthode retenue, sans reste d'une position recomposée."""
+    return replace(resolved, cadence_method_auto=True, cadence_pitch_factor=1.0)
 
 
 # =============================================================================
@@ -92,22 +149,58 @@ class SyncPanelState:
     source_reference_ids: Mapping[str, str] = _EMPTY
     last_reference_ids: Mapping[str, str] = _EMPTY
     removed_reference_tracks: Mapping[str, TrackEntry] = _EMPTY
+    #: Référence retirée (variante) → pistes équivalentes, pour une mesure faite face à elle.
+    removed_reference_equivalents: Mapping[str, Sequence[str]] = _EMPTY
     #: Miroirs physiques déjà suivis par les synchros liées (``SyncView.mirror_offsets`` du dernier suivi).
     followed_mirrors: Mapping[str, int | None] = _EMPTY
+    #: Dernière synchro audio mesurée : piste → (référence, validée par la vérification rapide).
+    audio_results: Mapping[str, tuple[str, bool]] = _EMPTY
+    #: Portées (source, ou ``track:<piste>``) dont la méthode de conversion est en cours d'analyse.
+    cadence_scopes: Set[str] = frozenset()
 
     def track(self, entry_id: str) -> TrackEntry | None:
         return next((track for track in self.tracks if track.entry_id == entry_id), None)
 
+    def frozen(self) -> SyncPanelState:
+        """Copie figée : conteneurs en lecture seule, pistes (retirées comprises) et calibrations imbriquées détachées
+        de l'état d'origine."""
+        def frozen_map(values: Mapping[str, Any]) -> Mapping[str, Any]:
+            return MappingProxyType(dict(values))
+
+        return replace(
+            self,
+            tracks=tuple(snapshot_track(track) for track in self.tracks), sources=tuple(self.sources),
+            source_labels=frozen_map(self.source_labels), source_names=frozen_map(self.source_names),
+            calibrations=frozen_map(copy.deepcopy(dict(self.calibrations))),
+            source_offsets_ms=frozen_map(self.source_offsets_ms),
+            links=frozen_map(self.links), track_links=frozen_map(self.track_links),
+            own_ids=frozenset(self.own_ids), auto_ids=frozenset(self.auto_ids),
+            policy_offset_ids=frozenset(self.policy_offset_ids), subtitle_sources=frozenset(self.subtitle_sources),
+            chapter_cancelled_ids=frozenset(self.chapter_cancelled_ids),
+            cadence_declined_ids=frozenset(self.cadence_declined_ids),
+            source_reference_ids=frozen_map(self.source_reference_ids),
+            last_reference_ids=frozen_map(self.last_reference_ids),
+            removed_reference_tracks=frozen_map(
+                {entry_id: snapshot_track(track) for entry_id, track in self.removed_reference_tracks.items()}),
+            removed_reference_equivalents=frozen_map(
+                {entry_id: tuple(others) for entry_id, others in self.removed_reference_equivalents.items()}),
+            followed_mirrors=frozen_map(self.followed_mirrors), audio_results=frozen_map(self.audio_results),
+            cadence_scopes=frozenset(self.cadence_scopes),
+        )
+
 
 @dataclass(frozen=True)
 class StudioAction:
-    """Synchro validée pour la piste ``entry_id`` face à ``reference_id`` (Synchro Studio, mesure).
+    """Synchro validée pour la piste ``entry_id`` face à ``reference_id`` (``studio_action``, ``measured_action``).
 
-    ``kind`` : ``manual`` (studio ouvert à la main : inchangée face à ``shown`` → positions existantes) ou ``review``
-    (proposition à relire : appliquée même inchangée). ``origin`` : ``manual`` (réglage du studio, aucun seuil de
-    décalage négligeable) ou ``measurement`` (mesure : seuil, parcours des mesures audio ou sous-titres). ``scope`` :
-    nature de la mesure (``audio`` | ``subtitle``), qui règle la politique des sous-titres image de la source (vide :
-    type de la cible). ``cadence_declined`` : conversion proposée décochée dans le studio (``None`` : aucun studio).
+    ``studio`` : piste désignée dans le Synchro Studio ouvert à la main (sa synchro propre est gardée) ; faux : mesure ou
+    proposition du clic droit (une mesure audio vaut pour toute la source, une piste à synchro propre la rejoint).
+    ``kind`` : ``manual`` (réglage inchangé face à ``shown`` → positions existantes) ou ``review`` (proposition à
+    relire : appliquée même inchangée). ``origin`` : ``manual`` (calibration réglée à la main : aucun seuil de décalage
+    négligeable) ou ``measurement`` (calibration d'une mesure : seuil, toujours appliquée). ``scope`` : nature de la
+    mesure (``audio`` | ``subtitle``), qui règle la politique des sous-titres image de la source (vide : type de la
+    cible). ``cadence_declined`` : conversion proposée décochée dans le studio (``None`` : aucun studio).
+    ``quick_validated`` : synchro du studio validée par la seule vérification rapide.
     """
 
     entry_id: str
@@ -119,6 +212,33 @@ class StudioAction:
     scope: str = ""
     cadence_declined: bool | None = None
     confidence: float = 1.0
+    studio: bool = True
+    quick_validated: bool = False
+
+
+def studio_action(entry_id: str, result: StudioResult, *, reference_id: str = "", shown: SyncCalibration | None = None,
+                  proposal: bool = False, cadence_declined: bool | None = None,
+                  quick_validated: bool = False) -> StudioAction:
+    """Action d'un Synchro Studio ouvert à la main, la même pour l'aperçu et la validation : provenance et nature du
+    résultat conservées ; ``proposal`` : zones à relire encore affichées."""
+    return StudioAction(
+        entry_id=entry_id, measured=result.calibration, reference_id=reference_id, shown=shown,
+        kind=KIND_REVIEW if proposal else KIND_MANUAL,
+        origin=ORIGIN_MEASUREMENT if result.action == ORIGIN_MEASUREMENT else ORIGIN_MANUAL, scope=result.scope,
+        cadence_declined=cadence_declined, confidence=float(result.calibration.confidence),
+        quick_validated=quick_validated,
+    )
+
+
+def measured_action(entry_id: str, result: StudioResult, *, reference_id: str, confidence: float,
+                    cadence_declined: bool | None = None) -> StudioAction:
+    """Action d'une mesure du clic droit, ou de sa proposition relue dans le studio (``action`` ``manual`` si elle y a
+    été retouchée) : la même pour l'aperçu et la validation."""
+    return StudioAction(
+        entry_id=entry_id, measured=result.calibration, reference_id=reference_id, kind=KIND_REVIEW,
+        origin=ORIGIN_MEASUREMENT if result.action == ORIGIN_MEASUREMENT else ORIGIN_MANUAL, scope=result.scope,
+        cadence_declined=cadence_declined, confidence=float(confidence), studio=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -140,18 +260,37 @@ class ChapterEffect:
 
 @dataclass(frozen=True)
 class ForgetAnalysesEffect:
-    """Analyses de hauteur d'une synchro abandonnées : ``scope`` = source, ou ``track:<piste>``."""
+    """Analyses de hauteur d'une synchro abandonnées : ``scope`` = source, ou ``track:<piste>`` ; vide : toutes."""
 
     scope: str
 
 
 @dataclass(frozen=True)
+class FreezeReferenceEffect:
+    """Analyses de hauteur en cours de ``scope`` : position de leur référence figée à ``position`` (référence retirée
+    d'une source qui s'en détache)."""
+
+    scope: str
+    position: SyncCalibration
+
+
+@dataclass(frozen=True)
 class CadenceEffect:
-    """Méthode de conversion « auto » à trancher : analyse de ``entry_id`` face à ``reference_id``."""
+    """Méthode de conversion « auto » à trancher : analyse de ``entry_id`` face à ``reference_id``, sinon face à la
+    première des ``alternatives`` qui la permet."""
 
     entry_id: str
     reference_id: str
     relative: SyncCalibration | None = None
+    alternatives: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class EnteredOffsetEffect:
+    """Décalage saisi sans conversion de cadence : avertir si la cadence vidéo de la source de la piste diffère de celle
+    de la vidéo de sortie."""
+
+    entry_id: str
 
 
 @dataclass(frozen=True)
@@ -161,19 +300,23 @@ class ReferenceEffect:
     entry_id: str
 
 
-SyncEffect = LogEffect | ChapterEffect | ForgetAnalysesEffect | CadenceEffect | ReferenceEffect
+SyncEffect = (LogEffect | ChapterEffect | ForgetAnalysesEffect | FreezeReferenceEffect | CadenceEffect
+              | EnteredOffsetEffect | ReferenceEffect)
 
 
 @dataclass(frozen=True)
 class SyncOutcome:
     """Issue d'une action : ``route`` = ``unchanged`` (règle neutre), ``track`` (référence du même fichier), ``own``
-    (synchro propre), ``source`` (synchro de la source), vide (cible absente)."""
+    (synchro propre), ``source`` (synchro de la source), vide (cible absente, ou ``orphan`` : référence retirée sans
+    équivalente, mesure écartée). ``reference_id`` : référence effective, équivalente d'une piste retirée comprise."""
 
     route: str = ""
     applied: bool = False
     negligible: bool = False
     calibration: SyncCalibration | None = None
     file_id: str = ""
+    reference_id: str = ""
+    orphan: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,7 +370,10 @@ class SyncView:
         self.source_reference_ids: Mapping[str, str] = state.source_reference_ids
         self.last_reference_ids: Mapping[str, str] = state.last_reference_ids
         self.removed_reference_tracks: Mapping[str, TrackEntry] = state.removed_reference_tracks
+        self.removed_reference_equivalents: Mapping[str, Sequence[str]] = state.removed_reference_equivalents
         self.followed_mirrors: Mapping[str, int | None] = state.followed_mirrors
+        self.audio_results: Mapping[str, tuple[str, bool]] = state.audio_results
+        self.cadence_scopes: Set[str] = state.cadence_scopes
 
     # ----- pistes et sources ---------------------------------------------------------------------------------------
 
@@ -277,17 +423,29 @@ class SyncView:
         return next((track for track in self.tracks
                      if track.file_id == file_id and track.track_type == "audio" and self.inherits(track)), None)
 
-    def sync_entry_calibrations(self, tracks: Iterable[TrackEntry]) -> None:
-        """Calibration de leur source posée sur les pistes ``tracks`` qui la suivent (piste propre : la sienne)."""
-        for entry in tracks:
-            if not self.inherits(entry):
-                # Sous-titre hors miroir : sa synchro propre (coupures, cadence) reste la sienne.
-                continue
-            source_idx = self.source_index(entry.file_id)
-            if source_idx is not None and str(source_idx) in self.calibrations:
-                entry.sync_calibration = self.calibrations[str(source_idx)]
-            else:
-                entry.sync_calibration = None
+    def source_last_reference(self, file_id: str) -> TrackEntry | None:
+        """Dernière référence audio de la synchro de la source (synchro sans lien), sinon celle choisie pour une piste
+        qui la suit."""
+        remembered = self.track(self.source_reference_ids.get(file_id, ""))
+        if remembered is not None and remembered.file_id != file_id and remembered.is_audio:
+            return remembered
+        for track in self.tracks:
+            if track.file_id == file_id and track.is_audio and self.inherits(track):
+                reference = self.track(self.last_reference_ids.get(track.entry_id, ""))
+                if reference is not None and reference.file_id != file_id and reference.is_audio:
+                    return reference
+        return None
+
+    def own_cadence_references(self, entry: TrackEntry) -> list[TrackEntry]:
+        """Références audio possibles pour trancher la conversion d'une synchro propre : dernière référence de la piste,
+        sinon celles de sa source (piste détachée qui en a gardé la conversion)."""
+        link = self.links.get(entry.file_id)
+        candidates = (
+            self.track(self.last_reference_ids.get(entry.entry_id, "")),
+            self.track(link.reference_entry_id) if link is not None else None,
+            self.source_last_reference(entry.file_id),
+        )
+        return [reference for reference in candidates if reference is not None and reference.is_audio]
 
     # ----- calibrations ----------------------------------------------------------------------------------------------
 
@@ -321,9 +479,6 @@ class SyncView:
         préparation physique (héritier sans décalage, calibration héritée sans effet sur un sous-titre, hors mode
         « offset ») → décalage des audios de sortie (cochés) qui suivent sa source ; sinon sa calibration ou son
         décalage (``track_sync_payload``)."""
-        from core.workflows.common.sync_rewrite import sync_rewrite_forced_offset
-        from core.workflows.sync_ownership import moves_subtitle
-
         if (self.sync_mode == "physical" and str(self.sync_subtitles or "mirror") == "mirror"
                 and entry.is_subtitle and self.inherits(entry) and not entry.time_shift_ms
                 and not moves_subtitle(entry.sync_calibration) and not sync_rewrite_forced_offset(entry)):
@@ -338,6 +493,11 @@ class SyncView:
         """Position de la piste de référence dans la sortie (celle de sa source si elle n'est plus chargée)."""
         entry = self.track(link.reference_entry_id)
         return self.output_calibration(entry) if entry is not None else self.source_calibration(link.reference_file_id)
+
+    def reference_position(self, reference: TrackEntry) -> SyncCalibration:
+        """Position de sortie d'une référence : la sienne si elle est chargée, sinon celle de sa source (retirée)."""
+        return (self.output_calibration(reference) if self.track(reference.entry_id) is not None
+                else self.source_calibration(reference.file_id))
 
     def mirror_offsets(self) -> dict[str, int | None]:
         """Décalage porté par le miroir physique de chaque source (premier audio de sortie qui la suit ; None : aucun
@@ -459,8 +619,6 @@ class SyncView:
 
     def subtitle_policy_bitmaps(self, file_id: str) -> list[TrackEntry]:
         """Sous-titres image qui suivent une source synchronisée par une mesure faite sur un sous-titre."""
-        from core.workflows.sync_ownership import subtitle_sync_eligible
-
         if not self.measured_on_subtitle(file_id):
             return []
         return [track for track in self.tracks
@@ -473,8 +631,6 @@ class SyncView:
 
     def bitmap_cannot_follow_source(self, entry: TrackEntry) -> bool:
         """Sous-titre image d'une source à coupes ou cadence (instants des sous-titres) : il ne peut pas la suivre."""
-        from core.workflows.sync_ownership import subtitle_sync_eligible
-
         return (entry.is_subtitle and not subtitle_sync_eligible(entry) and self.type_inherits(entry)
                 and effective_calibration(self.source_calibration(entry.file_id), "subtitle") is not None)
 
@@ -558,16 +714,53 @@ class SyncView:
             return None
         return self.track(reference_id) or self.removed_reference_tracks.get(reference_id)
 
+    def measured_reference_id(self, entry_id: str, reference_id: str) -> str | None:
+        """Référence effective d'une synchro mesurée ou réglée face à ``reference_id``.
+
+        Retirée entre-temps (variante) : la piste de la chaîne des remplacements que suit le lien de la source mesurée
+        (même retirée : position de sa source), sinon la première équivalente encore chargée dont la position ne
+        découle ni de la source mesurée ni de la piste mesurée (une piste à synchro propre la rejoint) ; None :
+        aucune, la synchro (relative à elle) n'a plus de position à laquelle se rapporter.
+        """
+        tracks = self.tracks_by_id()
+        if not reference_id or reference_id in tracks:
+            return reference_id
+        target = tracks.get(entry_id)
+        link = self.links.get(target.file_id) if target is not None else None
+        chain: list[str] = []
+        queue = list(self.removed_reference_equivalents.get(reference_id, ()))
+        seen = {reference_id}
+        while queue:
+            candidate_id = queue.pop(0)
+            if candidate_id in seen:
+                continue
+            seen.add(candidate_id)
+            if candidate_id in tracks:
+                chain.append(candidate_id)
+            else:
+                # Remplaçante retirée à son tour : ses propres équivalentes.
+                queue.extend(self.removed_reference_equivalents.get(candidate_id, ()))
+        kept = self.removed_reference_tracks.get(link.reference_entry_id) if link is not None else None
+        if (link is not None and target is not None and kept is not None and link.reference_entry_id in seen
+                and not self.track_depends_on(kept, target.file_id, entry_id=target.entry_id)):
+            # Le lien de la source mesurée suit encore une piste retirée de la chaîne (position de sa source) : la
+            # mesure s'y rapporte, comme lui.
+            return link.reference_entry_id
+        if link is not None and link.reference_entry_id in chain:
+            # Remplaçante que suit désormais le lien de la source mesurée : retenue d'abord.
+            chain.remove(link.reference_entry_id)
+            chain.insert(0, link.reference_entry_id)
+        return next((
+            candidate_id for candidate_id in chain
+            if target is None or tracks[candidate_id].file_id == target.file_id
+            or not self.track_depends_on(tracks[candidate_id], target.file_id, entry_id=target.entry_id)
+        ), None)
+
     def positions(self, entry_id: str, reference_id: str = "") -> SyncPositions:
         """Positions de sortie de la cible, de la référence (piste retirée : position de sa source) et des pistes."""
         target = self.track(entry_id)
         reference = self.reference_track(reference_id)
-        if reference is None:
-            reference_position = None
-        elif self.track(reference.entry_id) is not None:
-            reference_position = self.output_calibration(reference)
-        else:
-            reference_position = self.source_calibration(reference.file_id)
+        reference_position = self.reference_position(reference) if reference is not None else None
         tracks = {track.entry_id: self.output_calibration(track) for track in self.tracks
                   if track.track_type in {"audio", "subtitle"}}
         return SyncPositions(
@@ -588,7 +781,7 @@ class SyncMachine(SyncView):
 
     def __init__(self, state: SyncPanelState) -> None:
         super().__init__(state)
-        self.tracks: list[TrackEntry] = [copy.copy(track) for track in state.tracks]
+        self.tracks: list[TrackEntry] = [snapshot_track(track) for track in state.tracks]
         self.calibrations: dict[str, Any] = dict(state.calibrations)
         self.source_offsets_ms: dict[str, int] = dict(state.source_offsets_ms)
         self.links: dict[str, SyncLink] = dict(state.links)
@@ -601,6 +794,8 @@ class SyncMachine(SyncView):
         self.cadence_declined_ids: set[str] = set(state.cadence_declined_ids)
         self.source_reference_ids: dict[str, str] = dict(state.source_reference_ids)
         self.last_reference_ids: dict[str, str] = dict(state.last_reference_ids)
+        self.audio_results: dict[str, tuple[str, bool]] = dict(state.audio_results)
+        self.cadence_scopes: set[str] = set(state.cadence_scopes)
         self._base = state
         self._mirrors_followed = False
         self.effects: list[SyncEffect] = []
@@ -619,23 +814,19 @@ class SyncMachine(SyncView):
         return None if entry is None else self.working(entry)
 
     def state(self) -> SyncPanelState:
-        """État obtenu, figé (pistes copiées : la machine peut continuer sans le modifier)."""
+        """État obtenu, figé (la machine peut continuer sans le modifier). Mesures audio mémorisées : celles des pistes
+        dont la synchro automatique est encore appliquée."""
         return replace(
-            self._base,
-            tracks=tuple(copy.copy(track) for track in self.tracks),
-            calibrations=MappingProxyType(dict(self.calibrations)),
-            source_offsets_ms=MappingProxyType(dict(self.source_offsets_ms)),
-            links=MappingProxyType(dict(self.links)),
-            track_links=MappingProxyType(dict(self.track_links)),
-            own_ids=frozenset(self.own_ids),
-            auto_ids=frozenset(self.auto_ids),
-            policy_offset_ids=frozenset(self.policy_offset_ids),
-            subtitle_sources=frozenset(self.subtitle_sources),
-            chapter_cancelled_ids=frozenset(self.chapter_cancelled_ids),
-            cadence_declined_ids=frozenset(self.cadence_declined_ids),
-            source_reference_ids=MappingProxyType(dict(self.source_reference_ids)),
-            last_reference_ids=MappingProxyType(dict(self.last_reference_ids)),
-        )
+            self._base, tracks=tuple(self.tracks), calibrations=self.calibrations,
+            source_offsets_ms=self.source_offsets_ms, links=self.links, track_links=self.track_links,
+            own_ids=self.own_ids, auto_ids=self.auto_ids, policy_offset_ids=self.policy_offset_ids,
+            subtitle_sources=self.subtitle_sources, chapter_cancelled_ids=self.chapter_cancelled_ids,
+            cadence_declined_ids=self.cadence_declined_ids, source_reference_ids=self.source_reference_ids,
+            last_reference_ids=self.last_reference_ids, followed_mirrors=self.followed_mirrors,
+            audio_results={entry_id: result for entry_id, result in self.audio_results.items()
+                           if entry_id in self.auto_ids},
+            cadence_scopes=self.cadence_scopes,
+        ).frozen()
 
     def decision(self, outcome: SyncOutcome | None = None, positions: SyncPositions | None = None) -> SyncDecision:
         return SyncDecision(
@@ -651,10 +842,12 @@ class SyncMachine(SyncView):
 
     def forget_source_analyses(self, file_id: str) -> None:
         """Synchro de la source refaite ou retirée : ses analyses de hauteur en cours abandonnées."""
+        self.cadence_scopes.discard(file_id)
         self.effects.append(ForgetAnalysesEffect(file_id))
 
     def forget_track_analyses(self, entry_id: str) -> None:
         """Analyses de hauteur de la synchro propre de la piste abandonnées (lien retiré ou remplacé)."""
+        self.cadence_scopes.discard(f"track:{entry_id}")
         self.effects.append(ForgetAnalysesEffect(f"track:{entry_id}"))
 
     def schedule_cadence(self, entry: TrackEntry, reference: TrackEntry | None,
@@ -662,6 +855,20 @@ class SyncMachine(SyncView):
         """Méthode « auto » éventuellement à trancher (le panneau lance l'analyse si besoin)."""
         self.effects.append(CadenceEffect(entry.entry_id, reference.entry_id if reference is not None else "",
                                           relative))
+
+    def schedule_own_cadence(self, entry: TrackEntry) -> None:
+        """Synchro propre à conversion « auto » non tranchée : analyse face à sa dernière référence, sinon face à celle
+        de sa source."""
+        references = self.own_cadence_references(entry) if track_calibration(entry).cadence_method_undecided else []
+        if references:
+            self.effects.append(CadenceEffect(entry.entry_id, references[0].entry_id,
+                                              alternatives=tuple(track.entry_id for track in references[1:])))
+
+    def forget_audio_results(self, file_id: str) -> None:
+        """Synchro de la source refaite : les mesures audio mémorisées pour ses pistes ne valent plus."""
+        for entry_id in [entry_id for entry_id in self.audio_results
+                         if (track := self.track(entry_id)) is not None and track.file_id == file_id]:
+            del self.audio_results[entry_id]
 
     def set_time_shift(self, entry: TrackEntry, offset_ms: int) -> bool:
         """Décalage de la piste dans le tableau (``update_time_shift``) ; faux si elle n'y est pas."""
@@ -743,7 +950,13 @@ class SyncMachine(SyncView):
         return updated or source_index is not None
 
     def sync_entry_calibrations(self, tracks: Iterable[TrackEntry] | None = None) -> None:
-        super().sync_entry_calibrations(self.tracks if tracks is None else tracks)
+        """Calibration de leur source posée sur les pistes (défaut : toutes) qui la suivent (piste propre : la
+        sienne)."""
+        for entry in self.tracks if tracks is None else tracks:
+            if not self.inherits(entry):
+                # Sous-titre hors miroir : sa synchro propre (coupures, cadence) reste la sienne.
+                continue
+            entry.sync_calibration = self.calibrations.get(str(self.source_index(entry.file_id)))
 
     def set_source_calibration(self, file_id: str, calibration: SyncCalibration, *, negligible: bool = False) -> bool:
         """Synchro de toute la source : pistes audio / sous-titres et chapitres. `negligible` : non appliquée."""
@@ -813,8 +1026,6 @@ class SyncMachine(SyncView):
     def release_policy_protections(self, file_id: str) -> None:
         """Lien mesuré sur un sous-titre redevenu constant : les sous-titres image que la politique avait protégés
         (coupes ou cadence) suivent de nouveau leur source (décalage conteneur forcé ensuite)."""
-        from core.workflows.sync_ownership import SYNC_OWN_PROTECTED, subtitle_sync_eligible
-
         if not self.measured_on_subtitle(file_id):
             return
         for track in list(self.tracks):
@@ -826,8 +1037,6 @@ class SyncMachine(SyncView):
     def release_source_policy(self, file_id: str) -> None:
         """Synchro de la source annulée : les sous-titres image que la politique d'une mesure sous-titre avait
         protégés la suivent de nouveau, et le décalage conteneur forcé de ceux qui la suivent est retiré."""
-        from core.workflows.sync_ownership import SYNC_OWN_PROTECTED, subtitle_sync_eligible
-
         for track in list(self.tracks):
             if (track.file_id == file_id and track.is_subtitle and not subtitle_sync_eligible(track)
                     and track.sync_own == SYNC_OWN_PROTECTED and track.entry_id in self.own_ids
@@ -851,10 +1060,6 @@ class SyncMachine(SyncView):
         """Politique d'une mesure sous-titre (réappliquée à chaque recomposition du lien) : synchro de source constante
         → sous-titres image en décalage conteneur forcé ; à coupes ou cadence → position conservée (synchro propre
         ``protected``) et avertissement. Lien d'une autre nature : décalage forcé posé par cette politique retiré."""
-        from core.workflows.sync_ownership import (
-            PROTECTED_WARNING, SYNC_OWN_PROTECTED, SYNC_REWRITE_MODE_OFFSET, own_track_payload,
-        )
-
         bitmaps = self.subtitle_policy_bitmaps(file_id)
         if not bitmaps:
             if self.measured_on_subtitle(file_id):
@@ -979,7 +1184,7 @@ class SyncMachine(SyncView):
                 "sa synchro est retirée, la nouvelle mesure prime.",
                 reference=self.source_label(released), target=self.source_label(entry.file_id),
             ))
-        position = self.output_calibration(reference) if reference is not None else SyncCalibration.linear(0)
+        position = self.reference_position(reference) if reference is not None else SyncCalibration.linear(0)
         calibration = compose_calibrations(measured, position).for_track(entry.track_type)
         stored = effective_calibration(calibration, entry.track_type)
         offset = round(calibration.segments[0].shift_ms)
@@ -1242,18 +1447,461 @@ class SyncMachine(SyncView):
         self._mirrors_followed = True
         return moved
 
+    # ----- variantes, saisies et annulations --------------------------------------------------------------------------
+
+    def adopt_variant_sync(self, variant: TrackEntry, template: TrackEntry | None) -> None:
+        """Variante créée d'une piste : même synchro que son modèle, synchro propre et recalage dans le fichier compris
+        (sinon elle suivrait sa source en direct, mais plus après une reprise)."""
+        if template is None or template.entry_id not in self.own_ids:
+            # Modèle qui suit sa source : la variante aussi (un décalage propre rejoué par un profil est explicite,
+            # `apply_variant_offsets`, traité après).
+            if self.type_inherits(variant):
+                self.sync_entry_calibrations([variant])
+            return
+        self.own_ids.add(variant.entry_id)
+        variant.sync_own = template.sync_own or "user"
+        if template.entry_id in self.last_reference_ids:
+            self.last_reference_ids[variant.entry_id] = self.last_reference_ids[template.entry_id]
+        offset = int(variant.time_shift_ms or 0)
+        link = None
+        if offset != int(template.time_shift_ms or 0):
+            # Décalage propre à la variante (règle d'un profil) : synchro propre à ce décalage, sans suivre la référence
+            # de son modèle (elle imposerait une autre valeur).
+            own = effective_calibration(template.sync_calibration, variant.track_type)
+            calibration = own.with_start_offset(offset) if own is not None else SyncCalibration.linear(offset)
+            variant.sync_calibration = calibration.to_dict()
+        else:
+            link = self.track_links.get(template.entry_id)
+            if link is not None:
+                self.track_links[variant.entry_id] = link
+            variant.sync_calibration = copy.deepcopy(template.sync_calibration)
+        if offset or effective_calibration(variant.sync_calibration, variant.track_type) is not None:
+            self.auto_ids.add(variant.entry_id)
+        # Conversion « auto » non tranchée : analyse propre à la variante (celle de son modèle peut être abandonnée
+        # avant son résultat).
+        if link is None:
+            self.schedule_own_cadence(variant)
+        elif (reference := self.track(link.reference_entry_id)) is not None:
+            self.schedule_cadence(variant, reference)
+
+    def apply_variant_offsets(self, offsets: Mapping[str, int]) -> None:
+        """Décalages propres rejoués par un profil (variantes créées ou reprises) : synchro propre, sans lien ni
+        calibration commune de la source (qui imposerait un autre décalage)."""
+        for track in self.tracks:
+            if track.entry_id not in offsets or not self.type_inherits(track):
+                continue
+            offset = int(offsets[track.entry_id])
+            # Variante déjà à synchro propre : sa calibration (constante comprise) ; sinon celle de sa source.
+            base = effective_calibration(
+                track.sync_calibration if track.entry_id in self.own_ids else self.source_calibration(track.file_id),
+                track.track_type)
+            self.own_ids.add(track.entry_id)
+            track.sync_own = "user"
+            self.forget_track_link(track.entry_id)
+            track.time_shift_ms = offset
+            track.sync_calibration = (base.with_start_offset(offset) if base is not None
+                                      else SyncCalibration.linear(offset)).to_dict()
+            if offset or base is not None:
+                self.auto_ids.add(track.entry_id)
+
+    def _enter_own_offset(self, entry: TrackEntry) -> tuple[bool, bool]:
+        """Décalage saisi sur une piste à synchro propre : ni lien ni synchro de source ; ses coupures suivent la
+        saisie. Retourne (calibration déplacée, lien retiré)."""
+        offset = int(entry.time_shift_ms or 0)
+        entry.sync_own = "user"  # position voulue, 0 ms compris
+        # Lien éventuel retiré ; une analyse de hauteur en cours est gardée (elle tranche la synchro relative face à la
+        # référence ; résultat recomposé au décalage saisi).
+        unlinked = self.track_links.pop(entry.entry_id, None) is not None
+        if unlinked:
+            self.log("INFO", translate_text(
+                "Décalage de la piste #{idx} saisi à la main : elle ne suit plus sa piste de référence.",
+                idx=entry.mkv_tid,
+            ))
+        own = projected_calibration(entry.sync_calibration, entry.track_type)
+        # Calibration écrite avec le marqueur, même constante.
+        entry.sync_calibration = (own.with_start_offset(offset) if own is not None
+                                  else SyncCalibration.linear(offset)).to_dict()
+        if offset and (own is None or own.cadence_mismatch is None):
+            self.effects.append(EnteredOffsetEffect(entry.entry_id))
+        return own is not None, unlinked
+
+    def _leave_reference(self, file_id: str, entry: TrackEntry) -> str | None:
+        """Décalage saisi sur une source liée : elle ne suit plus sa référence (retournée ; ``None`` sans lien).
+        Analyse de hauteur en cours gardée (résultat recomposé au décalage saisi) ; référence du lien retirée (il
+        suivait la position de sa source) : position figée au détachement, aucune piste ne la redonnera."""
+        link = self.drop_source_link(file_id)
+        if link is None:
+            return None
+        if self.track(link.reference_entry_id) is None and file_id in self.cadence_scopes:
+            self.effects.append(FreezeReferenceEffect(file_id, self.reference_calibration(link)))
+        self.log("INFO", translate_text(
+            "Décalage de la piste #{idx} saisi à la main : la source « {source} » ne suit plus sa référence.",
+            idx=entry.mkv_tid, source=self.source_label(file_id),
+        ))
+        return link.reference_entry_id
+
+    def _enter_source_offset(self, file_id: str, entry: TrackEntry, group: Sequence[TrackEntry]) -> bool:
+        """Décalage saisi sur des pistes qui suivent leur source : décalages par piste, ou toute la calibration déplacée
+        si elle porte des coupures ou une cadence. Retourne vrai si un décalage importé a été détaché."""
+        detached = self.detach_linear_source_calibration(file_id, {track.entry_id for track in group})
+        calibration = effective_calibration(entry.sync_calibration)
+        offset = int(entry.time_shift_ms or 0)
+        ignored = sorted({int(other.time_shift_ms or 0) for other in group} - {offset})
+        if calibration is not None and ignored:
+            # Calibration commune à la source : une seule valeur peut s'appliquer à ses pistes.
+            self._warn_ignored_offsets(file_id, entry, ignored)
+        if calibration is not None and round(calibration.segments[0].shift_ms) != offset:
+            self.set_source_calibration(file_id, calibration.with_start_offset(offset))
+            self.log("INFO", translate_text(
+                "Synchro de « {source} » déplacée à {offset} ms : ses coupures et sa cadence sont conservées.",
+                source=self.source_label(file_id), offset=f"{offset:+d}",
+            ))
+        elif offset and (calibration is None or calibration.cadence_mismatch is None):
+            self.effects.append(EnteredOffsetEffect(entry.entry_id))
+        return detached
+
+    def _warn_ignored_offsets(self, file_id: str, kept: TrackEntry, ignored: Sequence[int]) -> None:
+        self.log("WARN", translate_text(
+            "Synchro de « {source} » commune à toutes ses pistes (coupures ou cadence) : décalage "
+            "{offset} ms de la piste #{idx} retenu, {ignored} ms ignoré(s).",
+            source=self.source_label(file_id), offset=f"{int(kept.time_shift_ms or 0):+d}", idx=kept.mkv_tid,
+            ignored=", ".join(f"{value:+d}" for value in ignored),
+        ))
+
+    def take_entered_offsets(self, entries: Iterable[TrackEntry]) -> bool:
+        """Décalages saisis (dialogue d'édition, profil) : ils priment sur le lien de leur source et les dépendantes
+        suivent. Retourne vrai si une autre synchro a changé.
+
+        Sous-titre hors miroir : traité seul, ses coupures propres suivent la valeur saisie. Toutes les sources
+        concernées sont détachées avant le recalcul : une valeur saisie n'est jamais remplacée par celle déduite d'une
+        autre saisie. La synchro d'une source ne porte que sur ses pistes audio et sous-titres : la vidéo n'y touche
+        pas.
+        """
+        grouped: dict[str, list[TrackEntry]] = {}
+        moved = links_removed = detached = False
+        own: list[TrackEntry] = []
+        for entry in entries:
+            if entry.track_type not in {"audio", "subtitle"}:
+                continue
+            if self.inherits(entry):
+                grouped.setdefault(entry.file_id, []).append(entry)
+                continue
+            own.append(entry)
+            calibrated, unlinked = self._enter_own_offset(entry)
+            moved, links_removed = moved or calibrated, links_removed or unlinked
+        # Piste retenue par source : la première piste audio (celle que mesure la synchro), sinon la première.
+        changed = {file_id: next((entry for entry in group if entry.is_audio), group[0])
+                   for file_id, group in grouped.items()}
+        references = {file_id: self._leave_reference(file_id, entry) for file_id, entry in changed.items()}
+        links_removed = links_removed or any(reference is not None for reference in references.values())
+        for file_id, entry in changed.items():
+            detached = self._enter_source_offset(file_id, entry, grouped[file_id]) or detached
+        # Pistes à synchro propre déplacées : les sources liées à ces pistes suivent.
+        propagated = self.propagate_sync(set(changed), {entry.entry_id for entry in own})
+        for file_id in changed:
+            # Source à conversion « auto » non tranchée : analyse sur son nouveau décalage.
+            if self.source_calibration(file_id).cadence_method_undecided and file_id not in self.cadence_scopes:
+                reference = self.track(references[file_id] or "") or self.source_last_reference(file_id)
+                target = self.source_audio_track(file_id)
+                if reference is not None and target is not None:
+                    self.schedule_cadence(target, reference)
+        for entry in own:
+            # Conversion « auto » non tranchée sans analyse en cours : face à la dernière référence (ou à celle de la
+            # source).
+            if f"track:{entry.entry_id}" not in self.cadence_scopes:
+                self.schedule_own_cadence(entry)
+        if links_removed:
+            # Lien retiré par la saisie : annulation par piste et annulation globale à jour.
+            self.refresh_tracks = True
+        return propagated or detached or moved or links_removed
+
+    def cancel_track_sync(self, entry: TrackEntry) -> None:
+        """Synchro d'une piste annulée : synchro propre retirée, décalage de la piste seule remis à zéro, ou calibration
+        à coupures / cadence de sa source retirée pour toutes ses pistes."""
+        if not self.inherits(entry):
+            self._cancel_own_sync(entry)
+        else:
+            source_index = self.source_index(entry.file_id)
+            if effective_calibration(self.calibrations.get(str(source_index)) or entry.sync_calibration) is not None:
+                self._cancel_source_sync(entry, source_index)
+                return
+            self._cancel_inherited_offset(entry, source_index)
+        self.log("INFO", translate_text("Synchronisation annulée pour la piste #{idx}.", idx=entry.mkv_tid))
+        self.refresh_tracks = True
+        self.refresh_preview = True
+
+    def _cancel_own_sync(self, entry: TrackEntry) -> None:
+        """Synchro propre à la piste : la source n'est pas touchée ; la piste suit de nouveau sa source, sauf un
+        sous-titre image d'une source à coupes ou cadence (refusé au lancement) : position 0 ms propre."""
+        if self.bitmap_cannot_follow_source(entry):
+            self.forget_track_link(entry.entry_id)
+            own_track_payload(entry, SyncCalibration.linear(0), SYNC_OWN_USER)
+            self.auto_ids.discard(entry.entry_id)
+        else:
+            self.release_track_sync(entry)
+        self.propagate_sync(set(), {entry.entry_id})
+
+    def _cancel_inherited_offset(self, entry: TrackEntry, source_index: int | None) -> None:
+        """Décalage constant d'une piste qui suit sa source remis à zéro : ses voisines gardent le leur ; dernière piste
+        décalée, la source n'est plus synchronisée."""
+        file_id = entry.file_id
+        old_offset_ms, old_calibration = self.chapter_offset_ms(source_index), self.chapter_calibration(source_index)
+        entry.time_shift_ms = 0
+        self.detach_linear_source_calibration(file_id, {entry.entry_id})
+        self.calibrations.pop(str(source_index), None)
+        entry.sync_calibration = None
+        self.auto_ids.discard(entry.entry_id)
+        if not self.file_has_shifted_timeline_tracks(file_id):
+            self.source_offsets_ms.pop(file_id, None)
+            self.release_source_sync(file_id)
+            self.chapter_cancelled_ids.discard(file_id)
+            self.effects.append(ChapterEffect(
+                source_index, old_offset_ms, self.chapter_offset_ms(source_index),
+                old_calibration, self.chapter_calibration(source_index),
+            ))
+        else:
+            if file_id in self.cadence_scopes:
+                # Conversion commune encore à trancher : la piste annulée en reste hors (synchro propre nulle), sinon le
+                # résultat lui rendrait le décalage et la conversion de sa source.
+                self.own_ids.add(entry.entry_id)
+                entry.sync_own = "user"
+                entry.sync_calibration = SyncCalibration.linear(0).to_dict()
+            # Les autres pistes de la source restent synchronisées ; celles qui suivent cette piste suivent.
+            self.propagate_sync(set(), {entry.entry_id})
+        self.sync_entry_calibrations()
+
+    def _cancel_source_sync(self, entry: TrackEntry, source_index: int | None) -> None:
+        """Calibration à coupures ou cadence : commune aux pistes de la source, annulée pour toutes.
+
+        Une seule piste ne peut pas la quitter : ses voisines garderaient leur décalage de départ sans leurs coupures,
+        sans que rien ne le signale.
+        """
+        file_id = entry.file_id
+        previous = self.chapter_calibration(source_index)
+        self.calibrations.pop(str(source_index), None)
+        self.release_source_policy(file_id)
+        affected = [track for track in self.tracks
+                    if track.file_id == file_id and track.track_type in {"audio", "subtitle"} and self.inherits(track)
+                    and (int(track.time_shift_ms or 0) != 0 or track.sync_calibration)]
+        for track in affected:
+            track.sync_calibration = None
+        # Conversion annulée : l'analyse de sa méthode « auto » n'est plus attendue (`release_source_sync`).
+        self.apply_source_sync_offset(file_id, 0, previous_calibration=previous)
+        self.release_source_sync(file_id)
+        self.sync_entry_calibrations()
+        self.log("INFO", translate_text(
+            "Synchronisation annulée pour toute la source « {src} » (pistes {tracks}) : "
+            "ses coupures ou sa conversion de cadence valent pour toutes ses pistes.",
+            src=self.source_names.get(file_id, file_id),
+            tracks=", ".join(f"#{track.mkv_tid}" for track in affected) or f"#{entry.mkv_tid}",
+        ))
+        self.refresh_tracks = True
+        self.refresh_preview = True
+
+    def cancel_chapters(self, source_index: int) -> None:
+        """Chapitres de la source rendus à leurs instants d'origine, sa synchro conservée."""
+        old_offset_ms, old_calibration = self.chapter_offset_ms(source_index), self.chapter_calibration(source_index)
+        self.chapter_cancelled_ids.add(self.sources[source_index])
+        self.effects.append(ChapterEffect(source_index, old_offset_ms, 0, old_calibration, None))
+        self.log("INFO", translate_text("Synchronisation des chapitres annulée."))
+        self.refresh_tracks = True
+        self.refresh_preview = True
+
+    def cancel_all(self) -> None:
+        """Toutes les synchros annulées (synchros propres, liens, politique des sous-titres image et chapitres
+        compris)."""
+        chapters = [(index, self.chapter_offset_ms(index), self.chapter_calibration(index))
+                    for index in range(len(self.sources))]
+        self.release_policy_offsets()
+        for entry in self.tracks:
+            entry.sync_calibration = None
+            entry.sync_own = ""
+            entry.time_shift_ms = 0
+        for values in (self.source_offsets_ms, self.links, self.track_links, self.audio_results, self.calibrations):
+            values.clear()
+        for ids in (self.subtitle_sources, self.auto_ids, self.own_ids, self.chapter_cancelled_ids,
+                    self.cadence_declined_ids, self.cadence_scopes):
+            ids.clear()
+        self.effects.append(ForgetAnalysesEffect(""))
+        self.effects += [ChapterEffect(index, offset_ms, 0, calibration, None)
+                         for index, offset_ms, calibration in chapters if offset_ms or calibration is not None]
+        self.log("INFO", translate_text("Toutes les synchronisations ont été annulées."))
+        self.refresh_tracks = True
+        self.refresh_preview = True
+
+    # ----- méthodes de conversion tranchées ---------------------------------------------------------------------------
+
+    def _cadence_decided(self, message: str) -> None:
+        self.log("INFO", message)
+        self.refresh_tracks = True
+        self.refresh_preview = True
+
+    def resolve_source_cadence(self, file_id: str, reference_id: str, before: SyncCalibration, resolved: SyncCalibration,
+                               analysed_id: str = "", *, frozen_reference: SyncCalibration | None = None) -> None:
+        """Méthode « auto » de la synchro de la source `file_id` tranchée (analyse de `before` faite sur la piste
+        `analysed_id` ; `frozen_reference` : position de sa référence retirée)."""
+        reference = self.track(reference_id)
+        if reference is None or self.source_index(file_id) is None:
+            return
+        link = self.links.get(file_id)
+        if (link is not None and link.reference_entry_id != reference_id
+                and (self.track(link.reference_entry_id) is not None or reference.file_id != link.reference_file_id)):
+            # Synchro désormais faite face à une autre référence : cette analyse ne la concerne plus. Référence du lien
+            # retirée (il suit la position de sa source) : l'analyse faite sur une piste du même fichier (même flux,
+            # reprise de session) vaut pour lui.
+            return
+        if link is None:
+            self._resolve_detached_cadence(file_id, reference, before, resolved, analysed_id, frozen_reference)
+            return
+        if not link.relative.cadence_method_undecided:
+            return
+        if link.relative.to_dict() != before.to_dict():
+            # Synchro modifiée pendant l'analyse : la fenêtre analysée ne correspond plus ; analyse relancée sur une piste
+            # qui suit la source.
+            target = self.source_audio_track(file_id)
+            if target is not None:
+                self.schedule_cadence(target, reference)
+            return
+        method = resolved.cadence_audio_method
+        if method == before.cadence_audio_method:
+            return
+        link = replace(link, relative=replace(
+            link.relative, cadence_audio_method=method, cadence_pitch_analysis=resolved.cadence_pitch_analysis,
+            cadence_method_auto=True,
+        ))
+        self.links[file_id] = link
+        # Hauteur de la référence composée à part : la synchro appliquée est recalculée.
+        calibration = compose_calibrations(link.relative, self.reference_calibration(link))
+        self.set_source_calibration(file_id, calibration, negligible=is_negligible(calibration))
+        self.propagate_sync({file_id})
+        self._cadence_decided(translate_text("Méthode de conversion de cadence de « {source} » : {method}.",
+                                             source=self.source_label(file_id), method=method))
+
+    def _resolve_detached_cadence(self, file_id: str, reference: TrackEntry, before: SyncCalibration,
+                                  resolved: SyncCalibration, analysed_id: str,
+                                  frozen_reference: SyncCalibration | None) -> None:
+        """Méthode « auto » d'une source détachée de sa référence pendant l'analyse (décalage saisi, référence retirée) :
+        synchro relative tranchée recomposée avec la position de la référence (celle au retrait, `frozen_reference`, pour
+        une référence retirée), au décalage actuel de la source. Ignorée si une méthode a été choisie entre-temps."""
+        applied, method = self.source_calibration(file_id), resolved.cadence_audio_method
+        if (_method_chosen(applied) or not before.cadence_method_undecided
+                or method == before.cadence_audio_method):
+            return
+        kept: TrackEntry | None = None
+        if effective_calibration(applied) is None:
+            # Synchro réduite à un décalage (vitesses réciproques, hauteur ×1 en attendant), détachée en décalages par
+            # piste à la saisie : décision portée au décalage de la piste analysée (sinon d'une piste qui suit la source).
+            analysed = self.track(analysed_id)
+            kept = (analysed if analysed is not None and analysed.file_id == file_id and self.inherits(analysed)
+                    else self.source_audio_track(file_id))
+            if kept is not None:
+                applied = SyncCalibration.linear(int(kept.time_shift_ms or 0))
+        position = frozen_reference if frozen_reference is not None else self.output_calibration(reference)
+        calibration = _keep_frozen_segments(
+            compose_calibrations(_decided_relative(resolved), position), applied, before, resolved)
+        message = translate_text("Méthode de conversion de cadence de « {source} » : {method}.",
+                                 source=self.source_label(file_id), method=method)
+        if kept is not None and effective_calibration(calibration) is None:
+            # Décision sans conversion : les décalages par piste restent tels quels.
+            self.log("INFO", message)
+            return
+        if kept is not None:
+            # Conversion commune à la source : un seul décalage pour toutes ses pistes.
+            ignored = sorted({int(track.time_shift_ms or 0) for track in self.tracks
+                              if track.file_id == file_id and track.track_type in {"audio", "subtitle"}
+                              and self.inherits(track)} - {int(kept.time_shift_ms or 0)})
+            if ignored:
+                self._warn_ignored_offsets(file_id, kept, ignored)
+        self.set_source_calibration(file_id, calibration, negligible=is_negligible(calibration))
+        self.propagate_sync({file_id})
+        self._cadence_decided(message)
+
+    def resolve_track_cadence(self, entry_id: str, reference_id: str, before: SyncCalibration,
+                              resolved: SyncCalibration) -> None:
+        """Méthode « auto » d'une synchro propre tranchée : portée par son lien de recalage (et ceux des variantes qui le
+        partagent), sinon par la calibration propre de la piste face à sa référence ; la piste (et ce qui la suit)
+        recalculée."""
+        entry, reference = self.track(entry_id), self.track(reference_id)
+        if entry is None or reference is None:
+            return
+        link = self.track_links.get(entry.entry_id)
+        if link is None and self.inherits(entry):
+            return  # synchro propre retirée : la piste suit de nouveau sa source
+        if link is not None:
+            if link.reference_entry_id != reference.entry_id or not link.relative.cadence_method_undecided:
+                return  # recalage refait face à une autre piste, ou méthode choisie entre-temps
+            if link.relative.to_dict() != before.to_dict():
+                self.schedule_cadence(entry, reference)
+                return
+        elif _method_chosen(track_calibration(entry)) or not before.cadence_method_undecided:
+            return  # synchro propre sans lien : méthode choisie entre-temps
+        method = resolved.cadence_audio_method
+        if method == before.cadence_audio_method:
+            return
+        # Variantes de la piste analysée (même flux de la même source), créées pendant l'analyse : même résultat.
+        variants = [track for track in self.tracks if track is not entry and track.file_id == entry.file_id
+                    and track.mkv_tid == entry.mkv_tid]
+        moved = {entry.entry_id}
+        if link is not None:
+            decided = replace(link.relative, cadence_audio_method=method,
+                              cadence_pitch_analysis=resolved.cadence_pitch_analysis, cadence_method_auto=True)
+            for track in (entry, *variants):
+                shared = self.track_links.get(track.entry_id)
+                if (shared is not None and shared.reference_entry_id == reference.entry_id
+                        and shared.relative.to_dict() == before.to_dict()):
+                    self.track_links[track.entry_id] = replace(shared, relative=decided)
+                    moved.add(track.entry_id)
+        else:
+            # Synchro relative tranchée (lien retiré par une saisie, ou calée face à une autre source) : recomposée avec la
+            # référence, au décalage actuel de la piste.
+            calibration = _keep_frozen_segments(
+                compose_calibrations(_decided_relative(resolved),
+                                     self.output_calibration(reference)).for_track(entry.track_type),
+                track_calibration(entry), before, resolved)
+            offset = round(calibration.segments[0].shift_ms)
+            stored = (effective_calibration(calibration, entry.track_type) or SyncCalibration.linear(offset)).to_dict()
+            previous = entry.sync_calibration
+            for track in (entry, *variants):
+                if track is entry or (track.entry_id in self.own_ids and track.entry_id not in self.track_links
+                                      and track.sync_calibration == previous):
+                    track.sync_calibration = copy.deepcopy(stored)
+                    track.time_shift_ms = offset
+                    moved.add(track.entry_id)
+        self.propagate_sync(set(), moved)
+        self._cadence_decided(translate_text("Méthode de conversion de cadence de la piste #{idx} : {method}.",
+                                             idx=entry.mkv_tid, method=method))
+
     # ----- actions (Synchro Studio, mesures) -------------------------------------------------------------------------
 
     def apply_action(self, action: StudioAction) -> SyncOutcome:
         """Synchro validée (studio ou mesure) appliquée selon les règles du panneau ; priorités : référence du même
-        fichier (lien de piste, cible recalée seule), puis piste propre, puis miroir (synchro de la source)."""
-        if action.origin == ORIGIN_MEASUREMENT:
-            subtitle = (action.scope or "") == "subtitle"
-            target, reference = self.track(action.entry_id), self.reference_track(action.reference_id)
-            if target is not None and reference is not None and reference.file_id == target.file_id:
-                return self._apply_same_file_measurement(action, target, reference, subtitle=subtitle)
-            return self._apply_subtitle_measurement(action) if subtitle else self._apply_audio_measurement(action)
-        return self._apply_studio(action)
+        fichier (lien de piste, cible recalée seule), puis piste propre, puis miroir (synchro de la source).
+
+        Référence retirée entre-temps : celle qui la remplace (`measured_reference_id`) ; aucune : mesure écartée.
+        """
+        reference_id = self.measured_reference_id(action.entry_id, action.reference_id)
+        if reference_id is None:
+            self.log("WARN", translate_text(ORPHAN_MEASURE_WARNING))
+            return SyncOutcome(orphan=True)
+        action = replace(action, reference_id=reference_id, scope=action.scope or self._target_scope(action.entry_id))
+        target, reference = self.track(action.entry_id), self.reference_track(reference_id)
+        if target is None:
+            outcome = SyncOutcome()
+        elif (action.origin == ORIGIN_MEASUREMENT and reference is not None
+              and reference.file_id == target.file_id):
+            outcome = self._apply_same_file_measurement(action, target, reference)
+        elif action.studio:
+            outcome = self._apply_studio(action, target, reference)
+        elif action.scope == "subtitle":
+            outcome = self._apply_subtitle_measurement(action, target, reference)
+        else:
+            outcome = self._apply_audio_measurement(action, target, reference)
+        return replace(outcome, reference_id=reference_id)
+
+    def _target_scope(self, entry_id: str) -> str:
+        """Nature d'une mesure sans portée : type de la cible."""
+        target = self.track(entry_id)
+        return "subtitle" if target is not None and target.is_subtitle else "audio"
 
     def _note_studio_cadence(self, action: StudioAction, entry: TrackEntry, reference: TrackEntry | None) -> None:
         """Refus d'une conversion d'après les vidéos : propre à la synchro de la source (jamais un recalage dans le
@@ -1262,14 +1910,13 @@ class SyncMachine(SyncView):
                 and self.inherits(entry)):
             self.note_cadence_choice(entry.file_id, action.cadence_declined, action.measured)
 
-    def _apply_studio(self, action: StudioAction) -> SyncOutcome:
-        entry = self.track(action.entry_id)
-        if entry is None:
-            return SyncOutcome()
-        reference = self.track(action.reference_id) if action.reference_id else None
-        if reference is not None:
+    def _apply_studio(self, action: StudioAction, entry: TrackEntry, reference: TrackEntry | None) -> SyncOutcome:
+        """Synchro Studio ouvert à la main : la piste désignée garde sa synchro propre ; calibration d'une mesure :
+        toujours appliquée (nature de la mesure, politique des sous-titres image), sous le seuil d'une mesure."""
+        if reference is not None and self.track(reference.entry_id) is not None:
             self.remember_reference(entry, reference)
         measured, shown = action.measured, action.shown
+        manual = action.origin != ORIGIN_MEASUREMENT
         self._note_studio_cadence(action, entry, reference)
         # Validé sans modification : rien n'est appliqué (une référence à silences ajoutés ne se retraverse pas
         # exactement : instants de silence sans audio d'origine). Conversion proposée puis décochée, décalages
@@ -1278,25 +1925,35 @@ class SyncMachine(SyncView):
         unchanged = shown is not None and (measured is shown or (
             measured.segments == shown.segments
             and measured.cadence_mismatch is None and shown.cadence_mismatch is None))
-        if unchanged and action.kind != KIND_REVIEW:
+        if unchanged and manual and action.kind != KIND_REVIEW:
             self.log("INFO", translate_text("Synchro Studio : aucune modification, synchro inchangée."))
             return SyncOutcome(route="unchanged", file_id=entry.file_id)
         if reference is not None and reference.file_id == entry.file_id:
             self.link_track_sync(entry, reference, measured)
             applied = self.apply_track_only_sync(entry, reference, measured, "Synchro Studio", manual=True)
+            self.audio_results.pop(entry.entry_id, None)
             self.schedule_cadence(entry, reference)
             return SyncOutcome(route="track", applied=applied, file_id=entry.file_id)
         if not self.inherits(entry):
-            applied = self.apply_track_only_sync(entry, reference, measured, "Synchro Studio", manual=True)
+            applied = self.apply_track_only_sync(entry, reference, measured, "Synchro Studio", manual=manual)
+            self.audio_results.pop(entry.entry_id, None)
             # Synchro relative validée : les vitesses d'une référence convertie s'y annuleraient.
             self.schedule_cadence(entry, reference, measured)
             return SyncOutcome(route="own", applied=applied, file_id=entry.file_id)
         # Synchro réglée face à l'audio d'origine de la référence : même application que les mesures. Cible
         # sous-titre : lien de nature « subtitle » (politique des sous-titres image de la source, lot A3).
-        kind = action.scope or ("subtitle" if entry.is_subtitle else "audio")
-        new_calibration, released = self.link_measured_sync(entry.file_id, reference, measured, kind)
-        self.set_source_calibration(entry.file_id, new_calibration)
+        new_calibration, released = self.link_measured_sync(entry.file_id, reference, measured, action.scope)
+        new_offset = round(new_calibration.segments[0].shift_ms)
+        negligible = not manual and self.negligible_sync_offset(new_offset, new_calibration, entry)
+        self.set_source_calibration(entry.file_id, new_calibration, negligible=negligible)
+        self.forget_audio_results(entry.file_id)
+        if entry.is_audio and reference is not None and entry.entry_id in self.auto_ids:
+            self.audio_results[entry.entry_id] = (reference.entry_id, action.quick_validated)
         self.propagate_sync({entry.file_id, released})
+        self.refresh_tracks = True
+        self.refresh_preview = True
+        if negligible:
+            return SyncOutcome(route="source", negligible=True, calibration=new_calibration, file_id=entry.file_id)
         mismatch = measured.active_cadence
         if mismatch is not None:
             self.log("INFO", translate_text(
@@ -1304,11 +1961,8 @@ class SyncMachine(SyncView):
                 description=mismatch.description, method=measured.cadence_audio_method or "auto",
             ))
             self.schedule_cadence(entry, reference)
-        new_offset = round(new_calibration.segments[0].shift_ms)
         affected_count = sum(1 for track in self.tracks
                              if track.file_id == entry.file_id and track.track_type in {"audio", "subtitle"})
-        self.refresh_tracks = True
-        self.refresh_preview = True
         cuts_info = f" ({new_calibration.cuts_count} coupure(s))" if new_calibration.cuts_count else ""
         self.log("OK", translate_text(
             "Synchro Studio : synchronisation appliquée à {count} piste(s) de la source « {src} » ({offset} ms{cuts}).",
@@ -1317,8 +1971,8 @@ class SyncMachine(SyncView):
         ))
         return SyncOutcome(route="source", applied=True, calibration=new_calibration, file_id=entry.file_id)
 
-    def _apply_same_file_measurement(self, action: StudioAction, target: TrackEntry, reference: TrackEntry, *,
-                                     subtitle: bool) -> SyncOutcome:
+    def _apply_same_file_measurement(self, action: StudioAction, target: TrackEntry,
+                                     reference: TrackEntry) -> SyncOutcome:
         """Mesure face à une piste du même fichier : la cible est recalée seule et suit sa référence, que sa source
         porte aussi (déplacer la source déplacerait la référence avec elle)."""
         if (is_negligible(action.measured)
@@ -1326,19 +1980,24 @@ class SyncMachine(SyncView):
             # Écart imperceptible entre deux pistes déjà à la même position : rien à recaler.
             self.negligible_sync_offset(round(action.measured.segments[0].shift_ms), action.measured, target)
             return SyncOutcome(route="track", negligible=True, file_id=target.file_id)
+        if action.studio:
+            self.remember_reference(target, reference)
         self.link_track_sync(target, reference, action.measured)
-        origin = translate_text("Synchronisation des sous-titres") if subtitle else translate_text("Synchronisation audio")
+        origin = ("Synchro Studio" if action.studio
+                  else translate_text("Synchronisation des sous-titres") if action.scope == "subtitle"
+                  else translate_text("Synchronisation audio"))
         # Seuil déjà jugé, sur l'écart entre les deux pistes (jamais sur la position de sortie).
         applied = self.apply_track_only_sync(target, reference, action.measured, origin, manual=True)
+        # La dernière mesure face à une autre source ne vaut plus pour cette piste.
+        self.audio_results.pop(target.entry_id, None)
         self.schedule_cadence(target, reference)
         return SyncOutcome(route="track", applied=applied, file_id=target.file_id)
 
-    def _apply_audio_measurement(self, action: StudioAction) -> SyncOutcome:
+    def _apply_audio_measurement(self, action: StudioAction, target: TrackEntry,
+                                 reference: TrackEntry | None) -> SyncOutcome:
         """Mesure audio appliquée : la synchro vaut pour toute la source (une piste à synchro propre la rejoint)."""
-        entry_id, reference_id = action.entry_id, action.reference_id
-        target = self.track(entry_id)
-        if target is not None:
-            self._note_studio_cadence(action, target, self.reference_track(reference_id))
+        entry_id = target.entry_id
+        self._note_studio_cadence(action, target, reference)
         rejoined = entry_id in self.own_ids
         if rejoined:
             # Synchro propre : la mesure vaut pour toute la source, que la piste rejoint.
@@ -1347,13 +2006,10 @@ class SyncMachine(SyncView):
             self.log("INFO", translate_text(
                 "Nouvelle synchro audio de la piste #{idx} : sa synchro propre est remplacée, "
                 "elle suit de nouveau sa source.",
-                idx=target.mkv_tid if target is not None else "?",
+                idx=target.mkv_tid,
             ))
-        if target is None:
-            return SyncOutcome()
         # Référence retirée que le lien suit encore : position de sa source.
-        cal_obj, released = self.link_measured_sync(
-            target.file_id, self.reference_track(reference_id), action.measured)
+        cal_obj, released = self.link_measured_sync(target.file_id, reference, action.measured)
         offset_ms = round(cal_obj.segments[0].shift_ms)
         link = self.links.get(target.file_id)
         # Conversion de la cible elle-même : celle de sa référence, composée, n'y compte pas.
@@ -1361,9 +2017,14 @@ class SyncMachine(SyncView):
         if measured.cadence_mismatch is not None:
             # Nouvelle analyse avec conversion : un refus antérieur dans le studio ne vaut plus.
             self.cadence_declined_ids.discard(target.file_id)
-        negligible = self.negligible_sync_offset(offset_ms, cal_obj, target)
+        negligible = (action.origin == ORIGIN_MEASUREMENT
+                      and self.negligible_sync_offset(offset_ms, cal_obj, target))
+        # Le décalage vaut pour toute la source : un nouveau résultat remplace l'état précédent.
+        self.forget_audio_results(target.file_id)
         if negligible:
             offset_ms = 0
+        else:
+            self.audio_results[entry_id] = (action.reference_id, cal_obj.quick_check)
         if self.set_source_calibration(target.file_id, cal_obj, negligible=negligible) or rejoined:
             self.refresh_tracks = True
             offset_label = f"{int(offset_ms):+d}"
@@ -1399,27 +2060,24 @@ class SyncMachine(SyncView):
             self.refresh_preview = True
         if not negligible:
             # Relecture validée en « Auto » avant la fin de l'analyse du studio : méthode à trancher.
-            self.schedule_cadence(target, self.track(reference_id))
+            self.schedule_cadence(target, reference)
         return SyncOutcome(route="source", applied=not negligible, negligible=negligible, calibration=cal_obj,
                            file_id=target.file_id)
 
-    def _apply_subtitle_measurement(self, action: StudioAction) -> SyncOutcome:
+    def _apply_subtitle_measurement(self, action: StudioAction, target: TrackEntry,
+                                    reference: TrackEntry | None) -> SyncOutcome:
         """Mesure de sous-titres appliquée : piste propre → elle seule ; miroir → synchro de la source, sous-titres
         image selon la politique d'une mesure sous-titre."""
-        target = self.track(action.entry_id)
-        reference = self.reference_track(action.reference_id)
-        if target is not None:
-            self._note_studio_cadence(action, target, reference)
-        if target is not None and not self.inherits(target):
-            applied = self.apply_track_only_sync(target, self.track(action.reference_id),
-                                                 action.measured.for_track("subtitle"),
-                                                 translate_text("Synchronisation des sous-titres"))
+        manual = action.origin != ORIGIN_MEASUREMENT
+        self._note_studio_cadence(action, target, reference)
+        if not self.inherits(target):
+            applied = self.apply_track_only_sync(target, reference, action.measured.for_track("subtitle"),
+                                                 translate_text("Synchronisation des sous-titres"), manual=manual)
             return SyncOutcome(route="own", applied=applied, file_id=target.file_id)
-        if target is None:
-            return SyncOutcome()
         cal_obj, released = self.link_measured_sync(target.file_id, reference, action.measured, "subtitle")
+        self.forget_audio_results(target.file_id)
         offset_ms = round(cal_obj.segments[0].shift_ms)
-        negligible = self.negligible_sync_offset(offset_ms, cal_obj, target)
+        negligible = not manual and self.negligible_sync_offset(offset_ms, cal_obj, target)
         if negligible:
             offset_ms = 0
         if self.set_source_calibration(target.file_id, cal_obj, negligible=negligible):
@@ -1454,4 +2112,4 @@ def decide(state: SyncPanelState, action: StudioAction) -> SyncDecision:
     if machine.refresh_preview:
         # Suite de toute validation : sources liées à un miroir physique que l'action a déplacé.
         machine.follow_mirror_changes(outcome.file_id if outcome.route == "source" else "")
-    return machine.decision(outcome, machine.positions(action.entry_id, action.reference_id))
+    return machine.decision(outcome, machine.positions(action.entry_id, outcome.reference_id))
