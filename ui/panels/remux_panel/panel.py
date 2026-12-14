@@ -251,6 +251,9 @@ class RemuxPanel(QWidget):
         self._own_sync_entry_ids: set[str] = set()
         # Sous-titres image passés en décalage conteneur forcé par la politique d'une mesure sous-titre.
         self._policy_offset_ids: set[str] = set()
+        # Sources dont la synchro conservée vient d'une mesure sous-titre dont le lien a disparu (référence retirée,
+        # boucle, saisie) : la politique de la mesure s'applique toujours à leurs sous-titres image.
+        self._subtitle_sync_sources: set[str] = set()
         # Miroir physique de chaque source (décalage du premier audio de sortie qui la suit) : suivi des cases.
         self._mirror_snapshot: dict[str, int | None] = {}
         self._following_mirror = False
@@ -1370,6 +1373,7 @@ class RemuxPanel(QWidget):
         }
         self._source_sync_offsets_ms.clear()
         self._sync_links.clear()
+        self._subtitle_sync_sources.clear()
         self._auto_sync_entry_ids.clear()
         self._own_sync_entry_ids.clear()
         self._release_policy_offsets()
@@ -2130,7 +2134,7 @@ class RemuxPanel(QWidget):
                 continue
             reference = tracks.get(link.reference_entry_id)
             if reference is not None and self._track_depends_on(reference, file_id):
-                del self._sync_links[file_id]
+                self._drop_source_link(file_id)
                 self._forget_source_analyses(file_id)
                 self.log_message.emit("INFO", translate_text(
                     "Synchro de « {source} » : sa référence suit désormais cette source (boucle) ; "
@@ -2179,13 +2183,27 @@ class RemuxPanel(QWidget):
         self._apply_bitmap_policy(file_id, kept, constant=subtitle_constant)
         return updated
 
+    def _measured_on_subtitle(self, file_id: str) -> bool:
+        """Synchro de la source issue d'une mesure faite sur un sous-titre : lien de cette nature, ou synchro conservée
+        après la disparition d'un tel lien."""
+        link = self._sync_links.get(file_id)
+        if link is not None:
+            return link.measured_kind == "subtitle"
+        return file_id in self._subtitle_sync_sources
+
+    def _drop_source_link(self, file_id: str) -> SyncLink | None:
+        """Lien de la source retiré, sa synchro conservée : la nature de la mesure reste connue."""
+        link = self._sync_links.pop(file_id, None)
+        if link is not None and link.measured_kind == "subtitle":
+            self._subtitle_sync_sources.add(file_id)
+        return link
+
     def _release_policy_protections(self, file_id: str) -> None:
         """Lien mesuré sur un sous-titre redevenu constant : les sous-titres image que la politique avait protégés
         (coupes ou cadence) suivent de nouveau leur source (décalage conteneur forcé ensuite)."""
         from core.workflows.sync_ownership import SYNC_OWN_PROTECTED, subtitle_sync_eligible
 
-        link = self._sync_links.get(file_id)
-        if link is None or link.measured_kind != "subtitle":
+        if not self._measured_on_subtitle(file_id):
             return
         for track in self._track_table.current_tracks():
             if (track.file_id == file_id and track.is_subtitle and not subtitle_sync_eligible(track)
@@ -2221,8 +2239,7 @@ class RemuxPanel(QWidget):
         """Sous-titres image qui suivent une source synchronisée par une mesure faite sur un sous-titre."""
         from core.workflows.sync_ownership import subtitle_sync_eligible
 
-        link = self._sync_links.get(file_id)
-        if link is None or link.measured_kind != "subtitle":
+        if not self._measured_on_subtitle(file_id):
             return []
         return [track for track in self._track_table.current_tracks()
                 if track.file_id == file_id and track.is_subtitle and not subtitle_sync_eligible(track)
@@ -2320,9 +2337,8 @@ class RemuxPanel(QWidget):
         )
 
         bitmaps = self._subtitle_policy_bitmaps(file_id)
-        link = self._sync_links.get(file_id)
         if not bitmaps:
-            if link is not None and link.measured_kind == "subtitle":
+            if self._measured_on_subtitle(file_id):
                 return  # sous-titres image déjà protégés : position et décalage conteneur forcé gardés
             for track in self._track_table.current_tracks():
                 # Seuls les sous-titres image qui suivent de nouveau leur source le perdent : une synchro propre
@@ -2367,6 +2383,7 @@ class RemuxPanel(QWidget):
             # Référence synchronisée à partir de cette piste (boucle) : sa synchro est retirée, la mesure prime.
             released = reference.file_id
             self._sync_links.pop(released, None)
+            self._subtitle_sync_sources.discard(released)
             self._forget_source_analyses(released)
             # Sous-titres image protégés par la politique de son lien : rendus à la source libérée.
             self._release_source_policy(released)
@@ -2545,8 +2562,7 @@ class RemuxPanel(QWidget):
     def _reapply_subtitle_link_policy(self, file_id: str) -> None:
         """Piste revenue à une source synchronisée par une mesure sous-titre : politique de la mesure appliquée aux
         sous-titres image qui la suivent (décalage conteneur forcé, protection si coupes ou cadence)."""
-        link = self._sync_links.get(file_id)
-        if link is None or link.measured_kind != "subtitle":
+        if not self._measured_on_subtitle(file_id):
             return
         constant = effective_calibration(self._source_calibration(file_id), "subtitle") is None
         self._apply_bitmap_policy(file_id, {}, constant=constant)
@@ -2619,7 +2635,7 @@ class RemuxPanel(QWidget):
             elif link.reference_entry_id in equivalents or link.reference_entry_id in removed_own:
                 # Aucune équivalente hors boucle : lien abandonné comme sans remplaçante (son analyse de
                 # hauteur continue, référence figée à sa position au retrait).
-                del self._sync_links[file_id]
+                self._drop_source_link(file_id)
                 self.log_message.emit("INFO", translate_text(
                     "Piste de référence de « {source} » retirée : sa synchro est conservée, "
                     "elle ne suit plus sa référence.",
@@ -2743,13 +2759,18 @@ class RemuxPanel(QWidget):
         dépendantes. Le lien est mémorisé : la cible suivra les changements de sa référence.
         """
         self._forget_source_analyses(target_file_id)
+        # Nouvelle mesure : sa nature remplace celle d'une synchro conservée sans lien.
+        self._subtitle_sync_sources.discard(target_file_id)
         if reference is None or not reference.file_id or reference.file_id == target_file_id:
             self._sync_links.pop(target_file_id, None)
+            if measured_kind == "subtitle":
+                self._subtitle_sync_sources.add(target_file_id)
             return measured, ""
         released = ""
         if self._track_depends_on(reference, target_file_id):
             released = reference.file_id
             self._sync_links.pop(released, None)
+            self._subtitle_sync_sources.discard(released)
             self._forget_source_analyses(released)
             # Sous-titres image protégés par la politique de son lien : rendus à la source libérée.
             self._release_source_policy(released)
@@ -2885,7 +2906,7 @@ class RemuxPanel(QWidget):
         }
         released_references: dict[str, str] = {}
         for file_id, entry in changed.items():
-            released_link = self._sync_links.pop(file_id, None)
+            released_link = self._drop_source_link(file_id)
             if released_link is not None:
                 # Analyse de hauteur en cours gardée (résultat recomposé au décalage saisi). Référence du
                 # lien retirée (il suivait la position de sa source) : position figée au détachement,
@@ -2954,8 +2975,11 @@ class RemuxPanel(QWidget):
 
     def _release_source_sync(self, file_id: str) -> None:
         """Synchro de la source retirée : plus de lien, ses analyses de hauteur abandonnées, ses
-        dépendantes suivent sa position d'origine."""
+        dépendantes suivent sa position d'origine. Sous-titres image placés par la politique d'une mesure sous-titre
+        rendus à la source (protection levée, décalage conteneur forcé retiré)."""
         self._sync_links.pop(file_id, None)
+        self._subtitle_sync_sources.discard(file_id)
+        self._release_source_policy(file_id)
         self._forget_source_analyses(file_id)
         self._propagate_sync({file_id})
 
@@ -3177,6 +3201,7 @@ class RemuxPanel(QWidget):
                 self._track_table.update_time_shift(entry.entry_id, 0)
         self._source_sync_offsets_ms.clear()
         self._sync_links.clear()
+        self._subtitle_sync_sources.clear()
         self._auto_sync_entry_ids.clear()
         self._own_sync_entry_ids.clear()
         self._release_policy_offsets()

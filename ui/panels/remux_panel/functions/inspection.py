@@ -232,10 +232,11 @@ def on_remove_file(panel: "RemuxPanel", file_id: str) -> None:
     panel._source_names.pop(file_id, None)
     panel._source_colors.pop(file_id, None)
     panel._source_sync_offsets_ms.pop(file_id, None)
-    # Liens vers la source retirée : ses dépendantes gardent leur synchro telle quelle.
+    # Liens vers la source retirée : ses dépendantes gardent leur synchro telle quelle (et la nature de sa mesure).
     panel._sync_links.pop(file_id, None)
+    panel._subtitle_sync_sources.discard(file_id)
     for other_id in [other for other, link in panel._sync_links.items() if link.reference_file_id == file_id]:
-        panel._sync_links.pop(other_id, None)
+        panel._drop_source_link(other_id)
     panel._chapter_sync_cancelled_source_ids.discard(file_id)
     panel._cadence_declined_source_ids.discard(file_id)
     panel._drop_cadence_analyses({track.entry_id for track in sf.tracks})

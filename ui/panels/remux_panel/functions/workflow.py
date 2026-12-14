@@ -155,6 +155,15 @@ def _restored_track_sync_links(panel, config, payload) -> dict[str, SyncLink]:
     return links
 
 
+def _restored_subtitle_sync_sources(panel, payload) -> set[str]:
+    """Sources dont la synchro conservée sans lien vient d'une mesure sous-titre (absentes des sessions antérieures)."""
+    if not isinstance(payload, list):
+        return set()
+    count = len(panel._source_files)
+    return {panel._source_files[index].id for index in payload
+            if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < count}
+
+
 def _restored_policy_offsets(config, payload) -> set[str]:
     """Sous-titres image en décalage conteneur forcé par une mesure sous-titre (absents des sessions antérieures)."""
     if not isinstance(payload, list):
@@ -430,6 +439,10 @@ def _session_job(panel, *, identity_selectors=True):
             if entry_id in tracks_by_id and link.reference_entry_id in tracks_by_id
             and link.reference_file_id in source_index
         ],
+        # Sources dont la synchro conservée sans lien vient d'une mesure sous-titre (absent des sessions antérieures).
+        "subtitle_sync_sources": sorted(
+            source_index[file_id] for file_id in panel._subtitle_sync_sources if file_id in source_index
+        ),
         # Sous-titres image passés en décalage conteneur par la politique d'une mesure sous-titre (retiré si le lien
         # change de nature).
         "policy_offset_tracks": [
@@ -664,6 +677,7 @@ def restore(panel, config, infos, session=None):
         if (index, track.mkv_tid, track.entry_id if track.is_new else None) in auto_sync_keys
     }
     panel._sync_links = _restored_sync_links(panel, config, session.get("sync_links"))
+    panel._subtitle_sync_sources = _restored_subtitle_sync_sources(panel, session.get("subtitle_sync_sources"))
     panel._own_sync_entry_ids = set()
     panel._policy_offset_ids = _restored_policy_offsets(config, session.get("policy_offset_tracks"))
     panel._adopt_own_sync_calibrations(ordered)

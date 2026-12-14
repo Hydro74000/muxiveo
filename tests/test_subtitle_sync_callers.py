@@ -2864,3 +2864,69 @@ def test_loop_release_of_a_source_releases_its_policy_protected_bitmap(mirror):
     assert not released.sync_rewrite_mode and released.entry_id not in panel._policy_offset_ids
     assert panel._output_calibration(released) == panel._output_calibration(_current(panel, srt)) \
         == panel._output_calibration(_current(panel, audio)) == SyncCalibration.linear(0)
+
+
+# ── Relecture n° 36 ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _own_pgs_then_subtitle_link(panel, tracks):
+    """Mode physique : PGS de B propre à 0 ms, puis B mesurée sur le SRT de A (+600)."""
+    panel._workflow_options["sync_mode"] = "physical"
+    _audio, srt, pgs = tracks["B"]
+    panel._own_sync_entry_ids.add(pgs.entry_id)
+    panel._apply_track_only_sync(_current(panel, pgs), None, SyncCalibration.linear(0), "Synchro Studio",
+                                 manual=True)
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+
+
+def _rejoins_with_forced_offset(panel, pgs, shift_ms):
+    panel._on_auto_sync_cancel_requested(_current(panel, pgs))
+    rejoined = _current(panel, pgs)
+    assert not rejoined.sync_own and rejoined.time_shift_ms == shift_ms
+    assert rejoined.sync_rewrite_mode == "offset" and rejoined.entry_id in panel._policy_offset_ids
+
+
+def test_removed_reference_keeps_the_subtitle_nature_of_the_kept_sync(mirror, tmp_path):
+    """Référence A retirée : B garde +600 sans lien, la nature sous-titre de sa mesure reste connue (aussi après la
+    session) ; le PGS propre qui rejoint sa source reçoit le décalage conteneur forcé."""
+    from ui.panels.remux_panel.functions import inspection as inspection_functions
+    from ui.panels.remux_panel.functions import workflow
+
+    panel, tracks, _logs, _finished = mirror
+    audio, _srt, pgs = tracks["B"]
+    _own_pgs_then_subtitle_link(panel, tracks)
+    inspection_functions.on_remove_file(panel, "A")
+    assert "B" not in panel._sync_links and _current(panel, audio).time_shift_ms == 600
+    panel._output_edit.setText(str(tmp_path / "out.mkv"))
+    session = workflow._session_job(panel)
+    workflow.restore(panel, panel.collect_config(), [source.info for source in panel._source_files],
+                     session["_muxiveo_session"])
+    assert panel._subtitle_sync_sources == {panel._source_files[0].id}  # B, seule source restante
+    _rejoins_with_forced_offset(panel, pgs, 600)
+
+
+def test_entered_offset_keeps_the_subtitle_nature_of_the_kept_sync(mirror):
+    """Saisie de +700 sur l'audio de B : le lien disparaît, ses autres pistes gardent +600 ; le PGS propre qui rejoint
+    sa source reçoit le décalage conteneur forcé."""
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    _own_pgs_then_subtitle_link(panel, tracks)
+    edited = _current(panel, audio)
+    edited.time_shift_ms = 700
+    panel._track_table.time_shift_edited.emit(edited)
+    assert "B" not in panel._sync_links and _current(panel, srt).time_shift_ms == 600
+    _rejoins_with_forced_offset(panel, pgs, 600)
+
+
+def test_cancelling_every_track_of_the_source_releases_the_forced_offset(mirror):
+    """B mesurée sur son SRT (+600, PGS en décalage forcé) ; audio, SRT puis PGS annulés un par un : plus de synchro de
+    source, le PGS perd son décalage forcé et suit de nouveau le miroir."""
+    panel, tracks, _logs, _finished = mirror
+    audio, srt, pgs = tracks["B"]
+    panel._on_subtitle_sync_done(srt.entry_id, tracks["A"][1].entry_id, 600, 0.97, None)
+    for track in (audio, srt, pgs):
+        panel._on_auto_sync_cancel_requested(_current(panel, track))
+    released = _current(panel, pgs)
+    assert "B" not in panel._sync_links and "B" not in panel._subtitle_sync_sources
+    assert released.time_shift_ms == 0 and not released.sync_rewrite_mode
+    assert released.entry_id not in panel._policy_offset_ids
