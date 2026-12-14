@@ -26,6 +26,52 @@ def _alpha(color: str, alpha: int) -> QColor:
     return qcolor
 
 
+def column_peaks(raw_samples: Any, sample_rate: int, origin_ms: float, t_start_ms: float, t_end_ms: float,
+                 width_px: int) -> Any:
+    """Crête d'amplitude (maximum absolu) de chaque colonne de pixels sur [t_start_ms, t_end_ms] ; ``origin_ms`` :
+    instant du premier échantillon ; zéros hors des échantillons."""
+    if np is None:
+        return []
+    if len(raw_samples) == 0 or width_px <= 0:
+        return np.zeros(max(1, width_px), dtype=np.float32)
+
+    sr = sample_rate
+    origin = float(origin_ms)
+    # Indices dans le tampon raw_samples
+    idx_start = int((t_start_ms - origin) / 1000.0 * sr)
+    idx_end = int((t_end_ms - origin) / 1000.0 * sr)
+
+    total_samples = len(raw_samples)
+    # Gestion des débordements avec padding à zéro
+    pad_left = max(0, -idx_start)
+    pad_right = max(0, idx_end - total_samples)
+    valid_start = max(0, min(total_samples, idx_start))
+    valid_end = max(0, min(total_samples, idx_end))
+
+    parts = []
+    if pad_left > 0:
+        parts.append(np.zeros(pad_left, dtype=np.float32))
+    if valid_end > valid_start:
+        parts.append(raw_samples[valid_start:valid_end])
+    if pad_right > 0:
+        parts.append(np.zeros(pad_right, dtype=np.float32))
+    chunk = np.concatenate(parts) if parts else np.zeros(max(1, idx_end - idx_start), dtype=np.float32)
+
+    n = len(chunk)
+    chunk_size = n // width_px
+    if chunk_size == 0:
+        return np.zeros(width_px, dtype=np.float32)
+
+    if chunk_size > 1:
+        # Réduction par max absolu de chaque sous-fenêtre
+        usable = chunk_size * width_px
+        reshaped = np.abs(chunk[:usable].reshape(width_px, chunk_size))
+        return np.max(reshaped, axis=1)
+    # Cas d'un zoom extrême : interpolation pour couvrir tous les pixels
+    indices = np.linspace(0, n - 1, width_px).astype(int)
+    return np.abs(chunk[indices])
+
+
 class WaveformView(QWidget):
     """Enveloppes audio superposables avec zoom milliseconde et décalage interactif."""
 
@@ -310,51 +356,10 @@ class WaveformView(QWidget):
     def _extract_column_peaks(
         self, raw_samples: Any, t_start_ms: float, t_end_ms: float, width_px: int, origin_ms: float | None = None,
     ) -> Any:
-        """Calcule les crêtes d'amplitude échantillonnées pour chaque colonne de pixels.
-
-        `origin_ms` : instant du premier échantillon (défaut : début de la fenêtre).
-        """
-        if np is None:
-            return []
-        if len(raw_samples) == 0 or width_px <= 0:
-            return np.zeros(max(1, width_px), dtype=np.float32)
-
-        sr = self.sample_rate
+        """Crêtes d'amplitude de chaque colonne de pixels (`origin_ms` : instant du premier échantillon, défaut :
+        début de la fenêtre)."""
         origin = self.start_time_ms if origin_ms is None else float(origin_ms)
-        # Indices dans le tampon raw_samples
-        idx_start = int((t_start_ms - origin) / 1000.0 * sr)
-        idx_end = int((t_end_ms - origin) / 1000.0 * sr)
-
-        total_samples = len(raw_samples)
-        # Gestion des débordements avec padding à zéro
-        pad_left = max(0, -idx_start)
-        pad_right = max(0, idx_end - total_samples)
-        valid_start = max(0, min(total_samples, idx_start))
-        valid_end = max(0, min(total_samples, idx_end))
-
-        parts = []
-        if pad_left > 0:
-            parts.append(np.zeros(pad_left, dtype=np.float32))
-        if valid_end > valid_start:
-            parts.append(raw_samples[valid_start:valid_end])
-        if pad_right > 0:
-            parts.append(np.zeros(pad_right, dtype=np.float32))
-        chunk = np.concatenate(parts) if parts else np.zeros(max(1, idx_end - idx_start), dtype=np.float32)
-
-        n = len(chunk)
-        chunk_size = n // width_px
-        if chunk_size == 0:
-            return np.zeros(width_px, dtype=np.float32)
-
-        if chunk_size > 1:
-            # Réduction par max absolu de chaque sous-fenêtre
-            usable = chunk_size * width_px
-            reshaped = np.abs(chunk[:usable].reshape(width_px, chunk_size))
-            return np.max(reshaped, axis=1)
-        else:
-            # Cas d'un zoom extrême : interpolation pour couvrir tous les pixels
-            indices = np.linspace(0, n - 1, width_px).astype(int)
-            return np.abs(chunk[indices])
+        return column_peaks(raw_samples, self.sample_rate, origin, t_start_ms, t_end_ms, width_px)
 
     def _piecewise_target_peaks(self, t_start_ms: float, t_end_ms: float, width_px: int) -> Any:
         """Crêtes de la cible telle qu'elle sortira : chaque morceau avec son décalage, rien dans les silences."""

@@ -12698,5 +12698,17 @@
   "Comparer deux pistes de sous-titres texte (mesure libre ou sous une calibration).": {
     "fra": "Comparer deux pistes de sous-titres texte (mesure libre ou sous une calibration).",
     "eng": "Compare two text subtitle tracks (free measurement or under a calibration)."
+  },
+  "Cible": {
+    "fra": "Cible",
+    "eng": "Target"
+  },
+  "Écart : {delta} ms": {
+    "fra": "Écart : {delta} ms",
+    "eng": "Offset: {delta} ms"
+  },
+  "Non appariée": {
+    "fra": "Non appariée",
+    "eng": "Unmatched"
   }
 }

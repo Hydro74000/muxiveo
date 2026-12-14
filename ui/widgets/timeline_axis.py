@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import math
 
+from typing import Callable
+
 from PySide6.QtCore import QObject, QPointF, QRect, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QWheelEvent
 from PySide6.QtWidgets import QWidget
@@ -63,6 +65,15 @@ def choose_time_step(dur_ms: float) -> tuple[float, bool]:
     return 1.0, True
 
 
+def choose_long_time_step(dur_ms: float) -> tuple[float, bool]:
+    """Pas de la grille d'une vue qui montre jusqu'à plusieurs minutes : au-delà de 30 s visibles, 5 à 30 s ;
+    en deçà, :func:`choose_time_step`."""
+    for threshold_ms, step_ms in ((180_000, 30_000.0), (90_000, 15_000.0), (60_000, 10_000.0), (30_000, 5_000.0)):
+        if dur_ms >= threshold_ms:
+            return step_ms, False
+    return choose_time_step(dur_ms)
+
+
 class TimelineAxis(QObject):
     """État et interactions de l'axe temporel d'une vue hôte (largeur lue sur l'hôte, redessin demandé à l'hôte)."""
 
@@ -73,9 +84,14 @@ class TimelineAxis(QObject):
     #: Section déplacée à la souris : début, fin (ms).
     section_changed = Signal(float, float)
 
-    def __init__(self, host: QWidget) -> None:
+    def __init__(self, host: QWidget, *,
+                 step_for: Callable[[float], tuple[float, bool]] = choose_time_step) -> None:
         super().__init__(host)
         self._host = host
+        self._step_for = step_for
+        # Durées visibles extrêmes (ms) ; None : zoom de 1 (fenêtre entière) à MAX_ZOOM.
+        self.min_visible_ms: float | None = None
+        self.max_visible_ms: float | None = None
         self.start_time_ms: float = 0.0
         self.window_duration_ms: float = DEFAULT_WINDOW_MS
         self.zoom_factor: float = MIN_ZOOM
@@ -109,15 +125,29 @@ class TimelineAxis(QObject):
         return (time_ms - self.start_time_ms - self.pan_offset_ms) / self.visible_duration_ms * self._host.width()
 
     def set_window(self, start_time_ms: float, duration_ms: float) -> None:
-        """Fenêtre affichée (début, durée en ms) ; décalage ramené dans ses nouvelles limites."""
+        """Fenêtre affichée (début, durée en ms) ; zoom et décalage ramenés dans leurs nouvelles limites."""
         self.start_time_ms = float(start_time_ms)
         self.window_duration_ms = float(duration_ms)
+        self.set_zoom(self.zoom_factor)
         self.set_pan_offset_ms(self.pan_offset_ms)
+
+    def set_visible_limits(self, min_ms: float | None, max_ms: float | None) -> None:
+        """Durée visible bornée (ms) : au plus ``max_ms`` (zoom minimal relevé d'autant), au moins ``min_ms``."""
+        self.min_visible_ms = float(min_ms) if min_ms else None
+        self.max_visible_ms = float(max_ms) if max_ms else None
+        self.set_zoom(self.zoom_factor)
+
+    def zoom_bounds(self) -> tuple[float, float]:
+        """Facteurs de zoom admis pour la fenêtre courante (durées visibles extrêmes comprises)."""
+        low = MIN_ZOOM if self.max_visible_ms is None else max(MIN_ZOOM, self.window_duration_ms / self.max_visible_ms)
+        high = MAX_ZOOM if self.min_visible_ms is None else self.window_duration_ms / self.min_visible_ms
+        return low, max(low, high)
 
     # ── Zoom et défilement ─────────────────────────────────────────────────────────────────────────────────────
     def set_zoom(self, zoom_factor: float, center_ratio: float = 0.5) -> None:
         """Zoom borné ; l'instant sous ``center_ratio`` (0 = bord gauche, 1 = bord droit) reste en place."""
-        new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(zoom_factor)))
+        low, high = self.zoom_bounds()
+        new_zoom = max(low, min(high, float(zoom_factor)))
         if abs(new_zoom - self.zoom_factor) < 1e-4:
             return
         old_visible_ms = self.visible_duration_ms
@@ -138,7 +168,7 @@ class TimelineAxis(QObject):
         self.set_zoom(self.zoom_factor / BUTTON_ZOOM_STEP, center_ratio)
 
     def reset_zoom(self) -> None:
-        self.set_zoom(MIN_ZOOM, 0.5)
+        self.set_zoom(self.zoom_bounds()[0], 0.5)
         self.set_pan_offset_ms(0.0)
 
     def set_pan_offset_ms(self, offset_ms: float) -> None:
@@ -169,8 +199,13 @@ class TimelineAxis(QObject):
     def is_panning(self) -> bool:
         return self._is_dragging
 
+    @property
+    def can_pan(self) -> bool:
+        """Vrai si la fenêtre dépasse la durée visible (défilement possible)."""
+        return self.zoom_factor > 1.0
+
     def _idle_cursor(self) -> Qt.CursorShape:
-        return Qt.CursorShape.OpenHandCursor if self.zoom_factor > 1.0 else Qt.CursorShape.ArrowCursor
+        return Qt.CursorShape.OpenHandCursor if self.can_pan else Qt.CursorShape.ArrowCursor
 
     # ── Section, jonctions, tête ───────────────────────────────────────────────────────────────────────────────
     def set_section(self, start_ms: float | None, end_ms: float | None = None) -> None:
@@ -223,7 +258,7 @@ class TimelineAxis(QObject):
                 return True
         else:
             delta = angle_x if angle_x != 0 else -angle_y
-            if delta != 0 and self.zoom_factor > 1.0:
+            if delta != 0 and self.can_pan:
                 dt_ms = (delta / 120.0) * (self.visible_duration_ms * 0.12)
                 self.set_pan_offset_ms(self.pan_offset_ms + dt_ms)
                 event.accept()
@@ -276,7 +311,7 @@ class TimelineAxis(QObject):
     def paint_grid(self, painter: QPainter, w: int, h: int) -> None:
         """Grille verticale pointillée et graduations libellées dans la bande du bas."""
         t_start_ms, t_end_ms = self.visible_range()
-        step_ms, is_subsec = choose_time_step(self.visible_duration_ms)
+        step_ms, is_subsec = self._step_for(self.visible_duration_ms)
         pen_grid = QPen(QColor(_C.BORDER))
         pen_grid.setStyle(Qt.PenStyle.DotLine)
         font_tick = QFont()
