@@ -453,7 +453,7 @@ def build_cadence_audio_filter(
     return f"atempo={speed:.6f}"
 
 
-def filter_time_stretch(chain: str, input_rate: int | None = None) -> float:
+def filter_time_stretch_exact(chain: str, input_rate: int | None = None) -> Fraction:
     """Allongement de durée effectivement produit par une chaîne de cadence (``aresample``, ``asetrate``,
     ``atempo``) : débit entier d'``asetrate`` compris (``round(48000 × vitesse)`` s'écarte du rapport théorique :
     6,5 ms à 2 h en 25 → 23,976 i/s). ``input_rate`` : débit à l'entrée de la chaîne s'il n'est pas fixé par un
@@ -471,7 +471,12 @@ def filter_time_stretch(chain: str, input_rate: int | None = None) -> float:
             rate = new_rate
         elif name == "atempo":
             stretch /= Fraction(value)
-    return float(stretch)
+    return stretch
+
+
+def filter_time_stretch(chain: str, input_rate: int | None = None) -> float:
+    """:func:`filter_time_stretch_exact` en flottant."""
+    return float(filter_time_stretch_exact(chain, input_rate))
 
 
 def build_speed_pitch_audio_filter(
