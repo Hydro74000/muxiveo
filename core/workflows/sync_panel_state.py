@@ -847,9 +847,20 @@ class SyncMachine(SyncView):
 
     def schedule_cadence(self, entry: TrackEntry, reference: TrackEntry | None,
                          relative: SyncCalibration | None = None) -> None:
-        """Méthode « auto » éventuellement à trancher (le panneau lance l'analyse si besoin)."""
+        """Méthode « auto » éventuellement à trancher (le panneau lance l'analyse si besoin).
+
+        Référence retirée que suit encore un lien : une piste restante du même flux porte l'analyse (même son), sur la
+        synchro relative à la piste retirée."""
+        if reference is not None and self.track(reference.entry_id) is None:
+            relative = relative or self.relative_sync_calibration(entry, reference)
+            reference = self._same_stream_track(reference)
         self.effects.append(CadenceEffect(entry.entry_id, reference.entry_id if reference is not None else "",
                                           relative))
+
+    def _same_stream_track(self, gone: TrackEntry) -> TrackEntry | None:
+        """Piste chargée du même flux qu'une piste retirée (piste d'origine d'abord)."""
+        return min((track for track in self.tracks if track.file_id == gone.file_id and track.mkv_tid == gone.mkv_tid
+                    and track.track_type == gone.track_type), key=lambda track: track.is_new, default=None)
 
     def schedule_own_cadence(self, entry: TrackEntry) -> None:
         """Synchro propre à conversion « auto » non tranchée : analyse face à sa dernière référence, sinon face à celle

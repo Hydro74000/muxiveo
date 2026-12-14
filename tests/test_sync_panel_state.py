@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,8 +14,9 @@ import pytest
 
 from core.i18n import translate_text
 from core.workflows import sync_panel_state
+from core.workflows.cadence import detect_cadence_from_metadata
 from core.workflows.remux_models import TrackEntry
-from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment, compose_calibrations
 from core.workflows.sync_ownership import SYNC_OWN_PROTECTED, SYNC_REWRITE_MODE_OFFSET
 from core.workflows.sync_panel_state import (
     KIND_MANUAL, KIND_REVIEW, ORIGIN_MANUAL, ORIGIN_MEASUREMENT, ORPHAN_MEASURE_WARNING, ChapterEffect, LogEffect,
@@ -257,6 +259,39 @@ def test_removed_reference_keeps_the_position_of_its_source(panel_env, monkeypat
     assert decision.outcome.route == ("own" if own else "source")
     assert preview.reference == _linear(150) and preview.target == _linear(240)
     assert preview.audio[b_audio.entry_id] == _linear(170 if own else 240)
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_pitch_analysis_survives_a_removed_reference(panel_env, qt_app, monkeypatch, own):
+    """Mesure à conversion « Auto » validée face à une référence retirée : une piste du même flux porte l'analyse, la
+    synchro reste calée sur la position de la référence retirée (celle de sa source)."""
+    from core.workflows.audio_sync_scan import AudioSyncScanner
+
+    panel, tracks, _logs = panel_env
+    a_audio, b_audio = tracks["A"][0], tracks["B"][0]
+    removed = _removed_variant(panel, monkeypatch, tracks, follows=True)
+    if own:
+        _own(panel, b_audio, 10)
+    submitted: list = []
+    monkeypatch.setattr(panel._executor, "submit", lambda fn, *_a: submitted.append(fn))
+    monkeypatch.setattr(AudioSyncScanner, "resolve_cadence_method", lambda _self, _reference, _target, calibration, **_k: (
+        replace(calibration, cadence_audio_method="asetrate", cadence_method_auto=True)))
+    measured = SyncCalibration((SyncSegment(0, 90),), cadence_audio_method="auto",
+                               cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    assert measured.cadence_method_undecided
+    if own:  # synchro propre : gardée par le studio, une mesure rattacherait la piste à sa source
+        panel._apply_sync_action(StudioAction(b_audio.entry_id, measured, removed))
+    else:
+        panel._on_audio_sync_done(b_audio.entry_id, removed, 90, .95, measured)
+    assert list(panel._cadence_pending.values()) == [
+        (b_audio.entry_id, a_audio.entry_id, f"track:{b_audio.entry_id}" if own else "B")]
+    submitted.pop()()
+    qt_app.processEvents()
+    assert not panel._cadence_pending
+    expected = compose_calibrations(replace(measured, cadence_audio_method="asetrate", cadence_method_auto=True),
+                                    _linear(150))
+    applied = panel._track_calibration(b_audio) if own else panel._source_calibration("B")
+    assert applied.segments == expected.segments and applied.cadence_audio_method == "asetrate"
 
 
 def test_removed_reference_is_replaced_by_its_equivalent(panel_env, monkeypatch):
