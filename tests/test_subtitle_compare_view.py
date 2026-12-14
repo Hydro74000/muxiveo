@@ -583,3 +583,31 @@ def test_moving_an_imposed_window_repaints_what_the_pointer_hits(view, monkeypat
     view.set_window(60_000, 60_000)  # origine seule : zoom et défilement inchangés
     assert repaints  # redessin demandé : l'image suit ce que le pointeur touche
     assert view.hit(QPointF(view.width() * 15_000 / 60_000, y)).cue.text == "B"
+
+
+@pytest.mark.parametrize("lane", ["target", "reference"])
+def test_a_gesture_ends_where_the_button_is_released(view, lane):
+    reference, target = _film(count=200, step=3_000.0)  # 5 min visibles sur 1 000 px : 300 ms/px
+    view.set_cues(reference, target)
+    view.axis.set_pan_offset_ms(30_000)
+    per_px = view.axis.visible_duration_ms / 1000
+    y = view.lane_rects()[lane].center().y()
+    shifts: list[float] = []
+    view.shift_dragged.connect(shifts.append)
+
+    def gesture(moves: list[int], release: int) -> float:
+        """Décalage émis (cible) ou défilement obtenu (référence) par le geste."""
+        pan, emitted = view.axis.pan_offset_ms, len(shifts)
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(500, y))
+        for x in moves:
+            QTest.mouseMove(view, QPoint(x, y))
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(release, y))
+        if lane == "target":
+            return shifts[-1] if len(shifts) > emitted else 0.0
+        return pan - view.axis.pan_offset_ms
+
+    assert gesture([480], 470) == pytest.approx(-30 * per_px)  # dernier mouvement à 480, relâché à 470
+    assert gesture([480], 500) == pytest.approx(0.0)  # revenu au point de départ : rien
+    assert gesture([], 470) == pytest.approx(-30 * per_px)  # relâché sans mouvement, au-delà du seuil
+    if lane == "target":
+        assert len(shifts) == 2

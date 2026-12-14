@@ -191,6 +191,7 @@ class SubtitleCompareView(QWidget):
         # (bord de section saisi), None ; aperçu du glisser de la cible.
         self._press_kind: str | None = None
         self._press_pos = QPointF()
+        self._gesture_pos = QPointF()
         self._press_time_ms = 0.0
         self._dragging = False
         self._drag_shift_ms = 0.0
@@ -504,7 +505,7 @@ class SubtitleCompareView(QWidget):
             self._jump_to(self.time_at(pos))
             event.accept()
             return
-        self._press_pos, self._dragging = QPointF(pos), False
+        self._press_pos, self._gesture_pos, self._dragging = QPointF(pos), QPointF(pos), False
         if self.axis.section_edge_near(pos.x()) is not None:
             self._press_kind = "edge"
             self.axis.press(event.button(), pos)
@@ -514,22 +515,31 @@ class SubtitleCompareView(QWidget):
             self._press_kind = "pan"
         event.accept()
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        pos = event.position()
+    def _follow_gesture(self, pos: QPointF) -> bool:
+        """Geste en cours suivi jusqu'à ``pos`` (mouvement ou relâchement) : bord de section, seuil de glisser
+        franchi depuis le point de pression, décalage de la cible ou défilement ; faux sans geste en cours."""
+        if self._press_kind is None:
+            return False
+        if pos == self._gesture_pos:
+            return True  # déjà suivi (relâchement au point du dernier mouvement) : aucun signal répété
+        self._gesture_pos = QPointF(pos)
         if self._press_kind == "edge":
             self.axis.move(pos)
-            event.accept()
-            return
-        if self._press_kind in ("target", "pan"):
-            if not self._dragging and (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
-                self._dragging = True
-                if self._press_kind == "pan" and self.axis.can_pan:
-                    self.axis.begin_pan(self._press_pos.x())
-            if self._dragging and self._press_kind == "target":
-                self._drag_shift_ms = self.axis.time_at_x(pos.x()) - self._press_time_ms
-                self.update()
-            elif self._dragging and self.axis.is_panning:
-                self.axis.pan_to(pos.x())
+            return True
+        if not self._dragging and (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+            self._dragging = True
+            if self._press_kind == "pan" and self.axis.can_pan:
+                self.axis.begin_pan(self._press_pos.x())
+        if self._dragging and self._press_kind == "target":
+            self._drag_shift_ms = self.axis.time_at_x(pos.x()) - self._press_time_ms
+            self.update()
+        elif self._dragging and self.axis.is_panning:
+            self.axis.pan_to(pos.x())
+        return True
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pos = event.position()
+        if self._follow_gesture(pos):
             event.accept()
             return
         if self.axis.section_edge_near(pos.x()) is None and self.lane_at(pos) == "target":
@@ -539,10 +549,12 @@ class SubtitleCompareView(QWidget):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        """Un geste, une action : bord de section, défilement, décalage glissé, sinon clic (sélection)."""
+        """Un geste, une action, d'après la position de relâchement : bord de section, défilement, décalage glissé
+        (aucun si le pointeur est revenu à son point de départ), sinon clic (sélection)."""
         if event.button() != Qt.MouseButton.LeftButton or self._press_kind is None:
             super().mouseReleaseEvent(event)
             return
+        self._follow_gesture(event.position())
         kind, dragged = self._press_kind, self._dragging
         self._press_kind, self._dragging = None, False
         if kind == "edge" or (kind == "pan" and self.axis.is_panning):
