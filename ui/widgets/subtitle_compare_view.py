@@ -1,19 +1,22 @@
 """Vue de comparaison des répliques du Synchro Studio (mode sous-titres).
 
-Couloirs, de haut en bas : **Audio** (enveloppe, masquable), **Référence** (répliques à leurs temps), gouttière des
-**liens** (début de la référence ↔ début de la cible placée), **Cible** (répliques placées par la calibration ``R``
-morceau par morceau, ``R.source_intervals`` : coupes, silences et cadence suivis, chaque morceau garde son
-``cue_id``), graduations, puis la **barre de densité** de toute la fenêtre (répliques, jonctions, écarts > 120 ms,
-jonctions à relire ; clic = saut).
+Couloirs, de haut en bas : **Audio** (enveloppe, masquable), **Référence** (répliques à leurs temps, ou projetées par
+la position de la référence en mode absolu), gouttière des **liens** (début de la référence ↔ début de la cible
+placée), **Cible** (répliques placées par la calibration ``R`` morceau par morceau, ``R.source_intervals`` : coupes,
+silences et cadence suivis, chaque morceau garde son ``cue_id``), graduations, puis la **barre de densité** de toute
+la fenêtre (répliques, jonctions, écarts > 120 ms, jonctions à relire ; clic = saut). Référence et liens masquables
+(cible sans référence).
 
 Écart d'un couple lisible sans la couleur : ≤ 1 image = trait plein fin (OK), ≤ 120 ms = tireté (avertissement),
-au-delà = trait épais (erreur) ; réplique sans couple : hachures et bordure pointillée ; plus de 60 liens visibles :
-seuls ceux dont l'écart dépasse une image. Axe partagé : :mod:`ui.widgets.timeline_axis` (Ctrl+molette jusqu'à
-5 min visibles). Signaux émis par la vue seule : le studio les consomme (lot A9).
+au-delà = trait épais (erreur) ; réplique sans couple : hachures et bordure pointillée ; réplique dont le couple
+n'est plus joué sous la synchro (l'autre côté entièrement retiré) : quadrillage et bordure tiretée, couple gardé
+(il revient avec une autre calibration) ; plus de 60 liens visibles : seuls ceux dont l'écart dépasse une image.
+Axe partagé : :mod:`ui.widgets.timeline_axis` (Ctrl+molette jusqu'à 5 min visibles). Signaux émis par la vue
+seule : le studio les consomme (lot A9).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
 from PySide6.QtCore import QEvent, QLineF, QPoint, QPointF, QRect, Qt, Signal
@@ -42,8 +45,13 @@ MIN_VISIBLE_MS, MAX_VISIBLE_MS = 2_000.0, 300_000.0
 WINDOW_TAIL_MS = 5_000.0
 #: Durée d'image par défaut (ms, 23,976 i/s), remplacée par celle de la vidéo de sortie.
 DEFAULT_FRAME_MS = 1001.0 / 24.0
-#: Tolérance (px) du pointeur autour d'une réplique ou d'un lien.
+#: Tolérance (px) du pointeur autour d'une réplique (hors de toute réplique) ou d'un lien.
 _HIT_PX = 3
+#: Épaisseur (px) des liens selon leur motif.
+_LINK_WIDTHS = {"fine": 1.0, "dashed": 1.4, "thick": 2.6}
+
+#: États d'une réplique : appariée et placée, appariée mais l'autre côté non joué sous la synchro, sans couple.
+MATCHED, UNPLACED, UNMATCHED = "matched", "unplaced", "unmatched"
 
 
 def link_style(delta_ms: float, frame_ms: float) -> str:
@@ -55,8 +63,8 @@ def link_style(delta_ms: float, frame_ms: float) -> str:
 
 
 @dataclass(frozen=True)
-class TargetPiece:
-    """Morceau joué d'une réplique cible : instants de sortie (axe du studio) et instant source de son début."""
+class CuePiece:
+    """Morceau joué d'une réplique : instants sur l'axe du studio et instant source de son début."""
 
     cue_id: CueId
     out_start_ms: float
@@ -67,19 +75,64 @@ class TargetPiece:
 @dataclass(frozen=True)
 class CompareHit:
     """Élément sous le pointeur : couloir (``audio``, ``reference``, ``links``, ``target``, ``ticks``,
-    ``density``), réplique et couple éventuels."""
+    ``density``), réplique, morceau touché et couple éventuels."""
 
     lane: str
     cue: SubtitleCue | None = None
     pair: CuePair | None = None
+    piece: CuePiece | None = None
 
 
 def _identified(cues: Sequence[SubtitleCue]) -> list[SubtitleCue]:
     """Répliques triées, identifiant de rang posé quand la lecture n'en donne pas (comme l'appariement)."""
-    from dataclasses import replace
-
     ordered = sorted(cues, key=lambda cue: (cue.start_ms, cue.end_ms))
     return [cue if cue.cue_id is not None else replace(cue, cue_id=("", index)) for index, cue in enumerate(ordered)]
+
+
+def _placed(cues: Sequence[SubtitleCue], calibration: SyncCalibration | None) -> tuple[CuePiece, ...]:
+    """Morceaux joués des répliques (``None`` : à leurs temps), triés par début puis fin (ordre de dessin)."""
+    if calibration is None:
+        pieces = [CuePiece(cue.cue_id, cue.start_ms, cue.end_ms, cue.start_ms) for cue in cues
+                  if cue.cue_id is not None]
+    else:
+        pieces = [CuePiece(cue.cue_id, a, b, source) for cue in cues if cue.cue_id is not None
+                  for a, b, source in calibration.source_intervals(cue.start_ms, cue.end_ms)]
+    return tuple(sorted(pieces, key=lambda piece: (piece.out_start_ms, piece.out_end_ms)))
+
+
+def _first_starts(pieces: Sequence[CuePiece]) -> dict[CueId, float]:
+    """Début du premier morceau joué de chaque réplique."""
+    starts: dict[CueId, float] = {}
+    for piece in pieces:
+        if piece.cue_id not in starts:
+            starts[piece.cue_id] = piece.out_start_ms
+    return starts
+
+
+def _piece_at(pieces: Sequence[CuePiece], moment: float, tolerance: float) -> CuePiece | None:
+    """Morceau qui contient l'instant (le dernier dessiné, au-dessus, s'ils se chevauchent) ; sinon le plus proche
+    par ses bords à ``tolerance`` près."""
+    best: CuePiece | None = None
+    for piece in pieces:
+        if piece.out_start_ms <= moment <= piece.out_end_ms:
+            best = piece
+    if best is not None:
+        return best
+    nearest: tuple[float, CuePiece] | None = None
+    for piece in pieces:
+        distance = piece.out_start_ms - moment if moment < piece.out_start_ms else moment - piece.out_end_ms
+        if distance <= tolerance and (nearest is None or distance < nearest[0]):
+            nearest = (distance, piece)
+    return nearest[1] if nearest else None
+
+
+def _segment_distance(line: QLineF, x: float, y: float) -> float:
+    """Distance (px) du point au segment."""
+    dx, dy = line.x2() - line.x1(), line.y2() - line.y1()
+    length2 = dx * dx + dy * dy
+    t = 0.0 if length2 <= 0 else max(0.0, min(1.0, ((x - line.x1()) * dx + (y - line.y1()) * dy) / length2))
+    px, py = line.x1() + t * dx, line.y1() + t * dy
+    return float(((x - px) ** 2 + (y - py) ** 2) ** 0.5)
 
 
 def _cue_label(cue: SubtitleCue) -> str:
@@ -93,7 +146,7 @@ class SubtitleCompareView(QWidget):
     shift_dragged = Signal(float)
     #: Clic sur une réplique : son couple (``None`` : clic hors couple).
     pair_selected = Signal(object)
-    #: Double-clic sur une réplique appariée : son couple.
+    #: Double-clic sur une réplique dont le couple est placé (deux côtés joués) : son couple.
     pair_activated = Signal(object)
     #: Clic droit : instant (ms), position globale (QPoint), couple sous le pointeur ou ``None``.
     context_requested = Signal(float, object, object)
@@ -110,10 +163,17 @@ class SubtitleCompareView(QWidget):
         self._reference: list[SubtitleCue] = []
         self._target: list[SubtitleCue] = []
         self._calibration = SyncCalibration.linear(0)
-        self._pieces: tuple[TargetPiece, ...] = ()
+        self._reference_calibration: SyncCalibration | None = None
+        self._reference_pieces: tuple[CuePiece, ...] = ()
+        self._pieces: tuple[CuePiece, ...] = ()
+        self._reference_starts: dict[CueId, float] = {}
+        self._target_starts: dict[CueId, float] = {}
         self._pairs: tuple[CuePair, ...] = ()
         self._pair_of_reference: dict[CueId, CuePair] = {}
         self._pair_of_target: dict[CueId, CuePair] = {}
+        # Couple → (début de la référence placée, écart de la cible placée) ; None : un côté n'est plus joué.
+        self._geometry: dict[CuePair, tuple[float, float] | None] = {}
+        self._density: dict[str, list[Any]] | None = None
         self._reference_by_id: dict[CueId, SubtitleCue] = {}
         self._target_by_id: dict[CueId, SubtitleCue] = {}
         self._selected: CuePair | None = None
@@ -123,8 +183,10 @@ class SubtitleCompareView(QWidget):
         self._audio_rate: int = 16000
         self._audio_origin_ms: float = 0.0
         self._audio_visible: bool = False
+        self._reference_visible: bool = True
         self._window_fixed = False
-        # Geste en cours : "target" (glisser de la cible), "pan" (axe), None ; aperçu du glisser de la cible.
+        # Geste en cours : "target" (glisser de la cible), "pan" (défilement, commencé au seuil de glisser), "edge"
+        # (bord de section saisi), None ; aperçu du glisser de la cible.
         self._press_kind: str | None = None
         self._press_pos = QPointF()
         self._press_time_ms = 0.0
@@ -135,11 +197,13 @@ class SubtitleCompareView(QWidget):
 
     # ── Données ────────────────────────────────────────────────────────────────────────────────────────────────
     def set_cues(self, reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue]) -> None:
-        """Répliques de référence (axe du studio) et de la cible (axe source de la cible), identifiants posés."""
+        """Répliques de référence (axe source de la référence) et de la cible (axe source de la cible),
+        identifiants posés."""
         self._reference = _identified(reference)
         self._target = _identified(target)
         self._reference_by_id = {cue.cue_id: cue for cue in self._reference if cue.cue_id is not None}
         self._target_by_id = {cue.cue_id: cue for cue in self._target if cue.cue_id is not None}
+        self._place_reference()
         self._place_target()
         self._fit_window(grow_only=False)
         self.update()
@@ -152,6 +216,14 @@ class SubtitleCompareView(QWidget):
         self._fit_window(grow_only=True)
         self.update()
 
+    def set_reference_calibration(self, calibration: SyncCalibration | None) -> None:
+        """Position de la référence sur l'axe du studio (mode absolu Hybrid : répliques projetées par ``P``,
+        morceaux de même identifiant) ; ``None`` : répliques à leurs temps."""
+        self._reference_calibration = calibration
+        self._place_reference()
+        self._fit_window(grow_only=True)
+        self.update()
+
     def set_pairs(self, pairs: Sequence[CuePair]) -> None:
         """Couples (fixes : leurs écarts suivent la calibration courante) ; sélection gardée si son couple reste."""
         self._pairs = tuple(pairs)
@@ -159,6 +231,7 @@ class SubtitleCompareView(QWidget):
         self._pair_of_target = {cue_id: pair for pair in self._pairs for cue_id in pair.target_ids}
         if self._selected is not None and self._selected not in self._pairs:
             self._selected = None
+        self._refresh_pairs()
         self.update()
 
     def set_selected_pair(self, pair: CuePair | None) -> None:
@@ -172,6 +245,7 @@ class SubtitleCompareView(QWidget):
     def set_review_ranges(self, ranges: Sequence[tuple[float, float]]) -> None:
         """Jonctions à relire (plages sur l'axe du studio)."""
         self._review_ranges = tuple((float(a), float(b)) for a, b in ranges)
+        self._density = None
         self.update()
 
     def set_frame_duration_ms(self, frame_ms: float) -> None:
@@ -195,97 +269,143 @@ class SubtitleCompareView(QWidget):
     def audio_visible(self) -> bool:
         return self._audio_visible
 
+    def set_reference_visible(self, visible: bool) -> None:
+        """Couloir Référence et gouttière des liens affichés (masqués : cible sans référence)."""
+        self._reference_visible = bool(visible)
+        self.setMinimumHeight(self._total_height())
+        self.update()
+
+    @property
+    def reference_visible(self) -> bool:
+        return self._reference_visible
+
     def set_window(self, start_ms: float, duration_ms: float) -> None:
         """Fenêtre imposée par l'appelant (sinon : de 0 à la dernière réplique + 5 s)."""
         self._window_fixed = True
         self.axis.set_window(start_ms, max(float(duration_ms), MIN_VISIBLE_MS))
+        self._density = None
 
     def set_playhead_pos_ms(self, pos_ms: float | None) -> None:
         self.axis.set_playhead(pos_ms)
 
+    def _place_reference(self) -> None:
+        self._reference_pieces = _placed(self._reference, self._reference_calibration)
+        self._reference_starts = _first_starts(self._reference_pieces)
+        self._refresh_pairs()
+
     def _place_target(self) -> None:
-        pieces = [TargetPiece(cue.cue_id, a, b, source)
-                  for cue in self._target if cue.cue_id is not None
-                  for a, b, source in self._calibration.source_intervals(cue.start_ms, cue.end_ms)]
-        self._pieces = tuple(sorted(pieces, key=lambda piece: (piece.out_start_ms, piece.out_end_ms)))
+        self._pieces = _placed(self._target, self._calibration)
+        self._target_starts = _first_starts(self._pieces)
+        self._refresh_pairs()
+
+    def _refresh_pairs(self) -> None:
+        """Position de chaque couple sous les placements courants (indépendante du zoom) ; densité recalculée."""
+        geometry: dict[CuePair, tuple[float, float] | None] = {}
+        for pair in self._pairs:
+            references = [self._reference_starts[cue_id] for cue_id in pair.reference_ids
+                          if cue_id in self._reference_starts]
+            targets = [self._target_starts[cue_id] for cue_id in pair.target_ids if cue_id in self._target_starts]
+            geometry[pair] = (min(references), min(targets) - min(references)) if references and targets else None
+        self._geometry = geometry
+        self._density = None
 
     def _fit_window(self, *, grow_only: bool) -> None:
+        self._density = None
         if self._window_fixed:
             return
-        ends = [cue.end_ms for cue in self._reference] + [piece.out_end_ms for piece in self._pieces]
+        ends = [piece.out_end_ms for piece in self._reference_pieces] + [piece.out_end_ms for piece in self._pieces]
         duration = max(MIN_VISIBLE_MS, (max(ends) if ends else 0.0) + WINDOW_TAIL_MS)
         if grow_only and duration <= self.axis.window_duration_ms:
             return
         self.axis.set_window(0.0, duration)
 
     # ── Lecture de l'état (tests, studio) ──────────────────────────────────────────────────────────────────────
-    def target_pieces(self) -> tuple[TargetPiece, ...]:
+    def target_pieces(self) -> tuple[CuePiece, ...]:
         """Morceaux joués de la cible, triés par début de sortie."""
         return self._pieces
 
+    def reference_pieces(self) -> tuple[CuePiece, ...]:
+        """Morceaux joués de la référence (à ses temps sans position de référence), triés par début."""
+        return self._reference_pieces
+
+    def cue_state(self, side: str, cue_id: CueId) -> str:
+        """État d'une réplique (``reference`` ou ``target``) : :data:`MATCHED` (couple placé), :data:`UNPLACED`
+        (couple dont un côté n'est plus joué sous la synchro, gardé) ou :data:`UNMATCHED`."""
+        pair = (self._pair_of_reference if side == "reference" else self._pair_of_target).get(cue_id)
+        if pair is None:
+            return UNMATCHED
+        return MATCHED if self._geometry.get(pair) is not None else UNPLACED
+
     def is_matched(self, side: str, cue_id: CueId) -> bool:
-        """Vrai si la réplique (``reference`` ou ``target``) appartient à un couple."""
-        return cue_id in (self._pair_of_reference if side == "reference" else self._pair_of_target)
+        """Vrai si la réplique appartient à un couple placé sous la synchro courante."""
+        return self.cue_state(side, cue_id) == MATCHED
 
     def pair_delta_ms(self, pair: CuePair) -> float | None:
-        """Écart du couple sous la calibration courante : début de la cible placée − début de la référence
-        (``None`` : référence inconnue ou cible plus jouée)."""
-        starts = [self._reference_by_id[cue_id].start_ms for cue_id in pair.reference_ids
-                  if cue_id in self._reference_by_id]
-        target_ids = set(pair.target_ids)
-        placed = [piece.out_start_ms for piece in self._pieces if piece.cue_id in target_ids]
-        if not starts or not placed:
-            return None
-        return min(placed) - min(starts)
+        """Écart du couple sous les placements courants : début de la cible placée − début de la référence placée
+        (``None`` : un côté n'est plus joué, ou couple inconnu)."""
+        geometry = self._geometry.get(pair)
+        return geometry[1] if geometry is not None else None
 
-    def visible_links(self) -> list[tuple[CuePair, str]]:
-        """Liens tracés et leur motif : couples dont le lien croise la plage visible ; au-delà de
-        :data:`MAX_VISIBLE_LINKS`, seuls les écarts supérieurs à une image."""
+    def _link_lines(self, lane: QRect) -> list[tuple[CuePair, str, QLineF]]:
+        """Liens tracés (couple, motif, segment dans la gouttière) : couples placés dont le lien croise la plage
+        visible ; au-delà de :data:`MAX_VISIBLE_LINKS`, seuls les écarts supérieurs à une image."""
         width = self.width()
-        links: list[tuple[CuePair, str]] = []
+        links: list[tuple[CuePair, str, QLineF]] = []
         for pair in self._pairs:
-            ends = self._link_ends(pair)
-            if ends is None:
+            geometry = self._geometry.get(pair)
+            if geometry is None:
                 continue
-            x_ref, x_target, delta = ends
+            reference_start, delta = geometry
+            x_ref = self.axis.x_at_time(reference_start)
+            x_target = self.axis.x_at_time(reference_start + delta + self._drag_shift_ms)
             if max(x_ref, x_target) < 0 or min(x_ref, x_target) > width:
                 continue
-            links.append((pair, link_style(delta + self._drag_shift_ms, self.frame_ms)))
+            style = link_style(delta + self._drag_shift_ms, self.frame_ms)
+            links.append((pair, style, QLineF(x_ref, lane.top(), x_target, lane.bottom())))
         if len(links) > MAX_VISIBLE_LINKS:
-            links = [(pair, style) for pair, style in links if style != "fine"]
+            links = [link for link in links if link[1] != "fine"]
         return links
 
+    def visible_links(self) -> list[tuple[CuePair, str]]:
+        """Liens tracés et leur motif (voir :meth:`_link_lines`)."""
+        lane = self.lane_rects().get("links")
+        return [(pair, style) for pair, style, _line in self._link_lines(lane)] if lane is not None else []
+
     def density_marks(self) -> dict[str, list[Any]]:
-        """Repères de la barre de densité (instants ou plages, ms) : débuts des répliques de référence et des
-        morceaux de la cible, jonctions, couples d'écart > 120 ms (début de la référence), jonctions à relire."""
-        large = []
-        for pair in self._pairs:
-            delta = self.pair_delta_ms(pair)
-            if delta is not None and abs(delta) > LINK_WARN_MS:
-                large.append(min(self._reference_by_id[cue_id].start_ms for cue_id in pair.reference_ids
-                                 if cue_id in self._reference_by_id))
-        return {
-            "reference": [cue.start_ms for cue in self._reference],
-            "target": [piece.out_start_ms for piece in self._pieces],
-            "junctions": [time for time, _index in self.axis.junctions],
-            "large_deltas": large,
-            "review": list(self._review_ranges),
-        }
+        """Repères de la barre de densité (instants ou plages, ms) : débuts des morceaux de la référence et de la
+        cible, jonctions, couples d'écart > 120 ms (début de la référence), jonctions à relire ; calculés une fois
+        par changement de données."""
+        if self._density is None:
+            large = sorted(geometry[0] for geometry in self._geometry.values()
+                           if geometry is not None and abs(geometry[1]) > LINK_WARN_MS)
+            self._density = {
+                "reference": [piece.out_start_ms for piece in self._reference_pieces],
+                "target": [piece.out_start_ms for piece in self._pieces],
+                "junctions": [time for time, _index in self.axis.junctions],
+                "large_deltas": large,
+                "review": list(self._review_ranges),
+            }
+        return self._density
 
     # ── Géométrie ──────────────────────────────────────────────────────────────────────────────────────────────
     def _total_height(self) -> int:
-        lanes = REFERENCE_LANE_PX + LINKS_LANE_PX + TARGET_LANE_PX + TICKS_BAND_PX + DENSITY_BAR_PX
+        lanes = TARGET_LANE_PX + TICKS_BAND_PX + DENSITY_BAR_PX
+        lanes += REFERENCE_LANE_PX + LINKS_LANE_PX if self._reference_visible else 0
         return _scale(lanes + (AUDIO_LANE_PX if self._audio_visible else 0))
 
     def lane_rects(self) -> dict[str, QRect]:
         """Rectangles des couloirs, de haut en bas ; la hauteur restante va aux couloirs de répliques."""
         width, height = self.width(), self.height()
         spare = max(0, height - self._total_height())
+        layout = [("audio", AUDIO_LANE_PX, 0.0)] if self._audio_visible else []
+        if self._reference_visible:
+            layout += [("reference", REFERENCE_LANE_PX, 0.4), ("links", LINKS_LANE_PX, 0.2),
+                       ("target", TARGET_LANE_PX, 0.4)]
+        else:
+            layout += [("target", TARGET_LANE_PX, 1.0)]
+        layout += [("ticks", TICKS_BAND_PX, 0.0), ("density", DENSITY_BAR_PX, 0.0)]
         rects: dict[str, QRect] = {}
         y = 0
-        layout = [("audio", AUDIO_LANE_PX, 0.0)] if self._audio_visible else []
-        layout += [("reference", REFERENCE_LANE_PX, 0.4), ("links", LINKS_LANE_PX, 0.2),
-                   ("target", TARGET_LANE_PX, 0.4), ("ticks", TICKS_BAND_PX, 0.0), ("density", DENSITY_BAR_PX, 0.0)]
         for name, base, share in layout:
             lane_height = _scale(base) + int(spare * share)
             rects[name] = QRect(0, y, width, lane_height)
@@ -295,67 +415,51 @@ class SubtitleCompareView(QWidget):
     def _frise_height(self) -> int:
         return self.lane_rects()["density"].top()
 
-    def _link_ends(self, pair: CuePair) -> tuple[float, float, float] | None:
-        delta = self.pair_delta_ms(pair)
-        if delta is None:
-            return None
-        ref_start = min(self._reference_by_id[cue_id].start_ms for cue_id in pair.reference_ids
-                        if cue_id in self._reference_by_id)
-        return (self.axis.x_at_time(ref_start), self.axis.x_at_time(ref_start + delta + self._drag_shift_ms),
-                delta)
-
     def hit(self, pos: QPointF | QPoint) -> CompareHit:
-        """Couloir, réplique et couple sous ``pos``."""
+        """Couloir, réplique, morceau et couple sous ``pos`` (réplique qui contient l'instant d'abord ; la tolérance
+        de quelques pixels ne sert qu'hors de toute réplique)."""
         x, y = float(pos.x()), float(pos.y())
-        lane = next((name for name, rect in self.lane_rects().items() if rect.top() <= y <= rect.bottom()), "")
+        rects = self.lane_rects()
+        lane = next((name for name, rect in rects.items() if rect.top() <= y <= rect.bottom()), "")
         tolerance = _scale(_HIT_PX) * self.axis.visible_duration_ms / max(1, self.width())
         moment = self.axis.time_at_x(x)
-        if lane == "reference":
-            cue = self._cue_at(self._reference, moment, tolerance)
-            return CompareHit(lane, cue, self._pair_of_reference.get(cue.cue_id) if cue and cue.cue_id else None)
-        if lane == "target":
-            piece = min((piece for piece in self._pieces
-                         if piece.out_start_ms - tolerance <= moment <= piece.out_end_ms + tolerance),
-                        key=lambda piece: abs(piece.out_start_ms - moment), default=None)
+        if lane in ("reference", "target"):
+            reference = lane == "reference"
+            piece = _piece_at(self._reference_pieces if reference else self._pieces, moment, tolerance)
             if piece is None:
                 return CompareHit(lane)
-            return CompareHit(lane, self._target_by_id.get(piece.cue_id), self._pair_of_target.get(piece.cue_id))
+            cue = (self._reference_by_id if reference else self._target_by_id).get(piece.cue_id)
+            pair = (self._pair_of_reference if reference else self._pair_of_target).get(piece.cue_id)
+            return CompareHit(lane, cue, pair, piece)
         if lane == "links":
-            rect = self.lane_rects()["links"]
-            ratio = (y - rect.top()) / max(1, rect.height())
             best: tuple[float, CuePair] | None = None
-            for pair, _style in self.visible_links():
-                ends = self._link_ends(pair)
-                assert ends is not None
-                distance = abs(ends[0] + (ends[1] - ends[0]) * ratio - x)
-                if distance <= _scale(_HIT_PX) + 1 and (best is None or distance < best[0]):
+            for pair, style, line in self._link_lines(rects["links"]):
+                distance = _segment_distance(line, x, y)
+                reach = _scale(_HIT_PX) + _scale(_LINK_WIDTHS[style]) / 2
+                if distance <= reach and (best is None or distance < best[0]):
                     best = (distance, pair)
             return CompareHit(lane, None, best[1] if best else None)
         return CompareHit(lane)
 
-    @staticmethod
-    def _cue_at(cues: Sequence[SubtitleCue], moment: float, tolerance: float) -> SubtitleCue | None:
-        return min((cue for cue in cues if cue.start_ms - tolerance <= moment <= cue.end_ms + tolerance),
-                   key=lambda cue: abs(cue.start_ms - moment), default=None)
-
     def tooltip_text(self, pos: QPointF | QPoint) -> str:
-        """Info-bulle : texte complet, horaires (axe du studio) et écart du couple, ou « Non appariée »."""
+        """Info-bulle : texte complet, horaires du morceau survolé (axe du studio) et écart du couple, ou état du
+        couple (non joué sous la synchro, sans couple)."""
         found = self.hit(pos)
-        if found.cue is None:
+        if found.cue is None or found.piece is None or found.cue.cue_id is None:
             return ""
-        cue = found.cue
-        if found.lane == "reference":
-            title, start, end = self.reference_label, cue.start_ms, cue.end_ms
-        else:
-            spans = [piece for piece in self._pieces if piece.cue_id == cue.cue_id]
-            title = self.target_label
-            start = min((piece.out_start_ms for piece in spans), default=cue.start_ms)
-            end = max((piece.out_end_ms for piece in spans), default=cue.end_ms)
-        lines = [f"{title}  {format_time_tick(start, True)} → {format_time_tick(end, True)}", cue.text]
-        delta = self.pair_delta_ms(found.pair) if found.pair is not None else None
-        if delta is not None:
+        reference = found.lane == "reference"
+        title = self.reference_label if reference else self.target_label
+        piece = found.piece
+        lines = [f"{title}  {format_time_tick(piece.out_start_ms, True)} → "
+                 f"{format_time_tick(piece.out_end_ms, True)}", found.cue.text]
+        state = self.cue_state(found.lane, found.cue.cue_id)
+        if state == MATCHED and found.pair is not None:
+            delta = self.pair_delta_ms(found.pair)
             lines.append(translate_text("Écart : {delta} ms", delta=f"{delta:+.0f}"))
-        elif found.pair is None:
+        elif state == UNPLACED:
+            lines.append(translate_text("Cible non jouée sous cette synchro") if reference
+                         else translate_text("Référence non jouée sous cette synchro"))
+        else:
             lines.append(translate_text("Non appariée"))
         return "\n".join(lines)
 
@@ -376,6 +480,8 @@ class SubtitleCompareView(QWidget):
             super().wheelEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        """Arbitrage du geste avant toute action : barre de densité (saut), bord de section (saisi tout de suite),
+        couloir Cible (glisser de la cible), ailleurs (défilement, commencé seulement au seuil de glisser)."""
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
@@ -386,49 +492,54 @@ class SubtitleCompareView(QWidget):
             event.accept()
             return
         self._press_pos, self._dragging = QPointF(pos), False
-        if rects["target"].contains(pos.toPoint()):
+        if self.axis.section_edge_near(pos.x()) is not None:
+            self._press_kind = "edge"
+            self.axis.press(event.button(), pos)
+        elif rects["target"].contains(pos.toPoint()):
             self._press_kind, self._press_time_ms = "target", self.axis.time_at_x(pos.x())
         else:
             self._press_kind = "pan"
-            self.axis.press(event.button(), pos)
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
-        if self._press_kind == "target":
-            if (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
-                self._dragging = True
-            if self._dragging:
-                self._drag_shift_ms = self.axis.time_at_x(pos.x()) - self._press_time_ms
-                self.update()
-            event.accept()
-            return
-        if self._press_kind == "pan":
-            if (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
-                self._dragging = True
+        if self._press_kind == "edge":
             self.axis.move(pos)
             event.accept()
             return
-        if self.lane_rects()["target"].contains(pos.toPoint()):
+        if self._press_kind in ("target", "pan"):
+            if not self._dragging and (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+                self._dragging = True
+                if self._press_kind == "pan" and self.axis.can_pan:
+                    self.axis.begin_pan(self._press_pos.x())
+            if self._dragging and self._press_kind == "target":
+                self._drag_shift_ms = self.axis.time_at_x(pos.x()) - self._press_time_ms
+                self.update()
+            elif self._dragging and self.axis.is_panning:
+                self.axis.pan_to(pos.x())
+            event.accept()
+            return
+        if self.axis.section_edge_near(pos.x()) is None and self.lane_rects()["target"].contains(pos.toPoint()):
             self.setCursor(Qt.CursorShape.SizeHorCursor)
             return
         if not self.axis.move(pos):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """Un geste, une action : bord de section, défilement, décalage glissé, sinon clic (sélection)."""
         if event.button() != Qt.MouseButton.LeftButton or self._press_kind is None:
             super().mouseReleaseEvent(event)
             return
         kind, dragged = self._press_kind, self._dragging
         self._press_kind, self._dragging = None, False
-        if kind == "pan":
+        if kind == "edge" or (kind == "pan" and self.axis.is_panning):
             self.axis.release(event.button())
         if kind == "target" and dragged:
             shift, self._drag_shift_ms = self._drag_shift_ms, 0.0
             self.update()
             if abs(shift) > 1e-9:
                 self.shift_dragged.emit(round(shift, 3))
-        elif not dragged:
+        elif kind != "edge" and not dragged:
             pair = self.hit(self._press_pos).pair
             if pair is not None or self._selected is not None:
                 self._selected = pair
@@ -442,7 +553,7 @@ class SubtitleCompareView(QWidget):
             return
         self._press_kind = None
         pair = self.hit(event.position()).pair
-        if pair is not None:
+        if pair is not None and self._geometry.get(pair) is not None:
             self._selected = pair
             self.update()
             self.pair_activated.emit(pair)
@@ -475,9 +586,11 @@ class SubtitleCompareView(QWidget):
         font = QFont()
         font.setPixelSize(_font_px(9))
         painter.setFont(font)
-        self._paint_reference(painter, rects["reference"])
-        self._paint_target(painter, rects["target"])
-        self._paint_links(painter, rects["links"])
+        if "reference" in rects:
+            self._paint_cues(painter, rects["reference"], "reference")
+        self._paint_cues(painter, rects["target"], "target")
+        if "links" in rects:
+            self._paint_links(painter, rects["links"])
         self.axis.paint_section(painter, width, frise)
         self.axis.paint_junctions(painter, frise)
         self._paint_lane_labels(painter, rects)
@@ -507,16 +620,19 @@ class SubtitleCompareView(QWidget):
         painter.drawLines([QLineF(x, middle - peaks[x] / top * amplitude, x, middle + peaks[x] / top * amplitude)
                            for x in range(rect.width())])
 
-    def _box_style(self, painter: QPainter, color: str, matched: bool, selected: bool) -> None:
-        """Remplissage plein (apparié) ou hachuré à bordure pointillée (sans couple) ; couple choisi souligné."""
+    def _box_style(self, painter: QPainter, color: str, state: str, selected: bool) -> None:
+        """Remplissage plein (couple placé), hachuré à bordure pointillée (sans couple) ou quadrillé à bordure
+        tiretée (couple dont l'autre côté n'est pas joué) ; couple choisi souligné."""
         base = QColor(color)
         fill = QColor(base)
-        fill.setAlpha(80 if matched else 150)
-        brush = QBrush(fill, Qt.BrushStyle.SolidPattern if matched else Qt.BrushStyle.BDiagPattern)
+        fill.setAlpha(80 if state == MATCHED else 150)
+        pattern = {MATCHED: Qt.BrushStyle.SolidPattern, UNPLACED: Qt.BrushStyle.DiagCrossPattern,
+                   UNMATCHED: Qt.BrushStyle.BDiagPattern}[state]
         pen = QPen(QColor(_C.TEXT_PRI) if selected else base, _scale(2.0 if selected else 1.0))
-        pen.setStyle(Qt.PenStyle.SolidLine if matched else Qt.PenStyle.DotLine)
+        pen.setStyle({MATCHED: Qt.PenStyle.SolidLine, UNPLACED: Qt.PenStyle.DashLine,
+                      UNMATCHED: Qt.PenStyle.DotLine}[state])
         painter.setPen(pen)
-        painter.setBrush(brush)
+        painter.setBrush(QBrush(fill, pattern))
 
     def _box_rect(self, start_ms: float, end_ms: float, lane: QRect) -> QRect:
         x1, x2 = int(self.axis.x_at_time(start_ms)), int(self.axis.x_at_time(end_ms))
@@ -537,43 +653,37 @@ class SubtitleCompareView(QWidget):
         font.setItalic(False)
         painter.setFont(font)
 
-    def _paint_reference(self, painter: QPainter, lane: QRect) -> None:
+    def _paint_cues(self, painter: QPainter, lane: QRect, side: str) -> None:
+        """Morceaux visibles d'un couloir (cible : décalage du glisser en cours compris) ; texte dans le plus large
+        morceau de chaque réplique."""
+        reference = side == "reference"
+        pieces = self._reference_pieces if reference else self._pieces
+        cues = self._reference_by_id if reference else self._target_by_id
+        pairs = self._pair_of_reference if reference else self._pair_of_target
+        color = _C.WAVE_REF if reference else _C.ACCENT
+        shift = 0.0 if reference else self._drag_shift_ms
         start, end = self.axis.visible_range()
-        for cue in self._reference:
-            if cue.end_ms < start or cue.start_ms > end or cue.cue_id is None:
-                continue
-            pair = self._pair_of_reference.get(cue.cue_id)
-            self._box_style(painter, _C.WAVE_REF, pair is not None, pair is not None and pair == self._selected)
-            rect = self._box_rect(cue.start_ms, cue.end_ms, lane)
-            painter.drawRoundedRect(rect, _scale(3), _scale(3))
-            self._draw_cue_content(painter, rect, cue)
-
-    def _paint_target(self, painter: QPainter, lane: QRect) -> None:
-        start, end = self.axis.visible_range()
-        shift = self._drag_shift_ms
         widest: dict[CueId, QRect] = {}
-        for piece in self._pieces:
+        for piece in pieces:
             if piece.out_end_ms + shift < start or piece.out_start_ms + shift > end:
                 continue
-            pair = self._pair_of_target.get(piece.cue_id)
-            self._box_style(painter, _C.ACCENT, pair is not None, pair is not None and pair == self._selected)
+            pair = pairs.get(piece.cue_id)
+            self._box_style(painter, color, self.cue_state(side, piece.cue_id),
+                            pair is not None and pair == self._selected)
             rect = self._box_rect(piece.out_start_ms + shift, piece.out_end_ms + shift, lane)
             painter.drawRoundedRect(rect, _scale(3), _scale(3))
             if piece.cue_id not in widest or rect.width() > widest[piece.cue_id].width():
                 widest[piece.cue_id] = rect
         for cue_id, rect in widest.items():
-            self._draw_cue_content(painter, rect, self._target_by_id[cue_id])
+            self._draw_cue_content(painter, rect, cues[cue_id])
 
     def _paint_links(self, painter: QPainter, lane: QRect) -> None:
         colors = {"fine": _C.OK, "dashed": _C.WARN, "thick": _C.ERROR}
-        widths = {"fine": 1.0, "dashed": 1.4, "thick": 2.6}
-        for pair, style in self.visible_links():
-            ends = self._link_ends(pair)
-            assert ends is not None
-            pen = QPen(QColor(colors[style]), _scale(widths[style] + (1.0 if pair == self._selected else 0.0)))
+        for pair, style, line in self._link_lines(lane):
+            pen = QPen(QColor(colors[style]), _scale(_LINK_WIDTHS[style] + (1.0 if pair == self._selected else 0.0)))
             pen.setStyle(Qt.PenStyle.DashLine if style == "dashed" else Qt.PenStyle.SolidLine)
             painter.setPen(pen)
-            painter.drawLine(QLineF(ends[0], lane.top(), ends[1], lane.bottom()))
+            painter.drawLine(line)
 
     def _paint_lane_labels(self, painter: QPainter, rects: dict[str, QRect]) -> None:
         font = QFont()
@@ -604,14 +714,19 @@ class SubtitleCompareView(QWidget):
         for start, end in marks["review"]:
             painter.fillRect(QRect(x_of(start), rect.top(), max(2, x_of(end) - x_of(start)), rect.height()), review)
         half = rect.height() // 2
-        for key, top, color in (("reference", rect.top(), _C.WAVE_REF), ("target", rect.top() + half, _C.ACCENT)):
+        rows = [("target", rect.top() + half, _C.ACCENT)]
+        if self._reference_visible:
+            rows.insert(0, ("reference", rect.top(), _C.WAVE_REF))
+        for key, top, color in rows:
             pen = QColor(color)
             pen.setAlpha(140)
             painter.setPen(pen)
-            painter.drawLines([QLineF(x_of(moment), top, x_of(moment), top + half) for moment in marks[key]])
+            # Une ligne par colonne de pixels : le coût ne croît pas avec le nombre de répliques.
+            columns = sorted({x_of(moment) for moment in marks[key]})
+            painter.drawLines([QLineF(x, top, x, top + half) for x in columns])
         painter.setPen(QPen(QColor(_C.ERROR), _scale(1.5)))
-        painter.drawLines([QLineF(x_of(moment), rect.top(), x_of(moment), rect.bottom()) for moment in
-                           marks["large_deltas"]])
+        painter.drawLines([QLineF(x, rect.top(), x, rect.bottom())
+                           for x in sorted({x_of(moment) for moment in marks["large_deltas"]})])
         painter.setPen(QPen(QColor(_C.SYNC_CUT), _scale(2.0)))
         painter.drawLines([QLineF(x_of(moment), rect.top(), x_of(moment), rect.bottom()) for moment in
                            marks["junctions"]])

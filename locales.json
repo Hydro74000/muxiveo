@@ -12710,5 +12710,13 @@
   "Non appariée": {
     "fra": "Non appariée",
     "eng": "Unmatched"
+  },
+  "Cible non jouée sous cette synchro": {
+    "fra": "Cible non jouée sous cette synchro",
+    "eng": "Target not played under this sync"
+  },
+  "Référence non jouée sous cette synchro": {
+    "fra": "Référence non jouée sous cette synchro",
+    "eng": "Reference not played under this sync"
   }
 }

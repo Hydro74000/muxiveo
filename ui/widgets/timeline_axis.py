@@ -30,11 +30,11 @@ DEFAULT_WINDOW_MS = 20000.0
 
 def format_time_tick(ms: float, is_subsecond: bool) -> str:
     """Libellé d'une graduation (heures seulement si besoin ; millisecondes pour un pas inférieur à la seconde)."""
-    total_sec = max(0.0, ms / 1000.0)
-    hours = int(total_sec // 3600)
-    minutes = int((total_sec % 3600) // 60)
-    seconds = int(total_sec % 60)
-    millis = int(round(ms % 1000))
+    # Instant arrondi à la milliseconde avant décomposition (1999,8 ms → 00:02.000, jamais 00:01.1000).
+    total_ms = int(round(max(0.0, ms)))
+    hours, rest = divmod(total_ms, 3_600_000)
+    minutes, rest = divmod(rest, 60_000)
+    seconds, millis = divmod(rest, 1000)
     if is_subsecond:
         if hours > 0:
             return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
@@ -148,7 +148,8 @@ class TimelineAxis(QObject):
         """Zoom borné ; l'instant sous ``center_ratio`` (0 = bord gauche, 1 = bord droit) reste en place."""
         low, high = self.zoom_bounds()
         new_zoom = max(low, min(high, float(zoom_factor)))
-        if abs(new_zoom - self.zoom_factor) < 1e-4:
+        # Tolérance réservée à un facteur déjà admis : hors bornes (fenêtre agrandie), il est toujours ramené.
+        if abs(new_zoom - self.zoom_factor) < 1e-4 and low <= self.zoom_factor <= high:
             return
         old_visible_ms = self.visible_duration_ms
         new_visible_ms = self.window_duration_ms / new_zoom

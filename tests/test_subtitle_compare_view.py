@@ -17,8 +17,10 @@ from core.subtitles.match import CuePair
 from core.workflows.cadence import CadenceMismatch, CadenceType
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from ui.widgets.subtitle_compare_view import (
-    MAX_VISIBLE_MS, MIN_VISIBLE_MS, SubtitleCompareView, TargetPiece, link_style,
+    MATCHED, MAX_VISIBLE_MS, MIN_VISIBLE_MS, UNMATCHED, UNPLACED, CuePiece, SubtitleCompareView, link_style,
 )
+from ui.widgets.timeline_axis import format_time_tick
+from ui.widgets.waveform_view import column_peaks
 
 
 def _cue(index: int, start: float, end: float, text: str = "", track: str = "t") -> SubtitleCue:
@@ -56,7 +58,7 @@ def test_target_is_placed_piece_by_piece_by_the_calibration_with_cuts_and_cadenc
     # disparaît.
     cut = SyncCalibration((SyncSegment(0, 0), SyncSegment(22_000, -2_000)))
     view.set_calibration(cut)
-    expected = sorted((TargetPiece(cue.cue_id, a, b, source) for cue in target
+    expected = sorted((CuePiece(cue.cue_id, a, b, source) for cue in target
                        for a, b, source in cut.source_intervals(cue.start_ms, cue.end_ms)),
                       key=lambda piece: (piece.out_start_ms, piece.out_end_ms))
     assert view.target_pieces() == tuple(expected)
@@ -85,8 +87,23 @@ def test_pair_offsets_follow_the_calibration_and_vanish_when_the_target_is_not_p
     view.set_calibration(SyncCalibration.linear(-480))
     assert view.pair_delta_ms(pair) == pytest.approx(20.0)
     start = target[3].start_ms
-    view.set_calibration(SyncCalibration((SyncSegment(0, 0), SyncSegment(start - 100, -5_000))))
+    removed = SyncCalibration((SyncSegment(0, 0), SyncSegment(start - 100, -5_000)))
+    view.set_calibration(removed)
     assert view.pair_delta_ms(pair) is None and view.visible_links() == []
+    # Couple gardé, état explicite : quadrillé, info-bulle, aucun double-clic ; il revient avec une autre synchro.
+    assert view.cue_state("reference", ("r", 3)) == UNPLACED and not view.is_matched("reference", ("r", 3))
+    assert view.cue_state("reference", ("r", 4)) == UNMATCHED
+    activated: list[object] = []
+    view.pair_activated.connect(activated.append)
+    point = _at(view, "reference", reference[3].start_ms + 500)
+    assert translate_text("Cible non jouée sous cette synchro") in view.tooltip_text(point)
+    QTest.mouseDClick(view, Qt.MouseButton.LeftButton, pos=point)
+    assert activated == []
+    assert view.density_marks()["large_deltas"] == []
+    view.set_calibration(SyncCalibration.linear(0))
+    assert view.cue_state("reference", ("r", 3)) == MATCHED and view.pair_delta_ms(pair) == pytest.approx(500.0)
+    QTest.mouseDClick(view, Qt.MouseButton.LeftButton, pos=point)
+    assert activated == [pair]
 
 
 # ── Motifs ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -203,8 +220,8 @@ def test_click_double_click_and_context_menu_report_the_pair_under_the_pointer(v
     QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, view.mapToGlobal(point)))
     assert menus[-1][0] == pytest.approx(middle, abs=view.axis.visible_duration_ms / 1000) and menus[-1][2] == pair
     links = view.lane_rects()["links"]
-    x_ref, x_target, _delta = view._link_ends(pair)
-    assert view.hit(QPointF((x_ref + x_target) / 2, links.center().y())).pair == pair
+    (_p, _s, line), = view._link_lines(links)
+    assert view.hit(line.center()).pair == pair
 
 
 def test_control_wheel_zoom_is_bounded_between_two_seconds_and_five_minutes(view):
@@ -243,3 +260,183 @@ def test_audio_lane_is_shown_with_its_envelope_and_can_be_hidden(view):
     view.render(QImage(1000, view.height(), QImage.Format.Format_ARGB32))
     view.set_audio_visible(False)
     assert "audio" not in view.lane_rects() and view.minimumHeight() == height
+
+
+# ── Relecture n° 1 : sélection, gestes, liens, morceaux, bornes ────────────────────────────────────────────────
+
+def _wide(view: SubtitleCompareView, cues_ref, cues_target) -> None:
+    """Fenêtre de plus de 5 min (réplique lointaine) : vue au zoom minimal, 5 min sur 1 000 px (300 ms/px)."""
+    view.set_cues(cues_ref + [_cue(999, 400_000, 401_000, track="r")], cues_target + [_cue(999, 400_000, 401_000)])
+    assert view.axis.visible_duration_ms == pytest.approx(MAX_VISIBLE_MS)
+
+
+def test_the_cue_under_the_pointer_wins_over_a_neighbour_within_the_pixel_tolerance(view):
+    _wide(view, [_cue(0, 0, 2_000, "A", track="r"), _cue(1, 2_100, 3_900, "B", track="r")],
+          [_cue(0, 0, 2_000, "A"), _cue(1, 2_100, 3_900, "B")])
+    view.set_pairs([_pair(0, 0), _pair(1, 1)])
+    for lane in ("reference", "target"):
+        y = view.lane_rects()[lane].center().y()
+        assert view.hit(QPointF(view.axis.x_at_time(1_500), y)).cue.text == "A"
+        assert view.hit(QPointF(view.axis.x_at_time(2_300), y)).cue.text == "B"
+        # Entre les deux : la plus proche par ses bords, dans la tolérance.
+        assert view.hit(QPointF(view.axis.x_at_time(2_070), y)).cue.text == "B"
+        assert view.hit(QPointF(view.axis.x_at_time(2_020), y)).cue.text == "A"
+        assert view.hit(QPointF(view.axis.x_at_time(20_000), y)).cue is None
+    assert view.hit(QPointF(view.axis.x_at_time(1_500), view.lane_rects()["target"].center().y())).pair == _pair(0, 0)
+
+
+def test_a_click_that_moves_less_than_the_drag_threshold_selects_without_panning(view):
+    reference, target = _film(count=200, step=3_000.0)
+    view.set_cues(reference, target)
+    view.set_pairs([_pair(i, i) for i in range(200)])
+    view.axis.set_pan_offset_ms(30_000)
+    pan = view.axis.pan_offset_ms
+    selected: list[object] = []
+    view.pair_selected.connect(selected.append)
+    y = view.lane_rects()["reference"].center().y()
+    x = int(view.axis.x_at_time(reference[100].start_ms + 1_000))
+    small = QApplication.startDragDistance() - 1
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+    QTest.mouseMove(view, QPoint(x + small, y))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(x + small, y))
+    assert view.axis.pan_offset_ms == pan and selected == [_pair(100, 100)]
+    # Au-delà du seuil : défilement seul, depuis le point de pression.
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+    QTest.mouseMove(view, QPoint(x - 40, y))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(x - 40, y))
+    assert view.axis.pan_offset_ms == pytest.approx(pan + 40 * view.axis.visible_duration_ms / 1000)
+    assert selected == [_pair(100, 100)] and not view.axis.is_panning
+
+
+def test_a_section_edge_is_grabbed_before_any_other_gesture(view):
+    reference, target = _film(count=20)
+    view.set_cues(reference, target)
+    view.set_pairs([_pair(i, i) for i in range(20)])
+    view.axis.set_section(10_000.0, 20_000.0)
+    sections: list[tuple] = []
+    selected: list[object] = []
+    shifts: list[float] = []
+    view.axis.section_changed.connect(lambda *args: sections.append(args))
+    view.pair_selected.connect(selected.append)
+    view.shift_dragged.connect(shifts.append)
+    for lane in ("reference", "target"):
+        y = view.lane_rects()[lane].center().y()
+        x = int(round(view.axis.x_at_time(view.axis.section[0])))
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+        QTest.mouseMove(view, QPoint(x - 20, y))
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(x - 20, y))
+    assert len(sections) == 2 and view.axis.section[0] < 10_000.0
+    assert selected == [] and shifts == []
+
+
+def test_a_link_is_hit_where_it_is_drawn_even_when_steep(view):
+    reference = [_cue(0, 5_000, 6_000, track="r")]
+    view.set_cues(reference, [_cue(0, 9_000, 10_000)])
+    pair = _pair(0, 0, 4_000.0)
+    view.set_pairs([pair])
+    view.axis.set_zoom(view.axis.zoom_bounds()[1])  # 2 s visibles : lien très incliné
+    view.axis.set_pan_offset_ms(6_000)
+    view.axis.set_zoom(view.axis.window_duration_ms / 8_000)
+    view.axis.set_pan_offset_ms(3_000)
+    links = view.lane_rects()["links"]
+    (_p, style, line), = view._link_lines(links)
+    assert style == "thick" and abs(line.x2() - line.x1()) > 10 * links.height()
+    assert view.hit(line.center()).pair == pair
+    assert view.hit(QPointF(line.x2() - 1, links.bottom())).pair == pair
+    assert view.hit(QPointF(line.x1(), links.bottom())).pair is None
+
+
+def test_tooltip_of_a_piece_split_by_a_silence_gives_that_piece_times(view):
+    view.set_cues([_cue(0, 7_000, 9_000, track="r")], [_cue(0, 7_000, 9_000, "Coupée")])
+    view.set_calibration(SyncCalibration.linear(0).with_edit(7_500, 8_500, silence=True))
+    first, second = view.target_pieces()
+    assert (first.out_start_ms, first.out_end_ms, second.out_start_ms) == (7_000.0, 7_500.0, 8_500.0)
+    y = view.lane_rects()["target"].center().y()
+    text = view.tooltip_text(QPointF(view.axis.x_at_time(9_000), y))
+    assert f"{format_time_tick(8_500, True)} → {format_time_tick(second.out_end_ms, True)}" in text
+    assert view.hit(QPointF(view.axis.x_at_time(7_200), y)).piece == first
+
+
+def test_a_window_just_beyond_five_minutes_still_shows_five_minutes_at_most(qt_app):
+    view = SubtitleCompareView()
+    view.resize(1000, view.minimumHeight())
+    view.set_window(0, 300_010)
+    assert view.axis.visible_duration_ms <= MAX_VISIBLE_MS + 1e-6
+    view.axis.zoom_out()
+    assert view.axis.visible_duration_ms <= MAX_VISIBLE_MS + 1e-6
+    view.close()
+
+
+def test_time_labels_are_rounded_before_being_split():
+    assert format_time_tick(1_999.8, True) == "00:02.000"
+    assert format_time_tick(59_999.6, True) == "01:00.000"
+    assert format_time_tick(3_599_999.7, True) == "01:00:00.000"
+    assert format_time_tick(1_500, False) == "1s" and format_time_tick(61_000, False) == "01:01"
+    assert format_time_tick(7_012.4, True) == "00:07.012"
+
+
+def _padded_peaks(raw, rate, origin, t_start, t_end, width):
+    """Calcul d'origine de la forme d'onde (tampon complété de zéros), oracle de :func:`column_peaks`."""
+    idx_start, idx_end = int((t_start - origin) / 1000.0 * rate), int((t_end - origin) / 1000.0 * rate)
+    total = len(raw)
+    pad_left, pad_right = max(0, -idx_start), max(0, idx_end - total)
+    valid_start, valid_end = max(0, min(total, idx_start)), max(0, min(total, idx_end))
+    parts = []
+    if pad_left > 0:
+        parts.append(np.zeros(pad_left, dtype=np.float32))
+    if valid_end > valid_start:
+        parts.append(raw[valid_start:valid_end])
+    if pad_right > 0:
+        parts.append(np.zeros(pad_right, dtype=np.float32))
+    chunk = np.concatenate(parts) if parts else np.zeros(max(1, idx_end - idx_start), dtype=np.float32)
+    size = len(chunk) // width
+    if size == 0:
+        return np.zeros(width, dtype=np.float32)
+    if size > 1:
+        return np.max(np.abs(chunk[:size * width].reshape(width, size)), axis=1)
+    return np.abs(chunk[np.linspace(0, len(chunk) - 1, width).astype(int)])
+
+
+def test_column_peaks_match_the_padded_computation_without_allocating_the_gap():
+    import tracemalloc
+
+    rng = np.random.default_rng(7)
+    raw = rng.uniform(-1, 1, 16_000 * 10).astype(np.float32)
+    for _ in range(400):
+        origin = float(rng.uniform(-20_000, 20_000))
+        start = float(rng.uniform(-30_000, 40_000))
+        end = start + float(rng.choice([5.0, 50.0, 900.0, 4_000.0, 25_000.0, 90_000.0]))
+        width = int(rng.choice([1, 7, 300, 1000]))
+        assert np.array_equal(column_peaks(raw, 16_000, origin, start, end, width),
+                              _padded_peaks(raw, 16_000, origin, start, end, width))
+    tracemalloc.start()
+    try:
+        far = column_peaks(raw, 16_000, 0.0, 7_000_000.0, 7_300_000.0, 1000)  # deux heures plus loin
+        _, peak_far = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        whole = column_peaks(raw, 16_000, 0.0, 0.0, 7_200_000.0, 1000)  # tampon au début d'une plage de 2 h
+        _, peak_whole = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert not far.any() and peak_far < 1_000_000
+    assert whole[:2].any() and not whole[2:].any() and peak_whole < 4_000_000
+
+
+def test_reference_can_be_projected_by_its_position_or_hidden(view):
+    reference = [_cue(0, 4_000, 6_000, "Avant", track="r"), _cue(1, 9_000, 11_000, "Pendant", track="r")]
+    view.set_cues(reference, [_cue(0, 4_000, 6_000), _cue(1, 15_000, 17_000)])
+    view.set_pairs([_pair(0, 0), _pair(1, 1)])
+    # Position absolue (Hybrid) : silence de 5 s inséré à 10 s dans la référence.
+    view.set_reference_calibration(SyncCalibration.linear(0).with_edit(10_000, 15_000, silence=True))
+    assert [(p.cue_id, p.out_start_ms, p.out_end_ms) for p in view.reference_pieces()] == [
+        (("r", 0), 4_000.0, 6_000.0), (("r", 1), 9_000.0, 10_000.0), (("r", 1), 15_000.0, 16_000.0)]
+    assert view.pair_delta_ms(_pair(1, 1)) == pytest.approx(6_000.0)
+    assert view.density_marks()["reference"] == [4_000.0, 9_000.0, 15_000.0]
+    y = view.lane_rects()["reference"].center().y()
+    assert view.hit(QPointF(view.axis.x_at_time(15_500), y)).cue.text == "Pendant"
+    height = view.minimumHeight()
+    view.set_reference_visible(False)
+    assert set(view.lane_rects()) == {"target", "ticks", "density"} and view.visible_links() == []
+    assert view.minimumHeight() < height and view.hit(QPointF(10, 5)).lane == "target"
+    view.resize(1000, view.minimumHeight())
+    view.render(QImage(1000, view.height(), QImage.Format.Format_ARGB32))
