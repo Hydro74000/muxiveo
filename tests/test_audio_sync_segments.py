@@ -328,6 +328,33 @@ def test_audio_filter_uses_source_cut_time_after_cadence_conversion(tmp_path):
     assert np.std(values[int(4.55 * rate):int(4.95 * rate)]) > .1
 
 
+@pytest.mark.parametrize("segments, seconds", [
+    ([(0, -3000), (1000, -3000), (2000, 500)], 8.5),  # deux segments joués sur trois
+    ([(0, -3000), (1000, -3000)], 5.0),  # un seul
+])
+def test_first_segment_wholly_cut_renders_with_a_cadence_conversion(tmp_path, segments, seconds):
+    """Départ avancé au-delà du premier segment : FFmpeg refusait le graphe (sortie d'asplit non reliée)."""
+    import shutil
+    import subprocess
+
+    from core.workflows.cadence import CadenceMismatch, CadenceType
+    from core.workflows.physical_sync import audio_filter, played_pieces
+    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg requis")
+    calibration = SyncCalibration(tuple(SyncSegment(*item) for item in segments), cadence_audio_method="asetrate",
+                                  cadence_mismatch=CadenceMismatch(CadenceType.CUSTOM, 24, 12, .5))
+    assert [piece.index for piece in played_pieces(calibration)] == list(range(1, len(segments)))
+    result = subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=f=700:d=4:r=48000", "-filter_complex",
+        audio_filter(calibration, 80, 48000), "-map", "[out]", "-f", "f32le", "-",
+    ], capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr.decode()
+    assert len(result.stdout) / 4 / 48000 == pytest.approx(seconds, abs=0.002)
+
+
 def test_positive_delay_longer_than_probe_preserves_beginning_and_tail():
     ref, donor = _edited_pair([], [18000])
     segments, _, samples = scan_envelopes(ref, donor)

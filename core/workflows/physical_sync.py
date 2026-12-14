@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -48,27 +48,26 @@ def cadence_chain(calibration: SyncCalibration, sample_rate: int | None = None) 
     return build_speed_pitch_audio_filter(speed, calibration.audio_pitch_factor, sample_rate)
 
 
-def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int | None = None, *,
-                 first_fade_in: bool = False) -> str:
-    """Fondus de bord sans chevauchement : la durée et les ancrages restent exacts.
+@dataclass(frozen=True)
+class PlayedPiece:
+    """Segment joué par :func:`audio_filter` : bornes dans la piste convertie (ms, ``stop_ms`` ``None`` : jusqu'à la
+    fin), silence ajouté avant (ms), fondus (durée ; début de celui de sortie depuis le début du segment, s)."""
 
-    ``sample_rate`` : débit réel de la piste, requis par la conversion de cadence ``asetrate``.
-    ``first_fade_in`` : fondu d'entrée aussi sur le premier segment (extrait qui commence à une jonction).
-    """
+    index: int
+    start_ms: float
+    stop_ms: float | None
+    gap_ms: float
+    fade_s: float
+    fade_in: bool
+    fade_out_s: float | None
+
+
+def played_pieces(calibration: SyncCalibration, crossfade_ms: float = 80, *,
+                  first_fade_in: bool = False) -> list[PlayedPiece]:
+    """Segments d'une calibration réellement joués, dans l'ordre de la sortie (segment entièrement rogné : absent)."""
     segments = calibration.segments
-    parts, labels, previous_end = [], [], 0.0
-    in_labels = ["[0:a:0]"] * len(segments)
-
-    cadence_str = cadence_chain(calibration, sample_rate)
-    if cadence_str is not None:
-        if len(segments) > 1:
-            split_labels = "".join(f"[cin{i}]" for i in range(len(segments)))
-            parts.append(f"[0:a:0]{cadence_str},asplit={len(segments)}{split_labels}")
-            in_labels = [f"[cin{i}]" for i in range(len(segments))]
-        else:
-            parts.append(f"[0:a:0]{cadence_str}[cadence_in]")
-            in_labels = ["[cadence_in]"]
-
+    pieces: list[PlayedPiece] = []
+    previous_end = 0.0
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
     for index, segment in enumerate(segments):
         stop = segments[index + 1].start_ms * ratio if index + 1 < len(segments) else None
@@ -76,25 +75,53 @@ def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int
         if stop is not None and start >= stop:
             previous_end = max(previous_end, stop + segment.shift_ms)
             continue
-        gap = max(0, start + segment.shift_ms - previous_end)
-        chain = f"{in_labels[index]}atrim=start={start / 1000:.6f}"
-        if stop is not None:
-            chain += f":end={stop / 1000:.6f}"
-        chain += ",asetpts=PTS-STARTPTS"
         fade = max(0, crossfade_ms / 1000 / 2)
         if stop is not None:
             fade = min(fade, (stop - start) / 2000)
-        if fade and (index or first_fade_in):
-            chain += f",afade=t=in:d={fade:.6f}"
-        if fade and stop is not None:
-            chain += f",afade=t=out:st={max(0, (stop - start) / 1000 - fade):.6f}:d={fade:.6f}"
-        if gap:
-            chain += f",adelay={gap:.6f}:all=1"
-        label = f"seg{index}"
-        parts.append(chain + f"[{label}]")
-        labels.append(f"[{label}]")
+        pieces.append(PlayedPiece(
+            index, start, stop, max(0, start + segment.shift_ms - previous_end), fade,
+            bool(fade and (index or first_fade_in)),
+            max(0, (stop - start) / 1000 - fade) if fade and stop is not None else None))
         if stop is not None:
             previous_end = max(previous_end, stop + segment.shift_ms)
+    return pieces
+
+
+def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int | None = None, *,
+                 first_fade_in: bool = False) -> str:
+    """Fondus de bord sans chevauchement : la durée et les ancrages restent exacts.
+
+    ``sample_rate`` : débit réel de la piste, requis par la conversion de cadence ``asetrate``.
+    ``first_fade_in`` : fondu d'entrée aussi sur le premier segment (extrait qui commence à une jonction).
+    """
+    pieces = played_pieces(calibration, crossfade_ms, first_fade_in=first_fade_in)
+    parts, labels = [], []
+    in_labels = ["[0:a:0]"] * len(pieces)
+
+    cadence_str = cadence_chain(calibration, sample_rate)
+    if cadence_str is not None:
+        if len(pieces) > 1:
+            # Une sortie par segment joué : FFmpeg refuse une sortie d'asplit non reliée (segment entièrement rogné).
+            in_labels = [f"[cin{piece.index}]" for piece in pieces]
+            parts.append(f"[0:a:0]{cadence_str},asplit={len(pieces)}{''.join(in_labels)}")
+        else:
+            parts.append(f"[0:a:0]{cadence_str}[cadence_in]")
+            in_labels = ["[cadence_in]"]
+
+    for piece, in_label in zip(pieces, in_labels):
+        chain = f"{in_label}atrim=start={piece.start_ms / 1000:.6f}"
+        if piece.stop_ms is not None:
+            chain += f":end={piece.stop_ms / 1000:.6f}"
+        chain += ",asetpts=PTS-STARTPTS"
+        if piece.fade_in:
+            chain += f",afade=t=in:d={piece.fade_s:.6f}"
+        if piece.fade_out_s is not None:
+            chain += f",afade=t=out:st={piece.fade_out_s:.6f}:d={piece.fade_s:.6f}"
+        if piece.gap_ms:
+            chain += f",adelay={piece.gap_ms:.6f}:all=1"
+        label = f"seg{piece.index}"
+        parts.append(chain + f"[{label}]")
+        labels.append(f"[{label}]")
     # Horodatage recalculé d'après le nombre d'échantillons : avec atempo, les images ne reportent
     # pas le silence inséré par adelay (piste encodée en avance de ce silence : 5 s sur un épisode).
     parts.append("".join(labels) + f"concat=n={len(labels)}:v=0:a=1,asetpts=N/SR/TB[out]")
