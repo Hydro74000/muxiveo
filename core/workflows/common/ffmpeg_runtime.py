@@ -142,14 +142,23 @@ def ffmpeg_version_report(ffmpeg_bin: str | Path | None) -> ToolVersionReport:
     return _cached_ffmpeg_version_report(str(path), stat.st_size, stat.st_mtime_ns)
 
 
+#: Builds master au parenthésage fautif de ``correct_input_start_times`` : de 5ccd4d3060 (N-108917, 2022-11-03,
+#: libavformat 59.34.101) à aa20294b31 exclu (N-118167, 2024-12-26, libavformat 61.9.101, bornes partagées).
+_MASTER_FAULTY = (108_917, 118_167)
+_LAVF_FAULTY = ((59, 34, 101), (61, 9, 101))
+
+
 def origin_follows_retained_streams(version: str | None, libraries: Mapping[str, str]) -> bool:
     """FFmpeg dont l'origine d'un format à discontinuités peut reculer sous le départ du format (départ des flux
-    retenus) : parenthésage fautif de ``correct_input_start_times``, de 6.0 à 6.1.6 et 7.1.5, 7.0, master de
-    libavformat 60 à 61.9.100 ; corrigé en 8.0 (2024-12-26), 6.1.7, 7.1.6 ; ≤ 5.1 : jamais. Version inconnue : non."""
+    retenus) : 6.0 à 6.1.6, 7.0, 7.1 à 7.1.5, master N-108917 à N-118166 (sans numéro : libavformat strictement entre
+    ses bornes) ; ≤ 5.1, 8.0+, 6.1.7, 7.1.6 : jamais. Version inconnue ou ambiguë : non."""
     text = (version or "").strip()
     if text.startswith("N-"):
+        number = re.match(r"N-(\d+)-", text)
+        if number is not None:
+            return _MASTER_FAULTY[0] <= int(number[1]) < _MASTER_FAULTY[1]
         found = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(libraries.get("libavformat") or ""))
-        return found is not None and (60, 0, 0) <= tuple(int(part) for part in found.groups()) < (61, 9, 101)
+        return found is not None and _LAVF_FAULTY[0] < tuple(int(part) for part in found.groups()) < _LAVF_FAULTY[1]
     found = re.match(r"n?(\d+)\.(\d+)(?:\.(\d+))?", text)
     if found is None:
         return False

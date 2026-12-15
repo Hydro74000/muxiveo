@@ -130,8 +130,10 @@ def test_ffmpeg_input_origin_before_the_format_start_follows_the_ffmpeg_version(
     ("6.1.1-3ubuntu5", None, True), ("n6.1.6", None, True), ("6.1.7", None, False), ("6.0", None, True),
     ("7.0.2", None, True), ("n7.1", None, True), ("7.1.5-1+b1", None, True), ("7.1.6", None, False),
     ("8.0", None, False), ("5.1.6", None, False), ("4.4.5", None, False),
-    ("N-118000-gabc-20241201", "61.9.100", True), ("N-118100-gdef-20250102", "61.9.101", False),
-    ("N-121000-g123-20251214", "62.3.100", False), ("N-108000-g456", "59.27.100", False), ("N-1-g0", None, False),
+    ("N-118166-g3778b1f6f1-20241225", "61.9.101", True), ("N-118167-gaa20294b31-20241226", "61.9.101", False),
+    ("N-108916-g93faba449c", "59.34.101", False), ("N-108917-g5ccd4d3060", "59.34.101", True),
+    ("N-121000-g123-20251214", "62.3.100", False), ("N-1-g0", None, False),
+    ("N-gabcdef", "61.5.100", True), ("N-gabcdef", "61.9.101", False), ("N-gabcdef", "59.34.101", False),
     (None, None, False), ("tests", None, False),
 ])
 def test_origin_rule_of_each_ffmpeg_version(version, libavformat, follows) -> None:
