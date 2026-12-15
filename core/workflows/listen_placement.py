@@ -7,10 +7,15 @@ retenu, préparation physique, réécriture après sonde, refus compris — par 
 
 - **Réécrite** (préparation physique, réécriture en conteneur) : calibration appliquée telle quelle.
 - **Copiée** : décalage de la piste, corrigé de l'écart entre l'origine de lecture et celle que le muxage retire de la
-  source. Un paquet audio qui commencerait avant zéro est retiré en entier, la piste commence au premier paquet gardé
-  (une réplique texte encore affichée à zéro est gardée, comme partout).
+  source (flux d'un format à discontinuités lus par la même entrée : ni préparés, ni réécrits, ni décalés sur une
+  entrée à eux en muxage FFmpeg). Un paquet audio qui commencerait avant zéro est retiré en entier, la piste commence
+  au premier paquet gardé (une réplique texte encore affichée à zéro est gardée, comme partout).
+- **Variante réencodée** avancée : décodée depuis l'instant demandé en muxage FFmpeg (recherche exacte), aucun paquet
+  retiré. En assemblage natif, la variante entière est encodée puis ses trames passées sous zéro retirées : la sortie
+  y perd au plus une trame de l'encodeur au départ (≤ 0,1 s), que l'écoute joue.
 - **Copie avec coupe** (DTS, TrueHD Atmos en muxage FFmpeg) : le premier paquet gardé est remis à zéro.
-- **Brouillon** : synchro refusée au lancement (motif dans ``draft``), rendue directement depuis sa calibration.
+- **Brouillon** : synchro de la piste refusée au lancement (motif dans ``draft``), rendue directement depuis sa
+  calibration. Refus dû à une autre piste de la sortie : :meth:`ListenResolver.refusal`.
 
 Départ qui déplace toute la sortie (sous-titre en avance, artefact Blu-ray) : commun à toutes les pistes, sans effet sur
 leur écoute ensemble, ignoré. Pré-roll que FFprobe < 8 compte dans le départ d'un fichier : exclu partout (écart
@@ -36,9 +41,9 @@ from core.workflows.common.audio_timestamps import (
     file_identity,
     probe_origin_payload,
 )
-from core.workflows.common.sync_rewrite import REWRITE_COPY_TRIM, SyncRewriteService
+from core.workflows.common.sync_rewrite import REWRITE_COPY_TRIM, SyncRewriteService, requested_audio_reencode
 from core.workflows.physical_sync import preparation_commands, track_calibration
-from core.workflows.remux_mapping import MappedTrack, resolve_mapped_tracks, track_order_parts, track_sync_payload
+from core.workflows.remux_mapping import MappedTrack, resolve_mapped_tracks, track_order_parts
 from core.workflows.remux_models import RemuxConfig, RemuxError, TrackEntry
 from core.workflows.remux_plan import MATROSKA_EXTENSIONS, select_mux_backend
 from core.workflows.remux_sync_rewrite import (
@@ -46,8 +51,9 @@ from core.workflows.remux_sync_rewrite import (
     decide_sync_rewrite,
     plan_sync_rewrites,
 )
+from core.workflows.remux_validation import track_order_errors
 from core.workflows.sync_audio_window import WindowTrack
-from core.workflows.sync_calibration import SyncCalibration, SyncSegment, effective_calibration
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from core.workflows.sync_ownership import output_position, position_config
 
 _T = TypeVar("_T")
@@ -228,6 +234,25 @@ class ListenResolver:
 
     # ----- placement -----
 
+    def refusal(self, plan: ListenPlan) -> str:
+        """Motif pour lequel le lancement de la sortie prévue serait refusé (synchro de n'importe laquelle de ses
+        pistes) ; vide sinon. Sans sonde."""
+        from core.workflows.remux_bluray_dovi import readable_projection
+
+        try:
+            config = position_config(plan.config)
+            if errors := track_order_errors(config, track_order_parts=track_order_parts):
+                return errors[0]
+            config = readable_projection(config)
+            if config.sync_mode == "physical":
+                preparation_commands(config, Path("."), self._ffmpeg, kept_offsets={},
+                                     native=select_mux_backend(config).selected == "native")
+            else:
+                plan_sync_rewrites(config, resolve_mapped_tracks(config), plan.settings)
+        except RemuxError as exc:
+            return str(exc)
+        return ""
+
     def place(self, plan: ListenPlan, key: TrackKey, *,
               cancel_cb: Callable[[], bool] | None = None) -> ListenPlacement:
         """Place de la piste dans la sortie du plan (ajoutée à la sortie si elle n'est pas conservée)."""
@@ -251,6 +276,8 @@ class ListenResolver:
         if rewritten is not None:
             return ListenPlacement(rewritten, axis_ms, audio, config.crossfade_ms)
         calibration = self._copied(config, mapped_tracks, mapped, payload, offset_ms, native=native, trimmed=trimmed,
+                                   apart=lambda item: self._apart(config, mapped_tracks, item, plan.settings, native,
+                                                                  cancel_cb),
                                    cancel_cb=cancel_cb)
         return ListenPlacement(calibration, axis_ms, audio, 0)
 
@@ -285,6 +312,20 @@ class ListenResolver:
             return None, offset_ms, not (native and self._reconstituted(config, mapped))
         return intent.calibration or SyncCalibration.linear(offset_ms), 0, False
 
+    def _apart(self, config: RemuxConfig, mapped_tracks: Sequence[MappedTrack], index: int,
+               settings: SyncRewriteSettings, native: bool, cancel_cb: Callable[[], bool] | None) -> bool:
+        """Piste lue hors de l'entrée commune de sa source : préparée, réécrite ou coupée à part (refusée : comme si le
+        lancement l'acceptait), ou décalée sur une entrée à elle en muxage FFmpeg."""
+        mapped = mapped_tracks[index]
+        try:
+            if config.sync_mode == "physical":
+                rewritten, offset_ms, trimmed = self._physical(config, mapped_tracks, index, native)
+            else:
+                rewritten, offset_ms, trimmed = self._container(config, mapped, settings, native, cancel_cb)
+        except RemuxError:
+            return mapped.track.track_type in {"audio", "subtitle"}
+        return rewritten is not None or trimmed or (bool(offset_ms) and not native)
+
     @staticmethod
     def _reconstituted(config: RemuxConfig, mapped: MappedTrack) -> bool:
         """Piste lue dans l'artefact Matroska d'une playlist Blu-ray Dolby Vision (chronologie de la playlist)."""
@@ -296,7 +337,7 @@ class ListenResolver:
 
     def _copied(self, config: RemuxConfig, mapped_tracks: Sequence[MappedTrack], mapped: MappedTrack,
                 payload: Mapping[str, object], offset_ms: int, *, native: bool, trimmed: bool,
-                cancel_cb: Callable[[], bool] | None) -> SyncCalibration:
+                apart: Callable[[int], bool], cancel_cb: Callable[[], bool] | None) -> SyncCalibration:
         """Piste copiée : décalage vers la sortie depuis son axe de lecture."""
         path, stream = Path(mapped.source_path), int(mapped.stream_index)
         audio = mapped.track.track_type == "audio"
@@ -309,15 +350,13 @@ class ListenResolver:
         if path.suffix.lower() in MATROSKA_EXTENSIONS or self._reconstituted(config, mapped):
             mux_s = common_timestamp_origin(payload)
         else:
-            # Flux lus par la même entrée : pistes non réécrites ; en FFmpeg, une piste décalée a son entrée à elle.
-            read = [item for item in mapped_tracks if item.source_file_index == mapped.source_file_index
-                    and effective_calibration(track_sync_payload(config, item.track, item.source_file_index),
-                                              item.track.track_type) is None
-                    and (native or not item.track.time_shift_ms)]
-            mux_s = self._origin_s(payload, [stream] if offset_ms and not native else
-                                   [int(item.stream_index) for item in read])
+            # Flux lus par la même entrée que la piste ; en FFmpeg, une piste décalée a son entrée à elle.
+            read = [int(item.stream_index) for index, item in enumerate(mapped_tracks)
+                    if item.source_file_index == mapped.source_file_index
+                    and (item is mapped or not self._discontinuous(payload) or not apart(index))]
+            mux_s = self._origin_s(payload, [stream] if offset_ms and not native else read)
         shift_ms = offset_ms + (axis_s - mux_s) * 1000
-        if not (audio and shift_ms < 0):
+        if not (audio and shift_ms < 0) or requested_audio_reencode(mapped.track):
             return SyncCalibration.linear(shift_ms)
         kept_s = self._first_packet_s(path, stream, axis_s - shift_ms / 1000, keyed=not native, cancel_cb=cancel_cb)
         if kept_s is None:

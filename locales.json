@@ -4771,6 +4771,10 @@
     "fra": "instant approximatif (lecture externe)",
     "eng": "approximate position (external player)"
   },
+  "ffplay s'est arrêté (code {code}).": {
+    "fra": "ffplay s'est arrêté (code {code}).",
+    "eng": "ffplay stopped (code {code})."
+  },
   "Lecture impossible : ni Qt Multimedia ni ffplay.": {
     "fra": "Lecture impossible : ni Qt Multimedia ni ffplay.",
     "eng": "Playback unavailable: neither Qt Multimedia nor ffplay was found."

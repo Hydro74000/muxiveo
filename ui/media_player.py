@@ -13,8 +13,9 @@ import ctypes
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 
 from PySide6.QtCore import QElapsedTimer, QLoggingCategory, QObject, QTimer, QUrl, Signal
 
@@ -60,6 +61,7 @@ class ExcerptPlayer(QObject):
         self._player: QMediaPlayer | None = None
         self._output: QAudioOutput | None = None
         self._process: subprocess.Popen | None = None
+        self._stderr: IO[bytes] | None = None
         self._clock = QElapsedTimer()
         self._timer = QTimer(self)
         self._timer.setInterval(self._TICK_MS)
@@ -95,12 +97,15 @@ class ExcerptPlayer(QObject):
             self.failed.emit(translate_text("Lecture impossible : ni Qt Multimedia ni ffplay."))
             return
         try:
+            # Erreurs gardées hors de la console : motif d'un arrêt en échec.
+            self._stderr = tempfile.TemporaryFile()
             # nosemgrep
             self._process = subprocess.Popen(  # nosec B603
-                [program, "-nodisp", "-autoexit", "-loglevel", "quiet", str(path)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **subprocess_windows_no_window_kwargs(),
+                [program, "-nodisp", "-autoexit", "-loglevel", "error", str(path)],
+                stdout=subprocess.DEVNULL, stderr=self._stderr, **subprocess_windows_no_window_kwargs(),
             )
         except OSError as exc:
+            self._close_stderr()
             self.failed.emit(str(exc))
             return
         self._clock.start()
@@ -118,6 +123,21 @@ class ExcerptPlayer(QObject):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        self._close_stderr()
+
+    def _close_stderr(self) -> str:
+        """Fin des erreurs de ffplay (dernières lignes), fichier fermé."""
+        stream, self._stderr = self._stderr, None
+        if stream is None:
+            return ""
+        try:
+            stream.seek(0)
+            lines = stream.read().decode("utf-8", errors="replace").strip().splitlines()
+        except OSError:
+            lines = []
+        finally:
+            stream.close()
+        return " ".join(line.strip() for line in lines[-3:])
 
     def release(self) -> None:
         """Arrêt définitif, fichier lu libéré."""
@@ -133,8 +153,12 @@ class ExcerptPlayer(QObject):
             self.position_changed.emit(float(self._clock.elapsed()))
         else:
             self._timer.stop()
-            self._process = None
-            self.finished.emit()
+            code, self._process = self._process.returncode, None
+            message = self._close_stderr()
+            if code:
+                self.failed.emit(message or translate_text("ffplay s'est arrêté (code {code}).", code=code))
+            else:
+                self.finished.emit()
 
     def _on_status(self, status: object) -> None:
         from PySide6.QtMultimedia import QMediaPlayer

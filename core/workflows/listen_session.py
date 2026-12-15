@@ -103,7 +103,8 @@ class Listening:
     """Extrait de la sortie : piste entendue, départ et durée en sortie, place des pistes du studio.
 
     ``reference`` : place de la référence (``None`` : studio sans référence) ; ``absolute`` : axe du studio = axe de
-    sortie ; ``resumed`` : instant demandé retiré de la sortie, l'extrait part de la reprise qui suit."""
+    sortie ; ``resumed`` : instant demandé retiré de la sortie, l'extrait part de la reprise qui suit ; ``refused`` :
+    motif pour lequel le lancement de la sortie prévue serait refusé, quelle que soit la piste en cause."""
 
     audio: ListenPlacement
     start_ms: float
@@ -112,11 +113,13 @@ class Listening:
     target: ListenPlacement | None = None
     absolute: bool = False
     resumed: bool = False
+    refused: str = ""
 
     @property
     def draft(self) -> str:
         """Motif pour lequel la sortie ne sera pas celle de l'extrait (synchro refusée au lancement) ; vide sinon."""
-        return next((place.draft for place in (self.audio, self.reference, self.target) if place and place.draft), "")
+        return next((place.draft for place in (self.audio, self.reference, self.target) if place and place.draft),
+                    self.refused)
 
     def view_ms(self, elapsed_ms: float) -> float:
         """Instant de l'axe du studio après ``elapsed_ms`` de lecture."""
@@ -153,14 +156,15 @@ def prepare_listening(resolver: ListenResolver, plan: ListenPlan, key: TrackKey,
     audio = resolver.place(plan, key, cancel_cb=cancel_cb)
     reference, target = _studio_placements(resolver, plan, cancel_cb)
     start_ms, played = ((view_ms, True) if plan.absolute or reference is None else reference.output_ms(view_ms))
-    return Listening(audio, max(0.0, start_ms), duration_ms, reference, target, plan.absolute, not played)
+    return Listening(audio, max(0.0, start_ms), duration_ms, reference, target, plan.absolute, not played,
+                     resolver.refusal(plan))
 
 
 def refreshed(listening: Listening, resolver: ListenResolver, plan: ListenPlan, *,
               cancel_event: threading.Event | None = None) -> Listening:
     """Même extrait, répliques replacées d'après un nouveau plan (synchro de la cible réglée pendant la lecture)."""
     reference, target = _studio_placements(resolver, plan, cancel_event.is_set if cancel_event is not None else None)
-    return replace(listening, reference=reference, target=target)
+    return replace(listening, reference=reference, target=target, refused=resolver.refusal(plan))
 
 
 def _moved(before: ListenPlan, after: ListenPlan, keys: Sequence[TrackKey | None]) -> bool:

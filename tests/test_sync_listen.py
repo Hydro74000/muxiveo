@@ -126,9 +126,13 @@ class _Resolver:
 
     ffprobe = "ffprobe"
 
-    def __init__(self, **places: ListenPlacement) -> None:
+    def __init__(self, refused: str = "", **places: ListenPlacement) -> None:
         self.places = places
+        self.refused = refused
         self.asked: list[str] = []
+
+    def refusal(self, _plan: ListenPlan) -> str:
+        return self.refused
 
     def place(self, _plan: ListenPlan, key: tuple[int, str], *, cancel_cb=None) -> ListenPlacement:
         self.asked.append(key[1])
@@ -157,6 +161,16 @@ def test_audio_target_shows_no_cue(no_bluray_check) -> None:
     resolver = _Resolver()
     heard = prepare_listening(resolver, _plan(target=(1, "s1-0"), reference=(0, "s0-0")), (1, "s1-0"), 0, 15_000)
     assert heard.target is None and resolver.asked == ["s1-0", "s0-0"]
+
+
+def test_a_refused_track_not_heard_makes_the_excerpt_indicative(no_bluray_check) -> None:
+    """Cible audio refusée au lancement pendant qu'on écoute la référence : la sortie ne sera pas celle de l'extrait."""
+    heard = prepare_listening(_Resolver("coupures sans réécriture"), _plan(target=(1, "s1-0"), reference=(0, "s0-0")),
+                              (0, "s0-0"), 0, 15_000)
+    assert heard.draft == "coupures sans réécriture" and not heard.audio.draft
+    placed = prepare_listening(_Resolver("autre", s1_0=ListenPlacement(_CUT, draft="la sienne")), _plan(), (1, "s1-0"),
+                               0, 15_000)
+    assert placed.draft == "la sienne"  # motif de la piste entendue d'abord
 
 
 def test_only_the_sound_or_its_start_interrupts() -> None:
@@ -216,6 +230,7 @@ class _Session:
         self.rendered: list[list[str]] = []
         self.cancelled = 0
         self.error = ""
+        self.refused = ""
         self.placements: dict[str, ListenPlacement] = {}
 
     def prepare(self, _resolver, plan, key, view_ms, duration_ms, *, cancel_event):
@@ -227,7 +242,7 @@ class _Session:
 
     def refresh(self, listening, _resolver, plan, *, cancel_event):
         self.refreshed += 1
-        return replace(listening, target=ListenPlacement(plan.position(plan.target)))
+        return replace(listening, target=ListenPlacement(plan.position(plan.target)), refused=self.refused)
 
     def render(self, command, *, cancel_event):
         self.rendered.append(command)
@@ -427,6 +442,28 @@ def test_a_refused_sync_and_a_removed_start_are_announced(qt_app, session, bench
     assert "réécriture désactivée" in panel.texts[-1]
 
 
+def test_a_refusal_appearing_or_lifted_while_playing_is_announced(qt_app, session, bench) -> None:
+    panel = bench()
+    panel.listen.start()
+    _wait(qt_app, lambda: panel.playing)
+    assert panel.texts[-1] == ""
+    session.refused = "réécriture désactivée"
+    panel.plan = _moved(_plan(), (1, "s1-2"), 2_000)
+    panel.listen.plan_changed()
+    _wait(qt_app, lambda: "réécriture désactivée" in panel.texts[-1])
+    count = len(panel.texts)
+    panel.plan = _moved(_plan(), (1, "s1-2"), 2_500)  # même refus : rien de nouveau à dire
+    panel.listen.plan_changed()
+    _wait(qt_app, lambda: session.refreshed == 2)
+    qt_app.processEvents()
+    assert len(panel.texts) == count
+    session.refused = ""
+    panel.plan = _moved(_plan(), (1, "s1-2"), 3_000)
+    panel.listen.plan_changed()
+    _wait(qt_app, lambda: len(panel.texts) > count and panel.texts[-1] == "")
+    assert panel.playing
+
+
 # ── Lecteur ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 @pytest.mark.skipif(sys.platform == "win32", reason="script POSIX")
 def test_external_player_is_followed_and_stopped(qt_app, tmp_path, monkeypatch) -> None:
@@ -455,6 +492,18 @@ def test_external_player_is_followed_and_stopped(qt_app, tmp_path, monkeypatch) 
     program.write_text("#!/bin/sh\nexit 0\n")
     player.play(tmp_path / "e.wav")
     _wait(qt_app, lambda: ends == [True])
+    # Arrêt en échec : motif de ffplay, sinon son code ; jamais une fin de lecture.
+    failures: list[str] = []
+    player.failed.connect(failures.append)
+    program.write_text("#!/bin/sh\necho 'e.wav: Invalid data found when processing input' >&2\nexit 1\n")
+    player.play(tmp_path / "e.wav")
+    _wait(qt_app, lambda: len(failures) == 1)
+    program.write_text("#!/bin/sh\nexit 3\n")
+    player.play(tmp_path / "e.wav")
+    _wait(qt_app, lambda: len(failures) == 2)
+    assert failures == ["e.wav: Invalid data found when processing input",
+                        translate_text("ffplay s'est arrêté (code {code}).", code=3)]
+    assert ends == [True] and not player.approximate and player._stderr is None
 
 
 def test_no_player_at_all_is_a_failure(qt_app, tmp_path, monkeypatch) -> None:

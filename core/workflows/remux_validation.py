@@ -36,6 +36,85 @@ def _tool_available(binary: str) -> bool:
     return _shutil.which(binary) is not None
 
 
+def track_order_errors(config: RemuxConfig, *, track_order_parts: TrackOrderParts) -> list[str]:
+    """Refus propres aux pistes de sortie (références, types, décalages, calibrations que la sortie ne sait pas
+    appliquer) : partagés par la validation et l'écoute du Synchro Studio, qui annonce un lancement refusé."""
+    errors: list[str] = []
+    track_map_by_id = {
+        (src.file_index, t.entry_id): t
+        for src in config.sources
+        for t in src.tracks
+    }
+    track_map_by_pair: dict[tuple[int, int], list[TrackEntry]] = {}
+    for src in config.sources:
+        for source_track in src.tracks:
+            track_map_by_pair.setdefault((src.file_index, source_track.mkv_tid), []).append(source_track)
+    valid_file_indexes = {src.file_index for src in config.sources}
+
+    for order_item in config.track_order:
+        file_index, mkv_tid, entry_id = track_order_parts(order_item)
+        if file_index not in valid_file_indexes:
+            errors.append(f"track_order référence une source inconnue : file_index={file_index}")
+            continue
+        selected_track: TrackEntry | None = (
+            track_map_by_id.get((file_index, entry_id))
+            if entry_id
+            else next(iter(track_map_by_pair.get((file_index, mkv_tid), [])), None)
+        )
+        if selected_track is None:
+            errors.append(
+                "track_order référence une piste introuvable : "
+                f"file_index={file_index}, stream={mkv_tid}"
+            )
+            continue
+        if selected_track.track_type not in STREAM_SPEC_BY_TRACK_TYPE:
+            errors.append(
+                "Type de piste non supporté par le remux : "
+                f"{selected_track.track_type} (file_index={file_index}, stream={mkv_tid})"
+            )
+            continue
+        if selected_track.track_type == "video" and int(selected_track.time_shift_ms) < 0:
+            errors.append(
+                "Décalage vidéo négatif interdit : "
+                f"file_index={file_index}, stream={mkv_tid}, offset={selected_track.time_shift_ms} ms"
+            )
+        calibration = effective_calibration(
+            track_sync_payload(config, selected_track, file_index),
+            selected_track.track_type,
+        )
+        if calibration is not None and selected_track.track_type in {"audio", "subtitle"}:
+            # Mode physique : la préparation encode l'audio dans le codec de sortie de la piste (variante
+            # AAC d'un DTS comprise, `physical_sync.preparation_commands`) ; critères identiques ici.
+            physical_audio = config.sync_mode == "physical" and selected_track.track_type == "audio"
+            source_codec = selected_track.codec if physical_audio else (selected_track.orig_codec or selected_track.codec)
+            codec = normalized_rewrite_codec(source_codec)
+            object_audio = not (physical_audio and requested_audio_reencode(selected_track)) and (
+                track_has_object_audio_metadata(
+                    codec=source_codec, title=selected_track.title,
+                    display_info=(selected_track.display_info if physical_audio
+                                  else selected_track.orig_display_info or selected_track.display_info),
+                ))
+            audio_codecs = REWRITE_AUDIO_CODECS | ({"flac"} if config.sync_mode == "physical" else set())
+            # Mode container : la réécriture décode la source et produit la variante dans son codec cible.
+            target_codec = normalized_rewrite_codec(selected_track.codec)
+            variant_target = (not physical_audio and selected_track.track_type == "audio"
+                              and target_codec != codec and target_codec not in REWRITE_AUDIO_CODECS)
+            unsupported = (
+                selected_track.track_type == "subtitle" and codec not in REWRITE_SUBTITLE_CODECS
+            ) or (
+                selected_track.track_type == "audio" and (object_audio or codec not in audio_codecs or variant_target)
+            )
+            if unsupported:
+                errors.append(
+                    "Calibration multi-segments/cadence incompatible avec la piste "
+                    f"{selected_track.title or selected_track.track_type} "
+                    f"(source={file_index}, stream={mkv_tid}, "
+                    f"codec={target_codec if variant_target else codec}). "
+                    "Retirer cette piste de la sortie, annuler sa calibration ou fournir une variante compatible."
+                )
+    return errors
+
+
 def validate_remux_config(
     config: RemuxConfig,
     *,
@@ -161,78 +240,7 @@ def validate_remux_config(
     if not config.track_order:
         errors.append("Aucune piste sélectionnée.")
 
-    track_map_by_id = {
-        (src.file_index, t.entry_id): t
-        for src in config.sources
-        for t in src.tracks
-    }
-    track_map_by_pair: dict[tuple[int, int], list[TrackEntry]] = {}
-    for src in config.sources:
-        for source_track in src.tracks:
-            track_map_by_pair.setdefault((src.file_index, source_track.mkv_tid), []).append(source_track)
-    valid_file_indexes = {src.file_index for src in config.sources}
-
-    for order_item in config.track_order:
-        file_index, mkv_tid, entry_id = track_order_parts(order_item)
-        if file_index not in valid_file_indexes:
-            errors.append(f"track_order référence une source inconnue : file_index={file_index}")
-            continue
-        selected_track: TrackEntry | None = (
-            track_map_by_id.get((file_index, entry_id))
-            if entry_id
-            else next(iter(track_map_by_pair.get((file_index, mkv_tid), [])), None)
-        )
-        if selected_track is None:
-            errors.append(
-                "track_order référence une piste introuvable : "
-                f"file_index={file_index}, stream={mkv_tid}"
-            )
-            continue
-        if selected_track.track_type not in STREAM_SPEC_BY_TRACK_TYPE:
-            errors.append(
-                "Type de piste non supporté par le remux : "
-                f"{selected_track.track_type} (file_index={file_index}, stream={mkv_tid})"
-            )
-            continue
-        if selected_track.track_type == "video" and int(selected_track.time_shift_ms) < 0:
-            errors.append(
-                "Décalage vidéo négatif interdit : "
-                f"file_index={file_index}, stream={mkv_tid}, offset={selected_track.time_shift_ms} ms"
-            )
-        calibration = effective_calibration(
-            track_sync_payload(config, selected_track, file_index),
-            selected_track.track_type,
-        )
-        if calibration is not None and selected_track.track_type in {"audio", "subtitle"}:
-            # Mode physique : la préparation encode l'audio dans le codec de sortie de la piste (variante
-            # AAC d'un DTS comprise, `physical_sync.preparation_commands`) ; critères identiques ici.
-            physical_audio = config.sync_mode == "physical" and selected_track.track_type == "audio"
-            source_codec = selected_track.codec if physical_audio else (selected_track.orig_codec or selected_track.codec)
-            codec = normalized_rewrite_codec(source_codec)
-            object_audio = not (physical_audio and requested_audio_reencode(selected_track)) and (
-                track_has_object_audio_metadata(
-                    codec=source_codec, title=selected_track.title,
-                    display_info=(selected_track.display_info if physical_audio
-                                  else selected_track.orig_display_info or selected_track.display_info),
-                ))
-            audio_codecs = REWRITE_AUDIO_CODECS | ({"flac"} if config.sync_mode == "physical" else set())
-            # Mode container : la réécriture décode la source et produit la variante dans son codec cible.
-            target_codec = normalized_rewrite_codec(selected_track.codec)
-            variant_target = (not physical_audio and selected_track.track_type == "audio"
-                              and target_codec != codec and target_codec not in REWRITE_AUDIO_CODECS)
-            unsupported = (
-                selected_track.track_type == "subtitle" and codec not in REWRITE_SUBTITLE_CODECS
-            ) or (
-                selected_track.track_type == "audio" and (object_audio or codec not in audio_codecs or variant_target)
-            )
-            if unsupported:
-                errors.append(
-                    "Calibration multi-segments/cadence incompatible avec la piste "
-                    f"{selected_track.title or selected_track.track_type} "
-                    f"(source={file_index}, stream={mkv_tid}, "
-                    f"codec={target_codec if variant_target else codec}). "
-                    "Retirer cette piste de la sortie, annuler sa calibration ou fournir une variante compatible."
-                )
+    errors.extend(track_order_errors(config, track_order_parts=track_order_parts))
 
     for extra in config.extra_attachments:
         if not extra.is_file():

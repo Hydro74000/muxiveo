@@ -301,3 +301,61 @@ def test_an_excerpt_is_a_slice_of_the_output(tmp_path: Path, backend: str, audio
             shown = [(start, stop) for start, stop in shown if stop > 2 and start < 3_498]
             assert len(shown) == len(wanted) and np.abs(np.array(shown) - np.array(wanted)).max(initial=0) <= 3, (
                 view_ms, position, shown, wanted)
+
+
+def _two_audio_ts(path: Path) -> Path:
+    """TS dont la seconde piste audio commence 500 ms après la première."""
+    noise = "anoisesrc=d=9:c=pink:r=" + str(_RATE) + ":a=0.5:seed={},volume='0.01+" + _BURSTS + "':eval=frame"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=9", "-f", "lavfi", "-i", noise.format(7),
+            "-itsoffset", "0.5", "-f", "lavfi", "-i", noise.format(11),
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-ac", "2", "-c:v", "mpeg2video", "-c:a", "eac3", str(path))
+    return path
+
+
+@_BACKENDS
+@pytest.mark.parametrize("mode", ["physical", "container"])
+def test_ts_sibling_keeps_its_place_when_the_other_track_is_read_apart(tmp_path: Path, backend: str, mode: str) -> None:
+    """TS : première piste audio préparée (physique, +200 ms) ou réécrite (conteneur, avancée de 400 ms), lue hors de
+    l'entrée de sa source ; la seconde, commencée 500 ms plus tard, garde sa place (origine des flux encore lus)."""
+    paths = (_media(tmp_path / "master.mkv", Donor(codec="ac3"), video=True, seed=3), _two_audio_ts(tmp_path / "d.ts"))
+    sources, order = [], []
+    for index, path in enumerate(paths):
+        tracks = tracks_from_file_info(FileInspector().inspect(path), file_id=f"src-{index}")
+        if index:
+            first = next(rank for rank, track in enumerate(tracks) if track.track_type == "audio")
+            tracks[first] = replace(tracks[first], time_shift_ms=200 if mode == "physical" else -400)
+        sources.append(SourceInput(path, index, tracks))
+        order += [(index, track.mkv_tid, track.entry_id) for track in tracks if not index or track.track_type != "video"]
+    _check(RemuxConfig(sources=sources, output=tmp_path / "sortie.mkv", track_order=order, keep_chapters=False,
+                       mux_backend=backend, work_dir=tmp_path / "work", sync_mode=mode))
+
+
+@_BACKENDS
+@pytest.mark.parametrize("settings", [{}, {"sync_advanced_audio_rewrite_enabled": False}, {"sync_rewrite_enabled": False}],
+                         ids=["réécriture avancée", "réécriture simple", "sans réécriture"])
+def test_reencoded_variant_moved_earlier_is_heard_from_the_cut(tmp_path: Path, backend: str,
+                                                              settings: dict[str, bool]) -> None:
+    """Variante AC-3 avancée de 1 007 ms : décodée depuis l'instant demandé (FFmpeg) ou entière puis coupée à la trame
+    (natif, une trame au plus) ; aucun paquet de la source retiré à l'écoute."""
+    config = _shift_donor(_config(tmp_path, Donor(), backend=backend), -1_007)
+    master, donor = config.sources
+    config = replace(config, sources=[master, replace(donor, tracks=[
+        replace(track, orig_codec=track.codec, codec="AC3") if track.track_type == "audio" else track
+        for track in donor.tracks])])
+    placements = _check(config, **settings)
+    assert placements[(1, "audio")].calibration.cuts_count == 0
+
+
+def test_a_refused_track_makes_any_excerpt_indicative(tmp_path: Path) -> None:
+    """Cible audio à coupes sans réécriture : refusée au lancement, même quand c'est la référence qu'on écoute."""
+    config = _config(tmp_path, Donor(audio_late_s=0.5), backend="native", sync_calibrations={"1": _CUTS.to_dict()})
+    workflow = _workflow(sync_rewrite_enabled=False)
+    keys = {(source.file_index, track.track_type): (source.file_index, track.entry_id)
+            for source in config.sources for track in source.tracks}
+    plan = ListenPlan(config, workflow.sync_rewrite_settings(), target=keys[(1, "audio")], reference=keys[(0, "audio")])
+    resolver = ListenResolver("ffmpeg", "ffprobe")
+    heard = prepare_listening(resolver, plan, keys[(0, "audio")], 500, 3_000)
+    assert not heard.audio.draft and "réécriture sync" in heard.draft
+    allowed = ListenPlan(config, _workflow().sync_rewrite_settings(), target=keys[(1, "audio")],
+                         reference=keys[(0, "audio")])
+    assert resolver.refusal(allowed) == ""

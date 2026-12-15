@@ -55,6 +55,7 @@ class _Run:
     cancel: threading.Event = field(default_factory=threading.Event)
     prepared: Listening | None = None
     listening: Listening | None = None
+    status: str = ""
 
 
 class SyncListen(QWidget):
@@ -279,7 +280,22 @@ class SyncListen(QWidget):
         self.player.play(Path(path))
         if run is not self._run:  # lecture refusée aussitôt
             return
-        notes = []  # rien à signaler : le bouton « Arrêter » dit déjà que l'écoute est en cours
+        run.status = self._status_text(listening)
+        self.status_changed.emit(run.status)
+        self._on_position(0.0)
+
+    def _on_replaced(self, run: _Run, listening: Listening) -> None:
+        if run is self._run:
+            run.listening = listening
+            self._place_cues(listening)
+            status = self._status_text(listening)
+            if status != run.status:  # synchro réglée pendant la lecture : refus apparu ou levé
+                run.status = status
+                self.status_changed.emit(status)
+
+    def _status_text(self, listening: Listening) -> str:
+        """Ligne d'état de l'extrait entendu (vide : rien à signaler, le bouton « Arrêter » dit déjà l'écoute)."""
+        notes = []
         if listening.resumed:
             notes.append(translate_text("instant retiré de la sortie : écoute à la reprise"))
         if listening.draft:
@@ -288,13 +304,7 @@ class SyncListen(QWidget):
         if self.player.approximate:
             notes.append(translate_text("instant approximatif (lecture externe)"))
         text = " • ".join(notes)
-        self.status_changed.emit(text[:1].upper() + text[1:])
-        self._on_position(0.0)
-
-    def _on_replaced(self, run: _Run, listening: Listening) -> None:
-        if run is self._run:
-            run.listening = listening
-            self._place_cues(listening)
+        return text[:1].upper() + text[1:]
 
     def _on_errored(self, run: _Run, message: str) -> None:
         if run is self._run:
