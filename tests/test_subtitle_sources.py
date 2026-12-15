@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import random
 import struct
 import threading
@@ -26,12 +27,14 @@ from core.subtitles.sources import (
     source_key,
 )
 from core.subtitles.store import StoreRefused, SubtitleTrackStore, TrackRequest
+from core.subtitles.vobsub import VobSubReadError, read_vobsub
 from core.subtitles.vobsub import track_from_blocks as vobsub_from_blocks
 from core.workflows.common import native_stream_inputs
-from tests.test_subtitles_pgs import GLYPH, clear, show, stamped, sup
+from tests._bluray_ts import rle
+from tests.test_subtitles_pgs import GLYPH, clear, end, ods, pcs, pds, show, stamped, sup
 from tests.test_subtitles_pgs import _el, _uint
 from tests.test_subtitles_pgs import _mkv as pgs_mkv
-from tests.test_subtitles_vobsub import PRIVATE, shown
+from tests.test_subtitles_vobsub import COLORS, OPAQUE, PRIVATE, STA, STP, colcon, shown, spu
 from tests.test_subtitles_vobsub import _mkv as vobsub_mkv
 
 MIB = 1024 * 1024
@@ -117,14 +120,16 @@ def test_idx_pairs_with_its_sub_and_the_key_follows_both_files(tmp_path) -> None
     assert first is not None and source_key(idx, 0) not in (first, None) and source_key(idx, 1) != source_key(idx, 0)
 
 
-def _with_statistics(path: Path, stored: int) -> Path:
-    """Balise de statistiques ``NUMBER_OF_BYTES`` ciblant la piste 1, insérée après Tracks (Segment agrandi)."""
+def _with_statistics(path: Path, stored: int, *, at_end: bool = False) -> Path:
+    """Balise de statistiques ``NUMBER_OF_BYTES`` ciblant la piste 1, après Tracks ou en fin de Segment (après les
+    Clusters, sans SeekHead : trouvée par parcours) ; Segment agrandi."""
     tag = _el(0x7373, _el(0x63C0, _uint(0x63C5, 1)) + _el(0x67C8, _el(0x45A3, b"NUMBER_OF_BYTES")
                                                           + _el(0x4487, str(stored).encode())))
     tags = _el(0x1254C367, tag)
     data = path.read_bytes()
     tracks = data.index(b"\x16\x54\xae\x6b")
-    end = tracks + 12 + (int.from_bytes(data[tracks + 4:tracks + 12], "big") & ((1 << 56) - 1))
+    end = len(data) if at_end else tracks + 12 + (int.from_bytes(data[tracks + 4:tracks + 12], "big")
+                                                  & ((1 << 56) - 1))
     segment = data.index(b"\x18\x53\x80\x67")
     size = (int.from_bytes(data[segment + 4:segment + 12], "big") & ((1 << 56) - 1)) + len(tags)
     data = data[:segment + 4] + (size | (1 << 56)).to_bytes(8, "big") + data[segment + 12:end] + tags + data[end:]
@@ -370,17 +375,82 @@ def _with_track_scale(path: Path, scale: float) -> Path:
     return path
 
 
-def test_track_timestamp_scale_sends_the_matroska_track_to_the_ffmpeg_producer(tmp_path, probe, monkeypatch) -> None:
-    path = _with_track_scale(pgs_mkv_path(tmp_path), 2.0)
-    with pytest.raises(PgsReadError, match="TrackTimestampScale"):
-        read_pgs(path)
-    stream = pgs_mkv_path(tmp_path, "stream.mkv")
+@pytest.mark.parametrize("codec", ["hdmv_pgs_subtitle", "dvd_subtitle"])
+def test_track_timestamp_scale_sends_the_matroska_track_to_the_ffmpeg_producer(tmp_path, probe, monkeypatch,
+                                                                                codec) -> None:
+    pgs = codec == "hdmv_pgs_subtitle"
+    probe["payload"] = _payload(codec)
+
+    def written(name: str) -> Path:
+        if pgs:
+            return pgs_mkv_path(tmp_path, name)
+        path = tmp_path / name
+        vobsub_mkv(path, [(1000, None, shown()), (4000, 1500, shown(None, x=300))])
+        return path
+
+    path = _with_track_scale(written("scaled.mkv"), 2.0)
+    with pytest.raises(PgsReadError if pgs else VobSubReadError, match="TrackTimestampScale"):
+        (read_pgs if pgs else read_vobsub)(path)
     opened: list = []
-    monkeypatch.setattr(native_stream_inputs, "StreamInputs", _Inputs(stream.read_bytes(), opened))
+    monkeypatch.setattr(native_stream_inputs, "StreamInputs", _Inputs(written("stream.mkv").read_bytes(), opened))
     assert read_bitmap_track(path).reader == "ffmpeg" and opened[1][1].origin_s is None
+
+
+def test_cancellation_reaches_the_search_for_statistics_after_the_clusters(tmp_path, probe, monkeypatch) -> None:
+    path = _with_statistics(pgs_mkv_path(tmp_path), 4096, at_end=True)
+    assert bitmap_request(path).estimate == 4096  # trouvée par parcours
+    cancel = threading.Event()
+    monkeypatch.setattr(sources_mod, "_tracks_match_streams", lambda *_a: cancel.set() or True)
+    with pytest.raises(SubtitleSyncError, match="annulée"):
+        bitmap_request(path, cancel_event=cancel)
+
+
+def test_store_key_of_a_producer_track_names_its_ffmpeg(tmp_path, probe) -> None:
+    m2ts = tmp_path / "film.m2ts"
+    m2ts.write_bytes(b"")
+    probe["payload"] = _payload(fmt="mpegts")
+    keys = {bitmap_request(m2ts, ffmpeg=binary).key for binary in ("ffmpeg-7.1.5", "ffmpeg-8", "ffmpeg-8")}
+    assert len(keys) == 2
+    mkv = pgs_mkv_path(tmp_path)
+    probe["payload"] = _payload()
+    assert len({bitmap_request(mkv, ffmpeg=binary).key for binary in ("ffmpeg-7.1.5", "ffmpeg-8")}) == 1
 
 
 def pgs_mkv_path(tmp_path: Path, name: str = "pgs.mkv") -> Path:
     path = tmp_path / name
     pgs_mkv(path, _pgs_blocks())
     return path
+
+
+def test_palettes_and_references_kept_by_the_states_are_counted() -> None:
+    update = [(2.0 + rank, [pcs([(0, 0, False, 100, 900)], state=0, palette_update=True),
+                            pds([(1, 235, 128, 128, 254 - rank)], version=rank + 1), end()]) for rank in range(20)]
+    segments = stamped((1.0, show()), *update, (30.0, clear()))
+    kept: list[int] = []
+    track = track_from_segments(segments, on_kept=kept.append)
+    assert len(track.states) == 21 and len({id(state.palette) for state in track.states}) == 21
+    assert sum(kept) >= 21 * (1024 + 512 + 256)  # palette, état et placement de chacun
+
+
+def test_objects_replaced_before_being_shown_are_given_back() -> None:
+    rng = random.Random(3)
+    big = [[[rng.randint(0, 1) for _ in range(400)] for _ in range(40)] for _ in range(10)]
+    preload = [(3.0 + rank, [pcs([], state=0), *ods(0, rows, version=rank + 1), end()]) for rank, rows in enumerate(big)]
+    shown_again = [pcs([(0, 0, False, 100, 900)], state=0), end()]
+    segments = stamped((1.0, show()), (2.0, clear()), *preload, (20.0, shown_again), (21.0, clear()))
+    kept: list[int] = []
+    track = track_from_segments(segments, on_kept=kept.append)
+    one = len(rle([list(row) for row in big[-1]]))
+    assert len(track.states) == 2 and _rle_bytes(segments) > 9 * one
+    assert one < sum(kept) < one + 20_000  # seul le dernier objet, affiché, reste débité
+    assert min(itertools.accumulate(kept)) >= 0
+
+
+def test_chg_colcon_bands_and_columns_are_counted() -> None:
+    bands = [(500 + rank, 500 + rank, [(100 + 5 * column, (0, 1, 2, 3), (0, 15, 15, 15)) for column in range(15)])
+             for rank in range(100)]
+    payload = spu([(0, STA + COLORS + OPAQUE + colcon(bands)), (90, STP)], [[1] * 80 for _ in range(100)])
+    kept: list[int] = []
+    track = vobsub_from_blocks([(S, None, payload)], PRIVATE, on_kept=kept.append)
+    assert len(track.packets[0].sequences[0].colcon) == 100
+    assert sum(kept) >= 100 * 15 * 256

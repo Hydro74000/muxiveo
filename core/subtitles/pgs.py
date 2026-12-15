@@ -292,8 +292,28 @@ class _Epoch:
     #: Objet ou palette refusé, table pleine : jeux qui occupaient la table et jeu du refus.
     refused_objects: dict[int, frozenset[int]] = field(default_factory=dict)
     refused_palettes: dict[int, frozenset[int]] = field(default_factory=dict)
-    #: Octets d'objet gardés (fragments assemblés puis RLE de l'objet), comptés à leur arrivée.
+    #: Octets gardés (débits positifs ou négatifs) ; fragments et objets de l'époque débités à leur arrivée, rendus au
+    #: remplacement ou à la purge, sauf l'objet qu'un état garde (:func:`_screen_states`).
     kept: Callable[[int], None] = field(default=lambda _size: None, repr=False)
+    held_fragments: dict[int, int] = field(default_factory=dict)
+    held_objects: dict[int, int] = field(default_factory=dict)
+
+
+def _hold(epoch: _Epoch, table: dict[int, int], object_id: int, size: int) -> None:
+    """Débit de ``object_id`` dans ``table`` porté à ``size`` octets (dépassement : exception du compteur)."""
+    delta = size - table.get(object_id, 0)
+    if delta:
+        epoch.kept(delta)
+    if size:
+        table[object_id] = size
+    else:
+        table.pop(object_id, None)
+
+
+def _release_held(epoch: _Epoch) -> None:
+    for table in (epoch.held_fragments, epoch.held_objects):
+        for object_id in list(table):
+            _hold(epoch, table, object_id, 0)
 
 
 def _u16(data: bytes, offset: int) -> int:
@@ -316,6 +336,7 @@ def _apply(epoch: _Epoch, display_set: PgsDisplaySet, warnings: list[str]) -> bo
         epoch.windows.clear()
         epoch.start_set = index
     if state:  # tout état non normal : objets et palettes repris de zéro (pgssubdec)
+        _release_held(epoch)
         epoch.objects.clear()
         epoch.invalidated.clear()
         epoch.palettes.clear()
@@ -408,6 +429,8 @@ def _palette(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> Non
 def _invalid(epoch: _Epoch, object_id: int, index: int, warnings: list[str], message: str) -> None:
     """Objet écarté par le jeu ``index`` : assemblage en cours purgé, objet invalide, avertissement."""
     epoch.fragments.pop(object_id, None)
+    _hold(epoch, epoch.held_fragments, object_id, 0)
+    _hold(epoch, epoch.held_objects, object_id, 0)
     epoch.objects[object_id] = None
     epoch.invalidated[object_id] = index
     warnings.append(message)
@@ -447,6 +470,7 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
         if object_id in epoch.fragments:
             warnings.append(f"PGS : objet {object_id} recommencé avant sa fin (jeu {index}), assemblage abandonné.")
             epoch.fragments.pop(object_id)
+            _hold(epoch, epoch.held_fragments, object_id, 0)
         if len(data) <= 11:  # en-tête sans octet de RLE : refusé par pgssubdec, entrée déjà prise
             _invalid(epoch, object_id, index, warnings, f"PGS : ODS tronqué (jeu {index}).")
             return
@@ -461,7 +485,7 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
             _invalid(epoch, object_id, index, warnings,
                      f"PGS : longueur de l'objet {object_id} incohérente (jeu {index}).")
             return
-        epoch.kept(len(data) - 11 + _KEPT_OVERHEAD)
+        _hold(epoch, epoch.held_fragments, object_id, len(data) - 11 + _KEPT_OVERHEAD)
         epoch.fragments[object_id] = _Fragment(version, length - 4, width, height, bytearray(data[11:]))
     else:
         fragment = epoch.fragments.get(object_id)
@@ -476,7 +500,7 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
             _invalid(epoch, object_id, index, warnings,
                      f"PGS : longueur de l'objet {object_id} incohérente (jeu {index}).")
             return
-        epoch.kept(len(data) - 4)
+        _hold(epoch, epoch.held_fragments, object_id, epoch.held_fragments.get(object_id, 0) + len(data) - 4)
         fragment.rle.extend(data[4:])
     if sequence & 0x40 and object_id in epoch.fragments:
         fragment = epoch.fragments.pop(object_id)
@@ -486,6 +510,10 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
             return
         payload = bytes(fragment.rle)
         del fragment.rle[:]
+        # L'objet assemblé remplace son fragment et l'objet précédent de l'emplacement.
+        _hold(epoch, epoch.held_objects, object_id, 0)
+        _hold(epoch, epoch.held_fragments, object_id, 0)
+        _hold(epoch, epoch.held_objects, object_id, len(payload) + _KEPT_OVERHEAD)
         digest = hashlib.sha256(fragment.width.to_bytes(2, "big") + fragment.height.to_bytes(2, "big"))
         digest.update(payload)
         epoch.objects[object_id] = PgsObject(object_id, fragment.version, fragment.width, fragment.height, payload,
@@ -493,10 +521,11 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
         epoch.invalidated.pop(object_id, None)
 
 
-#: Octets comptés en plus de chaque charge, segment, état et placement gardés (objets Python autour).
+#: Octets comptés en plus de chaque charge, segment, état, placement et référence gardés (objets Python autour).
 _KEPT_OVERHEAD = 128
 _STATE_BYTES = 512
 _PLACEMENT_BYTES = 256
+_REF_BYTES = 40
 
 
 def _ignore(_size: int) -> None:
@@ -744,14 +773,38 @@ def screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str] | N
 def _screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str], pixels: _PixelKeys,
                    on_kept: Callable[[int], None], check: Callable[[], None] | None) -> list[PgsScreenState]:
     epoch = _Epoch(kept=on_kept)
+    try:
+        return _screen_states_of(display_sets, warnings, pixels, on_kept, check, epoch)
+    finally:
+        _release_held(epoch)
+
+
+def _screen_states_of(display_sets: Iterable[PgsDisplaySet], warnings: list[str], pixels: _PixelKeys,
+                      on_kept: Callable[[int], None], check: Callable[[], None] | None,
+                      epoch: _Epoch) -> list[PgsScreenState]:
     states: list[PgsScreenState] = []
     current: _OpenState | None = None
     pending_end: int | None = None
+    persisted: set[int] = set()  # objets et palettes déjà débités (vivants : gardés par un état)
+
+    def keep(snapshot: _Snapshot, references: int) -> None:
+        """Débit durable d'un état : forfaits, références, objets et palette gardés pour la première fois."""
+        on_kept(_STATE_BYTES + _PLACEMENT_BYTES * len(snapshot.placements) + _REF_BYTES * references)
+        for found in snapshot.objects:
+            if found is not None and id(found) not in persisted:
+                persisted.add(id(found))
+                if epoch.objects.get(found.object_id) is found and found.object_id in epoch.held_objects:
+                    del epoch.held_objects[found.object_id]  # débit de l'époque devenu durable, jamais rendu
+                else:  # déjà remplacé dans l'époque (débit rendu) : débité de nouveau
+                    on_kept(len(found.rle) + _KEPT_OVERHEAD)
+        if snapshot.palette is not None and id(snapshot.palette) not in persisted:
+            on_kept(len(snapshot.palette) + _KEPT_OVERHEAD)
+            persisted.add(id(snapshot.palette))
 
     def close(end_ns: int | None) -> None:
         nonlocal current
         if current is not None:
-            on_kept(_STATE_BYTES + _PLACEMENT_BYTES * len(current.snapshot.placements))
+            keep(current.snapshot, len(current.display_sets) + len(current.dependencies))
             states.append(_state(current.snapshot, current.plane, current.start_ns, end_ns, current.display_sets,
                                  current.dependencies))
             current = None

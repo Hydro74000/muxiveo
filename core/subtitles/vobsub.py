@@ -479,6 +479,9 @@ _KEPT_OVERHEAD = 128
 _PACKET_BYTES = 256
 _SEQUENCE_BYTES = 256
 _STATE_BYTES = 512
+#: Bande et colonne de CHG_COLCON gardées (objets Python : bande, tuples de la colonne, couleurs, contrastes).
+_BAND_BYTES = 256
+_COLUMN_BYTES = 256
 #: Résultats gardés d'un paquet à l'autre (empreinte et lignes par image et couleurs), et RLE illisibles.
 _KEY_CACHE_SIZE = 1024
 _MASK64 = (1 << 64) - 1
@@ -791,6 +794,11 @@ def _merge(pieces: list[VobSubScreenState], warnings: list[str]) -> list[VobSubS
 
 
 # ── Lecture ─────────────────────────────────────────────────────────────────────────────────────────────────────
+def _sequence_bytes(sequence: SpuSequence) -> int:
+    bands = sequence.colcon or NO_BANDS
+    return _SEQUENCE_BYTES + _BAND_BYTES * len(bands) + _COLUMN_BYTES * sum(len(band.columns) for band in bands)
+
+
 def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], codec_private: bytes = b"", *,
                       default_duration_ns: int | None = None, budget: DecodeBudget | None = None,
                       on_kept: Callable[[int], None] | None = None,
@@ -806,7 +814,7 @@ def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], codec_pri
         label = f"VobSub : paquet {index} ({time_ns / 1e9:.3f} s)"
         sequences, kept_colors, kept_contrast = _parse(payload, label, warnings)
         if on_kept is not None:
-            on_kept(_PACKET_BYTES + _SEQUENCE_BYTES * len(sequences))
+            on_kept(_PACKET_BYTES + sum(_sequence_bytes(sequence) for sequence in sequences))
         packets.append(VobSubPacket(index, time_ns, duration_ns, payload, sequences, kept_colors, kept_contrast))
     states = screen_states(packets, params, warnings, default_duration_ns=default_duration_ns, budget=budget,
                            on_kept=on_kept, check=check)

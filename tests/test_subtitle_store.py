@@ -1,8 +1,10 @@
 """Magasin des pistes image : plafond partagé, réservations, lectures partagées, épingles, refus explicites."""
 from __future__ import annotations
 
+import gc
 import threading
 import time
+import weakref
 
 import pytest
 
@@ -11,24 +13,6 @@ from core.subtitles.cues import SubtitleSyncError
 from core.subtitles.store import StoreRefused, SubtitleTrackStore, TrackLoad, TrackRequest
 
 MIB = 1024 * 1024
-
-
-class _Peak(SubtitleTrackStore):
-    """Magasin dont le plafond relève sa plus forte occupation (tout débit, budgets enfants compris)."""
-
-    def __init__(self, limit: int) -> None:
-        super().__init__(limit)
-        self.peak = 0
-        take = self.ceiling._take
-        lock = threading.Lock()
-
-        def tracked(size: int) -> bool:
-            done = take(size)
-            with lock:
-                self.peak = max(self.peak, self.ceiling.used)
-            return done
-
-        self.ceiling._take = tracked  # type: ignore[method-assign]
 
 
 def _reader(size: int, *, value: object = None, calls: list | None = None, started: threading.Event | None = None,
@@ -397,10 +381,10 @@ def test_a_thread_that_cannot_start_leaves_nothing_reserved(monkeypatch) -> None
 
 
 def test_a_season_of_episodes_and_concurrent_reads_stay_under_the_ceiling() -> None:
-    store = _Peak(512 * MIB)
+    store = SubtitleTrackStore(512 * MIB)
     for episode in range(10):  # saison : un épisode après l'autre, les plus anciens sortent
         store.get(TrackRequest(("episode", episode), _reader(120 * MIB), 100 * MIB))
-    assert store.peak <= store.limit and store.used <= store.limit and len(store.cached()) == 4
+    assert store.ceiling.high_water <= store.limit and store.used <= store.limit and len(store.cached()) == 4
     errors: list[BaseException] = []
 
     served: list[object] = []
@@ -424,7 +408,7 @@ def test_a_season_of_episodes_and_concurrent_reads_stay_under_the_ceiling() -> N
     for thread in threads:
         thread.join(20)
     assert not any(thread.is_alive() for thread in threads) and len(served) + len(errors) == 8 and served
-    assert store.peak <= store.limit and store.used <= store.limit
+    assert store.ceiling.high_water <= store.limit and store.used <= store.limit
     assert all(isinstance(error, (StoreRefused, BudgetExceeded)) for error in errors), errors
     assert store.used == sum(size for size, _pins in store.cached().values())
 
@@ -439,3 +423,66 @@ def test_byte_accounts_are_counted_and_returned() -> None:
         account.clear()
         account.add(90)
     assert store.used == 0
+
+
+class _Blob:
+    """Données accumulées par une lecture (référence faible possible)."""
+
+
+def test_a_refused_reading_releases_what_it_had_accumulated() -> None:
+    store = SubtitleTrackStore(100)
+    refs: list[weakref.ref] = []
+
+    def read(load: TrackLoad) -> object:
+        accumulated = _Blob()
+        refs.append(weakref.ref(accumulated))
+        load.grow(10)
+        raise StoreRefused("Sous-titres : plafond de mémoire atteint pendant la lecture.")
+
+    with pytest.raises(StoreRefused) as caught:
+        store.get(TrackRequest("a", read, 10))
+    kept = caught.value  # le demandeur garde l'exception
+    gc.collect()
+    assert refs[0]() is None and kept.__cause__ is None and kept.__context__ is None and store.used == 0
+
+
+def test_waiting_admissions_do_not_wake_each_other(monkeypatch) -> None:
+    store = SubtitleTrackStore(100)
+    store.get(TrackRequest("a", _reader(30), 30), pin=True)
+    started, release = threading.Event(), threading.Event()
+    blocker = threading.Thread(target=lambda: store.get(TrackRequest("c", _reader(60, started=started,
+                                                                                      release=release), 60)))
+    blocker.start()
+    assert started.wait(5)
+    attempts: list[int] = []
+    hold = store.ceiling.hold
+
+    def counted(size: int) -> bool:
+        attempts.append(size)
+        return hold(size)
+
+    monkeypatch.setattr(store.ceiling, "hold", counted)
+    results: list[object] = []
+    pairs = [threading.Thread(target=lambda key=key: results.append(store.get_pair(
+        TrackRequest("a", _reader(30), 30), TrackRequest(key, _reader(30), 30)))) for key in ("b", "d")]
+    for thread in pairs:
+        thread.start()
+    time.sleep(0.5)
+    assert len(attempts) < 30  # attente rythmée par l'horloge, jamais par les retenues provisoires de l'autre
+    release.set()
+    for thread in (blocker, *pairs):
+        thread.join(5)
+    assert len(results) == 2
+
+
+def test_a_cancellation_already_set_serves_nothing_and_pins_nothing() -> None:
+    store = SubtitleTrackStore(100)
+    for key in ("a", "b"):
+        store.get(TrackRequest(key, _reader(20), 20))
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(SubtitleSyncError, match="annulée"):
+        store.get_pair(TrackRequest("a", _reader(20), 20), TrackRequest("b", _reader(20), 20), pin=True,
+                       cancel_event=cancel)
+    assert store.cached() == {"a": (20, 0), "b": (20, 0)}
+    assert all(entry.holds == 0 for entry in store._entries.values())

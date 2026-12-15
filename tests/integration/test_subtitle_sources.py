@@ -18,7 +18,8 @@ from core.subtitles.store import SubtitleTrackStore
 from core.subtitles.vobsub import track_from_blocks as vobsub_from_blocks
 from core.workflows.common.audio_timestamps import ffmpeg_input_origin
 from core.workflows.common.ffmpeg_runtime import ffmpeg_origin_follows_retained_streams
-from tests.test_subtitles_pgs import GLYPH, clear, show, sup
+from tests.test_subtitles_pgs import GLYPH, _el, _uint, clear, show, sup
+from tests.test_subtitle_sources import _with_track_scale
 from tests.test_subtitles_pgs import _mkv as pgs_mkv
 from tests.test_subtitles_vobsub import PALETTE, PRIVATE, shown
 from tests.test_subtitles_vobsub import _mkv as vobsub_mkv
@@ -123,7 +124,8 @@ def test_pair_from_two_containers_is_loaded_and_pinned_by_the_store(tmp_path) ->
     reference, target = load_bitmap_pair((m2ts, None), (idx, 1), store=store, pin=True)
     assert (reference.codec, target.codec, target.language) == ("hdmv_pgs_subtitle", "dvd_subtitle", "en")
     cached = store.cached()
-    assert {key: pins for key, (_size, pins) in cached.items()} == {source_key(m2ts, 0): 1, source_key(idx, 1): 1}
+    assert reference.key == source_key(m2ts, 0, "ffmpeg") and target.key == source_key(idx, 1, "ffmpeg")
+    assert {key: pins for key, (_size, pins) in cached.items()} == {reference.key: 1, target.key: 1}
     assert store.used == sum(size for size, _pins in cached.values()) > 0
 
 
@@ -153,3 +155,23 @@ def test_cancelling_a_producer_blocked_on_its_pipe_returns_at_once(tmp_path) -> 
     pid = int((tmp_path / "pid").read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_track_timestamp_scale_is_applied_by_the_ffmpeg_producer(tmp_path) -> None:
+    """``TrackTimestampScale`` de 2 : blocs relatifs de 1 000 et 3 000 unités lus à 2 s et 6 s par FFmpeg."""
+    path = tmp_path / "scaled.mkv"
+    pgs_mkv(path, [(0, None, b"".join(SETS[0][1]))])
+    data = path.read_bytes()  # un seul Cluster à 0 : blocs relatifs de 1 000 puis 3 000 unités
+    cluster = data.index(b"\x1f\x43\xb6\x75")
+    groups = b"".join(_el(0xA0, _el(0xA1, bytes([0x81]) + relative.to_bytes(2, "big") + b"\x00"
+                                    + b"".join(segments)))
+                      for relative, segments in ((1000, SETS[0][1]), (3000, SETS[1][1])))
+    body = _el(0x1F43B675, _uint(0xE7, 0) + groups)
+    segment = data.index(b"\x18\x53\x80\x67")
+    size = cluster - segment - 12 + len(body)
+    path.write_bytes(data[:segment + 4] + (size | (1 << 56)).to_bytes(8, "big") + data[segment + 12:cluster] + body)
+    _with_track_scale(path, 2.0)
+    bitmap = read_bitmap_track(path)
+    assert bitmap.reader == "ffmpeg"
+    starts = [cue.start_ms for cue in bitmap.cues()]
+    assert len(starts) == 1 and bitmap.track.states[0].end_ns - bitmap.track.states[0].start_ns == 4_000_000_000

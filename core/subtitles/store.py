@@ -45,14 +45,23 @@ class TrackLoad:
         return self._reserved + self._extra
 
     def grow(self, size: int) -> None:
-        """Compte ``size`` octets gardés ; au-delà de la réservation, débités sur le plafond ou refus."""
-        self.kept += max(0, int(size))
-        beyond = self.kept - self.held
+        """Compte ``size`` octets gardés (négatif : rendus) ; au-delà de la réservation, débités sur le plafond ou
+        refus ; rendus : le débit au-delà de la réservation revient au plafond."""
+        size = int(size)
+        if size < 0:
+            self.kept = max(0, self.kept + size)
+            give = min(self._extra, self.held - self.kept)
+            if give > 0:
+                self._extra -= give
+                self._ceiling.release(give)
+            return
+        beyond = self.kept + size - self.held
         if beyond > 0:
             if not self._ceiling.hold(beyond):
                 raise StoreRefused(f"Sous-titres : piste refusée, plafond de mémoire ({_mib(self._ceiling.limit)}) "
-                                   f"atteint pendant la lecture ({_mib(self.kept)} lus).")
+                                   f"atteint pendant la lecture ({_mib(self.kept + size)} lus).")
             self._extra += beyond
+        self.kept += size
 
 
 @dataclass(frozen=True)
@@ -193,6 +202,7 @@ class SubtitleTrackStore:
         """Pistes admises ensemble (une seule lecture par clé) ; refus immédiat si elles ne tiennent pas ensemble
         sous le plafond, attente tant que d'autres lectures en cours peuvent libérer de la place."""
         unique = list({request.key: request for request in requests}.values())
+        _check(cancel_event)
         for request in unique:
             if request.at_least and request.estimate > self.limit:
                 raise StoreRefused(f"Sous-titres : piste de {_mib(request.estimate)} refusée, au-delà du plafond de "
@@ -233,7 +243,7 @@ class SubtitleTrackStore:
                         missing.append(request)
                 need = sum(min(request.estimate, self.limit) for request in missing)
                 if missing and present + need > self.limit:
-                    self._undo(joined)
+                    self._undo(joined, notify=False)
                     raise StoreRefused(f"Sous-titres : pistes refusées, elles ne tiennent pas ensemble sous le "
                                        f"plafond de mémoire ({_mib(present + need)} pour {_mib(self.limit)}).")
                 if not missing or self.ceiling.hold(need):
@@ -246,7 +256,7 @@ class SubtitleTrackStore:
                         self._undo(joined)
                         raise
                     return joined
-                self._undo(joined)
+                self._undo(joined, notify=False)  # retenues provisoires rendues : rien de neuf pour les autres
                 # Place que d'autres peuvent rendre : lectures en cours ou abandonnées, comptes, pistes retenues.
                 waiting = (any(key not in joined for key in self._loads) or self._accounts > 0 or self._orphans > 0
                            or any(entry.holds for entry in self._entries.values()))
@@ -254,12 +264,11 @@ class SubtitleTrackStore:
                     raise StoreRefused(f"Sous-titres : mémoire occupée par les pistes affichées ({_mib(self.used)} "
                                        f"sur {_mib(self.limit)}) ; piste refusée.")
                 self._changed.wait(_WAIT_S)
-            if cancel_event is not None and cancel_event.is_set():
-                raise SubtitleSyncError(CANCELLED_MESSAGE)
+            _check(cancel_event)
 
-    def _undo(self, joined: dict[Hashable, _Pending]) -> None:
+    def _undo(self, joined: dict[Hashable, _Pending], *, notify: bool = True) -> None:
         for key, pending in joined.items():
-            self._leave(key, pending)
+            self._leave(key, pending, notify=notify)
 
     def _start(self, request: TrackRequest) -> _Pending:
         pending = _Pending(TrackLoad(self.ceiling, min(request.estimate, self.limit)))
@@ -280,8 +289,8 @@ class SubtitleTrackStore:
         error: BaseException | None = None
         try:
             value = request.read(load)
-        except BaseException as exc:  # transmise aux demandeurs
-            error = exc
+        except BaseException as exc:  # transmise aux demandeurs, sans trace : les données lues ne sont pas retenues
+            error = _detached(exc)
         with self._changed:  # retenues des demandeurs restants, octets rendus, puis fin annoncée : un seul temps
             owner = self._loads.get(request.key) is pending
             if owner:
@@ -306,6 +315,7 @@ class SubtitleTrackStore:
         """Attente de toutes les lectures de l'appel ; la première en échec est remontée aussitôt."""
         with self._changed:
             while True:
+                _check(cancel_event)
                 failed = next((pending for pending in joined.values()
                                if pending.done.is_set() and pending.error is not None), None)
                 if failed is not None:
@@ -313,10 +323,8 @@ class SubtitleTrackStore:
                 if all(pending.done.is_set() for pending in joined.values()):
                     return
                 self._changed.wait(_WAIT_S)
-                if cancel_event is not None and cancel_event.is_set():
-                    raise SubtitleSyncError(CANCELLED_MESSAGE)
 
-    def _leave(self, key: Hashable, pending: _Pending, *, pin: bool = False) -> None:
+    def _leave(self, key: Hashable, pending: _Pending, *, pin: bool = False, notify: bool = True) -> None:
         """Demandeur parti : retenue rendue (épingle durable si ``pin``) si la piste lui est gardée, sinon lecture
         abandonnée quand il n'en reste aucun (annulée, suivie jusqu'à sa fin)."""
         with self._changed:
@@ -333,7 +341,9 @@ class SubtitleTrackStore:
                         del self._loads[key]
                     pending.abandoned = True
                     self._orphans += 1
-            self._changed.notify_all()
+                    notify = True
+            if notify:
+                self._changed.notify_all()
 
     def discard(self, keys: Iterable[Hashable]) -> None:
         """Pistes non épinglées retirées (fichier modifié, fin de saison)."""
@@ -347,16 +357,27 @@ class SubtitleTrackStore:
         self.ceiling.release(freed)
 
 
-def _reraise(error: BaseException | None) -> None:
-    """Erreur d'une lecture partagée relancée dans chaque demandeur (copie : jamais la même trace entre fils)."""
-    assert error is not None
+def _check(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise SubtitleSyncError(CANCELLED_MESSAGE)
+
+
+def _detached(error: BaseException) -> BaseException:
+    """Exception sans trace ni chaîne : aucun cadre de la lecture (ni ses données) n'est retenu par les demandeurs."""
     try:
         clone = copy.copy(error)
-    except Exception:  # exception non copiable : l'originale
+    except Exception:  # exception non copiable : l'originale, détachée
         clone = error
-    if clone is error:
-        raise error
-    raise clone.with_traceback(None) from error
+    clone.__traceback__ = None
+    clone.__cause__ = clone.__context__ = None
+    clone.__suppress_context__ = True
+    return clone
+
+
+def _reraise(error: BaseException | None) -> None:
+    """Erreur d'une lecture partagée relancée dans chaque demandeur (copie détachée : jamais la même trace)."""
+    assert error is not None
+    raise _detached(error)
 
 
 _shared: SubtitleTrackStore | None = None

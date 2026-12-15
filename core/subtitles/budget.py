@@ -29,6 +29,7 @@ class DecodeBudget:
             raise ValueError("Budget de décodage négatif.")
         self._limit = limit_bytes
         self._used = 0
+        self._high_water = 0
         self._lock = threading.Lock()
         self._parent = parent
         self._reclaim = reclaim
@@ -42,12 +43,19 @@ class DecodeBudget:
         with self._lock:
             return self._used
 
+    @property
+    def high_water(self) -> int:
+        """Plus forte occupation atteinte (relevée sous le verrou à chaque débit)."""
+        with self._lock:
+            return self._high_water
+
     def _take(self, size: int) -> bool:
         for attempt in range(2):
             with self._lock:
                 missing = self._used + size - self._limit
                 if missing <= 0:
                     self._used += size
+                    self._high_water = max(self._high_water, self._used)
                     break
             if attempt or self._reclaim is None or size > self._limit:
                 return False

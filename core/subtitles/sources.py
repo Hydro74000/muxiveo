@@ -20,6 +20,7 @@ from .cues import (
     MATROSKA_SUFFIXES,
     SubtitleCue,
     SubtitleSyncError,
+    _check,
     _NativeUnavailable,
     _payload_streams,
     _tracks_match_streams,
@@ -75,15 +76,35 @@ def source_files(path: Path) -> tuple[Path, ...]:
     return path, path.with_suffix(".SUB" if path.suffix[1:4] == "IDX" else ".sub")
 
 
-def source_key(path: Path, stream_index: int) -> Hashable | None:
-    """Clé du magasin : identité de chaque fichier lu, piste, version du lecteur ; ``None`` si un fichier est
-    illisible."""
+def source_key(path: Path, stream_index: int, ffmpeg: str | None = None) -> Hashable | None:
+    """Clé du magasin : identité de chaque fichier lu, piste, version du lecteur et, pour une piste lue par FFmpeg,
+    identité de son binaire (son origine en dépend) ; ``None`` si un fichier est illisible."""
     from core.workflows.preparation_cache import file_identity
 
     identities = tuple(file_identity(item) for item in source_files(path))
     if any(identity is None for identity in identities):
         return None
-    return identities, int(stream_index), BITMAP_READER_VERSION
+    return identities, int(stream_index), BITMAP_READER_VERSION, _tool_identity(ffmpeg) if ffmpeg else None
+
+
+def _tool_identity(binary: str) -> tuple[str, int, int] | tuple[str]:
+    """Binaire résolu (chemin, taille, date) ; introuvable : son nom seul."""
+    from core.tool_versions import resolve_tool
+
+    found = resolve_tool(binary)
+    try:
+        resolved = found.resolve() if found is not None else None
+        stat = resolved.stat() if resolved is not None else None
+    except OSError:
+        stat = None
+    return (str(resolved), stat.st_size, stat.st_mtime_ns) if resolved is not None and stat is not None else (binary,)
+
+
+def _route(path: Path, entry: dict, payload: dict, cancel_event: threading.Event | None) -> str:
+    """``sup`` et ``matroska`` : lecture native ; ``ffmpeg`` : producteur en flux."""
+    if path.suffix.lower() == ".sup" and str(entry.get("codec_name") or "").lower() == PGS_CODEC:
+        return "sup"
+    return "matroska" if _native(path, payload, int(entry["index"]), cancel_event) else "ffmpeg"
 
 
 def _resolve(path: Path, payload: dict, stream: int | str | None, ffprobe: str,
@@ -132,6 +153,7 @@ def _matroska_track(path: Path, payload: dict, index: int,
 
     try:
         reader = MatroskaReader(path)
+        reader.on_cluster = lambda: _check(cancel_event)  # parcours éventuel jusqu'aux balises de fin
         return reader, reader.tracks()[index]
     except (OSError, ValueError, IndexError):
         return None
@@ -219,7 +241,7 @@ def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _Cancel
             raise SubtitleSyncError(f"Lecture du flux {index} de {path.name} par FFmpeg impossible ({exc}).") from exc
 
 
-def _read(path: Path, entry: dict, payload: dict, *, ffmpeg: str, cancel_event: threading.Event | None,
+def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, cancel_event: threading.Event | None,
           budget: DecodeBudget | None, on_kept: Callable[[int], None] | None,
           work_dir: Path | None) -> BitmapTrack:
     from core.workflows.common.audio_timestamps import ffmpeg_input_origin
@@ -229,27 +251,25 @@ def _read(path: Path, entry: dict, payload: dict, *, ffmpeg: str, cancel_event: 
     tags = entry.get("tags")
     language = str(tags.get("language") or "und") if isinstance(tags, dict) else "und"
 
-    suffix = path.suffix.lower()
     watch = _CancelWatch(cancel_event)
     try:
         track: PgsTrack | VobSubTrack
-        if suffix == ".sup" and codec == PGS_CODEC:
-            track, reader = pgs.read_pgs(path, cancel_event=cancel_event, budget=budget, on_kept=on_kept), "sup"
-        elif _native(path, payload, index, cancel_event):
+        if route == "sup":
+            track = pgs.read_pgs(path, cancel_event=cancel_event, budget=budget, on_kept=on_kept)
+        elif route == "matroska":
             read = pgs.read_pgs if codec == PGS_CODEC else vobsub.read_vobsub
-            track, reader = read(path, index, cancel_event=cancel_event, budget=budget, on_kept=on_kept), "matroska"
+            track = read(path, index, cancel_event=cancel_event, budget=budget, on_kept=on_kept)
         else:
             track = _streamed(path, index, codec, ffmpeg=ffmpeg, watch=watch, budget=budget, on_kept=on_kept,
                               work_dir=work_dir)
-            reader = "ffmpeg"
     except BudgetExceeded as exc:
         raise StoreRefused(f"Sous-titres : flux {index} de {path.name} refusé, mémoire de lecture insuffisante "
                            f"({exc}).") from exc
     finally:
         watch.close()
     watch.check()
-    origin_ns = 0 if reader == "ffmpeg" else round(ffmpeg_input_origin(payload, [index]) * 1_000_000_000)
-    return BitmapTrack(track, origin_ns, reader, codec, index, language)
+    origin_ns = 0 if route == "ffmpeg" else round(ffmpeg_input_origin(payload, [index]) * 1_000_000_000)
+    return BitmapTrack(track, origin_ns, route, codec, index, language)
 
 
 def read_bitmap_track(path: Path, stream: int | str | None = None, *, ffmpeg: str = "ffmpeg",
@@ -260,8 +280,8 @@ def read_bitmap_track(path: Path, stream: int | str | None = None, *, ffmpeg: st
     path = Path(path)
     payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
     entry = _resolve(path, payload, stream, ffprobe, cancel_event, cache)
-    return _read(path, entry, payload, ffmpeg=ffmpeg, cancel_event=cancel_event, budget=budget,
-                 on_kept=on_kept, work_dir=work_dir)
+    return _read(path, entry, payload, _route(path, entry, payload, cancel_event), ffmpeg=ffmpeg,
+                 cancel_event=cancel_event, budget=budget, on_kept=on_kept, work_dir=work_dir)
 
 
 def bitmap_request(path: Path, stream: int | str | None = None, *, ffmpeg: str = "ffmpeg",
@@ -271,14 +291,15 @@ def bitmap_request(path: Path, stream: int | str | None = None, *, ffmpeg: str =
     path = Path(path)
     payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
     entry = _resolve(path, payload, stream, ffprobe, cancel_event, cache)
-    key = source_key(path, int(entry["index"]))
+    route = _route(path, entry, payload, cancel_event)
+    key = source_key(path, int(entry["index"]), ffmpeg if route == "ffmpeg" else None)
     if key is None:
         raise SubtitleSyncError(f"{path.name} : fichier illisible.")
     estimate, at_least = _estimate(path, entry, payload, cancel_event)
 
     def read(load: TrackLoad) -> BitmapTrack:
-        return replace(_read(path, entry, payload, ffmpeg=ffmpeg, cancel_event=load.cancel_event, budget=load.budget,
-                             on_kept=load.grow, work_dir=work_dir), key=key)
+        return replace(_read(path, entry, payload, route, ffmpeg=ffmpeg, cancel_event=load.cancel_event,
+                             budget=load.budget, on_kept=load.grow, work_dir=work_dir), key=key)
 
     return TrackRequest(key, read, estimate, at_least)
 
