@@ -1,6 +1,7 @@
 """Sous-titres VobSub : paquets SPU, séquences de contrôle, états d'écran, rendu (RLE 2 bits, CHG_COLCON)."""
 from __future__ import annotations
 
+import hashlib
 import random
 import threading
 import tracemalloc
@@ -486,6 +487,46 @@ def test_image_keys_stay_within_their_reservation_and_a_zero_budget_reads_withou
     assert [state.complete for state in tiny.states] == [False, False] and peak[0] <= 4 * len(payload) + 64 * 1024
 
 
+
+class _CountingHashlib:
+    """``hashlib`` dont ``sha256`` compte ses appels."""
+
+    def __init__(self) -> None:
+        self.sha256_calls = 0
+
+    def __getattr__(self, name: str):
+        return getattr(hashlib, name)
+
+    def sha256(self, *args):
+        self.sha256_calls += 1
+        return hashlib.sha256(*args)
+
+
+def test_unverified_states_of_a_packet_hash_its_content_once(monkeypatch) -> None:
+    counting = _CountingHashlib()
+    monkeypatch.setattr(vobsub_mod, "hashlib", counting)
+    sequences = [(0, STA + COLORS + OPAQUE)] + [(k, quad(3, (0, 1 + k % 2, 2, 3))) for k in range(1, 400)]
+    track = track_from_blocks([(S, None, spu(sequences))], PRIVATE, budget=DecodeBudget(0))
+    assert len(track.states) == 400 and not any(state.complete for state in track.states)
+    assert counting.sha256_calls == 1
+
+
+def test_rendering_with_many_bands_stays_within_its_reservation() -> None:
+    top = bottom = bytes([0, 1]) * 256  # 512 lignes pleines
+    columns = [(34 * j, (0, 3, 3, 3) if j % 2 else (0, 2, 2, 2), (0, 15, 15, 15)) for j in range(15)]
+    bands = colcon([(10 * k, 10 * k + 3, columns) for k in range(50)])
+    body = darea(0, 0, 511, 511) + dspxa(4, 4 + len(top)) + STA + COLORS + OPAQUE + bands + b"\xff"
+    position = 4 + len(top) + len(bottom)
+    control = (0).to_bytes(2, "big") + position.to_bytes(2, "big") + body
+    payload = (position + len(control)).to_bytes(2, "big") + position.to_bytes(2, "big") + top + bottom + control
+    (state,) = track_from_blocks([(S, None, payload)], PRIVATE.replace(b"720x576", b"512x512")).states
+    assert state.complete and len(state.colcon) == 50
+    with _traced() as peak:
+        with rendered(state) as image:
+            assert image.rgba is not None and image.rgba[10, 40].tolist() == [255, 255, 0, 255]
+    assert peak[0] <= vobsub_mod.render_cost(state) + 64 * 1024
+
+
 # ── Paquets invalides ───────────────────────────────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("mutate, message", [
     (lambda data: data[:3], "paquet tronqué"),
@@ -604,7 +645,7 @@ def _uint(element_id: int, value: int) -> bytes:
 def _mkv(path: Path, blocks, *, codec="S_VOBSUB", private=PRIVATE, zlib_frames=False, default_ms=None) -> None:
     track = _uint(0xD7, 1) + _uint(0x73C5, 1) + _uint(0x83, 0x11) + _el(0x86, codec.encode())
     if default_ms is not None:
-        track += _uint(0x23E383, default_ms * 1_000_000)
+        track += _uint(0x23E383, round(default_ms * 1_000_000))
     if zlib_frames:
         track += _el(0x63A2, zlib.compress(private))
         compression = _el(0x5034, _uint(0x4254, 0))
@@ -662,6 +703,10 @@ def test_laced_durations_are_split_in_matroska_units_like_matroskadec(tmp_path) 
     assert times(track) == [(S, 9 * S), (9 * S, None)] and any("non datée" in warning for warning in track.warnings)
     _mkv(path, [(1000, 0, shown(None))], default_ms=1500)  # durée nulle = absente
     assert times(read_vobsub(path)) == [(S, 2 * S + S // 2)]
+    _mkv(path, [(1000, None, pair)], default_ms=1.9)  # 3,8 ms arrondis au plus proche (av_rescale_q) : 4 ms
+    ms = 1_000_000
+    assert times(read_vobsub(path)) == [(S, S + 2 * ms), (S + 2 * ms, S + 4 * ms)]
+    assert times(track_from_blocks([(S, 0, shown(None))], PRIVATE, default_duration_ns=S)) == [(S, 2 * S)]
 
 
 def test_matroska_other_codec_and_cancellation_are_refused(tmp_path) -> None:

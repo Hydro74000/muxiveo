@@ -504,6 +504,14 @@ def _band_map(colcon: ColconBands, box: _Box, part: np.ndarray) -> tuple[np.ndar
     return mapped, quads
 
 
+def _band_tables(quads: list[tuple[_Quad, _Quad]], palette: tuple[int, ...] | None) -> np.ndarray:
+    """Couleurs RGBA (4 × rangs, 4) des rectangles de bandes, dans un seul tableau."""
+    table = np.zeros((4 * len(quads), 4), dtype=np.uint8)
+    for rank, (colors, contrast) in enumerate(quads):
+        table[4 * rank:4 * rank + 4] = effective_table(colors, contrast, palette)
+    return table
+
+
 def _table_u32(colors: _Quad, contrast: _Quad, palette: tuple[int, ...] | None) -> np.ndarray:
     """Couleurs RGBA des valeurs 0–3 en entiers de 32 bits (octets R, G, B, A), transparentes nulles."""
     return effective_table(colors, contrast, palette).view("<u4").ravel()
@@ -558,11 +566,10 @@ class _PixelKeys:
         self.errors: OrderedDict[bytes, str] = OrderedDict()
         self.refused = 0
 
-    def keys(self, packet: VobSubPacket, states: list[VobSubScreenState]) -> list[_Result]:
+    def keys(self, packet: VobSubPacket, content: bytes, states: list[VobSubScreenState]) -> list[_Result]:
         """Pour chaque état du paquet : ``("hidden", b"", None)`` aucun pixel opaque ; ``("shown", empreinte,
         lignes)`` ; ``("error", message, None)`` RLE illisible ; ``("refused", b"", None)`` décodage refusé par le
         budget."""
-        content = hashlib.sha256(packet.payload[:_u16(packet.payload, 0)]).digest()[:16]
         out: list[_Result] = [("refused", b"", None)] * len(states)
         pending: dict[bytes, list[tuple[int, bytes]]] = {}
         for rank, state in enumerate(states):
@@ -613,8 +620,7 @@ class _PixelKeys:
                 for members in by_bands.values():  # une carte à la fois, construite une fois par CHG_COLCON
                     colcon = states[members[0][0]].colcon
                     mapped, quads = _band_map(colcon, box, part) if colcon else (part, [])
-                    bands = np.concatenate([np.zeros(0, dtype="<u4"), *(
-                        _table_u32(colors, contrast, state.palette) for colors, contrast in quads)])
+                    bands = _band_tables(quads, state.palette).view("<u4").ravel()
                     done: dict[bytes, _Result] = {}
                     for rank, config in members:
                         if config not in done:
@@ -662,7 +668,7 @@ def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warning
             sequences = tuple(sorted(sequences, key=lambda item: item.delay))
         has_start = any(sequence.start for sequence in sequences)
         display = _Display(shown=not has_start, forced=False, colors=colors, contrast=contrast)
-        span = packet.duration_ns if packet.duration_ns is not None else default_duration_ns
+        span = packet.duration_ns or default_duration_ns or None  # durée nulle = absente (matroskadec)
         span_end = None if span is None else packet.time_ns + span
         last_stop: int | None = None  # affichage fermé par STP_DSP : durée du bloc sans effet avant cet instant
         changes: list[tuple[int, VobSubScreenState | None]] = []
@@ -716,7 +722,10 @@ def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warning
             if state.bounds() is None:  # zone hors du plan : rien d'affiché
                 continue
             spans.append(replace(state, end_ns=end))
-        for state, (status, value, ink) in zip(spans, pixels.keys(packet, spans)):
+        if not spans:
+            continue
+        content = hashlib.sha256(packet.payload[:_u16(packet.payload, 0)]).digest()[:16]  # une fois par paquet
+        for state, (status, value, ink) in zip(spans, pixels.keys(packet, content, spans)):
             if status == "hidden" and state.complete:  # aucun pixel opaque (bandes connues) : rien d'affiché
                 continue
             complete = state.complete and status == "shown"
@@ -727,8 +736,7 @@ def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warning
                 digest = hashlib.blake2b(b"=" + _words(*state.plane) + value, digest_size=16)
             else:  # image incomplète ou non vérifiée : paquet, zone, adresses et réglages
                 digest = hashlib.blake2b(b"!" + _words(*state.plane, *state.area, *state.offsets)
-                                         + status.encode() + value + hashlib.sha256(state.payload).digest()
-                                         + _settings(state), digest_size=16)
+                                         + status.encode() + value + content + _settings(state), digest_size=16)
             pieces.append(replace(state, complete=complete, key=digest.hexdigest(), ink_rows=ink if complete else None))
     if pixels.refused:
         warnings.append(f"VobSub : {pixels.refused} image(s) montrée(s) sans décodage (budget refusé) : visibilité "
@@ -810,7 +818,7 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
             duration_ns = duration_ns or None  # durée nulle = absente (matroskadec)
             if rank == 0:
                 time_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
-                ticks = (duration_ns or 0) // scale or (default_ns or 0) * laces // scale
+                ticks = (duration_ns or 0) // scale or ((default_ns or 0) * laces + scale // 2) // scale  # av_rescale_q
                 dated = True
             if laces > 1:  # matroskadec : durée du bloc répartie en unités Matroska, frame nulle = suite non datée
                 if not dated:
@@ -917,9 +925,10 @@ def decode_cost(width: int, height: int, size: int) -> int:
 
 def render_cost(state: VobSubScreenState) -> int:
     """Octets réservés pour rendre l'état : décodage des index (:func:`decode_cost`), RGBA et index avec les bandes
-    de CHG_COLCON (8 par pixel)."""
+    de CHG_COLCON (8 par pixel), tables des bandes."""
     width, height = state.area[2] - state.area[0] + 1, state.area[3] - state.area[1] + 1
-    return decode_cost(width, height, _u16(state.payload, 0)) + 8 * width * height
+    size = _u16(state.payload, 0)
+    return decode_cost(width, height, size) + 8 * width * height + _TABLE_WORK_PER_BYTE * size
 
 
 @contextmanager
@@ -943,10 +952,10 @@ def rendered(state: VobSubScreenState, *, budget: DecodeBudget | None = None) ->
             return
         part = indices[top - y1:bottom - y1, left - x1:right - x1]
         mapped, quads = _band_map(state.colcon, box, part) if state.colcon else (part, [])
-        tables = [effective_table(colors, contrast, state.palette) for colors, contrast in [
-            (state.colors, state.contrast), *quads]]
-        rgba = np.concatenate(tables)[mapped]
-        del indices, part, mapped, tables
+        table = np.concatenate((effective_table(state.colors, state.contrast, state.palette),
+                                _band_tables(quads, state.palette)))
+        rgba = table[mapped]
+        del indices, part, mapped, table
         yield RenderedState(left, top, rgba)
 
 
