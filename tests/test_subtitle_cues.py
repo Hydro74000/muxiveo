@@ -261,7 +261,7 @@ def _lzo1x_literals(data: bytes) -> bytes:
     return bytes([17 + len(data)]) + data + b"\x11\x00\x00"
 
 
-@pytest.mark.parametrize("variant", ["laced", "lzo", "track_scale"])
+@pytest.mark.parametrize("variant", ["laced", "lzo", "broken_encoding", "track_scale"])
 def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe, variant, monkeypatch) -> None:
     film = tmp_path / "film.mkv"
     if variant == "laced":
@@ -269,6 +269,9 @@ def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe
     elif variant == "lzo":  # LZO1X : encodage valide que seul FFmpeg décode
         _mkv(film, [_track(1, "S_TEXT/UTF8", encoding=_compression(2))],
              [(0, [(_block(1, 0, 0, _lzo1x_literals(b"<i>Repli</i>")), 100)])], cues=False)
+    elif variant == "broken_encoding":  # ContentCompAlgo débordant de son parent : EBML invalide, jamais d'exception
+        broken = _el(0x6240, _el(0x5034, b"\x42\x54" + bytes([0x80 | 10]) + b"\x00"))
+        _mkv(film, [_track(1, "S_TEXT/UTF8", encoding=broken)], [(0, [(_block(1, 0, 0, b"x"), 100)])], cues=False)
     else:
         _mkv(film, [_track(1, "S_TEXT/UTF8", track_scale=b"\x40\x00\x00\x00")],
              [(0, [(_block(1, 0, 0, b"x"), 100)])], cues=False)

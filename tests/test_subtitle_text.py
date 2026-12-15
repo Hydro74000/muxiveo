@@ -162,3 +162,8 @@ def test_compressed_tracks_are_decoded_and_other_encodings_left_to_ffmpeg(tmp_pa
     path = _mkv(tmp_path, blocks=blocks, encodings={2: _compression(0), 3: _compression(2)})
     texts = extract_subtitle_texts(path, _requests(), ffmpeg="ffmpeg")
     assert ffmpeg_calls == [["0:2"]] and texts[1].count == 3
+    # ContentEncodings EBML invalide (enfant débordant de son parent) : piste laissée à FFmpeg, sans exception.
+    broken = element(bytes.fromhex("6240"), element(bytes.fromhex("5034"), b"\x42\x54" + bytes([0x80 | 10]) + b"\x00"))
+    path = _mkv(tmp_path, blocks=blocks, encodings={2: _compression(0), 3: broken})
+    extract_subtitle_texts(path, _requests(), ffmpeg="ffmpeg")
+    assert ffmpeg_calls == [["0:2"], ["0:2"]]

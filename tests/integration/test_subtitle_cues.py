@@ -171,6 +171,7 @@ def test_compressed_tracks_read_natively_match_ffmpeg_and_lzo_goes_to_ffmpeg(tmp
                                (_block(2, 100, 0, text), 800),
                                (_block(3, 200, 0, _lzo1x_literals(text)), 800)])
           for rank, text in enumerate(texts)], cues=False)
+    starts: dict[int, list[int]] = {}
     for stream, native_expected in ((0, True), (1, True), (2, False)):
         fallbacks: list[str] = []
         track = read_subtitle_cues(film, stream, on_fallback=fallbacks.append)
@@ -179,5 +180,11 @@ def test_compressed_tracks_read_natively_match_ffmpeg_and_lzo_goes_to_ffmpeg(tmp
         assert [c.plain for c in track.cues] == [_strip(c.text) for c in historic]
         assert [(round(c.start_ms), round(c.end_ms)) for c in track.cues] == \
             [(round(c.start_ms), round(c.end_ms)) for c in historic]
-    # En-tête supprimé à l'écriture (bloc = texte seul), rendu à la lecture.
-    assert [c.plain for c in read_subtitle_cues(film, 1).cues] == [(prefix + text).decode() for text in texts]
+        # Oracle indépendant de FFmpeg : textes d'origine, instants écrits (à une origine commune près).
+        expected = [((prefix + text) if stream == 1 else text).decode() for text in texts]
+        assert [c.plain for c in track.cues] == expected
+        starts[stream] = [round(c.start_ms) for c in track.cues]
+        assert [round(c.end_ms - c.start_ms) for c in track.cues] == [800] * len(texts)
+    origin = starts[0][0] - 1000
+    assert starts == {stream: [origin + 1000 * (rank + 1) + 100 * stream for rank in range(len(texts))]
+                      for stream in range(3)}
