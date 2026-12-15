@@ -72,8 +72,19 @@ def _thumb(mask: np.ndarray) -> np.ndarray:
     return (sums / np.maximum(area, 1)).astype(np.float32)
 
 
-#: Mémoire de travail d'une empreinte par pixel de l'image : masque (1 octet) et somme cumulée des lignes (4 octets).
+#: Mémoire de travail d'une empreinte : par pixel, masque (1 octet) et somme cumulée des lignes (4 octets) ; par
+#: colonne, bandes de la vignette (entiers sur 4 et 8 octets, 16 lignes) et projections ; par ligne, projections et
+#: plages ; part fixe : grille et vignette (16 × 128, entiers et flottants) et leurs temporaires.
 _WORK_BYTES_PER_PIXEL = 5
+_WORK_BYTES_PER_COLUMN = 16 * (4 * 3 + 8 * 2) + 16
+_WORK_BYTES_PER_ROW = 48
+_WORK_FIXED_BYTES = 128 * 1024
+
+
+def signature_cost(width: int, height: int) -> int:
+    """Octets réservés pour l'empreinte d'une image ``width`` × ``height``."""
+    return (_WORK_BYTES_PER_PIXEL * (height + 1) * width + _WORK_BYTES_PER_COLUMN * (width + 1)
+            + _WORK_BYTES_PER_ROW * (height + 1) + _WORK_FIXED_BYTES)
 
 
 def image_signature(rgba: np.ndarray, x: int, y: int, plane: tuple[int, int], *,
@@ -82,7 +93,7 @@ def image_signature(rgba: np.ndarray, x: int, y: int, plane: tuple[int, int], *,
     budget = budget or DecodeBudget()
     height, width = rgba.shape[:2]
     try:
-        with budget.reserve(_WORK_BYTES_PER_PIXEL * (height + 1) * width + 8 * 3 * THUMB_ROWS * (width + 1)):
+        with budget.reserve(signature_cost(width, height)):
             mask = rgba[..., 3] >= _OPAQUE
             rows, columns = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
             if not rows.size:
@@ -121,4 +132,4 @@ def similarity(first: ImageSignature, second: ImageSignature) -> float:
     return correlation
 
 
-__all__ = ["ImageSignature", "THUMB_COLUMNS", "THUMB_ROWS", "image_signature", "similarity"]
+__all__ = ["ImageSignature", "THUMB_COLUMNS", "THUMB_ROWS", "image_signature", "signature_cost", "similarity"]

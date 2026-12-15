@@ -4,7 +4,9 @@ from __future__ import annotations
 import random
 import threading
 import time
+import tracemalloc
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -296,6 +298,134 @@ def test_crop_outside_the_object_marks_the_state_incomplete() -> None:
     assert not track.states[0].complete
 
 
+def test_invalid_crop_is_skipped_by_the_rendering_and_the_signature() -> None:
+    sets = [pcs([(0, 0, False, 100, 900, (2, 0, 4, 2)), (1, 1, False, 300, 900)]),
+            wds([(0, 100, 900, 4, 2), (1, 300, 900, 4, 2)]), pds([(1, *WHITE)]), *ods(0, GLYPH), *ods(1, GLYPH),
+            end()]
+    (state,) = track_from_segments(stamped((1.0, sets), (2.0, clear()))).states
+    assert not state.complete and state.objects[0] is None and state.visible == (False, True)
+    with rendered(state) as image:
+        assert (image.x, image.y, image.rgba.shape, image.warnings) == (300, 900, (2, 4, 4), ())
+    assert state_signature(state).pixels == (4, 2)
+
+
+# ── Époques, ressources, dépendances ────────────────────────────────────────────────────────────────────────────
+def test_dependencies_follow_each_palette_entry_and_merged_sets() -> None:
+    rows = [[1, 2, 3, 1]]
+    window = wds([(0, 100, 900, 4, 1)])
+    first = [pcs([(0, 0, False, 100, 900)]), window, pds([(1, *WHITE), (2, *WHITE)]), *ods(0, rows), end()]
+    second = [pcs([(0, 0, False, 100, 900)], state=0), pds([(2, *YELLOW)], version=1), end()]
+    third = [pcs([(0, 0, False, 100, 900)], state=0), pds([(3, *YELLOW)], version=2), end()]
+    refresh = [pcs([(0, 0, False, 100, 900)], state=0x40), window, pds([(1, *WHITE), (2, *YELLOW), (3, *YELLOW)]),
+               *ods(0, rows), end()]
+    track = track_from_segments(stamped((1.0, first), (2.0, second), (3.0, third), (3.5, refresh), (4.0, clear())))
+    assert [(state.start_ns, state.end_ns, state.display_sets, state.dependencies) for state in track.states] == [
+        (S, 2 * S, (0,), (0,)), (2 * S, 3 * S, (1,), (0, 1)), (3 * S, 4 * S, (2, 3), (0, 1, 2, 3))]
+
+
+def test_acquisition_point_without_its_object_does_not_reuse_the_previous_one() -> None:
+    acquisition = [pcs([(0, 0, False, 100, 900)], state=0x40), wds([(0, 100, 900, 4, 2)]), pds([(1, *WHITE)]),
+                   end()]
+    track = track_from_segments(stamped((1.0, show()), (2.0, acquisition), (3.0, clear())))
+    first, second = track.states
+    assert first.complete and not second.complete and second.objects == (None,)
+    assert INCOMPLETE_STATE_WARNING.format(time="2.000 s") in track.warnings
+
+
+def test_palette_update_flag_keeps_the_composition_of_the_pcs_like_pgssubdec() -> None:
+    emptied = [pcs([], state=0, palette_update=True), pds([(1, *YELLOW)], version=1), end()]
+    track = track_from_segments(stamped((1.0, show()), (2.0, emptied), (3.0, clear())))
+    assert [(state.start_ns, state.end_ns) for state in track.states] == [(S, 2 * S)]
+
+
+def test_object_fragments_are_checked_for_version_length_and_restart() -> None:
+    def track_with(fragments):
+        sets = [pcs([(0, 0, False, 100, 900)]), wds([(0, 100, 900, 4, 8)]), pds([(1, *WHITE)]), *fragments, end()]
+        return track_from_segments(stamped((1.0, sets), (2.0, clear())))
+
+    halves = ods(0, GLYPH * 4, parts=2)
+    other_version = track_with([halves[0], halves[1][:5] + bytes([1]) + halves[1][6:]])
+    assert any("autre version" in warning for warning in other_version.warnings)
+    longer = track_with(ods(0, GLYPH * 4, parts=2, length_delta=-3))
+    assert any("incohérente" in warning for warning in longer.warnings)
+    restarted = track_with([halves[0], *ods(0, GLYPH * 4)])
+    assert any("recommencé" in warning for warning in restarted.warnings) and restarted.states[0].complete
+    truncated = track_with([halves[0], seg(p7.ODS, bytes([0, 0, 0, 0x80, 0]))])
+    assert any("ODS tronqué" in warning for warning in truncated.warnings)
+    assert not any("non terminé" in warning for warning in truncated.warnings)
+    for track in (other_version, longer, truncated):
+        assert track.states[0].objects == (None,) and not track.states[0].complete
+
+
+def test_unreadable_pcs_is_ignored_without_prolonging_or_reviving_a_state() -> None:
+    truncated = [seg(p7.PCS, bytes([7, 0x80, 4])), end()]
+    oversized = [pcs([(0, 0, False, 100, 900)], plane=(5000, 1080), state=0), end()]
+    track = track_from_segments(stamped((1.0, show(), 1.0), (1.5, truncated, 5.0), (3.0, oversized), (4.0, clear())))
+    assert [(state.start_ns, state.end_ns) for state in track.states] == [(S, 2 * S)]
+    assert any("PCS tronqué" in warning for warning in track.warnings)
+    assert any("plan graphique hors bornes" in warning for warning in track.warnings)
+
+
+def test_truncated_composition_and_reduced_plane_mark_the_state_incomplete() -> None:
+    whole = pcs([(0, 0, False, 100, 900), (1, 0, False, 0, 0)])
+    cut = seg(p7.PCS, whole[3:-8])
+    track = track_from_segments(stamped((1.0, [cut, *show()[1:]]), (2.0, clear())))
+    assert any("objet de composition tronqué" in warning for warning in track.warnings)
+    assert not track.states[0].complete
+    wide = [pcs([(0, 0, False, 0, 0)]), wds([(0, 0, 0, 1000, 10)]), pds([(1, *WHITE)]),
+            *ods_raw(0, 1000, 10, _full_plane_object(1000, 10)), end()]
+    smaller = [pcs([(0, 0, False, 0, 0)], plane=(720, 480), state=0), end()]
+    first, second = track_from_segments(stamped((1.0, wide), (2.0, smaller), (3.0, clear()))).states
+    assert first.complete and not second.complete and second.objects == (None,)
+    with rendered(second) as image:
+        assert image.rgba is None
+
+
+# ── Image présentée ─────────────────────────────────────────────────────────────────────────────────────────────
+def _refresh(*segments: bytes, forced: bool = False) -> list[bytes]:
+    return [pcs([(0, 0, forced, 100, 900)], state=0), *segments, end()]
+
+
+def test_changes_without_visible_effect_keep_the_state() -> None:
+    literal_rows = b"\x01\x01\x01\x01\x00\x00" + b"\x00\x01\x01\x01\x00\x01\x00\x00"  # même image, autre RLE
+    for update in (_refresh(pds([(5, *YELLOW)], version=1)),           # entrée inutilisée
+                   _refresh(pds([(0, 200, 100, 100, 0)], version=1)),  # entrée transparente, autre couleur
+                   _refresh(*ods_raw(0, 4, 2, literal_rows, version=1))):
+        track = track_from_segments(stamped((1.0, show()), (2.0, update), (3.0, clear())))
+        assert [(state.start_ns, state.end_ns, state.display_sets) for state in track.states] == [
+            (S, 3 * S, (0, 1))]
+    wide = [[1, 1, 1, 1, 0, 1, 0, 1], [0, 1, 1, 0, 1, 1, 1, 1]]
+    hidden = [[1, 1, 1, 1, 1, 0, 1, 0], [0, 1, 1, 0, 0, 0, 0, 1]]  # pixels hors du recadrage seuls changés
+    cropped = [pcs([(0, 0, False, 100, 900, (0, 0, 4, 2))]), wds([(0, 100, 900, 4, 2)]), pds([(1, *WHITE)]),
+               *ods(0, wide), end()]
+    changed = [pcs([(0, 0, False, 100, 900, (0, 0, 4, 2))], state=0), *ods(0, hidden, version=1), end()]
+    track = track_from_segments(stamped((1.0, cropped), (2.0, changed), (3.0, clear())))
+    assert [(state.start_ns, state.end_ns) for state in track.states] == [(S, 3 * S)]
+
+
+
+def test_comparisons_decode_each_state_once_and_a_refused_budget_keeps_states_apart(monkeypatch) -> None:
+    calls = []
+    original = pgs_mod.decode_rle
+    monkeypatch.setattr(pgs_mod, "decode_rle", lambda *args: calls.append(args) or original(*args))
+    glyphs = [[[1, 1, 1, 1], [0, 1, 1, 0]], [[1, 0, 0, 1], [0, 1, 1, 0]], [[1, 1, 0, 0], [0, 0, 1, 1]]]
+    sets = [(1.0, show())] + [(2.0 + rank, _refresh(*ods(0, rows, version=rank + 1))) for rank, rows in
+                              enumerate(glyphs)] + [(9.0, clear())]
+    track = track_from_segments(stamped(*sets))
+    assert [state.display_sets for state in track.states] == [(0, 1), (2,), (3,)]
+    assert len(calls) == 3  # jeu 1 = même RLE (aucun décodage) ; puis un décodage par état, jamais deux
+    literal_rows = b"\x01\x01\x01\x01\x00\x00" + b"\x00\x01\x01\x01\x00\x01\x00\x00"
+    same = stamped((1.0, show()), (2.0, _refresh(*ods_raw(0, 4, 2, literal_rows, version=1))), (3.0, clear()))
+    assert len(track_from_segments(same, budget=DecodeBudget(16)).states) == 2
+
+def test_transparent_screen_ends_the_state_and_forcing_starts_a_new_one() -> None:
+    faded = _refresh(pds([(1, 235, 128, 128, 0)], version=1))
+    track = track_from_segments(stamped((1.0, show()), (2.0, faded), (3.0, clear())))
+    assert [(state.start_ns, state.end_ns) for state in track.states] == [(S, 2 * S)]
+    forced = track_from_segments(stamped((1.0, show()), (2.0, _refresh(forced=True)), (3.0, clear())))
+    assert [(state.start_ns, state.forced) for state in forced.states] == [(S, False), (2 * S, True)]
+
+
 # ── Bornes et budget ────────────────────────────────────────────────────────────────────────────────────────────
 def _full_plane_object(width: int, height: int) -> bytes:
     """RLE minuscule d'un objet plein (une répétition par ligne)."""
@@ -330,7 +460,7 @@ def test_object_refused_by_the_budget_is_skipped_and_its_reservation_released(mo
     budget = DecodeBudget(1 << 20)
     with rendered(state, budget=budget) as image:
         assert image.rgba is not None and image.rgba.shape == (8, 8, 4) and not image.rgba[..., 3].any()
-        assert budget.used == 4 * 8 * 8
+        assert budget.used == 4 * 8 * 8 + pgs_mod._PALETTE_WORK_BYTES
         assert any("objet 0 non rendu" in warning for warning in image.warnings)
     assert calls == [] and budget.used == 0
 
@@ -339,7 +469,7 @@ def test_rendering_reserves_its_image_while_in_use_and_releases_it_after() -> No
     state = _huge_state(window=(0, 0, 64, 32))
     budget = DecodeBudget()
     with rendered(state, budget=budget) as image:
-        assert image.rgba[..., 3].all() and budget.used == 4 * 64 * 32
+        assert image.rgba[..., 3].all() and budget.used == 4 * 64 * 32 + pgs_mod._PALETTE_WORK_BYTES
     assert budget.used == 0
     with pytest.raises(RuntimeError), rendered(state, budget=budget):
         raise RuntimeError
@@ -433,6 +563,87 @@ def test_vectorized_rle_decoder_hands_long_zero_chains_to_the_token_reader(monke
     assert len(calls) == 1
 
 
+
+@pytest.mark.parametrize("data, width, height", [
+    (b"\x01\x01\x01" + b"\0\0" + b"\x01\x01\x01\x01\x01" + b"\0\0", 4, 2),  # ligne courte puis débordement
+    (b"\x01" * 5 + b"\0\0" + bytes([0, 0x40]), 4, 2),                  # erreur puis échappement tronqué
+    (b"\x01" * 4 + b"\0\0" + bytes([0, 0x40, 0]), 4, 1),               # répétition nulle après la dernière ligne
+    (b"\x01" * 4 + b"\0\0" + b"\x01" * 4 + b"\0\0", 4, 1),             # pixels au-delà de la hauteur
+    (b"\x01\x01" + b"\0\0", 4, 1),                                     # ligne incohérente
+    (b"\x01" * 4, 4, 1),                                                 # fin de ligne absente
+    (b"\x01" * 4 + b"\0\0", 4, 2),                                       # objet incomplet
+    (bytes([0, 0x80]), 4, 1),                                             # échappement tronqué seul
+    ((bytes([0, 0x44, 0]) + b"\0\0") * 50 + b"\x01\0" + bytes([0, 0x44, 0]) + b"\0\0", 1024, 51),  # chaîne coupée
+    ((b"\0" * 9 + b"\x01") * 40, 64, 8),                                 # nuls denses interrompus
+], ids=["debordement", "erreur-puis-tronque", "repetition-apres-fin", "hauteur", "incoherente", "sans-fin",
+        "incomplet", "tronque", "chaine-coupee", "nuls-denses"])
+def test_vectorized_rle_decoder_reports_the_first_error_like_the_token_reader(data, width, height) -> None:
+    assert _outcome(p7.decode_rle, data, width, height) == _outcome(p7._decode_rle_tokens, data, width, height)
+
+
+def test_rle_streams_on_both_sides_of_the_vector_limit_decode_alike(monkeypatch) -> None:
+    rows = (bytes([0, 0x80 | 3, 5]) + b"\x02" + b"\0\0") * 6
+    expected = _outcome(p7._decode_rle_tokens, rows, 4, 6)
+    calls = []
+    original = p7._decode_rle_tokens
+    monkeypatch.setattr(p7, "_decode_rle_tokens", lambda *args: calls.append(args) or original(*args))
+    for limit, token_calls in ((len(rows), 0), (len(rows) - 1, 1)):
+        calls.clear()
+        monkeypatch.setattr(p7, "_VECTOR_MAX_BYTES", limit)
+        assert _outcome(p7.decode_rle, rows, 4, 6) == expected and len(calls) == token_calls
+        assert p7.decode_rle_cost(len(rows), 4, 6) >= 24 + p7._TOKEN_WORK_BYTES
+
+
+@contextmanager
+def _traced():
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        base = tracemalloc.get_traced_memory()[0]
+        peak = [0]
+        yield peak
+        peak[0] = tracemalloc.get_traced_memory()[1] - base
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("data, width, height", [
+    ((b"\0" * 9 + b"\x01") * 20_000, 4096, 4096),           # nuls denses interrompus
+    (bytes([0, 0x40, 0]) * 60_000, 4096, 4096),               # échappements nuls en chaîne
+    (b"\x01" * 200_000, 4096, 4096),                          # littéraux
+    ((bytes([0, 0x44, 0]) + b"\0\0") * 4000, 1024, 4000),     # lignes transparentes
+], ids=["nuls-denses", "echappements-nuls", "litteraux", "lignes-transparentes"])
+def test_rle_decoding_stays_within_its_declared_cost(data, width, height) -> None:
+    with _traced() as peak:
+        try:
+            p7.decode_rle(data, width, height)
+        except p7.PgsDecodeError:
+            pass
+    assert peak[0] <= p7.decode_rle_cost(len(data), width, height)
+
+
+class _RecordingBudget(DecodeBudget):
+    """Budget qui retient la plus forte réservation simultanée."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.peak = 0
+
+    @contextmanager
+    def reserve(self, size: int):
+        with super().reserve(size):
+            self.peak = max(self.peak, self.used)
+            yield
+
+
+def test_rendering_and_signature_stay_within_their_reservations() -> None:
+    track = track_from_segments(_film(2, clears=False))
+    for state in track.states:
+        budget = _RecordingBudget()
+        with _traced() as peak:
+            assert state_signature(state, budget=budget) is not None
+        assert budget.used == 0 and peak[0] <= budget.peak + 16 * 1024
+
 # ── Fichiers .sup ───────────────────────────────────────────────────────────────────────────────────────────────
 def test_sup_without_final_clear_leaves_the_last_state_open_with_a_finite_observation_end(tmp_path) -> None:
     path = tmp_path / "piste.sup"
@@ -444,9 +655,17 @@ def test_sup_without_final_clear_leaves_the_last_state_open_with_a_finite_observ
                                                                            (4000, 9000, "top")]
     assert [(cue.cue_id, cue.image, cue.text) for cue in cues] == [(("pgs", 0), track.states[0].key, ""),
                                                                    (("pgs", 1), track.states[1].key, "")]
-    assert state_cues(track, end_ns=6 * S)[1].end_ms == 6000
-    assert state_cues(track, end_ns=3 * S)[1].end_ms == 9000  # fin de piste antérieure : début + 5 s
+    assert state_cues(track, observation_end_ms=6000)[1].end_ms == 6000
+    assert state_cues(track, observation_end_ms=3000)[1].end_ms == 9000  # fin antérieure : début + 5 s
     assert state_cues(track, origin_ns=S)[0].start_ms == 0
+    assert track.states[1].end_ns is None  # l'état reste ouvert pour la réécriture
+
+
+def test_observation_end_is_on_the_source_axis_with_a_non_zero_origin() -> None:
+    track = track_from_segments(stamped((604.0, show())))
+    cues = state_cues(track, origin_ns=600 * S, observation_end_ms=60_000)
+    assert [(cue.start_ms, cue.end_ms) for cue in cues] == [(4000, 60_000)]
+    assert state_cues(track, origin_ns=600 * S, observation_end_ms=3000)[0].end_ms == 9000
 
 
 def test_correlation_on_the_states_of_two_sup_tracks_finds_their_offset(tmp_path) -> None:
@@ -622,11 +841,24 @@ def _film(count: int, *, clears: bool) -> list[tuple[int, int | None, bytes]]:
     return stamped(*sets)
 
 
+def _blocks(segments: list[tuple[int, int | None, bytes]]) -> list[tuple[int, int | None, bytes]]:
+    """Un display set par bloc, comme un muxage courant."""
+    blocks: list[tuple[int, int | None, bytes]] = []
+    pending = b""
+    for time_ns, duration_ns, segment in segments:
+        pending += segment
+        if segment[0] == p7.END:
+            blocks.append((time_ns, duration_ns, pending))
+            pending = b""
+    return blocks
+
+
 def test_timing_of_two_thousand_display_sets_stays_under_one_second() -> None:
-    segments = _film(1000, clears=True)
+    blocks = _blocks(_film(1000, clears=True))
+    assert len(blocks) == 2000
     started = time.perf_counter()
-    track = track_from_segments(segments)
-    assert time.perf_counter() - started < 1.0  # budget du plan
+    track = track_from_blocks(blocks)
+    assert time.perf_counter() - started < 1.0  # budget du plan, flux de segments compris
     assert len(track.display_sets) == 2000 and len(track.states) == 1000 and track.warnings == ()
 
 

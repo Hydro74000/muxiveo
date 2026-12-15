@@ -2,21 +2,32 @@
 
 **Flux de segments** reconstitué d'un bloc à l'autre : un segment par bloc (mapping Matroska), un jeu d'affichage par
 bloc (usage courant) ou un segment à cheval sur deux blocs. **Jeu d'affichage** = PCS … END, daté par le bloc (ou
-l'en-tête « PG ») de son PCS ; à instant égal, ordre du fichier. **Machine d'époque** : début d'époque (objets,
-palettes et fenêtres remis à zéro), point d'acquisition, normal ; mise à jour de palette seule (composition
-conservée) ; versions d'objets et de palettes ; objets fragmentés (ODS premier / dernier) ; recadrage ; forcés.
+l'en-tête « PG ») de son PCS ; à instant égal, ordre du fichier ; jeu sans END jamais présenté (comme ``pgssubdec``).
 
-**État d'écran** : intervalle où l'image composée ne change pas. Début = jeu qui la compose ; fin = prochain jeu qui
-la change, bornée par une ``BlockDuration`` plus courte ; un jeu sans effet visible est rattaché à l'état en cours
-(sa durée repousse l'échéance) ; jeu sans END ignoré, comme par les décodeurs ; dernier état sans fin : ouvert (``end_ns`` ``None``, fin d'observation finie :
-:func:`state_cues`). Objet invalide (fragment incomplet, dimensions hors du plan ou de 4 096 × 4 096, longueur
-incohérente) ou ressource absente : état marqué incomplet, avertissement. Chaque état garde ses jeux d'origine et ses
-dépendances (jeux qui ont défini les objets, la palette, les fenêtres et la composition qu'il affiche).
+**Machine d'époque**, règles de ``pgssubdec`` : tout état de composition non normal (début d'époque, point
+d'acquisition, suite d'époque) purge objets et palettes, le début d'époque aussi les fenêtres ; la composition est
+toujours celle du PCS (drapeau de mise à jour de palette ignoré) ; palettes complétées entrée par entrée (provenance
+gardée), versions d'objets, objets fragmentés (ODS premier / suite / dernier, même version, longueur déclarée jamais
+dépassée), recadrage, forcés. PCS illisible (tronqué, plan hors bornes) : jeu ignoré, l'écran ne change pas.
 
-Aucun pixel n'est décodé à la lecture : :func:`rendered` compose l'image RGBA à la demande, chaque tampon réservé
-d'abord sous un :class:`~core.subtitles.budget.DecodeBudget`. Couleurs : Y'CbCr à plage limitée → RGB en BT.709 au-delà
-de 576 lignes de plan, BT.601 sinon (règle de ``pgssubdec``). Instants bruts en ns (bloc Matroska ou PTS 90 kHz) ;
-l'axe source s'obtient en retirant l'origine que FFmpeg retire de l'entrée (:func:`state_cues`).
+**État d'écran** : intervalle où l'image visible ne change pas. Clé = image présentée sans décodage : zone visible de
+chaque objet (fenêtre, recadrage, plan), empreinte de l'objet, forçage, palette réduite aux entrées que l'objet peut
+employer (octets de son RLE) et rendue nulle là où elle est transparente ; objet entièrement transparent écarté, écran
+sans rien de visible = pas d'état. Objet ou palette changés sous la même géométrie (RLE réencodé, pixels retirés par le
+recadrage, entrée changée dont l'octet n'est qu'une longueur du RLE) : empreinte des pixels visibles (indices décodés
+sous budget, une fois par état), identiques = même état ; décodage refusé : états distincts. Début = jeu qui compose
+l'image ; fin = prochain jeu qui la change, bornée par une ``BlockDuration`` plus courte ; un jeu sans effet visible est
+rattaché à l'état en cours (sa durée repousse l'échéance, ses dépendances s'ajoutent) ; dernier état sans fin : ouvert
+(``end_ns`` ``None``, fin d'observation finie : :func:`state_cues`). Objet invalide (fragment incomplet ou
+contradictoire, dimensions hors du plan courant ou de 4 096 × 4 096, longueur incohérente, recadrage hors de l'objet),
+ressource absente ou composition tronquée : état marqué incomplet, avertissement. Dépendances : jeux qui ont défini
+l'époque, la composition, chaque entrée de la palette, les fenêtres et les objets affichés.
+
+Aucun pixel n'est décodé à la lecture hors de la comparaison ci-dessus : :func:`rendered` compose l'image RGBA à la
+demande, chaque tampon réservé d'abord sous un :class:`~core.subtitles.budget.DecodeBudget`. Couleurs : Y'CbCr à plage
+limitée → RGB en BT.709 au-delà de 576 lignes de plan, BT.601 sinon (règle de ``pgssubdec``). Instants bruts en ns
+(bloc Matroska ou PTS 90 kHz) ; l'axe source s'obtient en retirant l'origine que FFmpeg retire de l'entrée
+(:func:`state_cues`).
 """
 from __future__ import annotations
 
@@ -29,8 +40,7 @@ from pathlib import Path
 
 import numpy as np
 
-from core.bluray_p7.pgs import (ACQUISITION_POINT, END, EPOCH_START, ODS, PCS, PDS, WDS, PgsDecodeError, decode_rle,
-                                decode_rle_cost)
+from core.bluray_p7.pgs import END, EPOCH_START, ODS, PCS, PDS, WDS, PgsDecodeError, decode_rle, decode_rle_cost
 
 from .budget import BudgetExceeded, DecodeBudget
 from .cues import LAST_CUE_DEFAULT_MS, SubtitleCue, SubtitleSyncError, to_source_axis
@@ -41,6 +51,8 @@ MAX_DIMENSION = 4096
 PGS_CODEC_ID = "S_HDMV/PGS"
 _KNOWN_SEGMENTS = (PCS, WDS, PDS, ODS, END)
 _SUP_HEADER = b"PG"
+#: Mémoire de travail de la conversion de palette (tableaux de 256 entrées), réservée avec l'image.
+_PALETTE_WORK_BYTES = 64 * 1024
 
 INCOMPLETE_STATE_WARNING = "PGS : image incomplète à {time} (objet invalide ou ressource absente)."
 
@@ -61,18 +73,14 @@ class PgsDisplaySet:
 
     @property
     def composition_state(self) -> int:
+        """Octet d'état de composition du PCS (0x80 début d'époque, 0x40 point d'acquisition, 0 normal)."""
         pcs = self.segments[0]
         return pcs[10] if len(pcs) > 10 else 0
-
-    @property
-    def palette_update(self) -> bool:
-        pcs = self.segments[0]
-        return len(pcs) > 11 and bool(pcs[11] & 0x80)
 
 
 @dataclass(frozen=True)
 class PgsObject:
-    """Objet complet (fragments réunis) : RLE non décodé, empreinte, jeu qui l'a terminé."""
+    """Objet complet (fragments réunis) : RLE non décodé, empreinte, jeu qui l'a terminé, index de palette possibles."""
 
     object_id: int
     version: int
@@ -81,6 +89,8 @@ class PgsObject:
     rle: bytes
     key: bytes
     set_index: int
+    #: 256 octets 0 / 1 : valeurs présentes dans le RLE, sur-ensemble des index de palette employés par l'objet.
+    colors: bytes = field(repr=False, default=b"\x01" * 256)
 
 
 @dataclass(frozen=True)
@@ -103,25 +113,29 @@ class PgsScreenState:
     end_ns: int | None
     plane: tuple[int, int]
     placements: tuple[PgsPlacement, ...]
-    #: Objet de chaque placement (``None`` : absent ou invalide).
+    #: Objet de chaque placement (``None`` : absent, invalide ou inutilisable dans ce plan ou ce recadrage).
     objects: tuple[PgsObject | None, ...]
+    #: Placement qui peut montrer quelque chose (objet utilisable, zone visible, entrée employée non transparente).
+    visible: tuple[bool, ...]
     #: 256 entrées (Y, Cr, Cb, alpha), entrées non définies à zéro ; ``None`` : palette absente.
     palette: bytes | None
     display_sets: tuple[int, ...]
     dependencies: tuple[int, ...]
     complete: bool
-    #: Clé de l'image (entrées visibles), identique pour deux états qui affichent la même chose.
+    #: Clé de l'image présentée, identique pour deux états qui affichent la même chose.
     key: str
 
     @property
     def forced(self) -> bool:
-        return bool(self.placements) and all(placement.forced for placement in self.placements)
+        shown = [placement for placement, visible in zip(self.placements, self.visible) if visible]
+        return bool(shown) and all(placement.forced for placement in shown)
 
     def bounds(self) -> tuple[int, int, int, int] | None:
-        """Boîte (gauche, haut, droite, bas) des zones visibles possibles, sans décoder : objet (recadré) ∩ fenêtre
-        ∩ plan."""
+        """Boîte (gauche, haut, droite, bas) des placements visibles, sans décoder : objet (recadré) ∩ fenêtre ∩
+        plan."""
         boxes = [box for box in (_visible_box(self.plane, placement, found)
-                                 for placement, found in zip(self.placements, self.objects)) if box is not None]
+                                 for placement, found, visible in zip(self.placements, self.objects, self.visible)
+                                 if visible) if box is not None]
         if not boxes:
             return None
         return (min(box[0] for box in boxes), min(box[1] for box in boxes),
@@ -225,47 +239,64 @@ def _group(segments: Iterable[tuple[int, int | None, bytes]], warnings: list[str
 
 
 # ── Machine d'époque ────────────────────────────────────────────────────────────────────────────────────────────
+_Composition = tuple[int, int, bool, int, int, tuple[int, int, int, int] | None]
+
+
+@dataclass
+class _Fragment:
+    version: int
+    size: int  # octets de RLE annoncés (longueur déclarée − 4)
+    width: int
+    height: int
+    rle: bytearray
+
+
 @dataclass
 class _Epoch:
     objects: dict[int, PgsObject | None] = field(default_factory=dict)  # None : objet invalide
-    palettes: dict[int, tuple[bytes, int]] = field(default_factory=dict)  # entrées, jeu de définition
+    #: Table (Y, Cr, Cb, alpha) × 256 et jeu qui a défini chaque entrée (−1 : non définie).
+    palettes: dict[int, tuple[bytes, np.ndarray]] = field(default_factory=dict)
     windows: dict[int, tuple[tuple[int, int, int, int], int]] = field(default_factory=dict)
-    fragments: dict[int, tuple[int, int, int, int, bytearray]] = field(default_factory=dict)
-    composition: tuple[tuple[int, int, bool, int, int, tuple[int, int, int, int] | None], ...] = ()
-    composition_set: int = 0
+    fragments: dict[int, _Fragment] = field(default_factory=dict)
+    composition: tuple[_Composition, ...] = ()
+    composition_set: int = -1
+    partial: bool = False  # composition tronquée
     palette_id: int = 0
     plane: tuple[int, int] = (0, 0)
-    start_set: int = 0
+    start_set: int = -1
 
 
 def _u16(data: bytes, offset: int) -> int:
     return int.from_bytes(data[offset:offset + 2], "big")
 
 
-def _apply(epoch: _Epoch, display_set: PgsDisplaySet, warnings: list[str]) -> None:
-    """Jeu d'affichage appliqué à l'état d'époque ; structure invalide : avertissement, ressource écartée."""
+def _apply(epoch: _Epoch, display_set: PgsDisplaySet, warnings: list[str]) -> bool:
+    """Jeu d'affichage appliqué à l'état d'époque ; ``False`` : PCS illisible, jeu ignoré (rien n'a changé)."""
     index = display_set.index
     pcs = display_set.segments[0][3:]
     if len(pcs) < 11:
-        warnings.append(f"PGS : PCS tronqué (jeu {index}) ignoré.")
-        return
+        warnings.append(f"PGS : PCS tronqué (jeu {index}), jeu ignoré.")
+        return False
     width, height = _u16(pcs, 0), _u16(pcs, 2)
-    state, palette_update, palette_id, count = pcs[7], bool(pcs[8] & 0x80), pcs[9], pcs[10]
     if not (0 < width <= MAX_DIMENSION and 0 < height <= MAX_DIMENSION):
-        warnings.append(f"PGS : plan graphique hors bornes ({width} × {height}, jeu {index}) ignoré.")
-        return
+        warnings.append(f"PGS : plan graphique hors bornes ({width} × {height}, jeu {index}), jeu ignoré.")
+        return False
+    state, palette_id, count = display_set.composition_state, pcs[9], pcs[10]
     if state & EPOCH_START:
+        epoch.windows.clear()
+        epoch.start_set = index
+    if state:  # tout état non normal : objets et palettes repris de zéro (pgssubdec)
         epoch.objects.clear()
         epoch.palettes.clear()
-        epoch.windows.clear()
         epoch.fragments.clear()
-        epoch.start_set = index
     epoch.plane = (width, height)
-    composition: list[tuple[int, int, bool, int, int, tuple[int, int, int, int] | None]] = []
+    composition: list[_Composition] = []
+    partial = False
     position = 11
     for _ in range(count):
         if position + 8 > len(pcs):
             warnings.append(f"PGS : objet de composition tronqué (jeu {index}).")
+            partial = True
             break
         object_id, window_id, flags = _u16(pcs, position), pcs[position + 2], pcs[position + 3]
         x, y = _u16(pcs, position + 4), _u16(pcs, position + 6)
@@ -274,6 +305,7 @@ def _apply(epoch: _Epoch, display_set: PgsDisplaySet, warnings: list[str]) -> No
         if flags & 0x80:
             if position + 8 > len(pcs):
                 warnings.append(f"PGS : recadrage d'objet tronqué (jeu {index}).")
+                partial = True
                 break
             crop = (_u16(pcs, position), _u16(pcs, position + 2), _u16(pcs, position + 4), _u16(pcs, position + 6))
             position += 8
@@ -290,10 +322,11 @@ def _apply(epoch: _Epoch, display_set: PgsDisplaySet, warnings: list[str]) -> No
         epoch.fragments.pop(object_id)
         epoch.objects[object_id] = None
         warnings.append(f"PGS : objet {object_id} fragmenté non terminé (jeu {index}).")
-    if not palette_update:
-        epoch.composition = tuple(composition)
-        epoch.composition_set = index
+    epoch.composition = tuple(composition)
+    epoch.composition_set = index
+    epoch.partial = partial
     epoch.palette_id = palette_id
+    return True
 
 
 def _windows(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None:
@@ -312,10 +345,19 @@ def _palette(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> Non
         return
     previous = epoch.palettes.get(data[0])
     table = bytearray(previous[0] if previous is not None else bytes(1024))
+    sources = previous[1].copy() if previous is not None else np.full(256, -1, dtype=np.int32)
     for offset in range(2, len(data), 5):
         entry = data[offset]
         table[4 * entry:4 * entry + 4] = data[offset + 1:offset + 5]
-    epoch.palettes[data[0]] = (bytes(table), index)
+        sources[entry] = index
+    epoch.palettes[data[0]] = (bytes(table), sources)
+
+
+def _invalid(epoch: _Epoch, object_id: int, warnings: list[str], message: str) -> None:
+    """Objet écarté : assemblage en cours purgé, objet invalide, avertissement."""
+    epoch.fragments.pop(object_id, None)
+    epoch.objects[object_id] = None
+    warnings.append(message)
 
 
 def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None:
@@ -324,124 +366,260 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
         return
     object_id, version, sequence = _u16(data, 0), data[2], data[3]
     if sequence & 0x80:
+        if object_id in epoch.fragments:
+            warnings.append(f"PGS : objet {object_id} recommencé avant sa fin (jeu {index}), assemblage abandonné.")
+            epoch.fragments.pop(object_id)
         if len(data) < 11:
-            warnings.append(f"PGS : ODS tronqué (jeu {index}).")
-            epoch.objects[object_id] = None
+            _invalid(epoch, object_id, warnings, f"PGS : ODS tronqué (jeu {index}).")
             return
         length = int.from_bytes(data[4:7], "big")
         width, height = _u16(data, 7), _u16(data, 9)
         plane_w, plane_h = epoch.plane
         if not (0 < width <= min(MAX_DIMENSION, plane_w) and 0 < height <= min(MAX_DIMENSION, plane_h)):
-            warnings.append(f"PGS : objet {object_id} de {width} × {height} hors du plan (jeu {index}).")
-            epoch.fragments.pop(object_id, None)
-            epoch.objects[object_id] = None
+            _invalid(epoch, object_id, warnings,
+                     f"PGS : objet {object_id} de {width} × {height} hors du plan (jeu {index}).")
             return
-        epoch.fragments[object_id] = (version, length, width, height, bytearray(data[11:]))
+        if length < 4 or len(data) - 11 > length - 4:
+            _invalid(epoch, object_id, warnings, f"PGS : longueur de l'objet {object_id} incohérente (jeu {index}).")
+            return
+        epoch.fragments[object_id] = _Fragment(version, length - 4, width, height, bytearray(data[11:]))
     else:
         fragment = epoch.fragments.get(object_id)
         if fragment is None:
-            warnings.append(f"PGS : suite de l'objet {object_id} sans début (jeu {index}).")
-            epoch.objects[object_id] = None
+            _invalid(epoch, object_id, warnings, f"PGS : suite de l'objet {object_id} sans début (jeu {index}).")
             return
-        fragment[4].extend(data[4:])
+        if version != fragment.version:
+            _invalid(epoch, object_id, warnings,
+                     f"PGS : suite de l'objet {object_id} d'une autre version (jeu {index}).")
+            return
+        if len(fragment.rle) + len(data) - 4 > fragment.size:
+            _invalid(epoch, object_id, warnings, f"PGS : longueur de l'objet {object_id} incohérente (jeu {index}).")
+            return
+        fragment.rle.extend(data[4:])
     if sequence & 0x40 and object_id in epoch.fragments:
-        version, length, width, height, rle = epoch.fragments.pop(object_id)
-        if len(rle) != length - 4:
-            warnings.append(f"PGS : longueur de l'objet {object_id} incohérente (jeu {index}).")
-            epoch.objects[object_id] = None
+        fragment = epoch.fragments.pop(object_id)
+        if len(fragment.rle) != fragment.size:
+            _invalid(epoch, object_id, warnings, f"PGS : longueur de l'objet {object_id} incohérente (jeu {index}).")
             return
-        payload = bytes(rle)
+        payload = bytes(fragment.rle)
+        width, height = fragment.width, fragment.height
         key = hashlib.blake2b(width.to_bytes(2, "big") + height.to_bytes(2, "big") + payload, digest_size=16).digest()
-        epoch.objects[object_id] = PgsObject(object_id, version, width, height, payload, key, index)
+        colors = (np.bincount(np.frombuffer(payload, dtype=np.uint8), minlength=256) > 0).tobytes()
+        epoch.objects[object_id] = PgsObject(object_id, fragment.version, width, height, payload, key, index, colors)
 
 
-def _snapshot(epoch: _Epoch) -> tuple[tuple[PgsPlacement, ...], tuple[PgsObject | None, ...], bytes | None,
-                                      tuple[int, ...], bool, str]:
-    """Image composée de l'époque : placements, objets, palette, dépendances, complétude, clé."""
-    placements: list[PgsPlacement] = []
-    objects: list[PgsObject | None] = []
-    dependencies = {epoch.composition_set, epoch.start_set}
-    complete = True
+@dataclass
+class _Snapshot:
+    placements: tuple[PgsPlacement, ...]
+    objects: tuple[PgsObject | None, ...]
+    visible: tuple[bool, ...]
+    palette: bytes | None
+    dependencies: frozenset[int]
+    complete: bool
+    key: str
+    #: Géométrie de l'image : plan, zone visible de chaque placement montré, décalage dans sa source, forçage.
+    geometry: bytes
+
+
+def _usable(plane: tuple[int, int], found: PgsObject | None,
+            crop: tuple[int, int, int, int] | None) -> PgsObject | None:
+    """Objet affichable dans ce plan avec ce recadrage, sinon ``None``."""
+    if found is None or found.width > plane[0] or found.height > plane[1]:
+        return None
+    if crop is not None and (crop[2] == 0 or crop[3] == 0 or crop[0] + crop[2] > found.width
+                             or crop[1] + crop[3] > found.height):
+        return None
+    return found
+
+
+def _snapshot(epoch: _Epoch) -> _Snapshot:
+    """Image composée de l'époque : placements, objets utilisables, visibilité, palette, dépendances, clé."""
+    plane = epoch.plane
+    dependencies = {index for index in (epoch.start_set, epoch.composition_set) if index >= 0}
+    complete = not epoch.partial
     palette_entry = epoch.palettes.get(epoch.palette_id)
     palette = palette_entry[0] if palette_entry is not None else None
+    table = np.frombuffer(palette, dtype=np.uint8).reshape(256, 4) if palette is not None else None
     if palette_entry is not None:
-        dependencies.add(palette_entry[1])
+        sources = palette_entry[1]
+        dependencies.update(int(value) for value in np.unique(sources[sources >= 0]))
     elif epoch.composition:
         complete = False
-    digest = hashlib.blake2b(digest_size=16)
-    digest.update(epoch.plane[0].to_bytes(2, "big") + epoch.plane[1].to_bytes(2, "big") + (palette or b"-"))
+    used = np.zeros(256, dtype=bool)
+    placements: list[PgsPlacement] = []
+    objects: list[PgsObject | None] = []
+    visible: list[bool] = []
+    parts: list[bytes] = []
+    shapes: list[bytes] = []
     for object_id, window_id, forced, x, y, crop in epoch.composition:
         window_entry = epoch.windows.get(window_id)
         found = epoch.objects.get(object_id)
         if window_entry is not None:
             dependencies.add(window_entry[1])
+        else:
+            complete = False
         if found is not None:
             dependencies.add(found.set_index)
-        if found is None or window_entry is None or (
-                crop is not None and (crop[0] + crop[2] > found.width or crop[1] + crop[3] > found.height)):
+        usable = _usable(plane, found, crop)
+        placement = PgsPlacement(object_id, window_entry[0] if window_entry is not None else None, forced, x, y, crop)
+        box = _visible_box(plane, placement, usable)
+        shows = False
+        if usable is None or table is None:
             complete = False
-        window = window_entry[0] if window_entry is not None else None
-        placements.append(PgsPlacement(object_id, window, forced, x, y, crop))
-        objects.append(found)
-        digest.update((found.key if found is not None else b"?" * 16) + bytes([forced, crop is not None]))
-        for value in (x, y, *(window or (0, 0, 0, 0)), *(crop or (0, 0, 0, 0))):
-            digest.update(value.to_bytes(2, "big"))
-    return (tuple(placements), tuple(objects), palette, tuple(sorted(dependencies)), complete,
-            digest.hexdigest() if epoch.composition else "")
+            parts.append(b"?" + object_id.to_bytes(2, "big") + x.to_bytes(2, "big") + y.to_bytes(2, "big")
+                         + bytes([forced]) + (usable.key if usable is not None else b""))
+        elif box is not None:
+            employed = np.frombuffer(usable.colors, dtype=bool)
+            shows = bool((table[employed, 3] > 0).any())
+            if shows:
+                used |= employed
+                source_x = box[0] - x + (crop[0] if crop else 0)
+                source_y = box[1] - y + (crop[1] if crop else 0)
+                shape = b"".join(value.to_bytes(2, "big") for value in (*box, source_x, source_y)) + bytes([forced])
+                shapes.append(shape)
+                parts.append(usable.key + shape)
+        placements.append(placement)
+        objects.append(usable)
+        visible.append(shows)
+    geometry = b""
+    key = ""
+    if parts:
+        reduced = b"-"
+        if table is not None:
+            kept = table.copy()
+            kept[~used | (kept[:, 3] == 0)] = 0
+            reduced = kept.tobytes()
+        geometry = plane[0].to_bytes(2, "big") + plane[1].to_bytes(2, "big") + b"".join(shapes)
+        key = hashlib.blake2b(geometry + reduced + b"".join(parts), digest_size=16).hexdigest()
+    return _Snapshot(tuple(placements), tuple(objects), tuple(visible), palette, frozenset(dependencies), complete,
+                     key, geometry)
 
 
-def screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str] | None = None) -> list[PgsScreenState]:
-    """États d'écran d'une suite de jeux (triés par instant, ordre du fichier à instant égal)."""
+def _state(snapshot: _Snapshot, plane: tuple[int, int], start_ns: int, end_ns: int | None,
+           display_sets: tuple[int, ...], dependencies: Iterable[int]) -> PgsScreenState:
+    return PgsScreenState(start_ns, end_ns, plane, snapshot.placements, snapshot.objects, snapshot.visible,
+                          snapshot.palette, display_sets, tuple(sorted(dependencies)), snapshot.complete,
+                          snapshot.key)
+
+
+def _visible_digest(snapshot: _Snapshot, plane: tuple[int, int], budget: DecodeBudget) -> bytes | None:
+    """Empreinte des pixels montrés, placement par placement : couleur (Y, Cr, Cb, alpha) de chaque pixel visible,
+    transparentes nulles, codée par son rang parmi les couleurs distinctes de la palette (liste comprise). À géométrie
+    égale, empreintes égales = même image (pixels transparents sans effet sur la composition). Objet non décodable
+    sous ``budget`` : ``None`` (images réputées différentes)."""
+    if snapshot.palette is None:
+        return None
+    entries = np.frombuffer(snapshot.palette, dtype=np.uint8).reshape(256, 4).copy()
+    entries[entries[:, 3] == 0] = 0
+    distinct, rank = np.unique(entries.view(np.uint32).ravel(), return_inverse=True)
+    classes = rank.astype(np.uint8)  # au plus 256 couleurs distinctes
+    digest = hashlib.blake2b(snapshot.geometry + distinct.tobytes(), digest_size=16)
+    for placement, found, shows in zip(snapshot.placements, snapshot.objects, snapshot.visible):
+        visible = _visible_box(plane, placement, found)
+        if not shows or visible is None or found is None:
+            continue
+        area = (visible[2] - visible[0]) * (visible[3] - visible[1])
+        try:
+            with budget.reserve(decode_rle_cost(len(found.rle), found.width, found.height) + area):
+                indices = decode_rle(found.rle, found.width, found.height)
+                source_x = visible[0] - placement.x + (placement.crop[0] if placement.crop else 0)
+                source_y = visible[1] - placement.y + (placement.crop[1] if placement.crop else 0)
+                part = indices[source_y:source_y + visible[3] - visible[1],
+                               source_x:source_x + visible[2] - visible[0]]
+                digest.update(classes[part].tobytes())
+                del indices, part
+        except (BudgetExceeded, PgsDecodeError):
+            return None
+    return digest.digest()
+
+
+@dataclass
+class _OpenState:
+    snapshot: _Snapshot
+    plane: tuple[int, int]
+    start_ns: int
+    display_sets: tuple[int, ...]
+    dependencies: set[int]
+    aliases: set[str]
+    #: Empreinte visible (:func:`_visible_digest`), calculée au plus une fois, à la première comparaison.
+    digest: bytes | None = None
+    digested: bool = False
+
+
+def screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str] | None = None, *,
+                  budget: DecodeBudget | None = None) -> list[PgsScreenState]:
+    """États d'écran d'une suite de jeux (triés par instant, ordre du fichier à instant égal) ; ``budget`` : décodages
+    de comparaison quand objets ou palette changent sous la même géométrie (une fois par état)."""
     warnings = warnings if warnings is not None else []
+    budget = budget or DecodeBudget()
     epoch = _Epoch()
     states: list[PgsScreenState] = []
-    current: dict | None = None
+    current: _OpenState | None = None
     pending_end: int | None = None
 
     def close(end_ns: int | None) -> None:
         nonlocal current
         if current is not None:
-            states.append(PgsScreenState(end_ns=end_ns, **current))
+            states.append(_state(current.snapshot, current.plane, current.start_ns, end_ns, current.display_sets,
+                                 current.dependencies))
             current = None
+
+    def unchanged(snapshot: _Snapshot) -> tuple[bool, bytes | None]:
+        """Même image que l'état ouvert ; empreinte de ``snapshot`` si elle a été calculée."""
+        if current is None or not snapshot.key:
+            return False, None
+        if snapshot.key in current.aliases:
+            return True, None
+        previous = current.snapshot
+        if not (previous.complete and snapshot.complete and previous.geometry == snapshot.geometry):
+            return False, None
+        if not current.digested:
+            current.digest, current.digested = _visible_digest(previous, current.plane, budget), True
+        if current.digest is None:
+            return False, None
+        digest = _visible_digest(snapshot, epoch.plane, budget)
+        return digest == current.digest, digest
 
     for display_set in sorted(display_sets, key=lambda item: (item.time_ns, item.index)):
         time_ns = display_set.time_ns
         if current is not None and pending_end is not None and pending_end <= time_ns:
             close(pending_end)
             pending_end = None
-        if not display_set.complete:  # jeu sans END : jamais présenté par un décodeur (avertissement à la lecture)
-            continue
-        _apply(epoch, display_set, warnings)
-        placements, objects, palette, dependencies, complete, key = _snapshot(epoch)
-        if current is not None and key == current["key"]:
-            current["display_sets"] = (*current["display_sets"], display_set.index)
+        if not display_set.complete or not _apply(epoch, display_set, warnings):
+            continue  # jeu jamais présenté ou PCS illisible : l'écran ne change pas
+        snapshot = _snapshot(epoch)
+        same, digest = unchanged(snapshot)
+        if same and current is not None:
+            current.display_sets = (*current.display_sets, display_set.index)
+            current.dependencies |= snapshot.dependencies
+            current.aliases.add(snapshot.key)
             if display_set.duration_ns is not None:
                 pending_end = time_ns + display_set.duration_ns
             continue
         close(time_ns)
         pending_end = None
-        if key:
-            if not complete:
+        if snapshot.key:
+            if not snapshot.complete:
                 warnings.append(INCOMPLETE_STATE_WARNING.format(time=f"{time_ns / 1e9:.3f} s"))
-            current = {"start_ns": time_ns, "plane": epoch.plane, "placements": placements, "objects": objects,
-                       "palette": palette, "display_sets": (display_set.index,), "dependencies": dependencies,
-                       "complete": complete, "key": key}
+            current = _OpenState(snapshot, epoch.plane, time_ns, (display_set.index,), set(snapshot.dependencies),
+                                 {snapshot.key}, digest, digest is not None)
             if display_set.duration_ns is not None:
                 pending_end = time_ns + display_set.duration_ns
     close(pending_end)
     return states
 
 
-def track_from_segments(segments: Iterable[tuple[int, int | None, bytes]],
-                        warnings: list[str] | None = None) -> PgsTrack:
+def track_from_segments(segments: Iterable[tuple[int, int | None, bytes]], warnings: list[str] | None = None, *,
+                        budget: DecodeBudget | None = None) -> PgsTrack:
     """Piste PGS depuis des segments datés (instant ns, durée ns, segment)."""
     warnings = warnings if warnings is not None else []
     sets = _group(segments, warnings)
-    states = screen_states(sets, warnings)
+    states = screen_states(sets, warnings, budget=budget)
     return PgsTrack(tuple(sets), tuple(states), tuple(warnings))
 
 
-def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]]) -> PgsTrack:
+def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], *,
+                      budget: DecodeBudget | None = None) -> PgsTrack:
     """Piste PGS depuis des blocs Matroska décodés (instant ns, ``BlockDuration`` ns, charge)."""
     stream = _SegmentStream()
 
@@ -451,7 +629,7 @@ def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]]) -> PgsTra
         stream.close()
 
     warnings: list[str] = []
-    track = track_from_segments(segments(), warnings)
+    track = track_from_segments(segments(), warnings, budget=budget)
     return PgsTrack(track.display_sets, track.states, (*stream.warnings, *track.warnings))
 
 
@@ -472,7 +650,8 @@ def sup_segments(data: bytes) -> Iterator[tuple[int, int | None, bytes]]:
         offset = end
 
 
-def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event | None = None) -> PgsTrack:
+def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event | None = None,
+             budget: DecodeBudget | None = None) -> PgsTrack:
     """Piste PGS d'un fichier ``.sup`` ou d'un Matroska (piste au rang ``stream_index`` du TrackEntry, blocs décodés
     de leurs ContentEncodings ; encodage non pris en charge : refus explicite)."""
     path = Path(path)
@@ -481,8 +660,7 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
             data = path.read_bytes()
         except OSError as exc:
             raise PgsReadError(f"Lecture de {path.name} impossible ({exc}).") from exc
-        warnings: list[str] = []
-        return track_from_segments(sup_segments(data), warnings)
+        return track_from_segments(sup_segments(data), budget=budget)
     from core.matroska.content_encoding import ContentEncodingError, track_encodings
     from core.matroska.reader import MatroskaReader
 
@@ -516,34 +694,42 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
             yield time_ns, duration_ns, payload
 
     try:
-        return track_from_blocks(blocks())
+        return track_from_blocks(blocks(), budget=budget)
     except (OSError, ValueError) as exc:
         raise PgsReadError(f"Blocs PGS illisibles ({exc}).") from exc
 
 
 def state_cues(track: PgsTrack, *, origin_ns: int = 0, track_key: str = "",
-               end_ns: int | None = None) -> list[SubtitleCue]:
+               observation_end_ms: float | None = None) -> list[SubtitleCue]:
     """États d'écran → répliques sur l'axe source (ms), texte vide, ``image`` = clé de l'état. Fin d'observation
-    finie d'un état ouvert : ``end_ns`` (durée de la piste ou du média) s'il le suit, sinon début + 5 s."""
+    finie d'un état ouvert : ``observation_end_ms`` (durée de la piste ou du média, sur l'axe source) si elle suit son
+    début, sinon début + 5 s ; l'état lui-même reste ouvert."""
     cues: list[SubtitleCue] = []
     for rank, state in enumerate(track.states):
-        stop = state.end_ns
-        if stop is None:
-            stop = end_ns if end_ns is not None and end_ns > state.start_ns else \
-                state.start_ns + round(LAST_CUE_DEFAULT_MS * 1_000_000)
-        cues.append(SubtitleCue(to_source_axis(state.start_ns, origin_ns), to_source_axis(stop, origin_ns),
-                                cue_id=(track_key, rank), position=state.position, forced=state.forced,
-                                image=state.key))
+        start_ms = to_source_axis(state.start_ns, origin_ns)
+        if state.end_ns is not None:
+            stop_ms = to_source_axis(state.end_ns, origin_ns)
+        elif observation_end_ms is not None and observation_end_ms > start_ms:
+            stop_ms = observation_end_ms
+        else:
+            stop_ms = start_ms + LAST_CUE_DEFAULT_MS
+        cues.append(SubtitleCue(start_ms, stop_ms, cue_id=(track_key, rank), position=state.position,
+                                forced=state.forced, image=state.key))
     return cues
 
 
 # ── Rendu ───────────────────────────────────────────────────────────────────────────────────────────────────────
 def _visible_box(plane: tuple[int, int], placement: PgsPlacement,
                  found: PgsObject | None) -> tuple[int, int, int, int] | None:
-    if found is None or placement.window is None:
+    """Zone visible d'un placement dans le plan : objet (recadré) ∩ fenêtre (plan entier sans fenêtre) ∩ plan ;
+    ``None`` si vide, objet absent ou recadrage hors de l'objet."""
+    if found is None:
         return None
-    width, height = (placement.crop[2], placement.crop[3]) if placement.crop else (found.width, found.height)
-    wx, wy, ww, wh = placement.window
+    crop = placement.crop
+    if crop is not None and (crop[0] + crop[2] > found.width or crop[1] + crop[3] > found.height):
+        return None
+    width, height = (crop[2], crop[3]) if crop else (found.width, found.height)
+    wx, wy, ww, wh = placement.window if placement.window is not None else (0, 0, plane[0], plane[1])
     left, top = max(placement.x, wx, 0), max(placement.y, wy, 0)
     right = min(placement.x + width, wx + ww, plane[0])
     bottom = min(placement.y + height, wy + wh, plane[1])
@@ -574,10 +760,10 @@ def palette_rgba(entries: bytes, plane_height: int) -> np.ndarray:
 
 @contextmanager
 def rendered(state: PgsScreenState, *, budget: DecodeBudget | None = None) -> Iterator[RenderedState]:
-    """Image RGBA de la zone visible de l'état, réservée sur ``budget`` avant son allocation et tant que le bloc
-    ``with`` l'utilise ; temporaires de chaque objet (indices, mémoire de travail du décodage, couleurs) réservés puis
-    rendus après placement. Objet refusé (budget, RLE invalide) : écarté avec avertissement ; image refusée : ``rgba``
-    ``None``."""
+    """Image RGBA de la zone visible de l'état, réservée sur ``budget`` avant son allocation (avec la conversion de
+    palette) et tant que le bloc ``with`` l'utilise ; temporaires de chaque objet (indices, mémoire de travail du
+    décodage, couleurs, masque) réservés puis rendus après placement ; pixels transparents d'un objet sans effet sur
+    les autres. Objet refusé (budget, RLE invalide) : écarté avec avertissement ; image refusée : ``rgba`` ``None``."""
     budget = budget or DecodeBudget()
     box = state.bounds()
     if box is None or state.palette is None:
@@ -586,28 +772,32 @@ def rendered(state: PgsScreenState, *, budget: DecodeBudget | None = None) -> It
     left, top, right, bottom = box
     with ExitStack() as held:
         try:
-            held.enter_context(budget.reserve(4 * (right - left) * (bottom - top)))
+            held.enter_context(budget.reserve(4 * (right - left) * (bottom - top) + _PALETTE_WORK_BYTES))
         except BudgetExceeded as exc:
             yield RenderedState(left, top, None, (f"PGS : image non rendue ({exc}).",))
             return
         region = np.zeros((bottom - top, right - left), dtype=np.uint32)  # pixel RGBA sur 32 bits
-        colors = palette_rgba(state.palette, state.plane[1]).view(np.uint32).ravel()
+        table = palette_rgba(state.palette, state.plane[1])
+        alpha = table[:, 3] != 0
+        colors = table.view(np.uint32).ravel()
+        del table
         warnings: list[str] = []
-        for placement, found in zip(state.placements, state.objects):
+        for placement, found, shows in zip(state.placements, state.objects, state.visible):
             visible = _visible_box(state.plane, placement, found)
-            if visible is None or found is None:
+            if not shows or visible is None or found is None:
                 continue
+            area = (visible[2] - visible[0]) * (visible[3] - visible[1])
             try:
-                with budget.reserve(decode_rle_cost(len(found.rle), found.width, found.height)
-                                    + 4 * (visible[2] - visible[0]) * (visible[3] - visible[1])):
+                with budget.reserve(decode_rle_cost(len(found.rle), found.width, found.height) + 5 * area):
                     indices = decode_rle(found.rle, found.width, found.height)
                     if placement.crop is not None:
                         cx, cy, cw, ch = placement.crop
                         indices = indices[cy:cy + ch, cx:cx + cw]
                     part = indices[visible[1] - placement.y:visible[3] - placement.y,
                                    visible[0] - placement.x:visible[2] - placement.x]
-                    region[visible[1] - top:visible[3] - top, visible[0] - left:visible[2] - left] = colors[part]
-                    del indices, part
+                    target = region[visible[1] - top:visible[3] - top, visible[0] - left:visible[2] - left]
+                    np.copyto(target, colors[part], where=alpha[part])
+                    del indices, part, target
             except (BudgetExceeded, PgsDecodeError) as exc:
                 warnings.append(f"PGS : objet {found.object_id} non rendu ({exc}).")
         yield RenderedState(left, top, region.view(np.uint8).reshape(bottom - top, right - left, 4),
@@ -623,14 +813,8 @@ def state_signature(state: PgsScreenState, *, budget: DecodeBudget | None = None
         return image_signature(image.rgba, image.x, image.y, state.plane, budget=budget)
 
 
-def starts_refresh(display_set: PgsDisplaySet) -> bool:
-    """Jeu décodable seul en principe (début d'époque ou point d'acquisition)."""
-    return bool(display_set.composition_state & (EPOCH_START | ACQUISITION_POINT))
-
-
 __all__ = [
     "INCOMPLETE_STATE_WARNING", "MAX_DIMENSION", "PGS_CODEC_ID", "PgsDisplaySet", "PgsObject", "PgsPlacement",
     "PgsReadError", "PgsScreenState", "PgsTrack", "RenderedState", "palette_rgba", "read_pgs", "rendered",
-    "screen_states", "starts_refresh", "state_cues", "state_signature", "sup_segments", "track_from_blocks",
-    "track_from_segments",
+    "screen_states", "state_cues", "state_signature", "sup_segments", "track_from_blocks", "track_from_segments",
 ]
