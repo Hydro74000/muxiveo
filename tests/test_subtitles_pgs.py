@@ -586,11 +586,82 @@ def test_the_key_does_not_depend_on_how_disjoint_placements_split_the_image() ->
         one, two = apart.states
         with rendered(one) as left, rendered(two) as right:
             assert (left.x, left.y) == (right.x, right.y) and np.array_equal(left.rgba, right.rgba)
-        assert one.key == two.key and state_signature(one) == state_signature(two)
+        first_signature, second_signature = state_signature(one), state_signature(two)
+        assert first_signature is not None and second_signature is not None and one.key == two.key
+        assert first_signature == second_signature and np.array_equal(first_signature.thumb, second_signature.thumb)
     margins = track_from_segments(stamped((1.0, _split((8,))), (2.0, _split((8,), margin=3)), (3.0, clear())))
     assert [state.display_sets for state in margins.states] == [(0, 1)]  # colonnes transparentes : même image
     moved = track_from_segments(stamped((1.0, _split((4, 4))), (2.0, _split((4, 4), x=101)), (3.0, clear())))
     assert len(moved.states) == 2 and moved.states[0].key != moved.states[1].key
+
+
+def _band(rows: int, margin: int, *, y=510) -> list[bytes]:
+    """Objet de ``rows`` lignes d'encre suivies de ``margin`` lignes transparentes, posé en ``y``."""
+    image = [[1, 1, 0, 1]] * rows + [[0, 0, 0, 0]] * margin
+    return [pcs([(0, 0, False, 100, y)]), wds([(0, 0, 0, 1920, 1080)]), pds([(1, *WHITE)]), *ods(0, image), end()]
+
+
+def test_the_position_follows_the_visible_pixels_not_the_transparent_margins() -> None:
+    # 20 lignes d'encre (510 à 529, centre 520 : moitié haute) ; 80 lignes transparentes de plus : boîte de centre 560
+    apart = track_from_segments(stamped((1.0, _band(20, 0)), (2.0, clear()), (3.0, _band(20, 80)), (4.0, clear())))
+    one, two = apart.states
+    assert one.key == two.key and (one.ink_rows, two.ink_rows) == ((510, 530), (510, 530))
+    assert two.bounds()[3] == 610 and [cue.position for cue in state_cues(apart)] == ["top", "top"]
+    for order in ((_band(20, 0), _band(20, 80)), (_band(20, 80), _band(20, 0))):
+        (merged,) = track_from_segments(stamped((1.0, order[0]), (2.0, order[1]), (3.0, clear()))).states
+        assert (merged.display_sets, merged.position) == ((0, 1), "top")
+    lower = track_from_segments(stamped((1.0, _band(20, 0, y=560)), (2.0, clear()))).states[0]
+    assert (lower.ink_rows, lower.position) == ((560, 580), "bottom")
+    (unverified,) = track_from_segments(stamped((1.0, _band(20, 80)), (2.0, clear())), budget=DecodeBudget(0)).states
+    assert (unverified.complete, unverified.ink_rows, unverified.position) == (False, None, "bottom")  # boîte
+
+
+def _ffmpeg_rgb(luma: int, cr: int, cb: int, bt709: bool) -> list[int]:
+    """Macros de libavutil/colorspace.h recopiées telles quelles (YUV_TO_RGB1_CCIR[_BT709], YUV_TO_RGB2_CCIR)."""
+    def fix(value: float) -> int:
+        return int(value * (1 << 10) + 0.5)
+
+    cb, cr = cb - 128, cr - 128
+    if bt709:
+        r_add = (1 << 9) + fix(1.5747 * 255.0 / 224.0) * cr
+        g_add = (1 << 9) - fix(0.1873 * 255.0 / 224.0) * cb - fix(0.4682 * 255.0 / 224.0) * cr
+        b_add = (1 << 9) + fix(1.8556 * 255.0 / 224.0) * cb
+    else:
+        r_add = fix(1.40200 * 255.0 / 224.0) * cr + (1 << 9)
+        g_add = - fix(0.34414 * 255.0 / 224.0) * cb - fix(0.71414 * 255.0 / 224.0) * cr + (1 << 9)
+        b_add = fix(1.77200 * 255.0 / 224.0) * cb + (1 << 9)
+    y = (luma - 16) * fix(255.0 / 219.0)
+    return [min(255, max(0, (y + add) >> 10)) for add in (r_add, g_add, b_add)]
+
+
+def test_palette_conversion_is_the_integer_arithmetic_of_pgssubdec() -> None:
+    values = [*range(0, 256, 15), 16, 128, 235, 240, 255]
+    entries = [(luma, cr, cb, 255) for luma in values for cr in values for cb in values]
+    entries[7] = (200, 100, 50, 0)  # transparente : noir transparent
+    for height, bt709 in ((576, False), (480, False), (577, True), (1080, True), (0, True)):
+        for start in range(0, len(entries), 256):
+            chunk = entries[start:start + 256]
+            table = palette_rgba(b"".join(bytes(entry) for entry in chunk) + bytes(4 * (256 - len(chunk))), height)
+            for rank, (luma, cr, cb, alpha) in enumerate(chunk):
+                expected = [*_ffmpeg_rgb(luma, cr, cb, bt709), alpha] if alpha else [0, 0, 0, 0]
+                assert table[rank].tolist() == expected, (height, luma, cr, cb)
+
+
+def test_a_zero_budget_reads_palettes_and_states_without_any_array(monkeypatch) -> None:
+    class _NoArray:
+        def __getattr__(self, name):
+            raise AssertionError(f"numpy.{name} employé hors réservation")
+
+    monkeypatch.setattr(pgs_mod, "np", _NoArray())
+    full = pds([(entry, 16 + entry % 200, 128 + entry % 7, 128, 255) for entry in range(256)])
+    palette_only = [pcs([], state=0x80), full, end()]  # jeu sans objet : conversion sans réservation tentée
+    with_object = [pcs([(0, 0, False, 100, 900)], state=0x80), wds([(0, 100, 900, 4, 2)]), full, *ods(0, GLYPH),
+                   end()]
+    budget = DecodeBudget(0)
+    track = track_from_segments(stamped((1.0, palette_only), (2.0, with_object), (3.0, clear())), budget=budget)
+    assert [(state.complete, state.visible) for state in track.states] == [(False, (True,))] and budget.used == 0
+    assert track.states[0].palette[4 * 255:4 * 256] == bytes([*_ffmpeg_rgb(16 + 255 % 200, 128 + 255 % 7, 128,
+                                                                            True), 255])
 
 
 def test_an_unverified_object_never_makes_a_complete_state() -> None:
@@ -1287,8 +1358,9 @@ def _blocks(segments: list[tuple[int, int | None, bytes]]) -> list[tuple[int, in
 
 def test_timing_of_two_thousand_display_sets_stays_within_the_plan_budget() -> None:
     """Budget du plan (2 000 jeux < 1 s sur la machine de référence) : flux de sous-titres réel, chaque réplique
-    affichée puis effacée, flux de segments et clés des images compris (1,0 s mesuré sur ce flux synthétique dense ;
-    pistes réelles du banc OCR : 0,6 à 0,7 s pour 2 000 jeux) ; seuil élargi pour les machines de CI."""
+    affichée puis effacée, flux de segments, clés et lignes d'encre des images compris (1,0 à 1,2 s mesuré sur ce flux
+    synthétique dense ; pistes réelles du banc OCR : 0,6 à 0,9 s pour 2 000 jeux) ; seuil élargi pour les machines
+    de CI."""
     blocks = _blocks(_film(1000, clears=True))
     assert len(blocks) == 2000
     started = time.perf_counter()
@@ -1299,8 +1371,8 @@ def test_timing_of_two_thousand_display_sets_stays_within_the_plan_budget() -> N
 
 def test_timing_of_two_thousand_consecutive_images_of_the_same_geometry() -> None:
     """Pire cas synthétique, hors du budget du plan (qui vaut pour un flux réel) : 2 000 objets denses tous
-    différents, même géométrie, sans effacement, chaque image décodée une fois pour sa clé (2,0 s sur la machine de
-    référence) ; garde-fou contre une régression, seuil élargi pour les machines de CI."""
+    différents, même géométrie, sans effacement, chaque image décodée une fois pour sa clé (2,0 à 2,3 s sur la
+    machine de référence) ; garde-fou contre une régression, seuil élargi pour les machines de CI."""
     blocks = _blocks(_film(2000, clears=False))
     started = time.perf_counter()
     track = track_from_blocks(blocks)

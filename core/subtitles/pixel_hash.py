@@ -4,11 +4,13 @@ Empreinte = somme, sur les pixels non transparents, de g(couleur, forçage) × h
 indépendantes ; h(x, y) = a(x) × b(y) dépend de la position dans le plan, ``g`` de la couleur RGBA (transparente : 0,
 aucun apport) et du forçage ; ``a``, ``b`` et ``g`` : mélangeur splitmix64, graines propres à chaque voie. Somme sur les
 pixels : même image ⇒ même empreinte quels que soient son découpage en zones disjointes, leur ordre, leurs marges
-transparentes, les index ou les tables qui la produisent ; images différentes ⇒ empreintes différentes, sauf collision
-de probabilité négligeable (deux voies de 64 bits).
+transparentes, les index ou les tables qui la produisent. Empreinte **non cryptographique** : deux images différentes
+peuvent partager une empreinte (la structure additive et séparable admet des collisions construites) ; une collision
+accidentelle reste improbable (deux voies de 64 bits), sans garantie chiffrée.
 
 Factorisée par index de palette : les sommes de ``h`` par index d'une zone (:func:`index_sums`, une lecture de ses
-pixels) suffisent pour toute palette (:func:`index_contribution`) ; image déjà en couleurs : :func:`colour_sum`.
+pixels, qui relève aussi les lignes extrêmes de chaque index) suffisent pour toute palette
+(:func:`index_contribution`) ; image déjà en couleurs : :func:`colour_sum`.
 """
 from __future__ import annotations
 
@@ -17,9 +19,9 @@ import numpy as np
 LANES = 2
 #: Pixels traités à la fois.
 BLOCK = 64 * 1024
-#: Mémoire de travail de :func:`index_sums` : ``h`` du bloc, valeurs extraites hors de l'index dominant, index
-#: convertis en entiers natifs par ``add.at`` ou ``bincount`` (8 octets chacun), masque et index extraits (1 octet
-#: chacun), vecteurs et tables.
+#: Mémoire de travail de :func:`index_sums` : ``h`` du bloc, valeurs extraites hors de l'index dominant, ligne de
+#: chacun de leurs pixels, index convertis en entiers natifs par ``add.at``, ``minimum.at`` ou ``bincount`` (8 octets
+#: chacun, jamais plus de trois à la fois), masque et index extraits (1 octet chacun), vecteurs et tables.
 INDEX_WORK_BYTES = 32 * BLOCK + 64 * 1024
 #: Mémoire de travail de :func:`colour_sum` pour un bloc : ``h``, ``g`` et son temporaire, masque (8 + 16 + 1 octets).
 COLOUR_WORK_BYTES = 32 * BLOCK + 64 * 1024
@@ -51,14 +53,17 @@ def _positions(x0: int, y0: int, width: int, height: int, lane: int) -> np.ndarr
     return lines[:, None] * columns[None, :]
 
 
-def index_sums(part: np.ndarray, x0: int, y0: int) -> tuple[np.ndarray, np.ndarray]:
-    """Image d'index ``part`` (uint8) placée en (x0, y0) : index présents (256 booléens) et sommes de ``h`` par index
-    (``LANES`` × 256, uint64), par blocs de lignes ; somme de l'index du premier pixel d'un bloc (le fond, d'ordinaire)
-    = total du bloc (a et b séparables : Σa × Σb) moins celle des autres pixels, seuls comptés et accumulés un à un
-    (exact quel que soit l'index déduit)."""
+def index_sums(part: np.ndarray, x0: int, y0: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Image d'index ``part`` (uint8) placée en (x0, y0) : index présents (256 booléens), sommes de ``h`` par index
+    (``LANES`` × 256, uint64) et lignes extrêmes de chaque index dans le plan (2 × 256, int64 : première, dernière ;
+    −1 si absent), par blocs de lignes ; somme de l'index du premier pixel d'un bloc (le fond, d'ordinaire) = total du
+    bloc (a et b séparables : Σa × Σb) moins celle des autres pixels, seuls comptés et accumulés un à un (exact quel
+    que soit l'index déduit) ; ses lignes : celles qui ne sont pas entièrement faites des autres."""
     height, width = part.shape
     present = np.zeros(256, dtype=bool)
     sums = np.zeros((LANES, 256), dtype=np.uint64)
+    first = np.full(256, height + y0, dtype=np.int64)
+    last = np.full(256, -1, dtype=np.int64)
     rows = max(1, BLOCK // max(1, width))
     for start in range(0, height, rows):
         stop = min(start + rows, height)
@@ -80,8 +85,18 @@ def index_sums(part: np.ndarray, x0: int, y0: int) -> tuple[np.ndarray, np.ndarr
                 total -= int(selected.sum(dtype=np.uint64))
                 del selected
             sums[lane, dominant] = (int(sums[lane, dominant]) + total) & _MASK
+        held = np.flatnonzero(~others.all(axis=1))  # lignes du bloc où l'index déduit apparaît (la première au moins)
+        first[dominant] = min(int(first[dominant]), y0 + start + int(held[0]))
+        last[dominant] = max(int(last[dominant]), y0 + start + int(held[-1]))
+        del held
+        if indices.size:
+            lines_of = np.repeat(np.arange(y0 + start, y0 + stop, dtype=np.int64), others.sum(axis=1))
+            np.minimum.at(first, indices, lines_of)
+            np.maximum.at(last, indices, lines_of)
+            del lines_of
         del others, indices
-    return present, sums
+    first[~present] = -1
+    return present, sums, np.stack((first, last))
 
 
 def colour_weights(colours: np.ndarray, forced: bool) -> np.ndarray:
