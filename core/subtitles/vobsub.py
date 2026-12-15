@@ -1,0 +1,870 @@
+"""Sous-titres VobSub (``S_VOBSUB``) : paquets SPU → états d'écran datés, selon les règles de ``dvdsubdec``.
+
+Fin d'un état : STP_DSP > ``BlockDuration`` > ``DefaultDuration`` > paquet suivant. Clé = empreinte des pixels
+visibles (:mod:`core.subtitles.pixel_hash`) ; image RGBA à la demande (:func:`rendered`) sous budget.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import TypeVar
+
+import numpy as np
+
+from . import pixel_hash
+from .budget import BudgetExceeded, DecodeBudget
+from .cues import SubtitleCue, SubtitleSyncError
+from .pgs import RenderedState, screen_state_cues
+from .signature import ImageSignature, image_signature
+
+VOBSUB_CODEC_ID = "S_VOBSUB"
+#: Taille maximale d'un paquet SPU (champ de 16 bits ; l'en-tête HD à offsets 32 bits est refusé).
+MAX_SPU_SIZE = 65_535
+#: Unité des délais de séquence : 1024 / 90 000 s.
+SPU_TICK_NS_NUM, SPU_TICK_NS_DEN = 1024 * 1_000_000_000, 90_000
+#: Mémoire de travail d'un rendu (listes de répétitions, tables), réservée avec l'image.
+_RENDER_WORK_BYTES = 256 * 1024
+
+_FSTA_DSP, _STA_DSP, _STP_DSP, _SET_COLOR, _SET_CONTR, _SET_DAREA, _SET_DSPXA, _CHG_COLCON = range(8)
+_CMD_END = 0xFF
+_COLCON_END = 0x0FFFFFFF
+
+INCOMPLETE_STATE_WARNING = "VobSub : image incomplète à {time} (CHG_COLCON ou RLE illisible, ou image non vérifiée)."
+
+_Quad = tuple[int, int, int, int]
+
+
+class VobSubReadError(SubtitleSyncError):
+    """Piste VobSub illisible (encodage non pris en charge, piste d'un autre codec)."""
+
+
+class VobSubDecodeError(ValueError):
+    """RLE d'un paquet SPU invalide."""
+
+
+@dataclass(frozen=True)
+class VobSubParams:
+    """En-tête de la CodecPrivate (fichier ``.idx`` reformaté) : taille du plan, palette de 16 couleurs RGB."""
+
+    size: tuple[int, int] | None = None
+    palette: tuple[int, ...] | None = None
+
+
+@dataclass(frozen=True)
+class ColconBand:
+    """Bande de CHG_COLCON : lignes ``first_line`` à ``last_line`` (incluses), colonnes ``(début, couleurs,
+    contrastes)`` ; chaque colonne vaut jusqu'à la suivante, la dernière jusqu'au bord droit."""
+
+    first_line: int
+    last_line: int
+    columns: tuple[tuple[int, _Quad, _Quad], ...]
+
+
+@dataclass(frozen=True)
+class SpuSequence:
+    """Séquence de contrôle : délai (unités SPU), commandes retenues (``None`` : non fixé par la séquence)."""
+
+    delay: int
+    start: bool = False
+    forced: bool = False
+    stop: bool = False
+    colors: _Quad | None = None
+    contrast: _Quad | None = None
+    area: _Quad | None = None
+    offsets: tuple[int, int] | None = None
+    colcon: tuple[ColconBand, ...] | None = None
+    #: CHG_COLCON présente mais illisible (bandes ignorées).
+    colcon_invalid: bool = False
+
+
+@dataclass(frozen=True)
+class VobSubPacket:
+    """Paquet SPU lu : instant du bloc, ``BlockDuration``, charge, séquences (vide : paquet ignoré)."""
+
+    index: int
+    time_ns: int
+    duration_ns: int | None
+    payload: bytes = field(repr=False)
+    sequences: tuple[SpuSequence, ...]
+    #: Paquet ignoré : dernières couleurs et contrastes fixés avant l'erreur (``None`` : non fixés), gardés pour les
+    #: paquets suivants comme les registres de ``dvdsubdec``.
+    kept_colors: _Quad | None = None
+    kept_contrast: _Quad | None = None
+
+    @property
+    def pixel_data(self) -> bytes:
+        """Données de pixels : de l'en-tête à la première séquence de contrôle."""
+        return self.payload[4:_u16(self.payload, 2)]
+
+    @property
+    def valid(self) -> bool:
+        return bool(self.sequences)
+
+
+@dataclass(frozen=True)
+class VobSubScreenState:
+    """Image affichée de ``start_ns`` à ``end_ns`` (``None`` : ouverte jusqu'à la fin de la piste)."""
+
+    start_ns: int
+    end_ns: int | None
+    plane: tuple[int, int]
+    #: Zone (x1, y1, x2, y2), bornes incluses, en coordonnées d'affichage.
+    area: _Quad
+    #: Adresses des champs haut et bas dans le paquet.
+    offsets: tuple[int, int]
+    colors: _Quad
+    contrast: _Quad
+    colcon: tuple[ColconBand, ...]
+    forced: bool
+    #: 16 couleurs RGB (0xRRGGBB) de la CodecPrivate ; ``None`` : niveaux de gris de ``dvdsubdec``.
+    palette: tuple[int, ...] | None
+    #: Paquet qui porte l'image (instant, charge) ; ``packets`` : paquets dont l'état dépend (couleurs reprises).
+    packet: int
+    payload: bytes = field(repr=False)
+    packets: tuple[int, ...] = ()
+    complete: bool = True
+    key: str = ""
+    #: Lignes (haut, bas exclu) des pixels opaques, relevées avec la clé ; ``None`` : non vérifiées.
+    ink_rows: tuple[int, int] | None = None
+
+    def bounds(self) -> tuple[int, int, int, int] | None:
+        """Boîte (gauche, haut, droite, bas) de la zone dans le plan, sans décoder."""
+        left, top = max(self.area[0], 0), max(self.area[1], 0)
+        right, bottom = min(self.area[2] + 1, self.plane[0]), min(self.area[3] + 1, self.plane[1])
+        return (left, top, right, bottom) if right > left and bottom > top else None
+
+    @property
+    def position(self) -> str:
+        """``top`` si l'image occupe la moitié haute du plan, ``bottom`` sinon : lignes de ses pixels opaques (marges
+        transparentes de la zone sans effet), à défaut zone affichée."""
+        if self.ink_rows is not None:
+            top, bottom = self.ink_rows
+        else:
+            box = self.bounds()
+            if box is None:
+                return "bottom"
+            top, bottom = box[1], box[3]
+        return "top" if (top + bottom) / 2 < self.plane[1] / 2 else "bottom"
+
+
+@dataclass(frozen=True)
+class VobSubTrack:
+    """Piste VobSub lue : paramètres, paquets, états d'écran, avertissements."""
+
+    params: VobSubParams
+    packets: tuple[VobSubPacket, ...]
+    states: tuple[VobSubScreenState, ...]
+    warnings: tuple[str, ...] = ()
+
+
+# ── CodecPrivate ────────────────────────────────────────────────────────────────────────────────────────────────
+_HEX = re.compile(r"[0-9a-fA-F]{1,6}")
+
+
+def parse_codec_private(data: bytes, warnings: list[str] | None = None) -> VobSubParams:
+    """Lignes « size: LxH » et « palette: 16 couleurs RGB hexadécimales » (seules clés lues par ``dvdsubdec``)."""
+    warnings = warnings if warnings is not None else []
+    size: tuple[int, int] | None = None
+    palette: tuple[int, ...] | None = None
+    for line in data.decode("latin-1").splitlines():
+        line = line.strip()
+        if line.startswith("size:"):
+            found = re.match(r"\s*(\d+)\s*x\s*(\d+)", line[5:])
+            if found and 0 < int(found[1]) <= 4096 and 0 < int(found[2]) <= 4096:
+                size = (int(found[1]), int(found[2]))
+        elif line.startswith("palette:"):
+            values = _HEX.findall(line[8:])
+            if len(values) >= 16:
+                palette = tuple(int(value, 16) for value in values[:16])
+            else:
+                warnings.append(f"VobSub : palette incomplète ({len(values)} couleurs), niveaux de gris retenus.")
+    return VobSubParams(size, palette)
+
+
+# ── Paquets SPU ─────────────────────────────────────────────────────────────────────────────────────────────────
+def _u16(data: bytes, offset: int) -> int:
+    return int.from_bytes(data[offset:offset + 2], "big")
+
+
+def _quad(data: bytes, offset: int) -> _Quad:
+    """Quatre quartets « e2 e1 / p b » → valeurs des pixels 0, 1, 2, 3."""
+    return data[offset + 1] & 0x0F, data[offset + 1] >> 4, data[offset] & 0x0F, data[offset] >> 4
+
+
+class _Refused(Exception):
+    """Paquet ignoré : message d'avertissement, couleurs et contrastes déjà lus (``dvdsubdec`` les garde)."""
+
+    def __init__(self, message: str, colors: _Quad | None = None, contrast: _Quad | None = None) -> None:
+        super().__init__(message)
+        self.colors, self.contrast = colors, contrast
+
+
+def _colcon(area: bytes) -> tuple[ColconBand, ...] | None:
+    """Paramètres de CHG_COLCON ; ``None`` si mal formés (fin absente, colonnes tronquées)."""
+    bands: list[ColconBand] = []
+    position = 0
+    while position + 4 <= len(area):
+        word = int.from_bytes(area[position:position + 4], "big")
+        position += 4
+        if word == _COLCON_END:
+            return tuple(bands)
+        first, count, last = (word >> 16) & 0x0FFF, (word >> 12) & 0x0F, word & 0x0FFF
+        if not count or position + 6 * count > len(area):
+            return None
+        columns = []
+        for _ in range(count):
+            columns.append((_u16(area, position) & 0x0FFF, _quad(area, position + 2), _quad(area, position + 4)))
+            position += 6
+        bands.append(ColconBand(first, last, tuple(columns)))
+    return None
+
+
+def _sequence(data: bytes, position: int, label: str, warnings: list[str]) -> SpuSequence:
+    """Commandes d'une séquence (de ``position`` + 4 à CMD_END) ; commande tronquée ou, la séquence lue, adresse de
+    champ hors du paquet : :class:`_Refused` (couleurs et contrastes lus jusque-là joints, comme ``dvdsubdec``)."""
+    sequence, outside = _commands(data, SpuSequence(_u16(data, position)), position + 4, label, warnings)
+    if outside:
+        raise _Refused(f"{label} : adresse de champ hors du paquet", sequence.colors, sequence.contrast)
+    return sequence
+
+
+def _commands(data: bytes, sequence: SpuSequence, pointer: int, label: str,
+              warnings: list[str]) -> tuple[SpuSequence, bool]:
+    """Commandes d'une séquence ; ``True`` en second si une adresse de champ sort du paquet (contrôlée par
+    ``dvdsubdec`` après la séquence)."""
+    size = len(data)
+    outside = False
+    while pointer < size:
+        command = data[pointer]
+        pointer += 1
+        if command == _CMD_END:
+            break
+        if command in (_FSTA_DSP, _STA_DSP):
+            sequence = replace(sequence, start=True, forced=sequence.forced or command == _FSTA_DSP)
+        elif command == _STP_DSP:
+            sequence = replace(sequence, stop=True)
+        elif command in (_SET_COLOR, _SET_CONTR):
+            if pointer + 2 > size:
+                raise _Refused(f"{label} : commande tronquée", sequence.colors, sequence.contrast)
+            if command == _SET_COLOR:
+                sequence = replace(sequence, colors=_quad(data, pointer))
+            else:
+                sequence = replace(sequence, contrast=_quad(data, pointer))
+            pointer += 2
+        elif command == _SET_DAREA:
+            if pointer + 6 > size:
+                raise _Refused(f"{label} : commande tronquée", sequence.colors, sequence.contrast)
+            raw = data[pointer:pointer + 6]
+            sequence = replace(sequence, area=((raw[0] << 4) | (raw[1] >> 4), (raw[3] << 4) | (raw[4] >> 4),
+                                               ((raw[1] & 0x0F) << 8) | raw[2], ((raw[4] & 0x0F) << 8) | raw[5]))
+            pointer += 6
+        elif command == _SET_DSPXA:
+            if pointer + 4 > size:
+                raise _Refused(f"{label} : commande tronquée", sequence.colors, sequence.contrast)
+            top, bottom = _u16(data, pointer), _u16(data, pointer + 2)
+            outside = top >= size or bottom >= size  # dvdsubdec : dernières adresses de la séquence
+            sequence = replace(sequence, offsets=(top, bottom))
+            pointer += 4
+        elif command == _CHG_COLCON:
+            length = _u16(data, pointer) if pointer + 2 <= size else 0
+            if length < 2 or pointer + length > size:
+                raise _Refused(f"{label} : CHG_COLCON hors du paquet", sequence.colors, sequence.contrast)
+            bands = _colcon(data[pointer + 2:pointer + length])
+            if bands is None:
+                warnings.append(f"{label} : CHG_COLCON illisible, ignorée.")
+                sequence = replace(sequence, colcon=None, colcon_invalid=True)
+            else:
+                sequence = replace(sequence, colcon=bands, colcon_invalid=False)
+            pointer += length
+        else:
+            warnings.append(f"{label} : commande 0x{command:02X} inconnue, fin de la séquence.")
+            break
+    return sequence, outside
+
+
+def parse_spu(payload: bytes, label: str, warnings: list[str]) -> tuple[SpuSequence, ...]:
+    """Séquences d'un paquet SPU dans l'ordre du paquet ; paquet invalide : ``()`` et avertissement (couleurs et
+    contrastes fixés avant l'erreur : :attr:`VobSubPacket.kept_colors`)."""
+    return _parse(payload, label, warnings)[0]
+
+
+def _parse(payload: bytes, label: str, warnings: list[str]) -> tuple[tuple[SpuSequence, ...], _Quad | None,
+                                                                       _Quad | None]:
+    """Séquences du paquet ; paquet invalide : ``()`` et les dernières couleurs et contrastes fixés avant l'erreur
+    (``None`` : non fixés), que ``dvdsubdec`` garde pour les paquets suivants."""
+    sequences: list[SpuSequence] = []
+    try:
+        if len(payload) < 10:  # dvdsubdec : paquet écarté avant toute commande
+            raise _Refused(f"{label} : paquet tronqué ({len(payload)} octets)")
+        size = _u16(payload, 0)
+        if size == 0:
+            raise _Refused(f"{label} : paquet SPU HD (adresses 32 bits) non pris en charge")
+        if size > len(payload):
+            raise _Refused(f"{label} : paquet tronqué ({len(payload)} octets sur {size})")
+        data = payload[:size]
+        position = _u16(data, 2)
+        if position < 4 or position + 4 >= size:  # dvdsubdec : séquence lue si position + 4 < taille
+            raise _Refused(f"{label} : séquence de contrôle hors du paquet")
+        while True:
+            sequences.append(_sequence(data, position, label, warnings))
+            following = _u16(data, position + 2)
+            if following == position:
+                break
+            if following < position:
+                warnings.append(f"{label} : séquence suivante en arrière, ignorée.")
+                break
+            if following + 4 >= size:  # dvdsubdec : fin de la lecture, séquences lues gardées
+                warnings.append(f"{label} : séquence suivante hors du paquet, ignorée.")
+                break
+            position = following
+        return tuple(sequences), None, None
+    except _Refused as exc:
+        warnings.append(f"{exc}, paquet ignoré.")
+        colors = exc.colors
+        contrast = exc.contrast
+        for sequence in reversed(sequences):  # ordre du paquet, comme dvdsubdec
+            colors = colors if colors is not None else sequence.colors
+            contrast = contrast if contrast is not None else sequence.contrast
+        return (), colors, contrast
+
+
+# ── États d'écran ───────────────────────────────────────────────────────────────────────────────────────────────
+def _ticks_ns(ticks: int) -> int:
+    return (ticks * SPU_TICK_NS_NUM + SPU_TICK_NS_DEN // 2) // SPU_TICK_NS_DEN
+
+
+def effective_table(colors: _Quad, contrast: _Quad, palette: tuple[int, ...] | None) -> np.ndarray:
+    """Couleurs RGBA (4 × 4, uint8) des valeurs de pixel 0–3 : palette[couleur], alpha = contraste × 17 ; valeur
+    transparente : (0, 0, 0, 0) ; sans palette, niveaux de gris de ``dvdsubdec`` (``guess_palette``)."""
+    table = np.zeros((4, 4), dtype=np.uint8)
+    if palette is not None:
+        for value in range(4):
+            rgb = palette[colors[value]]
+            table[value] = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, contrast[value] * 17)
+    else:
+        levels = ((0xFF,), (0x00, 0xFF), (0x00, 0x80, 0xFF), (0x00, 0x55, 0xAA, 0xFF))
+        opaque = {colors[value] for value in range(4) if contrast[value]}
+        given: dict[int, int] = {}
+        for value in range(4):
+            if not contrast[value]:
+                continue
+            if colors[value] not in given:
+                given[colors[value]] = (0xFF * levels[len(opaque) - 1][len(given)]) >> 8
+            grey = given[colors[value]]
+            table[value] = (grey, grey, grey, contrast[value] * 17)
+    table[table[:, 3] == 0] = 0
+    return table
+
+
+@dataclass
+class _Display:
+    """Registres de l'affichage pendant un paquet."""
+
+    shown: bool
+    forced: bool
+    colors: _Quad
+    contrast: _Quad
+    area: _Quad | None = None
+    offsets: tuple[int, int] | None = None
+    colcon: tuple[ColconBand, ...] = ()
+    colcon_invalid: bool = False
+
+
+def _shown_area(display: _Display) -> tuple[_Quad, tuple[int, int]] | None:
+    """Zone et adresses de l'image affichée ; ``None`` si rien ne peut être visible (aucune commande de début, zone
+    d'une ligne ou moins, sans adresses, tout contraste nul alors que les bandes de CHG_COLCON sont connues)."""
+    area, offsets = display.area, display.offsets
+    if not display.shown or area is None or offsets is None:
+        return None
+    if area[2] < area[0] or area[3] <= area[1]:  # zone d'une ligne ou moins : rien (dvdsubdec)
+        return None
+    if display.colcon_invalid:  # bandes illisibles : visibilité inconnue, état gardé (incomplet)
+        return area, offsets
+    contrasts = [display.contrast, *(column[2] for band in display.colcon for column in band.columns)]
+    return (area, offsets) if any(any(values) for values in contrasts) else None
+
+
+def _plane(params: VobSubParams, area: _Quad) -> tuple[int, int]:
+    """Plan de la CodecPrivate ; à défaut 720 × 480, ou 720 × 576 si la zone dépasse la 480e ligne."""
+    if params.size is not None:
+        return params.size
+    return (720, 576) if area[3] >= 480 else (720, 480)
+
+
+# ── Clé de l'image affichée ─────────────────────────────────────────────────────────────────────────────────────
+#: Mémoire de travail de la clé d'un bloc de :data:`~core.subtitles.pixel_hash.BLOCK` pixels : couleurs du bloc
+#: (4 octets par pixel ; l'indexation par tableau ne convertit pas les index, lecture tamponnée), empreinte du bloc.
+_PIXEL_WORK_BYTES = 4 * pixel_hash.BLOCK + pixel_hash.COLOUR_WORK_BYTES
+#: Mémoire des tables de couleurs d'un état (bandes de CHG_COLCON comprises), par octet du paquet.
+_TABLE_WORK_PER_BYTE = 64
+#: Résultats gardés d'un paquet à l'autre (empreinte et lignes par image et couleurs), et RLE illisibles.
+_KEY_CACHE_SIZE = 1024
+_MASK64 = (1 << 64) - 1
+
+_Box = tuple[int, int, int, int]
+_Region = tuple[int, int, int, int, np.ndarray]
+#: Statut, empreinte (ou message), lignes (haut, bas exclu) des pixels opaques.
+_Result = tuple[str, bytes, tuple[int, int] | None]
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+
+def _keep(table: OrderedDict[_K, _V], key: _K, value: _V) -> None:
+    """Entrée la plus récente d'un cache LRU borné à :data:`_KEY_CACHE_SIZE`."""
+    table[key] = value
+    table.move_to_end(key)
+    if len(table) > _KEY_CACHE_SIZE:
+        table.popitem(last=False)
+
+
+def _bands(state: VobSubScreenState, box: _Box) -> Iterator[tuple[int, int, int, int, _Quad, _Quad]]:
+    """Rectangles de CHG_COLCON dans la zone visible ``box`` (lignes puis colonnes relatives, fins exclues), dans
+    l'ordre d'application, avec leurs couleurs et contrastes ; hors bandes et avant la première colonne d'une bande :
+    couleurs de la séquence (règle du rendu et de la clé)."""
+    left, top, right, bottom = box
+    for band in state.colcon:
+        first, last = max(band.first_line, top) - top, min(band.last_line + 1, bottom) - top
+        if first >= last:
+            continue
+        for rank, (column, colors, contrast) in enumerate(band.columns):
+            stop = band.columns[rank + 1][0] if rank + 1 < len(band.columns) else right
+            start, end = max(column, left) - left, min(stop, right) - left
+            if start < end:
+                yield first, last, start, end, colors, contrast
+
+
+def _table_u32(colors: _Quad, contrast: _Quad, palette: tuple[int, ...] | None) -> np.ndarray:
+    """Couleurs RGBA des valeurs 0–3 en entiers de 32 bits (octets R, G, B, A), transparentes nulles."""
+    return effective_table(colors, contrast, palette).view("<u4").ravel()
+
+
+def _words(*values: int) -> bytes:
+    return b"".join(value.to_bytes(2, "big") for value in values)
+
+
+def _settings(state: VobSubScreenState) -> bytes:
+    """Empreinte des réglages de couleur de l'état (couleurs, contrastes, bandes de CHG_COLCON, palette, forçage),
+    calculée sans table ni chaîne proportionnelle au paquet."""
+    digest = hashlib.blake2b(bytes([*state.colors, *state.contrast, state.forced, state.palette is None]),
+                             digest_size=16)
+    if state.palette is not None:
+        digest.update(b"".join(color.to_bytes(3, "big") for color in state.palette))
+    for band in state.colcon:
+        digest.update(_words(band.first_line, band.last_line, len(band.columns)))
+        for column, colors, contrast in band.columns:
+            digest.update(_words(column) + bytes([*colors, *contrast]))
+    return digest.digest()
+
+
+def _colour_key(part: np.ndarray, x0: int, y0: int, main: np.ndarray, regions: list[_Region],
+                forced: bool) -> tuple[bytes, tuple[int, int]] | None:
+    """Empreinte additive des couleurs affichées de ``part`` placée en (x0, y0), et lignes (haut, bas exclu) de ses
+    pixels opaques ; ``None`` si aucun."""
+    height, width = part.shape
+    rows = max(1, pixel_hash.BLOCK // max(1, width))
+    total = [0] * pixel_hash.LANES
+    top = bottom = -1
+    for start in range(0, height, rows):
+        stop = min(start + rows, height)
+        block = main[part[start:stop]]
+        for first, last, left, right, table in regions:
+            low, high = max(first, start), min(last, stop)
+            if low < high:
+                block[low - start:high - start, left:right] = table[part[low:high, left:right]]
+        inked = np.flatnonzero(block.any(axis=1))
+        if inked.size:
+            top = start + int(inked[0]) if top < 0 else top
+            bottom = start + int(inked[-1]) + 1
+            for lane, value in enumerate(pixel_hash.colour_sum(block, x0, y0 + start, forced).tolist()):
+                total[lane] = (total[lane] + value) & _MASK64
+        del block, inked
+    if top < 0:
+        return None
+    return b"".join(value.to_bytes(8, "little") for value in total), (y0 + top, y0 + bottom)
+
+
+class _PixelKeys:
+    """Clés des images des états d'un paquet, index décodés sous budget une fois par zone et adresses, tables de
+    couleurs construites état par état sous la même réservation ; résultats gardés (LRU) d'un paquet à l'autre par
+    contenu du paquet, zone, adresses, zone visible et réglages de couleur."""
+
+    def __init__(self, budget: DecodeBudget) -> None:
+        self.budget = budget
+        self.results: OrderedDict[bytes, _Result] = OrderedDict()
+        self.errors: OrderedDict[bytes, str] = OrderedDict()
+        self.refused = 0
+
+    def keys(self, packet: VobSubPacket, states: list[VobSubScreenState]) -> list[_Result]:
+        """Pour chaque état du paquet : ``("hidden", b"", None)`` aucun pixel opaque ; ``("shown", empreinte,
+        lignes)`` ; ``("error", message, None)`` RLE illisible ; ``("refused", b"", None)`` décodage refusé par le
+        budget."""
+        content = hashlib.sha256(packet.payload[:_u16(packet.payload, 0)]).digest()[:16]
+        out: list[_Result] = [("refused", b"", None)] * len(states)
+        pending: dict[bytes, list[tuple[int, bytes]]] = {}
+        for rank, state in enumerate(states):
+            geometry = content + _words(*state.area, *state.offsets)
+            error = self.errors.get(geometry)
+            if error is not None:
+                self.errors.move_to_end(geometry)
+                out[rank] = ("error", error.encode(), None)
+                continue
+            box = state.bounds()
+            assert box is not None
+            config = hashlib.blake2b(geometry + _words(*box) + _settings(state), digest_size=16).digest()
+            found = self.results.get(config)
+            if found is not None:
+                self.results.move_to_end(config)
+                out[rank] = found
+                continue
+            pending.setdefault(geometry, []).append((rank, config))
+        for geometry, group in pending.items():
+            self._decode(packet, states, geometry, group, out)
+        return out
+
+    def _decode(self, packet: VobSubPacket, states: list[VobSubScreenState], geometry: bytes,
+                group: list[tuple[int, bytes]], out: list[_Result]) -> None:
+        """Index d'une zone et de ses adresses décodés une fois pour tous les états qui l'emploient."""
+        state = states[group[0][0]]
+        width, height = state.area[2] - state.area[0] + 1, state.area[3] - state.area[1] + 1
+        size = _u16(packet.payload, 0)
+        try:
+            with self.budget.reserve(decode_cost(width, height, size) + _PIXEL_WORK_BYTES
+                                     + _TABLE_WORK_PER_BYTE * size):
+                try:
+                    indices = decode_indices(packet.payload, state.area, state.offsets)
+                except VobSubDecodeError as exc:
+                    _keep(self.errors, geometry, str(exc))
+                    for rank, _config in group:
+                        out[rank] = ("error", str(exc).encode(), None)
+                    return
+                for rank, config in group:
+                    current = states[rank]
+                    box = current.bounds()
+                    assert box is not None
+                    left, top, right, bottom = box
+                    x, y = current.area[0], current.area[1]
+                    main = _table_u32(current.colors, current.contrast, current.palette)
+                    regions: list[_Region] = [
+                        (first, last, start, end, _table_u32(colors, contrast, current.palette))
+                        for first, last, start, end, colors, contrast in _bands(current, box)]
+                    found = _colour_key(indices[top - y:bottom - y, left - x:right - x], left, top, main, regions,
+                                        current.forced)
+                    out[rank] = ("hidden", b"", None) if found is None else ("shown", found[0], found[1])
+                    _keep(self.results, config, out[rank])
+                    del main, regions
+                del indices
+        except BudgetExceeded:
+            self.refused += len(group)
+
+
+def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warnings: list[str] | None = None, *,
+                  default_duration_ns: int | None = None,
+                  budget: DecodeBudget | None = None) -> list[VobSubScreenState]:
+    """États d'écran d'une suite de paquets (triés par instant, ordre du fichier à instant égal) ; ``budget`` : index
+    des images montrées décodés pour leur clé (une fois par paquet et par zone)."""
+    warnings = warnings if warnings is not None else []
+    pixels = _PixelKeys(budget or DecodeBudget())
+    ordered = sorted(packets, key=lambda item: (item.time_ns, item.index))
+    upcoming: list[int | None] = [None] * len(ordered)  # instant du prochain paquet valide
+    for rank in range(len(ordered) - 1, 0, -1):
+        upcoming[rank - 1] = ordered[rank].time_ns if ordered[rank].valid else upcoming[rank]
+    colors: _Quad = (0, 0, 0, 0)
+    contrast: _Quad = (0, 0, 0, 0)
+    color_source = contrast_source = -1
+    pieces: list[VobSubScreenState] = []
+    reported: set[int] = set()
+    for rank, packet in enumerate(ordered):
+        if not packet.valid:  # paquet ignoré : couleurs et contrastes fixés avant l'erreur gardés (dvdsubdec)
+            if packet.kept_colors is not None:
+                colors, color_source = packet.kept_colors, packet.index
+            if packet.kept_contrast is not None:
+                contrast, contrast_source = packet.kept_contrast, packet.index
+            continue
+        following = upcoming[rank]
+        sequences = packet.sequences
+        if any(later.delay < earlier.delay for earlier, later in zip(sequences, sequences[1:])):
+            warnings.append(f"VobSub : paquet {packet.index}, délais non croissants : séquences appliquées dans "
+                            "l'ordre des délais.")
+            sequences = tuple(sorted(sequences, key=lambda item: item.delay))
+        has_start = any(sequence.start for sequence in sequences)
+        has_stop = any(sequence.stop for sequence in sequences)
+        display = _Display(shown=not has_start, forced=False, colors=colors, contrast=contrast)
+        limit = following
+        if not has_stop:
+            span = packet.duration_ns if packet.duration_ns is not None else default_duration_ns
+            if span is not None and (limit is None or packet.time_ns + span < limit):
+                limit = packet.time_ns + span
+        changes: list[tuple[int, VobSubScreenState | None]] = []
+        for position, sequence in enumerate(sequences):
+            if sequence.start:
+                display.shown, display.forced = True, display.forced or sequence.forced
+            if sequence.stop:
+                display.shown = False
+            if sequence.colors is not None:
+                display.colors, color_source = sequence.colors, packet.index
+            if sequence.contrast is not None:
+                display.contrast, contrast_source = sequence.contrast, packet.index
+            if sequence.area is not None:
+                display.area = sequence.area
+            if sequence.offsets is not None:
+                display.offsets = sequence.offsets
+            if sequence.colcon is not None:
+                display.colcon, display.colcon_invalid = sequence.colcon, False
+            elif sequence.colcon_invalid:
+                display.colcon, display.colcon_invalid = (), True
+            if position + 1 < len(sequences) and sequences[position + 1].delay == sequence.delay:
+                continue  # même délai : état après la dernière séquence de ce délai
+            time_ns = packet.time_ns + _ticks_ns(sequence.delay)
+            state = None
+            shown = _shown_area(display)
+            if shown is not None:
+                area, offsets = shown
+                sources = {source for source in (color_source, contrast_source) if source >= 0}
+                state = VobSubScreenState(
+                    time_ns, None, _plane(params, area), area, offsets, display.colors, display.contrast,
+                    display.colcon, display.forced, params.palette, packet.index, packet.payload,
+                    tuple(sorted({packet.index} | sources)), not display.colcon_invalid)
+            changes.append((time_ns, state))
+        colors, contrast = display.colors, display.contrast
+        spans: list[VobSubScreenState] = []
+        for step, (time_ns, state) in enumerate(changes):
+            if state is None or (limit is not None and time_ns >= limit):
+                continue
+            end = changes[step + 1][0] if step + 1 < len(changes) else limit
+            if limit is not None and end is not None and end > limit:
+                end = limit
+            if end is not None and end <= time_ns:
+                continue
+            if state.bounds() is None:  # zone hors du plan : rien d'affiché
+                continue
+            spans.append(replace(state, end_ns=end))
+        for state, (status, value, ink) in zip(spans, pixels.keys(packet, spans)):
+            if status == "hidden" and state.complete:  # aucun pixel opaque (bandes connues) : rien d'affiché
+                continue
+            complete = state.complete and status == "shown"
+            if status == "error" and packet.index not in reported:
+                reported.add(packet.index)
+                warnings.append(f"VobSub : paquet {packet.index} illisible ({value.decode()}).")
+            if complete:  # pixels affichés seuls (forçage compris dans l'empreinte) : marges et réglages sans effet
+                digest = hashlib.blake2b(b"=" + _words(*state.plane) + value, digest_size=16)
+            else:  # image incomplète ou non vérifiée : paquet, zone, adresses et réglages
+                digest = hashlib.blake2b(b"!" + _words(*state.plane, *state.area, *state.offsets)
+                                         + status.encode() + value + hashlib.sha256(state.payload).digest()
+                                         + _settings(state), digest_size=16)
+            pieces.append(replace(state, complete=complete, key=digest.hexdigest(), ink_rows=ink if complete else None))
+    if pixels.refused:
+        warnings.append(f"VobSub : {pixels.refused} image(s) montrée(s) sans décodage (budget refusé) : visibilité "
+                        "non vérifiée, états marqués incomplets.")
+    return _merge(pieces, warnings)
+
+
+def _merge(pieces: list[VobSubScreenState], warnings: list[str]) -> list[VobSubScreenState]:
+    """États contigus complets de même clé réunis (même image) ; un état incomplet n'est jamais réuni, toujours gardé
+    et signalé."""
+    states: list[VobSubScreenState] = []
+    for piece in pieces:
+        last = states[-1] if states else None
+        if (last is not None and last.end_ns == piece.start_ns and last.complete and piece.complete
+                and last.key == piece.key):
+            packets = tuple(sorted(set(last.packets) | set(piece.packets)))
+            states[-1] = replace(last, end_ns=piece.end_ns, packets=packets)
+            continue
+        if not piece.complete:
+            warnings.append(INCOMPLETE_STATE_WARNING.format(time=f"{piece.start_ns / 1e9:.3f} s"))
+        states.append(piece)
+    return states
+
+
+# ── Lecture ─────────────────────────────────────────────────────────────────────────────────────────────────────
+def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], codec_private: bytes = b"", *,
+                      default_duration_ns: int | None = None, budget: DecodeBudget | None = None) -> VobSubTrack:
+    """Piste VobSub depuis des blocs Matroska décodés (instant ns, ``BlockDuration`` ns, paquet SPU)."""
+    warnings: list[str] = []
+    params = parse_codec_private(codec_private, warnings)
+    packets = []
+    for index, (time_ns, duration_ns, payload) in enumerate(blocks):
+        label = f"VobSub : paquet {index} ({time_ns / 1e9:.3f} s)"
+        sequences, kept_colors, kept_contrast = _parse(payload, label, warnings)
+        packets.append(VobSubPacket(index, time_ns, duration_ns, payload, sequences, kept_colors, kept_contrast))
+    states = screen_states(packets, params, warnings, default_duration_ns=default_duration_ns, budget=budget)
+    return VobSubTrack(params, tuple(packets), tuple(states), tuple(warnings))
+
+
+def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Event | None = None,
+                budget: DecodeBudget | None = None) -> VobSubTrack:
+    """Piste VobSub d'un Matroska (piste au rang ``stream_index`` du TrackEntry, blocs et CodecPrivate décodés de
+    leurs ContentEncodings ; encodage non pris en charge : refus explicite)."""
+    from core.matroska.content_encoding import ContentEncodingError, track_encodings
+    from core.matroska.reader import MatroskaReader
+
+    def check() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise SubtitleSyncError("Lecture annulée.")
+
+    try:
+        reader = MatroskaReader(Path(path))
+        reader.on_cluster = check
+        tracks = reader.tracks()
+    except (OSError, ValueError) as exc:
+        raise VobSubReadError(f"Matroska illisible ({exc}).") from exc
+    if not 0 <= stream_index < len(tracks) or tracks[stream_index].codec_id != VOBSUB_CODEC_ID:
+        raise VobSubReadError(f"Piste {stream_index} : pas de sous-titres VobSub.")
+    track = tracks[stream_index]
+    try:
+        encodings = track_encodings(track)
+        private = encodings.decode_private(track.codec_private)
+    except ContentEncodingError as exc:
+        raise VobSubReadError(f"Sous-titres VobSub : encodage de la piste non pris en charge ({exc}).") from exc
+
+    def blocks() -> Iterator[tuple[int, int | None, bytes]]:
+        for block in reader.blocks(track_numbers={track.number}, on_cluster=check):
+            time_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+            duration_ns = block.duration_ns if block.duration_ns is not None else (
+                None if block.duration_ms is None else block.duration_ms * 1_000_000)
+            try:
+                payload = encodings.decode_frame(block.payload)
+            except ContentEncodingError as exc:
+                raise VobSubReadError(f"Sous-titres VobSub : bloc illisible ({exc}).") from exc
+            yield time_ns, duration_ns, payload
+
+    try:
+        return track_from_blocks(blocks(), private, default_duration_ns=track.default_duration_ns or None,
+                                 budget=budget)
+    except (OSError, ValueError) as exc:
+        raise VobSubReadError(f"Blocs VobSub illisibles ({exc}).") from exc
+
+
+def state_cues(track: VobSubTrack, *, origin_ns: int = 0, track_key: str = "",
+               observation_end_ms: float | None = None) -> list[SubtitleCue]:
+    """États d'écran → répliques sur l'axe source (ms), règles de :func:`core.subtitles.pgs.state_cues`."""
+    return screen_state_cues(track.states, origin_ns=origin_ns, track_key=track_key,
+                             observation_end_ms=observation_end_ms)
+
+
+# ── Rendu ───────────────────────────────────────────────────────────────────────────────────────────────────────
+def _nibbles(payload: bytes) -> bytes:
+    """Quartets du paquet, un par octet, suivis de 4 quartets nuls (lecture au-delà de la fin : zéros)."""
+    raw = np.frombuffer(payload, dtype=np.uint8)
+    out = np.zeros(2 * raw.size + 4, dtype=np.uint8)
+    out[0:2 * raw.size:2] = raw >> 4
+    out[1:2 * raw.size:2] = raw & 0x0F
+    return out.tobytes()
+
+
+def decode_field(nibbles: bytes, size: int, start: int, width: int, lines: int) -> tuple[list[int], list[int]]:
+    """Lignes d'un champ (RLE 2 bits de ``dvdsubdec``) : valeurs et longueurs des répétitions ; ``size`` : octets du
+    paquet (lecture bornée comme ``dvdsubdec``) ; répétition au-delà de la ligne ou données épuisées : erreur."""
+    values: list[int] = []
+    counts: list[int] = []
+    limit = 2 * size
+    position = 2 * start
+    for _ in range(lines):
+        column = 0
+        while column < width:
+            if position > limit:
+                raise VobSubDecodeError("RLE VobSub tronqué")
+            code = nibbles[position]
+            if code >= 4:
+                position += 1
+            elif code:
+                code = (code << 4) | nibbles[position + 1]
+                position += 2
+            else:
+                code = nibbles[position + 1]
+                if code >= 4:
+                    code = (code << 4) | nibbles[position + 2]
+                    position += 3
+                else:
+                    code = (code << 8) | (nibbles[position + 2] << 4) | nibbles[position + 3]
+                    position += 4
+            run = code >> 2
+            if not run:
+                run = width - column  # fin de ligne
+            elif run > width - column:
+                raise VobSubDecodeError("RLE VobSub hors de la ligne")
+            values.append(code & 3)
+            counts.append(run)
+            column += run
+        position += position & 1  # ligne alignée sur l'octet
+    return values, counts
+
+
+def decode_indices(payload: bytes, area: _Quad, offsets: tuple[int, int]) -> np.ndarray:
+    """Valeurs de pixel (0–3) de la zone : champ haut sur les lignes paires, champ bas sur les impaires."""
+    width, height = area[2] - area[0] + 1, area[3] - area[1] + 1
+    size = _u16(payload, 0)
+    nibbles = _nibbles(payload[:size])
+    out = np.empty((height, width), dtype=np.uint8)
+    for parity, (start, lines) in enumerate(((offsets[0], (height + 1) // 2), (offsets[1], height // 2))):
+        if start >= size:
+            raise VobSubDecodeError("adresse de champ hors du paquet")
+        values, counts = decode_field(nibbles, size, start, width, lines)
+        out[parity::2] = np.repeat(np.array(values, dtype=np.uint8), counts).reshape(lines, width)
+    return out
+
+
+def decode_cost(width: int, height: int, size: int) -> int:
+    """Octets réservés pour décoder les index d'une zone ``width`` × ``height`` d'un paquet de ``size`` octets : index
+    et champ décodé (2 par pixel), quartets et répétitions du paquet (au plus une par quartet : listes et tableaux, 64
+    par octet), mémoire de travail."""
+    return 2 * width * height + 64 * size + _RENDER_WORK_BYTES
+
+
+def render_cost(state: VobSubScreenState) -> int:
+    """Octets réservés pour rendre l'état : décodage des index (:func:`decode_cost`), RGBA et RGBA d'une bande de
+    CHG_COLCON (8 par pixel)."""
+    width, height = state.area[2] - state.area[0] + 1, state.area[3] - state.area[1] + 1
+    return decode_cost(width, height, _u16(state.payload, 0)) + 8 * width * height
+
+
+@contextmanager
+def rendered(state: VobSubScreenState, *, budget: DecodeBudget | None = None) -> Iterator[RenderedState]:
+    """Image RGBA de la zone visible de l'état (zone ∩ plan), réservée sur ``budget`` avant toute allocation et tant
+    que le bloc ``with`` l'utilise ; couleurs de la séquence, puis bandes de CHG_COLCON. RLE invalide ou budget
+    refusé : ``rgba`` ``None`` et avertissement."""
+    budget = budget or DecodeBudget()
+    box = state.bounds()
+    if box is None:
+        yield RenderedState(0, 0, None)
+        return
+    left, top, right, bottom = box
+    x1, y1 = state.area[0], state.area[1]
+    with ExitStack() as held:
+        try:
+            held.enter_context(budget.reserve(render_cost(state)))
+            indices = decode_indices(state.payload, state.area, state.offsets)
+        except (BudgetExceeded, VobSubDecodeError) as exc:
+            yield RenderedState(left, top, None, (f"VobSub : image non rendue ({exc}).",))
+            return
+        part = indices[top - y1:bottom - y1, left - x1:right - x1]
+        rgba = effective_table(state.colors, state.contrast, state.palette)[part]
+        for first, last, start, end, colors, contrast in _bands(state, box):
+            rgba[first:last, start:end] = effective_table(colors, contrast, state.palette)[part[first:last, start:end]]
+        del indices, part
+        yield RenderedState(left, top, rgba)
+
+
+def state_signature(state: VobSubScreenState, *, budget: DecodeBudget | None = None) -> ImageSignature | None:
+    """Empreinte de l'image de l'état (rendu et calcul sous le même budget, image libérée aussitôt) ; ``None`` pour un
+    état incomplet (son rendu reste possible, pour l'aperçu) ou si rien n'est rendu."""
+    if not state.complete:
+        return None
+    budget = budget or DecodeBudget()
+    with rendered(state, budget=budget) as image:
+        if image.rgba is None or image.warnings:
+            return None
+        return image_signature(image.rgba, image.x, image.y, state.plane, budget=budget)
+
+
+__all__ = [
+    "ColconBand", "INCOMPLETE_STATE_WARNING", "MAX_SPU_SIZE", "SpuSequence", "VOBSUB_CODEC_ID", "VobSubDecodeError",
+    "VobSubPacket", "VobSubParams", "VobSubReadError", "VobSubScreenState", "VobSubTrack", "decode_field",
+    "decode_cost", "decode_indices", "effective_table", "parse_codec_private", "parse_spu", "read_vobsub", "render_cost",
+    "rendered", "screen_states", "state_cues", "state_signature", "track_from_blocks",
+]

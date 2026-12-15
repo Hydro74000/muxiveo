@@ -1,54 +1,8 @@
-"""Sous-titres PGS (HDMV PG) : segments d'une piste Matroska ou d'un fichier ``.sup`` → états d'écran datés.
+"""Sous-titres PGS (piste Matroska ou ``.sup``) → états d'écran datés, selon les règles de ``pgssubdec``.
 
-**Flux de segments** reconstitué d'un bloc à l'autre : un segment par bloc (mapping Matroska), un jeu d'affichage par
-bloc (usage courant) ou un segment à cheval sur deux blocs. **Jeu d'affichage** = PCS … END, daté par le bloc (ou
-l'en-tête « PG ») de son PCS ; à instant égal, ordre du fichier ; jeu sans END jamais présenté, ses segments appliqués
-à l'époque (purge, composition, palettes, fenêtres, objets) : ``pgssubdec`` les traite à réception, END seul présente.
-
-**Machine d'époque**, règles de ``pgssubdec`` : état de composition = deux bits de poids fort ; tout état non normal
-(début d'époque, point d'acquisition, suite d'époque) purge objets et palettes, le début d'époque aussi les fenêtres ;
-la composition est toujours celle du PCS (drapeau de mise à jour de palette ignoré), deux objets au plus (au-delà :
-avertissement, les deux premiers retenus), placement hors du plan ramené en (0, 0) ; 64 objets et 8 palettes par
-époque (segment d'un objet ou d'une palette de plus ignoré, avertissement ; les jeux qui ont rempli la table deviennent
-des dépendances d'une image qui emploie l'entrée refusée) ; palettes complétées entrée par entrée
-(provenance gardée), versions d'objets, objets fragmentés (ODS premier / suite / dernier, même version, longueur
-déclarée jamais dépassée), recadrage, forcés. PCS illisible (tronqué, plan hors bornes) : jeu ignoré, l'écran ne
-change pas.
-
-**État d'écran** : intervalle où l'image visible ne change pas. Clé = pixels présentés : empreinte additive
-(:mod:`core.subtitles.pixel_hash`) de la couleur RGBA, du forçage et de la position dans le plan de chaque pixel
-non transparent des zones visibles (objet recadré ∩ fenêtre ∩ plan), sommée sur les placements disjoints ; index
-décodés sous budget une fois par objet, zone et place, quelle que soit la palette. Même image ⇒ même clé, quels que
-soient le RLE, les index, la palette qui la produit, la partie de l'objet montrée, ses marges transparentes, le
-découpage de l'image en placements disjoints ou leur ordre ; même clé ⇒ même image, sauf collision de l'empreinte
-(non cryptographique : improbable par accident, possible par construction) ; placements qui se chevauchent :
-empreinte de chacun dans l'ordre de composition (deux compositions de même rendu peuvent différer, clé prudente).
-Position (haut / bas) : lignes des pixels non transparents, relevées avec la clé (boîte des placements pour une
-image non vérifiée). Placement sans pixel opaque dans sa zone écarté, écran sans rien de visible = pas d'état.
-Décodage refusé par le budget : placement réputé visible, objet gardé mais non vérifié (état incomplet),
-avertissement ; RLE illisible : objet invalide, une erreur par objet. Début = jeu qui compose
-l'image ; fin = prochain jeu qui la change, bornée par la ``BlockDuration`` de la dernière présentation acceptée
-(absente : jusqu'au changement suivant) ; un jeu sans effet visible est rattaché à l'état en cours, aussi à
-l'instant exact de l'échéance (présentations contiguës ; sa durée, ou son absence, remplace l'échéance ; ses
-dépendances s'ajoutent), un jeu ignoré ne prolonge rien ; dernier état sans fin : ouvert (``end_ns`` ``None``,
-fin d'observation finie : :func:`state_cues`). Objet invalide (fragment incomplet ou contradictoire, dimensions
-hors du plan courant ou de 4 096 × 4 096, longueur incohérente, recadrage hors de l'objet, RLE illisible),
-ressource absente ou composition tronquée : état marqué incomplet, jamais fusionné, gardé même sans rien de
-visible, avertissement. Dépendances (ressources de l'image, pas ses bornes : un état peut s'ouvrir sur une image
-déjà vue avant un effacement) : jeux qui ont défini l'époque, la dernière purge, la composition, la palette et
-chacune de ses entrées, les fenêtres et les objets affichés, ou rendu invalide un objet absent.
-
-À la lecture, seuls les index des objets montrés sont décodés (clé) : :func:`rendered` compose l'image RGBA à la
-demande, chaque tampon réservé d'abord sous un :class:`~core.subtitles.budget.DecodeBudget`. Couleurs : chaque entrée
-de palette Y'CbCr à plage limitée convertie en RGB à sa définition, en arithmétique entière de ``pgssubdec``
-(``YUV_TO_RGB1_CCIR`` ou ``YUV_TO_RGB1_CCIR_BT709``, puis ``YUV_TO_RGB2_CCIR`` de libavutil : au bit près, sans
-tableau alloué), en BT.709 si le plan du jeu qui la définit dépasse 576 lignes ou n'est pas encore connu, BT.601
-sinon (une palette reprise garde sa conversion). Palette admise après une purge : entrées non définies transparentes
-(``pgssubdec`` peut retrouver dans l'emplacement réutilisé les entrées d'une palette purgée : non reproduit, résultat
-déterministe retenu). ``pgssubdec`` rend
-l'objet entier, sans recadrage ni fenêtre : un oracle FFmpeg (réécriture) doit en tenir compte. Instants bruts en ns
-(bloc Matroska ou PTS 90 kHz) ; l'axe source s'obtient en retirant l'origine que FFmpeg retire de l'entrée
-(:func:`state_cues`).
+État d'écran = intervalle où l'image visible ne change pas ; clé = empreinte des pixels visibles
+(:mod:`core.subtitles.pixel_hash`). Décodage et rendu sous :class:`~core.subtitles.budget.DecodeBudget`.
+Instants bruts en ns ; axe source : :func:`state_cues`.
 """
 from __future__ import annotations
 
@@ -60,7 +14,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypeVar
+from typing import Protocol, TypeVar
 
 import numpy as np
 
@@ -177,10 +131,7 @@ class PgsScreenState:
     display_sets: tuple[int, ...]
     dependencies: tuple[int, ...]
     complete: bool
-    #: Clé de l'image présentée : même image ⇒ même clé pour des placements disjoints, quels que soient leur
-    #: découpage, leur ordre et leurs marges transparentes ; même clé ⇒ même image sauf collision (empreinte non
-    #: cryptographique) ; placements qui se chevauchent : empreinte de chacun dans l'ordre de composition (deux
-    #: compositions de même rendu peuvent différer : clé prudente).
+    #: Clé de l'image présentée (même image ⇒ même clé) ; placements qui se chevauchent : clé prudente.
     key: str
     #: Lignes (haut, bas exclu) des pixels non transparents, relevées avec la clé ; ``None`` : non vérifiées.
     ink_rows: tuple[int, int] | None = None
@@ -203,8 +154,8 @@ class PgsScreenState:
 
     @property
     def position(self) -> str:
-        """``top`` si l'image occupe la moitié haute du plan, ``bottom`` sinon : lignes de ses pixels non transparents
-        (marges transparentes sans effet), à défaut boîte des placements."""
+        """``top`` si les pixels non transparents (alpha > 0) occupent la moitié haute du plan, ``bottom`` sinon ;
+        la signature (:func:`state_signature`) juge sur alpha ≥ 128."""
         if self.ink_rows is not None:
             top, bottom = self.ink_rows
         else:
@@ -438,6 +389,7 @@ def _palette(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> Non
                             f"{index}), segment ignoré (pgssubdec).")
             return
         epoch.palette_entries[data[0]] = index
+    # Après une purge, pgssubdec peut retrouver d'anciennes entrées dans l'emplacement réutilisé : non reproduit.
     table = bytearray(previous[0] if previous is not None else bytes(1024))
     sources = list(previous[1]) if previous is not None else [-1] * 256
     bt709 = not 0 < epoch.plane[1] <= 576  # hauteur du jeu (pgssubdec : inconnue = BT.709)
@@ -906,13 +858,39 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
         raise PgsReadError(f"Blocs PGS illisibles ({exc}).") from exc
 
 
+class ScreenState(Protocol):
+    """État d'écran d'une piste image (PGS, VobSub) tel que le lisent les répliques."""
+
+    @property
+    def start_ns(self) -> int: ...
+
+    @property
+    def end_ns(self) -> int | None: ...
+
+    @property
+    def key(self) -> str: ...
+
+    @property
+    def forced(self) -> bool: ...
+
+    @property
+    def position(self) -> str: ...
+
+
 def state_cues(track: PgsTrack, *, origin_ns: int = 0, track_key: str = "",
                observation_end_ms: float | None = None) -> list[SubtitleCue]:
+    """États d'écran → répliques sur l'axe source (ms) : :func:`screen_state_cues`."""
+    return screen_state_cues(track.states, origin_ns=origin_ns, track_key=track_key,
+                             observation_end_ms=observation_end_ms)
+
+
+def screen_state_cues(states: Iterable[ScreenState], *, origin_ns: int = 0, track_key: str = "",
+                      observation_end_ms: float | None = None) -> list[SubtitleCue]:
     """États d'écran → répliques sur l'axe source (ms), texte vide, ``image`` = clé de l'état. Fin d'observation
     finie d'un état ouvert : ``observation_end_ms`` (durée de la piste ou du média, sur l'axe source) si elle suit son
     début, sinon début + 5 s ; l'état lui-même reste ouvert."""
     cues: list[SubtitleCue] = []
-    for rank, state in enumerate(track.states):
+    for rank, state in enumerate(states):
         start_ms = to_source_axis(state.start_ns, origin_ns)
         if state.end_ns is not None:
             stop_ms = to_source_axis(state.end_ns, origin_ns)
@@ -944,8 +922,11 @@ def _visible_box(plane: tuple[int, int], placement: PgsPlacement,
 
 
 def palette_rgba(entries: bytes, plane_height: int) -> np.ndarray:
-    """Palette (Y, Cr, Cb, alpha) × 256 à plage limitée → RGBA 8 bits, arithmétique de ``pgssubdec`` ; BT.709 au-delà
-    de 576 lignes (ou hauteur inconnue), BT.601 sinon ; entrée transparente : (0, 0, 0, 0)."""
+    """Palette (Y, Cr, Cb, alpha) × 256 à plage limitée (1 024 octets exactement, sinon ``ValueError``) → RGBA 8 bits,
+    arithmétique de ``pgssubdec`` ; BT.709 au-delà de 576 lignes (ou hauteur inconnue), BT.601 sinon ; entrée
+    transparente : (0, 0, 0, 0)."""
+    if len(entries) != 1024:
+        raise ValueError(f"palette de {len(entries)} octets, 1 024 attendus (256 entrées Y, Cr, Cb, alpha)")
     bt709 = not 0 < plane_height <= 576
     converted = b"".join(_entry_rgba(entries[offset], entries[offset + 1], entries[offset + 2], entries[offset + 3],
                                        bt709) for offset in range(0, 1024, 4))
@@ -965,11 +946,8 @@ def _entry_rgba(luma: int, cr: int, cb: int, alpha: int, bt709: bool) -> bytes:
 
 @contextmanager
 def rendered(state: PgsScreenState, *, budget: DecodeBudget | None = None) -> Iterator[RenderedState]:
-    """Image RGBA de la zone visible de l'état, réservée sur ``budget`` avant son allocation (avec les tables de la
-    palette, convertie à la lecture) et tant que le bloc ``with`` l'utilise ; temporaires de chaque objet (indices,
-    mémoire de travail du décodage, couleurs, masque) réservés puis rendus après placement ; pixels transparents d'un
-    objet sans effet sur les autres. Objet refusé (budget, RLE invalide) : écarté avec avertissement, image partielle
-    (aucune empreinte n'en est tirée : :func:`state_signature`) ; image refusée : ``rgba`` ``None``."""
+    """Image RGBA de la zone visible, chaque tampon réservé sur ``budget`` avant allocation ; objet refusé : écarté
+    avec avertissement (image partielle, sans empreinte) ; image refusée : ``rgba`` ``None``."""
     budget = budget or DecodeBudget()
     box = state.bounds()
     if box is None or state.palette is None:
@@ -1026,6 +1004,6 @@ def state_signature(state: PgsScreenState, *, budget: DecodeBudget | None = None
 __all__ = [
     "INCOMPLETE_STATE_WARNING", "MAX_COMPOSITION_OBJECTS", "MAX_DIMENSION", "MAX_EPOCH_OBJECTS", "MAX_EPOCH_PALETTES",
     "PGS_CODEC_ID", "PgsDisplaySet", "PgsObject", "PgsPlacement", "PgsReadError", "PgsScreenState", "PgsTrack",
-    "RenderedState", "palette_rgba", "read_pgs", "rendered", "screen_states", "state_cues", "state_signature",
-    "sup_segments", "track_from_blocks", "track_from_segments",
+    "RenderedState", "ScreenState", "palette_rgba", "read_pgs", "rendered", "screen_state_cues", "screen_states",
+    "state_cues", "state_signature", "sup_segments", "track_from_blocks", "track_from_segments",
 ]

@@ -616,6 +616,23 @@ def test_the_position_follows_the_visible_pixels_not_the_transparent_margins() -
     assert (unverified.complete, unverified.ink_rows, unverified.position) == (False, None, "bottom")  # boîte
 
 
+def test_faint_pixels_count_for_the_position_but_not_for_the_signature() -> None:
+    # 20 lignes opaques (510 à 529) puis 80 lignes d'alpha 1 : rendues (position « bottom »), hors de l'encre franche
+    image = [[1, 1, 1, 1]] * 20 + [[2, 2, 2, 2]] * 80
+    faint = [pcs([(0, 0, False, 100, 510)]), wds([(0, 0, 0, 1920, 1080)]), pds([(1, *WHITE), (2, 235, 128, 128, 1)]),
+             *ods(0, image), end()]
+    (state,) = track_from_segments(stamped((1.0, faint), (2.0, clear()))).states
+    assert (state.ink_rows, state.position) == ((510, 610), "bottom")
+    signature = state_signature(state)
+    assert signature is not None and signature.position == "top"
+
+
+def test_palette_rgba_needs_exactly_256_entries() -> None:
+    for size in (1020, 1028, 2048):
+        with pytest.raises(ValueError, match="1 024 attendus"):
+            palette_rgba(bytes(size), 1080)
+
+
 def _ffmpeg_rgb(luma: int, cr: int, cb: int, bt709: bool) -> list[int]:
     """Macros de libavutil/colorspace.h recopiées telles quelles (YUV_TO_RGB1_CCIR[_BT709], YUV_TO_RGB2_CCIR)."""
     def fix(value: float) -> int:
