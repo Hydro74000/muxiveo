@@ -170,9 +170,18 @@ def refreshed(listening: Listening, resolver: ListenResolver, plan: ListenPlan, 
                    refused=resolver.refusal(plan, cancel_cb=cancel_cb))
 
 
+def _placed_alike(first: ListenPlacement | None, second: ListenPlacement | None) -> bool:
+    """Même rendu : synchro appliquée identique (pas la confiance d'une mesure), même piste, même axe, même fondu."""
+    if first is None or second is None:
+        return first is second
+    return (same_applied_sync(first.calibration, second.calibration)
+            and (first.axis_ms, first.audio, first.crossfade_ms) == (second.axis_ms, second.audio, second.crossfade_ms))
+
+
 def sound_moved(before: Listening, after: Listening) -> bool:
     """L'extrait rendu n'est plus celui de la sortie : son placé autrement, ou départ (place de la référence)."""
-    return after.audio != before.audio or (not before.absolute and after.reference != before.reference)
+    return not _placed_alike(before.audio, after.audio) or (
+        not before.absolute and not _placed_alike(before.reference, after.reference))
 
 
 def _moved(before: ListenPlan, after: ListenPlan, keys: Sequence[TrackKey | None]) -> bool:

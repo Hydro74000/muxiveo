@@ -25,6 +25,7 @@ from core.workflows.listen_session import (
     listening_moved,
     preferred_track,
     prepare_listening,
+    sound_moved,
 )
 from core.workflows.remux_models import RemuxConfig, RemuxError, SourceInput, TrackEntry
 from core.workflows.remux_sync_rewrite import SyncRewriteSettings
@@ -422,6 +423,16 @@ def test_a_sound_moved_by_another_track_stops_the_listening(qt_app, session, ben
     panel.listen.plan_changed()
     _wait(qt_app, lambda: not panel.listen.active)
     assert not panel.playing and session.refreshed == 1
+
+
+def test_only_an_applied_change_of_the_sound_stops_the_listening() -> None:
+    cuts = ListenPlacement(_CUT, audio=WindowTrack(Path("/films/donneur.mkv"), 0, 48_000, 0.0))
+    heard = Listening(cuts, 0, 15_000, ListenPlacement(_SILENCE))
+    surer = replace(heard, audio=replace(cuts, calibration=replace(_CUT, confidence=0.5)), refused="autre motif")
+    assert not sound_moved(heard, surer)  # confiance d'une mesure : même rendu
+    assert sound_moved(heard, replace(heard, audio=replace(cuts, calibration=_SILENCE)))
+    assert sound_moved(heard, replace(heard, reference=ListenPlacement(_CUT)))
+    assert not sound_moved(replace(heard, absolute=True), replace(heard, absolute=True, reference=ListenPlacement(_CUT)))
 
 
 def test_a_target_moved_during_the_preparation_is_shown_at_its_new_place(qt_app, session, bench) -> None:
