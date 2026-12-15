@@ -454,3 +454,90 @@ def test_chg_colcon_bands_and_columns_are_counted() -> None:
     track = vobsub_from_blocks([(S, None, payload)], PRIVATE, on_kept=kept.append)
     assert len(track.packets[0].sequences[0].colcon) == 100
     assert sum(kept) >= 100 * 15 * 256
+
+
+def _scenario() -> tuple[list, int]:
+    """Objet fragmenté, palette seule, objet affiché remplacé, fusion à clé égale, purge d'époque ouverte, segment
+    inconnu ; renvoie aussi la taille du RLE de l'objet remplacé (débit à ne jamais rendre tant qu'il est affiché)."""
+    rng = random.Random(11)
+    big_a = [[rng.randint(0, 1) for _ in range(300)] for _ in range(30)]
+    big_b = [[rng.randint(0, 1) for _ in range(300)] for _ in range(30)]
+    again = [pcs([(0, 0, False, 100, 900)], state=0), end()]
+    sets = [
+        (1.0, show(parts=2)),
+        (2.0, [pcs([(0, 0, False, 100, 900)], state=0, palette_update=True), pds([(1, 200, 128, 128, 250)]), end()]),
+        (3.0, [pcs([(0, 0, False, 100, 900)], state=0), *ods(0, big_a, version=1), bytes([0x99, 0, 1, 0]), end()]),
+        (4.0, again),
+        (5.0, show(big_b)),
+        (6.0, clear()),
+    ]
+    return stamped(*sets), len(rle([list(row) for row in big_a]))
+
+
+def _expected_pgs(track) -> int:
+    """Débit attendu d'une piste lue par ``track_from_segments`` (forfaits du lecteur, calcul indépendant)."""
+    segments = sum(len(display_set.segments) for display_set in track.display_sets)
+    objects = {id(found): found for state in track.states for found in state.objects if found is not None}
+    palettes = {id(state.palette): state.palette for state in track.states if state.palette is not None}
+    return (128 * segments + sum(len(found.rle) + 128 for found in objects.values())
+            + sum(len(palette) + 128 for palette in palettes.values())
+            + sum(512 + 256 * len(state.placements) + 40 * (len(state.display_sets) + len(state.dependencies))
+                  for state in track.states))
+
+
+def test_pgs_debits_are_exact_and_a_shown_object_is_never_given_back_early() -> None:
+    segments, replaced = _scenario()
+    kept: list[int] = []
+    track = track_from_segments(segments, on_kept=kept.append)
+    assert len(track.states) == 4 and any("inconnu" in warning for warning in track.warnings)
+    assert sum(kept) == _expected_pgs(track)
+    assert min(itertools.accumulate(kept)) >= 0
+    assert -(replaced + 128) not in kept  # l'objet affiché n'est jamais rendu, même remplacé ou purgé
+
+
+def test_every_refused_debit_leaves_nothing_counted() -> None:
+    segments, _replaced = _scenario()
+    positives = sum(1 for size in _debits(segments) if size > 0)
+    for refused in range(1, positives + 1):
+        store = SubtitleTrackStore(1 << 30)
+
+        def read(load, refused=refused):
+            seen, balance = [0], [0]
+
+            def debit(size: int) -> None:
+                if size > 0:
+                    seen[0] += 1
+                    if seen[0] == refused:
+                        raise StoreRefused("Sous-titres : refus injecté.")
+                balance[0] += size
+                assert balance[0] >= 0, "débit rendu deux fois"
+                load.grow(size)
+
+            return track_from_segments(segments, on_kept=debit)
+
+        with pytest.raises(StoreRefused, match="injecté"):
+            store.get(TrackRequest(("refus", refused), read))
+        assert store.used == 0 and store.cached() == {}
+
+
+def _debits(segments) -> list[int]:
+    kept: list[int] = []
+    track_from_segments(segments, on_kept=kept.append)
+    return kept
+
+
+def test_vobsub_debits_are_exact_and_merged_pieces_are_given_back() -> None:
+    blocks = [(S * rank, None, shown(None)) for rank in range(1, 6)]  # même image contiguë : un seul état
+    kept: list[int] = []
+    track = vobsub_from_blocks(blocks, PRIVATE, on_kept=kept.append)
+    assert len(track.states) == 1 and len(track.states[0].packets) == 5
+    sequences = sum(256 for packet in track.packets for _sequence in packet.sequences)
+    assert sum(kept) == 256 * len(track.packets) + sequences + 512 + 40 * 5
+    assert min(itertools.accumulate(kept)) >= 0
+
+
+def test_warnings_of_a_reading_are_bounded() -> None:
+    invalid = bytes([7, 0, 2]) * 2000  # CHG_COLCON sans paramètres, répétée
+    payload = spu([(0, STA + COLORS + OPAQUE + invalid), (90, STP)])
+    track = vobsub_from_blocks([(S, None, payload)] * 3, PRIVATE)
+    assert 1 < len(track.warnings) <= 201 and "non détaillé" in track.warnings[-1]

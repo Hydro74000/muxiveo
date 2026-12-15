@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Iterator
+from collections.abc import Callable, Hashable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Generic, TypeVar
 
@@ -89,6 +89,38 @@ class DecodeBudget:
             self.release(size)
 
 
+#: Avertissements détaillés gardés par lecture ; les suivants sont seulement comptés.
+WARNINGS_LIMIT = 200
+
+
+class BoundedWarnings(list[str]):
+    """Avertissements d'une lecture, mémoire bornée : au-delà de :data:`WARNINGS_LIMIT`, comptés sans être gardés."""
+
+    def __init__(self, limit: int = WARNINGS_LIMIT) -> None:
+        super().__init__()
+        self.limit = limit
+        self.omitted = 0
+
+    def append(self, message: str) -> None:
+        if len(self) < self.limit:
+            super().append(message)
+        else:
+            self.omitted += 1
+
+    def extend(self, messages: Iterable[str]) -> None:
+        for message in messages:
+            self.append(message)
+
+    def summary(self) -> tuple[str, ...]:
+        """Avertissements gardés, puis le nombre de ceux qui ne l'ont pas été."""
+        tail = (f"… {self.omitted} autre(s) avertissement(s) non détaillé(s).",) if self.omitted else ()
+        return (*self, *tail)
+
+
+def warnings_tuple(warnings: list[str]) -> tuple[str, ...]:
+    return warnings.summary() if isinstance(warnings, BoundedWarnings) else tuple(warnings)
+
+
 _K = TypeVar("_K", bound=Hashable)
 _V = TypeVar("_V")
 
@@ -133,4 +165,4 @@ class BudgetCache(Generic[_K, _V]):
         return len(self._entries)
 
 
-__all__ = ["BudgetCache", "BudgetExceeded", "CACHE_ENTRY_OVERHEAD", "DEFAULT_DECODE_BUDGET_BYTES", "DecodeBudget"]
+__all__ = ["BoundedWarnings", "BudgetCache", "BudgetExceeded", "CACHE_ENTRY_OVERHEAD", "DEFAULT_DECODE_BUDGET_BYTES", "DecodeBudget", "WARNINGS_LIMIT", "warnings_tuple"]

@@ -49,7 +49,7 @@ class TrackLoad:
         refus ; rendus : le débit au-delà de la réservation revient au plafond."""
         size = int(size)
         if size < 0:
-            self.kept = max(0, self.kept + size)
+            self.kept += size  # jamais négatif si chaque débit est rendu une seule fois
             give = min(self._extra, self.held - self.kept)
             if give > 0:
                 self._extra -= give
@@ -246,6 +246,12 @@ class SubtitleTrackStore:
                     self._undo(joined, notify=False)
                     raise StoreRefused(f"Sous-titres : pistes refusées, elles ne tiennent pas ensemble sous le "
                                        f"plafond de mémoire ({_mib(present + need)} pour {_mib(self.limit)}).")
+                # Pistes épinglées hors de la demande : aucune attente ne leur fera de place.
+                pinned = sum(entry.size for key, entry in self._entries.items() if entry.pins and key not in joined)
+                if missing and pinned + present + need > self.limit:
+                    self._undo(joined, notify=False)
+                    raise StoreRefused(f"Sous-titres : mémoire occupée par les pistes affichées ({_mib(pinned)} sur "
+                                       f"{_mib(self.limit)}) ; pistes refusées.")
                 if not missing or self.ceiling.hold(need):
                     try:
                         for request in missing:

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import pixel_hash
-from .budget import BudgetCache, BudgetExceeded, DecodeBudget
+from .budget import BoundedWarnings, BudgetCache, BudgetExceeded, DecodeBudget, warnings_tuple
 from .cues import SubtitleCue, SubtitleSyncError, track_timestamp_scale
 from .pgs import RenderedState, screen_state_cues
 from .signature import ImageSignature, image_signature
@@ -474,11 +474,11 @@ def _plane(params: VobSubParams, area: _Quad) -> tuple[int, int]:
 _PIXEL_WORK_BYTES = 4 * pixel_hash.BLOCK + pixel_hash.COLOUR_WORK_BYTES
 #: Mémoire des tables de couleurs d'un état (bandes de CHG_COLCON comprises), par octet du paquet.
 _TABLE_WORK_PER_BYTE = 64
-#: Octets comptés pour chaque charge, paquet, séquence et état gardés (objets Python autour).
-_KEPT_OVERHEAD = 128
+#: Octets comptés pour chaque paquet, séquence, état et référence gardés (objets Python autour).
 _PACKET_BYTES = 256
 _SEQUENCE_BYTES = 256
 _STATE_BYTES = 512
+_REF_BYTES = 40
 #: Bande et colonne de CHG_COLCON gardées (objets Python : bande, tuples de la colonne, couleurs, contrastes).
 _BAND_BYTES = 256
 _COLUMN_BYTES = 256
@@ -771,7 +771,10 @@ def _screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warnin
     if pixels.refused:
         warnings.append(f"VobSub : {pixels.refused} image(s) montrée(s) sans décodage (budget refusé) : visibilité "
                         "non vérifiée, états marqués incomplets.")
-    return _merge(pieces, warnings)
+    merged = _merge(pieces, warnings)
+    if on_kept is not None:  # forfaits des morceaux réunis rendus, références des états gardés débitées
+        on_kept(_REF_BYTES * sum(len(state.packets) for state in merged) - _STATE_BYTES * (len(pieces) - len(merged)))
+    return merged
 
 
 def _merge(pieces: list[VobSubScreenState], warnings: list[str]) -> list[VobSubScreenState]:
@@ -805,7 +808,7 @@ def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], codec_pri
                       check: Callable[[], None] | None = None) -> VobSubTrack:
     """Piste VobSub depuis des blocs Matroska décodés (instant ns, ``BlockDuration`` ns, paquet SPU) ; ``on_kept`` /
     ``check`` : voir :func:`screen_states` (paquets et séquences comptés, annulation à chaque bloc)."""
-    warnings: list[str] = []
+    warnings: list[str] = BoundedWarnings()
     params = parse_codec_private(codec_private, warnings)
     packets = []
     for index, (time_ns, duration_ns, payload) in enumerate(blocks):
@@ -818,7 +821,7 @@ def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], codec_pri
         packets.append(VobSubPacket(index, time_ns, duration_ns, payload, sequences, kept_colors, kept_contrast))
     states = screen_states(packets, params, warnings, default_duration_ns=default_duration_ns, budget=budget,
                            on_kept=on_kept, check=check)
-    return VobSubTrack(params, tuple(packets), tuple(states), tuple(warnings))
+    return VobSubTrack(params, tuple(packets), tuple(states), warnings_tuple(warnings))
 
 
 def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Event | None = None,
@@ -890,7 +893,7 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
             except ContentEncodingError as exc:
                 raise VobSubReadError(f"Sous-titres VobSub : bloc illisible ({exc}).") from exc
             if on_kept is not None:
-                on_kept(len(payload) + _KEPT_OVERHEAD)
+                on_kept(len(payload))  # forfait compté par paquet
             yield frame_ns, duration_ns, payload
 
     try:

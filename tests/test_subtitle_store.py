@@ -486,3 +486,20 @@ def test_a_cancellation_already_set_serves_nothing_and_pins_nothing() -> None:
                        cancel_event=cancel)
     assert store.cached() == {"a": (20, 0), "b": (20, 0)}
     assert all(entry.holds == 0 for entry in store._entries.values())
+
+
+def test_an_admission_made_impossible_by_pinned_tracks_is_refused_at_once() -> None:
+    store = SubtitleTrackStore(100)
+    store.get(TrackRequest("x", _reader(80), 80), pin=True)
+    started, release = threading.Event(), threading.Event()
+    blocker = threading.Thread(target=lambda: store.get(TrackRequest("c", _reader(10, started=started,
+                                                                                      release=release), 10)))
+    blocker.start()
+    assert started.wait(5)
+    begun = time.monotonic()
+    with pytest.raises(StoreRefused, match="pistes affichées"):
+        store.get_pair(TrackRequest("a", _reader(15), 15), TrackRequest("b", _reader(15), 15))
+    assert time.monotonic() - begun < 0.5  # C, même rendue, ne ferait pas de place : aucune attente
+    release.set()
+    blocker.join(5)
+    assert store.cached()["x"] == (80, 1)
