@@ -234,6 +234,9 @@ def test_last_open_state_gets_a_finite_observation_end_for_the_cues() -> None:
     assert [(cue.start_ms, cue.end_ms, cue.image, cue.cue_id) for cue in cues] == [
         (1000, 6000, track.states[0].key, ("vob", 0))]
     assert state_cues(track, origin_ns=S // 2, observation_end_ms=20_000)[0].end_ms == 20_000
+    closed = track_from_blocks([(S, None, shown())], PRIVATE)
+    (cue,) = state_cues(closed, origin_ns=S // 4)
+    assert (cue.start_ms, cue.end_ms) == (750, 750 + ticks_ns(180) / 1e6)
 
 
 def test_packet_without_start_command_is_shown_from_its_time() -> None:
@@ -382,7 +385,12 @@ _END = (0x0FFFFFFF).to_bytes(4, "big")
     colcon([(502, 501, [(103, (0, 3, 3, 3), (0, 15, 15, 15))])]),
     colcon([(501, 502, [(106, (0, 3, 3, 3), (0, 15, 15, 15)), (103, (0, 1, 1, 1), (0, 15, 15, 15))])]),
     colcon([(501, 502, [(103, (0, 3, 3, 3), (0, 15, 15, 15)), (103, (0, 1, 1, 1), (0, 15, 15, 15))])]),
-], ids=["fin-suivie-de-donnees", "lignes-inversees", "colonnes-decroissantes", "colonnes-egales"])
+    colcon([(501, 502, [(0x1064, (0, 3, 3, 3), (0, 15, 15, 15))])]),
+    colcon([(501 | 0x1000, 502, [(103, (0, 3, 3, 3), (0, 15, 15, 15))])]),
+    colcon([(501, 503, [(103, (0, 3, 3, 3), (0, 15, 15, 15))]), (503, 504, [(103, (0, 1, 1, 1), (0, 15, 15, 15))])]),
+    colcon([(503, 504, [(103, (0, 3, 3, 3), (0, 15, 15, 15))]), (501, 502, [(103, (0, 1, 1, 1), (0, 15, 15, 15))])]),
+], ids=["fin-suivie-de-donnees", "lignes-inversees", "colonnes-decroissantes", "colonnes-egales", "colonne-reservee",
+        "ligne-reservee", "bandes-chevauchantes", "bandes-decroissantes"])
 def test_inconsistent_chg_colcon_marks_the_state_incomplete(bands) -> None:
     track = track_from_blocks([(S, None, spu([(0, STA + COLORS + OPAQUE + bands), (90, STP)]))], PRIVATE)
     assert any("CHG_COLCON illisible" in warning for warning in track.warnings)
@@ -404,6 +412,19 @@ def test_several_bands_then_their_removal() -> None:
         assert image.rgba[..., 2].tolist() == [[255] * 8] * 4
 
 
+def test_bands_are_mapped_once_for_all_the_states_that_share_them(monkeypatch) -> None:
+    calls = []
+    original = vobsub_mod._band_map
+    monkeypatch.setattr(vobsub_mod, "_band_map", lambda *args: calls.append(1) or original(*args))
+    rows = [[1] * 8 for _ in range(4)]
+    bands = colcon([(500 + k, 500 + k, [(100 + k, (0, 3, 3, 3), (0, 15, 15, 15))]) for k in range(3)])
+    sequences = [(0, STA + COLORS + OPAQUE + bands)]
+    sequences += [(10 * k, quad(3, (0, 1 + k % 2, 2, 3))) for k in range(1, 60)] + [(700, STP)]
+    track = track_from_blocks([(S, None, spu(sequences, rows))], PRIVATE)
+    assert len(track.states) == 60 and len(calls) == 1
+    assert len({state.key for state in track.states}) == 2 and track.states[0].colcon.opaque
+
+
 def test_palette_is_read_like_ff_dvdsub_parse_palette() -> None:
     values = ", ".join(["0x00ff00", "FFFFFF"] + ["10"] * 14)
     assert parse_codec_private(f"palette: {values}\n".encode()).palette == (0x00FF00, 0xFFFFFF) + (0x10,) * 14
@@ -412,6 +433,10 @@ def test_palette_is_read_like_ff_dvdsub_parse_palette() -> None:
     warnings: list[str] = []
     assert parse_codec_private(b"palette: 000000 zz ffffff" + b" 0" * 14, warnings).palette is None
     assert "palette incomplète (1 couleurs)" in warnings[0]
+    negative = parse_codec_private(("palette: -10000000000000000," + " 0" * 15).encode()).palette
+    assert negative is not None and negative[0] == 0xFFFFFF  # saturé avant le signe, comme strtoul
+    assert parse_codec_private(b"palette: 1 2\n" + PRIVATE[PRIVATE.index(b"palette"):]).palette == PALETTE
+    assert parse_codec_private(PRIVATE + b"palette: 1 2\n").palette is None  # dernière ligne retenue
 
 
 @contextmanager
@@ -487,6 +512,14 @@ def test_backward_pointer_and_unknown_command_end_the_parsing_with_a_warning() -
     unknown = spu([(0, STA + COLORS + OPAQUE + b"\x09" + STP)])
     track = track_from_blocks([(S, None, unknown)], PRIVATE)
     assert any("0x09 inconnue" in warning for warning in track.warnings) and times(track) == [(S, None)]
+
+
+def test_registers_written_after_an_unreadable_image_are_still_passed_on() -> None:
+    payload = bytearray(spu([(0, STA + COLORS + OPAQUE), (90, quad(3, (0, 3, 3, 3))), (180, STP)]))
+    payload[4], payload[5] = 0x0F, 0xF0  # RLE illisible : dvdsubdec s'arrêterait à la première séquence
+    later = spu([(0, STA), (180, STP)], x=300)
+    track = track_from_blocks([(S, None, bytes(payload)), (5 * S, None, later)], PRIVATE)
+    assert track.states[-1].colors == (0, 3, 3, 3)  # choix : validité du RLE connue au décodage seulement
 
 
 def test_invalid_rle_is_not_rendered() -> None:
@@ -568,8 +601,10 @@ def _uint(element_id: int, value: int) -> bytes:
     return _el(element_id, value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big"))
 
 
-def _mkv(path: Path, blocks, *, codec="S_VOBSUB", private=PRIVATE, zlib_frames=False) -> None:
+def _mkv(path: Path, blocks, *, codec="S_VOBSUB", private=PRIVATE, zlib_frames=False, default_ms=None) -> None:
     track = _uint(0xD7, 1) + _uint(0x73C5, 1) + _uint(0x83, 0x11) + _el(0x86, codec.encode())
+    if default_ms is not None:
+        track += _uint(0x23E383, default_ms * 1_000_000)
     if zlib_frames:
         track += _el(0x63A2, zlib.compress(private))
         compression = _el(0x5034, _uint(0x4254, 0))
@@ -613,6 +648,20 @@ def test_laced_frames_are_dated_like_matroskadec(tmp_path) -> None:
     _mkv(path, [(1000, None, pair)])
     track = read_vobsub(path)
     assert times(track) == [(S, None)] and any("lacée(s)" in warning for warning in track.warnings)
+
+
+def test_laced_durations_are_split_in_matroska_units_like_matroskadec(tmp_path) -> None:
+    pair = (shown(None), shown(None, x=300))
+    path = tmp_path / "lace.mkv"
+    _mkv(path, [(1000, 4001, pair)])  # 4 001 ms en deux : 2 000 puis 2 001
+    assert times(read_vobsub(path)) == [(S, 3 * S), (3 * S, 5 * S + 1_000_000)]
+    _mkv(path, [(1000, None, pair)], default_ms=1500)  # DefaultDuration × frames
+    assert times(read_vobsub(path)) == [(S, 2 * S + S // 2), (2 * S + S // 2, 4 * S)]
+    _mkv(path, [(1000, 1, pair), (9000, None, shown(None, x=500))])  # première part nulle : suite non datée
+    track = read_vobsub(path)
+    assert times(track) == [(S, 9 * S), (9 * S, None)] and any("non datée" in warning for warning in track.warnings)
+    _mkv(path, [(1000, 0, shown(None))], default_ms=1500)  # durée nulle = absente
+    assert times(read_vobsub(path)) == [(S, 2 * S + S // 2)]
 
 
 def test_matroska_other_codec_and_cancellation_are_refused(tmp_path) -> None:

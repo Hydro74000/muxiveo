@@ -66,6 +66,29 @@ class ColconBand:
     columns: tuple[tuple[int, _Quad, _Quad], ...]
 
 
+class ColconBands(tuple[ColconBand, ...]):
+    """Bandes de CHG_COLCON (lignes croissantes, disjointes), avec leur empreinte et la présence d'un contraste non
+    nul, calculées une fois."""
+
+    digest: bytes
+    opaque: bool
+
+    def __new__(cls, bands: Iterable[ColconBand] = ()) -> ColconBands:
+        self = super().__new__(cls, bands)
+        digest = hashlib.blake2b(digest_size=16)
+        opaque = False
+        for band in self:
+            digest.update(_words(band.first_line, band.last_line, len(band.columns)))
+            for column, colors, contrast in band.columns:
+                digest.update(_words(column) + bytes([*colors, *contrast]))
+                opaque = opaque or any(contrast)
+        self.digest, self.opaque = digest.digest(), opaque
+        return self
+
+
+NO_BANDS = ColconBands()
+
+
 @dataclass(frozen=True)
 class SpuSequence:
     """Séquence de contrôle : délai (unités SPU), commandes retenues (``None`` : non fixé par la séquence)."""
@@ -78,7 +101,7 @@ class SpuSequence:
     contrast: _Quad | None = None
     area: _Quad | None = None
     offsets: tuple[int, int] | None = None
-    colcon: tuple[ColconBand, ...] | None = None
+    colcon: ColconBands | None = None
     #: CHG_COLCON présente mais illisible (bandes ignorées).
     colcon_invalid: bool = False
 
@@ -120,7 +143,7 @@ class VobSubScreenState:
     offsets: tuple[int, int]
     colors: _Quad
     contrast: _Quad
-    colcon: tuple[ColconBand, ...]
+    colcon: ColconBands
     forced: bool
     #: 16 couleurs RGB (0xRRGGBB) de la CodecPrivate ; ``None`` : niveaux de gris de ``dvdsubdec``.
     palette: tuple[int, ...] | None
@@ -179,8 +202,10 @@ def _palette_values(text: str) -> list[int]:
         if found is None:
             break
         digits = found[2].lstrip("0")
-        value = _ULONG_MAX if len(digits) > 16 else int(digits or "0", 16)  # strtoul sature
-        if found[1] == "-":
+        value = int(digits or "0", 16) if len(digits) <= 16 else _ULONG_MAX + 1
+        if value > _ULONG_MAX:  # strtoul sature, signe compris
+            value = _ULONG_MAX
+        elif found[1] == "-":
             value = -value & _ULONG_MAX
         values.append(value & 0xFFFFFF)
         position = _SEPARATORS.match(text, found.end()).end()  # type: ignore[union-attr]
@@ -203,6 +228,7 @@ def parse_codec_private(data: bytes, warnings: list[str] | None = None) -> VobSu
             if len(values) == 16:
                 palette = tuple(values)
             else:
+                palette = None
                 warnings.append(f"VobSub : palette incomplète ({len(values)} couleurs), niveaux de gris retenus.")
     return VobSubParams(size, palette)
 
@@ -225,22 +251,27 @@ class _Refused(Exception):
         self.colors, self.contrast = colors, contrast
 
 
-def _colcon(area: bytes) -> tuple[ColconBand, ...] | None:
-    """Paramètres de CHG_COLCON ; ``None`` si mal formés (fin absente ou suivie de données, colonnes tronquées ou non
-    croissantes, première ligne après la dernière)."""
+def _colcon(area: bytes) -> ColconBands | None:
+    """Paramètres de CHG_COLCON ; ``None`` si mal formés (fin absente ou suivie de données, bits réservés non nuls,
+    colonnes tronquées ou non croissantes, lignes inversées, bandes non croissantes ou qui se chevauchent)."""
     bands: list[ColconBand] = []
     position = 0
     while position + 4 <= len(area):
         word = int.from_bytes(area[position:position + 4], "big")
         position += 4
         if word == _COLCON_END:
-            return tuple(bands) if position == len(area) else None
+            return ColconBands(bands) if position == len(area) else None
         first, count, last = (word >> 16) & 0x0FFF, (word >> 12) & 0x0F, word & 0x0FFF
-        if not count or first > last or position + 6 * count > len(area):
+        if word >> 28 or not count or first > last or position + 6 * count > len(area):
+            return None
+        if bands and first <= bands[-1].last_line:
             return None
         columns = []
         for _ in range(count):
-            columns.append((_u16(area, position) & 0x0FFF, _quad(area, position + 2), _quad(area, position + 4)))
+            column = _u16(area, position)
+            if column >> 12:
+                return None
+            columns.append((column, _quad(area, position + 2), _quad(area, position + 4)))
             position += 6
         if any(later[0] <= earlier[0] for earlier, later in zip(columns, columns[1:])):
             return None
@@ -405,7 +436,7 @@ class _Display:
     contrast: _Quad
     area: _Quad | None = None
     offsets: tuple[int, int] | None = None
-    colcon: tuple[ColconBand, ...] = ()
+    colcon: ColconBands = NO_BANDS
     colcon_invalid: bool = False
 
 
@@ -419,8 +450,7 @@ def _shown_area(display: _Display) -> tuple[_Quad, tuple[int, int]] | None:
         return None
     if display.colcon_invalid:  # bandes illisibles : visibilité inconnue, état gardé (incomplet)
         return area, offsets
-    contrasts = [display.contrast, *(column[2] for band in display.colcon for column in band.columns)]
-    return (area, offsets) if any(any(values) for values in contrasts) else None
+    return (area, offsets) if any(display.contrast) or display.colcon.opaque else None
 
 
 def _plane(params: VobSubParams, area: _Quad) -> tuple[int, int]:
@@ -441,7 +471,6 @@ _KEY_CACHE_SIZE = 1024
 _MASK64 = (1 << 64) - 1
 
 _Box = tuple[int, int, int, int]
-_Region = tuple[int, int, int, int, np.ndarray]
 #: Statut, empreinte (ou message), lignes (haut, bas exclu) des pixels opaques.
 _Result = tuple[str, bytes, tuple[int, int] | None]
 _K = TypeVar("_K")
@@ -456,12 +485,13 @@ def _keep(table: OrderedDict[_K, _V], key: _K, value: _V) -> None:
         table.popitem(last=False)
 
 
-def _bands(state: VobSubScreenState, box: _Box) -> Iterator[tuple[int, int, int, int, _Quad, _Quad]]:
-    """Rectangles de CHG_COLCON dans la zone visible ``box`` (lignes puis colonnes relatives, fins exclues), dans
-    l'ordre d'application, avec leurs couleurs et contrastes ; hors bandes et avant la première colonne d'une bande :
-    couleurs de la séquence (règle du rendu et de la clé)."""
+def _band_map(colcon: ColconBands, box: _Box, part: np.ndarray) -> tuple[np.ndarray, list[tuple[_Quad, _Quad]]]:
+    """Index des pixels de ``part`` (zone visible ``box``) avec les bandes : valeur v hors bandes et avant la première
+    colonne d'une bande, 4 + 4 × rang + v dans le rang-ième rectangle de bande ; couleurs et contrastes par rang."""
     left, top, right, bottom = box
-    for band in state.colcon:
+    mapped = part.astype(np.uint16)
+    quads: list[tuple[_Quad, _Quad]] = []
+    for band in colcon:
         first, last = max(band.first_line, top) - top, min(band.last_line + 1, bottom) - top
         if first >= last:
             continue
@@ -469,7 +499,9 @@ def _bands(state: VobSubScreenState, box: _Box) -> Iterator[tuple[int, int, int,
             stop = band.columns[rank + 1][0] if rank + 1 < len(band.columns) else right
             start, end = max(column, left) - left, min(stop, right) - left
             if start < end:
-                yield first, last, start, end, colors, contrast
+                mapped[first:last, start:end] += 4 + 4 * len(quads)
+                quads.append((colors, contrast))
+    return mapped, quads
 
 
 def _table_u32(colors: _Quad, contrast: _Quad, palette: tuple[int, ...] | None) -> np.ndarray:
@@ -488,14 +520,11 @@ def _settings(state: VobSubScreenState) -> bytes:
                              digest_size=16)
     if state.palette is not None:
         digest.update(b"".join(color.to_bytes(3, "big") for color in state.palette))
-    for band in state.colcon:
-        digest.update(_words(band.first_line, band.last_line, len(band.columns)))
-        for column, colors, contrast in band.columns:
-            digest.update(_words(column) + bytes([*colors, *contrast]))
+    digest.update(state.colcon.digest)
     return digest.digest()
 
 
-def _colour_key(part: np.ndarray, x0: int, y0: int, main: np.ndarray, regions: list[_Region],
+def _colour_key(part: np.ndarray, x0: int, y0: int, table: np.ndarray,
                 forced: bool) -> tuple[bytes, tuple[int, int]] | None:
     """Empreinte additive des couleurs affichées de ``part`` placée en (x0, y0), et lignes (haut, bas exclu) de ses
     pixels opaques ; ``None`` si aucun."""
@@ -505,11 +534,7 @@ def _colour_key(part: np.ndarray, x0: int, y0: int, main: np.ndarray, regions: l
     top = bottom = -1
     for start in range(0, height, rows):
         stop = min(start + rows, height)
-        block = main[part[start:stop]]
-        for first, last, left, right, table in regions:
-            low, high = max(first, start), min(last, stop)
-            if low < high:
-                block[low - start:high - start, left:right] = table[part[low:high, left:right]]
+        block = table[part[start:stop]]
         inked = np.flatnonzero(block.any(axis=1))
         if inked.size:
             top = start + int(inked[0]) if top < 0 else top
@@ -567,8 +592,9 @@ class _PixelKeys:
         width, height = state.area[2] - state.area[0] + 1, state.area[3] - state.area[1] + 1
         size = _u16(packet.payload, 0)
         try:
+            banded = any(states[rank].colcon for rank, _config in group)
             with self.budget.reserve(decode_cost(width, height, size) + _PIXEL_WORK_BYTES
-                                     + _TABLE_WORK_PER_BYTE * size):
+                                     + _TABLE_WORK_PER_BYTE * size + (2 * width * height if banded else 0)):
                 try:
                     indices = decode_indices(packet.payload, state.area, state.offsets)
                 except VobSubDecodeError as exc:
@@ -576,27 +602,31 @@ class _PixelKeys:
                     for rank, _config in group:
                         out[rank] = ("error", str(exc).encode(), None)
                     return
-                done: dict[bytes, _Result] = {}
+                box = state.bounds()
+                assert box is not None
+                left, top, right, bottom = box
+                x, y = state.area[0], state.area[1]
+                part = indices[top - y:bottom - y, left - x:right - x]
+                by_bands: dict[bytes, list[tuple[int, bytes]]] = {}
                 for rank, config in group:
-                    if config in done:
+                    by_bands.setdefault(states[rank].colcon.digest, []).append((rank, config))
+                for members in by_bands.values():  # une carte à la fois, construite une fois par CHG_COLCON
+                    colcon = states[members[0][0]].colcon
+                    mapped, quads = _band_map(colcon, box, part) if colcon else (part, [])
+                    bands = np.concatenate([np.zeros(0, dtype="<u4"), *(
+                        _table_u32(colors, contrast, state.palette) for colors, contrast in quads)])
+                    done: dict[bytes, _Result] = {}
+                    for rank, config in members:
+                        if config not in done:
+                            current = states[rank]
+                            table = np.concatenate((_table_u32(current.colors, current.contrast, current.palette),
+                                                    bands))
+                            found = _colour_key(mapped, left, top, table, current.forced)
+                            done[config] = ("hidden", b"", None) if found is None else ("shown", found[0], found[1])
+                            _keep(self.results, config, done[config])
                         out[rank] = done[config]
-                        continue
-                    current = states[rank]
-                    box = current.bounds()
-                    assert box is not None
-                    left, top, right, bottom = box
-                    x, y = current.area[0], current.area[1]
-                    main = _table_u32(current.colors, current.contrast, current.palette)
-                    regions: list[_Region] = [
-                        (first, last, start, end, _table_u32(colors, contrast, current.palette))
-                        for first, last, start, end, colors, contrast in _bands(current, box)]
-                    found = _colour_key(indices[top - y:bottom - y, left - x:right - x], left, top, main, regions,
-                                        current.forced)
-                    out[rank] = ("hidden", b"", None) if found is None else ("shown", found[0], found[1])
-                    done[config] = out[rank]
-                    _keep(self.results, config, out[rank])
-                    del main, regions
-                del indices
+                    del mapped, bands
+                del indices, part
         except BudgetExceeded:
             self.refused += len(group)
 
@@ -653,7 +683,7 @@ def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warning
             if sequence.colcon is not None:
                 display.colcon, display.colcon_invalid = sequence.colcon, False
             elif sequence.colcon_invalid:
-                display.colcon, display.colcon_invalid = (), True
+                display.colcon, display.colcon_invalid = NO_BANDS, True
             if position + 1 < len(sequences) and sequences[position + 1].delay == sequence.delay:
                 continue  # même délai : état après la dernière séquence de ce délai
             time_ns = packet.time_ns + _ticks_ns(sequence.delay)
@@ -667,7 +697,8 @@ def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warning
                     display.colcon, display.forced, params.palette, packet.index, packet.payload,
                     tuple(sorted({packet.index} | sources)), not display.colcon_invalid)
             changes.append((time_ns, state))
-        written_colors, written_contrast = _registers(packet.sequences)  # ordre du paquet, comme dvdsubdec
+        # Ordre du paquet, comme dvdsubdec ; aussi après une image illisible (validité connue au seul décodage).
+        written_colors, written_contrast = _registers(packet.sequences)
         colors = written_colors if written_colors is not None else colors
         contrast = written_contrast if written_contrast is not None else contrast
         spans: list[VobSubScreenState] = []
@@ -767,39 +798,44 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
 
     undated = 0
     default_ns = track.default_duration_ns or None
+    scale = reader.timestamp_scale_ns()
 
     def blocks() -> Iterator[tuple[int, int | None, bytes]]:
         nonlocal undated
-        base_ns = 0
+        time_ns, ticks, dated = 0, 0, True
         for block in reader.blocks(track_numbers={track.number}, on_cluster=check):
-            if block.lace_index == 0:
-                base_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
-            time_ns = base_ns
+            laces, rank = block.lace_count, block.lace_index
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
-            laces, rank = block.lace_count, block.lace_index
-            if laces > 1:  # matroskadec : durée du bloc (sinon DefaultDuration × frames) répartie entre les frames
-                total = duration_ns if duration_ns is not None else (None if default_ns is None else default_ns * laces)
-                if total is None:
-                    if rank:
-                        undated += 1
-                        continue
-                else:
-                    time_ns = base_ns + total * rank // laces
-                    duration_ns = total * (rank + 1) // laces - total * rank // laces
+            duration_ns = duration_ns or None  # durée nulle = absente (matroskadec)
+            if rank == 0:
+                time_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+                ticks = (duration_ns or 0) // scale or (default_ns or 0) * laces // scale
+                dated = True
+            if laces > 1:  # matroskadec : durée du bloc répartie en unités Matroska, frame nulle = suite non datée
+                if not dated:
+                    undated += 1
+                    continue
+                lace = ticks * (rank + 1) // laces - ticks * rank // laces
+                duration_ns = lace * scale or None
+                frame_ns = time_ns
+                time_ns += lace * scale
+                dated = bool(lace)
+            else:
+                frame_ns = time_ns
             try:
                 payload = encodings.decode_frame(block.payload)
             except ContentEncodingError as exc:
                 raise VobSubReadError(f"Sous-titres VobSub : bloc illisible ({exc}).") from exc
-            yield time_ns, duration_ns, payload
+            yield frame_ns, duration_ns, payload
 
     try:
         result = track_from_blocks(blocks(), private, default_duration_ns=default_ns, budget=budget)
     except (OSError, ValueError) as exc:
         raise VobSubReadError(f"Blocs VobSub illisibles ({exc}).") from exc
     if undated:
-        result = replace(result, warnings=(*result.warnings, f"VobSub : {undated} image(s) lacée(s) sans durée de bloc "
-                                                             "ni durée par défaut : non datée(s), ignorée(s)."))
+        result = replace(result, warnings=(*result.warnings, f"VobSub : {undated} image(s) lacée(s) non datée(s) "
+                                                             "(durée de bloc absente ou trop courte), ignorée(s)."))
     return result
 
 
@@ -880,8 +916,8 @@ def decode_cost(width: int, height: int, size: int) -> int:
 
 
 def render_cost(state: VobSubScreenState) -> int:
-    """Octets réservés pour rendre l'état : décodage des index (:func:`decode_cost`), RGBA et RGBA d'une bande de
-    CHG_COLCON (8 par pixel)."""
+    """Octets réservés pour rendre l'état : décodage des index (:func:`decode_cost`), RGBA et index avec les bandes
+    de CHG_COLCON (8 par pixel)."""
     width, height = state.area[2] - state.area[0] + 1, state.area[3] - state.area[1] + 1
     return decode_cost(width, height, _u16(state.payload, 0)) + 8 * width * height
 
@@ -906,10 +942,11 @@ def rendered(state: VobSubScreenState, *, budget: DecodeBudget | None = None) ->
             yield RenderedState(left, top, None, (f"VobSub : image non rendue ({exc}).",))
             return
         part = indices[top - y1:bottom - y1, left - x1:right - x1]
-        rgba = effective_table(state.colors, state.contrast, state.palette)[part]
-        for first, last, start, end, colors, contrast in _bands(state, box):
-            rgba[first:last, start:end] = effective_table(colors, contrast, state.palette)[part[first:last, start:end]]
-        del indices, part
+        mapped, quads = _band_map(state.colcon, box, part) if state.colcon else (part, [])
+        tables = [effective_table(colors, contrast, state.palette) for colors, contrast in [
+            (state.colors, state.contrast), *quads]]
+        rgba = np.concatenate(tables)[mapped]
+        del indices, part, mapped, tables
         yield RenderedState(left, top, rgba)
 
 
