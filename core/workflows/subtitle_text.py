@@ -11,10 +11,17 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from core.subprocess_utils import ProbeCancelledError, run_probe
+from core.subtitles.budget import BudgetExceeded
 from core.workflows.preparation_cache import PreparationCache, SubtitleTextSummary, file_identity
 from core.workflows.subtitle_sync import SOUND_DESCRIPTION
+
+if TYPE_CHECKING:
+    from core.matroska.content_encoding import TrackEncodings
+    from core.matroska.reader import MatroskaReader
+    from core.subtitles.store import ByteAccount
 
 #: Codecs FFmpeg dont le texte est lisible (les sous-titres image ne le sont pas).
 TEXT_SUBTITLE_CODECS = frozenset({"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"})
@@ -106,8 +113,9 @@ def _indexed_texts(
     décodé ici (chiffrement, bzlib, LZO…) renvoient la piste à FFmpeg ; compression
     zlib et suppression d'en-tête sont décodées.
     """
-    from core.matroska.content_encoding import ContentEncodingError, TrackEncodings, track_encodings
+    from core.matroska.content_encoding import ContentEncodingError, track_encodings
     from core.matroska.reader import MatroskaReader
+    from core.subtitles.store import shared_store
 
     eligible = [request for request in requests
                 if request.element_count and request.codec.casefold() in _MATROSKA_CODEC_IDS]
@@ -143,6 +151,13 @@ def _indexed_texts(
     by_number = {number: request for number, request in by_number.items()
                  if len(positions[number]) == request.element_count}
     owners = {position: number for number in by_number for position in positions[number]}
+    with shared_store().account() as account:  # octets décodés sous le plafond partagé ; dépassement : FFmpeg
+        return _decoded_texts(reader, owners, by_number, encodings, account, cancel_event)
+
+
+def _decoded_texts(reader: MatroskaReader, owners: dict[tuple[int, int], int],
+                   by_number: dict[int, SubtitleTextRequest], encodings: dict[int, TrackEncodings],
+                   account: ByteAccount, cancel_event: threading.Event | None) -> dict[int, SubtitleText]:
     frames: dict[int, list[bytes]] = {number: [] for number in by_number}
     try:
         for position, number, payloads in reader.blocks_at(owners):
@@ -150,8 +165,11 @@ def _indexed_texts(
                 raise ProbeCancelledError("Lecture des sous-titres annulée.")
             if number != owners[position]:
                 return {}
-            frames[number].extend(encodings[number].decode_frame(payload) for payload in payloads)
-    except (OSError, ValueError):  # ContentEncodingError comprise : frame illisible, toutes les pistes à FFmpeg
+            for payload in payloads:
+                frame = encodings[number].decode_frame(payload)
+                account.add(len(frame))
+                frames[number].append(frame)
+    except (OSError, ValueError, BudgetExceeded):  # frame illisible (ContentEncodingError) ou mémoire : FFmpeg
         return {}
     texts: dict[int, SubtitleText] = {}
     for number, request in by_number.items():

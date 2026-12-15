@@ -1,18 +1,19 @@
-"""Budget de décodage des sous-titres image : octets réservés avant toute allocation de pixels.
+"""Budget de décodage des sous-titres image : octets réservés avant toute allocation, sous un plafond.
 
-Chaque tampon (indices de palette, RGBA, temporaires) est réservé **avant** son allocation ; une réservation qui
-dépasserait le plafond est refusée (:class:`BudgetExceeded`) sans rien allouer, et toute réservation est rendue à la
-sortie de son bloc ``with``, exception comprise. Le budget est injectable (tests, studio) ; le plafond partagé par
-processus le remplacera (lot B4).
+Réservation refusée sans rien allouer (:class:`BudgetExceeded`) ; ``parent`` : plafond partagé débité en même temps.
 """
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager
+from typing import Generic, TypeVar
 
 #: Plafond d'un budget créé sans valeur explicite (images RGBA d'un studio).
 DEFAULT_DECODE_BUDGET_BYTES = 256 * 1024 * 1024
+#: Coût forfaitaire d'une entrée de cache (objets Python autour des octets comptés).
+CACHE_ENTRY_OVERHEAD = 256
 
 
 class BudgetExceeded(MemoryError):
@@ -20,14 +21,17 @@ class BudgetExceeded(MemoryError):
 
 
 class DecodeBudget:
-    """Octets réservés par les décodages en cours, sous un plafond ; sûr entre fils."""
+    """Octets réservés sous un plafond, sûr entre fils ; ``reclaim(octets)`` libère de la place avant un refus."""
 
-    def __init__(self, limit_bytes: int = DEFAULT_DECODE_BUDGET_BYTES) -> None:
+    def __init__(self, limit_bytes: int = DEFAULT_DECODE_BUDGET_BYTES, *, parent: DecodeBudget | None = None,
+                 reclaim: Callable[[int], None] | None = None) -> None:
         if limit_bytes < 0:
             raise ValueError("Budget de décodage négatif.")
         self._limit = limit_bytes
         self._used = 0
         self._lock = threading.Lock()
+        self._parent = parent
+        self._reclaim = reclaim
 
     @property
     def limit(self) -> int:
@@ -38,20 +42,87 @@ class DecodeBudget:
         with self._lock:
             return self._used
 
-    @contextmanager
-    def reserve(self, size: int) -> Iterator[None]:
-        """Réserve ``size`` octets pour la durée du bloc ; :class:`BudgetExceeded` si le plafond serait dépassé."""
+    def _take(self, size: int) -> bool:
+        for attempt in range(2):
+            with self._lock:
+                missing = self._used + size - self._limit
+                if missing <= 0:
+                    self._used += size
+                    break
+            if attempt or self._reclaim is None or size > self._limit:
+                return False
+            self._reclaim(missing)  # hors verrou : la place libérée repasse par release()
+        if self._parent is not None and not self._parent._take(size):
+            with self._lock:
+                self._used -= size
+            return False
+        return True
+
+    def hold(self, size: int) -> bool:
+        """Débite ``size`` octets jusqu'à :meth:`release` ; ``False`` (rien débité) si un plafond serait dépassé."""
+        return self._take(max(0, int(size)))
+
+    def release(self, size: int) -> None:
         size = max(0, int(size))
         with self._lock:
-            if self._used + size > self._limit:
-                raise BudgetExceeded(
-                    f"décodage refusé : {size} octets demandés, {self._limit - self._used} disponibles")
-            self._used += size
+            self._used -= size
+        if self._parent is not None:
+            self._parent.release(size)
+
+    @contextmanager
+    def reserve(self, size: int) -> Iterator[None]:
+        """Réserve ``size`` octets pour la durée du bloc ; :class:`BudgetExceeded` si un plafond serait dépassé."""
+        size = max(0, int(size))
+        if not self._take(size):
+            raise BudgetExceeded(f"décodage refusé : {size} octets demandés, {self._limit - self.used} disponibles")
         try:
             yield
         finally:
-            with self._lock:
-                self._used -= size
+            self.release(size)
 
 
-__all__ = ["BudgetExceeded", "DEFAULT_DECODE_BUDGET_BYTES", "DecodeBudget"]
+_K = TypeVar("_K", bound=Hashable)
+_V = TypeVar("_V")
+
+
+class BudgetCache(Generic[_K, _V]):
+    """Cache LRU borné en entrées dont les octets sont tenus sur un budget ; sans place, l'entrée n'est pas gardée.
+    :meth:`clear` rend tout (fin de lecture)."""
+
+    def __init__(self, budget: DecodeBudget, capacity: int, size: Callable[[_V], int]) -> None:
+        self._budget = budget
+        self._capacity = capacity
+        self._size = size
+        self._entries: OrderedDict[_K, tuple[_V, int]] = OrderedDict()
+
+    def get(self, key: _K) -> _V | None:
+        found = self._entries.get(key)
+        if found is None:
+            return None
+        self._entries.move_to_end(key)
+        return found[0]
+
+    def put(self, key: _K, value: _V) -> None:
+        self._drop(key)
+        size = self._size(value) + CACHE_ENTRY_OVERHEAD
+        if not self._budget.hold(size):
+            return
+        self._entries[key] = (value, size)
+        if len(self._entries) > self._capacity:
+            self._drop(next(iter(self._entries)))
+
+    def _drop(self, key: _K) -> None:
+        found = self._entries.pop(key, None)
+        if found is not None:
+            self._budget.release(found[1])
+
+    def clear(self) -> None:
+        held = sum(size for _value, size in self._entries.values())
+        self._entries.clear()
+        self._budget.release(held)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+__all__ = ["BudgetCache", "BudgetExceeded", "CACHE_ENTRY_OVERHEAD", "DEFAULT_DECODE_BUDGET_BYTES", "DecodeBudget"]

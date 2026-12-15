@@ -167,3 +167,25 @@ def test_compressed_tracks_are_decoded_and_other_encodings_left_to_ffmpeg(tmp_pa
     path = _mkv(tmp_path, blocks=blocks, encodings={2: _compression(0), 3: broken})
     extract_subtitle_texts(path, _requests(), ffmpeg="ffmpeg")
     assert ffmpeg_calls == [["0:2"], ["0:2"]]
+
+
+def test_decoded_bytes_beyond_the_shared_ceiling_send_the_tracks_to_ffmpeg(tmp_path, ffmpeg_calls, monkeypatch):
+    """Frames zlib de 16 Mio répétées : octets décodés comptés sous le plafond partagé ; dépassement : une passe
+    FFmpeg, octets rendus."""
+    import zlib
+
+    from core.subtitles import store as store_mod
+
+    store = store_mod.SubtitleTrackStore(40 * 1024 * 1024)
+    monkeypatch.setattr(store_mod, "shared_store", lambda: store)
+    frame = zlib.compress(b"a" * (16 * 1024 * 1024))
+    blocks = (((1, b"video0"), (2, frame), (2, frame)), ((1, b"video1"), (3, b"0,0,Default,,0,0,0,,Salut"),
+                                                         (2, frame)))
+    path = _mkv(tmp_path, blocks=blocks, encodings={2: _compression(0)})
+    texts = extract_subtitle_texts(path, _requests(), ffmpeg="ffmpeg")
+    assert ffmpeg_calls == [["0:1", "0:2"]] and texts[1].count == 1 and store.used == 0
+    small = (((1, b"video0"), (2, zlib.compress(b"Bonjour")), (2, zlib.compress(b"Fin"))),
+             ((1, b"video1"), (3, b"0,0,Default,,0,0,0,,Salut"), (2, zlib.compress(b"Re"))))
+    path = _mkv(tmp_path, blocks=small, encodings={2: _compression(0)})
+    texts = extract_subtitle_texts(path, _requests(), ffmpeg="ffmpeg")
+    assert ffmpeg_calls == [["0:1", "0:2"]] and texts[1].count == 3 and store.used == 0

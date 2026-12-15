@@ -19,6 +19,7 @@ from core.workflows.subtitle_sync import _TIMING, parse_time
 
 if TYPE_CHECKING:
     from core.matroska.reader import MatroskaBlock, MatroskaReader, MatroskaTrack
+    from core.subtitles.store import ByteAccount
     from core.workflows.preparation_cache import FileIdentity, PreparationCache
 
 #: Version du lecteur : toute évolution du résultat invalide les répliques mémorisées.
@@ -360,11 +361,15 @@ def _check(cancel_event: threading.Event | None) -> None:
 
 
 def _matroska_events(path: Path, stream_index: int, element_count: int | None,
-                     cancel_event: threading.Event | None) -> tuple[MatroskaTrack, list[_RawEvent], str]:
+                     cancel_event: threading.Event | None,
+                     account: ByteAccount | None = None) -> tuple[MatroskaTrack, list[_RawEvent], str]:
     """(piste, événements bruts, lecteur) d'une piste texte d'un Matroska ; index FFmpeg = rang du TrackEntry (la
-    correspondance est vérifiée par l'appelant). Rang d'un événement = ordre physique dans le fichier."""
+    correspondance est vérifiée par l'appelant). Rang d'un événement = ordre physique dans le fichier. ``account`` :
+    octets décodés comptés sous le plafond partagé (dépassement : repli FFmpeg)."""
     from core.matroska.content_encoding import ContentEncodingError, track_encodings
     from core.matroska.reader import MatroskaReader
+
+    from .budget import BudgetExceeded
 
     try:
         reader = MatroskaReader(path)
@@ -397,8 +402,12 @@ def _matroska_events(path: Path, stream_index: int, element_count: int | None,
         timestamp_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
         try:
             payload = encodings.decode_frame(block.payload)
+            if account is not None:
+                account.add(len(payload))
         except ContentEncodingError as exc:
             raise _NativeUnavailable(f"bloc illisible ({exc})") from exc
+        except BudgetExceeded as exc:
+            raise _NativeUnavailable(f"mémoire ({exc})") from exc
         return _RawEvent(timestamp_ns, block.duration_ns, payload, block.block_additions, order)
 
     if not element_count:
@@ -422,6 +431,8 @@ def _matroska_events(path: Path, stream_index: int, element_count: int | None,
                     return track, events, "matroska-cues"
         except (OSError, ValueError):
             pass  # Cues faux, illisibles ou vers un Cluster de taille inconnue : parcours séquentiel
+    if account is not None:
+        account.clear()  # événements de l'index abandonnés
     events = []
     try:
         for order_index, block in enumerate(reader.blocks(track_numbers={track.number},
@@ -477,7 +488,15 @@ def _matroska_cues(path: Path, stream_index: int, element_count: int | None, ori
                    track_key: str, cancel_event: threading.Event | None,
                    language: str = "und") -> tuple[SubtitleCueTrack, bool]:
     """Répliques natives sur l'axe source ; second élément : dernière durée inconnue (avertissement)."""
-    track, events, reader_name = _matroska_events(path, stream_index, element_count, cancel_event)
+    from .store import shared_store
+
+    with shared_store().account() as account:
+        return _cues_of_events(*_matroska_events(path, stream_index, element_count, cancel_event, account),
+                               origin_ns, track_key, language)
+
+
+def _cues_of_events(track: MatroskaTrack, events: list[_RawEvent], reader_name: str, origin_ns: int, track_key: str,
+                    language: str) -> tuple[SubtitleCueTrack, bool]:
     events.sort(key=lambda item: (item.timestamp_ns, item.order))
     header = _parse_ass_header(track.codec_private.decode("utf-8", "replace")) \
         if track.codec_id in _ASS_CODEC_IDS else None

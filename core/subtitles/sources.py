@@ -1,0 +1,289 @@
+"""Pistes de sous-titres image de tout conteneur, sur l'axe source.
+
+``.sup`` et Matroska lus en natif (origine FFmpeg retirée ensuite) ; M2TS, MP4, ``.idx``/``.sub``… par un producteur
+FFmpeg en flux, qui retire lui-même l'origine. Chargement par le magasin du processus (:mod:`.store`).
+"""
+from __future__ import annotations
+
+import tempfile
+import threading
+from collections.abc import Callable, Hashable
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from . import pgs, vobsub
+from .budget import BudgetExceeded, DecodeBudget
+from .cues import (
+    CANCELLED_MESSAGE,
+    MATROSKA_SUFFIXES,
+    SubtitleCue,
+    SubtitleSyncError,
+    _NativeUnavailable,
+    _payload_streams,
+    _tracks_match_streams,
+    cached_subtitle_payload,
+    ffprobe_stream_spec,
+    missing_stream,
+    resolve_subtitle_stream,
+    select_stream_probe,
+)
+from .pgs import PgsTrack, screen_state_cues
+from .store import StoreRefused, SubtitleTrackStore, TrackLoad, TrackRequest, shared_store
+from .vobsub import VobSubTrack
+
+if TYPE_CHECKING:
+    import subprocess
+
+    from core.workflows.preparation_cache import PreparationCache
+
+BITMAP_READER_VERSION = 1
+PGS_CODEC = "hdmv_pgs_subtitle"
+VOBSUB_CODEC = "dvd_subtitle"
+BITMAP_CODECS = frozenset({PGS_CODEC, VOBSUB_CODEC})
+#: Objets Python autour de chaque charge gardée, puis de chaque état d'écran (octets comptés en plus).
+_PAYLOAD_OVERHEAD = 128
+_STATE_OVERHEAD = 512
+_WATCH_S = 0.1
+
+
+@dataclass(frozen=True)
+class BitmapTrack:
+    """Piste image lue : états d'écran, origine à retirer (ns, 0 si FFmpeg l'a retirée), lecteur, piste ; ``key`` :
+    clé du magasin (``store.unpin(key)`` après un chargement épinglé)."""
+
+    track: PgsTrack | VobSubTrack
+    origin_ns: int
+    reader: str  # "sup" | "matroska" | "ffmpeg"
+    codec: str
+    stream_index: int
+    language: str = "und"
+    key: Hashable | None = None
+
+    def cues(self, *, track_key: str = "", observation_end_ms: float | None = None) -> list[SubtitleCue]:
+        """États d'écran → répliques sur l'axe source (ms)."""
+        return screen_state_cues(self.track.states, origin_ns=self.origin_ns, track_key=track_key,
+                                 observation_end_ms=observation_end_ms)
+
+
+def source_files(path: Path) -> tuple[Path, ...]:
+    """Fichiers lus pour ``path`` : un ``.idx`` et son ``.sub`` (nom choisi comme le démultiplexeur VobSub)."""
+    path = Path(path)
+    if path.suffix.lower() != ".idx":
+        return (path,)
+    return path, path.with_suffix(".SUB" if path.suffix[1:4] == "IDX" else ".sub")
+
+
+def source_key(path: Path, stream_index: int) -> Hashable | None:
+    """Clé du magasin : identité de chaque fichier lu, piste, version du lecteur ; ``None`` si un fichier est
+    illisible."""
+    from core.workflows.preparation_cache import file_identity
+
+    identities = tuple(file_identity(item) for item in source_files(path))
+    if any(identity is None for identity in identities):
+        return None
+    return identities, int(stream_index), BITMAP_READER_VERSION
+
+
+def _resolve(path: Path, payload: dict, stream: int | str | None, ffprobe: str,
+             cancel_event: threading.Event | None, cache: PreparationCache | None) -> dict:
+    """Entrée de sonde du flux désigné (mêmes sélecteurs que la lecture des répliques)."""
+    spec = stream.rstrip("?") if isinstance(stream, str) else stream
+    index = resolve_subtitle_stream(payload, spec)
+    if index is None and isinstance(spec, str):
+        try:
+            _answered, entries = select_stream_probe(path, ffprobe_stream_spec(spec), ffprobe, cancel_event, cache)
+        except _NativeUnavailable:
+            entries = []
+        index = int(entries[0]["index"]) if len(entries) == 1 else None
+    entry = next((item for item in _payload_streams(payload) if str(item.get("index")) == str(index)), None)
+    if index is None or entry is None:
+        raise missing_stream(stream, path)
+    codec = str(entry.get("codec_name") or "").lower()
+    if codec not in BITMAP_CODECS:
+        raise SubtitleSyncError(f"Flux {index} de {path.name} : ni PGS ni VobSub ({codec or 'codec inconnu'}).")
+    return entry
+
+
+def _estimate(path: Path, entry: dict) -> tuple[int, bool]:
+    """(octets attendus, borne basse) : taille d'un ``.sup``, ``NUMBER_OF_BYTES`` des statistiques Matroska (octets
+    stockés, jamais plus que décodés), sinon inconnus."""
+    if path.suffix.lower() == ".sup":
+        try:
+            return path.stat().st_size, True
+        except OSError:
+            return 0, False
+    tags = entry.get("tags")
+    if isinstance(tags, dict):
+        for name, value in tags.items():
+            if str(name).upper().split("-")[0] == "NUMBER_OF_BYTES" and str(value).strip().isdigit():
+                return int(str(value).strip()), True
+    return 0, False
+
+
+class _CancelWatch:
+    """Producteurs FFmpeg tués dès l'annulation : une lecture bloquée sur le pipe s'arrête aussitôt."""
+
+    def __init__(self, cancel_event: threading.Event | None) -> None:
+        self._cancel = cancel_event
+        self._processes: set[subprocess.Popen] = set()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        if cancel_event is not None:
+            self._thread = threading.Thread(target=self._watch, name="subtitle-source-cancel", daemon=True)
+            self._thread.start()
+
+    def cancelled(self) -> bool:
+        return self._cancel is not None and self._cancel.is_set()
+
+    def check(self) -> None:
+        if self.cancelled():
+            raise SubtitleSyncError(CANCELLED_MESSAGE)
+
+    def register(self, process: subprocess.Popen) -> None:
+        with self._lock:
+            self._processes.add(process)
+        if self.cancelled():
+            self._kill()
+
+    def unregister(self, process: subprocess.Popen) -> None:
+        with self._lock:
+            self._processes.discard(process)
+
+    def _kill(self) -> None:
+        from core.subprocess_utils import kill_process_tree
+
+        with self._lock:
+            processes = list(self._processes)
+        for process in processes:
+            kill_process_tree(process, timeout=0.5)
+
+    def _watch(self) -> None:
+        assert self._cancel is not None
+        while not self._stop.is_set():
+            if self._cancel.wait(_WATCH_S):
+                self._kill()
+                return
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _CancelWatch, budget: DecodeBudget | None,
+              on_payload: Callable[[int], None], work_dir: Path | None) -> PgsTrack | VobSubTrack:
+    """Piste lue par un producteur FFmpeg (copie en Matroska sur un pipe, origine retirée par FFmpeg)."""
+    from core.runner import TaskCancelledError
+    from core.workflows.common.native_stream_inputs import StreamInputs, StreamTrackSpec
+
+    with ExitStack() as stack:
+        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="muxiveo-subtitles-", dir=work_dir)))
+        inputs = stack.enter_context(StreamInputs(ffmpeg, folder, ffprobe_bin=None, cancelled=watch.cancelled,
+                                                  register=watch.register, unregister=watch.unregister))
+        try:
+            reader = inputs.open(StreamTrackSpec(path, index, "subtitle", codec))
+            tracks = reader.tracks()
+            if len(tracks) != 1:
+                raise SubtitleSyncError(f"Flux {index} de {path.name} : {len(tracks)} pistes reçues de FFmpeg.")
+            read = pgs.track_from_reader if codec == PGS_CODEC else vobsub.track_from_reader
+            return read(reader, tracks[0], on_cluster=watch.check, budget=budget, on_payload=on_payload)
+        except TaskCancelledError as exc:
+            raise SubtitleSyncError(CANCELLED_MESSAGE) from exc
+        except (RuntimeError, OSError, ValueError) as exc:
+            watch.check()
+            raise SubtitleSyncError(f"Lecture du flux {index} de {path.name} par FFmpeg impossible ({exc}).") from exc
+
+
+def _read(path: Path, entry: dict, payload: dict, *, ffmpeg: str, cancel_event: threading.Event | None,
+          budget: DecodeBudget | None, on_payload: Callable[[int], None] | None,
+          work_dir: Path | None) -> BitmapTrack:
+    from core.workflows.common.audio_timestamps import ffmpeg_input_origin
+
+    index = int(entry["index"])
+    codec = str(entry.get("codec_name") or "").lower()
+    tags = entry.get("tags")
+    language = str(tags.get("language") or "und") if isinstance(tags, dict) else "und"
+
+    def kept(size: int) -> None:
+        if on_payload is not None:
+            on_payload(size + _PAYLOAD_OVERHEAD)
+
+    suffix = path.suffix.lower()
+    watch = _CancelWatch(cancel_event)
+    try:
+        track: PgsTrack | VobSubTrack
+        if suffix == ".sup" and codec == PGS_CODEC:
+            track, reader = pgs.read_pgs(path, budget=budget, on_payload=kept), "sup"
+        elif suffix in MATROSKA_SUFFIXES and _tracks_match_streams(path, payload, cancel_event):
+            read = pgs.read_pgs if codec == PGS_CODEC else vobsub.read_vobsub
+            track, reader = read(path, index, cancel_event=cancel_event, budget=budget, on_payload=kept), "matroska"
+        else:
+            track = _streamed(path, index, codec, ffmpeg=ffmpeg, watch=watch, budget=budget, on_payload=kept,
+                              work_dir=work_dir)
+            reader = "ffmpeg"
+    except BudgetExceeded as exc:
+        raise StoreRefused(f"Sous-titres : flux {index} de {path.name} refusé, mémoire de lecture insuffisante "
+                           f"({exc}).") from exc
+    finally:
+        watch.close()
+    watch.check()
+    if on_payload is not None:
+        on_payload(_STATE_OVERHEAD * len(track.states))
+    origin_ns = 0 if reader == "ffmpeg" else round(ffmpeg_input_origin(payload, [index]) * 1_000_000_000)
+    return BitmapTrack(track, origin_ns, reader, codec, index, language)
+
+
+def read_bitmap_track(path: Path, stream: int | str | None = None, *, ffmpeg: str = "ffmpeg",
+                      ffprobe: str = "ffprobe", cancel_event: threading.Event | None = None,
+                      budget: DecodeBudget | None = None, on_payload: Callable[[int], None] | None = None,
+                      cache: PreparationCache | None = None, work_dir: Path | None = None) -> BitmapTrack:
+    """Piste PGS ou VobSub de ``path`` (sélecteur de flux comme pour les répliques texte), sans le magasin."""
+    path = Path(path)
+    payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
+    entry = _resolve(path, payload, stream, ffprobe, cancel_event, cache)
+    return _read(path, entry, payload, ffmpeg=ffmpeg, cancel_event=cancel_event, budget=budget,
+                 on_payload=on_payload, work_dir=work_dir)
+
+
+def bitmap_request(path: Path, stream: int | str | None = None, *, ffmpeg: str = "ffmpeg",
+                   ffprobe: str = "ffprobe", cancel_event: threading.Event | None = None,
+                   cache: PreparationCache | None = None, work_dir: Path | None = None) -> TrackRequest:
+    """Requête du magasin pour une piste image : sonde faite ici (flux, codec, taille attendue)."""
+    path = Path(path)
+    payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
+    entry = _resolve(path, payload, stream, ffprobe, cancel_event, cache)
+    key = source_key(path, int(entry["index"]))
+    if key is None:
+        raise SubtitleSyncError(f"{path.name} : fichier illisible.")
+    estimate, at_least = _estimate(path, entry)
+
+    def read(load: TrackLoad) -> BitmapTrack:
+        return replace(_read(path, entry, payload, ffmpeg=ffmpeg, cancel_event=load.cancel_event, budget=load.budget,
+                             on_payload=load.grow, work_dir=work_dir), key=key)
+
+    return TrackRequest(key, read, estimate, at_least)
+
+
+def load_bitmap_track(path: Path, stream: int | str | None = None, *, store: SubtitleTrackStore | None = None,
+                      pin: bool = False, cancel_event: threading.Event | None = None, ffmpeg: str = "ffmpeg",
+                      ffprobe: str = "ffprobe", cache: PreparationCache | None = None) -> BitmapTrack:
+    """Piste image chargée par le magasin (``pin`` : épinglée, à rendre par ``store.unpin(clé)``)."""
+    request = bitmap_request(path, stream, ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=cancel_event, cache=cache)
+    return (store or shared_store()).get(request, cancel_event=cancel_event, pin=pin)
+
+
+def load_bitmap_pair(reference: tuple[Path, int | str | None], target: tuple[Path, int | str | None], *,
+                     store: SubtitleTrackStore | None = None, pin: bool = False,
+                     cancel_event: threading.Event | None = None, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
+                     cache: PreparationCache | None = None) -> tuple[BitmapTrack, BitmapTrack]:
+    """Référence et cible admises ensemble par le magasin ; si elles ne peuvent cohabiter : refus immédiat."""
+    requests = [bitmap_request(path, stream, ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=cancel_event, cache=cache)
+                for path, stream in (reference, target)]
+    return (store or shared_store()).get_pair(*requests, cancel_event=cancel_event, pin=pin)
+
+
+__all__ = ["BITMAP_CODECS", "BITMAP_READER_VERSION", "BitmapTrack", "bitmap_request", "load_bitmap_pair",
+           "load_bitmap_track", "read_bitmap_track", "source_files", "source_key"]

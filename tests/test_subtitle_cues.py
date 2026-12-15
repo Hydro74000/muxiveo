@@ -330,6 +330,35 @@ def test_unreadable_compressed_block_falls_back_to_ffmpeg(tmp_path, probe, monke
     assert reasons and "illisible" in reasons[0]
 
 
+def test_decoded_bytes_beyond_the_shared_ceiling_fall_back_to_ffmpeg(tmp_path, probe, monkeypatch) -> None:
+    """Frames zlib de 16 Mio répétées : octets décodés comptés sous le plafond partagé ; dépassement : repli FFmpeg,
+    octets rendus."""
+    import zlib
+
+    from core.subtitles import store as store_mod
+
+    store = store_mod.SubtitleTrackStore(40 * 1024 * 1024)
+    monkeypatch.setattr(store_mod, "shared_store", lambda: store)
+    frame = zlib.compress(b"a" * (16 * 1024 * 1024))
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/UTF8", encoding=_compression(0))],
+         [(1000 * rank, [(_block(1, 0, 0, frame), 500)]) for rank in range(3)])
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: ([0.0], True))
+    reasons: list[str] = []
+
+    def run(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nRepli\n", b"")
+
+    for count in (3, None):  # par les Cues, puis séquentiellement
+        assert read_subtitle_cues(film, 0, element_count=count, run=run, on_fallback=reasons.append).reader == "ffmpeg"
+    assert len(reasons) == 2 and all("mémoire" in reason for reason in reasons) and store.used == 0
+    small = tmp_path / "small.mkv"
+    _mkv(small, [_track(1, "S_TEXT/UTF8", encoding=_compression(0))],
+         [(1000, [(_block(1, 0, 0, zlib.compress(b"Bonjour")), 500)])])
+    assert read_subtitle_cues(small, 0, element_count=1, run=_no_ffmpeg).reader == "matroska-cues"
+    assert store.used == 0
+
+
 def test_cancellation_is_checked_at_each_cluster_before_a_late_rare_track(tmp_path, probe) -> None:
     state, _calls = probe
     state["payload"] = {"format": {"start_time": "0", "format_name": "matroska,webm"},

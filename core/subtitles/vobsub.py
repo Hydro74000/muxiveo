@@ -9,20 +9,22 @@ import hashlib
 import re
 from bisect import bisect_left
 import threading
-from collections import OrderedDict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TypeVar
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from . import pixel_hash
-from .budget import BudgetExceeded, DecodeBudget
+from .budget import BudgetCache, BudgetExceeded, DecodeBudget
 from .cues import SubtitleCue, SubtitleSyncError
 from .pgs import RenderedState, screen_state_cues
 from .signature import ImageSignature, image_signature
+
+if TYPE_CHECKING:
+    from core.matroska.reader import MatroskaReader, MatroskaTrack
 
 VOBSUB_CODEC_ID = "S_VOBSUB"
 #: Taille maximale d'un paquet SPU (champ de 16 bits ; l'en-tête HD à offsets 32 bits est refusé).
@@ -479,18 +481,6 @@ _MASK64 = (1 << 64) - 1
 _Box = tuple[int, int, int, int]
 #: Statut, empreinte (ou message), lignes (haut, bas exclu) des pixels opaques.
 _Result = tuple[str, bytes, tuple[int, int] | None]
-_K = TypeVar("_K")
-_V = TypeVar("_V")
-
-
-def _keep(table: OrderedDict[_K, _V], key: _K, value: _V) -> None:
-    """Entrée la plus récente d'un cache LRU borné à :data:`_KEY_CACHE_SIZE`."""
-    table[key] = value
-    table.move_to_end(key)
-    if len(table) > _KEY_CACHE_SIZE:
-        table.popitem(last=False)
-
-
 def _band_map(colcon: ColconBands, box: _Box, part: np.ndarray) -> tuple[np.ndarray, list[tuple[_Quad, _Quad]]]:
     """Index des pixels de ``part`` (zone visible ``box``) avec les bandes : valeur v hors bandes et avant la première
     colonne d'une bande, 4 + 4 × rang + v dans le rang-ième rectangle de bande ; couleurs et contrastes par rang."""
@@ -569,9 +559,14 @@ class _PixelKeys:
 
     def __init__(self, budget: DecodeBudget) -> None:
         self.budget = budget
-        self.results: OrderedDict[bytes, _Result] = OrderedDict()
-        self.errors: OrderedDict[bytes, str] = OrderedDict()
+        self.results: BudgetCache[bytes, _Result] = BudgetCache(budget, _KEY_CACHE_SIZE, lambda found: len(found[1]))
+        self.errors: BudgetCache[bytes, str] = BudgetCache(budget, _KEY_CACHE_SIZE, len)
         self.refused = 0
+
+    def close(self) -> None:
+        """Caches rendus au budget (fin de lecture)."""
+        self.results.clear()
+        self.errors.clear()
 
     def keys(self, packet: VobSubPacket, content: bytes, states: list[VobSubScreenState]) -> list[_Result]:
         """Pour chaque état du paquet : ``("hidden", b"", None)`` aucun pixel opaque ; ``("shown", empreinte,
@@ -583,7 +578,6 @@ class _PixelKeys:
             geometry = content + _words(*state.area, *state.offsets)
             error = self.errors.get(geometry)
             if error is not None:
-                self.errors.move_to_end(geometry)
                 out[rank] = ("error", error.encode(), None)
                 continue
             box = state.bounds()
@@ -591,7 +585,6 @@ class _PixelKeys:
             config = hashlib.blake2b(geometry + _words(*box) + _settings(state), digest_size=16).digest()
             found = self.results.get(config)
             if found is not None:
-                self.results.move_to_end(config)
                 out[rank] = found
                 continue
             pending.setdefault(geometry, []).append((rank, config))
@@ -619,7 +612,7 @@ class _PixelKeys:
                 try:
                     indices = decode_indices(packet.payload, state.area, state.offsets, nibbles)
                 except VobSubDecodeError as exc:
-                    _keep(self.errors, geometry, str(exc))
+                    self.errors.put(geometry, str(exc))
                     for rank, _config in group:
                         out[rank] = ("error", str(exc).encode(), None)
                     return
@@ -643,7 +636,7 @@ class _PixelKeys:
                                                     bands))
                             found = _colour_key(mapped, left, top, table, current.forced)
                             done[config] = ("hidden", b"", None) if found is None else ("shown", found[0], found[1])
-                            _keep(self.results, config, done[config])
+                            self.results.put(config, done[config])
                         out[rank] = done[config]
                     del mapped, bands
                 del indices, part
@@ -658,6 +651,14 @@ def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warning
     des images montrées décodés pour leur clé (une fois par paquet et par zone)."""
     warnings = warnings if warnings is not None else []
     pixels = _PixelKeys(budget or DecodeBudget())
+    try:
+        return _screen_states(packets, params, warnings, default_duration_ns, pixels)
+    finally:
+        pixels.close()
+
+
+def _screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warnings: list[str],
+                   default_duration_ns: int | None, pixels: _PixelKeys) -> list[VobSubScreenState]:
     ordered = sorted(packets, key=lambda item: (item.time_ns, item.index))
     upcoming: list[int | None] = [None] * len(ordered)  # instant du prochain paquet valide
     for rank in range(len(ordered) - 1, 0, -1):
@@ -793,10 +794,9 @@ def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], codec_pri
 
 
 def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Event | None = None,
-                budget: DecodeBudget | None = None) -> VobSubTrack:
+                budget: DecodeBudget | None = None, on_payload: Callable[[int], None] | None = None) -> VobSubTrack:
     """Piste VobSub d'un Matroska (piste au rang ``stream_index`` du TrackEntry, blocs et CodecPrivate décodés de
-    leurs ContentEncodings ; encodage non pris en charge : refus explicite)."""
-    from core.matroska.content_encoding import ContentEncodingError, track_encodings
+    leurs ContentEncodings ; encodage non pris en charge : refus explicite) ; ``on_payload`` : octets gardés."""
     from core.matroska.reader import MatroskaReader
 
     def check() -> None:
@@ -811,7 +811,16 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
         raise VobSubReadError(f"Matroska illisible ({exc}).") from exc
     if not 0 <= stream_index < len(tracks) or tracks[stream_index].codec_id != VOBSUB_CODEC_ID:
         raise VobSubReadError(f"Piste {stream_index} : pas de sous-titres VobSub.")
-    track = tracks[stream_index]
+    return track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_payload=on_payload)
+
+
+def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluster: Callable[[], None] | None = None,
+                      budget: DecodeBudget | None = None,
+                      on_payload: Callable[[int], None] | None = None) -> VobSubTrack:
+    """Piste VobSub lue par ``reader`` (fichier ou flux) ; charges copiées (jamais une vue sur la lecture),
+    ``on_payload(octets)`` à chaque charge gardée."""
+    from core.matroska.content_encoding import ContentEncodingError, track_encodings
+
     try:
         encodings = track_encodings(track)
         private = encodings.decode_private(track.codec_private)
@@ -825,7 +834,7 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
     def blocks() -> Iterator[tuple[int, int | None, bytes]]:
         nonlocal undated
         time_ns, ticks, dated = 0, 0, True
-        for block in reader.blocks(track_numbers={track.number}, on_cluster=check):
+        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster):
             laces, rank = block.lace_count, block.lace_index
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
@@ -846,9 +855,11 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
             else:
                 frame_ns = time_ns
             try:
-                payload = encodings.decode_frame(block.payload)
+                payload = bytes(encodings.decode_frame(block.payload))
             except ContentEncodingError as exc:
                 raise VobSubReadError(f"Sous-titres VobSub : bloc illisible ({exc}).") from exc
+            if on_payload is not None:
+                on_payload(len(payload))
             yield frame_ns, duration_ns, payload
 
     try:

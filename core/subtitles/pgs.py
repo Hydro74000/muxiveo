@@ -9,21 +9,23 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
-from collections import OrderedDict
-from collections.abc import Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
 from core.bluray_p7.pgs import END, EPOCH_START, ODS, PCS, PDS, WDS, PgsDecodeError, decode_rle, decode_rle_cost
 
 from . import pixel_hash
-from .budget import BudgetExceeded, DecodeBudget
+from .budget import BudgetCache, BudgetExceeded, DecodeBudget
 from .cues import LAST_CUE_DEFAULT_MS, SubtitleCue, SubtitleSyncError, to_source_axis
 from .signature import ImageSignature, image_signature
+
+if TYPE_CHECKING:
+    from core.matroska.reader import MatroskaReader, MatroskaTrack
 
 #: Plan graphique et objet : dimensions maximales acceptées (aucune allocation au-delà).
 MAX_DIMENSION = 4096
@@ -505,29 +507,23 @@ class _Zone:
     lines: np.ndarray
 
 
-_K = TypeVar("_K")
-_V = TypeVar("_V")
-
-
-def _keep(table: OrderedDict[_K, _V], key: _K, value: _V) -> None:
-    """Entrée la plus récente d'un cache LRU borné à :data:`_ZONE_CACHE_SIZE`."""
-    table[key] = value
-    table.move_to_end(key)
-    if len(table) > _ZONE_CACHE_SIZE:
-        table.popitem(last=False)
-
-
 class _PixelKeys:
     """Empreintes des pixels montrés par chaque placement, décodées sous budget ; zones gardées (LRU) d'un jeu à
     l'autre : un objet n'est décodé qu'une fois par zone et par place, quelle que soit la palette."""
 
     def __init__(self, budget: DecodeBudget) -> None:
         self.budget = budget
-        self.zones: OrderedDict[tuple[bytes, int, int, int, int, int, int], _Zone] = OrderedDict()
+        self.zones: BudgetCache[tuple[bytes, int, int, int, int, int, int], _Zone] = BudgetCache(
+            budget, _ZONE_CACHE_SIZE, lambda zone: zone.indices.nbytes + zone.sums.nbytes + zone.lines.nbytes)
         #: RLE illisible, par objet (l'objet entier est décodé et validé avant d'en extraire une zone).
-        self.errors: OrderedDict[bytes, str] = OrderedDict()
+        self.errors: BudgetCache[bytes, str] = BudgetCache(budget, _ZONE_CACHE_SIZE, len)
         self.refused = 0
         self.reported: set[bytes] = set()
+
+    def close(self) -> None:
+        """Caches rendus au budget (fin de lecture)."""
+        self.zones.clear()
+        self.errors.clear()
 
     def placement(self, found: PgsObject, rect: _Rect, origin: tuple[int, int], colours: np.ndarray,
                   forced: bool) -> tuple[str, bytes, tuple[int, int] | None]:
@@ -536,20 +532,17 @@ class _PixelKeys:
         RLE illisible ; ``("refused", b"", None)`` décodage refusé par le budget."""
         error = self.errors.get(found.key)
         if error is not None:
-            self.errors.move_to_end(found.key)
             return "error", error.encode(), None
         key = (found.key, *rect, *origin)
         zone = self.zones.get(key)
-        if zone is not None:
-            self.zones.move_to_end(key)
-        else:
+        if zone is None:
             try:
                 with self.budget.reserve(decode_rle_cost(len(found.rle), found.width, found.height)
                                          + pixel_hash.INDEX_WORK_BYTES):
                     try:
                         indices = decode_rle(found.rle, found.width, found.height)
                     except PgsDecodeError as exc:
-                        _keep(self.errors, found.key, str(exc))
+                        self.errors.put(found.key, str(exc))
                         return "error", str(exc).encode(), None
                     x, y, width, height = rect
                     present, sums, lines = pixel_hash.index_sums(indices[y:y + height, x:x + width], *origin)
@@ -560,7 +553,7 @@ class _PixelKeys:
             except BudgetExceeded:
                 self.refused += 1
                 return "refused", b"", None
-            _keep(self.zones, key, zone)
+            self.zones.put(key, zone)
         used = colours[zone.indices]
         opaque = used != 0
         if not opaque.any():
@@ -726,6 +719,14 @@ def screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str] | N
     objets montrés décodés pour la clé de l'image (une fois par objet et par zone)."""
     warnings = warnings if warnings is not None else []
     pixels = _PixelKeys(budget or DecodeBudget())
+    try:
+        return _screen_states(display_sets, warnings, pixels)
+    finally:
+        pixels.close()
+
+
+def _screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str],
+                   pixels: _PixelKeys) -> list[PgsScreenState]:
     epoch = _Epoch()
     states: list[PgsScreenState] = []
     current: _OpenState | None = None
@@ -810,17 +811,24 @@ def sup_segments(data: bytes) -> Iterator[tuple[int, int | None, bytes]]:
 
 
 def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event | None = None,
-             budget: DecodeBudget | None = None) -> PgsTrack:
+             budget: DecodeBudget | None = None, on_payload: Callable[[int], None] | None = None) -> PgsTrack:
     """Piste PGS d'un fichier ``.sup`` ou d'un Matroska (piste au rang ``stream_index`` du TrackEntry, blocs décodés
-    de leurs ContentEncodings ; encodage non pris en charge : refus explicite)."""
+    de leurs ContentEncodings ; encodage non pris en charge : refus explicite) ; ``on_payload`` : octets gardés."""
     path = Path(path)
     if path.suffix.lower() == ".sup":
         try:
-            data = path.read_bytes()
+            size = path.stat().st_size
         except OSError as exc:
             raise PgsReadError(f"Lecture de {path.name} impossible ({exc}).") from exc
-        return track_from_segments(sup_segments(data), budget=budget)
-    from core.matroska.content_encoding import ContentEncodingError, track_encodings
+        if on_payload is not None:
+            on_payload(size)  # segments gardés, comptés avant la lecture
+        # Fichier entier lu le temps du découpage : réservé sur le budget fourni.
+        with budget.reserve(size) if budget is not None else nullcontext():
+            try:
+                data = path.read_bytes()
+            except OSError as exc:
+                raise PgsReadError(f"Lecture de {path.name} impossible ({exc}).") from exc
+            return track_from_segments(sup_segments(data), budget=budget)
     from core.matroska.reader import MatroskaReader
 
     def check() -> None:
@@ -835,21 +843,32 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
         raise PgsReadError(f"Matroska illisible ({exc}).") from exc
     if not 0 <= stream_index < len(tracks) or tracks[stream_index].codec_id != PGS_CODEC_ID:
         raise PgsReadError(f"Piste {stream_index} : pas de sous-titres PGS.")
-    track = tracks[stream_index]
+    return track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_payload=on_payload)
+
+
+def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluster: Callable[[], None] | None = None,
+                      budget: DecodeBudget | None = None,
+                      on_payload: Callable[[int], None] | None = None) -> PgsTrack:
+    """Piste PGS lue par ``reader`` (fichier ou flux) ; charges copiées (jamais une vue sur la lecture),
+    ``on_payload(octets)`` à chaque charge gardée."""
+    from core.matroska.content_encoding import ContentEncodingError, track_encodings
+
     try:
         encodings = track_encodings(track)
     except ContentEncodingError as exc:
         raise PgsReadError(f"Sous-titres PGS : encodage de la piste non pris en charge ({exc}).") from exc
 
     def blocks() -> Iterator[tuple[int, int | None, bytes]]:
-        for block in reader.blocks(track_numbers={track.number}, on_cluster=check):
+        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster):
             time_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
             try:
-                payload = encodings.decode_frame(block.payload)
+                payload = bytes(encodings.decode_frame(block.payload))
             except ContentEncodingError as exc:
                 raise PgsReadError(f"Sous-titres PGS : bloc illisible ({exc}).") from exc
+            if on_payload is not None:
+                on_payload(len(payload))
             yield time_ns, duration_ns, payload
 
     try:
