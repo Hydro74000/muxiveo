@@ -287,14 +287,15 @@ TS_DISCONT_FORMATS = frozenset({"mpegts", "mpegtsraw", "mpeg", "hls", "flv", "li
 def probe_origin_payload(
     source: Path, ffprobe: str, *, cancel_cb: Callable[[], bool] | None = None,
 ) -> dict[str, object]:
-    """``start_time`` et nom du format, ``start_time`` de chaque flux (sonde annulable, au lancement)."""
+    """``start_time`` et nom du format, ``start_time``, pré-roll et débit de chaque flux (sonde annulable, au lancement ;
+    lue aussi par :func:`common_timestamp_origin`)."""
     def check_cancelled() -> None:
         if cancel_cb is not None and cancel_cb():
             raise TaskCancelledError()
 
     command = [
         ffprobe, "-v", "error", "-show_entries",
-        "format=start_time,format_name:stream=index,start_time", "-of", "json",
+        "format=start_time,format_name:stream=index,start_time,initial_padding,sample_rate", "-of", "json",
         *ffprobe_input_args(source),
     ]
     try:

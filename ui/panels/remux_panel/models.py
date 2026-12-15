@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor
 
 from core.inspector import FileInfo, fmt_timecode_display
 from core.media_info_fetcher import clean_text_for_search, extract_year_from_text
+from core.workflows.listen_placement import TrackKey
 from core.workflows.sync_links import SyncLink as SyncLink  # réexport (lien de synchro, cœur partagé)
 
 # Hauteurs fixes pour les éléments de la liste de fichiers
@@ -67,6 +68,14 @@ def _normalize_tmdb_manual_title_suggestion(title: str) -> str:
     if year and not re.search(r"\b" + re.escape(year) + r"\b", cleaned):
         cleaned = f"{cleaned} {year}"
     return cleaned.strip()
+
+
+@dataclass
+class ListenMemory:
+    """Choix d'écoute du Synchro Studio gardés par le panneau pour la session : piste par cible, durée (s)."""
+
+    tracks: dict[str, TrackKey] = field(default_factory=dict)
+    duration_s: int = 15
 
 
 @dataclass

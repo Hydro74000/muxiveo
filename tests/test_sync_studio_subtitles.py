@@ -494,19 +494,21 @@ def test_next_gap_visits_every_pair_starting_at_the_same_moment(studio):
     assert len(set(seen[:2])) == 2 and seen[2] == seen[0]
 
 
-def test_listen_starts_at_the_visible_start(studio, monkeypatch):
+def test_listen_starts_at_the_visible_start_and_the_view_follows(studio):
     film = _film()
     dialog = studio(film, film)
-    monkeypatch.setattr(dialog._executor, "submit", lambda _worker: None)
     dialog.goto_edit.setText("00:02:00.000")
     dialog._goto_timestamp()
-    dialog._toggle_listen()
-    assert dialog._current_start_s == pytest.approx(dialog.axis.visible_range()[0] / 1000.0) == pytest.approx(105.0)
-    dialog._is_playing = True
-    cue = next(cue for cue in film if cue[0] > 106_000)
-    dialog._on_player_position_changed(round(cue[0] - 105_000 + 100))
-    assert cue[2] in dialog.listen_status.text()
-    dialog._is_playing = False
+    assert dialog._listen_start_ms() == pytest.approx(dialog.axis.visible_range()[0]) == pytest.approx(105_000)
+    assert [len(cues) for cues in dialog.listen._cues] == [len(film), len(film)]
+    for moment in (105_000.0, 134_980.0, 135_020.0):
+        dialog._on_playhead(moment)
+    start, stop = dialog.axis.visible_range()
+    assert start <= 135_020 <= start + 0.1 * (stop - start)
+    dialog.cues.view.center_on(400_000)  # vue déplacée par l'utilisateur : gardée
+    shown = dialog.axis.visible_range()
+    dialog._on_playhead(135_060.0)
+    assert dialog.axis.visible_range() == shown
 
 
 # ── Conteneur ───────────────────────────────────────────────────────────────────────────────────────────────────

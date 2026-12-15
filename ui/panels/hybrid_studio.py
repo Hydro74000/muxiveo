@@ -52,7 +52,9 @@ from core.workflows.sync_ownership import (
     shifted,
     subtitle_sync_eligible,
 )
+from core.workflows.listen_placement import ListenPlan
 from core.workflows.remux_models import SourceInput, TrackEntry, tracks_from_file_info
+from core.workflows.remux_sync_rewrite import SyncRewriteSettings
 from ui.widgets.content_table import ContentTableWidget
 from ui.widgets.output_template_edit import OutputTemplateLineEdit, OutputTemplatePreview
 from ui.widgets.surface import CollapsibleCard
@@ -74,7 +76,7 @@ from core.workflows.hybrid_matrix import (
     witness_track_choices,
 )
 from core.workflows.preparation_cache import PreparationCache
-from ui.panels.remux_panel.models import _TRACK_INFO_DISABLED_LABEL_ROLE
+from ui.panels.remux_panel.models import _TRACK_INFO_DISABLED_LABEL_ROLE, ListenMemory
 from ui.panels.remux_panel.widgets.track_table import _TrackInfoDelegate
 from ui.shutdown import Shutdown, defer_close
 from ui.operation_bar import OperationState
@@ -461,6 +463,7 @@ class HybridStudio(QWidget):
         self._sync_editors: list = []
         # Couples de répliques ignorés dans le Synchro Studio (identifiants qualifiés par piste), pour la session.
         self._ignored_cue_pairs: set[tuple[tuple[str, int], tuple[str, int]]] = set()
+        self._listen_memory = ListenMemory()  # piste écoutée par cible et durée, pour la session
         self._sync_job_key = None
         self.witness_track_items: list[dict] = []
         self._witness_sources: list[SourceInput] = []
@@ -2580,6 +2583,18 @@ class HybridStudio(QWidget):
             return (output_position(placed, track, source_index),
                     None if absolute or reference is None else output_position(placed, reference, 0).for_track("subtitle"))
 
+        def listen_plan(_dialog):
+            """Plan de l'épisode, où chaque changement du studio est déjà enregistré, copié pour l'écoute ; pistes
+            audio de la source de la cible déplacées avec elle si elle en hérite."""
+            heir = self._studio_target_follows_source(config, source_index, track)
+            follows = frozenset(
+                (source_index, item.entry_id) for item in source.tracks if item.is_audio and (
+                    item.entry_id == track.entry_id or (heir and inherits_source_sync(item, config.sync_subtitles)
+                                                        and not plan_track_is_own(config, source_index, item))))
+            return ListenPlan(copy.deepcopy(position_config(config)), SyncRewriteSettings.from_config(self.config),
+                              absolute=absolute, target=(source_index, track.entry_id),
+                              reference=(0, reference.entry_id) if reference is not None else None, follows=follows)
+
         # Conversion d'après les vidéos, proposée décochée : le plan (réglages, choix du studio) en décide.
         cadence_hint = None
         if self.sync_strategy.currentData() != "none":
@@ -2611,12 +2626,13 @@ class HybridStudio(QWidget):
             ignored_pairs=self._ignored_cue_pairs,
             output_positions=output_positions,
             rewrite_disabled=config.sync_mode != "physical" and not self.config.sync_rewrite_enabled,
+            listen_plan=listen_plan,
+            listen_memory=self._listen_memory,
         )
         editor.studio_result.connect(
             lambda result: self._apply_studio_result(row, source_index, track, config, result, offset))
         editor.finished.connect(lambda _result: self._sync_editor_closed(editor))
-        editor._preview_error.connect(lambda token, message: self.log_message.emit("WARN", message)
-                                     if token == editor._preview_token else None)
+        editor.listen.failed.connect(lambda message: self.log_message.emit("WARN", message))
         self._sync_editor = editor
         self._sync_editors.append(editor)
         self._sync_content.addWidget(editor)
@@ -2807,7 +2823,7 @@ class HybridStudio(QWidget):
             return
         if self._sync_editor is not None:
             self._wave_section.set_expanded(True)
-            self._sync_editor._toggle_listen()
+            self._sync_editor.listen.toggle()
         else:
             self.status.setText(translate_text("Aucune piste audio donneuse disponible pour la pré-écoute."))
 

@@ -1189,15 +1189,10 @@ def test_sync_studio_dialog_with_subtitle_track(qt_app, tmp_path):
     assert dialog.current_calibration.segments[0].shift_ms == -850.0
     assert dialog.spin_shift.value() == -850.0
 
-    # Simulate playback position changed and subtitle display in status
-    dialog._tgt_cues = [SubtitleCue(1000.0, 4000.0, "Hello Subtitle!")]
-    dialog._is_playing = True
-    # At pos_ms = 2500 with shift = -850: 1000 - 850 <= 2500 - 850 <= 4000 - 850 -> cue active
-    # Dialogue check: start_ms + shift <= cur_time <= end_ms + shift
-    # With cur_time = 0 + pos_ms = 2500, start = 1000, shift = 1500 -> start + shift = 2500 <= 2500
-    dialog._current_shift_ms = 1500.0
-    dialog._on_player_position_changed(2500)
-    assert "Hello Subtitle!" in dialog.listen_status.text()
+    # Répliques de la cible transmises à l'écran de l'écoute, référence audio : une seule ligne
+    cue = SubtitleCue(1000.0, 4000.0, "Hello Subtitle!")
+    dialog._on_subtitles_ready([], [cue])
+    assert dialog.listen._cues == ((), (cue,)) and not dialog.listen.cue_screen.has_reference
 
     dialog.close()
 

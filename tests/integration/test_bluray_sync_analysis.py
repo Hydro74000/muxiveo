@@ -60,15 +60,23 @@ def test_real_playlist_analysis_reads_what_the_playlist_presents() -> None:
     assert detect_stream_kind("ffprobe", playlist, audio, default="subtitle") == "audio"
 
 
-@pytest.mark.parametrize(("subtitle_target", "start_s"), [(False, 600.0), (True, 600.0), (False, -60.0)])
+@pytest.mark.parametrize(("subtitle_target", "start_s"),
+                         [(False, 1.0), (True, 1.0), (False, 600.0), (True, 600.0), (False, -60.0)])
 def test_real_playlist_sync_studio_listen_is_not_silent(qt_app, monkeypatch, subtitle_target, start_s) -> None:
     """Écoute du Synchro Studio sur la playlist : extrait recalé (audio) ou référence (sous-titres), signal présent
     à l'instant demandé (origine du M2TS non nulle : jamais un extrait muet) ; ``start_s`` négatif : compté depuis
-    la fin du titre (recherche en entrée, sous le délai de 30 s du Studio), extrait = clip décalé de 300 ms."""
+    la fin du titre, extrait = clip décalé de 300 ms.
+
+    1 s : lu depuis le départ, sans recherche. Au-delà, recherche en entrée : libbluray la ramène au point d'entrée
+    précédent, FFmpeg garde la position demandée ; sa recherche de la fin du titre relit alors une image par octet ou
+    presque, sans fin quand le titre s'achève sur des images lourdes (titre coupé en plein film)."""
     import time
 
-    from core.workflows.remux_models import TrackEntry
+    from core.workflows.listen_placement import ListenPlan
+    from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+    from core.workflows.remux_sync_rewrite import SyncRewriteSettings
     from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+    from ui.panels.remux_panel.widgets import sync_listen
     from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
 
     playlist = Path(str(PLAYLIST))
@@ -78,19 +86,28 @@ def test_real_playlist_sync_studio_listen_is_not_silent(qt_app, monkeypatch, sub
     previews: list[str] = []
     errors: list[str] = []
     monkeypatch.setattr(SyncStudioDialog, "_load_segment_audio_async", lambda *_a: None)
-    monkeypatch.setattr(SyncStudioDialog, "_on_preview_ready", lambda _self, _token, path: previews.append(path))
-    monkeypatch.setattr(SyncStudioDialog, "_on_preview_error", lambda _self, _token, message: errors.append(message))
+    monkeypatch.setattr(sync_listen.ExcerptPlayer, "play", lambda _self, path: previews.append(str(path)))
+    heard = TrackEntry(audio, "audio", "DTS", "", "eng", "", orig_codec="dts", sync_own="user")
+    text = TrackEntry(99, "subtitle", "PGS", "", "fra", "", orig_codec="hdmv_pgs_subtitle")
+
+    def plan(dialog):
+        config = RemuxConfig([SourceInput(playlist, 0, [heard, text])], Path("sortie.mkv"), [(0, audio, heard.entry_id)])
+        if subtitle_target:
+            return ListenPlan(config, reference=(0, heard.entry_id))
+        heard.time_shift_ms = round(dialog.current_calibration.segments[0].shift_ms)
+        return ListenPlan(config, SyncRewriteSettings(), target=(0, heard.entry_id))
+
     if subtitle_target:
-        editor = SyncStudioDialog(TrackEntry(99, "subtitle", "PGS", "", "fra", ""), playlist, 99,
-                                  TrackEntry(audio, "audio", "DTS", "", "eng", ""), playlist, audio,
-                                  SyncCalibration((SyncSegment(0, 0),)), embedded=True, crossfade_ms=0)
+        editor = SyncStudioDialog(text, playlist, 99, heard, playlist, audio, SyncCalibration((SyncSegment(0, 0),)),
+                                  embedded=True, crossfade_ms=0, listen_plan=plan)
     else:
-        editor = SyncStudioDialog(TrackEntry(audio, "audio", "DTS", "", "eng", ""), playlist, audio, None, None, None,
-                                  SyncCalibration((SyncSegment(0, 300),)), embedded=True, crossfade_ms=0)
-    start = start_s if start_s >= 0 else title.duration_s + start_s
+        editor = SyncStudioDialog(heard, playlist, audio, None, None, None, SyncCalibration((SyncSegment(0, 300),)),
+                                  embedded=True, crossfade_ms=0, listen_plan=plan)
+    editor.listen.failed.connect(errors.append)
+    start = min(start_s, title.duration_s / 2) if start_s >= 0 else title.duration_s + start_s
     try:
         editor._current_start_s = start
-        editor._toggle_listen()
+        editor.listen.start()
         deadline = time.monotonic() + 120
         while not previews and not errors and time.monotonic() < deadline:
             qt_app.processEvents()

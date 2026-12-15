@@ -350,6 +350,11 @@ def analysis_title(path: Path | str) -> BluRayTitle | None:
     Fichier ordinaire : ``None``. Playlist illisible ou de plusieurs segments : ``ValueError`` (motif du refus).
     Un seul PlayItem : horodatages continus, recherche ``-ss`` exacte (mesurée sur un disque UHD réel :
     échantillons identiques à ceux du clip lu directement, à 7, 1500, 3000 et 3900 s).
+
+    Coût de la recherche : libbluray ramène une position au point d'entrée qui la précède, FFmpeg garde celle qu'il a
+    demandée (``avio_seek``). Exacte en temps, elle cherche d'abord la fin du titre en avançant de quelques octets
+    à la fois, une image décodée par pas : rapide si le titre s'achève sur des images légères (générique), plusieurs
+    minutes sinon (titre coupé en plein film, FFmpeg 8.1 et 9.0, libbluray 1.4).
     """
     path = Path(path)
     if not is_bluray_playlist(path):

@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from core.workflows.common.audio_timestamps import (
     TS_DISCONT_FORMATS,
@@ -33,6 +34,7 @@ from core.workflows.common.audio_timestamps import (
 
 from core.workflows.common.sync_rewrite import (
     EmptySubtitleRewrite,
+    RewriteDecision,
     SyncRewritePreparedInput,
     SyncRewriteService,
     audio_bitrate_kbps_from_display_info,
@@ -51,6 +53,13 @@ class SyncRewriteSettings:
     enabled: bool = False
     advanced_audio: bool = False
     audio_bitrates: Mapping[str, int] = field(default_factory=dict)
+
+    @classmethod
+    def from_config(cls, config: Any) -> SyncRewriteSettings:
+        """Réglages d'un remux lancé avec la configuration de l'application (``AppConfig``)."""
+        aac, eac3 = (int(getattr(config, f"{codec}_bitrate_per_channel_kbps") or 96) for codec in ("aac", "eac3"))
+        return cls(bool(config.sync_rewrite_enabled), bool(config.sync_advanced_audio_rewrite_enabled),
+                   {"aac": aac, "ac3": eac3, "eac3": eac3})
 
 
 @dataclass(frozen=True)
@@ -154,6 +163,51 @@ def rewrite_token(mapped: MappedTrack) -> str:
     )
 
 
+def _rewrite_request(intent: SyncRewriteIntent, *, native: bool,
+                     cancel_cb: Callable[[], bool] | None) -> dict[str, Any]:
+    """Arguments communs à la décision et à l'exécution d'une réécriture."""
+    mapped = intent.mapped_track
+    track = mapped.track
+    return {
+        "source_path": mapped.source_path,
+        "stream_index": int(mapped.stream_index),
+        "track_type": track.track_type,
+        "codec": track.orig_codec or track.codec,
+        "title": track.title,
+        "display_info": track.orig_display_info or track.display_info,
+        "offset_ms": intent.offset_ms,
+        "preserve_source_audio_params": audio_rewrite_preserve_source(track),
+        "audio_target_codec": track.codec,
+        "cancel_cb": cancel_cb,
+        "calibration": intent.calibration,
+        "native": native,
+    }
+
+
+def _require_rewrite(intent: SyncRewriteIntent) -> None:
+    """Piste non réécrite : refus si sa calibration n'a pas d'équivalent en décalage conteneur."""
+    if intent.required:
+        raise RemuxError(
+            "Calibration multi-segments non applicable à cette piste "
+            f"(#{intent.mapped_track.stream_index}) : synchronisation interrompue.",
+        )
+
+
+def decide_sync_rewrite(
+    intent: SyncRewriteIntent,
+    *,
+    service: SyncRewriteService,
+    native: bool,
+    cancel_cb: Callable[[], bool] | None = None,
+) -> RewriteDecision | None:
+    """Décision définitive (sonde) que prendrait :func:`materialize_sync_rewrites`, sans rien écrire : ``None`` →
+    décalage conteneur, mêmes refus."""
+    decision = service.decide(**_rewrite_request(intent, native=native, cancel_cb=cancel_cb))
+    if decision is None:
+        _require_rewrite(intent)
+    return decision
+
+
 def materialize_sync_rewrites(
     config: RemuxConfig,
     intents: Sequence[SyncRewriteIntent],
@@ -178,23 +232,12 @@ def materialize_sync_rewrites(
         track = mapped.track
         try:
             prepared = service.maybe_materialize(
-                source_path=mapped.source_path,
-                stream_index=int(mapped.stream_index),
-                track_type=track.track_type,
-                codec=track.orig_codec or track.codec,
-                title=track.title,
-                display_info=track.orig_display_info or track.display_info,
-                offset_ms=intent.offset_ms,
+                **_rewrite_request(intent, native=native, cancel_cb=cancel_cb),
                 tmp_dir=tmp_dir,
                 input_idx=input_idx,
                 token=rewrite_token(mapped),
-                preserve_source_audio_params=audio_rewrite_preserve_source(track),
-                audio_target_codec=track.codec,
                 audio_target_bitrate_kbps=audio_bitrate_kbps_from_display_info(track.display_info),
-                cancel_cb=cancel_cb,
-                calibration=intent.calibration,
                 crossfade_ms=config.crossfade_ms,
-                native=native,
             )
         except EmptySubtitleRewrite:
             if not allow_empty_subtitles or track.track_type != "subtitle":
@@ -202,11 +245,7 @@ def materialize_sync_rewrites(
             results.append(MaterializedRewrite(intent, empty=True))
             continue
         if prepared is None:
-            if intent.required:
-                raise RemuxError(
-                    "Calibration multi-segments non applicable à cette piste "
-                    f"(#{mapped.stream_index}) : synchronisation interrompue.",
-                )
+            _require_rewrite(intent)
             continue
         results.append(MaterializedRewrite(intent, prepared))
         input_idx += 1

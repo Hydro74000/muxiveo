@@ -886,33 +886,6 @@ def test_subtitle_scan_against_reference_audio_passes_its_cancel_token(tmp_path:
     assert seen.get("cancel_event") is token
 
 
-def test_listen_excerpt_plan_rebases_from_the_seek_point() -> None:
-    from core.workflows.cadence import detect_cadence_from_metadata
-    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
-    from ui.panels.remux_panel.widgets.sync_studio_dialog import _listen_excerpt
-
-    linear = _listen_excerpt(SyncCalibration((SyncSegment(0, 300),)), 600.0)
-    assert linear is not None
-    assert linear.input_seek == pytest.approx(594.7) and linear.output_seek == pytest.approx(5.0)
-    assert not linear.first_fade_in and linear.calibration.segments == (SyncSegment(0.0, 0.0),)
-    assert _listen_excerpt(SyncCalibration((SyncSegment(0, 300),)), 2.0) is None
-    cut = SyncCalibration((SyncSegment(0, 300), SyncSegment(1_000_000, -200)))
-    at_junction = _listen_excerpt(cut, 1000.3)  # premier instant joué du segment qui suit la coupe
-    assert at_junction is not None and at_junction.first_fade_in and at_junction.output_seek == pytest.approx(0.0)
-    before_junction = _listen_excerpt(cut, 1000.2)
-    assert before_junction is not None and not before_junction.first_fade_in
-    assert before_junction.calibration.segments[1].shift_ms == pytest.approx(-500.0)
-    gap = SyncCalibration((SyncSegment(0, 0), SyncSegment(7_600_000, 10_000)))
-    in_gap = _listen_excerpt(gap, 7600.5)  # silence inséré de 7600 à 7610 s : généré, pas décodé
-    assert in_gap is not None and in_gap.output_seek == pytest.approx(-9.5) and in_gap.first_fade_in
-    asetrate = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=detect_cadence_from_metadata(25.0, 24000 / 1001),
-                               cadence_audio_method="asetrate")
-    plan = _listen_excerpt(asetrate, 7600.0)
-    effective = 48000 / round(48000 * asetrate.cadence_mismatch.speed_factor)  # débit entier d'asetrate
-    assert plan is not None
-    assert plan.input_seek * effective + plan.output_seek == pytest.approx(7600.0)
-
-
 def test_effective_playlist_follows_libbluray_and_the_disc_tree_is_never_written(tmp_path: Path) -> None:
     from core.bluray import UNSUPPORTED_ANALYSIS_PLAYLIST, analysis_title, disc_tree_of, effective_playlist
 
@@ -949,28 +922,6 @@ def test_image_subtitles_give_an_explicit_cue_refusal(tmp_path: Path, monkeypatc
     with pytest.raises(SubtitleSyncError, match="Sous-titres image"):
         scanner.extract_cues(movie, 3)
     assert IMAGE_SUBTITLES_UNSUPPORTED.startswith("Sous-titres image")
-
-
-def test_listen_excerpt_handles_fractional_junctions_and_the_track_rate() -> None:
-    from core.workflows.cadence import detect_cadence_from_metadata, filter_time_stretch
-    from core.workflows.physical_sync import cadence_chain
-    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
-    from ui.panels.remux_panel.widgets.sync_studio_dialog import _listen_excerpt
-
-    # Jonctions donneur à 480 000,25 et 480 000,75 ms : écoute à la première, jamais de jonction négative.
-    close = SyncCalibration((SyncSegment(0, 0), SyncSegment(480_000.25, 50), SyncSegment(480_000.75, 120)))
-    begin = next(start for start, _stop, index in close.output_ranges() if index == 1)
-    plan = _listen_excerpt(close, begin / 1000.0)
-    assert plan is not None and plan.first_fade_in
-    assert plan.input_seek * 1000.0 - 480_000.25 < 0.001  # au plus 1 µs après la jonction
-    # Débit réel de la piste (44,1 kHz) : même arrondi d'asetrate que la réécriture physique.
-    asetrate = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=detect_cadence_from_metadata(24000 / 1001, 25.0),
-                               cadence_audio_method="asetrate")
-    plan_441 = _listen_excerpt(asetrate, 7000.0, 44100)
-    effective = filter_time_stretch(cadence_chain(asetrate, 44100), input_rate=44100)
-    assert plan_441 is not None
-    assert plan_441.input_seek * effective + plan_441.output_seek == pytest.approx(7000.0, abs=1e-6)
-    assert effective != filter_time_stretch(cadence_chain(asetrate))  # 48 kHz : autre arrondi
 
 
 def test_bluray_opening_is_decided_by_ffprobe_and_cached_on_the_playlists_state(tmp_path: Path, monkeypatch) -> None:
@@ -1181,23 +1132,6 @@ def test_disc_guard_refuses_aliases_of_the_files_read_by_the_playlist(tmp_path: 
     assert disc_write_conflict(other, [playlist]) is None
     assert disc_write_conflict(outside / "neuf.mkv", [playlist]) is None
     assert disc_write_conflict(mounted, [tmp_path / "film.mkv"]) is None  # aucune playlist : garde sans objet
-
-
-def test_listen_command_restores_the_playlist_origin_of_a_late_track(tmp_path: Path) -> None:
-    """Écoute recalée d'une piste qui démarre 0,5 s après la playlist : ``-itsoffset`` rend l'origine de la
-    playlist (décodage depuis le début), rien quand l'extrait commence après le départ de la piste."""
-    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
-    from ui.panels.remux_panel.widgets.sync_studio_dialog import _aligned_listen_command
-
-    calibration = SyncCalibration((SyncSegment(0, 300),))
-    full = _aligned_listen_command("ffmpeg", ["-i", "bluray:x"], 2, calibration, 0.2, 80, tmp_path / "a.wav",
-                                   excerpt=False, lead_s=0.5)
-    assert full[full.index("-itsoffset") + 1] == "0.500000" and full.index("-itsoffset") < full.index("-i")
-    late = _aligned_listen_command("ffmpeg", ["-i", "bluray:x"], 2, calibration, 600.0, 80, tmp_path / "b.wav",
-                                   lead_s=0.5)
-    assert "-ss" in late and "-itsoffset" not in late
-    assert "-itsoffset" not in _aligned_listen_command("ffmpeg", ["-i", "f.mkv"], 2, calibration, 0.2, 80,
-                                                       tmp_path / "c.wav", excerpt=False)
 
 
 def test_disc_guard_follows_directory_aliases(tmp_path: Path) -> None:

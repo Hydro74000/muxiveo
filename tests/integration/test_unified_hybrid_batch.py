@@ -170,8 +170,11 @@ def test_witness_profile_template_and_export_match_the_real_mkv(window, tmp_path
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg requis")
 def test_shared_sync_studio_renders_a_preview_after_a_cut(qt_app, tmp_path, monkeypatch):
-    from core.workflows.remux_models import TrackEntry
+    from core.workflows.listen_placement import ListenPlan
+    from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+    from core.workflows.remux_sync_rewrite import SyncRewriteSettings
     from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+    from ui.panels.remux_panel.widgets import sync_listen
     from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
 
     source = tmp_path / "donor.mka"
@@ -180,17 +183,24 @@ def test_shared_sync_studio_renders_a_preview_after_a_cut(qt_app, tmp_path, monk
                    check=True, capture_output=True, timeout=15)
     previews = []
     monkeypatch.setattr(SyncStudioDialog, "_load_segment_audio_async", lambda *_a: None)
-    monkeypatch.setattr(SyncStudioDialog, "_on_preview_ready", lambda _self, token, path: previews.append(path))
+    monkeypatch.setattr(sync_listen.ExcerptPlayer, "play", lambda _self, path: previews.append(str(path)))
+    entry = TrackEntry(0, "audio", "EAC3", "", "fra", "")
+
+    def plan(dialog):
+        entry.sync_calibration, entry.sync_own = dialog.current_calibration.to_dict(), "user"
+        return ListenPlan(RemuxConfig([SourceInput(source, 0, [entry])], tmp_path / "out.mkv", [], crossfade_ms=0),
+                          SyncRewriteSettings(True, True, {}), target=(0, entry.entry_id))
+
     editor = SyncStudioDialog(
-        TrackEntry(0, "audio", "EAC3", "", "fra", ""), source, 0, None, None, None,
-        SyncCalibration((SyncSegment(0, 0), SyncSegment(8000, 1000))), embedded=True, crossfade_ms=0,
+        entry, source, 0, None, None, None, SyncCalibration((SyncSegment(0, 0), SyncSegment(8000, 1000))), embedded=True,
+        crossfade_ms=0, listen_plan=plan,
     )
     try:
         editor.goto_edit.setText("00:00:20")
         editor._goto_timestamp()
         assert editor._current_segment_index == 1
         assert editor._current_start_s == 10
-        editor._toggle_listen()
+        editor.listen.start()
         deadline = time.monotonic() + 15
         while not previews and time.monotonic() < deadline:
             qt_app.processEvents()

@@ -19,7 +19,7 @@ from core.workflows.sync_calibration import SyncCalibration, compose_calibration
 from core.workflows.sync_ownership import subtitle_sync_eligible
 from ui.widgets.subtitle_compare_view import SubtitleCompareView
 from ui.widgets.subtitle_pairs_view import (
-    PairRow, SubtitlePairsPanel, SubtitleTextPanel, build_rows, cue_text, summarize,
+    PairRow, SubtitlePairsPanel, SubtitleTextPanel, build_rows, summarize,
 )
 
 #: Durée visible de la frise à l'ouverture et sur « Vue 30 s » (ms).
@@ -188,11 +188,6 @@ class SubtitleStudio(QObject):
 
     def reset_zoom(self) -> None:
         self.view.set_visible_duration(DEFAULT_VISIBLE_MS)
-
-    def text_at(self, moment_ms: float) -> str:
-        """Texte de la cible affiché à un instant de l'axe du studio."""
-        active = {piece.cue_id for piece in self.view.target_pieces() if piece.out_start_ms <= moment_ms < piece.out_end_ms}
-        return cue_text([cue for cue in self.view.cues("target") if cue.cue_id in active]) if active else ""
 
     def refresh_positions(self) -> None:
         """Répliques que la sortie placerait autrement que la frise (positions de l'appelant)."""

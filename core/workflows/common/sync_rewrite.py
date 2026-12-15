@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Mapping, cast
 
@@ -110,6 +110,24 @@ class SyncRewritePreparedInput:
         """Conserve l'origine de l'artefact, y compris son pré-roll, au mux FFmpeg."""
         return [*input_timestamp_offset_args(self.ffmpeg_timestamp_offset_s),
                 "-f", "matroska", "-i", str(self.path)]
+
+
+#: Stratégies de réécriture (:class:`RewriteDecision`).
+REWRITE_SUBTITLE = "subtitle"    # texte : horodatages réécrits
+REWRITE_AUDIO = "audio"          # AC-3 / E-AC-3 / AAC simple : PCM recalé puis réencodé
+REWRITE_ADVANCED = "advanced"    # autre codec, décalage constant : PCM recalé puis réencodé
+REWRITE_COPY_TRIM = "copy_trim"  # codec immersif : paquets copiés à partir de la coupe
+
+
+@dataclass(frozen=True)
+class RewriteDecision:
+    """Stratégie retenue pour une piste recalée (:meth:`SyncRewriteService.decide`) : codec et sonde de la source."""
+
+    strategy: str
+    codec_key: str
+    kind: str = ""
+    channels: int = 0
+    probe: Mapping[str, object] = field(default_factory=dict)
 
 
 class EmptySubtitleRewrite(RemuxError):
@@ -588,34 +606,29 @@ class SyncRewriteService:
         crossfade_ms: int = 80,
         native: bool = False,
     ) -> SyncRewritePreparedInput | None:
-        """``native`` : assemblage natif, qui garde les horodatages d'un Matroska et écarte lui-même les blocs passés
-        sous zéro (la copie avec coupe n'y sert jamais : décalage simple, exact)."""
+        """Piste recalée réécrite dans ``tmp_dir``, ou ``None`` (décalage conteneur) : décision :meth:`decide`, puis
+        exécution. ``native`` : assemblage natif, qui garde les horodatages d'un Matroska et écarte lui-même les blocs
+        passés sous zéro (la copie avec coupe n'y sert jamais : décalage simple, exact)."""
         from core.workflows.sync_calibration import resolve_track_sync
-        # Calibration multi-segments/cadence : seule une réécriture physique la respecte.
-        offset_ms, calib = resolve_track_sync(calibration, int(offset_ms or 0), str(track_type or ""))
-        if int(offset_ms or 0) == 0 and calib is None:
+
+        decision = self.decide(
+            source_path=source_path, stream_index=stream_index, track_type=track_type, codec=codec, title=title,
+            display_info=display_info, offset_ms=offset_ms, preserve_source_audio_params=preserve_source_audio_params,
+            audio_target_codec=audio_target_codec, cancel_cb=cancel_cb, calibration=calibration, native=native)
+        if decision is None:
             return None
-        if cancel_cb is not None and cancel_cb():
-            raise TaskCancelledError()
-
-        track_type = str(track_type or "").strip().lower()
-        codec_key = normalized_rewrite_codec(codec)
+        offset_ms, calib = resolve_track_sync(calibration, int(offset_ms or 0), str(track_type or ""))
         source = Path(str(source_path))
-        token = token or sync_rewrite_output_token(source, stream_index, track_type)
+        token = token or sync_rewrite_output_token(source, stream_index, str(track_type or "").strip().lower())
         tmp_dir.mkdir(parents=True, exist_ok=True)
-
-        if track_type == "subtitle":
-            if codec_key not in REWRITE_SUBTITLE_CODECS:
-                self._log(
-                    "Sync réelle ignorée: sous-titre non texte ou non supporté "
-                    f"(codec={codec or 'inconnu'}, stream={stream_index})."
-                )
-                return None
-            self._emit_stage_progress(
-                track_type="subtitle",
-                title=title,
-                stream_index=int(stream_index),
-            )
+        probe, kind, codec_key = decision.probe, decision.kind, decision.codec_key
+        self._emit_stage_progress(
+            track_type="subtitle" if decision.strategy == REWRITE_SUBTITLE else "audio",
+            title=title,
+            stream_index=int(stream_index),
+            probe=probe,
+        )
+        if decision.strategy == REWRITE_SUBTITLE:
             out = self._rewrite_subtitle(
                 source=source,
                 stream_index=int(stream_index),
@@ -638,236 +651,268 @@ class SyncRewriteService:
                 mode_label="Sync réelle",
             )
 
-        if track_type == "audio":
-            probe = self._probe_stream(source, int(stream_index), cancel_cb=cancel_cb)
-            source_codec_key = normalized_rewrite_codec(str(probe.get("codec_name") or codec_key))
-            object_audio = self._audio_probe_has_object_metadata(
-                codec_key=source_codec_key,
-                title=title,
-                display_info=display_info,
-                probe=probe,
-            ) or track_has_object_audio_metadata(
-                codec=codec,
-                title=title,
-                display_info=display_info,
-            )
-            try:
-                channels_count = int(str(probe.get("channels") or "0"))
-            except ValueError:
-                channels_count = 0
-            if source_codec_key in REWRITE_AUDIO_CODECS and not object_audio:
-                if channels_count <= 0:
-                    self._log(
-                        "Sync réelle ignorée: audio AC3/EAC3/AAC non prouvé simple "
-                        f"(stream={stream_index}); fallback offset."
-                    )
-                    return None
-                self._emit_stage_progress(
-                    track_type="audio",
-                    title=title,
-                    stream_index=int(stream_index),
+        channels_count = decision.channels
+        source_offset_s = timestamp_seconds(probe.get("_preroll_input_offset_s"))
+        if decision.strategy == REWRITE_AUDIO:
+            rewrite_codec_key = codec_key
+            rewrite_bitrate_kbps: int | None = None
+            if preserve_source_audio_params:
+                rewrite_bitrate_kbps = self._source_audio_bitrate_kbps(
+                    codec_key=codec_key,
                     probe=probe,
-                )
-                rewrite_codec_key = source_codec_key
-                rewrite_bitrate_kbps: int | None = None
-                if preserve_source_audio_params:
-                    rewrite_bitrate_kbps = self._source_audio_bitrate_kbps(
-                        codec_key=source_codec_key,
-                        probe=probe,
-                        display_info=display_info,
-                        channels=channels_count,
-                    )
-                    if rewrite_bitrate_kbps is None:
-                        self._log(
-                            "Sync réelle audio: bitrate source introuvable; "
-                            "fallback sur le débit configuré."
-                        )
-                else:
-                    requested_codec = normalized_rewrite_codec(audio_target_codec or codec_key)
-                    if requested_codec not in REWRITE_AUDIO_CODECS:
-                        self._log(
-                            "Sync réelle ignorée: codec audio cible non éligible "
-                            f"(codec={requested_codec or 'inconnu'}, stream={stream_index}); fallback offset."
-                        )
-                        return None
-                    rewrite_codec_key = requested_codec
-                    rewrite_bitrate_kbps = self._normalize_audio_bitrate_kbps(
-                        rewrite_codec_key,
-                        audio_target_bitrate_kbps,
-                        _variant_channels(rewrite_codec_key, channels_count),
-                    )
-                out = self._rewrite_audio(
-                    source=source,
-                    stream_index=int(stream_index),
-                    codec_key=rewrite_codec_key,
-                    offset_ms=int(offset_ms),
-                    tmp_dir=tmp_dir,
-                    token=token,
+                    display_info=display_info,
                     channels=channels_count,
-                    bitrate_kbps=rewrite_bitrate_kbps,
-                    cancel_cb=cancel_cb,
-                    calibration=calib,
-                    crossfade_ms=crossfade_ms,
-                    source_origin_s=timestamp_seconds(probe.get("_timestamp_origin_s")),
-                    sample_rate=_positive_int(probe.get("sample_rate")),
-                    downmix_51=(
-                        not preserve_source_audio_params
-                        and _variant_channels(rewrite_codec_key, channels_count) != channels_count
-                    ),
                 )
-                bitrate_label = f", bitrate={rewrite_bitrate_kbps} kbps" if rewrite_bitrate_kbps else ""
-                self._log(
-                    "Sync réelle audio: piste réencodée après coupe/silence "
-                    f"(codec={rewrite_codec_key.upper()}{bitrate_label}, stream={stream_index}, "
-                    f"{self._calibration_label(calib, offset_ms)})."
+                if rewrite_bitrate_kbps is None:
+                    self._log(
+                        "Sync réelle audio: bitrate source introuvable; "
+                        "fallback sur le débit configuré."
+                    )
+            else:
+                rewrite_codec_key = normalized_rewrite_codec(audio_target_codec or codec)
+                rewrite_bitrate_kbps = self._normalize_audio_bitrate_kbps(
+                    rewrite_codec_key,
+                    audio_target_bitrate_kbps,
+                    _variant_channels(rewrite_codec_key, channels_count),
                 )
-                return SyncRewritePreparedInput(
-                    path=out,
-                    input_idx=int(input_idx),
-                    track_type="audio",
-                    codec=rewrite_codec_key,
-                    mode_label="Sync réelle · audio réencodé",
-                    bitrate_kbps=rewrite_bitrate_kbps,
-                    ffmpeg_timestamp_offset_s=self._output_timestamp_offset(out, cancel_cb),
-                    source_timestamp_offset_s=timestamp_seconds(probe.get("_preroll_input_offset_s")),
-                )
-
-            if calib is not None:
-                raise RemuxError(
-                    "Synchronisation multi-segments impossible sans réencodage "
-                    f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index}) : "
-                    "choisir une piste AC3/EAC3/AAC non Atmos ou annuler la synchronisation."
-                )
-            if not self._advanced_audio_enabled:
-                self._log(
-                    "Sync réelle ignorée: audio avancé désactivé "
-                    f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index})."
-                )
-                return None
-
-            kind = _advanced_audio_kind(source_codec_key, object_audio=object_audio)
-            if native_keeps_copy_offset(kind, native=native, source=source):
-                self._log(
-                    "Sync réelle audio avancée écartée : assemblage natif d'un Matroska, décalage simple exact "
-                    f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index})."
-                )
-                return None
-            if kind in _COPY_TRIM_KINDS and _starts_late(probe):
-                # La copie avec coupe repart à 0 : le retard propre de la piste dans sa source serait perdu
-                # (ex. piste décalée d'une playlist Blu-ray lue dans son artefact). Décalage simple, placement exact.
-                self._log(
-                    "Sync réelle audio avancée écartée : piste qui démarre après le début de sa source "
-                    f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index}) ; fallback offset."
-                )
-                return None
-            if not kind or not _advanced_audio_kind_supports_offset(kind, int(offset_ms)):
-                self._log(
-                    "Sync réelle audio avancée ignorée: stratégie absente ou non sûre "
-                    f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index}, "
-                    f"offset={int(offset_ms)} ms); fallback offset."
-                )
-                return None
-
-            self._emit_stage_progress(
-                track_type="audio",
-                title=title,
-                stream_index=int(stream_index),
-                probe=probe,
-            )
-            tooltip, precision, residual = _advanced_audio_warning_tooltip(
-                codec_key=source_codec_key,
-                kind=kind,
-                offset_ms=int(offset_ms),
-            )
-            _ = tooltip
-            if kind in _COPY_TRIM_KINDS:
-                out = self._copy_trim_audio(
-                    source=source,
-                    stream_index=int(stream_index),
-                    offset_ms=int(offset_ms),
-                    tmp_dir=tmp_dir,
-                    token=token,
-                    cancel_cb=cancel_cb,
-                )
-                self._log(
-                    "Sync réelle audio avancée: piste copiée/coupée sans réencodage "
-                    f"(codec={source_codec_key.upper()}, stream={stream_index}, "
-                    f"offset={int(offset_ms)} ms, précision={precision}, résiduel={residual})."
-                )
-                return SyncRewritePreparedInput(
-                    path=out,
-                    input_idx=int(input_idx),
-                    track_type="audio",
-                    codec=source_codec_key,
-                    mode_label=SYNC_REWRITE_ADVANCED_AUDIO_LABEL,
-                    strategy=kind,
-                    is_advanced=True,
-                    precision_label=precision,
-                    residual_label=residual,
-                    ffmpeg_timestamp_offset_s=self._output_timestamp_offset(out, cancel_cb),
-                    source_timestamp_offset_s=timestamp_seconds(probe.get("_preroll_input_offset_s")),
-                )
-
-            # Variante demandée : un seul encodage avec perte (directement au
-            # contrat), sinon intermédiaire FLAC puis variante.
-            rewrite_codec_key = advanced_rewrite_output_codec(
-                source_codec_key, kind, target_codec=audio_target_codec,
-                preserve_source=preserve_source_audio_params,
-            )
-            downmix_51 = (
-                kind == "lossy" and not preserve_source_audio_params
-                and _variant_channels(rewrite_codec_key, channels_count) != channels_count
-            )
-            if kind == "truehd" and not self._truehd_reencode_supported(probe):
-                self._log(
-                    "Sync réelle audio avancée ignorée: TrueHD/MLP sans Atmos hors layout "
-                    f"supporté (stream={stream_index}); fallback offset."
-                )
-                return None
-            rewrite_bitrate_kbps = None if rewrite_codec_key == "flac" else self._advanced_audio_bitrate_kbps(
-                codec_key=rewrite_codec_key,
-                source_codec_key=source_codec_key,
-                kind=kind,
-                audio_target_bitrate_kbps=audio_target_bitrate_kbps,
-                probe=probe,
-                display_info=display_info,
-                channels=_variant_channels(rewrite_codec_key, channels_count),
-            )
-            out = self._rewrite_audio_advanced(
+            out = self._rewrite_audio(
                 source=source,
                 stream_index=int(stream_index),
                 codec_key=rewrite_codec_key,
                 offset_ms=int(offset_ms),
                 tmp_dir=tmp_dir,
                 token=token,
+                channels=channels_count,
                 bitrate_kbps=rewrite_bitrate_kbps,
-                experimental=kind == "truehd",
                 cancel_cb=cancel_cb,
+                calibration=calib,
+                crossfade_ms=crossfade_ms,
                 source_origin_s=timestamp_seconds(probe.get("_timestamp_origin_s")),
-                downmix_51=downmix_51,
+                sample_rate=_positive_int(probe.get("sample_rate")),
+                downmix_51=(
+                    not preserve_source_audio_params
+                    and _variant_channels(rewrite_codec_key, channels_count) != channels_count
+                ),
             )
             bitrate_label = f", bitrate={rewrite_bitrate_kbps} kbps" if rewrite_bitrate_kbps else ""
             self._log(
-                "Sync réelle audio avancée: piste matérialisée après coupe/silence "
+                "Sync réelle audio: piste réencodée après coupe/silence "
                 f"(codec={rewrite_codec_key.upper()}{bitrate_label}, stream={stream_index}, "
-                f"offset={int(offset_ms)} ms, précision={precision}, résiduel={residual})."
+                f"{self._calibration_label(calib, offset_ms)})."
             )
             return SyncRewritePreparedInput(
                 path=out,
                 input_idx=int(input_idx),
                 track_type="audio",
                 codec=rewrite_codec_key,
-                mode_label=SYNC_REWRITE_ADVANCED_AUDIO_LABEL,
+                mode_label="Sync réelle · audio réencodé",
                 bitrate_kbps=rewrite_bitrate_kbps,
+                ffmpeg_timestamp_offset_s=self._output_timestamp_offset(out, cancel_cb),
+                source_timestamp_offset_s=source_offset_s,
+            )
+
+        _tooltip, precision, residual = _advanced_audio_warning_tooltip(
+            codec_key=codec_key,
+            kind=kind,
+            offset_ms=int(offset_ms),
+        )
+        if decision.strategy == REWRITE_COPY_TRIM:
+            out = self._copy_trim_audio(
+                source=source,
+                stream_index=int(stream_index),
+                offset_ms=int(offset_ms),
+                tmp_dir=tmp_dir,
+                token=token,
+                cancel_cb=cancel_cb,
+            )
+            self._log(
+                "Sync réelle audio avancée: piste copiée/coupée sans réencodage "
+                f"(codec={codec_key.upper()}, stream={stream_index}, "
+                f"offset={int(offset_ms)} ms, précision={precision}, résiduel={residual})."
+            )
+            return SyncRewritePreparedInput(
+                path=out,
+                input_idx=int(input_idx),
+                track_type="audio",
+                codec=codec_key,
+                mode_label=SYNC_REWRITE_ADVANCED_AUDIO_LABEL,
                 strategy=kind,
                 is_advanced=True,
                 precision_label=precision,
                 residual_label=residual,
                 ffmpeg_timestamp_offset_s=self._output_timestamp_offset(out, cancel_cb),
-                source_timestamp_offset_s=timestamp_seconds(probe.get("_preroll_input_offset_s")),
+                source_timestamp_offset_s=source_offset_s,
             )
 
-        return None
+        # Variante demandée : un seul encodage avec perte (directement au
+        # contrat), sinon intermédiaire FLAC puis variante.
+        rewrite_codec_key = advanced_rewrite_output_codec(
+            codec_key, kind, target_codec=audio_target_codec,
+            preserve_source=preserve_source_audio_params,
+        )
+        downmix_51 = (
+            kind == "lossy" and not preserve_source_audio_params
+            and _variant_channels(rewrite_codec_key, channels_count) != channels_count
+        )
+        rewrite_bitrate_kbps = None if rewrite_codec_key == "flac" else self._advanced_audio_bitrate_kbps(
+            codec_key=rewrite_codec_key,
+            source_codec_key=codec_key,
+            kind=kind,
+            audio_target_bitrate_kbps=audio_target_bitrate_kbps,
+            probe=probe,
+            display_info=display_info,
+            channels=_variant_channels(rewrite_codec_key, channels_count),
+        )
+        out = self._rewrite_audio_advanced(
+            source=source,
+            stream_index=int(stream_index),
+            codec_key=rewrite_codec_key,
+            offset_ms=int(offset_ms),
+            tmp_dir=tmp_dir,
+            token=token,
+            bitrate_kbps=rewrite_bitrate_kbps,
+            experimental=kind == "truehd",
+            cancel_cb=cancel_cb,
+            source_origin_s=timestamp_seconds(probe.get("_timestamp_origin_s")),
+            downmix_51=downmix_51,
+        )
+        bitrate_label = f", bitrate={rewrite_bitrate_kbps} kbps" if rewrite_bitrate_kbps else ""
+        self._log(
+            "Sync réelle audio avancée: piste matérialisée après coupe/silence "
+            f"(codec={rewrite_codec_key.upper()}{bitrate_label}, stream={stream_index}, "
+            f"offset={int(offset_ms)} ms, précision={precision}, résiduel={residual})."
+        )
+        return SyncRewritePreparedInput(
+            path=out,
+            input_idx=int(input_idx),
+            track_type="audio",
+            codec=rewrite_codec_key,
+            mode_label=SYNC_REWRITE_ADVANCED_AUDIO_LABEL,
+            bitrate_kbps=rewrite_bitrate_kbps,
+            strategy=kind,
+            is_advanced=True,
+            precision_label=precision,
+            residual_label=residual,
+            ffmpeg_timestamp_offset_s=self._output_timestamp_offset(out, cancel_cb),
+            source_timestamp_offset_s=source_offset_s,
+        )
+
+    def decide(
+        self,
+        *,
+        source_path: Path | str,
+        stream_index: int,
+        track_type: str,
+        codec: str,
+        title: str = "",
+        display_info: str = "",
+        offset_ms: int,
+        preserve_source_audio_params: bool = True,
+        audio_target_codec: str = "",
+        cancel_cb: Callable[[], bool] | None = None,
+        calibration: SyncCalibration | dict | None = None,
+        native: bool = False,
+    ) -> RewriteDecision | None:
+        """Stratégie retenue pour une piste recalée, après sonde et sans rien écrire (partagée par la réécriture et
+        l'écoute du Synchro Studio) ; ``None`` : décalage conteneur. Calibration à coupures ou cadence sans stratégie :
+        ``RemuxError``."""
+        from core.workflows.sync_calibration import resolve_track_sync
+        # Calibration multi-segments/cadence : seule une réécriture physique la respecte.
+        offset_ms, calib = resolve_track_sync(calibration, int(offset_ms or 0), str(track_type or ""))
+        if int(offset_ms or 0) == 0 and calib is None:
+            return None
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelledError()
+
+        track_type = str(track_type or "").strip().lower()
+        codec_key = normalized_rewrite_codec(codec)
+        if track_type == "subtitle":
+            if codec_key not in REWRITE_SUBTITLE_CODECS:
+                self._log(
+                    "Sync réelle ignorée: sous-titre non texte ou non supporté "
+                    f"(codec={codec or 'inconnu'}, stream={stream_index})."
+                )
+                return None
+            return RewriteDecision(REWRITE_SUBTITLE, codec_key)
+        if track_type != "audio":
+            return None
+
+        source = Path(str(source_path))
+        probe = self._probe_stream(source, int(stream_index), cancel_cb=cancel_cb)
+        source_codec_key = normalized_rewrite_codec(str(probe.get("codec_name") or codec_key))
+        object_audio = self._audio_probe_has_object_metadata(
+            codec_key=source_codec_key,
+            title=title,
+            display_info=display_info,
+            probe=probe,
+        ) or track_has_object_audio_metadata(
+            codec=codec,
+            title=title,
+            display_info=display_info,
+        )
+        try:
+            channels_count = int(str(probe.get("channels") or "0"))
+        except ValueError:
+            channels_count = 0
+        if source_codec_key in REWRITE_AUDIO_CODECS and not object_audio:
+            if channels_count <= 0:
+                self._log(
+                    "Sync réelle ignorée: audio AC3/EAC3/AAC non prouvé simple "
+                    f"(stream={stream_index}); fallback offset."
+                )
+                return None
+            requested_codec = normalized_rewrite_codec(audio_target_codec or codec_key)
+            if not preserve_source_audio_params and requested_codec not in REWRITE_AUDIO_CODECS:
+                self._log(
+                    "Sync réelle ignorée: codec audio cible non éligible "
+                    f"(codec={requested_codec or 'inconnu'}, stream={stream_index}); fallback offset."
+                )
+                return None
+            return RewriteDecision(REWRITE_AUDIO, source_codec_key, channels=channels_count, probe=probe)
+
+        if calib is not None:
+            raise RemuxError(
+                "Synchronisation multi-segments impossible sans réencodage "
+                f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index}) : "
+                "choisir une piste AC3/EAC3/AAC non Atmos ou annuler la synchronisation."
+            )
+        if not self._advanced_audio_enabled:
+            self._log(
+                "Sync réelle ignorée: audio avancé désactivé "
+                f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index})."
+            )
+            return None
+
+        kind = _advanced_audio_kind(source_codec_key, object_audio=object_audio)
+        if native_keeps_copy_offset(kind, native=native, source=source):
+            self._log(
+                "Sync réelle audio avancée écartée : assemblage natif d'un Matroska, décalage simple exact "
+                f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index})."
+            )
+            return None
+        if kind in _COPY_TRIM_KINDS and _starts_late(probe):
+            # La copie avec coupe repart à 0 : le retard propre de la piste dans sa source serait perdu
+            # (ex. piste décalée d'une playlist Blu-ray lue dans son artefact). Décalage simple, placement exact.
+            self._log(
+                "Sync réelle audio avancée écartée : piste qui démarre après le début de sa source "
+                f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index}) ; fallback offset."
+            )
+            return None
+        if not kind or not _advanced_audio_kind_supports_offset(kind, int(offset_ms)):
+            self._log(
+                "Sync réelle audio avancée ignorée: stratégie absente ou non sûre "
+                f"(codec={source_codec_key or codec or 'inconnu'}, stream={stream_index}, "
+                f"offset={int(offset_ms)} ms); fallback offset."
+            )
+            return None
+        if kind == "truehd" and not self._truehd_reencode_supported(probe):
+            self._log(
+                "Sync réelle audio avancée ignorée: TrueHD/MLP sans Atmos hors layout "
+                f"supporté (stream={stream_index}); fallback offset."
+            )
+            return None
+        return RewriteDecision(REWRITE_COPY_TRIM if kind in _COPY_TRIM_KINDS else REWRITE_ADVANCED, source_codec_key,
+                               kind=kind, channels=channels_count, probe=probe)
 
     @staticmethod
     def _calibration_label(calibration: object, offset_ms: int) -> str:

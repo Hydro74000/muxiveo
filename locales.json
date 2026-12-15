@@ -4735,17 +4735,77 @@
     "fra": "Réinitialiser",
     "eng": "Reset"
   },
-  "Pré-écoute calée (15s)": {
-    "fra": "Pré-écoute calée (15s)",
-    "eng": "Aligned preview (15s)"
+  "Écouter :": {
+    "fra": "Écouter :",
+    "eng": "Listen to:"
+  },
+  "Écouter": {
+    "fra": "Écouter",
+    "eng": "Listen"
+  },
+  "Durée de l'écoute": {
+    "fra": "Durée de l'écoute",
+    "eng": "Listening duration"
+  },
+  "Piste audio entendue, telle que la sortie la contiendra.": {
+    "fra": "Piste audio entendue, telle que la sortie la contiendra.",
+    "eng": "Audio track played, exactly as the output will contain it."
+  },
+  "Aucune piste audio à écouter.": {
+    "fra": "Aucune piste audio à écouter.",
+    "eng": "No audio track to listen to."
+  },
+  "Préparation de l'extrait…": {
+    "fra": "Préparation de l'extrait…",
+    "eng": "Preparing the excerpt…"
+  },
+  "instant retiré de la sortie : écoute à la reprise": {
+    "fra": "instant retiré de la sortie : écoute à la reprise",
+    "eng": "moment removed from the output: playback starts where it resumes"
+  },
+  "aperçu indicatif : la synchro ne sera pas appliquée telle quelle ({reason})": {
+    "fra": "aperçu indicatif : la synchro ne sera pas appliquée telle quelle ({reason})",
+    "eng": "indicative preview: the sync will not be applied as is ({reason})"
+  },
+  "instant approximatif (lecture externe)": {
+    "fra": "instant approximatif (lecture externe)",
+    "eng": "approximate position (external player)"
+  },
+  "Lecture impossible : ni Qt Multimedia ni ffplay.": {
+    "fra": "Lecture impossible : ni Qt Multimedia ni ffplay.",
+    "eng": "Playback unavailable: neither Qt Multimedia nor ffplay was found."
+  },
+  "cadence": {
+    "fra": "cadence",
+    "eng": "frame rate"
+  },
+  "1 coupure": {
+    "fra": "1 coupure",
+    "eng": "1 cut"
+  },
+  "{count} coupures": {
+    "fra": "{count} coupures",
+    "eng": "{count} cuts"
+  },
+  "piste non conservée": {
+    "fra": "piste non conservée",
+    "eng": "track not kept"
+  },
+  "synchro prévue : {sync}": {
+    "fra": "synchro prévue : {sync}",
+    "eng": "planned sync: {sync}"
+  },
+  "suit cette synchro": {
+    "fra": "suit cette synchro",
+    "eng": "follows this sync"
+  },
+  "méthode à trancher (écoute indicative en atempo)": {
+    "fra": "méthode à trancher (écoute indicative en atempo)",
+    "eng": "method not decided yet (indicative playback with atempo)"
   },
   "Appliquer la synchronisation": {
     "fra": "Appliquer la synchronisation",
     "eng": "Apply synchronization"
-  },
-  "Génération de l'extrait audio calé…": {
-    "fra": "Génération de l'extrait audio calé…",
-    "eng": "Generating aligned audio sample…"
   },
   "Erreur lors de la pré-écoute : {err}": {
     "fra": "Erreur lors de la pré-écoute : {err}",
@@ -4767,10 +4827,6 @@
     "fra": "Arrêter",
     "eng": "Stop"
   },
-  "Lecture de l'extrait calé (15s)…": {
-    "fra": "Lecture de l'extrait calé (15s)…",
-    "eng": "Playing aligned sample (15s)…"
-  },
   "Référence :": {
     "fra": "Référence :",
     "eng": "Reference:"
@@ -4778,10 +4834,6 @@
   "Cible :": {
     "fra": "Cible :",
     "eng": "Target:"
-  },
-  "Lecture externe ffplay lancée.": {
-    "fra": "Lecture externe ffplay lancée.",
-    "eng": "External ffplay playback launched."
   },
   "FORME D'ONDE ACOUSTIQUE SUPERPOSÉE": {
     "fra": "FORME D'ONDE ACOUSTIQUE SUPERPOSÉE",
@@ -4918,10 +4970,6 @@
   "Extraction des données du segment {idx}…": {
     "fra": "Extraction des données du segment {idx}…",
     "eng": "Extracting data for segment {idx}…"
-  },
-  "Lecture de la référence (15s)…": {
-    "fra": "Lecture de la référence (15s)…",
-    "eng": "Playing reference audio (15s)…"
   },
   "Studio Hybridation & Mixage Multi-Sources": {
     "fra": "Studio Hybridation & Mixage Multi-Sources",

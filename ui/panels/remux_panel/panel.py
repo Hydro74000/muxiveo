@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -63,7 +63,7 @@ from ui.confirm import confirm_output
 from ui.shutdown import Shutdown, defer_close
 from ui.panels.remux_panel.functions import chapters as chapter_functions
 from ui.panels.remux_panel.functions import config_builder, inspection, output_name, signals, tmdb
-from ui.panels.remux_panel.models import SourceFile, SyncLink
+from ui.panels.remux_panel.models import ListenMemory, SourceFile, SyncLink
 from core.workflows.sync_calibration import (
     SyncCalibration,
     projected_calibration,
@@ -307,6 +307,7 @@ class RemuxPanel(QWidget):
         self._policy_offset_ids: set[str] = set()
         # Couples de répliques ignorés dans le Synchro Studio (identifiants qualifiés par piste), pour la session.
         self._ignored_cue_pairs: set[tuple[tuple[str, int], tuple[str, int]]] = set()
+        self._listen_memory = ListenMemory()  # piste écoutée par cible et durée, pour la session
         # Sources dont la synchro conservée vient d'une mesure sous-titre dont le lien a disparu (référence retirée,
         # boucle, saisie) : la politique de la mesure s'applique toujours à leurs sous-titres image.
         self._subtitle_sync_sources: set[str] = set()
@@ -1351,14 +1352,16 @@ class RemuxPanel(QWidget):
             return False
         return self._track_type_inherits_source_sync(entry)
 
-    def _reflect_own_sync_markers(self, tracks: list[TrackEntry]) -> None:
+    def _reflect_own_sync_markers(self, tracks: list[TrackEntry], own_ids: Set[str] | None = None) -> None:
         """Marqueur ``sync_own`` des pistes tenu à jour d'après l'état du panneau : écrit dans le job exact et la
         session. Provenance posée à l'application (``user`` : mesure, studio, saisie, 0 ms compris ; ``protected``
-        importée, gardée tant qu'aucune action ne la remplace) ; piste qui suit sa source : aucun marqueur."""
+        importée, gardée tant qu'aucune action ne la remplace) ; piste qui suit sa source : aucun marqueur.
+        ``own_ids`` : pistes à synchro propre d'un état décidé mais non appliqué (défaut : celles du panneau)."""
+        own_ids = self._own_sync_entry_ids if own_ids is None else own_ids
         for entry in tracks:
             if entry.track_type not in ("audio", "subtitle"):
                 entry.sync_own = ""
-            elif entry.entry_id in self._own_sync_entry_ids:
+            elif entry.entry_id in own_ids:
                 entry.sync_own = entry.sync_own or "user"
             elif self._track_type_inherits_source_sync(entry):
                 entry.sync_own = ""
@@ -2717,7 +2720,8 @@ class RemuxPanel(QWidget):
                             review_details: str = "", action: Callable[[Any], StudioAction] | None = None):
         """Synchro Studio d'une piste face à sa référence (ouvert à la main ou relecture d'une proposition ;
         ``review_kind`` : « junctions » pour une mesure de sous-titres ; ``action`` : action que validerait le studio
-        dans son état courant, pour les positions de sortie)."""
+        dans son état courant, pour les positions de sortie et l'écoute)."""
+        from ui.panels.remux_panel.functions.listen import listen_plan
         from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
         from ui.panels.remux_panel.widgets.sync_studio_subtitles import frame_duration_ms
 
@@ -2769,6 +2773,9 @@ class RemuxPanel(QWidget):
             output_positions=output_positions if action is not None else None,
             rewrite_disabled=(str(self._workflow_options.get("sync_mode", "") or "") != "physical"
                               and not self._config.sync_rewrite_enabled),
+            listen_plan=((lambda dialog: listen_plan(self, action(dialog), entry, reference_entry))
+                         if action is not None else None),
+            listen_memory=self._listen_memory,
         )
 
     def _log_sync_reviewed(self, ranges_ms) -> None:

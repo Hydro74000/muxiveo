@@ -1,20 +1,18 @@
 """Boîte de dialogue Synchro Studio : forme d'onde ou répliques (cible et référence texte), micro-ajustement et
-pré-écoute."""
+écoute de la sortie prévue."""
 from __future__ import annotations
 
 from dataclasses import replace
 from fractions import Fraction
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import math
 import tempfile
 import threading
-import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -36,13 +34,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.bluray import analysis_input_args, analysis_title, require_bluray_opens
+from core.bluray import analysis_title, require_bluray_opens
 from core.i18n import translate_text
-from core.subprocess_utils import subprocess_text_kwargs, subprocess_windows_no_window_kwargs
-from core.workflows.audio_sync import SYNC_AUDIO_ORIGIN_FILTER, AudioSyncReviewRequired, AudioSyncTrack
+from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner
 from core.workflows.cadence import CadenceMismatch, active_cadence
-from core.workflows.physical_sync import audio_filter
 from core.workflows.remux_models import TrackEntry
 from core.workflows.sync_calibration import (
     NEGLIGIBLE_SYNC_MS, SyncCalibration, SyncSegment, effective_calibration, relative_cadence,
@@ -52,16 +48,14 @@ from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
 from ui.panels.remux_panel.theme import (
     _card,
     _input_style,
-    _play_icon,
     _primary_button,
     _secondary_button,
     _section_label,
-    _stop_icon,
     _table_style,
 )
 from ui.styles import _bolt_icon, _slider_style
-from ui.media_player import create_media_player
 from ui.shutdown import Shutdown, defer_close
+from ui.panels.remux_panel.widgets.sync_listen import SyncListen
 from ui.panels.remux_panel.widgets.sync_studio_subtitles import OutputPositions, SubtitleStudio, subtitle_mode
 from ui.widgets.content_table import ContentTableWidget
 from ui.widgets.surface import CollapsibleCard
@@ -69,11 +63,11 @@ from ui.widgets.timeline_axis import TimelineAxis
 from ui.widgets.waveform_view import WaveformView
 
 if TYPE_CHECKING:
-    # QtMultimedia est optionnel à l'exécution.
-    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
     from PySide6.QtWidgets import QPushButton
 
     from core.subtitles.match import CueId, CuePair, SubtitleComparison
+    from core.workflows.listen_placement import ListenPlan
+    from ui.panels.remux_panel.models import ListenMemory
     from core.workflows.preparation_cache import PreparationCache
 
 # Demi-fenêtre affichée autour d'un instant saisi manuellement (20 s au total).
@@ -122,98 +116,17 @@ def _pitch_method(calibration: SyncCalibration) -> str | None:
     return selected if selected in ("asetrate", "atempo") else None
 
 
-class ListenExcerpt(NamedTuple):
-    """Écoute recalée lue à partir d'une recherche en entrée (secondes)."""
+class _StatusLabel(QLabel):
+    """Ligne d'état : sans place réservée quand elle est vide."""
 
-    calibration: SyncCalibration  # calibration réexprimée depuis la recherche
-    input_seek: float
-    output_seek: float  # négatif : silence à placer avant l'extrait (fenêtre ouverte dans un silence)
-    first_fade_in: bool  # l'extrait commence à une jonction : fondu d'entrée du segment conservé
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWordWrap(True)
+        self.hide()
 
-
-def _listen_excerpt(calibration: SyncCalibration, start_s: float,
-                    sample_rate: int | None = None) -> ListenExcerpt | None:
-    """Écoute recalée lue à partir d'une recherche en entrée ; ``None`` → décodage depuis le début.
-
-    Le graphe de calibration rebase chaque segment (``asetpts=PTS-STARTPTS``) puis concatène : il ne place juste
-    que depuis le début de la source. Le rendu complet coupe aux positions théoriques (rapport ``r``) un son étiré
-    par le rapport **effectif** de la chaîne de cadence (``r_eff`` : débit entier d'``asetrate``) : un instant
-    ``t`` du segment ``k`` sort à ``t · r_eff + décalage_k``. L'extrait vise le premier instant de la cible joué
-    dans la fenêtre moins 5 s, jamais avant le début joué de son segment ``k`` (fenêtre ouverte dans un silence :
-    début joué du segment suivant) ; il cherche à la milliseconde entière ``S`` (par défaut) et réexprime la
-    calibration : segment ``k`` à 0, suivants à ``s_j − S · r_eff / r``, décalages relatifs à celui de ``k`` ; à une
-    jonction, le premier segment rogne la fraction lue avant le début joué (décalage ``−trim``) et garde son fondu
-    d'entrée. Sortie de l'extrait = sortie d'origine − ``T0``. Recherche à moins d'une seconde du début : ``None``.
-    Limites de l'aperçu : ``atempo`` (fenêtres glissantes) dépend de son point de départ, sans convergence par un
-    préroulage plus long — écart local mesuré ≈ 4 ms sur bruit modulé, ≈ 13 ms sur salves brèves (borne testée
-    20 ms, sous les seuils de perception d'un décalage) ; source Matroska à 44,1 kHz : trames datées à la ms, ±0,5 ms.
-    """
-    from dataclasses import replace as replace_calibration
-
-    from core.workflows.cadence import filter_time_stretch
-    from core.workflows.physical_sync import cadence_chain
-
-    window_ms = start_s * 1000.0
-    ranges = [item for item in calibration.output_ranges() if item[1] > window_ms]
-    if not ranges:
-        return None
-    begin, _stop, index = ranges[0]
-    ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
-    chain = cadence_chain(calibration, sample_rate)  # débit réel de la piste, comme la réécriture physique
-    effective = filter_time_stretch(chain, input_rate=sample_rate) if chain is not None else 1.0
-    segment = calibration.segments[index]
-    played_from = (begin - segment.shift_ms) / effective  # début joué du segment (temps source)
-    if begin > window_ms:
-        target_ms = played_from  # fenêtre dans un silence : le silence est généré, le segment suivant lu
-    else:
-        target_ms = max(played_from, (window_ms - segment.shift_ms) / effective - 5000.0)
-    junction = target_ms - played_from < 1.0
-    if junction:
-        target_ms = played_from
-    # Recherche à la milliseconde entière, par défaut : précision des horodatages du conteneur (Matroska : une
-    # recherche fractionnaire rogne à une position ambiguë, jusqu'à 0,5 ms). À une jonction, la fraction lue en
-    # trop est rognée par le premier segment (décalage −trim) : fondu et jonctions restent exacts.
-    seek_ms = float(math.floor(target_ms + 1e-9))
-    if seek_ms < 1000.0:
-        return None
-    trim = (target_ms - seek_ms) * effective if junction else 0.0
-    origin_ms = (target_ms if junction else seek_ms) * effective + segment.shift_ms
-    segments = (SyncSegment(0.0, -trim),
-                *(SyncSegment(later.start_ms - seek_ms * effective / ratio, later.shift_ms - segment.shift_ms - trim)
-                  for later in calibration.segments[index + 1:]))
-    return ListenExcerpt(replace_calibration(calibration, segments=segments), seek_ms / 1000.0,
-                         (window_ms - origin_ms) / 1000.0, index > 0 and junction)
-
-
-def _aligned_listen_command(ffmpeg: str, input_args: list[str], stream_index, calibration: SyncCalibration,
-                            start_s: float, crossfade_ms: int, out_path: Path, *, excerpt: bool = True,
-                            sample_rate: int | None = None, lead_s: float = 0.0) -> list[str]:
-    """Commande de l'écoute recalée (15 s à ``start_s`` sur l'axe de sortie). ``excerpt`` : extrait lu par recherche
-    en entrée quand c'est possible (``_listen_excerpt``), sinon décodage depuis le début. ``sample_rate`` : débit
-    réel de la piste (conversion ``asetrate`` arrondie comme la réécriture physique). ``lead_s`` : retard de la piste
-    sur le départ d'une playlist Blu-ray (``AudioSyncScanner.playlist_lead_s``), que FFmpeg effacerait en recalant
-    l'origine sur la piste décodée seule."""
-
-    plan = _listen_excerpt(calibration, start_s, sample_rate) if excerpt else None
-    if plan is None:
-        graph = audio_filter(calibration, crossfade_ms=crossfade_ms, sample_rate=sample_rate)
-        output_seek = max(0.0, start_s)
-        # Origine du conteneur ramenée à 0 : le filtre d'origine comblerait sinon de silence tout ce qui précède le
-        # départ de la source (M2TS à 600 s : extrait entièrement muet).
-        timeline = ["-copyts", "-start_at_zero", *(["-itsoffset", f"{lead_s:.6f}"] if lead_s > 0 else [])]
-    else:
-        graph = audio_filter(plan.calibration, crossfade_ms=crossfade_ms, sample_rate=sample_rate,
-                             first_fade_in=plan.first_fade_in)
-        if plan.output_seek < 0:  # fenêtre ouverte dans un silence : généré, pas décodé
-            graph = graph.replace("[out]", "[excerpt]") + f";[excerpt]adelay={-plan.output_seek * 1000:.3f}:all=1[out]"
-        output_seek = max(0.0, plan.output_seek)
-        # Recherche en entrée, horodatages rebasés à son début (fin de titre UHD : 46 s en décodant depuis le début,
-        # au-delà du délai).
-        shift = max(0.0, lead_s - plan.input_seek)
-        timeline = ["-ss", f"{plan.input_seek:.3f}", *(["-itsoffset", f"{shift:.6f}"] if shift > 0 else [])]
-    graph = graph.replace("[0:a:0]", f"[0:{stream_index}]{SYNC_AUDIO_ORIGIN_FILTER},")
-    return [ffmpeg, "-nostdin", "-v", "error", *timeline, *input_args, "-filter_complex", graph, "-map", "[out]",
-            "-ss", f"{output_seek:.6f}", "-t", "15", "-ac", "2", "-c:a", "pcm_s16le", str(out_path)]
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setVisible(bool(text))
 
 
 class SyncStudioDialog(QDialog):
@@ -228,8 +141,6 @@ class SyncStudioDialog(QDialog):
     _auto_sub_sync_failed = Signal(str)
     _auto_sub_sync_warnings = Signal(object)
     _auto_sync_review = Signal(object, object, str)
-    _preview_ready = Signal(int, str)
-    _preview_error = Signal(int, str)
     _duration_ready = Signal(float)
     _cadence_resolved = Signal(object, object)
     #: Appariement terminé : jeton, couples (``SubtitleComparison`` ou ``None``), motif d'échec.
@@ -273,6 +184,8 @@ class SyncStudioDialog(QDialog):
         ignored_pairs: set[tuple[CueId, CueId]] | None = None,
         output_positions: Callable[[SyncStudioDialog], OutputPositions | None] | None = None,
         rewrite_disabled: bool = False,
+        listen_plan: Callable[[SyncStudioDialog], ListenPlan | None] | None = None,
+        listen_memory: ListenMemory | None = None,
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
@@ -304,6 +217,9 @@ class SyncStudioDialog(QDialog):
         sortie (cible ; référence, `None` si le studio est déjà sur l'axe de sortie) si la synchro du studio était
         validée (répliques placées autrement signalées) ;
         `rewrite_disabled` = coupes et cadence refusées au lancement (mode conteneur, réécriture désactivée).
+
+        Écoute : `listen_plan` = sortie si la synchro du studio était validée (``None`` : pas d'écoute proposée) ;
+        `listen_memory` = piste et durée choisies, gardées par l'appelant pour la session.
         """
         super().__init__(parent)
         self._measurement_transform = measurement_transform
@@ -340,6 +256,8 @@ class SyncStudioDialog(QDialog):
         self._ignored_pairs = ignored_pairs if ignored_pairs is not None else set()
         self._output_positions = output_positions
         self._rewrite_disabled = rewrite_disabled
+        self._listen_plan = listen_plan
+        self._listen_memory = listen_memory
         self._pairing_token = 0
         self._paired = False  # premier appariement lancé dès que les deux pistes sont lues
         if cue_cache is None and self._cue_mode:
@@ -418,10 +336,8 @@ class SyncStudioDialog(QDialog):
         self._is_sub_sync_running: bool = False
 
         self._temp_dir = tempfile.TemporaryDirectory(prefix="mediarecode_sync_studio_")
-        self._player: QMediaPlayer | None = None
-        self._audio_output: QAudioOutput | None = None
-        self._is_playing = False
-        self._preview_token = 0
+        self._listen_message = ""  # état affiché par l'écoute (effacé avec elle, jamais celui d'une mesure)
+        self._last_playhead: float | None = None
         self._closing = False
         self._cancel_event = threading.Event()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sync-studio")
@@ -444,13 +360,12 @@ class SyncStudioDialog(QDialog):
         self._auto_sub_sync_failed.connect(self._on_auto_sub_sync_failed)
         self._auto_sub_sync_warnings.connect(self._on_auto_sub_sync_warnings)
         self._auto_sync_review.connect(self._on_auto_sync_review)
-        self._preview_ready.connect(self._on_preview_ready)
-        self._preview_error.connect(self._on_preview_error)
         self._duration_ready.connect(self._on_duration_ready)
         self._cadence_resolved.connect(self._on_cadence_resolved)
         self._pairing_ready.connect(self._on_pairing_ready)
 
         self._init_ui()
+        self.listen.plan_changed()
         self._push_waveform_calibration()
         self._select_segment(0)
         self._resolve_cadence_method()
@@ -611,7 +526,7 @@ class SyncStudioDialog(QDialog):
 
     def _on_cadence_toggled(self, checked: bool) -> None:
         """Conversion de cadence appliquée ou retirée ; jonctions et décalages conservés."""
-        self._stop_playback()
+        self._clear_status()
         method = self.current_calibration.cadence_audio_method
         was_set = self._cadence_method_set
         if checked and not self._cadence_method_set:
@@ -957,7 +872,7 @@ class SyncStudioDialog(QDialog):
         wc_layout.addWidget(self.zoom_scrollbar)
 
         # Astuce d'interaction
-        hint_lbl = QLabel(
+        self.hint_lbl = QLabel(
             "💡 " + (translate_text(
                 "Glisser la cible : décaler son segment • Double-clic sur un couple : l'aligner • "
                 "Clic droit : section, couple • Ctrl + Molette : zoomer"
@@ -966,12 +881,12 @@ class SyncStudioDialog(QDialog):
                 "Clic droit pour créer une section à couper ou allonger, bords à glisser"
             ))
         )
-        hint_lbl.setStyleSheet(f"color: {_C.TEXT_DIM}; font-size: {_font_px(10)}px;")
-        wc_layout.addWidget(hint_lbl)
+        self.hint_lbl.setStyleSheet(f"color: {_C.TEXT_DIM}; font-size: {_font_px(10)}px;")
+        wc_layout.addWidget(self.hint_lbl)
 
         vbox.addWidget(wave_card, 1 if self._cue_mode else 0)
 
-        # ── Carte 3 : Micro-ajustement et Pré-écoute ───────────────────────────
+        # ── Carte 3 : Micro-ajustement et écoute ───────────────────────────
         ctrl_card = _card(self)
         cc_layout = QVBoxLayout(ctrl_card)
         cc_layout.setContentsMargins(_scale(12), _scale(10), _scale(12), _scale(10))
@@ -1039,15 +954,22 @@ class SyncStudioDialog(QDialog):
             self.btn_deep_audio_sync.clicked.connect(lambda: self._run_auto_audio_sync(deep=True))
             ctrl_row.addWidget(self.btn_deep_audio_sync)
 
-        # Bouton Pré-écoute
-        self.listen_btn = _secondary_button(translate_text("Pré-écoute calée (15s)"), padding_h=12)
-        self.listen_btn.setIcon(_play_icon())
-        self.listen_btn.clicked.connect(self._toggle_listen)
-        ctrl_row.addWidget(self.listen_btn)
-
         cc_layout.addLayout(ctrl_row)
 
-        self.listen_status = QLabel("")
+        # Écoute de la sortie prévue ; répliques affichées sous la frise pendant la lecture.
+        self.listen = SyncListen(
+            self, ffmpeg=self.ffmpeg_bin, ffprobe=self.ffprobe_bin, work_dir=Path(self._temp_dir.name),
+            plan=self._read_listen_plan, start_ms=self._listen_start_ms, memory=self._listen_memory,
+        )
+        self.listen.setVisible(self._listen_plan is not None)
+        self.listen.status_changed.connect(self._on_listen_status)
+        self.listen.screen_shown.connect(lambda shown: self.hint_lbl.setVisible(not shown))  # même place : l'astuce cède
+        self.listen.playhead_changed.connect(self._on_playhead)
+        self.calibration_changed.connect(lambda _calibration: self.listen.plan_changed())
+        cc_layout.addWidget(self.listen)
+        wc_layout.insertWidget(wc_layout.indexOf(self.cue_status), self.listen.cue_screen)
+
+        self.listen_status = _StatusLabel()
         self.listen_status.setStyleSheet(f"color: {_C.TEXT_SEC}; font-size: {_font_px(10)}px;")
         cc_layout.addWidget(self.listen_status)
         self.rewrite_notice = QLabel(translate_text(
@@ -1450,7 +1372,7 @@ class SyncStudioDialog(QDialog):
         self._activate_segment(index)
 
     def _set_segment_shift(self, index: int, value: float) -> None:
-        self._stop_playback()
+        self._clear_status()
         if self.waveform is not None:
             self.waveform.set_shift(value)
         # Écart reporté sur les segments suivants : sauts relatifs conservés.
@@ -1938,6 +1860,7 @@ class SyncStudioDialog(QDialog):
             self._ref_cues = ref_cues
         if tgt_cues:
             self._tgt_cues = tgt_cues
+        self.listen.set_cues(self._ref_cues, self._tgt_cues)
         self._show_subtitle_cues()
 
     def _show_subtitle_cues(self) -> None:
@@ -2283,174 +2206,54 @@ class SyncStudioDialog(QDialog):
         if self._ref_cues or self._tgt_cues:
             self._show_subtitle_cues()
 
-    def _toggle_listen(self) -> None:
-        if self._closing:
-            return
-        if self._is_playing:
-            self._stop_playback()
-            return
+    # ── Écoute ─────────────────────────────────────────────────────────────────────────────────────────────────
+    def _read_listen_plan(self) -> ListenPlan | None:
+        return self._listen_plan(self) if self._listen_plan is not None and not self._closing else None
 
-        self.listen_btn.setEnabled(False)
-        self.listen_status.setText(translate_text("Génération de l'extrait audio calé…"))
+    def _listen_start_ms(self) -> float:
+        """Début de la vue : répliques visibles, ou fenêtre de la forme d'onde."""
+        return self.axis.visible_range()[0] if self.cues is not None else self._current_start_s * 1000.0
 
-        is_sub = self.target_entry.is_subtitle
-        self._preview_token += 1
-        token = self._preview_token
-        if self.cues is not None:
-            self._current_start_s = max(0.0, self.axis.visible_range()[0] / 1000.0)  # extrait depuis le début de la vue
-        start_s = self._current_start_s
-        calibration = self.current_calibration
+    def _on_listen_status(self, text: str) -> None:
+        """État de l'écoute ; vide : le sien est effacé, jamais le message d'une mesure affiché depuis."""
+        if text or self.listen_status.text() == self._listen_message:
+            self.listen_status.setText(text)
+        self._listen_message = text
 
-        def _worker() -> None:
-            try:
-                out_path = Path(self._temp_dir.name) / f"{uuid.uuid4().hex}.wav"
-                scanner = AudioSyncScanner(self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event)
-                for source in (self.reference_source_path or self.target_source_path, self.target_source_path):
-                    require_bluray_opens(self.ffprobe_bin, source, cancel_event=self._cancel_event)
-
-                if is_sub:
-                    # Pour les sous-titres, extraire l'audio de référence à écouter
-                    audio_source = self.reference_source_path or self.target_source_path
-                    audio_stream = self.reference_stream_index if (self.reference_entry and not self.reference_entry.is_subtitle) else "a:0"
-                    lead = scanner.playlist_lead_s(AudioSyncTrack(audio_source, audio_stream if audio_stream is not None
-                                                                  else "a:0"))
-                    shift = max(0.0, lead - max(0.0, start_s))
-                    cmd = [
-                        self.ffmpeg_bin,
-                        "-nostdin",
-                        "-v",
-                        "error",
-                        "-ss",
-                        str(max(0.0, start_s)),
-                        *(["-itsoffset", f"{shift:.6f}"] if shift > 0 else []),
-                        *analysis_input_args(audio_source),
-                        "-map",
-                        f"0:{audio_stream}?",
-                        "-af",
-                        SYNC_AUDIO_ORIGIN_FILTER,
-                        "-t",
-                        "15",
-                        "-ac",
-                        "2",
-                        "-c:a",
-                        "pcm_s16le",
-                        str(out_path),
-                    ]
-                else:
-                    try:
-                        rate = int(scanner._stream(AudioSyncTrack(self.target_source_path, self.target_stream_index))
-                                   .get("sample_rate") or 0) or None
-                    except Exception:  # noqa: BLE001 — débit inconnu : chaîne ramenée à 48 kHz, comme avant
-                        rate = None
-                    cmd = _aligned_listen_command(
-                        self.ffmpeg_bin, analysis_input_args(self.target_source_path), self.target_stream_index,
-                        calibration, start_s, self.crossfade_ms, out_path, sample_rate=rate,
-                        lead_s=scanner.playlist_lead_s(AudioSyncTrack(self.target_source_path,
-                                                                      self.target_stream_index)),
-                    )
-                res = scanner._run(cmd, timeout=30, **subprocess_text_kwargs())
-                if res.returncode != 0:
-                    raise RuntimeError(res.stderr)
-                if not self._closing:
-                    self._preview_ready.emit(token, str(out_path))
-            except Exception as exc:
-                if not self._closing:
-                    self._preview_error.emit(token, str(exc))
-
-        self._executor.submit(_worker)
-
-    def _on_preview_ready(self, token: int, path: str) -> None:
-        if getattr(self, "_closing", False) or token != self._preview_token:
-            return
-        self.listen_btn.setEnabled(True)
-        try:
-            player = self._player
-            if player is None:
-                player, audio_output = create_media_player(self)
-                player.mediaStatusChanged.connect(self._on_media_status_changed)
-                player.positionChanged.connect(self._on_player_position_changed)
-                player.errorOccurred.connect(self._on_player_error)
-                self._player, self._audio_output = player, audio_output
-
-            player.setSource(QUrl.fromLocalFile(path))
-            player.play()
-            self._is_playing = True
-            self.listen_btn.setText(translate_text("Arrêter"))
-            self.listen_btn.setIcon(_stop_icon())
-            msg = (
-                translate_text("Lecture de la référence (15s)…")
-                if self.target_entry.is_subtitle
-                else translate_text("Lecture de l'extrait calé (15s)…")
-            )
-            self.listen_status.setText(msg)
-        except Exception:
-            try:
-                import subprocess
-                ffplay = Path(self.ffmpeg_bin).parent / "ffplay"
-                if ffplay.exists():
-                    # nosemgrep
-                    subprocess.Popen(  # nosec B603 B607
-                        [str(ffplay), "-nodisp", "-autoexit", path], **subprocess_windows_no_window_kwargs(),
-                    )
-                    self.listen_status.setText(translate_text("Lecture externe ffplay lancée."))
-            except Exception as err:
-                self.listen_status.setText(str(err))
-
-    def _on_player_position_changed(self, pos_ms: int) -> None:
-        if getattr(self, "_closing", False) or not self._is_playing:
-            return
-        cur_time_ms = self._current_start_s * 1000.0 + pos_ms
-        self.axis.set_playhead(cur_time_ms)
-        if self.cues is not None:
-            text = self.cues.text_at(cur_time_ms)
-            if text:
-                self.listen_status.setText(f"💬 {text}")
-            return
-
-        if self.target_entry.is_subtitle and self._tgt_cues:
-            active = [
-                c.text if hasattr(c, "text") else c[2]
-                for c in self._tgt_cues
-                if (c.start_ms if hasattr(c, "start_ms") else c[0]) + self._current_shift_ms
-                <= cur_time_ms
-                <= (c.end_ms if hasattr(c, "end_ms") else c[1]) + self._current_shift_ms
-            ]
-            if active and active[0]:
-                self.listen_status.setText(f"💬 {active[0]}")
-
-    def _on_player_error(self, _error: object, message: str) -> None:
-        if getattr(self, "_closing", False) or not message:
-            return
-        self._stop_playback()
-        self.listen_status.setText(translate_text("Erreur lors de la pré-écoute : {err}", err=message))
-
-    def _on_preview_error(self, token: int, message: str) -> None:
-        if getattr(self, "_closing", False) or token != self._preview_token:
-            return
-        self.listen_btn.setEnabled(True)
-        self.listen_status.setText(translate_text("Erreur lors de la pré-écoute : {err}", err=message))
-
-    def _on_media_status_changed(self, status: object) -> None:
-        try:
-            from PySide6.QtMultimedia import QMediaPlayer
-            if status == QMediaPlayer.MediaStatus.EndOfMedia:
-                self._stop_playback()
-        except Exception:  # nosec B110
-            pass
+    def _clear_status(self) -> None:
+        """Message précédent effacé ; celui d'une écoute en cours reste."""
+        if not self.listen.active:
+            self._listen_message = ""
+        self.listen_status.setText(self._listen_message)
 
     def _stop_playback(self) -> None:
-        self._preview_token += 1
-        self.listen_btn.setEnabled(True)
-        if self._player is not None:
-            try:
-                self._player.stop()
-            except Exception:  # nosec B110
-                pass
-        self._is_playing = False
-        self.axis.set_playhead(None)
-        self.listen_btn.setText(translate_text("Pré-écoute calée (15s)"))
-        self.listen_btn.setIcon(_play_icon())
-        self.listen_status.setText("")
+        self.listen.stop()
+        self._clear_status()
+
+    def _on_playhead(self, moment_ms: float | None) -> None:
+        """Tête de lecture ; la vue avance avec elle tant qu'elle y était visible (défilement de l'utilisateur gardé)."""
+        self.axis.set_playhead(moment_ms)
+        last, self._last_playhead = self._last_playhead, moment_ms
+        if moment_ms is None or self._closing:
+            return
+        start, stop = self.axis.visible_range()
+        if start <= moment_ms <= stop or (last is not None and not start <= last <= stop):
+            return
+        window_ms = self._current_start_s * 1000.0
+        if self.waveform is not None and not window_ms <= moment_ms < window_ms + _WINDOW_S * 1000.0:
+            self._show_window_from(moment_ms)
+            return
+        self.axis.set_pan_offset_ms(moment_ms - self.axis.start_time_ms - 0.05 * (stop - start))
+
+    def _show_window_from(self, moment_ms: float) -> None:
+        """Forme d'onde : fenêtre commençant une seconde avant l'instant, segment réglé inchangé."""
+        calibration = self.current_calibration
+        self._current_start_s = max(0.0, moment_ms / 1000.0 - 1.0)
+        begin, end = self._current_start_s * 1000.0, (self._current_start_s + _WINDOW_S) * 1000.0
+        self._current_cut_ms = next((cut for index in range(1, len(calibration.segments))
+                                     if begin <= (cut := calibration.output_start_ms(index)) <= end), None)
+        self._update_timeline(moment_ms)
+        self._load_segment_audio_async(self._current_segment_index, self._current_start_s, self._current_cut_ms)
 
     def _on_cadence_method_changed(self) -> None:
         if self.rb_asetrate.isChecked():
@@ -2462,7 +2265,7 @@ class SyncStudioDialog(QDialog):
             # « auto » non tranchée serait atempo) ; sans analyse, elle est lancée.
             new_method = _pitch_method(self.current_calibration) or "auto"
 
-        self._stop_playback()
+        self._clear_status()
         self.current_calibration = replace(
             self.current_calibration,
             cadence_audio_method=new_method,
@@ -2495,12 +2298,10 @@ class SyncStudioDialog(QDialog):
             self._closing = True
             self.setEnabled(False)
             self._cancel_event.set()
-            self._stop_playback()
+            self.listen.close_session()
             if self.cues is not None:
                 self.cues.stop()
-            if self._player is not None:
-                self._player.setSource(QUrl())
-            self._shutdown = Shutdown(executors=(self._executor,))
+            self._shutdown = Shutdown(executors=(self._executor, self.listen.executor))
         return self._shutdown
 
     def _finish_done_when_ready(self) -> None:

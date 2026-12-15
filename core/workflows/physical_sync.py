@@ -66,8 +66,7 @@ class PlayedPiece:
     fade_out_s: float | None
 
 
-def played_pieces(calibration: SyncCalibration, crossfade_ms: float = 80, *,
-                  first_fade_in: bool = False) -> list[PlayedPiece]:
+def played_pieces(calibration: SyncCalibration, crossfade_ms: float = 80) -> list[PlayedPiece]:
     """Segments d'une calibration réellement joués, dans l'ordre de la sortie (segment entièrement rogné ou
     de moins d'une milliseconde : absent, sa place en silence)."""
     segments = calibration.segments
@@ -86,20 +85,18 @@ def played_pieces(calibration: SyncCalibration, crossfade_ms: float = 80, *,
             fade = min(fade, (stop - start) / 2000)
         pieces.append(PlayedPiece(
             index, start, stop, max(0, start + segment.shift_ms - rendered), fade,
-            bool(fade and (index or first_fade_in)),
+            bool(fade and index),
             max(0, (stop - start) / 1000 - fade) if fade and stop is not None else None))
         rendered = covered
     return pieces
 
 
-def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int | None = None, *,
-                 first_fade_in: bool = False) -> str:
+def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int | None = None) -> str:
     """Fondus de bord sans chevauchement : la durée et les ancrages restent exacts.
 
     ``sample_rate`` : débit réel de la piste, requis par la conversion de cadence ``asetrate``.
-    ``first_fade_in`` : fondu d'entrée aussi sur le premier segment (extrait qui commence à une jonction).
     """
-    pieces = played_pieces(calibration, crossfade_ms, first_fade_in=first_fade_in)
+    pieces = played_pieces(calibration, crossfade_ms)
     parts, labels = [], []
     in_labels = ["[0:a:0]"] * len(pieces)
 
@@ -224,7 +221,8 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
                          subtitle_bases: Mapping[tuple[Path, int], float] | None = None,
                          restore_origins: Mapping[Path, Mapping[str, float]] | None = None,
                          restored: dict[Path, int] | None = None,
-                         kept_offsets: dict[tuple[int, str], int] | None = None, native: bool = False):
+                         kept_offsets: dict[tuple[int, str], int] | None = None, native: bool = False,
+                         only: int | None = None):
     """Décrit chaque piste transformée ; le même contrat sert à la preview.
 
     ``sample_rates`` : débits des pistes audio (source, index), connus après la sonde du lancement.
@@ -236,6 +234,7 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
     ``kept_offsets`` : sous-titres image à décalage constant (explicite ou hérité en miroir), laissés en décalage
     d'assemblage ((source, ligne) → ms) : aucune transformation n'est nécessaire, l'assemblage natif (``native``) les
     place, image qui chevauche zéro comprise ; le muxage FFmpeg la perdrait (D2) : refus inchangé.
+    ``only`` : rang de la seule piste de sortie décrite (miroirs calculés sur toutes).
     """
     result: list[tuple[Any, Path, list[str], SyncCalibration]] = []
     root = Path(root)
@@ -243,6 +242,8 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
         return result
     mapped_tracks = resolve_mapped_tracks(config)
     for index, mapped in enumerate(mapped_tracks):
+        if only is not None and index != only:
+            continue
         track = mapped.track
         planned = _planned_calibration(config, mapped_tracks, mapped)
         if planned is None:

@@ -685,12 +685,16 @@ def test_switching_episode_cancels_previous_studio_and_ignores_late_edits(panel,
     assert config.sync_calibrations["1"]["segments"][0]["shift_ms"] == -67
 
 
-def test_recalibration_updates_cuts_and_navigation_and_discards_old_preview(panel, tmp_path):
+def test_recalibration_updates_cuts_and_navigation_and_discards_old_preview(panel, tmp_path, monkeypatch):
     _select_job(panel, _job(tmp_path))
     editor = panel._sync_editor
-    token = editor._preview_token
+    monkeypatch.setattr(editor.listen, "_submit", lambda *_a: None)
+    editor.listen.start()
+    run = editor.listen._run
+    assert run is not None
     editor._next_segment()
-    editor._on_preview_error(token, "Ancien extrait")
+    assert run.cancel.is_set() and not editor.listen.active
+    editor.listen._on_errored(run, "Ancien extrait")
     assert "Ancien extrait" not in editor.listen_status.text()
     editor._on_auto_sub_sync_ready(SyncCalibration.linear(10))
     assert editor.cuts_table.rowCount() == 1

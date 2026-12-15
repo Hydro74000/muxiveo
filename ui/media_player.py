@@ -1,5 +1,5 @@
 """
-ui/media_player.py — Lecteur Qt Multimedia sans écriture sur la console.
+ui/media_player.py — Lecture audio : Qt Multimedia sans écriture sur la console, sinon ffplay.
 
 Le moteur FFmpeg de Qt Multimedia laisse libav écrire sur stderr (description
 de chaque fichier ouvert, avertissements) et annonce sa version au chargement :
@@ -10,11 +10,16 @@ de lecture restent signalées par ``QMediaPlayer.errorOccurred``.
 from __future__ import annotations
 
 import ctypes
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QLoggingCategory, QObject
+from PySide6.QtCore import QElapsedTimer, QLoggingCategory, QObject, QTimer, QUrl, Signal
+
+from core.i18n import translate_text
+from core.subprocess_utils import subprocess_windows_no_window_kwargs
 
 if TYPE_CHECKING:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -36,6 +41,112 @@ def create_media_player(parent: QObject) -> tuple[QMediaPlayer, QAudioOutput]:
     player.setAudioOutput(audio_output)
     _silence_libav()
     return player, audio_output
+
+
+class ExcerptPlayer(QObject):
+    """Extrait audio lu par Qt Multimedia ; sans lui, par ffplay (audio seul, position donnée par l'horloge depuis le
+    lancement : ``approximate``)."""
+
+    #: Position de lecture (ms depuis le début de l'extrait), toutes les 40 ms.
+    position_changed = Signal(float)
+    finished = Signal()
+    failed = Signal(str)
+
+    _TICK_MS = 40
+
+    def __init__(self, parent: QObject, ffmpeg: str) -> None:
+        super().__init__(parent)
+        self._ffmpeg = ffmpeg
+        self._player: QMediaPlayer | None = None
+        self._output: QAudioOutput | None = None
+        self._process: subprocess.Popen | None = None
+        self._clock = QElapsedTimer()
+        self._timer = QTimer(self)
+        self._timer.setInterval(self._TICK_MS)
+        self._timer.timeout.connect(self._tick)
+
+    @property
+    def approximate(self) -> bool:
+        """Lecture externe en cours : instant estimé."""
+        return self._process is not None
+
+    def play(self, path: Path) -> None:
+        self.stop()
+        try:
+            if self._player is None:
+                self._player, self._output = create_media_player(self)
+                self._player.mediaStatusChanged.connect(self._on_status)
+                self._player.errorOccurred.connect(self._on_error)
+        except (ImportError, RuntimeError):
+            self._play_outside(path)
+            return
+        if not self._player.isAvailable():  # Qt Multimedia livré sans moteur de lecture
+            self._play_outside(path)
+            return
+        self._player.setSource(QUrl.fromLocalFile(str(path)))
+        self._player.play()
+        self._timer.start()
+
+    def _play_outside(self, path: Path) -> None:
+        ffmpeg = shutil.which(self._ffmpeg)
+        beside = Path(ffmpeg).with_name("ffplay" + Path(ffmpeg).suffix) if ffmpeg else None
+        program = str(beside) if beside is not None and beside.is_file() else shutil.which("ffplay")
+        if program is None:
+            self.failed.emit(translate_text("Lecture impossible : ni Qt Multimedia ni ffplay."))
+            return
+        try:
+            # nosemgrep
+            self._process = subprocess.Popen(  # nosec B603
+                [program, "-nodisp", "-autoexit", "-loglevel", "quiet", str(path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **subprocess_windows_no_window_kwargs(),
+            )
+        except OSError as exc:
+            self.failed.emit(str(exc))
+            return
+        self._clock.start()
+        self._timer.start()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        if self._player is not None:
+            self._player.stop()
+        process, self._process = self._process, None
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    def release(self) -> None:
+        """Arrêt définitif, fichier lu libéré."""
+        self.stop()
+        if self._player is not None:
+            self._player.setSource(QUrl())
+
+    def _tick(self) -> None:
+        if self._process is None:
+            if self._player is not None:
+                self.position_changed.emit(float(self._player.position()))
+        elif self._process.poll() is None:
+            self.position_changed.emit(float(self._clock.elapsed()))
+        else:
+            self._timer.stop()
+            self._process = None
+            self.finished.emit()
+
+    def _on_status(self, status: object) -> None:
+        from PySide6.QtMultimedia import QMediaPlayer
+
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._timer.stop()
+            self.finished.emit()
+
+    def _on_error(self, _error: object, message: str) -> None:
+        if message:
+            self.stop()
+            self.failed.emit(message)
 
 
 def _silence_libav() -> None:
