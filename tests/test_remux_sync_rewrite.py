@@ -106,6 +106,17 @@ def test_ffmpeg_input_origin_follows_correct_input_start_times(format_name, reta
     assert ffmpeg_input_origin(payload, retained) == pytest.approx(expected)
 
 
+def test_ffmpeg_input_origin_never_moves_before_the_format_start() -> None:
+    """Sous-titre antérieur de plus d'une seconde (écarté du départ du format par libavformat) : FFmpeg garde
+    l'origine du format, le sous-titre lu seul commence en négatif ; départ du format inconnu : aucune origine."""
+    payload = {"format": {"start_time": "604.389089", "format_name": "mpegts"},
+               "streams": [{"index": 0, "start_time": "604.389089"}, {"index": 1, "start_time": "601.4"}]}
+    assert ffmpeg_input_origin(payload, [1]) == pytest.approx(604.389089)
+    assert ffmpeg_input_origin(payload, [0, 1]) == pytest.approx(604.389089)
+    payload["format"]["start_time"] = "N/A"
+    assert ffmpeg_input_origin(payload, [1]) == 0.0
+
+
 def _materialized(path: Path, track_type: str, source: Path) -> MaterializedRewrite:
     mapped = type("Mapped", (), {"source_path": source, "track": TrackEntry(0, track_type, "EAC3", "", "fre", "")})()
     return MaterializedRewrite(

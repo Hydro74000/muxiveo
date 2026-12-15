@@ -280,7 +280,7 @@ def input_timestamp_offset_args(offset_s: float) -> list[str]:
 
 #: Démultiplexeurs FFmpeg à discontinuités (``AVFMT_TS_DISCONT``) : l'origine
 #: retirée par ``ffmpeg`` est recalculée sur les flux retenus
-#: (``correct_input_start_times``), pas celle du format.
+#: (``correct_input_start_times``), jamais avant celle du format.
 TS_DISCONT_FORMATS = frozenset({"mpegts", "mpegtsraw", "mpeg", "hls", "flv", "live_flv", "rtsp", "sdp", "rtp"})
 
 
@@ -314,14 +314,15 @@ def probe_origin_payload(
 def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequence[int] = ()) -> float:
     """Origine (s) que ``ffmpeg`` retire d'une entrée lue sans ``-copyts``.
 
-    ``start_time`` du format ; format à discontinuités : minimum des
-    ``start_time`` des flux retenus (sans flux retenu lisible : celle du format).
+    ``start_time`` du format ; format à discontinuités : minimum des ``start_time`` des flux retenus s'il est
+    postérieur (sans flux retenu lisible, ou départ du format inconnu : celle du format). Un sous-titre antérieur de
+    plus d'une seconde, écarté du départ du format par libavformat, reste donc en négatif.
     """
     fmt = payload.get("format")
     fmt = fmt if isinstance(fmt, dict) else {}
     start = timestamp_seconds(fmt.get("start_time"))
     names = {name.strip() for name in str(fmt.get("format_name") or "").split(",")}
-    if not names & TS_DISCONT_FORMATS:
+    if not names & TS_DISCONT_FORMATS or fmt.get("start_time") in (None, "", "N/A"):
         return start
     retained = {int(index) for index in retained_streams}
     streams = payload.get("streams")
@@ -331,7 +332,7 @@ def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequenc
         if isinstance(stream, dict) and str(stream.get("index", "")).isdigit()
         and int(stream["index"]) in retained and stream.get("start_time") not in (None, "", "N/A")
     ]
-    return min(starts) if starts else start
+    return max(start, min(starts)) if starts else start
 
 
 
