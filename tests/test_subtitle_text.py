@@ -26,11 +26,15 @@ _CLUSTERS = (
 )
 
 
-def _mkv(tmp_path: Path, *, indexed=frozenset({2, 3}), skip=(), grouped=False, relative=True, blocks=_CLUSTERS) -> Path:
-    """MKV minimal : Tracks, Cues (avant les Clusters, lus sans SeekHead), Clusters."""
+def _mkv(tmp_path: Path, *, indexed=frozenset({2, 3}), skip=(), grouped=False, relative=True, blocks=_CLUSTERS,
+         encodings: dict[int, bytes] | None = None) -> Path:
+    """MKV minimal : Tracks, Cues (avant les Clusters, lus sans SeekHead), Clusters ; ``encodings`` : charge des
+    ContentEncodings par numéro de piste."""
+    encodings = encodings or {}
     tracks = element(_ID["tracks"], b"".join(element(_ID["entry"], b"".join((
         uint_element(_ID["number"], number), uint_element(_ID["uid"], number),
         uint_element(_ID["type"], kind), string_element(_ID["codec"], codec),
+        element(bytes.fromhex("6d80"), encodings[number]) if number in encodings else b"",
     ))) for number, kind, codec in _TRACKS))
     cues = clusters = b""
     for _ in range(8):  # Point fixe : la taille des Cues décale les Clusters.
@@ -134,3 +138,27 @@ def test_summaries_are_cached_until_the_file_changes(tmp_path, monkeypatch):
     path.write_bytes(path.read_bytes() + b"\xec\x80")  # Void ajouté : identité changée.
     subtitle_text_summaries(path, _requests(), ffmpeg="ffmpeg", cache=cache)
     assert len(reads) == 2
+
+
+def _compression(algo: int, settings: bytes = b"") -> bytes:
+    inner = uint_element(bytes.fromhex("4254"), algo) + (element(bytes.fromhex("4255"), settings) if settings else b"")
+    return element(bytes.fromhex("6240"), element(bytes.fromhex("5034"), inner))
+
+
+def test_compressed_tracks_are_decoded_and_other_encodings_left_to_ffmpeg(tmp_path, ffmpeg_calls):
+    import zlib
+
+    prefix = b"0,0,Default,,0,0,0,,"
+    blocks = (
+        ((1, b"video0"), (2, zlib.compress(b"Bonjour")), (2, zlib.compress(b"[Music] la la"))),
+        ((1, b"video1"), (3, b"{\\i1}Salut{\\i0}\\Nici"), (2, zlib.compress(b"Fin"))),
+    )
+    path = _mkv(tmp_path, blocks=blocks, encodings={2: _compression(0), 3: _compression(3, prefix)})
+    texts = extract_subtitle_texts(path, _requests(), ffmpeg="ffmpeg")
+    assert not ffmpeg_calls
+    assert texts[1] == SubtitleText("Bonjour\n\n[Music] la la\n\nFin", 3)
+    assert texts[2] == SubtitleText("<i>Salut</i>\nici", 1)
+    # LZO (piste ASS) : seul FFmpeg le décode ; la piste zlib reste lue par les Cues.
+    path = _mkv(tmp_path, blocks=blocks, encodings={2: _compression(0), 3: _compression(2)})
+    texts = extract_subtitle_texts(path, _requests(), ffmpeg="ffmpeg")
+    assert ffmpeg_calls == [["0:2"]] and texts[1].count == 3

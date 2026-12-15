@@ -153,3 +153,31 @@ def test_ffmpeg_fallback_matches_the_historic_reading_without_early_cue(early) -
     times = [(round(c.start_ms), round(c.end_ms)) for c in track.cues]
     assert times == [(round(c.start_ms), round(c.end_ms)) for c in historic]
     assert times[1][0] - times[0][0] == 3900 and times[0][0] < 1000  # décalage de 600 s retiré avec l'origine
+
+
+def test_compressed_tracks_read_natively_match_ffmpeg_and_lzo_goes_to_ffmpeg(tmp_path) -> None:
+    """zlib et suppression d'en-tête décodées comme FFmpeg ; LZO1X (littéraux seuls) lu par le repli FFmpeg."""
+    import zlib
+
+    from tests.test_subtitle_cues import _block, _compression, _lzo1x_literals, _mkv, _track
+
+    texts = (b"Bonjour tout le monde", b"Une seconde ligne", b"Fin du test")
+    film = tmp_path / "compressed.mkv"
+    prefix = b"Une "
+    _mkv(film, [_track(1, "S_TEXT/UTF8", encoding=_compression(0)),
+                _track(2, "S_TEXT/UTF8", encoding=_compression(3, prefix)),
+                _track(3, "S_TEXT/UTF8", encoding=_compression(2))],
+         [(1000 * (rank + 1), [(_block(1, 0, 0, zlib.compress(text)), 800),
+                               (_block(2, 100, 0, text), 800),
+                               (_block(3, 200, 0, _lzo1x_literals(text)), 800)])
+          for rank, text in enumerate(texts)], cues=False)
+    for stream, native_expected in ((0, True), (1, True), (2, False)):
+        fallbacks: list[str] = []
+        track = read_subtitle_cues(film, stream, on_fallback=fallbacks.append)
+        historic = SubtitleSyncScanner().historic_cues(film, stream)
+        assert track.reader.startswith("matroska") is native_expected and bool(fallbacks) is not native_expected
+        assert [c.plain for c in track.cues] == [_strip(c.text) for c in historic]
+        assert [(round(c.start_ms), round(c.end_ms)) for c in track.cues] == \
+            [(round(c.start_ms), round(c.end_ms)) for c in historic]
+    # En-tête supprimé à l'écriture (bloc = texte seul), rendu à la lecture.
+    assert [c.plain for c in read_subtitle_cues(film, 1).cues] == [(prefix + text).decode() for text in texts]

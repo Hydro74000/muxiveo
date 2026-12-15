@@ -7,8 +7,9 @@ sous-titres autonome n'en a pas. Une réplique antérieure à l'origine garde un
 
 Lecture Matroska : blocs désignés par les Cues quand leur nombre égale les statistiques de la piste et que chaque
 bloc indexé appartient à la piste au CueTime annoncé, sinon parcours séquentiel des Clusters filtré sur la piste
-(annulation vérifiée à chaque Cluster). Repli FFmpeg (``-f srt``, même axe) : piste compressée ou chiffrée
-(ContentEncodings), laçage, TrackTimestampScale ≠ 1, conteneur non Matroska, lecture native en échec.
+(annulation vérifiée à chaque Cluster) ; compression zlib et suppression d'en-tête décodées
+(:mod:`core.matroska.content_encoding`). Repli FFmpeg (``-f srt``, même axe) : autre encodage (chiffrement, bzlib,
+LZO…), laçage, TrackTimestampScale ≠ 1, conteneur non Matroska, lecture native en échec.
 """
 from __future__ import annotations
 
@@ -371,13 +372,13 @@ def _matroska_events(path: Path, stream_index: int, element_count: int | None,
                      cancel_event: threading.Event | None) -> tuple[MatroskaTrack, list[_RawEvent], str]:
     """(piste, événements bruts, lecteur) d'une piste texte d'un Matroska ; index FFmpeg = rang du TrackEntry (la
     correspondance est vérifiée par l'appelant). Rang d'un événement = ordre physique dans le fichier."""
+    from core.matroska.content_encoding import ContentEncodingError, track_encodings
     from core.matroska.reader import MatroskaReader
 
     try:
         reader = MatroskaReader(path)
         reader.on_cluster = lambda: _check(cancel_event)  # parcours linéaire éventuel des métadonnées
         tracks = reader.tracks()
-        encodings = reader.content_encodings_by_track()
     except (OSError, ValueError) as exc:
         raise _NativeUnavailable(f"en-tête illisible ({exc})") from exc
     if not 0 <= stream_index < len(tracks):
@@ -389,8 +390,12 @@ def _matroska_events(path: Path, stream_index: int, element_count: int | None,
                   or track.codec_id in _WEBM_VTT_CODEC_IDS or track.codec_id == _MATROSKA_VTT_CODEC_ID)
     if track.track_type != _SUBTITLE_TRACK_TYPE or not text_codec:
         raise _NativeUnavailable(f"codec {track.codec_id}")
-    if any(encodings[stream_index]):
-        raise _NativeUnavailable("piste compressée ou chiffrée")
+    # Compression zlib ou suppression d'en-tête décodées ici ; chiffrement, bzlib, LZO… laissés à FFmpeg.
+    try:
+        encodings = track_encodings(track)
+        track = replace(track, codec_private=encodings.decode_private(track.codec_private))
+    except ContentEncodingError as exc:
+        raise _NativeUnavailable(f"encodage de la piste ({exc})") from exc
     if abs(_track_timestamp_scale(track.raw_entry) - 1.0) > 1e-9:
         raise _NativeUnavailable("TrackTimestampScale")
     scale_ns = reader.timestamp_scale_ns()
@@ -399,7 +404,11 @@ def _matroska_events(path: Path, stream_index: int, element_count: int | None,
         if block.lace_count != 1:
             raise _NativeUnavailable("laçage")
         timestamp_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
-        return _RawEvent(timestamp_ns, block.duration_ns, block.payload, block.block_additions, order)
+        try:
+            payload = encodings.decode_frame(block.payload)
+        except ContentEncodingError as exc:
+            raise _NativeUnavailable(f"bloc illisible ({exc})") from exc
+        return _RawEvent(timestamp_ns, block.duration_ns, payload, block.block_additions, order)
 
     if not element_count:
         element_count = _statistics_count(reader, track)

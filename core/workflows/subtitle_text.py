@@ -102,9 +102,11 @@ def _indexed_texts(
     """Pistes dont les Cues désignent exactement chaque bloc ; les autres sont omises.
 
     L'index ne fait foi que si son nombre d'entrées égale le nombre de blocs des
-    statistiques : Cues partiels, statistiques périmées, lacing, compression ou
-    chiffrement renvoient la piste à FFmpeg.
+    statistiques : Cues partiels, statistiques périmées, lacing ou encodage non
+    décodé ici (chiffrement, bzlib, LZO…) renvoient la piste à FFmpeg ; compression
+    zlib et suppression d'en-tête sont décodées.
     """
+    from core.matroska.content_encoding import ContentEncodingError, TrackEncodings, track_encodings
     from core.matroska.reader import MatroskaReader
 
     eligible = [request for request in requests
@@ -114,17 +116,22 @@ def _indexed_texts(
     try:
         reader = MatroskaReader(path)
         tracks = reader.tracks()
-        encodings = reader.content_encodings_by_track()
     except (OSError, ValueError):
         return {}
     # Index FFmpeg = rang du TrackEntry (même correspondance que l'inspection).
     by_number: dict[int, SubtitleTextRequest] = {}
+    encodings: dict[int, TrackEncodings] = {}
     for request in eligible:
         if request.stream_index >= len(tracks):
             continue
         track = tracks[request.stream_index]
-        if track.codec_id in _MATROSKA_CODEC_IDS[request.codec.casefold()] and not any(encodings[request.stream_index]):
-            by_number[track.number] = request
+        if track.codec_id not in _MATROSKA_CODEC_IDS[request.codec.casefold()]:
+            continue
+        try:
+            encodings[track.number] = track_encodings(track)
+        except ContentEncodingError:
+            continue
+        by_number[track.number] = request
     if not by_number:
         return {}
     try:
@@ -143,8 +150,8 @@ def _indexed_texts(
                 raise ProbeCancelledError("Lecture des sous-titres annulée.")
             if number != owners[position]:
                 return {}
-            frames[number].extend(payloads)
-    except (OSError, ValueError):
+            frames[number].extend(encodings[number].decode_frame(payload) for payload in payloads)
+    except (OSError, ValueError):  # ContentEncodingError comprise : frame illisible, toutes les pistes à FFmpeg
         return {}
     texts: dict[int, SubtitleText] = {}
     for number, request in by_number.items():

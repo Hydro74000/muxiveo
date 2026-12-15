@@ -37,7 +37,7 @@ def _block(track: int, relative: int, flags: int, data: bytes) -> bytes:
 
 
 def _track(number: int, codec_id: str, *, private: bytes = b"", default_duration: int = 0,
-           compressed: bool = False, track_scale: bytes = b"") -> bytes:
+           encoding: bytes = b"", track_scale: bytes = b"") -> bytes:
     body = _uint(0xD7, number) + _uint(0x73C5, number) + _uint(0x83, 0x11) + _el(0x86, codec_id.encode())
     if private:
         body += _el(0x63A2, private)
@@ -45,8 +45,8 @@ def _track(number: int, codec_id: str, *, private: bytes = b"", default_duration
         body += _uint(0x23E383, default_duration)
     if track_scale:
         body += _el(0x23314F, track_scale)
-    if compressed:
-        body += _el(0x6D80, _el(0x6240, _el(0x5034, _uint(0x4254, 0))))
+    if encoding:  # ContentEncoding(s) de la piste
+        body += _el(0x6D80, encoding)
     return _el(0xAE, body)
 
 
@@ -250,14 +250,27 @@ def test_webm_vtt_blocks_carry_identifier_settings_and_text(tmp_path, probe) -> 
     assert (cue.text, cue.position) == ("Salut <3", "top")
 
 
-@pytest.mark.parametrize("variant", ["laced", "compressed", "track_scale"])
+def _compression(algo: int, settings: bytes = b"", *, scope: int = 1, order: int = 0) -> bytes:
+    inner = _uint(0x4254, algo) + (_el(0x4255, settings) if settings else b"")
+    return _el(0x6240, _uint(0x5031, order) + _uint(0x5032, scope) + _el(0x5034, inner))
+
+
+def _lzo1x_literals(data: bytes) -> bytes:
+    """Flux LZO1X fait de littéraux seuls (4 à 238 octets) : longueur + 17, octets, marqueur de fin."""
+    assert 4 <= len(data) <= 238
+    return bytes([17 + len(data)]) + data + b"\x11\x00\x00"
+
+
+@pytest.mark.parametrize("variant", ["laced", "lzo", "track_scale"])
 def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe, variant, monkeypatch) -> None:
     film = tmp_path / "film.mkv"
     if variant == "laced":
         _mkv(film, [_track(1, "S_TEXT/UTF8")], [(0, [(_block(1, 0, 0x84, b"\x01ABAB"), None)])], cues=False)
+    elif variant == "lzo":  # LZO1X : encodage valide que seul FFmpeg décode
+        _mkv(film, [_track(1, "S_TEXT/UTF8", encoding=_compression(2))],
+             [(0, [(_block(1, 0, 0, _lzo1x_literals(b"<i>Repli</i>")), 100)])], cues=False)
     else:
-        _mkv(film, [_track(1, "S_TEXT/UTF8", compressed=variant == "compressed",
-                           track_scale=b"\x40\x00\x00\x00" if variant == "track_scale" else b"")],
+        _mkv(film, [_track(1, "S_TEXT/UTF8", track_scale=b"\x40\x00\x00\x00")],
              [(0, [(_block(1, 0, 0, b"x"), 100)])], cues=False)
     commands: list[list[str]] = []
     reasons: list[str] = []
@@ -272,6 +285,46 @@ def test_unsupported_tracks_fall_back_to_ffmpeg_on_the_same_axis(tmp_path, probe
     assert track.reader == "ffmpeg" and [(c.start_ms, c.text, c.italic) for c in track.cues] == [(500.0, "Repli", True)]
     command = commands[0]
     assert command[command.index("-map") + 1] == "0:0" and "-copyts" in command and reasons
+
+
+def test_compressed_text_tracks_are_read_natively(tmp_path, probe) -> None:
+    """Compression zlib (frames et CodecPrivate) et suppression d'en-tête empilée : lecture native, sans FFmpeg."""
+    import zlib
+
+    state, _calls = probe
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/UTF8", encoding=_compression(0))], [
+        (1000, [(_block(1, 500, 0, zlib.compress(b"<i>Bonjour</i>")), 1000)]),
+        (3000, [(_block(1, 0, 0, zlib.compress(b"{\\an8}Haut")), 1500)]),
+    ])
+    track = read_subtitle_cues(film, 0, element_count=2, run=_no_ffmpeg)
+    assert track.reader == "matroska-cues"
+    assert [(c.start_ms, c.text, c.italic, c.position) for c in track.cues] == [
+        (1000.0, "Bonjour", True, "bottom"), (2500.0, "Haut", False, "top")]
+    state["payload"] = _payload("0.000000", "ass")
+    header = b"[Script Info]\nPlayResY: 720\n\n[V4+ Styles]\nFormat: Name, Italic\nStyle: Default,-1\n"
+    prefix = b"7,0,Default,,0,0,0,,"
+    ass = tmp_path / "ass.mkv"
+    # Ordre 0 : suppression d'en-tête (frames) ; ordre 1 : zlib (frames et CodecPrivate).
+    _mkv(ass, [_track(1, "S_TEXT/ASS", private=zlib.compress(header),
+                      encoding=_compression(3, prefix, order=0) + _compression(0, scope=3, order=1))],
+         [(0, [(_block(1, 1000, 0, zlib.compress(b"Texte")), 500)])], cues=False)
+    (cue,) = read_subtitle_cues(ass, 0, run=_no_ffmpeg).cues
+    assert (cue.text, cue.italic, cue.cue_id[1]) == ("Texte", True, 7)
+
+
+def test_unreadable_compressed_block_falls_back_to_ffmpeg(tmp_path, probe, monkeypatch) -> None:
+    film = tmp_path / "film.mkv"
+    _mkv(film, [_track(1, "S_TEXT/UTF8", encoding=_compression(0))],
+         [(0, [(_block(1, 0, 0, b"pas du zlib"), 100)])], cues=False)
+    monkeypatch.setattr(cues_mod, "packet_times_s", lambda *_a: ([0.0], True))
+    reasons: list[str] = []
+
+    def run(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 0, b"1\n00:00:01,000 --> 00:00:02,000\nRepli\n", b"")
+
+    assert read_subtitle_cues(film, 0, run=run, on_fallback=reasons.append).reader == "ffmpeg"
+    assert reasons and "illisible" in reasons[0]
 
 
 def test_cancellation_is_checked_at_each_cluster_before_a_late_rare_track(tmp_path, probe) -> None:
