@@ -164,7 +164,27 @@ class VobSubTrack:
 
 
 # ── CodecPrivate ────────────────────────────────────────────────────────────────────────────────────────────────
-_HEX = re.compile(r"[0-9a-fA-F]{1,6}")
+_STRTOUL = re.compile(r"[ \t\n\v\f\r]*([+-]?)(?:0[xX](?=[0-9a-fA-F]))?([0-9a-fA-F]+)")
+_SEPARATORS = re.compile(r"[, \t\n\v\f\r]*")
+_ULONG_MAX = (1 << 64) - 1
+
+
+def _palette_values(text: str) -> list[int]:
+    """Nombres hexadécimaux lus comme ``ff_dvdsub_parse_palette`` (``strtoul``, puis virgules et espaces), seize au
+    plus ; s'arrête au premier nombre absent."""
+    values: list[int] = []
+    position = 0
+    while len(values) < 16:
+        found = _STRTOUL.match(text, position)
+        if found is None:
+            break
+        digits = found[2].lstrip("0")
+        value = _ULONG_MAX if len(digits) > 16 else int(digits or "0", 16)  # strtoul sature
+        if found[1] == "-":
+            value = -value & _ULONG_MAX
+        values.append(value & 0xFFFFFF)
+        position = _SEPARATORS.match(text, found.end()).end()  # type: ignore[union-attr]
+    return values
 
 
 def parse_codec_private(data: bytes, warnings: list[str] | None = None) -> VobSubParams:
@@ -179,9 +199,9 @@ def parse_codec_private(data: bytes, warnings: list[str] | None = None) -> VobSu
             if found and 0 < int(found[1]) <= 4096 and 0 < int(found[2]) <= 4096:
                 size = (int(found[1]), int(found[2]))
         elif line.startswith("palette:"):
-            values = _HEX.findall(line[8:])
-            if len(values) >= 16:
-                palette = tuple(int(value, 16) for value in values[:16])
+            values = _palette_values(line[8:])
+            if len(values) == 16:
+                palette = tuple(values)
             else:
                 warnings.append(f"VobSub : palette incomplète ({len(values)} couleurs), niveaux de gris retenus.")
     return VobSubParams(size, palette)
@@ -206,38 +226,41 @@ class _Refused(Exception):
 
 
 def _colcon(area: bytes) -> tuple[ColconBand, ...] | None:
-    """Paramètres de CHG_COLCON ; ``None`` si mal formés (fin absente, colonnes tronquées)."""
+    """Paramètres de CHG_COLCON ; ``None`` si mal formés (fin absente ou suivie de données, colonnes tronquées ou non
+    croissantes, première ligne après la dernière)."""
     bands: list[ColconBand] = []
     position = 0
     while position + 4 <= len(area):
         word = int.from_bytes(area[position:position + 4], "big")
         position += 4
         if word == _COLCON_END:
-            return tuple(bands)
+            return tuple(bands) if position == len(area) else None
         first, count, last = (word >> 16) & 0x0FFF, (word >> 12) & 0x0F, word & 0x0FFF
-        if not count or position + 6 * count > len(area):
+        if not count or first > last or position + 6 * count > len(area):
             return None
         columns = []
         for _ in range(count):
             columns.append((_u16(area, position) & 0x0FFF, _quad(area, position + 2), _quad(area, position + 4)))
             position += 6
+        if any(later[0] <= earlier[0] for earlier, later in zip(columns, columns[1:])):
+            return None
         bands.append(ColconBand(first, last, tuple(columns)))
     return None
 
 
-def _sequence(data: bytes, position: int, label: str, warnings: list[str]) -> SpuSequence:
-    """Commandes d'une séquence (de ``position`` + 4 à CMD_END) ; commande tronquée ou, la séquence lue, adresse de
-    champ hors du paquet : :class:`_Refused` (couleurs et contrastes lus jusque-là joints, comme ``dvdsubdec``)."""
-    sequence, outside = _commands(data, SpuSequence(_u16(data, position)), position + 4, label, warnings)
+def _sequence(data: bytes, position: int, label: str, warnings: list[str]) -> tuple[SpuSequence, int]:
+    """Commandes d'une séquence (de ``position`` + 4 à CMD_END) et fin de leur lecture ; commande tronquée ou, la
+    séquence lue, adresse de champ hors du paquet : :class:`_Refused` (couleurs et contrastes lus joints)."""
+    sequence, outside, end = _commands(data, SpuSequence(_u16(data, position)), position + 4, label, warnings)
     if outside:
         raise _Refused(f"{label} : adresse de champ hors du paquet", sequence.colors, sequence.contrast)
-    return sequence
+    return sequence, end
 
 
 def _commands(data: bytes, sequence: SpuSequence, pointer: int, label: str,
-              warnings: list[str]) -> tuple[SpuSequence, bool]:
+              warnings: list[str]) -> tuple[SpuSequence, bool, int]:
     """Commandes d'une séquence ; ``True`` en second si une adresse de champ sort du paquet (contrôlée par
-    ``dvdsubdec`` après la séquence)."""
+    ``dvdsubdec`` après la séquence) ; fin de la lecture en troisième."""
     size = len(data)
     outside = False
     while pointer < size:
@@ -285,7 +308,7 @@ def _commands(data: bytes, sequence: SpuSequence, pointer: int, label: str,
         else:
             warnings.append(f"{label} : commande 0x{command:02X} inconnue, fin de la séquence.")
             break
-    return sequence, outside
+    return sequence, outside, pointer
 
 
 def parse_spu(payload: bytes, label: str, warnings: list[str]) -> tuple[SpuSequence, ...]:
@@ -312,7 +335,8 @@ def _parse(payload: bytes, label: str, warnings: list[str]) -> tuple[tuple[SpuSe
         if position < 4 or position + 4 >= size:  # dvdsubdec : séquence lue si position + 4 < taille
             raise _Refused(f"{label} : séquence de contrôle hors du paquet")
         while True:
-            sequences.append(_sequence(data, position, label, warnings))
+            sequence, end = _sequence(data, position, label, warnings)
+            sequences.append(sequence)
             following = _u16(data, position + 2)
             if following == position:
                 break
@@ -322,16 +346,25 @@ def _parse(payload: bytes, label: str, warnings: list[str]) -> tuple[tuple[SpuSe
             if following + 4 >= size:  # dvdsubdec : fin de la lecture, séquences lues gardées
                 warnings.append(f"{label} : séquence suivante hors du paquet, ignorée.")
                 break
+            if following < end:  # dvdsubdec relirait ces commandes : chaque octet lu une fois (coût linéaire)
+                warnings.append(f"{label} : séquence suivante dans les commandes de la précédente, ignorée.")
+                break
             position = following
         return tuple(sequences), None, None
     except _Refused as exc:
         warnings.append(f"{exc}, paquet ignoré.")
-        colors = exc.colors
-        contrast = exc.contrast
-        for sequence in reversed(sequences):  # ordre du paquet, comme dvdsubdec
-            colors = colors if colors is not None else sequence.colors
-            contrast = contrast if contrast is not None else sequence.contrast
-        return (), colors, contrast
+        colors, contrast = _registers(sequences)
+        return (), exc.colors if exc.colors is not None else colors, \
+            exc.contrast if exc.contrast is not None else contrast
+
+
+def _registers(sequences: Iterable[SpuSequence], colors: _Quad | None = None,
+               contrast: _Quad | None = None) -> tuple[_Quad | None, _Quad | None]:
+    """Couleurs et contrastes écrits en dernier dans l'ordre du paquet (registres que ``dvdsubdec`` garde)."""
+    for sequence in sequences:
+        colors = sequence.colors if sequence.colors is not None else colors
+        contrast = sequence.contrast if sequence.contrast is not None else contrast
+    return colors, contrast
 
 
 # ── États d'écran ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -543,7 +576,11 @@ class _PixelKeys:
                     for rank, _config in group:
                         out[rank] = ("error", str(exc).encode(), None)
                     return
+                done: dict[bytes, _Result] = {}
                 for rank, config in group:
+                    if config in done:
+                        out[rank] = done[config]
+                        continue
                     current = states[rank]
                     box = current.bounds()
                     assert box is not None
@@ -556,6 +593,7 @@ class _PixelKeys:
                     found = _colour_key(indices[top - y:bottom - y, left - x:right - x], left, top, main, regions,
                                         current.forced)
                     out[rank] = ("hidden", b"", None) if found is None else ("shown", found[0], found[1])
+                    done[config] = out[rank]
                     _keep(self.results, config, out[rank])
                     del main, regions
                 del indices
@@ -593,19 +631,17 @@ def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warning
                             "l'ordre des délais.")
             sequences = tuple(sorted(sequences, key=lambda item: item.delay))
         has_start = any(sequence.start for sequence in sequences)
-        has_stop = any(sequence.stop for sequence in sequences)
         display = _Display(shown=not has_start, forced=False, colors=colors, contrast=contrast)
-        limit = following
-        if not has_stop:
-            span = packet.duration_ns if packet.duration_ns is not None else default_duration_ns
-            if span is not None and (limit is None or packet.time_ns + span < limit):
-                limit = packet.time_ns + span
+        span = packet.duration_ns if packet.duration_ns is not None else default_duration_ns
+        span_end = None if span is None else packet.time_ns + span
+        last_stop: int | None = None  # affichage fermé par STP_DSP : durée du bloc sans effet avant cet instant
         changes: list[tuple[int, VobSubScreenState | None]] = []
         for position, sequence in enumerate(sequences):
             if sequence.start:
                 display.shown, display.forced = True, display.forced or sequence.forced
             if sequence.stop:
                 display.shown = False
+                last_stop = packet.time_ns + _ticks_ns(sequence.delay)
             if sequence.colors is not None:
                 display.colors, color_source = sequence.colors, packet.index
             if sequence.contrast is not None:
@@ -631,9 +667,14 @@ def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warning
                     display.colcon, display.forced, params.palette, packet.index, packet.payload,
                     tuple(sorted({packet.index} | sources)), not display.colcon_invalid)
             changes.append((time_ns, state))
-        colors, contrast = display.colors, display.contrast
+        written_colors, written_contrast = _registers(packet.sequences)  # ordre du paquet, comme dvdsubdec
+        colors = written_colors if written_colors is not None else colors
+        contrast = written_contrast if written_contrast is not None else contrast
         spans: list[VobSubScreenState] = []
         for step, (time_ns, state) in enumerate(changes):
+            limit = following
+            if span_end is not None and (last_stop is None or time_ns >= last_stop):
+                limit = span_end if limit is None else min(limit, span_end)
             if state is None or (limit is not None and time_ns >= limit):
                 continue
             end = changes[step + 1][0] if step + 1 < len(changes) else limit
@@ -668,17 +709,19 @@ def _merge(pieces: list[VobSubScreenState], warnings: list[str]) -> list[VobSubS
     """États contigus complets de même clé réunis (même image) ; un état incomplet n'est jamais réuni, toujours gardé
     et signalé."""
     states: list[VobSubScreenState] = []
+    packets: list[set[int]] = []
     for piece in pieces:
         last = states[-1] if states else None
         if (last is not None and last.end_ns == piece.start_ns and last.complete and piece.complete
                 and last.key == piece.key):
-            packets = tuple(sorted(set(last.packets) | set(piece.packets)))
-            states[-1] = replace(last, end_ns=piece.end_ns, packets=packets)
+            states[-1] = replace(last, end_ns=piece.end_ns)
+            packets[-1].update(piece.packets)
             continue
         if not piece.complete:
             warnings.append(INCOMPLETE_STATE_WARNING.format(time=f"{piece.start_ns / 1e9:.3f} s"))
         states.append(piece)
-    return states
+        packets.append(set(piece.packets))
+    return [replace(state, packets=tuple(sorted(used))) for state, used in zip(states, packets)]
 
 
 # ── Lecture ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -722,11 +765,28 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
     except ContentEncodingError as exc:
         raise VobSubReadError(f"Sous-titres VobSub : encodage de la piste non pris en charge ({exc}).") from exc
 
+    undated = 0
+    default_ns = track.default_duration_ns or None
+
     def blocks() -> Iterator[tuple[int, int | None, bytes]]:
+        nonlocal undated
+        base_ns = 0
         for block in reader.blocks(track_numbers={track.number}, on_cluster=check):
-            time_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+            if block.lace_index == 0:
+                base_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
+            time_ns = base_ns
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
+            laces, rank = block.lace_count, block.lace_index
+            if laces > 1:  # matroskadec : durée du bloc (sinon DefaultDuration × frames) répartie entre les frames
+                total = duration_ns if duration_ns is not None else (None if default_ns is None else default_ns * laces)
+                if total is None:
+                    if rank:
+                        undated += 1
+                        continue
+                else:
+                    time_ns = base_ns + total * rank // laces
+                    duration_ns = total * (rank + 1) // laces - total * rank // laces
             try:
                 payload = encodings.decode_frame(block.payload)
             except ContentEncodingError as exc:
@@ -734,10 +794,13 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
             yield time_ns, duration_ns, payload
 
     try:
-        return track_from_blocks(blocks(), private, default_duration_ns=track.default_duration_ns or None,
-                                 budget=budget)
+        result = track_from_blocks(blocks(), private, default_duration_ns=default_ns, budget=budget)
     except (OSError, ValueError) as exc:
         raise VobSubReadError(f"Blocs VobSub illisibles ({exc}).") from exc
+    if undated:
+        result = replace(result, warnings=(*result.warnings, f"VobSub : {undated} image(s) lacée(s) sans durée de bloc "
+                                                             "ni durée par défaut : non datée(s), ignorée(s)."))
+    return result
 
 
 def state_cues(track: VobSubTrack, *, origin_ns: int = 0, track_key: str = "",

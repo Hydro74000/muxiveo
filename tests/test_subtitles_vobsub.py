@@ -340,6 +340,80 @@ def test_field_addresses_and_sequence_bounds_follow_dvdsubdec() -> None:
                                               for warning in kept.warnings)
 
 
+def test_a_sequence_inside_the_commands_of_the_previous_one_ends_the_parsing() -> None:
+    payload = bytearray(spu([(0, STA + COLORS * 2000 + OPAQUE), (90, STP)]))
+    first = int.from_bytes(payload[2:4], "big")
+    payload[first + 2:first + 4] = (first + 8).to_bytes(2, "big")  # dans les SET_COLOR : relus à chaque séquence
+    warnings: list[str] = []
+    assert len(vobsub_mod.parse_spu(bytes(payload), "p", warnings)) == 1
+    assert any("dans les commandes de la précédente" in warning for warning in warnings)
+
+
+def test_block_duration_bounds_a_display_restarted_after_a_stop() -> None:
+    payload = spu([(0, STA + COLORS + OPAQUE), (90, STP), (180, STA)])
+    stop, again = S + ticks_ns(90), S + ticks_ns(180)
+    assert times(track_from_blocks([(S, 4 * S, payload)], PRIVATE)) == [(S, stop), (again, 5 * S)]
+    assert times(track_from_blocks([(S, None, payload)], PRIVATE, default_duration_ns=3 * S)) == [
+        (S, stop), (again, 4 * S)]
+    moved = shown(x=300)
+    assert times(track_from_blocks([(S, 4 * S, payload), (4 * S, None, moved)], PRIVATE)) == [
+        (S, stop), (again, 4 * S), (4 * S, 4 * S + ticks_ns(180))]
+    late = spu([(0, STA + COLORS + OPAQUE), (900, STP)])  # arrêt après la durée du bloc : l'arrêt prime
+    assert times(track_from_blocks([(S, 4 * S, late)], PRIVATE)) == [(S, S + ticks_ns(900))]
+
+
+def test_registers_passed_to_the_next_packet_follow_the_packet_order() -> None:
+    blue, yellow = quad(3, (0, 1, 1, 1)), quad(3, (0, 3, 3, 3))
+    payload = spu([(90, yellow), (0, head() + STA + blue + OPAQUE), (180, STP)], geometry=False)
+    later = spu([(0, STA), (180, STP)], x=300)
+    track = track_from_blocks([(S, None, payload), (5 * S, None, later)], PRIVATE)
+    assert [state.colors for state in track.states] == [(0, 1, 1, 1), (0, 3, 3, 3), (0, 1, 1, 1)]
+
+
+def _colcon_raw(body: bytes) -> bytes:
+    return bytes([7]) + (len(body) + 2).to_bytes(2, "big") + body
+
+
+_END = (0x0FFFFFFF).to_bytes(4, "big")
+
+
+@pytest.mark.parametrize("bands", [
+    _colcon_raw(colcon([(501, 502, [(103, (0, 3, 3, 3), (0, 15, 15, 15))])])[3:] + b"\0\0\0\0"),
+    colcon([(502, 501, [(103, (0, 3, 3, 3), (0, 15, 15, 15))])]),
+    colcon([(501, 502, [(106, (0, 3, 3, 3), (0, 15, 15, 15)), (103, (0, 1, 1, 1), (0, 15, 15, 15))])]),
+    colcon([(501, 502, [(103, (0, 3, 3, 3), (0, 15, 15, 15)), (103, (0, 1, 1, 1), (0, 15, 15, 15))])]),
+], ids=["fin-suivie-de-donnees", "lignes-inversees", "colonnes-decroissantes", "colonnes-egales"])
+def test_inconsistent_chg_colcon_marks_the_state_incomplete(bands) -> None:
+    track = track_from_blocks([(S, None, spu([(0, STA + COLORS + OPAQUE + bands), (90, STP)]))], PRIVATE)
+    assert any("CHG_COLCON illisible" in warning for warning in track.warnings)
+    assert not track.states[0].complete
+
+
+def test_several_bands_then_their_removal() -> None:
+    rows = [[1] * 8 for _ in range(4)]
+    bands = colcon([(500, 500, [(100, (0, 3, 3, 3), (0, 15, 15, 15))]),
+                    (502, 503, [(104, (0, 2, 2, 2), (0, 15, 15, 15))])])
+    payload = spu([(0, STA + COLORS + OPAQUE + bands), (90, _colcon_raw(_END)), (180, STP)], rows)
+    first, second = track_from_blocks([(S, None, payload)], PRIVATE).states
+    assert len(first.colcon) == 2 and second.colcon == () and first.key != second.key
+    with rendered(first) as image:
+        blue = image.rgba[..., 2]
+        assert blue[0].tolist() == [0] * 8 and blue[1].tolist() == [255] * 8  # ligne 500 jaune, 501 blanche
+        assert blue[2].tolist() == [255] * 4 + [128] * 4                      # gris à partir de la colonne 104
+    with rendered(second) as image:
+        assert image.rgba[..., 2].tolist() == [[255] * 8] * 4
+
+
+def test_palette_is_read_like_ff_dvdsub_parse_palette() -> None:
+    values = ", ".join(["0x00ff00", "FFFFFF"] + ["10"] * 14)
+    assert parse_codec_private(f"palette: {values}\n".encode()).palette == (0x00FF00, 0xFFFFFF) + (0x10,) * 14
+    wide = parse_codec_private(("palette: 1234567," + " 0" * 15).encode()).palette
+    assert wide is not None and wide[0] == 0x234567
+    warnings: list[str] = []
+    assert parse_codec_private(b"palette: 000000 zz ffffff" + b" 0" * 14, warnings).palette is None
+    assert "palette incomplète (1 couleurs)" in warnings[0]
+
+
 @contextmanager
 def _traced():
     tracemalloc.start()
@@ -461,6 +535,29 @@ def test_rendering_is_reserved_on_the_budget_and_released() -> None:
     assert signature is not None and signature.pixels == (6, 4)
 
 
+
+def test_budget_is_released_after_an_rle_error_and_after_an_exception_of_the_consumer() -> None:
+    payload = bytearray(shown())
+    payload[4], payload[5] = 0x0F, 0xF0  # répétition au-delà de la ligne
+    (broken,) = track_from_blocks([(S, None, bytes(payload))], PRIVATE).states
+    budget = DecodeBudget()
+    with rendered(broken, budget=budget) as image:
+        assert image.rgba is None
+    assert budget.used == 0
+    (state,) = track_from_blocks([(S, None, shown())], PRIVATE).states
+    with pytest.raises(KeyError):
+        with rendered(state, budget=budget):
+            raise KeyError("consommateur")
+    assert budget.used == 0
+
+
+def test_rle_codes_at_their_length_boundaries_written_as_bytes() -> None:
+    line = bytes.fromhex("D123F0410FE01030")  # 3, 4, 15, 16, 63, 64 pixels ; 15 quartets : ligne complétée
+    expected = [1] * 3 + [2] * 4 + [3] * 15 + [1] * 16 + [2] * 63 + [3] * 64
+    area, top, bottom = (11, 501, 11 + len(expected) - 1, 503), line * 2, line  # trois lignes, colonne impaire
+    payload = (4 + len(top) + len(bottom)).to_bytes(2, "big") + b"\0\0" + top + bottom  # champs seuls
+    assert decode_indices(payload, area, (4, 4 + len(top))).tolist() == [expected] * 3
+
 # ── Matroska ────────────────────────────────────────────────────────────────────────────────────────────────────
 def _el(element_id: int, payload: bytes) -> bytes:
     raw_id = element_id.to_bytes((element_id.bit_length() + 7) // 8, "big")
@@ -481,8 +578,12 @@ def _mkv(path: Path, blocks, *, codec="S_VOBSUB", private=PRIVATE, zlib_frames=F
         track += _el(0x63A2, private)
     clusters = b""
     for time_ms, duration_ms, payload in blocks:
-        data = zlib.compress(payload) if zlib_frames else payload
-        group = _el(0xA1, bytes([0x81, 0, 0, 0]) + data)
+        if isinstance(payload, tuple):  # frames de même taille, laçage fixe
+            assert len({len(frame) for frame in payload}) == 1
+            group = _el(0xA1, bytes([0x81, 0, 0, 0x04, len(payload) - 1]) + b"".join(payload))
+        else:
+            data = zlib.compress(payload) if zlib_frames else payload
+            group = _el(0xA1, bytes([0x81, 0, 0, 0]) + data)
         if duration_ms is not None:
             group += _uint(0x9B, duration_ms)
         clusters += _el(0x1F43B675, _uint(0xE7, time_ms) + _el(0xA0, group))
@@ -502,6 +603,16 @@ def test_matroska_track_with_zlib_frames_and_private_is_read_like_its_blocks(tmp
     assert [(s.start_ns, s.end_ns, s.key) for s in track.states] == [(s.start_ns, s.end_ns, s.key)
                                                                        for s in expected.states]
     assert times(track) == [(S, S + ticks_ns(180)), (4 * S, int(5.5 * S))]
+
+
+def test_laced_frames_are_dated_like_matroskadec(tmp_path) -> None:
+    pair = (shown(None), shown(None, x=300))
+    path = tmp_path / "lace.mkv"
+    _mkv(path, [(1000, 4000, pair)])
+    assert times(read_vobsub(path)) == [(S, 3 * S), (3 * S, 5 * S)]
+    _mkv(path, [(1000, None, pair)])
+    track = read_vobsub(path)
+    assert times(track) == [(S, None)] and any("lacée(s)" in warning for warning in track.warnings)
 
 
 def test_matroska_other_codec_and_cancellation_are_refused(tmp_path) -> None:
