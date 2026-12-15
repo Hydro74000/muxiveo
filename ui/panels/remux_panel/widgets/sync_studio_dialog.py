@@ -80,6 +80,8 @@ _WINDOW_S = 20.0
 _TARGET_MARGIN_MS = 2000.0
 # Décalage saisissable (±24 h) : jamais d'écrêtage d'une synchro mesurée ou alignée.
 _MAX_SHIFT_MS = 86_400_000.0
+# Nature de la piste affichée dans l'en-tête (texte traduit).
+_TRACK_TYPE_NAMES = {"audio": "Audio", "subtitle": "Sous-titre", "video": "Vidéo"}
 
 
 def _parse_timestamp_ms(text: str) -> float | None:
@@ -652,7 +654,7 @@ class SyncStudioDialog(QDialog):
             translate_text(
                 "Piste #{idx} ({type} {codec}) — {lang}",
                 idx=self.target_entry.mkv_tid,
-                type=self.target_entry.track_type,
+                type=translate_text(_TRACK_TYPE_NAMES.get(self.target_entry.track_type, self.target_entry.track_type)),
                 codec=self.target_entry.codec,
                 lang=self.target_entry.language or "und",
             )
@@ -976,7 +978,7 @@ class SyncStudioDialog(QDialog):
         self.listen_status.setStyleSheet(f"color: {_C.TEXT_SEC}; font-size: {_font_px(10)}px;")
         cc_layout.addWidget(self.listen_status)
         self.rewrite_notice = QLabel(translate_text(
-            "Réécriture désactivée : une synchro à coupes ou cadence sera refusée au lancement (Paramètres › Synchro)."))
+            "Réécriture désactivée : une synchro à coupes ou cadence sera refusée au lancement (Paramètres › Synchronisation)."))
         self.rewrite_notice.setWordWrap(True)
         self.rewrite_notice.setStyleSheet(f"color: {_C.WARN}; font-size: {_font_px(10)}px;")
         self.rewrite_notice.hide()

@@ -12919,9 +12919,9 @@
     "fra": "+1 image",
     "eng": "+1 frame"
   },
-  "Réécriture désactivée : une synchro à coupes ou cadence sera refusée au lancement (Paramètres › Synchro).": {
-    "fra": "Réécriture désactivée : une synchro à coupes ou cadence sera refusée au lancement (Paramètres › Synchro).",
-    "eng": "Rewriting disabled: a sync with cuts or frame-rate conversion will be refused at launch (Settings › Sync)."
+  "Réécriture désactivée : une synchro à coupes ou cadence sera refusée au lancement (Paramètres › Synchronisation).": {
+    "fra": "Réécriture désactivée : une synchro à coupes ou cadence sera refusée au lancement (Paramètres › Synchronisation).",
+    "eng": "Rewriting disabled: a sync with cuts or frame-rate conversion will be refused at launch (Settings › Synchronization)."
   },
   "Aligner le segment sur cette réplique": {
     "fra": "Aligner le segment sur cette réplique",
