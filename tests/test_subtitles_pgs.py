@@ -212,6 +212,29 @@ def test_block_duration_bounds_the_end_and_merged_sets_push_it() -> None:
     assert [(state.start_ns, state.end_ns) for state in longer.states] == [(S, 3 * S)]
 
 
+def test_contiguous_presentations_at_the_exact_deadline() -> None:
+    same = [pcs([(0, 0, False, 100, 900)], state=0), end()]
+    contiguous = track_from_segments(stamped((1.0, show(), 1.0), (2.0, same, 1.0), (3.0, clear())))
+    assert [(state.start_ns, state.end_ns, state.display_sets) for state in contiguous.states] == [
+        (S, 3 * S, (0, 1))]
+    gap = track_from_segments([(S, S, segment) for segment in show()]
+                              + [(2 * S + 1, S, segment) for segment in same]
+                              + [(4 * S, None, segment) for segment in clear()])
+    assert [(state.start_ns, state.end_ns, state.display_sets) for state in gap.states] == [
+        (S, 2 * S, (0,)), (2 * S + 1, 3 * S + 1, (1,))]
+    assert gap.states[0].key == gap.states[1].key
+    recolor = _refresh(pds([(1, *YELLOW)], version=1))
+    changed = track_from_segments(stamped((1.0, show(), 1.0), (2.0, recolor, 1.0), (3.0, clear())))
+    assert [(state.start_ns, state.end_ns) for state in changed.states] == [(S, 2 * S), (2 * S, 3 * S)]
+    assert changed.states[0].key != changed.states[1].key
+    ignored = [seg(p7.PCS, bytes([7, 0x80, 4])), end()]
+    alone = track_from_segments(stamped((1.0, show(), 1.0), (2.0, ignored), (5.0, clear())))
+    assert [(state.start_ns, state.end_ns) for state in alone.states] == [(S, 2 * S)]
+    then_same = track_from_segments(stamped((1.0, show(), 1.0), (2.0, ignored), (2.0, same, 1.0), (5.0, clear())))
+    assert [(state.start_ns, state.end_ns, state.display_sets) for state in then_same.states] == [
+        (S, 3 * S, (0, 2))]
+
+
 def test_object_versions_change_the_image() -> None:
     update = [pcs([(0, 0, False, 100, 900)], state=0), *ods(0, GLYPH[::-1], version=1), end()]
     track = track_from_segments(stamped((1.0, show()), (2.0, update), (3.0, clear())))
@@ -366,6 +389,66 @@ def test_object_fragments_are_checked_for_version_length_and_restart() -> None:
     assert not any("non terminé" in warning for warning in truncated.warnings)
     for track in (other_version, longer, truncated):
         assert track.states[0].objects == (None,) and not track.states[0].complete
+
+
+def _first_fragment(object_id: int, rows, rle_bytes: int) -> tuple[bytes, bytes]:
+    """Premier fragment d'un objet (``rle_bytes`` octets de RLE) et suite qui le termine."""
+    data = rle([list(row) for row in rows])
+    header = object_id.to_bytes(2, "big") + bytes([0, 0x80]) + (len(data) + 4).to_bytes(3, "big") \
+        + len(rows[0]).to_bytes(2, "big") + len(rows).to_bytes(2, "big")
+    rest = object_id.to_bytes(2, "big") + bytes([0, 0x40]) + data[rle_bytes:]
+    return header + data[:rle_bytes], rest
+
+
+@pytest.mark.parametrize("size, admitted", [(3, False), (4, False), (5, True), (11, True), (12, True)])
+def test_object_segments_take_an_epoch_entry_at_the_pgssubdec_bounds(size, admitted) -> None:
+    window = wds([(0, 0, 0, 1920, 1080)])
+    filled = [pcs([]), window, pds([(1, *WHITE)]),
+              *(segment for object_id in range(63) for segment in ods(object_id, GLYPH)), end()]
+    first, _ = _first_fragment(63, GLYPH, 1)
+    probe = [pcs([], state=0), seg(p7.ODS, first[:size]), end()]
+    shown = [pcs([(64, 0, False, 100, 900)], state=0), *ods(64, GLYPH), end()]
+    track = track_from_segments(stamped((1.0, filled), (2.0, probe), (3.0, shown), (4.0, clear())))
+    (state,) = track.states
+    assert state.complete is not admitted  # entrée prise par l'objet 63 : objet 64 refusé (table pleine)
+    assert any("objet 64 au-delà" in warning for warning in track.warnings) is admitted
+    assert any(("non terminé" if size == 12 else "ODS tronqué") in warning for warning in track.warnings)
+
+
+def test_a_first_fragment_needs_one_rle_byte_like_pgssubdec() -> None:
+    def track_with(rle_bytes):
+        first, rest = _first_fragment(0, GLYPH * 2, rle_bytes)
+        sets = [pcs([(0, 0, False, 100, 900)]), wds([(0, 100, 900, 4, 4)]), pds([(1, *WHITE)]), seg(p7.ODS, first),
+                seg(p7.ODS, rest), end()]
+        return track_from_segments(stamped((1.0, sets), (2.0, clear())))
+
+    one = track_with(1)
+    whole = track_from_segments(stamped((1.0, show(GLYPH * 2)), (2.0, clear())))
+    assert one.warnings == () and one.states[0].complete and one.states[0].key == whole.states[0].key
+    empty = track_with(0)
+    assert not empty.states[0].complete and empty.states[0].objects == (None,)
+    assert any("ODS tronqué" in warning for warning in empty.warnings)
+    assert any("sans début" in warning for warning in empty.warnings)
+
+
+def test_sets_without_end_change_the_epoch_like_pgssubdec() -> None:
+    normal = [pcs([(0, 0, False, 100, 900)], state=0), end()]
+    purged = track_from_segments(stamped((1.0, show()), (2.0, [pcs([])]), (3.0, normal), (4.0, clear())))
+    first, second = purged.states
+    assert (first.start_ns, first.end_ns, first.complete) == (S, 3 * S, True)  # jeu sans END : écran inchangé
+    assert (second.start_ns, second.end_ns, second.complete, second.objects) == (3 * S, 4 * S, False, (None,))
+    assert 1 in second.dependencies and second.key != first.key
+    recolor = [pcs([(0, 0, False, 100, 900)], state=0), pds([(1, *YELLOW)], version=1)]
+    recolored = track_from_segments(stamped((1.0, show()), (2.0, recolor), (3.0, normal), (4.0, clear())))
+    first, second = recolored.states
+    assert [(state.start_ns, state.end_ns, state.complete) for state in recolored.states] == [
+        (S, 3 * S, True), (3 * S, 4 * S, True)]
+    assert first.key != second.key and 1 in second.dependencies
+    with rendered(second) as image:
+        red, green, blue, alpha = image.rgba[0, 0].tolist()
+        assert red > 200 and green > 200 and blue < 60 and alpha == 255
+    for track in (purged, recolored):
+        assert _replayed_keys(track) == [(state.key, state.complete) for state in track.states]
 
 
 def test_unreadable_pcs_is_ignored_without_prolonging_or_reviving_a_state() -> None:
@@ -571,9 +654,11 @@ def _replayed_keys(track) -> list[tuple[str, bool]]:
     clé de l'écran après le dernier de ces jeux (les bornes temporelles ne sont pas des dépendances)."""
     out = []
     for state in track.states:
-        chosen = sorted(set(state.dependencies) | {state.display_sets[0]})
-        replayed = pgs_mod.screen_states([track.display_sets[index] for index in chosen])
-        shown = replayed[-1] if replayed and chosen[-1] in replayed[-1].display_sets else None  # écran du dernier jeu
+        chosen = sorted((track.display_sets[index] for index in set(state.dependencies) | {state.display_sets[0]}),
+                        key=lambda item: (item.time_ns, item.index))  # ordre de screen_states
+        replayed = pgs_mod.screen_states(chosen)
+        last = chosen[-1].index
+        shown = replayed[-1] if replayed and last in replayed[-1].display_sets else None  # écran du dernier jeu
         out.append((shown.key, shown.complete) if shown is not None else ("", True))
     return out
 
@@ -617,7 +702,13 @@ def test_dependencies_rebuild_each_state() -> None:
         (3.0, [pcs([(64, 0, False, 100, 900)], state=0), *ods(64, GLYPH[::-1]), end()]),
         (4.0, clear())))
     assert not full_objects.states[-1].complete and 1 in full_objects.states[-1].dependencies
-    for track in (palettes, invalidated, purged, reappeared, full_palettes, full_objects):
+    inverted = track_from_segments(stamped((3.0, _refresh()), (1.0, show(), 1.0), (4.0, clear())))  # dates du fichier
+    assert [(state.start_ns, state.end_ns, state.display_sets) for state in inverted.states] == [
+        (S, 2 * S, (1,)), (3 * S, 4 * S, (0,))]
+    same_time = track_from_segments(stamped((1.0, show()), (1.0, _refresh(pds([(1, *YELLOW)], version=1))),
+                                            (2.0, clear())))
+    assert [state.display_sets for state in same_time.states] == [(0,), (1,)]
+    for track in (palettes, invalidated, purged, reappeared, full_palettes, full_objects, inverted, same_time):
         assert _replayed_keys(track) == [(state.key, state.complete) for state in track.states]
 
 

@@ -2,7 +2,8 @@
 
 **Flux de segments** reconstitué d'un bloc à l'autre : un segment par bloc (mapping Matroska), un jeu d'affichage par
 bloc (usage courant) ou un segment à cheval sur deux blocs. **Jeu d'affichage** = PCS … END, daté par le bloc (ou
-l'en-tête « PG ») de son PCS ; à instant égal, ordre du fichier ; jeu sans END jamais présenté (comme ``pgssubdec``).
+l'en-tête « PG ») de son PCS ; à instant égal, ordre du fichier ; jeu sans END jamais présenté, ses segments appliqués
+à l'époque (purge, composition, palettes, fenêtres, objets) : ``pgssubdec`` les traite à réception, END seul présente.
 
 **Machine d'époque**, règles de ``pgssubdec`` : état de composition = deux bits de poids fort ; tout état non normal
 (début d'époque, point d'acquisition, suite d'époque) purge objets et palettes, le début d'époque aussi les fenêtres ;
@@ -17,20 +18,21 @@ change pas.
 **État d'écran** : intervalle où l'image visible ne change pas. Clé = pixels présentés : pour chaque placement, zone
 visible dans le plan (objet recadré ∩ fenêtre ∩ plan), forçage et couleur (Y, Cr, Cb, alpha) de chaque pixel de la
 zone, transparentes confondues ; index décodés sous budget, une fois par objet et par zone tant que le rang des
-couleurs employées ne change pas (seules les couleurs effectivement affichées comptent). Même clé = même image, quels
-que soient le RLE, les index, la partie de l'objet montrée, les autres entrées de la palette ou l'ordre de deux
-placements disjoints (ordre de composition gardé s'ils se chevauchent). Placement sans pixel opaque dans sa zone écarté, écran sans rien de visible = pas d'état. Décodage refusé par le budget : placement réputé
-visible, objet gardé mais non vérifié (état incomplet), avertissement ; RLE illisible : objet invalide, une erreur par
-objet. Début = jeu qui compose l'image ; fin
-= prochain jeu qui la change, bornée par la ``BlockDuration`` de la dernière présentation acceptée (absente : jusqu'au
-changement suivant) ; un jeu sans effet visible est rattaché à l'état en cours (sa durée, ou son absence, remplace
-l'échéance ; ses dépendances s'ajoutent) ; dernier état sans fin : ouvert (``end_ns`` ``None``, fin d'observation
-finie : :func:`state_cues`). Objet invalide (fragment incomplet ou contradictoire, dimensions hors du plan courant ou de
-4 096 × 4 096, longueur incohérente, recadrage hors de l'objet, RLE illisible), ressource absente ou composition
-tronquée : état marqué incomplet, jamais fusionné, gardé même sans rien de visible, avertissement. Dépendances (ressources
-de l'image, pas ses bornes : un état peut s'ouvrir sur une image déjà vue avant un effacement) : jeux qui ont défini
-l'époque, la dernière purge, la composition, chaque entrée de la palette, les fenêtres et les objets affichés, ou rendu
-invalide un objet absent.
+couleurs employées ne change pas (seules les couleurs effectivement affichées comptent). Même clé = même image,
+quels que soient le RLE, les index, la partie de l'objet montrée, les autres entrées de la palette ou l'ordre de
+deux placements disjoints (ordre de composition gardé s'ils se chevauchent). Placement sans pixel opaque dans sa
+zone écarté, écran sans rien de visible = pas d'état. Décodage refusé par le budget : placement réputé visible,
+objet gardé mais non vérifié (état incomplet), avertissement ; RLE illisible : objet invalide, une erreur par objet.
+Début = jeu qui compose l'image ; fin = prochain jeu qui la change, bornée par la ``BlockDuration`` de la dernière
+présentation acceptée (absente : jusqu'au changement suivant) ; un jeu sans effet visible est rattaché à l'état en
+cours, aussi à l'instant exact de l'échéance (présentations contiguës ; sa durée, ou son absence, remplace
+l'échéance ; ses dépendances s'ajoutent), un jeu ignoré ne prolonge rien ; dernier état sans fin : ouvert
+(``end_ns`` ``None``, fin d'observation finie : :func:`state_cues`). Objet invalide (fragment incomplet ou
+contradictoire, dimensions hors du plan courant ou de 4 096 × 4 096, longueur incohérente, recadrage hors de
+l'objet, RLE illisible), ressource absente ou composition tronquée : état marqué incomplet, jamais fusionné, gardé
+même sans rien de visible, avertissement. Dépendances (ressources de l'image, pas ses bornes : un état peut s'ouvrir
+sur une image déjà vue avant un effacement) : jeux qui ont défini l'époque, la dernière purge, la composition,
+chaque entrée de la palette, les fenêtres et les objets affichés, ou rendu invalide un objet absent.
 
 À la lecture, seuls les index des objets montrés sont décodés (clé) : :func:`rendered` compose l'image RGBA à la
 demande, chaque tampon réservé d'abord sous un :class:`~core.subtitles.budget.DecodeBudget`. Couleurs : Y'CbCr à plage
@@ -139,7 +141,9 @@ class PgsScreenState:
     display_sets: tuple[int, ...]
     dependencies: tuple[int, ...]
     complete: bool
-    #: Clé de l'image présentée, identique pour deux états qui affichent la même chose.
+    #: Clé de l'image présentée : même clé ⇒ même image. Même image ⇒ même clé pour des placements disjoints, dans tout
+    #: ordre ; placements qui se chevauchent : ordre de composition et zone entière de chacun gardés (pixels masqués
+    #: compris), deux compositions de même rendu peuvent alors différer (clé prudente).
     key: str
 
     @property
@@ -427,7 +431,7 @@ def _admitted(epoch: _Epoch, object_id: int, index: int, warnings: list[str]) ->
 
 
 def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None:
-    if len(data) < 4:  # ignoré par pgssubdec ; un objet déjà connu de cet identifiant n'est plus sûr
+    if len(data) <= 4:  # refusé par pgssubdec avant la table : aucune entrée prise (objet déjà connu : plus sûr)
         message = f"PGS : ODS tronqué (jeu {index})."
         if len(data) >= 2 and _known(epoch, _u16(data, 0)):
             _invalid(epoch, _u16(data, 0), index, warnings, message)
@@ -441,7 +445,7 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
         if object_id in epoch.fragments:
             warnings.append(f"PGS : objet {object_id} recommencé avant sa fin (jeu {index}), assemblage abandonné.")
             epoch.fragments.pop(object_id)
-        if len(data) < 11:
+        if len(data) <= 11:  # en-tête sans octet de RLE : refusé par pgssubdec, entrée déjà prise
             _invalid(epoch, object_id, index, warnings, f"PGS : ODS tronqué (jeu {index}).")
             return
         length = int.from_bytes(data[4:7], "big")
@@ -764,11 +768,11 @@ def screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str] | N
 
     for display_set in sorted(display_sets, key=lambda item: (item.time_ns, item.index)):
         time_ns = display_set.time_ns
-        if current is not None and pending_end is not None and pending_end <= time_ns:
-            close(pending_end)
+        if current is not None and pending_end is not None and pending_end < time_ns:
+            close(pending_end)  # échéance atteinte avant ce jeu ; à l'instant exact, il peut encore la prolonger
             pending_end = None
-        if not display_set.complete or not _apply(epoch, display_set, warnings):
-            continue  # jeu jamais présenté ou PCS illisible : l'écran ne change pas
+        if not _apply(epoch, display_set, warnings) or not display_set.complete:
+            continue  # PCS illisible, ou jeu sans END (segments appliqués, jamais présenté) : l'écran ne change pas
         snapshot = _snapshot(epoch, pixels, warnings, display_set.index)
         # Échéance de la dernière présentation acceptée : sa durée, sinon jusqu'au changement suivant.
         expires = None if display_set.duration_ns is None else time_ns + display_set.duration_ns
