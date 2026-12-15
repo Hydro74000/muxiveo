@@ -4,7 +4,7 @@ Masque = pixels d'opacité ≥ 50 %. Empreinte : boîte de l'encre dans le plan 
 horizontale du masque, creux d'au moins 2 % de la hauteur de la boîte ou 2 pixels), vignette 16 × 128 (part d'encre de
 chaque case, sommes cumulées), position (haut / bas du plan), encre par ligne (part de la ligne couverte).
 Similarité : corrélation normalisée des vignettes, pénalisée par les écarts de forme (rapport largeur / hauteur,
-nombre de lignes). Les tampons du calcul (masque, sommes cumulées) sont réservés sur le budget de décodage.
+nombre de lignes). Les tampons du calcul (masque, bandes de la vignette) sont réservés sur le budget de décodage.
 """
 from __future__ import annotations
 
@@ -54,8 +54,8 @@ def _lines(rows: np.ndarray) -> list[tuple[int, int]]:
 
 
 def _thumb(mask: np.ndarray) -> np.ndarray:
-    """Part d'encre de chaque case d'une grille 16 × 128 posée sur le masque : somme cumulée des lignes, bandes de la
-    grille, puis somme cumulée des colonnes de ces seules bandes (aucune boucle)."""
+    """Part d'encre de chaque case d'une grille 16 × 128 posée sur le masque : somme de chaque bande de lignes par
+    colonne (réduction directe du masque, aucune conversion de l'image entière), puis sommes cumulées des colonnes."""
     height, width = mask.shape
     rows = np.linspace(0, height, THUMB_ROWS + 1)
     columns = np.linspace(0, width, THUMB_COLUMNS + 1)
@@ -63,21 +63,20 @@ def _thumb(mask: np.ndarray) -> np.ndarray:
     r1 = np.minimum(np.maximum(r0 + 1, np.ceil(rows[1:]).astype(int)), height)
     c0 = np.floor(columns[:-1]).astype(int)
     c1 = np.minimum(np.maximum(c0 + 1, np.ceil(columns[1:]).astype(int)), width)
-    prefix = np.zeros((height + 1, width), dtype=np.int32)
-    np.cumsum(mask, axis=0, dtype=np.int32, out=prefix[1:])
     bands = np.zeros((THUMB_ROWS, width + 1), dtype=np.int64)
-    np.cumsum(prefix[r1] - prefix[r0], axis=1, out=bands[:, 1:])
+    for band, (start, stop) in enumerate(zip(r0.tolist(), r1.tolist())):
+        np.cumsum(mask[start:stop].sum(axis=0, dtype=np.int64), out=bands[band, 1:])
     sums = bands[:, c1] - bands[:, c0]
     area = np.outer(r1 - r0, c1 - c0)
     return (sums / np.maximum(area, 1)).astype(np.float32)
 
 
-#: Mémoire de travail d'une empreinte : par pixel, masque (1 octet) et somme cumulée des lignes (4 octets) ; par
-#: colonne, bandes de la vignette (entiers sur 4 et 8 octets, 16 lignes) et projections ; par ligne, projections et
-#: plages ; part fixe : grille et vignette (16 × 128, entiers et flottants) et leurs temporaires.
-_WORK_BYTES_PER_PIXEL = 5
-_WORK_BYTES_PER_COLUMN = 16 * (4 * 3 + 8 * 2) + 16
-_WORK_BYTES_PER_ROW = 48
+#: Mémoire de travail d'une empreinte : par pixel, masque (1 octet) ; par colonne, bandes de la vignette (16 entiers
+#: sur 8 octets), somme d'une bande, projection et colonnes encrées ; par ligne, projections, lignes encrées et plages
+#: (objets Python) ; part fixe : grille et vignette (16 × 128, entiers et flottants) et leurs temporaires.
+_WORK_BYTES_PER_PIXEL = 1
+_WORK_BYTES_PER_COLUMN = 16 * 8 + 8 * 3 + 16
+_WORK_BYTES_PER_ROW = 160
 _WORK_FIXED_BYTES = 128 * 1024
 
 
