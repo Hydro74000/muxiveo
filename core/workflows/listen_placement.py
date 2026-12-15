@@ -1,25 +1,7 @@
 """Place d'une piste dans la sortie, pour l'écoute du Synchro Studio (aucune écriture).
 
-Un plan d'écoute (:class:`ListenPlan`) est la configuration du remux telle qu'elle serait si la synchro affichée était
-validée. Pour chaque piste entendue ou lue à l'écran, :class:`ListenResolver` prend les décisions du lancement — backend
-retenu, préparation physique, réécriture après sonde, refus compris — par les fonctions mêmes du muxage, et rend une
-:class:`ListenPlacement` : calibration de l'axe de lecture de la piste vers la sortie, selon la route suivie.
-
-- **Réécrite** (préparation physique, réécriture en conteneur) : calibration appliquée telle quelle.
-- **Copiée** : décalage de la piste, corrigé de l'écart entre l'origine de lecture et celle que le muxage retire de la
-  source (flux d'un format à discontinuités lus par la même entrée : ni préparés, ni réécrits, ni décalés sur une
-  entrée à eux en muxage FFmpeg). Un paquet audio qui commencerait avant zéro est retiré en entier, la piste commence
-  au premier paquet gardé (une réplique texte encore affichée à zéro est gardée, comme partout).
-- **Variante réencodée** avancée : décodée depuis l'instant demandé en muxage FFmpeg (recherche exacte), aucun paquet
-  retiré. En assemblage natif, la variante entière est encodée puis ses trames passées sous zéro retirées : la sortie
-  y perd au plus une trame de l'encodeur au départ (≤ 0,1 s), que l'écoute joue.
-- **Copie avec coupe** (DTS, TrueHD Atmos en muxage FFmpeg) : le premier paquet gardé est remis à zéro.
-- **Brouillon** : synchro de la piste refusée au lancement (motif dans ``draft``), rendue directement depuis sa
-  calibration. Refus dû à une autre piste de la sortie : :meth:`ListenResolver.refusal`.
-
-Départ qui déplace toute la sortie (sous-titre en avance, artefact Blu-ray) : commun à toutes les pistes, sans effet sur
-leur écoute ensemble, ignoré. Pré-roll que FFprobe < 8 compte dans le départ d'un fichier : exclu partout (écart
-inférieur à la durée d'une trame audio).
+:class:`ListenResolver` prend les décisions du lancement (backend, préparation physique, réécriture, refus) par les
+fonctions mêmes du muxage et rend une :class:`ListenPlacement` : calibration de la piste vers la sortie.
 """
 from __future__ import annotations
 

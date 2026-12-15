@@ -1,16 +1,6 @@
-"""Empreinte additive d'une image de sous-titre, indépendante de son découpage.
+"""Empreinte additive d'une image de sous-titre, indépendante de son découpage, de ses marges et de ses index.
 
-Empreinte = somme, sur les pixels non transparents, de g(couleur, forçage) × h(x, y) modulo 2⁶⁴, sur deux voies
-indépendantes ; h(x, y) = a(x) × b(y) dépend de la position dans le plan, ``g`` de la couleur RGBA (transparente : 0,
-aucun apport) et du forçage ; ``a``, ``b`` et ``g`` : mélangeur splitmix64, graines propres à chaque voie. Somme sur les
-pixels : même image ⇒ même empreinte quels que soient son découpage en zones disjointes, leur ordre, leurs marges
-transparentes, les index ou les tables qui la produisent. Empreinte **non cryptographique** : deux images différentes
-peuvent partager une empreinte (la structure additive et séparable admet des collisions construites) ; une collision
-accidentelle reste improbable (deux voies de 64 bits), sans garantie chiffrée.
-
-Factorisée par index de palette : les sommes de ``h`` par index d'une zone (:func:`index_sums`, une lecture de ses
-pixels, qui relève aussi les lignes extrêmes de chaque index) suffisent pour toute palette
-(:func:`index_contribution`) ; image déjà en couleurs : :func:`colour_sum`.
+Somme modulo 2⁶⁴ (deux voies) de g(couleur, forçage) × h(x, y) sur les pixels non transparents ; non cryptographique.
 """
 from __future__ import annotations
 

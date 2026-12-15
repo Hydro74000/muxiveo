@@ -1,15 +1,6 @@
 """Répliques d'une piste de sous-titres texte : fichiers, blocs Matroska lus directement, repli FFmpeg.
 
-Axe des instants (« axe source ») : celui de la lecture FFmpeg de la piste seule, sans ``-copyts`` : instant brut
-moins l'origine que FFmpeg retire de l'entrée (:func:`ffmpeg_input_origin`). Les blocs Matroska sont bruts : cette
-origine leur est retirée ici (:func:`to_source_axis`) ; la sortie SRT de FFmpeg l'a déjà perdue ; un fichier de
-sous-titres autonome n'en a pas. Une réplique antérieure à l'origine garde un instant négatif.
-
-Lecture Matroska : blocs désignés par les Cues quand leur nombre égale les statistiques de la piste et que chaque
-bloc indexé appartient à la piste au CueTime annoncé, sinon parcours séquentiel des Clusters filtré sur la piste
-(annulation vérifiée à chaque Cluster) ; compression zlib et suppression d'en-tête décodées
-(:mod:`core.matroska.content_encoding`). Repli FFmpeg (``-f srt``, même axe) : autre encodage (chiffrement, bzlib,
-LZO…), laçage, TrackTimestampScale ≠ 1, conteneur non Matroska, lecture native en échec.
+Instants sur l'axe source : lecture FFmpeg de la piste seule, origine de l'entrée retirée (:func:`to_source_axis`).
 """
 from __future__ import annotations
 

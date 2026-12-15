@@ -1,22 +1,7 @@
 """Appariement réplique par réplique de deux pistes de sous-titres texte (sans Qt).
 
-La cible est recalée sur la référence : calibration ``SyncCalibration`` (sortie = instant source de la cible ×
-rapport de cadence + décalage du segment). Étapes :
-
-1. **Rapport de cadence** évalué d'abord (1, vidéos, conversions usuelles ; refus ou choix explicite respectés) :
-   temps de la cible mis à l'échelle, ancrage sur tout le film (une dérive de 200 s devient un écart constant).
-2. **Ancrage** : répliques uniques (≥ 8 caractères normalisés, sans doublon à ±60 s) appariées sur le texte ; écarts
-   regroupés (histogramme) et pics de la corrélation d'activité ; écart global retenu avec sa marge.
-3. **Alignement** monotone (chaîne de poids maximal) dans une bande autour de l'écart local (±2 s, ±10 s sans
-   ancre), groupes 1↔2 et 2↔1 ; **réancrage** des zones durablement sans couple (recherche à ±45 s).
-4. **Segments** d'écart constant (≥ 5 couples ou 30 s, médiane) ; **jonctions** placées là où aucune réplique cible
-   n'est coupée ou retirée et où aucune réplique de référence ne tombe dans un silence ajouté (vérifié sur la
-   calibration candidate), sinon jonction **à relire**.
-5. **Repli** (trop peu de couples, couverture ou confiance insuffisantes) : corrélation historique fournie par
-   l'appelant, calibration inchangée, ses jonctions passées au même contrôle de sûreté.
-
-Langues différentes : indices neutres (nombres, noms propres, ♪, ponctuation, lignes, durées, écarts) au lieu du
-texte (méthode ``layout``).
+Cadence d'abord, ancrage sur les répliques uniques, alignement monotone, segments et jonctions (sûres ou à relire) ;
+repli sur la corrélation historique fournie par l'appelant. Langues différentes : indices de mise en page.
 """
 from __future__ import annotations
 

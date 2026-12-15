@@ -1,23 +1,7 @@
 """Rendu d'une fenêtre de la sortie audio recalée, sans décoder ce qui la précède.
 
-Le son rendu est celui de la préparation physique (:func:`core.workflows.physical_sync.preparation_commands` : origine
-du conteneur retirée, chronologie de lecture, :func:`core.workflows.physical_sync.audio_filter`) entre deux instants de
-la sortie. Le plan est calculé en échantillons, avec les arrondis de FFmpeg (durées à la microseconde, silences
-d'``adelay`` en simple précision) : jonctions, silences et fondus tombent sur les mêmes échantillons que le rendu
-complet, quel que soit le nombre de segments qui précèdent.
-
-Chaque groupe de morceaux voisins est lu par une recherche en entrée à une seconde entière de l'axe source, suivie d'une
-marge. La conversion de cadence ``asetrate`` démarre sur un échantillon où la phase du rééchantillonneur est celle du
-rendu complet (rapport des débits entiers) : même son, à l'échantillon.
-
-Limites : ``atempo`` choisit la place de chaque fragment d'après le précédent, donc d'après son point de départ. Démarré
-sur la même grille de fragments que le rendu complet, il le rejoint parfois exactement, sinon à quelques millisecondes
-près (son de film, fenêtres de 0,5 s : médiane 0,2 ms, p90 3 ms, p99 8 ms ; le rendu complet s'écarte lui-même de sa
-position nominale de 4 ms en médiane, 14 ms au p99). Horodatages d'un Matroska arrondis à la milliseconde : trames dont
-la durée n'est pas entière lues à 0,5 ms près, 1 ms avec un pré-roll (Opus, AAC). Trou d'horodatage de moins de 100 ms
-dans la piste avant la fenêtre : ``aresample`` ne le comble pas dans le rendu complet, dont la suite avance d'autant ;
-la fenêtre, placée d'après les horodatages, n'en sait rien sans lire tout ce qui précède (écart borné à 100 ms de la
-source, avant conversion de cadence ; aucun trou relevé dans dix pistes de films réels). Un trou plus long est comblé des deux côtés.
+Même son que la préparation physique (:func:`core.workflows.physical_sync.audio_filter`) entre deux instants de la
+sortie, à l'échantillon près sauf ``atempo`` (quelques ms).
 """
 from __future__ import annotations
 

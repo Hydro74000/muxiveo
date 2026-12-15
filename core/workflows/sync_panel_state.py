@@ -1,15 +1,7 @@
-"""Décision de synchro du panneau Conteneur, détachée de l'interface (lot A8 du plan Synchro Studio sous-titres).
+"""Décision de synchro du panneau Conteneur, sans Qt.
 
-Le panneau capture son état de synchro (:class:`SyncPanelState`, figé) et le confie à :class:`SyncMachine`, qui rejoue
-ses règles sur une copie (synchro propre, recalage dans le fichier, liens entre sources, propagation, libération de
-boucle, politique des sous-titres image, règle neutre du studio) en consignant les effets à produire (journal,
-chapitres, analyses de hauteur, mémoire de référence) ; le panneau écrit ensuite l'état obtenu et exécute ces effets
-(``_capture_sync_state`` → machine → ``_apply_sync_decision``). Tous les chemins qui appliquent ou retirent une synchro y
-passent : studio, mesures, décalages saisis, variantes, annulations, méthodes de conversion tranchées.
-
-Un aperçu (Synchro Studio) appelle :func:`decide` sur le même état sans rien appliquer : positions de sortie de la
-cible, de la référence et des pistes audio (:class:`SyncPositions`) identiques, par construction, à celles de la
-validation réelle.
+Le panneau capture son état (:class:`SyncPanelState`), :func:`decide` rejoue ses règles sur une copie et rend l'état,
+les positions de sortie et les effets à produire ; un aperçu appelle :func:`decide` sans rien appliquer.
 """
 
 from __future__ import annotations
