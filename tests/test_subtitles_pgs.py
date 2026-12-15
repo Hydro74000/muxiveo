@@ -419,7 +419,33 @@ def test_each_object_and_zone_is_decoded_once_and_a_refused_budget_keeps_states_
     same = stamped((1.0, show()), (2.0, _refresh(*ods_raw(0, 4, 2, literal_rows, version=1))), (3.0, clear()))
     refused = track_from_segments(same, budget=DecodeBudget(16))
     assert len(refused.states) == 2 and all(state.visible == (True,) for state in refused.states)
+    assert not any(state.complete for state in refused.states)
     assert any("sans décodage (budget refusé)" in warning for warning in refused.warnings)
+
+
+def test_the_part_of_the_object_shown_does_not_change_the_key_by_itself() -> None:
+    def moved_crop(rows, palette):
+        first = [pcs([(0, 0, False, 100, 900, (0, 0, 4, 1))]), wds([(0, 100, 900, 4, 1)]), pds(palette),
+                 *ods(0, rows), end()]
+        moved = [pcs([(0, 0, False, 100, 900, (4, 0, 4, 1))], state=0), end()]
+        return track_from_segments(stamped((1.0, first), (2.0, moved), (3.0, clear())))
+
+    same = moved_crop([[1] * 8], [(1, *WHITE)])  # deux moitiés blanches : même image
+    assert [(state.start_ns, state.end_ns, state.display_sets) for state in same.states] == [(S, 3 * S, (0, 1))]
+    other = moved_crop([[1] * 4 + [2] * 4], [(1, *WHITE), (2, *YELLOW)])
+    assert [(state.start_ns, state.end_ns) for state in other.states] == [(S, 2 * S), (2 * S, 3 * S)]
+
+
+def test_an_unverified_object_never_makes_a_complete_state() -> None:
+    broken = [pcs([(0, 0, False, 100, 900)]), wds([(0, 100, 900, 4, 1)]), pds([(1, *WHITE)]),
+              *ods_raw(0, 4, 1, bytes([0, 0x85, 1, 0, 0])), end()]  # cinq pixels sur une ligne de quatre
+    sets = stamped((1.0, broken), (2.0, clear()))
+    checked = track_from_segments(sets)
+    assert [(state.complete, state.objects) for state in checked.states] == [(False, (None,))]
+    for budget in (DecodeBudget(0), DecodeBudget(pgs_mod._PALETTE_WORK_BYTES)):  # palette, puis objet refusés
+        (state,) = track_from_segments(sets, budget=budget).states
+        assert (state.complete, state.visible, state.objects[0] is not None) == (False, (True,), True)
+        assert budget.used == 0
 
 
 def test_only_the_colors_of_the_shown_pixels_count() -> None:
@@ -494,10 +520,11 @@ def test_unreadable_rle_marks_the_state_once_and_is_decoded_once(monkeypatch) ->
     monkeypatch.setattr(pgs_mod, "decode_rle", lambda *args: calls.append(args) or original(*args))
     broken = [pcs([(0, 0, False, 100, 900)]), wds([(0, 100, 900, 4, 1)]), pds([(1, *WHITE)]),
               *ods_raw(0, 4, 1, bytes([0, 0x85, 1, 0, 0])), end()]  # cinq pixels sur une ligne de quatre
-    track = track_from_segments(stamped((1.0, broken), (2.0, _refresh()), (3.0, clear())))
+    other_zone = [pcs([(0, 0, False, 100, 900, (1, 0, 2, 1))], state=0), end()]
+    track = track_from_segments(stamped((1.0, broken), (2.0, _refresh()), (2.5, other_zone), (3.0, clear())))
     assert [(state.start_ns, state.complete, state.objects) for state in track.states] == [
-        (S, False, (None,)), (2 * S, False, (None,))]
-    assert len(calls) == 1
+        (S, False, (None,)), (2 * S, False, (None,)), (int(2.5 * S), False, (None,))]
+    assert len(calls) == 1  # erreur gardée par objet, quelle que soit la zone montrée
     assert sum("objet 0 illisible" in warning for warning in track.warnings) == 1
 
 
@@ -513,13 +540,13 @@ def test_composition_state_keeps_two_high_bits_and_two_objects_like_pgssubdec() 
 
 
 def _replayed_keys(track) -> list[tuple[str, bool]]:
-    """Chaque état reconstruit à partir des seuls jeux de ses dépendances (et du jeu qui l'ouvre)."""
+    """Image de chaque état reconstruite à partir des seuls jeux de ses dépendances (ressources) et du jeu qui l'ouvre :
+    clé de l'écran après le dernier de ces jeux (les bornes temporelles ne sont pas des dépendances)."""
     out = []
     for state in track.states:
         chosen = sorted(set(state.dependencies) | {state.display_sets[0]})
         replayed = pgs_mod.screen_states([track.display_sets[index] for index in chosen])
-        opened = [found for found in replayed if found.start_ns == state.start_ns]
-        out.append((opened[0].key, opened[0].complete) if opened else ("", True))
+        out.append((replayed[-1].key, replayed[-1].complete) if replayed else ("", True))
     return out
 
 
@@ -543,8 +570,34 @@ def test_dependencies_rebuild_each_state() -> None:
     purged = track_from_segments(stamped(
         (1.0, two), (2.0, acquisition), (3.0, [pcs([(1, 1, False, 300, 900)], state=0), end()]), (4.0, clear())))
     assert not purged.states[-1].complete and 1 in purged.states[-1].dependencies
-    for track in (palettes, invalidated, purged):
+    reappeared = track_from_segments(stamped((1.0, show()), (2.0, clear()), (3.0, _refresh()), (4.0, clear())))
+    assert [(state.start_ns, state.end_ns, state.dependencies) for state in reappeared.states] == [
+        (S, 2 * S, (0,)), (3 * S, 4 * S, (0, 2))]
+    assert reappeared.states[0].key == reappeared.states[1].key
+    for track in (palettes, invalidated, purged, reappeared):
         assert _replayed_keys(track) == [(state.key, state.complete) for state in track.states]
+
+
+def test_epoch_limits_and_placements_outside_the_plane_follow_pgssubdec() -> None:
+    window = wds([(0, 0, 0, 1920, 1080)])
+    many = [pcs([(64, 0, False, 100, 900)]), window, pds([(1, *WHITE)])]
+    for object_id in range(65):
+        many += ods(object_id, GLYPH)
+    track = track_from_segments(stamped((1.0, [*many, end()]), (2.0, clear())))
+    assert any("objet 64 au-delà de 64 objets" in warning for warning in track.warnings)
+    assert [(state.complete, state.objects) for state in track.states] == [(False, (None,))]
+    palettes = [pcs([(0, 0, False, 100, 900)], palette_id=8), window,
+                *(pds([(1, *WHITE)], palette_id=number) for number in range(9)), *ods(0, GLYPH), end()]
+    track = track_from_segments(stamped((1.0, palettes), (2.0, clear())))
+    assert any("palette 8 au-delà de 8 palettes" in warning for warning in track.warnings)
+    assert [state.complete for state in track.states] == [False]
+    outside = [pcs([(0, 0, False, 1921, 900)]), window, pds([(1, *WHITE)]), *ods(0, GLYPH), end()]
+    track = track_from_segments(stamped((1.0, outside), (2.0, clear())))
+    assert any("ramené en (0, 0)" in warning for warning in track.warnings)
+    assert [(state.bounds(), state.placements[0].x, state.complete) for state in track.states] == [
+        ((0, 0, 4, 2), 0, True)]
+    edge = [pcs([(0, 0, False, 1920, 900)]), window, pds([(1, *WHITE)]), *ods(0, GLYPH), end()]
+    assert track_from_segments(stamped((1.0, edge), (2.0, clear()))).states == ()  # bord du plan : rien à montrer
 
 
 def test_transparent_screen_ends_the_state_and_forcing_starts_a_new_one() -> None:
@@ -592,6 +645,21 @@ def test_object_refused_by_the_budget_is_skipped_and_its_reservation_released(mo
         assert budget.used == 4 * 8 * 8 + pgs_mod._PALETTE_WORK_BYTES
         assert any("objet 0 non rendu" in warning for warning in image.warnings)
     assert calls == [] and budget.used == 0
+
+
+def test_signature_of_a_partial_rendering_is_absent() -> None:
+    data = _full_plane_object(1920, 1080)
+    sets = [pcs([(0, 0, False, 100, 900), (1, 1, False, 200, 900)]),
+            wds([(0, 100, 900, 4, 2), (1, 200, 900, 8, 8)]), pds([(1, *WHITE)]), *ods(0, GLYPH),
+            *ods_raw(1, 1920, 1080, data), end()]
+    (state,) = track_from_segments(stamped((1.0, sets), (2.0, clear()))).states
+    assert state.complete and state.visible == (True, True)
+    budget = DecodeBudget(1 << 20)  # région, premier objet et empreinte : oui ; index du second objet : non
+    with rendered(state, budget=budget) as image:
+        assert image.rgba is not None and image.rgba[0, 0, 3] == 255
+        assert any("objet 1 non rendu" in warning for warning in image.warnings)
+    assert state_signature(state, budget=budget) is None and budget.used == 0
+    assert state_signature(state) is not None
 
 
 def test_rendering_reserves_its_image_while_in_use_and_releases_it_after() -> None:
@@ -776,11 +844,12 @@ def test_image_keys_stay_within_their_reservation_and_a_tiny_budget_reads_withou
     with _traced() as peak:
         track = track_from_segments(sets, budget=budget)
     assert [state.visible for state in track.states] == [(True,), (True,)] and budget.used == 0
+    assert all(state.complete for state in track.states)
     assert peak[0] <= budget.peak + 4 * len(data) + 64 * 1024
     with _traced() as peak:
         tiny = track_from_segments(sets, budget=DecodeBudget(0))
     assert peak[0] <= 4 * len(data) + 64 * 1024
-    assert [state.visible for state in tiny.states] == [(True,), (True,)]
+    assert [(state.visible, state.complete) for state in tiny.states] == [((True,), False), ((True,), False)]
     assert any("sans décodage (budget refusé)" in warning for warning in tiny.warnings)
 
 
@@ -1013,8 +1082,9 @@ def _blocks(segments: list[tuple[int, int | None, bytes]]) -> list[tuple[int, in
 
 
 def test_timing_of_two_thousand_display_sets_stays_within_the_plan_budget() -> None:
-    """Budget du plan : 2 000 jeux < 1 s sur la machine de référence (flux de segments et clés des images compris :
-    0,7 s mesuré, pistes réelles du banc OCR 0,5 s pour 2 000 jeux) ; seuil élargi pour les machines de CI."""
+    """Budget du plan (2 000 jeux < 1 s sur la machine de référence) : flux de sous-titres réel, chaque réplique
+    affichée puis effacée, flux de segments et clés des images compris (0,7 s mesuré ; pistes réelles du banc OCR :
+    0,5 s pour 2 000 jeux) ; seuil élargi pour les machines de CI."""
     blocks = _blocks(_film(1000, clears=True))
     assert len(blocks) == 2000
     started = time.perf_counter()
@@ -1024,8 +1094,9 @@ def test_timing_of_two_thousand_display_sets_stays_within_the_plan_budget() -> N
 
 
 def test_timing_of_two_thousand_consecutive_images_of_the_same_geometry() -> None:
-    """Pire cas synthétique : 2 000 objets denses tous différents, même géométrie, sans effacement, chaque image
-    décodée une fois pour sa clé (1,4 s sur la machine de référence) ; seuil élargi pour les machines de CI."""
+    """Pire cas synthétique, hors du budget du plan (qui vaut pour un flux réel) : 2 000 objets denses tous
+    différents, même géométrie, sans effacement, chaque image décodée une fois pour sa clé (1,4 s sur la machine de
+    référence) ; garde-fou contre une régression, seuil élargi pour les machines de CI."""
     blocks = _blocks(_film(2000, clears=False))
     started = time.perf_counter()
     track = track_from_blocks(blocks)
