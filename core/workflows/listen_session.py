@@ -157,14 +157,22 @@ def prepare_listening(resolver: ListenResolver, plan: ListenPlan, key: TrackKey,
     reference, target = _studio_placements(resolver, plan, cancel_cb)
     start_ms, played = ((view_ms, True) if plan.absolute or reference is None else reference.output_ms(view_ms))
     return Listening(audio, max(0.0, start_ms), duration_ms, reference, target, plan.absolute, not played,
-                     resolver.refusal(plan))
+                     resolver.refusal(plan, cancel_cb=cancel_cb))
 
 
-def refreshed(listening: Listening, resolver: ListenResolver, plan: ListenPlan, *,
+def refreshed(listening: Listening, resolver: ListenResolver, plan: ListenPlan, key: TrackKey, *,
               cancel_event: threading.Event | None = None) -> Listening:
-    """Même extrait, répliques replacées d'après un nouveau plan (synchro de la cible réglée pendant la lecture)."""
-    reference, target = _studio_placements(resolver, plan, cancel_event.is_set if cancel_event is not None else None)
-    return replace(listening, reference=reference, target=target, refused=resolver.refusal(plan))
+    """Même extrait replacé d'après un nouveau plan (réglage pendant la lecture) : son entendu, pistes du studio,
+    refus. Une autre piste peut déplacer le son (origine d'une source à discontinuités) : :func:`sound_moved`."""
+    cancel_cb = cancel_event.is_set if cancel_event is not None else None
+    reference, target = _studio_placements(resolver, plan, cancel_cb)
+    return replace(listening, audio=resolver.place(plan, key, cancel_cb=cancel_cb), reference=reference, target=target,
+                   refused=resolver.refusal(plan, cancel_cb=cancel_cb))
+
+
+def sound_moved(before: Listening, after: Listening) -> bool:
+    """L'extrait rendu n'est plus celui de la sortie : son placé autrement, ou départ (place de la référence)."""
+    return after.audio != before.audio or (not before.absolute and after.reference != before.reference)
 
 
 def _moved(before: ListenPlan, after: ListenPlan, keys: Sequence[TrackKey | None]) -> bool:
@@ -184,11 +192,6 @@ def listening_moved(before: ListenPlan, after: ListenPlan, key: TrackKey) -> boo
     """Le plan ``after`` place-t-il autrement le son écouté, ou son départ (position de la référence) ?"""
     return ((before.config.sync_mode, before.absolute) != (after.config.sync_mode, after.absolute)
             or _moved(before, after, [key] if before.absolute else [key, before.reference]))
-
-
-def cues_moved(before: ListenPlan, after: ListenPlan) -> bool:
-    """Le plan ``after`` place-t-il autrement les répliques affichées pendant l'écoute ?"""
-    return _moved(before, after, [before.reference, before.target])
 
 
 def excerpt_command(ffmpeg: str, listening: Listening, output: Path | str) -> list[str]:
@@ -217,5 +220,5 @@ def render_excerpt(command: list[str], *, cancel_event: threading.Event | None =
         raise RemuxError(str(exc)) from exc
 
 
-__all__ = ["LISTEN_DURATIONS_S", "ListenTrack", "Listening", "cues_moved", "excerpt_command", "listen_tracks",
-           "listening_moved", "preferred_track", "prepare_listening", "refreshed", "render_excerpt"]
+__all__ = ["LISTEN_DURATIONS_S", "ListenTrack", "Listening", "excerpt_command", "listen_tracks", "listening_moved",
+           "preferred_track", "prepare_listening", "refreshed", "render_excerpt", "sound_moved"]

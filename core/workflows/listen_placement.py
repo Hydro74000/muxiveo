@@ -27,7 +27,7 @@ import json
 import math
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -47,6 +47,7 @@ from core.workflows.remux_mapping import MappedTrack, resolve_mapped_tracks, tra
 from core.workflows.remux_models import RemuxConfig, RemuxError, TrackEntry
 from core.workflows.remux_plan import MATROSKA_EXTENSIONS, select_mux_backend
 from core.workflows.remux_sync_rewrite import (
+    SyncRewriteIntent,
     SyncRewriteSettings,
     decide_sync_rewrite,
     plan_sync_rewrites,
@@ -178,6 +179,12 @@ class ListenResolver:
             self._cache[key] = compute()
         return self._cache[key]
 
+    def _native(self, config: RemuxConfig) -> bool:
+        """Assemblage natif retenu (contrôle des capacités : métadonnées des sources relues, d'où la mémoire)."""
+        key = ("backend", repr(asdict(replace(config, hybrid_sync=None))),  # tous les champs, même hors repr
+               *(self._stamp(Path(source.path)) for source in config.sources))
+        return self._cached(key, lambda: select_mux_backend(config).selected == "native")
+
     def _payload(self, path: Path, cancel_cb: Callable[[], bool] | None) -> Mapping[str, object]:
         return self._cached(("origin", *self._stamp(path)),
                             lambda: probe_origin_payload(path, self.ffprobe, cancel_cb=cancel_cb))
@@ -234,21 +241,21 @@ class ListenResolver:
 
     # ----- placement -----
 
-    def refusal(self, plan: ListenPlan) -> str:
+    def refusal(self, plan: ListenPlan, *, cancel_cb: Callable[[], bool] | None = None) -> str:
         """Motif pour lequel le lancement de la sortie prévue serait refusé (synchro de n'importe laquelle de ses
-        pistes) ; vide sinon. Sans sonde."""
+        pistes, codecs jugés comme l'exécution les lira) ; vide sinon. Réécritures décidées comme au lancement."""
         from core.workflows.remux_bluray_dovi import readable_projection
 
         try:
-            config = position_config(plan.config)
+            config = readable_projection(position_config(plan.config))
             if errors := track_order_errors(config, track_order_parts=track_order_parts):
                 return errors[0]
-            config = readable_projection(config)
+            native = self._native(config)
             if config.sync_mode == "physical":
-                preparation_commands(config, Path("."), self._ffmpeg, kept_offsets={},
-                                     native=select_mux_backend(config).selected == "native")
+                preparation_commands(config, Path("."), self._ffmpeg, kept_offsets={}, native=native)
             else:
-                plan_sync_rewrites(config, resolve_mapped_tracks(config), plan.settings)
+                for intent in plan_sync_rewrites(config, resolve_mapped_tracks(config), plan.settings)[1]:
+                    self._decision(intent, plan.settings, native, cancel_cb)
         except RemuxError as exc:
             return str(exc)
         return ""
@@ -265,7 +272,7 @@ class ListenResolver:
         path, stream = Path(mapped.source_path), int(mapped.stream_index)
         payload = self._payload(path, cancel_cb)
         audio, axis_ms = self._audio(path, stream, payload) if mapped.track.track_type == "audio" else (None, 0.0)
-        native = select_mux_backend(config).selected == "native"
+        native = self._native(config)
         try:
             rewritten, offset_ms, trimmed = (
                 self._physical(config, mapped_tracks, index, native) if config.sync_mode == "physical"
@@ -299,18 +306,34 @@ class ListenResolver:
         if not intents:
             return None, offset_ms, False
         intent = intents[0]
-        service = SyncRewriteService(ffmpeg_bin=self._ffmpeg, ffprobe_bin=self.ffprobe,
-                                     advanced_audio_enabled=settings.advanced_audio,
-                                     audio_bitrate_per_channel=dict(settings.audio_bitrates))
-        key = ("decision", *self._stamp(Path(mapped.source_path)), repr(intent), repr(settings), native)
-        decision = self._cached(key, lambda: decide_sync_rewrite(intent, service=service, native=native,
-                                                                 cancel_cb=cancel_cb))
+        decision = self._decision(intent, settings, native, cancel_cb)
         if decision is None:
             return None, offset_ms, False
         if getattr(decision, "strategy", "") == REWRITE_COPY_TRIM:
             # Playlist reconstituée en Matroska : l'assemblage natif y garde le décalage simple.
             return None, offset_ms, not (native and self._reconstituted(config, mapped))
         return intent.calibration or SyncCalibration.linear(offset_ms), 0, False
+
+    def _decision(self, intent: SyncRewriteIntent, settings: SyncRewriteSettings, native: bool,
+                  cancel_cb: Callable[[], bool] | None) -> Any:
+        """Décision de réécriture du lancement (sonde de la source), mémorisée ; ses refus."""
+        service = SyncRewriteService(ffmpeg_bin=self._ffmpeg, ffprobe_bin=self.ffprobe,
+                                     advanced_audio_enabled=settings.advanced_audio,
+                                     audio_bitrate_per_channel=dict(settings.audio_bitrates))
+        # Rang dans la liste des pistes sans effet sur la décision : même clé pour la piste seule et pour la sortie.
+        key = ("decision", *self._stamp(Path(intent.mapped_track.source_path)), repr(replace(intent, index=0)),
+               repr(settings), native)
+
+        def decide() -> Any:
+            try:
+                return decide_sync_rewrite(intent, service=service, native=native, cancel_cb=cancel_cb)
+            except RemuxError as exc:  # refus mémorisé comme une décision : sonde faite une fois
+                return exc
+
+        decision = self._cached(key, decide)
+        if isinstance(decision, RemuxError):
+            raise decision.with_traceback(None)
+        return decision
 
     def _apart(self, config: RemuxConfig, mapped_tracks: Sequence[MappedTrack], index: int,
                settings: SyncRewriteSettings, native: bool, cancel_cb: Callable[[], bool] | None) -> bool:

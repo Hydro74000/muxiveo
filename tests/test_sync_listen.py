@@ -17,7 +17,7 @@ from core.i18n import translate_text
 from core.runner import TaskCancelledError
 from core.subtitles.cues import SubtitleCue
 from core.workflows.cadence import manual_cadence_choices
-from core.workflows.listen_placement import ListenPlacement, ListenPlan
+from core.workflows.listen_placement import ListenPlacement, ListenPlan, ListenResolver
 from core.workflows.listen_session import (
     Listening,
     excerpt_command,
@@ -27,6 +27,7 @@ from core.workflows.listen_session import (
     prepare_listening,
 )
 from core.workflows.remux_models import RemuxConfig, RemuxError, SourceInput, TrackEntry
+from core.workflows.remux_sync_rewrite import SyncRewriteSettings
 from core.workflows.sync_audio_window import WindowTrack
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from core.workflows.sync_ownership import is_linear
@@ -131,7 +132,7 @@ class _Resolver:
         self.refused = refused
         self.asked: list[str] = []
 
-    def refusal(self, _plan: ListenPlan) -> str:
+    def refusal(self, _plan: ListenPlan, *, cancel_cb=None) -> str:
         return self.refused
 
     def place(self, _plan: ListenPlan, key: tuple[int, str], *, cancel_cb=None) -> ListenPlacement:
@@ -185,6 +186,37 @@ def test_only_the_sound_or_its_start_interrupts() -> None:
     assert listening_moved(plan, replace(plan, config=replace(plan.config, sync_mode="physical")), (1, "s1-0"))
 
 
+def test_refusal_judges_the_codecs_as_the_launch_reads_them(monkeypatch) -> None:
+    """LPCM d'une playlist P7 lu en FLAC (D8) : coupures acceptées en physique, comme au lancement."""
+    pcm = TrackEntry(1, "audio", "PCM", "", "fra", "", entry_id="s0-1", file_id="src0", orig_codec="pcm_bluray")
+    config = RemuxConfig(sources=[SourceInput(Path("/films/disque.m2ts"), 0, [pcm])], output=Path("/films/sortie.mkv"),
+                         track_order=[(0, 1, "s0-1")], sync_mode="physical", mux_backend="ffmpeg",
+                         sync_calibrations={"0": _CUT.to_dict()})
+    resolver = ListenResolver("ffmpeg", "ffprobe")
+    assert "incompatible" in resolver.refusal(ListenPlan(config))  # lu tel quel : refusé
+    monkeypatch.setattr("core.workflows.remux_bluray_dovi.readable_projection", lambda c: replace(c, sources=[
+        replace(source, tracks=[replace(track, codec="FLAC", orig_codec="flac") for track in source.tracks])
+        for source in c.sources]))
+    assert resolver.refusal(ListenPlan(config)) == ""
+
+
+def test_refusal_found_by_the_probe_of_a_track_not_heard(monkeypatch) -> None:
+    """Refus que seule la sonde du lancement trouve (titre JOC d'origine) : annoncé, et sonde faite une fois."""
+    asked: list[str] = []
+
+    def decide(intent, **_kwargs):
+        asked.append(intent.mapped_track.track.entry_id)
+        if intent.mapped_track.track.entry_id == "s1-0":
+            raise RemuxError("audio objet : calibration refusée")
+
+    monkeypatch.setattr("core.workflows.listen_placement.decide_sync_rewrite", decide)
+    moved = _moved(_plan(), (1, "s1-0"), _CUT)
+    plan = replace(moved, config=replace(moved.config, mux_backend="ffmpeg"), settings=SyncRewriteSettings(enabled=True))
+    resolver = ListenResolver("ffmpeg", "ffprobe")
+    assert resolver.refusal(plan) == "audio objet : calibration refusée"
+    assert resolver.refusal(plan) == "audio objet : calibration refusée" and asked == ["s1-0"]
+
+
 def test_excerpt_command_is_the_windowed_render() -> None:
     track = WindowTrack(Path("/films/donneur.mkv"), 0, 48_000, 0.0)
     heard = Listening(ListenPlacement(_SILENCE, audio=track), 600_000, 30_000)
@@ -231,6 +263,7 @@ class _Session:
         self.cancelled = 0
         self.error = ""
         self.refused = ""
+        self.audio: ListenPlacement | None = None
         self.placements: dict[str, ListenPlacement] = {}
 
     def prepare(self, _resolver, plan, key, view_ms, duration_ms, *, cancel_event):
@@ -240,9 +273,10 @@ class _Session:
                          self.placements.get("reference", ListenPlacement(plan.position(plan.reference))),
                          ListenPlacement(plan.position(plan.target)))
 
-    def refresh(self, listening, _resolver, plan, *, cancel_event):
+    def refresh(self, listening, _resolver, plan, _key, *, cancel_event):
         self.refreshed += 1
-        return replace(listening, target=ListenPlacement(plan.position(plan.target)), refused=self.refused)
+        return replace(listening, audio=self.audio or listening.audio, target=ListenPlacement(plan.position(plan.target)),
+                       refused=self.refused)
 
     def render(self, command, *, cancel_event):
         self.rendered.append(command)
@@ -376,6 +410,18 @@ def test_moving_the_sound_stops_moving_the_target_only_moves_its_cues(qt_app, se
     panel.listen.plan_changed()
     _wait(qt_app, lambda: not panel.listen.active)
     assert not panel.playing
+
+
+def test_a_sound_moved_by_another_track_stops_the_listening(qt_app, session, bench) -> None:
+    """Piste voisine d'une source TS réglée : le son entendu change de place sans que sa propre synchro change."""
+    panel = bench()
+    panel.listen.start()
+    _wait(qt_app, lambda: panel.playing)
+    session.audio = ListenPlacement(SyncCalibration.linear(500))
+    panel.plan = _moved(_plan(), (1, "s1-0"), 200)  # ni la piste entendue, ni la référence
+    panel.listen.plan_changed()
+    _wait(qt_app, lambda: not panel.listen.active)
+    assert not panel.playing and session.refreshed == 1
 
 
 def test_a_target_moved_during_the_preparation_is_shown_at_its_new_place(qt_app, session, bench) -> None:

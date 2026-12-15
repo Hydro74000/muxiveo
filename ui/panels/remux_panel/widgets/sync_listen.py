@@ -24,7 +24,6 @@ from core.workflows.listen_placement import ListenPlan, ListenResolver, TrackKey
 from core.workflows.listen_session import (
     LISTEN_DURATIONS_S,
     Listening,
-    cues_moved,
     excerpt_command,
     listen_tracks,
     listening_moved,
@@ -32,6 +31,7 @@ from core.workflows.listen_session import (
     prepare_listening,
     refreshed,
     render_excerpt,
+    sound_moved,
 )
 from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
 from ui.media_player import ExcerptPlayer
@@ -161,9 +161,9 @@ class SyncListen(QWidget):
         if plan is None or not plan.has(run.key) or listening_moved(run.plan, plan, run.key):
             self.stop()
             return
-        if cues_moved(run.plan, plan):
+        if plan != run.plan:  # autre piste réglée : répliques, refus, voire son (source TS) replacés à l'écart
             run.plan = plan
-            self._submit(run, lambda: self._replace_cues(run, plan))
+            self._submit(run, lambda: self._replace(run, plan))
 
     def _fill_tracks(self, plan: ListenPlan | None) -> None:
         tracks = listen_tracks(plan) if plan is not None else []
@@ -266,9 +266,9 @@ class SyncListen(QWidget):
         self._excerpts.move_to_end(key)
         self._rendered.emit(run, listening, str(path))
 
-    def _replace_cues(self, run: _Run, plan: ListenPlan) -> None:
+    def _replace(self, run: _Run, plan: ListenPlan) -> None:
         if run.prepared is not None:
-            run.prepared = refreshed(run.prepared, self._resolver, plan, cancel_event=run.cancel)
+            run.prepared = refreshed(run.prepared, self._resolver, plan, run.key, cancel_event=run.cancel)
             self._replaced.emit(run, run.prepared)
 
     # ── Retours dans le fil de l'interface ─────────────────────────────────────────────────────────────────────
@@ -285,6 +285,9 @@ class SyncListen(QWidget):
         self._on_position(0.0)
 
     def _on_replaced(self, run: _Run, listening: Listening) -> None:
+        if run is self._run and run.listening is not None and sound_moved(run.listening, listening):
+            self.stop()  # l'extrait rendu n'est plus celui de la sortie
+            return
         if run is self._run:
             run.listening = listening
             self._place_cues(listening)

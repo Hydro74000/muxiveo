@@ -14,7 +14,7 @@ from core.matroska.reader import MatroskaReader
 from core.subtitles.cues import read_subtitle_cues
 from core.workflows.cadence import detect_cadence_from_metadata
 from core.workflows.listen_placement import ListenPlacement, ListenPlan, ListenResolver
-from core.workflows.listen_session import excerpt_command, prepare_listening, render_excerpt
+from core.workflows.listen_session import excerpt_command, prepare_listening, refreshed, render_excerpt, sound_moved
 from core.workflows.remux import RemuxWorkflow
 from core.workflows.remux_models import (
     RemuxConfig,
@@ -326,8 +326,20 @@ def test_ts_sibling_keeps_its_place_when_the_other_track_is_read_apart(tmp_path:
             tracks[first] = replace(tracks[first], time_shift_ms=200 if mode == "physical" else -400)
         sources.append(SourceInput(path, index, tracks))
         order += [(index, track.mkv_tid, track.entry_id) for track in tracks if not index or track.track_type != "video"]
-    _check(RemuxConfig(sources=sources, output=tmp_path / "sortie.mkv", track_order=order, keep_chapters=False,
-                       mux_backend=backend, work_dir=tmp_path / "work", sync_mode=mode))
+    config = RemuxConfig(sources=sources, output=tmp_path / "sortie.mkv", track_order=order, keep_chapters=False,
+                         mux_backend=backend, work_dir=tmp_path / "work", sync_mode=mode)
+    placed = _check(config)
+    if mode == "physical":
+        # Première réglée pendant l'écoute de la seconde : le son de la seconde change de place, l'écoute s'arrête.
+        settings = _workflow().sync_rewrite_settings()
+        donor = sources[1]
+        second = [(1, track.entry_id) for track in donor.tracks if track.track_type == "audio"][1]
+        before = ListenPlan(replace(config, sources=[sources[0], replace(donor, tracks=[
+            replace(track, time_shift_ms=0) for track in donor.tracks])]), settings)
+        resolver = ListenResolver("ffmpeg", "ffprobe")
+        heard = prepare_listening(resolver, before, second, 500, 3_000)
+        after = refreshed(heard, resolver, ListenPlan(config, settings), second)
+        assert sound_moved(heard, after) and after.audio == placed[(1, "audio")]
 
 
 @_BACKENDS
