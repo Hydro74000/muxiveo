@@ -1,11 +1,14 @@
 """Pistes image de tout conteneur : ``.sup`` et Matroska natifs, producteur FFmpeg sinon, magasin du processus."""
 from __future__ import annotations
 
+import gc
 import io
 import itertools
+import os
 import random
 import struct
 import threading
+import weakref
 from dataclasses import replace
 from pathlib import Path
 
@@ -306,12 +309,11 @@ def test_object_rle_assembled_beside_its_segments_is_counted() -> None:
     kept: list[int] = []
     track = track_from_segments(segments, on_kept=kept.append)
     rle = _rle_bytes(segments)
-    assert len(track.states) == 12 and rle > 100_000 and sum(kept) >= rle + 128 * len(segments)
+    size = sum(len(segment) + 128 for _t, _d, segment in segments)
+    assert len(track.states) == 12 and rle > 100_000 and sum(kept) >= rle + size
     # Plafond entre les segments seuls et segments + objets : refus pendant la lecture, rien de gardé.
-    size = sum(len(segment) for _t, _d, segment in segments)
 
     def read(load):
-        load.grow(size)
         return track_from_segments(segments, on_kept=load.grow)
 
     store = SubtitleTrackStore(size + rle // 2)
@@ -329,12 +331,13 @@ def test_states_are_counted_while_they_are_built_and_cancellation_is_checked() -
     def counted(size: int) -> None:
         nonlocal total
         total += size
-        if total > 120_000:
+        if total > threshold:
             raise StoreRefused("plafond atteint pendant la lecture")
 
     track_from_segments(segments, check=lambda: checks.append(1))
     complete = len(checks)
     checks.clear()
+    threshold = sum(len(segment) + 128 for _t, _d, segment in segments) + 30_000  # segments, puis états
     with pytest.raises(StoreRefused):
         track_from_segments(segments, on_kept=counted, check=lambda: checks.append(1))
     assert len(segments) < len(checks) < complete  # arrêt pendant la construction des états, pas après coup
@@ -442,7 +445,8 @@ def test_objects_replaced_before_being_shown_are_given_back() -> None:
     track = track_from_segments(segments, on_kept=kept.append)
     one = len(rle([list(row) for row in big[-1]]))
     assert len(track.states) == 2 and _rle_bytes(segments) > 9 * one
-    assert one < sum(kept) < one + 20_000  # seul le dernier objet, affiché, reste débité
+    stored = sum(len(segment) + 128 for display_set in track.display_sets for segment in display_set.segments)
+    assert one < sum(kept) - stored < one + 20_000  # seul le dernier objet, affiché, reste débité en plus des segments
     assert min(itertools.accumulate(kept)) >= 0
 
 
@@ -476,10 +480,10 @@ def _scenario() -> tuple[list, int]:
 
 def _expected_pgs(track) -> int:
     """Débit attendu d'une piste lue par ``track_from_segments`` (forfaits du lecteur, calcul indépendant)."""
-    segments = sum(len(display_set.segments) for display_set in track.display_sets)
+    segments = sum(len(segment) + 128 for display_set in track.display_sets for segment in display_set.segments)
     objects = {id(found): found for state in track.states for found in state.objects if found is not None}
     palettes = {id(state.palette): state.palette for state in track.states if state.palette is not None}
-    return (128 * segments + sum(len(found.rle) + 128 for found in objects.values())
+    return (segments + sum(len(found.rle) + 128 for found in objects.values())
             + sum(len(palette) + 128 for palette in palettes.values())
             + sum(512 + 256 * len(state.placements) + 40 * (len(state.display_sets) + len(state.dependencies))
                   for state in track.states))
@@ -513,7 +517,7 @@ def test_every_refused_debit_leaves_nothing_counted() -> None:
                 assert balance[0] >= 0, "débit rendu deux fois"
                 load.grow(size)
 
-            return track_from_segments(segments, on_kept=debit)
+            return track_from_segments(segments, on_kept=debit, budget=load.budget)
 
         with pytest.raises(StoreRefused, match="injecté"):
             store.get(TrackRequest(("refus", refused), read))
@@ -541,3 +545,73 @@ def test_warnings_of_a_reading_are_bounded() -> None:
     payload = spu([(0, STA + COLORS + OPAQUE + invalid), (90, STP)])
     track = vobsub_from_blocks([(S, None, payload)] * 3, PRIVATE)
     assert 1 < len(track.warnings) <= 201 and "non détaillé" in track.warnings[-1]
+
+
+def test_a_merged_snapshot_lets_its_object_go_before_the_next_set(monkeypatch) -> None:
+    refs: dict[int, weakref.ref] = {}
+    alive: list[object] = []
+    real = pgs_mod._snapshot
+
+    def spy(epoch, pixels, warnings, index):
+        if index == 2:  # jeu de purge appliqué : l'objet B du jeu fusionné ne doit plus vivre
+            gc.collect()
+            alive.append(refs[1]())
+        snapshot = real(epoch, pixels, warnings, index)
+        if snapshot.objects and snapshot.objects[0] is not None:
+            refs[index] = weakref.ref(snapshot.objects[0])
+        return snapshot
+
+    monkeypatch.setattr(pgs_mod, "_snapshot", spy)
+    same = [pcs([(0, 0, False, 100, 900)], state=0), *ods(0, GLYPH, version=1), end()]  # objet B, même image
+    track = track_from_segments(stamped((1.0, show()), (2.0, same), (3.0, show(GLYPH[::-1]))), on_kept=lambda _s: None)
+    assert track.states[0].display_sets == (0, 1) and alive == [None]
+
+
+def test_vobsub_merged_pieces_are_never_debited() -> None:
+    kept: list[int] = []
+    vobsub_from_blocks([(S * rank, None, shown(None)) for rank in range(1, 6)], PRIVATE, on_kept=kept.append)
+    assert max(itertools.accumulate(kept)) == sum(kept)  # aucun forfait débité puis rendu
+
+
+def test_rejected_segments_are_never_debited() -> None:
+    unknown = [bytes([0x99, 0, 0])] * 5000
+    segments = stamped((1.0, [*unknown, *show()]), (3.0, clear()))
+    stored = sum(len(segment) + 128 for _t, _d, segment in segments if segment[0] != 0x99)
+    store = SubtitleTrackStore(stored + 100_000)  # 5 000 forfaits de segments écartés n'y tiendraient pas
+    track = store.get(TrackRequest("inconnus", lambda load: track_from_segments(segments, on_kept=load.grow)))
+    assert len(track.states) == 1
+
+
+def _blocks_of(segments, size: int) -> list[tuple[int, None, bytes]]:
+    """Segments concaténés et recoupés en blocs de ``size`` octets (segments à cheval), fin tronquée."""
+    data = b"".join(segment for _t, _d, segment in segments) + b"\x16\x00\x20\x00"
+    return [(S, None, data[offset:offset + size]) for offset in range(0, len(data), size)]
+
+
+def test_block_and_sup_readings_debit_exactly_the_kept_segments(tmp_path, probe) -> None:
+    segments, _replaced = _scenario()
+    kept: list[int] = []
+    track = pgs_mod.track_from_blocks(_blocks_of(segments, 37), on_kept=kept.append)
+    assert len(track.states) == 4 and any("tronqué" in warning for warning in track.warnings)
+    assert sum(kept) == _expected_pgs(track) and min(itertools.accumulate(kept)) >= 0
+    path = tmp_path / "film.sup"
+    path.write_bytes(b"".join(b"PG" + round(t * 90_000).to_bytes(4, "big") + bytes(4) + segment
+                              for t, _d, segment in ((t / 1e9, d, seg) for t, d, seg in segments)))
+    kept.clear()
+    track = read_pgs(path, on_kept=kept.append)
+    assert sum(kept) == _expected_pgs(track) and min(itertools.accumulate(kept)) >= 0
+
+
+def test_a_sup_file_that_changes_while_read_is_refused(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "film.sup"
+    path.write_bytes(sup(*SETS))
+
+    class _Growing(type(Path())):  # type: ignore[misc]
+        def stat(self, *args, **kwargs):
+            real = super().stat(*args, **kwargs)
+            return os.stat_result((real.st_mode, real.st_ino, real.st_dev, real.st_nlink, real.st_uid, real.st_gid,
+                                   real.st_size - 10, int(real.st_atime), int(real.st_mtime), int(real.st_ctime)))
+
+    monkeypatch.setattr(pgs_mod, "Path", _Growing)
+    with pytest.raises(PgsReadError, match="modifié"):
+        read_pgs(path, on_kept=lambda _size: None)

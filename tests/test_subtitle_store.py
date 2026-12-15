@@ -503,3 +503,30 @@ def test_an_admission_made_impossible_by_pinned_tracks_is_refused_at_once() -> N
     release.set()
     blocker.join(5)
     assert store.cached()["x"] == (80, 1)
+
+
+def test_a_temporary_debit_of_a_joined_reading_makes_the_admission_wait() -> None:
+    store = SubtitleTrackStore(100)
+    store.get(TrackRequest("x", _reader(20), 20), pin=True)
+    started, release = threading.Event(), threading.Event()
+
+    def reading(load: TrackLoad) -> int:
+        load.grow(57)  # 45 gardés + 12 temporaires (copie de conversion)
+        started.set()
+        release.wait(5)
+        load.grow(-12)
+        return 45
+
+    results: list[object] = []
+    first = threading.Thread(target=lambda: results.append(store.get(TrackRequest("a", reading, 45))))
+    first.start()
+    assert started.wait(5)
+    pair = threading.Thread(target=lambda: results.append(store.get_pair(
+        TrackRequest("a", reading, 45), TrackRequest("b", _reader(25), 25))))
+    pair.start()
+    time.sleep(0.3)
+    assert pair.is_alive()  # ni refus immédiat (estimation : 20 + 45 + 25), ni service : attente
+    release.set()
+    for thread in (first, pair):
+        thread.join(5)
+    assert sorted(map(str, results)) == ["(45, 25)", "45"] and store.used == 90

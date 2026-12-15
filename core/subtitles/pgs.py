@@ -217,8 +217,11 @@ class _SegmentStream:
             self.pending.clear()
 
 
-def _group(segments: Iterable[tuple[int, int | None, bytes]], warnings: list[str]) -> list[PgsDisplaySet]:
-    """Segments datés → jeux d'affichage (PCS … END) ; segments orphelins ou inconnus écartés avec avertissement."""
+def _group(segments: Iterable[tuple[int, int | None, bytes]], warnings: list[str],
+           on_kept: Callable[[int], None] | None = None) -> list[PgsDisplaySet]:
+    """Segments datés → jeux d'affichage (PCS … END) ; segments orphelins ou inconnus écartés avec avertissement ;
+    ``on_kept`` : octets de chaque segment gardé, débités quand il l'est."""
+    kept = on_kept or _ignore
     sets: list[PgsDisplaySet] = []
     current: list[bytes] | None = None
     stamp: tuple[int, int | None] = (0, None)
@@ -239,10 +242,12 @@ def _group(segments: Iterable[tuple[int, int | None, bytes]], warnings: list[str
             if current is not None:
                 warnings.append("PGS : jeu d'affichage sans END, clos par le PCS suivant.")
                 close(False)
+            kept(len(segment) + _KEPT_OVERHEAD)
             current, stamp = [segment], (time_ns, duration_ns)
         elif current is None:
             orphans += 1
         else:
+            kept(len(segment) + _KEPT_OVERHEAD)
             current.append(segment)
             if kind == END:
                 close(True)
@@ -825,7 +830,9 @@ def _screen_states_of(display_sets: Iterable[PgsDisplaySet], warnings: list[str]
                                  current.dependencies))
             current = None
 
+    snapshot: _Snapshot | None = None
     for display_set in sorted(display_sets, key=lambda item: (item.time_ns, item.index)):
+        snapshot = None  # instantané précédent lâché : ses objets peuvent être rendus par le jeu suivant
         if check is not None:
             check()
         time_ns = display_set.time_ns
@@ -865,50 +872,35 @@ def track_from_segments(segments: Iterable[tuple[int, int | None, bytes]], warni
     """Piste PGS depuis des segments datés (instant ns, durée ns, segment) ; ``on_kept`` / ``check`` : voir
     :func:`screen_states` (annulation vérifiée aussi à chaque segment)."""
     warnings = warnings if warnings is not None else BoundedWarnings()
-    seen = 0
 
     def watched() -> Iterator[tuple[int, int | None, bytes]]:
-        nonlocal seen
         for item in segments:
             if check is not None:
                 check()
-            if on_kept is not None:
-                on_kept(_KEPT_OVERHEAD)
-            seen += 1
             yield item
 
-    sets = _group(watched(), warnings)
-    if on_kept is not None:  # segments écartés (inconnus, hors jeu) : forfaits rendus
-        dropped = seen - sum(len(display_set.segments) for display_set in sets)
-        if dropped > 0:
-            on_kept(-_KEPT_OVERHEAD * dropped)
+    sets = _group(watched(), warnings, on_kept)
     states = screen_states(sets, warnings, budget=budget, on_kept=on_kept, check=check)
     return PgsTrack(tuple(sets), tuple(states), warnings_tuple(warnings))
-
-
-def _segment_bytes(sets: Iterable[PgsDisplaySet]) -> int:
-    return sum(len(segment) for display_set in sets for segment in display_set.segments)
 
 
 def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], *,
                       budget: DecodeBudget | None = None, on_kept: Callable[[int], None] | None = None,
                       check: Callable[[], None] | None = None) -> PgsTrack:
-    """Piste PGS depuis des blocs Matroska décodés (instant ns, ``BlockDuration`` ns, charge) ; ``on_kept`` : les
-    charges ont été débitées par le lecteur, ce qui n'en reste pas dans les segments gardés est rendu."""
+    """Piste PGS depuis des blocs Matroska décodés (instant ns, ``BlockDuration`` ns, charge) ; ``on_kept`` : chaque
+    charge débitée le temps de son découpage, segments gardés débités par :func:`_group`."""
     stream = _SegmentStream()
-    total = 0
+    kept = on_kept or _ignore
 
     def segments() -> Iterator[tuple[int, int | None, bytes]]:
-        nonlocal total
         for time_ns, duration_ns, payload in blocks:
-            total += len(payload)
+            kept(len(payload))
             yield from stream.feed(time_ns, duration_ns, payload)
+            kept(-len(payload))
         stream.close()
 
     warnings: list[str] = BoundedWarnings()
     track = track_from_segments(segments(), warnings, budget=budget, on_kept=on_kept, check=check)
-    if on_kept is not None and total > _segment_bytes(track.display_sets):
-        on_kept(_segment_bytes(track.display_sets) - total)
     return PgsTrack(track.display_sets, track.states, (*stream.warnings, *track.warnings))
 
 
@@ -944,18 +936,23 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
             size = path.stat().st_size
         except OSError as exc:
             raise PgsReadError(f"Lecture de {path.name} impossible ({exc}).") from exc
+        # Fichier entier lu le temps du découpage : débité (lecture du magasin) ou réservé sur le budget fourni ; les
+        # segments gardés sont débités par :func:`_group`.
         if on_kept is not None:
-            on_kept(size)  # segments gardés, comptés avant la lecture
-        # Fichier entier lu le temps du découpage : réservé sur le budget fourni.
-        with budget.reserve(size) if budget is not None else nullcontext():
-            try:
-                data = path.read_bytes()
-            except OSError as exc:
-                raise PgsReadError(f"Lecture de {path.name} impossible ({exc}).") from exc
-            track = track_from_segments(sup_segments(data), budget=budget, on_kept=on_kept, check=check)
-        if on_kept is not None and size > _segment_bytes(track.display_sets):  # en-têtes « PG », segments écartés
-            on_kept(_segment_bytes(track.display_sets) - size)
-        return track
+            on_kept(size)
+        try:
+            with budget.reserve(size) if budget is not None and on_kept is None else nullcontext():
+                try:
+                    with path.open("rb") as handle:
+                        data = handle.read(size + 1)
+                except OSError as exc:
+                    raise PgsReadError(f"Lecture de {path.name} impossible ({exc}).") from exc
+                if len(data) != size:
+                    raise PgsReadError(f"{path.name} modifié pendant la lecture.")
+                return track_from_segments(sup_segments(data), budget=budget, on_kept=on_kept, check=check)
+        finally:
+            if on_kept is not None:
+                on_kept(-size)
     from core.matroska.reader import MatroskaReader
 
     try:
@@ -993,9 +990,7 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
                 payload = bytes(encodings.decode_frame(block.payload))
             except ContentEncodingError as exc:
                 raise PgsReadError(f"Sous-titres PGS : bloc illisible ({exc}).") from exc
-            if on_kept is not None:
-                on_kept(len(payload))  # forfait compté par segment gardé
-            yield time_ns, duration_ns, payload
+            yield time_ns, duration_ns, payload  # débitée par track_from_blocks le temps du découpage
 
     try:
         return track_from_blocks(blocks(), budget=budget, on_kept=on_kept, check=on_cluster)

@@ -44,6 +44,11 @@ class TrackLoad:
     def held(self) -> int:
         return self._reserved + self._extra
 
+    @property
+    def reserved(self) -> int:
+        """Estimation réservée avant la lecture (débits temporaires exclus)."""
+        return self._reserved
+
     def grow(self, size: int) -> None:
         """Compte ``size`` octets gardés (négatif : rendus) ; au-delà de la réservation, débités sur le plafond ou
         refus ; rendus : le débit au-delà de la réservation revient au plafond."""
@@ -238,7 +243,7 @@ class SubtitleTrackStore:
                     elif pending is not None:
                         pending.requesters += 1
                         joined[request.key] = pending
-                        present += pending.load.held if pending.load is not None else 0
+                        present += pending.load.reserved if pending.load is not None else 0
                     else:
                         missing.append(request)
                 need = sum(min(request.estimate, self.limit) for request in missing)
@@ -263,8 +268,9 @@ class SubtitleTrackStore:
                         raise
                     return joined
                 self._undo(joined, notify=False)  # retenues provisoires rendues : rien de neuf pour les autres
-                # Place que d'autres peuvent rendre : lectures en cours ou abandonnées, comptes, pistes retenues.
-                waiting = (any(key not in joined for key in self._loads) or self._accounts > 0 or self._orphans > 0
+                # Place qui peut revenir : lectures en cours (débits temporaires compris, même rejointes) ou abandonnées,
+                # comptes, pistes retenues par d'autres appels.
+                waiting = (bool(self._loads) or self._accounts > 0 or self._orphans > 0
                            or any(entry.holds for entry in self._entries.values()))
                 if not waiting:
                     raise StoreRefused(f"Sous-titres : mémoire occupée par les pistes affichées ({_mib(self.used)} "

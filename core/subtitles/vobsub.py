@@ -677,7 +677,7 @@ def _screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warnin
     colors: _Quad = (0, 0, 0, 0)
     contrast: _Quad = (0, 0, 0, 0)
     color_source = contrast_source = -1
-    pieces: list[VobSubScreenState] = []
+    merger = _Merger(warnings, on_kept)
     reported: set[int] = set()
     for rank, packet in enumerate(ordered):
         if check is not None:
@@ -765,35 +765,48 @@ def _screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warnin
             else:  # image incomplète ou non vérifiée : paquet, zone, adresses et réglages
                 digest = hashlib.blake2b(b"!" + _words(*state.plane, *state.area, *state.offsets)
                                          + status.encode() + value + content + _settings(state), digest_size=16)
-            if on_kept is not None:
-                on_kept(_STATE_BYTES)
-            pieces.append(replace(state, complete=complete, key=digest.hexdigest(), ink_rows=ink if complete else None))
+            merger.add(replace(state, complete=complete, key=digest.hexdigest(), ink_rows=ink if complete else None))
     if pixels.refused:
         warnings.append(f"VobSub : {pixels.refused} image(s) montrée(s) sans décodage (budget refusé) : visibilité "
                         "non vérifiée, états marqués incomplets.")
-    merged = _merge(pieces, warnings)
-    if on_kept is not None:  # forfaits des morceaux réunis rendus, références des états gardés débitées
-        on_kept(_REF_BYTES * sum(len(state.packets) for state in merged) - _STATE_BYTES * (len(pieces) - len(merged)))
-    return merged
+    return merger.finish()
 
 
-def _merge(pieces: list[VobSubScreenState], warnings: list[str]) -> list[VobSubScreenState]:
-    """États contigus complets de même clé réunis (même image) ; un état incomplet n'est jamais réuni, toujours gardé
-    et signalé."""
-    states: list[VobSubScreenState] = []
-    packets: list[set[int]] = []
-    for piece in pieces:
-        last = states[-1] if states else None
+class _Merger:
+    """États contigus complets de même clé réunis au fil de leur production (même image) ; un état incomplet n'est
+    jamais réuni, toujours gardé et signalé. Débit : un forfait par état gardé, une référence par paquet."""
+
+    def __init__(self, warnings: list[str], on_kept: Callable[[int], None] | None) -> None:
+        self._warnings = warnings
+        self._kept = on_kept or (lambda _size: None)
+        self._states: list[VobSubScreenState] = []
+        self._open: VobSubScreenState | None = None
+        self._packets: set[int] = set()
+
+    def add(self, piece: VobSubScreenState) -> None:
+        last = self._open
         if (last is not None and last.end_ns == piece.start_ns and last.complete and piece.complete
                 and last.key == piece.key):
-            states[-1] = replace(last, end_ns=piece.end_ns)
-            packets[-1].update(piece.packets)
-            continue
+            added = set(piece.packets) - self._packets
+            self._kept(_REF_BYTES * len(added))
+            self._open = replace(last, end_ns=piece.end_ns)
+            self._packets |= added
+            return
+        self._close()
         if not piece.complete:
-            warnings.append(INCOMPLETE_STATE_WARNING.format(time=f"{piece.start_ns / 1e9:.3f} s"))
-        states.append(piece)
-        packets.append(set(piece.packets))
-    return [replace(state, packets=tuple(sorted(used))) for state, used in zip(states, packets)]
+            self._warnings.append(INCOMPLETE_STATE_WARNING.format(time=f"{piece.start_ns / 1e9:.3f} s"))
+        packets = set(piece.packets)
+        self._kept(_STATE_BYTES + _REF_BYTES * len(packets))
+        self._open, self._packets = piece, packets
+
+    def _close(self) -> None:
+        if self._open is not None:
+            self._states.append(replace(self._open, packets=tuple(sorted(self._packets))))
+            self._open = None
+
+    def finish(self) -> list[VobSubScreenState]:
+        self._close()
+        return self._states
 
 
 # ── Lecture ─────────────────────────────────────────────────────────────────────────────────────────────────────
