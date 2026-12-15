@@ -36,6 +36,7 @@
     "settings",
     "plugins",
     "operations",
+    "subtitle-sync",
     "hdr-overview",
     "hdr-luminance",
     "hdr-dovi",
@@ -204,6 +205,11 @@
     },
     {
       "locale": "fr",
+      "file": "Muxiveo-fr-subtitle-sync.png",
+      "sha256": "97b71dc091d6937a709734995a0d358e20c6c9f6a8848fbccec182d90707e2fa"
+    },
+    {
+      "locale": "fr",
       "file": "Muxiveo-fr-video-budget.png",
       "sha256": "f21f92a2bd15e6a4dd47681ce5bd699b3b0186c3f019ad7f22f6a058976ce1e7"
     },
@@ -351,6 +357,11 @@
       "locale": "en",
       "file": "Muxiveo-en-settings.png",
       "sha256": "ce07d1846c0242a38e41180c63177a4e922d34d92a033d88a5c1affe82dcb46c"
+    },
+    {
+      "locale": "en",
+      "file": "Muxiveo-en-subtitle-sync.png",
+      "sha256": "4a4d0681f78c82f7d0e1516efd527cb4426e9096f2f6f25ef590c2fe5982384d"
     },
     {
       "locale": "en",

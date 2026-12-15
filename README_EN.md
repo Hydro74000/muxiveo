@@ -116,13 +116,18 @@ When recompression, codec conversion, or size reduction is needed, the Encoding 
 * **FFT Acoustic Cross-Correlation**: Muxiveo analyzes the real audio content of both sources to calculate the exact time offset down to the millisecond, independent of container headers. References in any audio layout (stereo ↔ multichannel) are supported by automatically pairing matching languages.
 * **Sync to Confirm & Imperceptible Drift**: When continuous analysis hits non-matching segments (differently dubbed scenes, silence gaps), an interactive dialog lets you inspect the zones in Sync Studio or confirm the proposed sync without blockage.
 * **Chained References & Track-Specific Sync**: Cascade-synchronize multiple sources (adjusting a reference automatically updates dependent sources, including pitch). Subtitles can also receive their own cuts or cadence without altering audio. A track can also be realigned on its own against another track of the same file, even with a single file loaded.
+* **Subtitles Matched Cue by Cue**: Two text subtitles (SRT, ASS, WebVTT) are compared cue by cue (text, layout, duration), even across languages. Cadence differences (PAL ↔ cinema) are found without video metadata, cuts and local offsets are located, and a cut that no free interval can place is flagged for review. The same measurement is used in Sync Studio, from the Container context menu, in Hybrid Studio and on the command line (`sync-scan`, `--auto-sync-all`); the former correlation remains the fallback. A measurement made on a subtitle only moves the donor's subtitles, and image subtitles (PGS, VobSub) keep their place until they can be retimed.
+* **Sync Studio Subtitle Mode**: Reference and target cues on a timeline linked by their gaps, a matches table (start and end gaps, score, filters, "Next gap"), and a side-by-side text comparison (differences highlighted). "Subtitle sync" measures and applies, a double-click aligns a segment on a cue, and a doubtful pair can be ignored.
 * **Multiple Donors & Assembly Template**: Combine multiple donor files per episode (multilingual audio, various subtitles) and customize languages and titles on a reference episode template applied to the entire season.
-* **Superimposed Waveform Viewer**: Dual-color zoomable waveforms (reference audio in green, donor audio in blue), transient timeline navigation, and instant preview playback to verify sync by ear.
+* **Superimposed Waveform Viewer**: Dual-color zoomable waveforms (reference audio in green, donor audio in blue), and transient timeline navigation.
+* **Listening to the Planned Output**: The chosen audio track is rendered exactly as it will be in the output file (offset, cuts, cadence, mux route), for 15, 30 or 60 s, with the reference and target cues shown during playback. A sync that would be refused at launch is reported, and the excerpt is then an indicative preview.
 * **Frame Rate Cadence Compensation**: Automatically detects and adjusts speed differences (e.g., PAL 25 fps ↔ Cinema 23.976 fps). Automatic mode analyzes pitch to choose between `asetrate` and `atempo`.
 * **Cut Detection & Multi-Segment Calibration**: Automatically identifies commercial breaks or TV broadcast edits, slicing the timeline into independent segments calibrated individually.
 * **Zero Delay Physical Synchronization**: Physically shifts the audio stream (inserting clean silence or precise trimming) and realigns text subtitles (SRT, ASS, VTT). This eliminates playback drift and desync on TVs and soundbars that ignore container delay tags.
 * **Batch Hybridization**: Automatically match and calibrate full seasons of TV shows using filename pattern recognition (`S01E01`), with optimized parallel preparation, calibration, and batch execution.
 * **Reusable Recipes**: Export a season's track selection and settings, then import them for the next season or for the command line.
+
+![Sync Studio: subtitle mode, matches and cue comparison](docs/assets/img/Muxiveo-fr-subtitle-sync.png)
 
 > 📖 See the [Hybridization and Synchronization Guide](https://github.com/Hydro74000/Muxiveo/wiki/Hybridation) and [Audio Quality Troubleshooting](https://github.com/Hydro74000/Muxiveo/wiki/Synchronisation-qualite).
 
@@ -233,6 +238,7 @@ muxiveo --cli inspect master.mkv --hdr measure --hdr-fel
 muxiveo --cli encode -i film.mkv -o film.x265.mkv --video-codec libx265 --crf 18
 muxiveo --cli extract -i film.mkv --track v:0 --layer rpu -o film.rpu.bin
 muxiveo --cli hdr-patch -i film.mkv -o film.hdrfix.mkv --light-levels suggested --mdcv suggested
+muxiveo --cli sync-scan --ref uhd.mkv --target fr.mkv --type subtitle --detect-cuts
 muxiveo --cli config set ui.theme light
 
 # Full (translated) help and JSON API

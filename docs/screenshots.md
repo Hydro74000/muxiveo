@@ -2,7 +2,7 @@
 
 Les captures sont rendues depuis les widgets PySide6 de l’application courante. Les chemins, pistes, profils, calibrations et progressions illustrent des données de démonstration. Aucun remuxage ou encodage n’est lancé. La capture du terminal montre la sortie réelle de `muxiveo --cli hybrid --help`.
 
-Le jeu comprend 32 images françaises et 30 anglaises. Les vues principales montrent le menu, la commande **Remux & Encode**, Hybrid Studio, Merge et le journal communs. Les dialogues sont capturés séparément pour rester lisibles. La vue anglaise du conteneur présente le thème clair.
+Le jeu comprend 33 images françaises et 31 anglaises. Les vues principales montrent le menu, la commande **Remux & Encode**, Hybrid Studio, Merge et le journal communs. Les dialogues sont capturés séparément pour rester lisibles. La vue anglaise du conteneur présente le thème clair.
 
 Depuis le dépôt de l’application, les dépendances Python habituelles suffisent :
 
@@ -16,7 +16,7 @@ Le script utilise une configuration temporaire et le rendu Qt hors écran. Il ne
 
 Il remplace les images et miniatures de `muxiveo_web/assets/img/screenshots/`, copie le jeu français dans `mediarecode.wiki/assets/img/` et `docs/assets/img/`, puis écrit le catalogue et les empreintes dans [screenshots.json](screenshots.json).
 
-Les anciennes URLs numérotées sont conservées. Les vues supplémentaires couvrent les opérations, les paramètres, les plugins, les sept vues HDR Studio, les deux modes du comparateur FEL en pleine définition, la reconstruction FEL, l’interpolation, la taille cible, les sous-titres embarqués et le menu Workflow. Les liens du site incluent une empreinte des fichiers pour renouveler le cache des captures et des miniatures. Les miniatures présentent l’image entière.
+Les anciennes URLs numérotées sont conservées. Les vues supplémentaires couvrent les opérations, les paramètres, les plugins, le mode sous-titres du Synchro Studio, les sept vues HDR Studio, les deux modes du comparateur FEL en pleine définition, la reconstruction FEL, l’interpolation, la taille cible, les sous-titres embarqués et le menu Workflow. Les liens du site incluent une empreinte des fichiers pour renouveler le cache des captures et des miniatures. Les miniatures présentent l’image entière.
 
 Regénérer ensuite le site statique depuis le dépôt web, avec PHP et Python disponibles :
 

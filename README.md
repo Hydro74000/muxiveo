@@ -116,13 +116,18 @@ Dès qu'une recompression ou une réduction de taille est requise, le panneau En
 * **Alignement acoustique par corrélation FFT** : Muxiveo analyse le signal audio réel des deux sources pour calculer le décalage temporel exact à la milliseconde près, sans se fier aux métadonnées des conteneurs. Une référence de n'importe quelle disposition (stéréo ↔ multicanal) est prise en charge en alignant automatiquement la piste de même langue.
 * **Synchro à valider & paliers imperceptibles** : Si l'analyse continue rencontre des passages dissemblables (scènes doublées différemment, silences), une fenêtre interactive vous permet de relire les zones dans le Synchro Studio ou de valider le calage proposé sans blocage.
 * **Références en chaîne & synchro par piste** : Synchronisez plusieurs sources en cascade (la modification d'une référence propage automatiquement son calage aux sources dépendantes, hauteur comprise). Un sous-titre peut également recevoir ses propres coupures ou sa propre cadence indépendamment de l'audio. Une piste peut aussi être recalée seule face à une autre piste du même fichier, même avec un seul fichier chargé.
+* **Sous-titres recalés réplique par réplique** : Deux sous-titres texte (SRT, ASS, WebVTT) sont comparés réplique par réplique (texte, mise en page, durée), même d'une langue à l'autre. L'écart de cadence (PAL ↔ cinéma) est retrouvé sans métadonnées vidéo, les coupures et les décalages locaux sont localisés, et une coupure qu'aucun intervalle libre ne permet de placer est signalée à relire. La même mesure sert dans le Synchro Studio, au clic droit du Conteneur, dans le Hybrid Studio et en ligne de commande (`sync-scan`, `--auto-sync-all`) ; l'ancienne corrélation reste le repli. Une mesure faite sur un sous-titre ne déplace que les sous-titres du donneur, et les sous-titres image (PGS, VobSub) restent à leur place tant que leur recalage n'est pas possible.
+* **Synchro Studio en mode sous-titres** : Répliques de la référence et de la cible sur une frise reliées par leurs écarts, tableau des correspondances (écarts de début et de fin, score, filtres, « Écart suivant »), comparaison des deux textes (différences surlignées). « Synchro sous-titres » mesure et applique, un double-clic aligne un segment sur une réplique, un couple douteux peut être ignoré.
 * **Plusieurs donneurs & modèle d'assemblage** : Intégrez plusieurs fichiers donneurs par épisode (audio multilingue, sous-titres variés) et personnalisez langues et titres dans le modèle d'assemblage témoin appliqué à toute la saison.
-* **Visualiseur de formes d'ondes superposées** : Forme d'onde bicolore zoomable (référence VO en vert, donneur VF en bleu), navigation temporelle sur les transitoires sonores et pré-écoute instantanée pour valider le calage à l'oreille.
+* **Visualiseur de formes d'ondes superposées** : Forme d'onde bicolore zoomable (référence VO en vert, donneur VF en bleu), navigation temporelle sur les transitoires sonores.
+* **Écoute de la sortie prévue** : La piste audio choisie est rendue telle qu'elle sera dans le fichier de sortie (décalage, coupures, cadence, mode de muxage), sur 15, 30 ou 60 s, avec les répliques de la référence et de la cible affichées pendant la lecture. Une synchro qui serait refusée au lancement est signalée : l'écoute devient alors un aperçu indicatif.
 * **Compensation de cadence** : Détection et conversion automatique des écarts de vitesse de défilement (ex: PAL 25 i/s ↔ cinéma 23.976 i/s). Le mode automatique choisit intelligemment entre `asetrate` et `atempo` selon l'analyse de hauteur tonale du son.
 * **Détection des coupures & Calibration multi-segments** : Localisation des coupures publicitaires ou variantes de montage TV avec découpage de la timeline en segments indépendants recalés séparément.
 * **Synchronisation physique (*Zero Delay*)** : Décalage physique réel du flux audio (insertion de silence ou découpe au paquet près) et réalignement des sous-titres texte (SRT, ASS, VTT). Cette méthode évite les désynchronisations constatées sur les téléviseurs et barres de son qui ignorent les tags de décalage virtuel de conteneur.
 * **Hybridation par lots** : Appariement automatique des fichiers d'une saison entière par détection des motifs d'épisodes (`S01E01`), avec préparation parallèle optimisée, calibration et traitement groupé.
 * **Recettes réutilisables** : Exportez la sélection des pistes et les réglages d'une saison, puis réimportez-les pour la saison suivante ou pour la ligne de commande.
+
+![Synchro Studio : mode sous-titres, correspondances et comparaison des répliques](docs/assets/img/Muxiveo-fr-subtitle-sync.png)
 
 > 📖 Consultez le [Guide d'hybridation et synchronisation](https://github.com/Hydro74000/Muxiveo/wiki/Hybridation) ainsi que la page [Qualité et dépannage audio](https://github.com/Hydro74000/Muxiveo/wiki/Synchronisation-qualite).
 
@@ -233,6 +238,7 @@ muxiveo --cli inspect master.mkv --hdr measure --hdr-fel
 muxiveo --cli encode -i film.mkv -o film.x265.mkv --video-codec libx265 --crf 18
 muxiveo --cli extract -i film.mkv --track v:0 --layer rpu -o film.rpu.bin
 muxiveo --cli hdr-patch -i film.mkv -o film.hdrfix.mkv --light-levels suggested --mdcv suggested
+muxiveo --cli sync-scan --ref uhd.mkv --target vf.mkv --type subtitle --detect-cuts
 muxiveo --cli config set ui.theme light
 
 # Aide complète (traduite) et API JSON

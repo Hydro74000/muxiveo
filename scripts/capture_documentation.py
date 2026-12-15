@@ -41,7 +41,7 @@ DETAIL_SCENES = (
     "closed-captions", "workflow-menu",
     "hdr-fel-viewer", "hdr-fel-difference",
 )
-EXTRA_SCENES = ("settings", "plugins", "operations", *DETAIL_SCENES)
+EXTRA_SCENES = ("settings", "plugins", "operations", "subtitle-sync", *DETAIL_SCENES)
 
 
 def render(locale: str, destination: Path, only: list[str] | None = None) -> None:
@@ -71,6 +71,7 @@ def _render_widgets(locale: str, destination: Path, scratch: Path, only: list[st
     from core.profiles.decision import DecisionProfileManager
     from core.workflows.hybrid_matrix import MatrixEpisode
     from core.workflows.merge_dovi import HdrState
+    from core.workflows.remux_models import TrackEntry
     from core.workflows.sync_calibration import SyncCalibration, SyncSegment
     from ui.design_system import DesignSystem
     from ui.main_window import DashboardPage, MainWindow
@@ -363,6 +364,53 @@ def _render_widgets(locale: str, destination: Path, scratch: Path, only: list[st
             dialog._apply_audio_to_waveform(0, audio, np.roll(audio, 2000), 0, None)
             dialog._on_duration_ready(2400)
             dialog_capture(dialog, scene, basename, (1100, 790))
+        elif scene == "subtitle-sync":
+            # Two demonstration SRT files read natively by the studio: no tool is started.
+            page(3)
+            lines = tuple((a, b, text(*fr), text(*en)) for a, b, fr, en in (
+                (12.4, 14.9, ("Où est-ce qu'on va ?", "Where are we going?"), ("Où est-ce qu'on va ?", "Where are we going?")),
+                (15.6, 18.2, ("Là où personne n'est allé.", "Where nobody has gone."),
+                 ("Là où personne n'est jamais allé.", "Where nobody has ever gone.")),
+                (21.0, 23.1, ("Tu es sûr de toi ?", "Are you sure?"), ("Tu es sûr de toi ?", "Are you sure?")),
+                (24.3, 27.8, ("Je l'ai toujours été.\nC'est pour ça qu'on part.", "I always have been.\nThat's why we're leaving."),
+                 ("Je l'ai toujours été.\nC'est pour ça qu'on part.", "I always have been.\nThat's why we're leaving.")),
+                (31.2, 33.0, ("Attends-moi !", "Wait for me!"), ("Attends-moi !", "Wait for me!")),
+                (35.4, 38.6, ("On a encore trois jours de marche.", "We still have three days to walk."),
+                 ("Encore trois jours de marche.", "Three more days to walk.")),
+                (41.0, 43.5, ("Ça ne me fait pas peur.", "That doesn't scare me."),
+                 ("Ça ne me fait pas peur.", "That doesn't scare me.")),
+                (47.9, 50.2, ("Regarde, là-bas.", "Look, over there."), ("Regarde, là-bas.", "Look, over there.")),
+                (52.6, 55.4, ("La vallée dont parlait ton père.", "The valley your father talked about."),
+                 ("La vallée dont parlait ton père.", "The valley your father talked about.")),
+                (58.0, 60.9, ("Alors on y est presque.", "Then we're almost there."),
+                 ("Alors on y est presque.", "Then we're almost there.")),
+            ))
+
+            def stamp(t: float) -> str:
+                return f"00:{int(t)//60:02}:{int(t)%60:02},{round(t%1*1000):03}"
+
+            def srt(path: Path, cues, shift: float) -> Path:
+                path.write_text("\n".join(f"{n}\n{stamp(a+shift)} --> {stamp(b+shift)}\n{line}\n"
+                                          for n, (a, b, line) in enumerate(cues, 1)), encoding="utf-8")
+                return path
+
+            subtitles = scratch / "subtitles"
+            subtitles.mkdir(exist_ok=True)
+            suffix = text("fr", "en")
+            ref_srt = srt(subtitles / f"Voyage.S01E01.2160p.{suffix}.srt", [(a, b, r) for a, b, r, _t in lines], 0.0)
+            tgt_srt = srt(subtitles / f"Voyage.S01E01.MULTi.{suffix}.srt", [(a, b, t) for a, b, _r, t in lines], 1.25)
+            def entry(file_id: str) -> TrackEntry:
+                return TrackEntry(0, "subtitle", "SRT", "", text("fra", "eng"), text("Français complets", "English full"),
+                                  file_id=file_id, orig_codec="subrip")
+
+            dialog = SyncStudioDialog(entry("tgt"), tgt_srt, 0, entry("ref"), ref_srt, 0,
+                                      calibration=SyncCalibration.linear(-1_230), frame_duration_ms=1001 / 24,
+                                      parent=win)
+            until = time.monotonic() + 20
+            while time.monotonic() < until and not (dialog._paired and dialog.cues.pairs):
+                settle(0.05)
+            dialog.cues.pairs_panel.table.selectRow(1)
+            dialog_capture(dialog, scene, basename, (980, 740))
         elif scene == "profile":
             page(3)
             profile = blank_decision_profile()
