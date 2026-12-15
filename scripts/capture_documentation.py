@@ -57,7 +57,7 @@ def render(locale: str, destination: Path, only: list[str] | None = None) -> Non
 
 def _render_widgets(locale: str, destination: Path, scratch: Path, only: list[str] | None = None) -> None:
     import numpy as np
-    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtCore import QLocale, QPoint, Qt
     from PySide6.QtGui import QFont, QPainter
     from PySide6.QtWidgets import (
         QApplication, QLineEdit, QPlainTextEdit, QScrollArea, QVBoxLayout, QWidget,
@@ -95,6 +95,8 @@ def _render_widgets(locale: str, destination: Path, scratch: Path, only: list[st
     app.setFont(QFont("Noto Sans", 10))
     language = "fra" if locale == "fr" else "eng"
     set_current_language(language)
+    # Nombres des champs (séparateur décimal) écrits comme sur un système de la langue capturée.
+    QLocale.setDefault(QLocale("fr_FR" if locale == "fr" else "en_US"))
     DesignSystem.set_ui_scale(100)
     destination.mkdir(parents=True, exist_ok=True)
     is_fr = locale == "fr"
