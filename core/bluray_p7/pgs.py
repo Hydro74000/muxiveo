@@ -297,8 +297,103 @@ def _plane_digest(placed: list[tuple[bool, int, int, np.ndarray]], forced_only: 
 _RLE = re.compile(rb"([\x01-\xff]+)|\x00(?:(\x00)|([\x01-\x3f])|([\x40-\x7f].)|([\x80-\xbf].)|([\xc0-\xff]..))", re.DOTALL)
 
 
+#: Décodage vectorisé : RLE au-delà de cette taille, ou chaîne de nuls plus longue que ce nombre de pas (lignes
+#: transparentes d'une largeur multiple de 256), confiés à la lecture jeton par jeton (mémoire et temps bornés).
+_VECTOR_MAX_BYTES = 4 * 1024 * 1024
+_VECTOR_MAX_CHAIN_STEPS = 4096
+#: Mémoire de travail du décodage vectorisé par octet de RLE (positions, jetons, cumuls), majorée.
+_VECTOR_WORK_BYTES = 48
+
+
+def decode_rle_cost(size: int, width: int, height: int) -> int:
+    """Octets à réserver pour décoder un RLE de ``size`` octets en objet ``width`` × ``height`` : indices de sortie
+    et mémoire de travail du décodage (vectorisé, sinon jeton par jeton)."""
+    work = _VECTOR_WORK_BYTES * size if size <= _VECTOR_MAX_BYTES else 2 * size
+    return 2 * width * height + work
+
+
 def decode_rle(data: bytes, width: int, height: int) -> np.ndarray:
-    """Objet PGS (RLE HDMV) → indices de palette ; chaque ligne doit faire exactement ``width`` pixels."""
+    """Objet PGS (RLE HDMV) → indices de palette ; chaque ligne doit faire exactement ``width`` pixels.
+
+    Décodage vectorisé : seuls les octets nuls ouvrent un échappement (2 à 4 octets selon l'octet suivant) ; un nul
+    sans autre nul dans les 3 octets qui le précèdent ouvre toujours un jeton, et chaque échappement mène au premier nul
+    qui le suit : les débuts de jetons se déduisent chaîne par chaîne, toutes les chaînes à la fois. Mêmes indices et
+    mêmes erreurs, dans le même ordre, que la lecture jeton par jeton (:func:`_decode_rle_tokens`), reprise au-delà des
+    bornes du décodage vectorisé.
+    """
+    size = len(data)
+    if size > _VECTOR_MAX_BYTES:
+        return _decode_rle_tokens(data, width, height)
+    buf = np.frombuffer(data, dtype=np.uint8)
+    zeros = np.flatnonzero(buf == 0)
+    covered = np.zeros(size + 3, dtype=bool)
+    truncated = False
+    if zeros.size:
+        second = buf[np.minimum(zeros + 1, size - 1)]  # nul final : longueur 2, hors des données
+        lengths = np.where(second < 0x40, 2, np.where(second < 0xC0, 3, 4))
+        follow = np.searchsorted(zeros, zeros + lengths)
+        head = np.ones(zeros.size, dtype=bool)
+        head[1:] = np.diff(zeros) > 3
+        valid = head.copy()
+        frontier = follow[head]
+        steps = 0
+        while frontier.size:
+            frontier = frontier[frontier < zeros.size]
+            frontier = frontier[~head[frontier]]
+            valid[frontier] = True
+            frontier = follow[frontier]
+            steps += 1
+            if steps > _VECTOR_MAX_CHAIN_STEPS:
+                return _decode_rle_tokens(data, width, height)
+        starts, lengths = zeros[valid], lengths[valid]
+        covered[starts + 1] = True
+        covered[starts[lengths >= 3] + 2] = True
+        covered[starts[lengths == 4] + 3] = True
+        truncated = bool(starts.size) and int(starts[-1] + lengths[-1]) > size
+    positions = np.flatnonzero(~covered[:size])
+    if truncated:  # échappement final hors des données : dernier jeton
+        positions = positions[:-1]
+    padded = np.zeros(size + 4, dtype=np.uint8)
+    padded[:size] = buf
+    color = padded[positions]
+    code = padded[positions + 1]
+    literal = color != 0
+    escape = np.flatnonzero(~literal)
+    code = code[escape]
+    eol = np.zeros(positions.size, dtype=bool)
+    eol[escape] = code == 0
+    count = np.ones(positions.size, dtype=np.int64)
+    count[escape] = code & 0x3F
+    long_run = escape[(code & 0x40) != 0]
+    count[long_run] = (count[long_run] << 8) | padded[positions[long_run] + 2]
+    colored = (code & 0x80) != 0
+    color[escape[colored]] = padded[positions[escape[colored]] + np.where((code[colored] & 0x40) != 0, 3, 2)]
+    del code, long_run, colored, escape
+    # Contrôles ligne par ligne, dans l'ordre de la lecture jeton par jeton : ligne qui déborde (ou au-delà de la
+    # hauteur), puis fin de ligne de longueur fausse, puis échappement tronqué, puis objet incomplet.
+    total = np.cumsum(count)
+    ends = np.flatnonzero(eol)
+    lines = int(ends.size)
+    sums = np.diff(total[ends], prepend=0)
+    tokens = np.diff(ends, prepend=-1) - 1
+    tail = int(total[-1] - (total[ends[-1]] if lines else 0)) if positions.size else 0
+    sums = np.append(sums, tail)
+    tokens = np.append(tokens, positions.size - (int(ends[-1]) + 1 if lines else 0))
+    overflow = (sums > width) | ((np.arange(lines + 1) >= height) & (tokens > 0))
+    bad_line = np.append(sums[:-1] != width, False)
+    failures = np.flatnonzero(overflow | bad_line)
+    if failures.size:
+        raise PgsDecodeError("RLE PGS hors de l'objet" if overflow[failures[0]]
+                             else "ligne RLE PGS de longueur incohérente")
+    if truncated:
+        raise PgsDecodeError("RLE PGS tronqué")
+    if lines != height or tail:
+        raise PgsDecodeError("objet RLE PGS incomplet")
+    return np.repeat(color, count).reshape(height, width)  # fins de ligne : zéro pixel
+
+
+def _decode_rle_tokens(data: bytes, width: int, height: int) -> np.ndarray:
+    """Lecture jeton par jeton (référence du décodage vectorisé, et repli au-delà de ses bornes)."""
     parts: list[bytes] = []
     position = column = lines = 0
     for token in _RLE.finditer(data):
