@@ -8,6 +8,7 @@ import os
 import random
 import struct
 import threading
+import tracemalloc
 import weakref
 from dataclasses import replace
 from pathlib import Path
@@ -615,3 +616,56 @@ def test_a_sup_file_that_changes_while_read_is_refused(tmp_path, monkeypatch) ->
     monkeypatch.setattr(pgs_mod, "Path", _Growing)
     with pytest.raises(PgsReadError, match="modifié"):
         read_pgs(path, on_kept=lambda _size: None)
+
+
+def test_a_large_block_is_split_without_being_copied() -> None:
+    unknown = bytes([0x99]) + (65_000).to_bytes(2, "big") + bytes(65_000)
+    block = unknown * 64 + b"".join(show()) + bytes([0x99, 0, 9])  # ≈ 4 Mio, fin d'un segment à cheval
+    temporary: list[int] = []
+    tracemalloc.start()
+    try:
+        track = pgs_mod.track_from_blocks([(S, None, block), (2 * S, None, bytes(9) + b"".join(clear()))],
+                                          on_temporary=temporary.append)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(track.states) == 1 and peak < len(block) // 4  # aucune seconde copie du bloc
+    assert sum(temporary) == 0 and min(itertools.accumulate(temporary)) >= 0
+
+
+def test_a_replaced_object_is_dropped_before_its_debit_is_given_back(monkeypatch) -> None:
+    made: list[weakref.ref] = []
+    real = pgs_mod.PgsObject
+
+    def tracked(*args, **kwargs):
+        found = real(*args, **kwargs)
+        made.append(weakref.ref(found))
+        return found
+
+    monkeypatch.setattr(pgs_mod, "PgsObject", tracked)
+    rng = random.Random(5)
+    first = [[rng.randint(0, 1) for _ in range(300)] for _ in range(20)]
+    second = [[rng.randint(0, 1) for _ in range(200)] for _ in range(20)]
+    preload = [(2.0, [pcs([], state=0), *ods(0, first, version=1), end()]),
+               (3.0, [pcs([], state=0), *ods(0, second, version=2), end()])]
+    alive_at_release: list[int] = []
+
+    def kept(size: int) -> None:
+        if size < 0:  # débit rendu : l'objet correspondant ne doit plus vivre
+            alive_at_release.extend(len(found.rle) for ref in made if (found := ref()) is not None
+                                    and len(found.rle) + 128 == -size)
+
+    track_from_segments(stamped((1.0, show()), *preload, (4.0, clear())), on_kept=kept)
+    assert len(made) == 3 and alive_at_release == []
+
+
+def test_a_sup_file_is_given_back_before_the_states_are_built(tmp_path) -> None:
+    path = tmp_path / "film.sup"
+    path.write_bytes(sup(*SETS))
+    events: list[tuple[str, int]] = []
+    read_pgs(path, on_kept=lambda size: events.append(("gardé", size)),
+             on_temporary=lambda size: events.append(("tampon", size)))
+    size = path.stat().st_size
+    release = events.index(("tampon", -size))
+    segments = sum(len(display_set.segments) for display_set in read_pgs(path).display_sets)
+    assert events[0] == ("tampon", size) and release == 1 + segments  # regroupement, fichier rendu, puis états

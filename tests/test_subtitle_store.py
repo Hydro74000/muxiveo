@@ -511,10 +511,11 @@ def test_a_temporary_debit_of_a_joined_reading_makes_the_admission_wait() -> Non
     started, release = threading.Event(), threading.Event()
 
     def reading(load: TrackLoad) -> int:
-        load.grow(57)  # 45 gardés + 12 temporaires (copie de conversion)
+        load.grow(45)
+        load.grow_temporary(12)  # copie de conversion
         started.set()
         release.wait(5)
-        load.grow(-12)
+        load.grow_temporary(-12)
         return 45
 
     results: list[object] = []
@@ -530,3 +531,25 @@ def test_a_temporary_debit_of_a_joined_reading_makes_the_admission_wait() -> Non
     for thread in (first, pair):
         thread.join(5)
     assert sorted(map(str, results)) == ["(45, 25)", "45"] and store.used == 90
+
+
+def test_a_joined_reading_already_too_large_refuses_the_pair_at_once() -> None:
+    store = SubtitleTrackStore(100)
+    store.get(TrackRequest("x", _reader(20), 20), pin=True)
+    started, release = threading.Event(), threading.Event()
+
+    def reading(load: TrackLoad) -> int:  # sans statistiques : réservation nulle, 70 déjà gardés
+        load.grow(70)
+        started.set()
+        release.wait(5)
+        return 70
+
+    first = threading.Thread(target=lambda: store.get(TrackRequest("a", reading)))
+    first.start()
+    assert started.wait(5)
+    begun = time.monotonic()
+    with pytest.raises(StoreRefused):
+        store.get_pair(TrackRequest("a", reading), TrackRequest("b", _reader(25), 25))
+    assert time.monotonic() - begun < 0.5
+    release.set()
+    first.join(5)

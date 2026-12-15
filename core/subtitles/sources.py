@@ -218,7 +218,8 @@ class _CancelWatch:
 
 
 def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _CancelWatch, budget: DecodeBudget | None,
-              on_kept: Callable[[int], None] | None, work_dir: Path | None) -> PgsTrack | VobSubTrack:
+              on_kept: Callable[[int], None] | None, on_temporary: Callable[[int], None] | None,
+              work_dir: Path | None) -> PgsTrack | VobSubTrack:
     """Piste lue par un producteur FFmpeg (copie en Matroska sur un pipe, origine retirée par FFmpeg)."""
     from core.runner import TaskCancelledError
     from core.workflows.common.native_stream_inputs import StreamInputs, StreamTrackSpec
@@ -232,8 +233,11 @@ def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _Cancel
             tracks = reader.tracks()
             if len(tracks) != 1:
                 raise SubtitleSyncError(f"Flux {index} de {path.name} : {len(tracks)} pistes reçues de FFmpeg.")
-            read = pgs.track_from_reader if codec == PGS_CODEC else vobsub.track_from_reader
-            return read(reader, tracks[0], on_cluster=watch.check, budget=budget, on_kept=on_kept)
+            if codec == PGS_CODEC:
+                return pgs.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
+                                             on_kept=on_kept, on_temporary=on_temporary)
+            return vobsub.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
+                                            on_kept=on_kept)
         except TaskCancelledError as exc:
             raise SubtitleSyncError(CANCELLED_MESSAGE) from exc
         except (RuntimeError, OSError, ValueError) as exc:
@@ -243,7 +247,7 @@ def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _Cancel
 
 def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, cancel_event: threading.Event | None,
           budget: DecodeBudget | None, on_kept: Callable[[int], None] | None,
-          work_dir: Path | None) -> BitmapTrack:
+          work_dir: Path | None, on_temporary: Callable[[int], None] | None = None) -> BitmapTrack:
     from core.workflows.common.audio_timestamps import ffmpeg_input_origin
 
     index = int(entry["index"])
@@ -255,13 +259,16 @@ def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, ca
     try:
         track: PgsTrack | VobSubTrack
         if route == "sup":
-            track = pgs.read_pgs(path, cancel_event=cancel_event, budget=budget, on_kept=on_kept)
+            track = pgs.read_pgs(path, cancel_event=cancel_event, budget=budget, on_kept=on_kept,
+                                 on_temporary=on_temporary)
+        elif route == "matroska" and codec == PGS_CODEC:
+            track = pgs.read_pgs(path, index, cancel_event=cancel_event, budget=budget, on_kept=on_kept,
+                                 on_temporary=on_temporary)
         elif route == "matroska":
-            read = pgs.read_pgs if codec == PGS_CODEC else vobsub.read_vobsub
-            track = read(path, index, cancel_event=cancel_event, budget=budget, on_kept=on_kept)
+            track = vobsub.read_vobsub(path, index, cancel_event=cancel_event, budget=budget, on_kept=on_kept)
         else:
             track = _streamed(path, index, codec, ffmpeg=ffmpeg, watch=watch, budget=budget, on_kept=on_kept,
-                              work_dir=work_dir)
+                              on_temporary=on_temporary, work_dir=work_dir)
     except BudgetExceeded as exc:
         raise StoreRefused(f"Sous-titres : flux {index} de {path.name} refusé, mémoire de lecture insuffisante "
                            f"({exc}).") from exc
@@ -299,7 +306,8 @@ def bitmap_request(path: Path, stream: int | str | None = None, *, ffmpeg: str =
 
     def read(load: TrackLoad) -> BitmapTrack:
         return replace(_read(path, entry, payload, route, ffmpeg=ffmpeg, cancel_event=load.cancel_event,
-                             budget=load.budget, on_kept=load.grow, work_dir=work_dir), key=key)
+                             budget=load.budget, on_kept=load.grow, on_temporary=load.grow_temporary,
+                             work_dir=work_dir), key=key)
 
     return TrackRequest(key, read, estimate, at_least)
 

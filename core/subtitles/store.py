@@ -30,7 +30,8 @@ def _mib(size: int) -> str:
 
 
 class TrackLoad:
-    """Chargement en cours, vu par sa lecture : annulation, budget des temporaires, octets gardés (:meth:`grow`)."""
+    """Chargement en cours, vu par sa lecture : annulation, budget des temporaires, octets gardés (:meth:`grow`) et
+    tampons rendus avant la fin (:meth:`grow_temporary`)."""
 
     def __init__(self, ceiling: DecodeBudget, reserved: int) -> None:
         self.cancel_event = threading.Event()
@@ -38,7 +39,9 @@ class TrackLoad:
         self._ceiling = ceiling
         self._reserved = reserved
         self._extra = 0
-        self.kept = 0
+        self.kept = 0  # gardés + temporaires
+        self.durable = 0
+        self.temporary = 0
 
     @property
     def held(self) -> int:
@@ -46,13 +49,27 @@ class TrackLoad:
 
     @property
     def reserved(self) -> int:
-        """Estimation réservée avant la lecture (débits temporaires exclus)."""
+        """Estimation réservée avant la lecture."""
         return self._reserved
 
+    @property
+    def floor(self) -> int:
+        """Borne basse de la piste finale : estimation réservée ou octets déjà gardés (tampons exclus)."""
+        return max(self._reserved, self.durable)
+
     def grow(self, size: int) -> None:
-        """Compte ``size`` octets gardés (négatif : rendus) ; au-delà de la réservation, débités sur le plafond ou
-        refus ; rendus : le débit au-delà de la réservation revient au plafond."""
-        size = int(size)
+        """Compte ``size`` octets gardés (négatif : rendus) ; voir :meth:`_debit`."""
+        self._debit(int(size))
+        self.durable += int(size)
+
+    def grow_temporary(self, size: int) -> None:
+        """Compte ``size`` octets d'un tampon rendu avant la fin de la lecture (négatif : rendus)."""
+        self._debit(int(size))
+        self.temporary += int(size)
+
+    def _debit(self, size: int) -> None:
+        """Au-delà de la réservation, débit sur le plafond ou refus (rien de compté) ; rendus : le débit au-delà de la
+        réservation revient au plafond."""
         if size < 0:
             self.kept += size  # jamais négatif si chaque débit est rendu une seule fois
             give = min(self._extra, self.held - self.kept)
@@ -243,7 +260,7 @@ class SubtitleTrackStore:
                     elif pending is not None:
                         pending.requesters += 1
                         joined[request.key] = pending
-                        present += pending.load.reserved if pending.load is not None else 0
+                        present += pending.load.floor if pending.load is not None else 0
                     else:
                         missing.append(request)
                 need = sum(min(request.estimate, self.limit) for request in missing)
@@ -313,8 +330,8 @@ class SubtitleTrackStore:
             if error is None and owner:  # lecture abandonnée (sans demandeur) : jamais publiée
                 entry = self._entries.get(request.key)
                 if entry is None:
-                    self._entries[request.key] = _Entry(value, load.kept, holds=pending.requesters)
-                    release -= load.kept
+                    self._entries[request.key] = _Entry(value, load.durable, holds=pending.requesters)
+                    release -= load.durable
                 else:
                     entry.holds += pending.requesters
                 pending.published = True
