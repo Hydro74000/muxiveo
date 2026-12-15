@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 
@@ -138,6 +140,28 @@ def ffmpeg_version_report(ffmpeg_bin: str | Path | None) -> ToolVersionReport:
     # Chemin d'origine conservé : le manifeste d'un bundle se trouve à côté de
     # l'exécutable désigné, pas forcément à côté de sa cible de lien.
     return _cached_ffmpeg_version_report(str(path), stat.st_size, stat.st_mtime_ns)
+
+
+def origin_follows_retained_streams(version: str | None, libraries: Mapping[str, str]) -> bool:
+    """FFmpeg dont l'origine d'un format à discontinuités peut reculer sous le départ du format (départ des flux
+    retenus) : parenthésage fautif de ``correct_input_start_times``, de 6.0 à 6.1.6 et 7.1.5, 7.0, master de
+    libavformat 60 à 61.9.100 ; corrigé en 8.0 (2024-12-26), 6.1.7, 7.1.6 ; ≤ 5.1 : jamais. Version inconnue : non."""
+    text = (version or "").strip()
+    if text.startswith("N-"):
+        found = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(libraries.get("libavformat") or ""))
+        return found is not None and (60, 0, 0) <= tuple(int(part) for part in found.groups()) < (61, 9, 101)
+    found = re.match(r"n?(\d+)\.(\d+)(?:\.(\d+))?", text)
+    if found is None:
+        return False
+    major, minor, patch = int(found[1]), int(found[2]), int(found[3] or 0)
+    return ((major, minor) in ((6, 0), (7, 0)) or ((major, minor) == (6, 1) and patch < 7)
+            or ((major, minor) == (7, 1) and patch < 6))
+
+
+def ffmpeg_origin_follows_retained_streams(ffmpeg_bin: str | Path | None) -> bool:
+    """:func:`origin_follows_retained_streams` pour le FFmpeg utilisé (version sondée une fois par binaire)."""
+    report = ffmpeg_version_report(ffmpeg_bin)
+    return origin_follows_retained_streams(report.version, report.libraries)
 
 
 def ffmpeg_version_log_line(ffmpeg_bin: str | Path | None) -> str:

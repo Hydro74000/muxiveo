@@ -405,7 +405,8 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
             for index, is_signed in signed.items():
                 early = head.early_subtitles_ns.get(index) if head is not None else None
                 subtitle_origins[(path, index)] = subtitle_extraction_base(
-                    payload, index, None if early is None else early / 1_000_000_000, signed_text=is_signed)
+                    payload, index, None if early is None else early / 1_000_000_000, signed_text=is_signed,
+                    ffmpeg=ffmpeg)
     for mapped, output, command, calibration in preparation_commands(
             config, root, ffmpeg, source_origins=origins, sample_rates=sample_rates,
             subtitle_bases={key: base for key, (base, _origin) in subtitle_origins.items()},

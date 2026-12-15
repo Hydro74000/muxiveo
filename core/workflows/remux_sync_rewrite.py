@@ -375,7 +375,7 @@ def prepare_native_sync_rewrites(
     def origin(path: Path, streams: Sequence[int] = ()) -> float:
         if path not in payloads:
             payloads[path] = probe_origin_payload(path, ffprobe_bin, cancel_cb=cancel_cb)
-        return ffmpeg_input_origin(payloads[path], streams)
+        return ffmpeg_input_origin(payloads[path], streams, ffmpeg=service.ffmpeg_bin)
 
     by_index = {source.file_index: source for source in config.sources}
     sources = list(config.sources)

@@ -206,7 +206,9 @@ class ListenResolver:
 
     def _origin_s(self, payload: Mapping[str, object], streams: Sequence[int]) -> float:
         """Origine retirée par une lecture FFmpeg des flux donnés, pré-roll exclu."""
-        return ffmpeg_input_origin(payload, streams) if self._discontinuous(payload) else common_timestamp_origin(payload)
+        if self._discontinuous(payload):
+            return ffmpeg_input_origin(payload, streams, ffmpeg=self._ffmpeg)
+        return common_timestamp_origin(payload)
 
     def _audio(self, path: Path, stream: int, payload: Mapping[str, object]) -> tuple[WindowTrack, float]:
         """Piste à décoder sur l'axe de la réécriture (origine commune du fichier) et écart (ms) de l'axe du studio."""

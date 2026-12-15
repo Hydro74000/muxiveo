@@ -106,15 +106,39 @@ def test_ffmpeg_input_origin_follows_correct_input_start_times(format_name, reta
     assert ffmpeg_input_origin(payload, retained) == pytest.approx(expected)
 
 
-def test_ffmpeg_input_origin_never_moves_before_the_format_start() -> None:
-    """Sous-titre antérieur de plus d'une seconde (écarté du départ du format par libavformat) : FFmpeg garde
-    l'origine du format, le sous-titre lu seul commence en négatif ; départ du format inconnu : aucune origine."""
+def test_ffmpeg_input_origin_before_the_format_start_follows_the_ffmpeg_version(monkeypatch) -> None:
+    """Sous-titre antérieur de plus d'une seconde (écarté du départ du format par libavformat) : FFmpeg corrigé garde
+    l'origine du format (sous-titre lu seul en négatif), 6.0 → 6.1.6 / 7.1.5 retire le départ du sous-titre ; départ
+    du format inconnu : aucune origine."""
+    from core.tool_versions import ToolVersionReport
+    from core.workflows.common import ffmpeg_runtime
+
+    versions = {"ffmpeg-8": "8.1.2", "ffmpeg-6": "6.1.1-3ubuntu5"}
+    monkeypatch.setattr(ffmpeg_runtime, "ffmpeg_version_report",
+                        lambda binary: ToolVersionReport(name="ffmpeg", path=str(binary), version=versions[binary]))
     payload = {"format": {"start_time": "604.389089", "format_name": "mpegts"},
                "streams": [{"index": 0, "start_time": "604.389089"}, {"index": 1, "start_time": "601.4"}]}
-    assert ffmpeg_input_origin(payload, [1]) == pytest.approx(604.389089)
-    assert ffmpeg_input_origin(payload, [0, 1]) == pytest.approx(604.389089)
+    assert ffmpeg_input_origin(payload, [1]) == pytest.approx(604.389089)  # sans binaire : FFmpeg actuel
+    assert ffmpeg_input_origin(payload, [1], ffmpeg="ffmpeg-8") == pytest.approx(604.389089)
+    assert ffmpeg_input_origin(payload, [0, 1], ffmpeg="ffmpeg-6") == pytest.approx(601.4)
+    assert ffmpeg_input_origin(payload, [0], ffmpeg="ffmpeg-6") == pytest.approx(604.389089)  # aucun flux en avance
     payload["format"]["start_time"] = "N/A"
-    assert ffmpeg_input_origin(payload, [1]) == 0.0
+    assert ffmpeg_input_origin(payload, [1], ffmpeg="ffmpeg-6") == 0.0
+
+
+@pytest.mark.parametrize("version,libavformat,follows", [
+    ("6.1.1-3ubuntu5", None, True), ("n6.1.6", None, True), ("6.1.7", None, False), ("6.0", None, True),
+    ("7.0.2", None, True), ("n7.1", None, True), ("7.1.5-1+b1", None, True), ("7.1.6", None, False),
+    ("8.0", None, False), ("5.1.6", None, False), ("4.4.5", None, False),
+    ("N-118000-gabc-20241201", "61.9.100", True), ("N-118100-gdef-20250102", "61.9.101", False),
+    ("N-121000-g123-20251214", "62.3.100", False), ("N-108000-g456", "59.27.100", False), ("N-1-g0", None, False),
+    (None, None, False), ("tests", None, False),
+])
+def test_origin_rule_of_each_ffmpeg_version(version, libavformat, follows) -> None:
+    from core.workflows.common.ffmpeg_runtime import origin_follows_retained_streams
+
+    libraries = {"libavformat": libavformat} if libavformat else {}
+    assert origin_follows_retained_streams(version, libraries) is follows
 
 
 def _materialized(path: Path, track_type: str, source: Path) -> MaterializedRewrite:

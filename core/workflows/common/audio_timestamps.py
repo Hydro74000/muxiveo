@@ -311,12 +311,14 @@ def probe_origin_payload(
         raise RemuxError(f"Origine temporelle illisible : {Path(source).name}") from exc
 
 
-def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequence[int] = ()) -> float:
+def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequence[int] = (), *,
+                        ffmpeg: str | Path | None = None) -> float:
     """Origine (s) que ``ffmpeg`` retire d'une entrée lue sans ``-copyts``.
 
     ``start_time`` du format ; format à discontinuités : minimum des ``start_time`` des flux retenus s'il est
-    postérieur (sans flux retenu lisible, ou départ du format inconnu : celle du format). Un sous-titre antérieur de
-    plus d'une seconde, écarté du départ du format par libavformat, reste donc en négatif.
+    postérieur (sans flux retenu lisible, ou départ du format inconnu : celle du format). Flux retenu antérieur (un
+    sous-titre en avance de plus d'une seconde, écarté du départ du format par libavformat) : selon ``ffmpeg``
+    (:func:`~core.workflows.common.ffmpeg_runtime.origin_follows_retained_streams`), sinon lu en négatif.
     """
     fmt = payload.get("format")
     fmt = fmt if isinstance(fmt, dict) else {}
@@ -332,12 +334,19 @@ def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequenc
         if isinstance(stream, dict) and str(stream.get("index", "")).isdigit()
         and int(stream["index"]) in retained and stream.get("start_time") not in (None, "", "N/A")
     ]
-    return max(start, min(starts)) if starts else start
+    if not starts:
+        return start
+    if min(starts) >= start:  # même origine pour toutes les versions de FFmpeg
+        return min(starts)
+    from .ffmpeg_runtime import ffmpeg_origin_follows_retained_streams
+
+    return min(starts) if ffmpeg is not None and ffmpeg_origin_follows_retained_streams(ffmpeg) else start
 
 
 
 def subtitle_extraction_base(payload: Mapping[str, object], stream_index: int,
-                             early_cue_s: float | None = None, *, signed_text: bool = False) -> tuple[float, float]:
+                             early_cue_s: float | None = None, *, signed_text: bool = False,
+                             ffmpeg: str | Path | None = None) -> tuple[float, float]:
     """(base, origine) en s pour extraire une piste de sous-titres texte sans rien perdre.
 
     Origine : celle que FFmpeg retire d'une extraction sans ``-copyts`` (:func:`ffmpeg_input_origin`). Base : la plus
@@ -348,7 +357,7 @@ def subtitle_extraction_base(payload: Mapping[str, object], stream_index: int,
     9:59:59.99), origine − base (≥ 0) laissée au recalage. ``signed_text`` (ASS) : FFmpeg écrit un instant négatif
     composante par composante sans décaler la piste (``0:00:-1.-90``), lu par le recalage : base = origine (instants
     petits même quand la piste couvre plus de dix heures)."""
-    origin = ffmpeg_input_origin(payload, [stream_index])
+    origin = ffmpeg_input_origin(payload, [stream_index], ffmpeg=ffmpeg)
     if signed_text:
         return origin, origin
     candidates = [origin]

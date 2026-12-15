@@ -585,6 +585,10 @@ class SyncRewriteService:
             "eac3": int(bitrates.get("eac3", 96) or 96),
         }
 
+    @property
+    def ffmpeg_bin(self) -> str:
+        return self._ffmpeg
+
     def maybe_materialize(
         self,
         *,
@@ -1220,7 +1224,7 @@ class SyncRewriteService:
             early = self._early_cues[key]
         base_s, origin_s = subtitle_extraction_base(
             probe_origin_payload(source, self._ffprobe, cancel_cb=cancel_cb), stream_index, early,
-            signed_text=signed)
+            signed_text=signed, ffmpeg=self._ffmpeg)
         origin_ms = (origin_s - base_s) * 1000
         extract_cmd = [
             self._ffmpeg,
