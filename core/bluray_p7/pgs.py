@@ -316,7 +316,9 @@ def decode_rle_cost(size: int, width: int, height: int) -> int:
 
 
 def decode_rle(data: bytes, width: int, height: int) -> np.ndarray:
-    """Objet PGS (RLE HDMV) → indices de palette ; chaque ligne doit faire exactement ``width`` pixels.
+    """Objet PGS (RLE HDMV) → indices de palette ; toute répétition vide (« 00 00 » ou longueur nulle) termine la ligne,
+    comme ``pgssubdec`` ; chaque ligne doit faire exactement ``width`` pixels et rien ne suit la dernière (objet refusé
+    sinon, là où ``pgssubdec`` décale ou ignore).
 
     Décodage vectorisé : seuls les octets nuls ouvrent un échappement (2 à 4 octets selon l'octet suivant) ; un nul
     sans autre nul dans les 3 octets qui le précèdent ouvre toujours un jeton, et chaque échappement mène au premier nul
@@ -404,7 +406,8 @@ def _escape_starts(buf: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
 
 
 def _tokens(buf: np.ndarray, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Jetons aux positions données : couleur, nombre de pixels (0 pour une fin de ligne), fin de ligne."""
+    """Jetons aux positions données : couleur, nombre de pixels, fin de ligne (toute répétition vide, comme
+    ``pgssubdec``)."""
     padded = np.zeros(buf.size + 4, dtype=np.uint8)
     padded[:buf.size] = buf
     color = padded[positions]
@@ -413,7 +416,6 @@ def _tokens(buf: np.ndarray, positions: np.ndarray) -> tuple[np.ndarray, np.ndar
     index += 1
     code = padded[index]
     eol = np.zeros(positions.size, dtype=bool)
-    eol[escape] = code == 0
     count = np.ones(positions.size, dtype=np.int64)
     count[escape] = code & 0x3F
     index += 1  # octet suivant le code : poids faible de la longueur, ou couleur
@@ -425,6 +427,7 @@ def _tokens(buf: np.ndarray, positions: np.ndarray) -> tuple[np.ndarray, np.ndar
     runs |= padded[index[long_run]]
     count[escape[long_run]] = runs
     del runs
+    eol[escape] = count[escape] == 0
     index[long_run & colored] += 1  # longueur sur 14 bits : couleur un octet plus loin
     color[escape[colored]] = padded[index[colored]]
     return color, count, eol
@@ -442,14 +445,10 @@ def _decode_rle_tokens(data: bytes, width: int, height: int) -> np.ndarray:
             raise PgsDecodeError("RLE PGS tronqué")
         position = token.end()
         kind = token.lastindex or 0
-        if kind == 2:
-            if column != width:
-                raise PgsDecodeError("ligne RLE PGS de longueur incohérente")
-            lines += 1
-            column = 0
-            continue
         if kind == 1:
             run, color = position - start, -1
+        elif kind == 2:
+            run, color = 0, 0
         elif kind == 3:
             run, color = data[start + 1], 0
         elif kind == 4:
@@ -458,6 +457,12 @@ def _decode_rle_tokens(data: bytes, width: int, height: int) -> np.ndarray:
             run, color = data[start + 1] & 0x3F, data[start + 2]
         else:
             run, color = ((data[start + 1] & 0x3F) << 8) | data[start + 2], data[start + 3]
+        if not run:  # répétition vide, « 00 00 » ou non : fin de ligne (pgssubdec)
+            if column != width:
+                raise PgsDecodeError("ligne RLE PGS de longueur incohérente")
+            lines += 1
+            column = 0
+            continue
         if column + run > width or lines >= height:
             raise PgsDecodeError("RLE PGS hors de l'objet")
         offset = lines * width + column

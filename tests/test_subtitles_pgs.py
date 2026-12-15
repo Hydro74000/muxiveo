@@ -304,9 +304,20 @@ def test_invalid_crop_is_skipped_by_the_rendering_and_the_signature() -> None:
             end()]
     (state,) = track_from_segments(stamped((1.0, sets), (2.0, clear()))).states
     assert not state.complete and state.objects[0] is None and state.visible == (False, True)
-    with rendered(state) as image:
+    with rendered(state) as image:  # rendu de l'aperçu : partie lisible
         assert (image.x, image.y, image.rgba.shape, image.warnings) == (300, 900, (2, 4, 4), ())
-    assert state_signature(state).pixels == (4, 2)
+    assert state_signature(state) is None  # état incomplet : aucune empreinte
+
+
+def test_an_object_unreadable_at_reading_leaves_no_signature() -> None:
+    sets = [pcs([(0, 0, False, 100, 900), (1, 1, False, 300, 900)]),
+            wds([(0, 100, 900, 4, 2), (1, 300, 900, 4, 1)]), pds([(1, *WHITE)]), *ods(0, GLYPH),
+            *ods_raw(1, 4, 1, bytes([0, 0x85, 1, 0, 0])), end()]
+    (state,) = track_from_segments(stamped((1.0, sets), (2.0, clear()))).states
+    assert (state.complete, state.visible, state.objects[1]) == (False, (True, False), None)
+    with rendered(state) as image:
+        assert image.rgba is not None and image.warnings == ()
+    assert state_signature(state) is None
 
 
 # ── Époques, ressources, dépendances ────────────────────────────────────────────────────────────────────────────
@@ -436,6 +447,22 @@ def test_the_part_of_the_object_shown_does_not_change_the_key_by_itself() -> Non
     assert [(state.start_ns, state.end_ns) for state in other.states] == [(S, 2 * S), (2 * S, 3 * S)]
 
 
+def test_order_of_disjoint_placements_does_not_change_the_key_but_overlapping_ones_do() -> None:
+    def swapped(second_x):
+        windows = wds([(0, 0, 0, 1920, 1080)])
+        first = [pcs([(0, 0, False, 100, 900), (1, 0, False, second_x, 900)]), windows,
+                 pds([(1, *WHITE), (2, *YELLOW)]), *ods(0, [[1] * 4] * 2), *ods(1, [[2] * 4] * 2), end()]
+        second = [pcs([(1, 0, False, second_x, 900), (0, 0, False, 100, 900)], state=0), end()]
+        return track_from_segments(stamped((1.0, first), (2.0, second), (3.0, clear())))
+
+    disjoint = swapped(300)
+    assert [(state.start_ns, state.end_ns, state.display_sets) for state in disjoint.states] == [(S, 3 * S, (0, 1))]
+    overlapping = swapped(102)  # deux colonnes communes : l'objet du dessus change
+    assert [(state.start_ns, state.end_ns) for state in overlapping.states] == [(S, 2 * S), (2 * S, 3 * S)]
+    with rendered(overlapping.states[0]) as before, rendered(overlapping.states[1]) as after:
+        assert not np.array_equal(before.rgba, after.rgba)
+
+
 def test_an_unverified_object_never_makes_a_complete_state() -> None:
     broken = [pcs([(0, 0, False, 100, 900)]), wds([(0, 100, 900, 4, 1)]), pds([(1, *WHITE)]),
               *ods_raw(0, 4, 1, bytes([0, 0x85, 1, 0, 0])), end()]  # cinq pixels sur une ligne de quatre
@@ -546,7 +573,8 @@ def _replayed_keys(track) -> list[tuple[str, bool]]:
     for state in track.states:
         chosen = sorted(set(state.dependencies) | {state.display_sets[0]})
         replayed = pgs_mod.screen_states([track.display_sets[index] for index in chosen])
-        out.append((replayed[-1].key, replayed[-1].complete) if replayed else ("", True))
+        shown = replayed[-1] if replayed and chosen[-1] in replayed[-1].display_sets else None  # écran du dernier jeu
+        out.append((shown.key, shown.complete) if shown is not None else ("", True))
     return out
 
 
@@ -574,7 +602,22 @@ def test_dependencies_rebuild_each_state() -> None:
     assert [(state.start_ns, state.end_ns, state.dependencies) for state in reappeared.states] == [
         (S, 2 * S, (0,)), (3 * S, 4 * S, (0, 2))]
     assert reappeared.states[0].key == reappeared.states[1].key
-    for track in (palettes, invalidated, purged, reappeared):
+    window = wds([(0, 0, 0, 1920, 1080)])
+    full_palettes = track_from_segments(stamped(
+        (1.0, [pcs([(0, 0, False, 100, 900)]), window, pds([(1, *WHITE)]), *ods(0, GLYPH), end()]),
+        (2.0, [pcs([(0, 0, False, 100, 900)], state=0),
+               *(pds([(1, *WHITE)], palette_id=number) for number in range(1, 8)), end()]),
+        (3.0, [pcs([(0, 0, False, 100, 900)], state=0, palette_id=8), pds([(1, *YELLOW)], palette_id=8), end()]),
+        (4.0, clear())))
+    assert not full_palettes.states[-1].complete and 1 in full_palettes.states[-1].dependencies
+    full_objects = track_from_segments(stamped(
+        (1.0, [pcs([(0, 0, False, 100, 900)]), window, pds([(1, *WHITE)]), *ods(0, GLYPH), end()]),
+        (2.0, [pcs([(0, 0, False, 100, 900)], state=0),
+               *(segment for object_id in range(1, 64) for segment in ods(object_id, GLYPH)), end()]),
+        (3.0, [pcs([(64, 0, False, 100, 900)], state=0), *ods(64, GLYPH[::-1]), end()]),
+        (4.0, clear())))
+    assert not full_objects.states[-1].complete and 1 in full_objects.states[-1].dependencies
+    for track in (palettes, invalidated, purged, reappeared, full_palettes, full_objects):
         assert _replayed_keys(track) == [(state.key, state.complete) for state in track.states]
 
 
@@ -738,7 +781,7 @@ def test_vectorized_rle_decoder_matches_the_token_reader() -> None:
             column = 0
             while column < width:
                 token, count = _token(generator)
-                if token != b"\0\0" and column + count <= width:
+                if count and column + count <= width:  # répétition vide : fin de ligne
                     data += token
                     column += count
             data += b"\0\0"
@@ -748,6 +791,17 @@ def test_vectorized_rle_decoder_matches_the_token_reader() -> None:
     assert valid == 500
     chain = (bytes([0, 0x44, 0]) + b"\0\0") * 300  # lignes transparentes de 1 024 px : chaîne de nuls
     assert _outcome(p7.decode_rle, chain, 1024, 300) == _outcome(p7._decode_rle_tokens, chain, 1024, 300)
+
+
+@pytest.mark.parametrize("end_of_line", [b"\0\0", bytes([0, 0x80, 5]), bytes([0, 0x40, 0]), bytes([0, 0xC0, 0, 7])],
+                         ids=["canonique", "couleur", "longue", "longue-couleur"])
+def test_every_empty_run_ends_the_line_like_pgssubdec(end_of_line) -> None:
+    data = b"\x01\x02" + end_of_line + b"\x03\x04" + end_of_line
+    for decoder in (p7.decode_rle, p7._decode_rle_tokens):
+        assert decoder(data, 2, 2).tolist() == [[1, 2], [3, 4]]
+    short = b"\x01" + end_of_line + b"\x03\x04" + end_of_line  # ligne courte : refusée par les deux lectures
+    assert _outcome(p7.decode_rle, short, 2, 2) == _outcome(p7._decode_rle_tokens, short, 2, 2)
+    assert _outcome(p7.decode_rle, short, 2, 2)[0] != "ok"
 
 
 def test_vectorized_rle_decoder_hands_long_zero_chains_to_the_token_reader(monkeypatch) -> None:
