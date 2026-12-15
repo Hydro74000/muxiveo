@@ -496,6 +496,7 @@ class _CountingHashlib:
     def __init__(self) -> None:
         self.sha256_calls = 0
         self.hashed: list[int] = []
+        self.data: list = []
 
     def __getattr__(self, name: str):
         return getattr(hashlib, name)
@@ -503,6 +504,7 @@ class _CountingHashlib:
     def sha256(self, data=b""):
         self.sha256_calls += 1
         self.hashed.append(len(data))
+        self.data.append(data)
         return hashlib.sha256(data)
 
 
@@ -514,6 +516,21 @@ def test_unverified_states_of_a_packet_hash_its_content_once(monkeypatch) -> Non
     track = track_from_blocks([(S, None, payload + b"\xaa" * 100)], PRIVATE, budget=DecodeBudget(0))
     assert len(track.states) == 400 and not any(state.complete for state in track.states)
     assert counting.hashed == [len(payload)]  # une fois, sur la taille SPU déclarée
+
+
+def test_packet_bytes_are_read_through_views_of_the_payload(monkeypatch) -> None:
+    seen = []
+    original = vobsub_mod._nibbles
+    monkeypatch.setattr(vobsub_mod, "_nibbles", lambda data: seen.append(data) or original(data))
+    counting = _CountingHashlib()
+    monkeypatch.setattr(vobsub_mod, "hashlib", counting)
+    payload = shown() + b"\xaa" * 10
+    (state,) = track_from_blocks([(S, None, payload)], PRIVATE).states
+    with rendered(state) as image:
+        assert image.rgba is not None
+    views = seen + counting.data
+    assert len(seen) == 2 and len(counting.data) == 1  # clés, rendu ; empreinte du paquet
+    assert all(isinstance(view, memoryview) and view.obj is payload for view in views)
 
 
 def test_many_areas_of_a_packet_share_its_nibbles_and_visit_only_their_bands(monkeypatch) -> None:
