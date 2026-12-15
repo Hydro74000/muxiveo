@@ -520,22 +520,84 @@ def test_many_areas_of_a_packet_share_its_nibbles_and_visit_only_their_bands(mon
     nibbles = []
     original = vobsub_mod._nibbles
     monkeypatch.setattr(vobsub_mod, "_nibbles", lambda data: nibbles.append(1) or original(data))
-    visits = [0]
+    visits, mapping = [0], [False]
 
     class _Counted(vobsub_mod.ColconBands):
+        """Bandes dont chaque lecture pendant leur projection est comptée (indice ou parcours)."""
+
         def __getitem__(self, index):
-            visits[0] += 1
+            visits[0] += mapping[0]
             return super().__getitem__(index)
 
+        def __iter__(self):
+            for band in super().__iter__():
+                visits[0] += mapping[0]
+                yield band
+
+    def band_map(*args):
+        mapping[0] = True
+        try:
+            return original_map(*args)
+        finally:
+            mapping[0] = False
+
+    original_map = vobsub_mod._band_map
     monkeypatch.setattr(vobsub_mod, "ColconBands", _Counted)
+    monkeypatch.setattr(vobsub_mod, "_band_map", band_map)
     far = [(k, k, [(0, (0, 3, 3, 3), (0, 15, 15, 15))]) for k in range(150)]
     far += [(600 + k, 600 + k, [(0, (0, 3, 3, 3), (0, 15, 15, 15))]) for k in range(150)]
     width, height = len(GLYPH[0]), len(GLYPH)
     sequences = [(0, STA + COLORS + OPAQUE + colcon(far))]
     sequences += [(k, darea(2 * k, 500, 2 * k + width - 1, 500 + height - 1)) for k in range(1, 200)]
-    track = track_from_blocks([(S, None, spu(sequences))], PRIVATE)
-    assert len(track.states) == 200 and all(state.complete for state in track.states)
+    track = track_from_blocks([(S, None, spu(sequences, x=0))], PRIVATE)
+    assert len({state.area for state in track.states}) == 200 and all(state.complete for state in track.states)
     assert len(nibbles) == 1 and visits[0] <= 200  # une bande examinée par zone au plus
+
+
+class _CheckedBudget(DecodeBudget):
+    """Budget qui relève, à chaque changement de réservation, le dépassement du pic réel (tracemalloc) sur les octets
+    réservés depuis le changement précédent."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.base: int | None = None
+        self.excess = 0
+
+    def _check(self) -> None:
+        assert self.base is not None
+        self.excess = max(self.excess, tracemalloc.get_traced_memory()[1] - self.base - self.used)
+        tracemalloc.reset_peak()
+
+    @contextmanager
+    def reserve(self, size: int):
+        if self.base is not None:
+            self._check()
+        with super().reserve(size):
+            top = self.base is None
+            if top:
+                tracemalloc.reset_peak()
+                self.base = tracemalloc.get_traced_memory()[0]
+            try:
+                yield
+            finally:
+                self._check()
+                if top:
+                    self.base = None
+
+
+def test_a_large_packet_with_trailing_bytes_stays_within_each_reservation() -> None:
+    top, bottom = field(GLYPH[0::2]), field(GLYPH[1::2])
+    filler = bytes(60_000)  # données inutilisées dans le paquet
+    position = 4 + len(top) + len(bottom) + len(filler)
+    body = head() + STA + COLORS + OPAQUE + b"\xff"
+    control = (0).to_bytes(2, "big") + position.to_bytes(2, "big") + body
+    payload = (position + len(control)).to_bytes(2, "big") + position.to_bytes(2, "big") + top + bottom + filler
+    payload += control + b"\xaa" * 60_000  # octets au-delà de la taille SPU
+    budget = _CheckedBudget()
+    with _traced():
+        track = track_from_blocks([(S, None, payload)], PRIVATE, budget=budget)
+    assert [state.complete for state in track.states] == [True]
+    assert budget.excess <= 16 * 1024
 
 
 def test_rendering_of_short_runs_stays_within_its_reservation() -> None:

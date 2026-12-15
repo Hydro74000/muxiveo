@@ -599,7 +599,7 @@ class _PixelKeys:
             size = _u16(packet.payload, 0)
             try:
                 with self.budget.reserve(4 * size + 64):  # quartets du paquet, partagés par ses zones
-                    nibbles = _nibbles(packet.payload[:size])
+                    nibbles = _nibbles(memoryview(packet.payload)[:size])  # vue : aucune copie hors réservation
                     for geometry, group in pending.items():
                         self._decode(packet, nibbles, states, geometry, group, out)
             except BudgetExceeded:
@@ -738,7 +738,7 @@ def screen_states(packets: Iterable[VobSubPacket], params: VobSubParams, warning
             spans.append(replace(state, end_ns=end))
         if not spans:
             continue
-        content = hashlib.sha256(packet.payload[:_u16(packet.payload, 0)]).digest()[:16]  # une fois par paquet
+        content = hashlib.sha256(memoryview(packet.payload)[:_u16(packet.payload, 0)]).digest()[:16]  # une fois
         for state, (status, value, ink) in zip(spans, pixels.keys(packet, content, spans)):
             if status == "hidden" and state.complete:  # aucun pixel opaque (bandes connues) : rien d'affiché
                 continue
@@ -869,7 +869,7 @@ def state_cues(track: VobSubTrack, *, origin_ns: int = 0, track_key: str = "",
 
 
 # ── Rendu ───────────────────────────────────────────────────────────────────────────────────────────────────────
-def _nibbles(payload: bytes) -> bytes:
+def _nibbles(payload: bytes | memoryview) -> bytes:
     """Quartets du paquet, un par octet, suivis de 4 quartets nuls (lecture au-delà de la fin : zéros)."""
     raw = np.frombuffer(payload, dtype=np.uint8)
     out = np.zeros(2 * raw.size + 4, dtype=np.uint8)
@@ -921,7 +921,7 @@ def decode_indices(payload: bytes, area: _Quad, offsets: tuple[int, int], nibble
     ``nibbles`` : quartets du paquet déjà construits (:func:`_nibbles`)."""
     width, height = area[2] - area[0] + 1, area[3] - area[1] + 1
     size = _u16(payload, 0)
-    nibbles = _nibbles(payload[:size]) if nibbles is None else nibbles
+    nibbles = _nibbles(memoryview(payload)[:size]) if nibbles is None else nibbles
     out = np.empty((height, width), dtype=np.uint8)
     for parity, (start, lines) in enumerate(((offsets[0], (height + 1) // 2), (offsets[1], height // 2))):
         if start >= size:
