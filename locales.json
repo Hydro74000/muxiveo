@@ -4719,6 +4719,18 @@
     "fra": "Synchro Studio — Piste #{idx} ({codec})",
     "eng": "Sync Studio — Track #{idx} ({codec})"
   },
+  "Confiance : {value}": {
+    "fra": "Confiance : {value}",
+    "eng": "Confidence: {value}"
+  },
+  "{name} (piste #{index})": {
+    "fra": "{name} (piste #{index})",
+    "eng": "{name} (track #{index})"
+  },
+  "Source principale": {
+    "fra": "Source principale",
+    "eng": "Main source"
+  },
   "Piste #{idx} ({type} {codec}) — {lang}": {
     "fra": "Piste #{idx} ({type} {codec}) — {lang}",
     "eng": "Track #{idx} ({type} {codec}) — {lang}"

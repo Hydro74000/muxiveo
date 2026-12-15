@@ -662,17 +662,20 @@ class SyncStudioDialog(QDialog):
         title_row.addWidget(title_lbl, 1)
 
         if self.current_calibration.confidence:
-            conf_badge = QLabel(f"Confiance : {self.current_calibration.confidence:.0%}")
+            conf_badge = QLabel(translate_text("Confiance : {value}",
+                                               value=f"{self.current_calibration.confidence:.0%}"))
             conf_badge.setStyleSheet(f"color: {_C.OK}; font-size: {_font_px(11)}px; font-weight: 600;")
             title_row.addWidget(conf_badge)
         hc_layout.addLayout(title_row)
 
         ref_info = (
-            f"{self.reference_source_path.name} (piste #{self.reference_stream_index})"
+            translate_text("{name} (piste #{index})", name=self.reference_source_path.name,
+                           index=self.reference_stream_index)
             if self.reference_source_path is not None
-            else "Source principale"
+            else translate_text("Source principale")
         )
-        tgt_info = f"{self.target_source_path.name} (piste #{self.target_stream_index})"
+        tgt_info = translate_text("{name} (piste #{index})", name=self.target_source_path.name,
+                                  index=self.target_stream_index)
 
         info_lbl = QLabel(
             f"<b>{translate_text('Référence :')}</b> <span style='color: {_C.WAVE_REF};'>{ref_info}</span>"
