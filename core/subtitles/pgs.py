@@ -21,7 +21,7 @@ from core.bluray_p7.pgs import END, EPOCH_START, ODS, PCS, PDS, WDS, PgsDecodeEr
 
 from . import pixel_hash
 from .budget import BudgetCache, BudgetExceeded, DecodeBudget
-from .cues import LAST_CUE_DEFAULT_MS, SubtitleCue, SubtitleSyncError, to_source_axis
+from .cues import LAST_CUE_DEFAULT_MS, SubtitleCue, SubtitleSyncError, to_source_axis, track_timestamp_scale
 from .signature import ImageSignature, image_signature
 
 if TYPE_CHECKING:
@@ -292,6 +292,8 @@ class _Epoch:
     #: Objet ou palette refusé, table pleine : jeux qui occupaient la table et jeu du refus.
     refused_objects: dict[int, frozenset[int]] = field(default_factory=dict)
     refused_palettes: dict[int, frozenset[int]] = field(default_factory=dict)
+    #: Octets d'objet gardés (fragments assemblés puis RLE de l'objet), comptés à leur arrivée.
+    kept: Callable[[int], None] = field(default=lambda _size: None, repr=False)
 
 
 def _u16(data: bytes, offset: int) -> int:
@@ -459,6 +461,7 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
             _invalid(epoch, object_id, index, warnings,
                      f"PGS : longueur de l'objet {object_id} incohérente (jeu {index}).")
             return
+        epoch.kept(len(data) - 11 + _KEPT_OVERHEAD)
         epoch.fragments[object_id] = _Fragment(version, length - 4, width, height, bytearray(data[11:]))
     else:
         fragment = epoch.fragments.get(object_id)
@@ -473,6 +476,7 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
             _invalid(epoch, object_id, index, warnings,
                      f"PGS : longueur de l'objet {object_id} incohérente (jeu {index}).")
             return
+        epoch.kept(len(data) - 4)
         fragment.rle.extend(data[4:])
     if sequence & 0x40 and object_id in epoch.fragments:
         fragment = epoch.fragments.pop(object_id)
@@ -487,6 +491,16 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
         epoch.objects[object_id] = PgsObject(object_id, fragment.version, fragment.width, fragment.height, payload,
                                              digest.digest()[:16], index)
         epoch.invalidated.pop(object_id, None)
+
+
+#: Octets comptés en plus de chaque charge, segment, état et placement gardés (objets Python autour).
+_KEPT_OVERHEAD = 128
+_STATE_BYTES = 512
+_PLACEMENT_BYTES = 256
+
+
+def _ignore(_size: int) -> None:
+    return None
 
 
 # ── Clé de l'image présentée ────────────────────────────────────────────────────────────────────────────────────
@@ -714,20 +728,22 @@ class _OpenState:
 
 
 def screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str] | None = None, *,
-                  budget: DecodeBudget | None = None) -> list[PgsScreenState]:
+                  budget: DecodeBudget | None = None, on_kept: Callable[[int], None] | None = None,
+                  check: Callable[[], None] | None = None) -> list[PgsScreenState]:
     """États d'écran d'une suite de jeux (triés par instant, ordre du fichier à instant égal) ; ``budget`` : index des
-    objets montrés décodés pour la clé de l'image (une fois par objet et par zone)."""
+    objets montrés décodés pour la clé de l'image (une fois par objet et par zone) ; ``on_kept`` : octets gardés
+    (objets, états) à leur création ; ``check`` : annulation, à chaque jeu."""
     warnings = warnings if warnings is not None else []
     pixels = _PixelKeys(budget or DecodeBudget())
     try:
-        return _screen_states(display_sets, warnings, pixels)
+        return _screen_states(display_sets, warnings, pixels, on_kept or _ignore, check)
     finally:
         pixels.close()
 
 
-def _screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str],
-                   pixels: _PixelKeys) -> list[PgsScreenState]:
-    epoch = _Epoch()
+def _screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str], pixels: _PixelKeys,
+                   on_kept: Callable[[int], None], check: Callable[[], None] | None) -> list[PgsScreenState]:
+    epoch = _Epoch(kept=on_kept)
     states: list[PgsScreenState] = []
     current: _OpenState | None = None
     pending_end: int | None = None
@@ -735,11 +751,14 @@ def _screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str],
     def close(end_ns: int | None) -> None:
         nonlocal current
         if current is not None:
+            on_kept(_STATE_BYTES + _PLACEMENT_BYTES * len(current.snapshot.placements))
             states.append(_state(current.snapshot, current.plane, current.start_ns, end_ns, current.display_sets,
                                  current.dependencies))
             current = None
 
     for display_set in sorted(display_sets, key=lambda item: (item.time_ns, item.index)):
+        if check is not None:
+            check()
         time_ns = display_set.time_ns
         if current is not None and pending_end is not None and pending_end < time_ns:
             close(pending_end)  # échéance atteinte avant ce jeu ; à l'instant exact, il peut encore la prolonger
@@ -770,16 +789,28 @@ def _screen_states(display_sets: Iterable[PgsDisplaySet], warnings: list[str],
 
 
 def track_from_segments(segments: Iterable[tuple[int, int | None, bytes]], warnings: list[str] | None = None, *,
-                        budget: DecodeBudget | None = None) -> PgsTrack:
-    """Piste PGS depuis des segments datés (instant ns, durée ns, segment)."""
+                        budget: DecodeBudget | None = None, on_kept: Callable[[int], None] | None = None,
+                        check: Callable[[], None] | None = None) -> PgsTrack:
+    """Piste PGS depuis des segments datés (instant ns, durée ns, segment) ; ``on_kept`` / ``check`` : voir
+    :func:`screen_states` (annulation vérifiée aussi à chaque segment)."""
     warnings = warnings if warnings is not None else []
-    sets = _group(segments, warnings)
-    states = screen_states(sets, warnings, budget=budget)
+
+    def watched() -> Iterator[tuple[int, int | None, bytes]]:
+        for item in segments:
+            if check is not None:
+                check()
+            if on_kept is not None:
+                on_kept(_KEPT_OVERHEAD)
+            yield item
+
+    sets = _group(watched(), warnings)
+    states = screen_states(sets, warnings, budget=budget, on_kept=on_kept, check=check)
     return PgsTrack(tuple(sets), tuple(states), tuple(warnings))
 
 
 def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], *,
-                      budget: DecodeBudget | None = None) -> PgsTrack:
+                      budget: DecodeBudget | None = None, on_kept: Callable[[int], None] | None = None,
+                      check: Callable[[], None] | None = None) -> PgsTrack:
     """Piste PGS depuis des blocs Matroska décodés (instant ns, ``BlockDuration`` ns, charge)."""
     stream = _SegmentStream()
 
@@ -789,7 +820,7 @@ def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], *,
         stream.close()
 
     warnings: list[str] = []
-    track = track_from_segments(segments(), warnings, budget=budget)
+    track = track_from_segments(segments(), warnings, budget=budget, on_kept=on_kept, check=check)
     return PgsTrack(track.display_sets, track.states, (*stream.warnings, *track.warnings))
 
 
@@ -811,29 +842,30 @@ def sup_segments(data: bytes) -> Iterator[tuple[int, int | None, bytes]]:
 
 
 def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event | None = None,
-             budget: DecodeBudget | None = None, on_payload: Callable[[int], None] | None = None) -> PgsTrack:
+             budget: DecodeBudget | None = None, on_kept: Callable[[int], None] | None = None) -> PgsTrack:
     """Piste PGS d'un fichier ``.sup`` ou d'un Matroska (piste au rang ``stream_index`` du TrackEntry, blocs décodés
-    de leurs ContentEncodings ; encodage non pris en charge : refus explicite) ; ``on_payload`` : octets gardés."""
+    de leurs ContentEncodings ; encodage non pris en charge : refus explicite) ; ``on_kept`` : octets gardés."""
     path = Path(path)
+
+    def check() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise SubtitleSyncError("Lecture annulée.")
+
     if path.suffix.lower() == ".sup":
         try:
             size = path.stat().st_size
         except OSError as exc:
             raise PgsReadError(f"Lecture de {path.name} impossible ({exc}).") from exc
-        if on_payload is not None:
-            on_payload(size)  # segments gardés, comptés avant la lecture
+        if on_kept is not None:
+            on_kept(size)  # segments gardés, comptés avant la lecture
         # Fichier entier lu le temps du découpage : réservé sur le budget fourni.
         with budget.reserve(size) if budget is not None else nullcontext():
             try:
                 data = path.read_bytes()
             except OSError as exc:
                 raise PgsReadError(f"Lecture de {path.name} impossible ({exc}).") from exc
-            return track_from_segments(sup_segments(data), budget=budget)
+            return track_from_segments(sup_segments(data), budget=budget, on_kept=on_kept, check=check)
     from core.matroska.reader import MatroskaReader
-
-    def check() -> None:
-        if cancel_event is not None and cancel_event.is_set():
-            raise SubtitleSyncError("Lecture annulée.")
 
     try:
         reader = MatroskaReader(path)
@@ -843,16 +875,19 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
         raise PgsReadError(f"Matroska illisible ({exc}).") from exc
     if not 0 <= stream_index < len(tracks) or tracks[stream_index].codec_id != PGS_CODEC_ID:
         raise PgsReadError(f"Piste {stream_index} : pas de sous-titres PGS.")
-    return track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_payload=on_payload)
+    return track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_kept=on_kept)
 
 
 def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluster: Callable[[], None] | None = None,
                       budget: DecodeBudget | None = None,
-                      on_payload: Callable[[int], None] | None = None) -> PgsTrack:
+                      on_kept: Callable[[int], None] | None = None) -> PgsTrack:
     """Piste PGS lue par ``reader`` (fichier ou flux) ; charges copiées (jamais une vue sur la lecture),
-    ``on_payload(octets)`` à chaque charge gardée."""
+    ``on_kept(octets)`` à chaque charge, objet et état gardés ; ``on_cluster`` : annulation. ``TrackTimestampScale``
+    autre que 1 : refus (instants des blocs calculés sans elle)."""
     from core.matroska.content_encoding import ContentEncodingError, track_encodings
 
+    if abs(track_timestamp_scale(track.raw_entry) - 1.0) > 1e-9:
+        raise PgsReadError("Sous-titres PGS : TrackTimestampScale non pris en charge par la lecture native.")
     try:
         encodings = track_encodings(track)
     except ContentEncodingError as exc:
@@ -867,12 +902,12 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
                 payload = bytes(encodings.decode_frame(block.payload))
             except ContentEncodingError as exc:
                 raise PgsReadError(f"Sous-titres PGS : bloc illisible ({exc}).") from exc
-            if on_payload is not None:
-                on_payload(len(payload))
+            if on_kept is not None:
+                on_kept(len(payload) + _KEPT_OVERHEAD)
             yield time_ns, duration_ns, payload
 
     try:
-        return track_from_blocks(blocks(), budget=budget)
+        return track_from_blocks(blocks(), budget=budget, on_kept=on_kept, check=on_cluster)
     except (OSError, ValueError) as exc:
         raise PgsReadError(f"Blocs PGS illisibles ({exc}).") from exc
 

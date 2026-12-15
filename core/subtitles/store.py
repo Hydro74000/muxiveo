@@ -5,6 +5,7 @@ pistes affichées épinglées ; tout dépassement refusé explicitement, jamais 
 """
 from __future__ import annotations
 
+import copy
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Sequence
@@ -83,6 +84,8 @@ class _Pending:
 
     load: TrackLoad | None
     requesters: int = 1
+    published: bool = False  # piste gardée, une retenue par demandeur restant
+    abandoned: bool = False
     done: threading.Event = field(default_factory=threading.Event)
     error: BaseException | None = None
 
@@ -123,6 +126,7 @@ class SubtitleTrackStore:
         self._entries: OrderedDict[Hashable, _Entry] = OrderedDict()
         self._loads: dict[Hashable, _Pending] = {}
         self._accounts = 0
+        self._orphans = 0  # lectures abandonnées pas encore terminées (leurs octets reviendront)
         self.ceiling = DecodeBudget(limit_bytes, reclaim=self._reclaim)
 
     @property
@@ -194,23 +198,19 @@ class SubtitleTrackStore:
                 raise StoreRefused(f"Sous-titres : piste de {_mib(request.estimate)} refusée, au-delà du plafond de "
                                    f"mémoire ({_mib(self.limit)}).")
         joined = self._admit(unique, cancel_event)
-        pinned: list[Hashable] = []
+        served = False
         try:
-            for key, pending in joined.items():
-                self._wait(key, pending, cancel_event)
-                pinned.append(key)
+            self._wait_all(joined, cancel_event)
             with self._lock:
                 values = {key: self._entries[key].value for key in joined}
-        finally:
-            for key in joined:
-                if key in pinned:
-                    self._settle(key, pin)
-                else:
-                    self._leave(key, joined[key])
+            served = True
+        finally:  # épingles posées seulement si tout l'appel est servi
+            for key, pending in joined.items():
+                self._leave(key, pending, pin=served and pin)
         return [values[request.key] for request in requests]
 
     def _admit(self, requests: list[TrackRequest], cancel_event: threading.Event | None) -> dict[Hashable, _Pending]:
-        """Chaque clé épinglée (gardée) ou rejointe (en cours) ; les manquantes réservées ensemble puis lancées."""
+        """Chaque clé retenue (gardée) ou rejointe (en cours) ; les manquantes réservées ensemble puis lancées."""
         while True:
             with self._changed:
                 joined: dict[Hashable, _Pending] = {}
@@ -222,7 +222,7 @@ class SubtitleTrackStore:
                     if entry is not None:
                         entry.holds += 1
                         self._entries.move_to_end(request.key)
-                        joined[request.key] = _Pending(None, 0)
+                        joined[request.key] = _Pending(None, 0, published=True)
                         joined[request.key].done.set()
                         present += entry.size
                     elif pending is not None:
@@ -237,12 +237,18 @@ class SubtitleTrackStore:
                     raise StoreRefused(f"Sous-titres : pistes refusées, elles ne tiennent pas ensemble sous le "
                                        f"plafond de mémoire ({_mib(present + need)} pour {_mib(self.limit)}).")
                 if not missing or self.ceiling.hold(need):
-                    for request in missing:
-                        joined[request.key] = self._start(request)
+                    try:
+                        for request in missing:
+                            joined[request.key] = self._start(request)
+                    except BaseException:  # fil non démarré : réservations non transmises rendues, le reste défait
+                        self.ceiling.release(sum(min(request.estimate, self.limit) for request in missing
+                                                 if request.key not in joined))
+                        self._undo(joined)
+                        raise
                     return joined
                 self._undo(joined)
-                # Place que d'autres peuvent rendre : lectures en cours, comptes ouverts, pistes retenues par un appel.
-                waiting = (any(key not in joined for key in self._loads) or self._accounts > 0
+                # Place que d'autres peuvent rendre : lectures en cours ou abandonnées, comptes, pistes retenues.
+                waiting = (any(key not in joined for key in self._loads) or self._accounts > 0 or self._orphans > 0
                            or any(entry.holds for entry in self._entries.values()))
                 if not waiting:
                     raise StoreRefused(f"Sous-titres : mémoire occupée par les pistes affichées ({_mib(self.used)} "
@@ -257,10 +263,14 @@ class SubtitleTrackStore:
 
     def _start(self, request: TrackRequest) -> _Pending:
         pending = _Pending(TrackLoad(self.ceiling, min(request.estimate, self.limit)))
-        self._loads[request.key] = pending
         thread = threading.Thread(target=self._run, args=(request, pending), name="subtitle-track-load",
                                   daemon=True)
-        thread.start()
+        self._loads[request.key] = pending
+        try:
+            thread.start()
+        except BaseException:
+            del self._loads[request.key]
+            raise
         return pending
 
     def _run(self, request: TrackRequest, pending: _Pending) -> None:
@@ -272,50 +282,57 @@ class SubtitleTrackStore:
             value = request.read(load)
         except BaseException as exc:  # transmise aux demandeurs
             error = exc
-        with self._changed:  # épingles des demandeurs restants, octets rendus, puis fin annoncée : un seul temps
-            if self._loads.get(request.key) is pending:
+        with self._changed:  # retenues des demandeurs restants, octets rendus, puis fin annoncée : un seul temps
+            owner = self._loads.get(request.key) is pending
+            if owner:
                 del self._loads[request.key]
+            if pending.abandoned:
+                self._orphans -= 1
             release = load.held
-            entry = self._entries.get(request.key)
-            if error is None and entry is None:
-                self._entries[request.key] = _Entry(value, load.kept, holds=pending.requesters)
-                release -= load.kept
-            elif error is None and entry is not None:  # même piste déjà gardée (lecture relancée) : la première reste
-                entry.holds += pending.requesters
+            if error is None and owner:  # lecture abandonnée (sans demandeur) : jamais publiée
+                entry = self._entries.get(request.key)
+                if entry is None:
+                    self._entries[request.key] = _Entry(value, load.kept, holds=pending.requesters)
+                    release -= load.kept
+                else:
+                    entry.holds += pending.requesters
+                pending.published = True
             self.ceiling.release(release)
             pending.error = error
             pending.done.set()
             self._changed.notify_all()
 
-    def _wait(self, key: Hashable, pending: _Pending, cancel_event: threading.Event | None) -> None:
-        while not pending.done.wait(_WAIT_S):
-            if cancel_event is not None and cancel_event.is_set():
-                raise SubtitleSyncError(CANCELLED_MESSAGE)
-        if pending.error is not None:
-            raise pending.error
-
-    def _settle(self, key: Hashable, pin: bool) -> None:
-        """Fin d'un appel servi : retenue rendue, épingle durable si demandée."""
+    def _wait_all(self, joined: dict[Hashable, _Pending], cancel_event: threading.Event | None) -> None:
+        """Attente de toutes les lectures de l'appel ; la première en échec est remontée aussitôt."""
         with self._changed:
-            entry = self._entries.get(key)
-            if entry is not None:
-                entry.holds = max(0, entry.holds - 1)
-                entry.pins += 1 if pin else 0
-            self._changed.notify_all()
+            while True:
+                failed = next((pending for pending in joined.values()
+                               if pending.done.is_set() and pending.error is not None), None)
+                if failed is not None:
+                    _reraise(failed.error)
+                if all(pending.done.is_set() for pending in joined.values()):
+                    return
+                self._changed.wait(_WAIT_S)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise SubtitleSyncError(CANCELLED_MESSAGE)
 
-    def _leave(self, key: Hashable, pending: _Pending) -> None:
-        """Demandeur parti : retenue rendue si la piste est gardée, sinon lecture abandonnée sans demandeur."""
+    def _leave(self, key: Hashable, pending: _Pending, *, pin: bool = False) -> None:
+        """Demandeur parti : retenue rendue (épingle durable si ``pin``) si la piste lui est gardée, sinon lecture
+        abandonnée quand il n'en reste aucun (annulée, suivie jusqu'à sa fin)."""
         with self._changed:
             if pending.done.is_set():
                 entry = self._entries.get(key)
-                if entry is not None and pending.error is None and entry.holds:
+                if entry is not None and pending.published and entry.holds:
                     entry.holds -= 1
+                    entry.pins += 1 if pin else 0
             else:
                 pending.requesters -= 1
                 if pending.requesters <= 0 and pending.load is not None:
                     pending.load.cancel_event.set()
                     if self._loads.get(key) is pending:
                         del self._loads[key]
+                    pending.abandoned = True
+                    self._orphans += 1
             self._changed.notify_all()
 
     def discard(self, keys: Iterable[Hashable]) -> None:
@@ -328,6 +345,18 @@ class SubtitleTrackStore:
                     del self._entries[key]
                     freed += entry.size
         self.ceiling.release(freed)
+
+
+def _reraise(error: BaseException | None) -> None:
+    """Erreur d'une lecture partagée relancée dans chaque demandeur (copie : jamais la même trace entre fils)."""
+    assert error is not None
+    try:
+        clone = copy.copy(error)
+    except Exception:  # exception non copiable : l'originale
+        clone = error
+    if clone is error:
+        raise error
+    raise clone.with_traceback(None) from error
 
 
 _shared: SubtitleTrackStore | None = None

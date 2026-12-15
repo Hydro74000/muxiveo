@@ -345,7 +345,8 @@ class _RawEvent:
     order: int
 
 
-def _track_timestamp_scale(raw_entry: bytes) -> float:
+def track_timestamp_scale(raw_entry: bytes) -> float:
+    """``TrackTimestampScale`` d'un TrackEntry brut (1 si absent ou illisible)."""
     from core.matroska.reader import payload_children
 
     raw = next((value for element_id, value in payload_children(raw_entry)
@@ -392,7 +393,7 @@ def _matroska_events(path: Path, stream_index: int, element_count: int | None,
         track = replace(track, codec_private=encodings.decode_private(track.codec_private))
     except ContentEncodingError as exc:
         raise _NativeUnavailable(f"encodage de la piste ({exc})") from exc
-    if abs(_track_timestamp_scale(track.raw_entry) - 1.0) > 1e-9:
+    if abs(track_timestamp_scale(track.raw_entry) - 1.0) > 1e-9:
         raise _NativeUnavailable("TrackTimestampScale")
     scale_ns = reader.timestamp_scale_ns()
 
@@ -445,6 +446,11 @@ def _matroska_events(path: Path, stream_index: int, element_count: int | None,
 
 def _statistics_count(reader: MatroskaReader, track: MatroskaTrack) -> int | None:
     """``NUMBER_OF_FRAMES`` des statistiques de la piste (balise ciblant son TrackUID), sinon ``None``."""
+    return track_statistic(reader, track, "NUMBER_OF_FRAMES")
+
+
+def track_statistic(reader: MatroskaReader, track: MatroskaTrack, name: str) -> int | None:
+    """Statistique entière ``name`` de la piste (balise ciblant son TrackUID), sinon ``None``."""
     try:
         tags = reader.tags()
     except (OSError, ValueError):
@@ -452,8 +458,8 @@ def _statistics_count(reader: MatroskaReader, track: MatroskaTrack) -> int | Non
     for tag in tags:
         if tag.targets.get("63c5") != track.uid:
             continue
-        for name, value in tag.values:
-            if name == "NUMBER_OF_FRAMES" and value.strip().isdigit():
+        for key, value in tag.values:
+            if key == name and value.strip().isdigit():
                 return int(value.strip())
     return None
 
@@ -953,7 +959,7 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
             if not complete or not times:
                 warnings.append(UNDATED_PACKETS_WARNING)
             certain = certain and not warnings
-            base_s, origin_s = subtitle_extraction_base(payload, index, early)
+            base_s, origin_s = subtitle_extraction_base(payload, index, early, ffmpeg=ffmpeg)
             extraction = _Extraction(base_s, origin_s)
         result = ffmpeg_cues(path, index if index is not None else stream, ffmpeg=ffmpeg, run=run,
                              track_key=track_key, language=language, extraction=extraction)

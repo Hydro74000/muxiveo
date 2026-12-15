@@ -17,6 +17,7 @@ from core.subtitles.sources import load_bitmap_pair, read_bitmap_track, source_k
 from core.subtitles.store import SubtitleTrackStore
 from core.subtitles.vobsub import track_from_blocks as vobsub_from_blocks
 from core.workflows.common.audio_timestamps import ffmpeg_input_origin
+from core.workflows.common.ffmpeg_runtime import ffmpeg_origin_follows_retained_streams
 from tests.test_subtitles_pgs import GLYPH, clear, show, sup
 from tests.test_subtitles_pgs import _mkv as pgs_mkv
 from tests.test_subtitles_vobsub import PALETTE, PRIVATE, shown
@@ -54,13 +55,15 @@ def test_m2ts_near_600_s_is_read_on_the_source_axis_of_its_subtitle_stream(tmp_p
     bitmap = read_bitmap_track(m2ts, "0:s:0")
     direct = read_bitmap_track(sup_path)
     assert (bitmap.reader, bitmap.origin_ns, direct.reader) == ("ffmpeg", 0, "sup")
-    # Oracle : PTS brut du premier jeu − origine que FFmpeg retire (son plus tardif de 3 s : sous-titre en négatif).
-    payload = _probe(m2ts, "-show_packets", "-select_streams", "s:0")
-    first = min(float(packet["pts_time"]) for packet in _probe(m2ts, "-show_packets")["packets"]
+    # Oracle : PTS brut du premier jeu − origine que ce FFmpeg retire (son plus tardif de 3 s : sous-titre en négatif
+    # pour un FFmpeg corrigé, à zéro pour 6.0 → 6.1.6 / 7.1.5).
+    payload = _probe(m2ts, "-show_packets")
+    first = min(float(packet["pts_time"]) for packet in payload["packets"]
                 if packet["stream_index"] == bitmap.stream_index)
-    origin = ffmpeg_input_origin(payload, [bitmap.stream_index])
+    origin = ffmpeg_input_origin(payload, [bitmap.stream_index], ffmpeg="ffmpeg")
     assert first > 600 and bitmap.cues()[0].start_ms == pytest.approx((first - origin) * 1000, abs=1)
-    assert (bitmap.cues()[0].start_ms < 0) == (audio_offset == "3")
+    early = audio_offset == "3" and not ffmpeg_origin_follows_retained_streams("ffmpeg")
+    assert (bitmap.cues()[0].start_ms < 0) == early
     shift = bitmap.cues()[0].start_ms - direct.cues()[0].start_ms
     assert [(c.start_ms - shift, c.end_ms - shift) for c in bitmap.cues()] == [(c.start_ms, c.end_ms)
                                                                                for c in direct.cues()]

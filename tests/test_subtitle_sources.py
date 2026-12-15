@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import io
+import random
+import struct
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,7 +16,7 @@ from core.subtitles import sources as sources_mod
 from core.subtitles import vobsub as vobsub_mod
 from core.subtitles.budget import DecodeBudget
 from core.subtitles.cues import MissingStreamError, SubtitleSyncError
-from core.subtitles.pgs import track_from_segments
+from core.subtitles.pgs import PgsReadError, read_pgs, track_from_segments
 from core.subtitles.sources import (
     bitmap_request,
     load_bitmap_pair,
@@ -22,10 +25,11 @@ from core.subtitles.sources import (
     source_files,
     source_key,
 )
-from core.subtitles.store import StoreRefused, SubtitleTrackStore
+from core.subtitles.store import StoreRefused, SubtitleTrackStore, TrackRequest
 from core.subtitles.vobsub import track_from_blocks as vobsub_from_blocks
 from core.workflows.common import native_stream_inputs
 from tests.test_subtitles_pgs import GLYPH, clear, show, stamped, sup
+from tests.test_subtitles_pgs import _el, _uint
 from tests.test_subtitles_pgs import _mkv as pgs_mkv
 from tests.test_subtitles_vobsub import PRIVATE, shown
 from tests.test_subtitles_vobsub import _mkv as vobsub_mkv
@@ -113,14 +117,29 @@ def test_idx_pairs_with_its_sub_and_the_key_follows_both_files(tmp_path) -> None
     assert first is not None and source_key(idx, 0) not in (first, None) and source_key(idx, 1) != source_key(idx, 0)
 
 
-def test_statistics_give_a_lower_bound_estimate(tmp_path, probe) -> None:
+def _with_statistics(path: Path, stored: int) -> Path:
+    """Balise de statistiques ``NUMBER_OF_BYTES`` ciblant la piste 1, insérée après Tracks (Segment agrandi)."""
+    tag = _el(0x7373, _el(0x63C0, _uint(0x63C5, 1)) + _el(0x67C8, _el(0x45A3, b"NUMBER_OF_BYTES")
+                                                          + _el(0x4487, str(stored).encode())))
+    tags = _el(0x1254C367, tag)
+    data = path.read_bytes()
+    tracks = data.index(b"\x16\x54\xae\x6b")
+    end = tracks + 12 + (int.from_bytes(data[tracks + 4:tracks + 12], "big") & ((1 << 56) - 1))
+    segment = data.index(b"\x18\x53\x80\x67")
+    size = (int.from_bytes(data[segment + 4:segment + 12], "big") & ((1 << 56) - 1)) + len(tags)
+    data = data[:segment + 4] + (size | (1 << 56)).to_bytes(8, "big") + data[segment + 12:end] + tags + data[end:]
+    path.write_bytes(data)
+    return path
+
+
+def test_matroska_statistics_give_a_lower_bound_estimate(tmp_path, probe) -> None:
     path = tmp_path / "pgs.mkv"
     pgs_mkv(path, _pgs_blocks())
-    probe["payload"] = _payload(tags={"language": "fre", "NUMBER_OF_BYTES-eng": "4096"})
+    assert (bitmap_request(path).estimate, bitmap_request(path).at_least) == (0, False)
+    _with_statistics(path, 4096)
     request = bitmap_request(path)
     assert (request.estimate, request.at_least) == (4096, True)
-    probe["payload"] = _payload()
-    assert (bitmap_request(path).estimate, bitmap_request(path).at_least) == (0, False)
+    assert _times(read_bitmap_track(path)) == [(1000.0, 3000.0), (5000.0, 7000.0)]  # fichier toujours lisible
 
 
 class _Inputs:
@@ -208,9 +227,9 @@ def test_tracks_are_loaded_once_by_the_store_and_pinned_on_request(tmp_path, pro
 
 def test_pair_announced_too_large_is_refused_before_any_reading(tmp_path, probe, monkeypatch) -> None:
     ref, target = tmp_path / "ref.mkv", tmp_path / "target.mkv"
-    pgs_mkv(ref, _pgs_blocks())
-    pgs_mkv(target, _pgs_blocks())
-    probe["payload"] = _payload(tags={"NUMBER_OF_BYTES": str(300 * MIB)})
+    for path in (ref, target):
+        pgs_mkv(path, _pgs_blocks())
+        _with_statistics(path, 300 * MIB)
     monkeypatch.setattr(sources_mod, "_read", lambda *_a, **_k: pytest.fail("lecture inattendue"))
     store = SubtitleTrackStore(512 * MIB)
     with pytest.raises(StoreRefused, match="ensemble"):
@@ -259,3 +278,109 @@ def test_without_room_for_the_caches_the_states_are_unchanged() -> None:
     tight = track_from_segments(stamped(*SETS), budget=_NoCache())
     assert [(s.start_ns, s.end_ns, s.key) for s in tight.states] == [(s.start_ns, s.end_ns, s.key)
                                                                      for s in track.states]
+
+
+def _heavy_sets(count: int) -> list:
+    """Jeux d'objets distincts de RLE volumineuse (pixels aléatoires), chacun effacé ensuite."""
+    rng = random.Random(7)
+    sets: list = []
+    for rank in range(count):
+        rows = [[rng.randint(0, 1) for _ in range(400)] for _ in range(40)]
+        sets += [(1.0 + 2 * rank, show(rows, x=100)), (2.0 + 2 * rank, clear())]
+    return sets
+
+
+def _rle_bytes(segments) -> int:
+    """Octets de RLE portés par les ODS (en-tête de fragment retiré : 11 octets au premier, 4 ensuite)."""
+    return sum(len(segment) - 3 - (11 if segment[6] & 0x80 else 4)
+               for _time, _duration, segment in segments if segment[0] == 0x15)
+
+
+def test_object_rle_assembled_beside_its_segments_is_counted() -> None:
+    segments = stamped(*_heavy_sets(12))
+    kept: list[int] = []
+    track = track_from_segments(segments, on_kept=kept.append)
+    rle = _rle_bytes(segments)
+    assert len(track.states) == 12 and rle > 100_000 and sum(kept) >= rle + 128 * len(segments)
+    # Plafond entre les segments seuls et segments + objets : refus pendant la lecture, rien de gardé.
+    size = sum(len(segment) for _t, _d, segment in segments)
+
+    def read(load):
+        load.grow(size)
+        return track_from_segments(segments, on_kept=load.grow)
+
+    store = SubtitleTrackStore(size + rle // 2)
+    with pytest.raises(StoreRefused, match="pendant la lecture"):
+        store.get(TrackRequest("objets", read, size))
+    assert store.used == 0 and store.cached() == {}
+    assert SubtitleTrackStore(3 * size).get(TrackRequest("objets", read, size)).states
+
+
+def test_states_are_counted_while_they_are_built_and_cancellation_is_checked() -> None:
+    segments = stamped(*_heavy_sets(12))
+    checks: list[int] = []
+    total = 0
+
+    def counted(size: int) -> None:
+        nonlocal total
+        total += size
+        if total > 120_000:
+            raise StoreRefused("plafond atteint pendant la lecture")
+
+    track_from_segments(segments, check=lambda: checks.append(1))
+    complete = len(checks)
+    checks.clear()
+    with pytest.raises(StoreRefused):
+        track_from_segments(segments, on_kept=counted, check=lambda: checks.append(1))
+    assert len(segments) < len(checks) < complete  # arrêt pendant la construction des états, pas après coup
+
+    def cancelled() -> None:
+        if len(checks) > 30:
+            raise SubtitleSyncError("Lecture annulée.")
+        checks.append(1)
+
+    checks.clear()
+    with pytest.raises(SubtitleSyncError, match="annulée"):
+        vobsub_from_blocks([(S * rank, None, shown(x=rank)) for rank in range(1, 60)], PRIVATE, check=cancelled)
+
+
+def test_sup_reading_is_cancellable(tmp_path, probe) -> None:
+    path = tmp_path / "film.sup"
+    path.write_bytes(sup(*SETS))
+    probe["payload"] = _payload(fmt="sup")
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(SubtitleSyncError, match="annul"):
+        read_bitmap_track(path, cancel_event=cancel)
+
+
+def _with_track_scale(path: Path, scale: float) -> Path:
+    """``TrackTimestampScale`` ajouté au TrackEntry (tailles de TrackEntry, Tracks et Segment mises à jour)."""
+    element = _el(0x23314F, struct.pack(">d", scale))
+    data = bytearray(path.read_bytes())
+    for marker in (b"\x18\x53\x80\x67", b"\x16\x54\xae\x6b"):  # Segment, Tracks : en-tête de 4 + 8 octets
+        at = bytes(data).index(marker) + 4
+        data[at:at + 8] = ((int.from_bytes(data[at:at + 8], "big") & ((1 << 56) - 1)) + len(element)
+                           | (1 << 56)).to_bytes(8, "big")
+    entry = bytes(data).index(b"\x16\x54\xae\x6b") + 12  # TrackEntry : en-tête de 1 + 8 octets
+    data[entry + 1:entry + 9] = ((int.from_bytes(data[entry + 1:entry + 9], "big") & ((1 << 56) - 1)) + len(element)
+                                 | (1 << 56)).to_bytes(8, "big")
+    data[entry + 9:entry + 9] = element
+    path.write_bytes(bytes(data))
+    return path
+
+
+def test_track_timestamp_scale_sends_the_matroska_track_to_the_ffmpeg_producer(tmp_path, probe, monkeypatch) -> None:
+    path = _with_track_scale(pgs_mkv_path(tmp_path), 2.0)
+    with pytest.raises(PgsReadError, match="TrackTimestampScale"):
+        read_pgs(path)
+    stream = pgs_mkv_path(tmp_path, "stream.mkv")
+    opened: list = []
+    monkeypatch.setattr(native_stream_inputs, "StreamInputs", _Inputs(stream.read_bytes(), opened))
+    assert read_bitmap_track(path).reader == "ffmpeg" and opened[1][1].origin_s is None
+
+
+def pgs_mkv_path(tmp_path: Path, name: str = "pgs.mkv") -> Path:
+    path = tmp_path / name
+    pgs_mkv(path, _pgs_blocks())
+    return path
