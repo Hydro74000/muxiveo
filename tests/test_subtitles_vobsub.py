@@ -438,6 +438,8 @@ def test_palette_is_read_like_ff_dvdsub_parse_palette() -> None:
     assert negative is not None and negative[0] == 0xFFFFFF  # saturé avant le signe, comme strtoul
     assert parse_codec_private(b"palette: 1 2\n" + PRIVATE[PRIVATE.index(b"palette"):]).palette == PALETTE
     assert parse_codec_private(PRIVATE + b"palette: 1 2\n").palette is None  # dernière ligne retenue
+    assert parse_codec_private(b"size: " + b"9" * 5000 + b"x480\n").size is None
+    assert parse_codec_private(b"size: 000720x0480\n").size == (720, 480)
 
 
 @contextmanager
@@ -493,22 +495,57 @@ class _CountingHashlib:
 
     def __init__(self) -> None:
         self.sha256_calls = 0
+        self.hashed: list[int] = []
 
     def __getattr__(self, name: str):
         return getattr(hashlib, name)
 
-    def sha256(self, *args):
+    def sha256(self, data=b""):
         self.sha256_calls += 1
-        return hashlib.sha256(*args)
+        self.hashed.append(len(data))
+        return hashlib.sha256(data)
 
 
 def test_unverified_states_of_a_packet_hash_its_content_once(monkeypatch) -> None:
     counting = _CountingHashlib()
     monkeypatch.setattr(vobsub_mod, "hashlib", counting)
     sequences = [(0, STA + COLORS + OPAQUE)] + [(k, quad(3, (0, 1 + k % 2, 2, 3))) for k in range(1, 400)]
-    track = track_from_blocks([(S, None, spu(sequences))], PRIVATE, budget=DecodeBudget(0))
+    payload = spu(sequences)
+    track = track_from_blocks([(S, None, payload + b"\xaa" * 100)], PRIVATE, budget=DecodeBudget(0))
     assert len(track.states) == 400 and not any(state.complete for state in track.states)
-    assert counting.sha256_calls == 1
+    assert counting.hashed == [len(payload)]  # une fois, sur la taille SPU déclarée
+
+
+def test_many_areas_of_a_packet_share_its_nibbles_and_visit_only_their_bands(monkeypatch) -> None:
+    nibbles = []
+    original = vobsub_mod._nibbles
+    monkeypatch.setattr(vobsub_mod, "_nibbles", lambda data: nibbles.append(1) or original(data))
+    visits = [0]
+
+    class _Counted(vobsub_mod.ColconBands):
+        def __getitem__(self, index):
+            visits[0] += 1
+            return super().__getitem__(index)
+
+    monkeypatch.setattr(vobsub_mod, "ColconBands", _Counted)
+    far = [(k, k, [(0, (0, 3, 3, 3), (0, 15, 15, 15))]) for k in range(150)]
+    far += [(600 + k, 600 + k, [(0, (0, 3, 3, 3), (0, 15, 15, 15))]) for k in range(150)]
+    width, height = len(GLYPH[0]), len(GLYPH)
+    sequences = [(0, STA + COLORS + OPAQUE + colcon(far))]
+    sequences += [(k, darea(2 * k, 500, 2 * k + width - 1, 500 + height - 1)) for k in range(1, 200)]
+    track = track_from_blocks([(S, None, spu(sequences))], PRIVATE)
+    assert len(track.states) == 200 and all(state.complete for state in track.states)
+    assert len(nibbles) == 1 and visits[0] <= 200  # une bande examinée par zone au plus
+
+
+def test_rendering_of_short_runs_stays_within_its_reservation() -> None:
+    rows = [[1 + (x + y) % 2 for x in range(256)] for y in range(200)]  # répétitions d'un pixel : 51 200 codes
+    (state,) = track_from_blocks([(S, None, spu([(0, STA + COLORS + OPAQUE), (90, STP)], rows, x=0, y=0))],
+                                 PRIVATE).states
+    with _traced() as peak:
+        with rendered(state) as image:
+            assert image.rgba is not None and image.rgba[0, :2, 2].tolist() == [255, 128]
+    assert peak[0] <= vobsub_mod.render_cost(state) + 64 * 1024
 
 
 def test_rendering_with_many_bands_stays_within_its_reservation() -> None:

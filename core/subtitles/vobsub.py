@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from bisect import bisect_left
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
@@ -72,6 +73,8 @@ class ColconBands(tuple[ColconBand, ...]):
 
     digest: bytes
     opaque: bool
+    #: Dernière ligne de chaque bande (croissantes) : bandes d'une zone trouvées par dichotomie.
+    lasts: tuple[int, ...]
 
     def __new__(cls, bands: Iterable[ColconBand] = ()) -> ColconBands:
         self = super().__new__(cls, bands)
@@ -83,6 +86,7 @@ class ColconBands(tuple[ColconBand, ...]):
                 digest.update(_words(column) + bytes([*colors, *contrast]))
                 opaque = opaque or any(contrast)
         self.digest, self.opaque = digest.digest(), opaque
+        self.lasts = tuple(band.last_line for band in self)
         return self
 
 
@@ -221,8 +225,10 @@ def parse_codec_private(data: bytes, warnings: list[str] | None = None) -> VobSu
         line = line.strip()
         if line.startswith("size:"):
             found = re.match(r"\s*(\d+)\s*x\s*(\d+)", line[5:])
-            if found and 0 < int(found[1]) <= 4096 and 0 < int(found[2]) <= 4096:
-                size = (int(found[1]), int(found[2]))
+            if found:
+                width, height = (int(digits.lstrip("0")[:5] or "0") for digits in found.groups())  # > 4 096 : refusé
+                if 0 < width <= 4096 and 0 < height <= 4096:
+                    size = (width, height)
         elif line.startswith("palette:"):
             values = _palette_values(line[8:])
             if len(values) == 16:
@@ -491,12 +497,13 @@ def _band_map(colcon: ColconBands, box: _Box, part: np.ndarray) -> tuple[np.ndar
     left, top, right, bottom = box
     mapped = part.astype(np.uint16)
     quads: list[tuple[_Quad, _Quad]] = []
-    for band in colcon:
+    for rank in range(bisect_left(colcon.lasts, top), len(colcon)):  # bandes triées et disjointes
+        band = colcon[rank]
+        if band.first_line >= bottom:
+            break
         first, last = max(band.first_line, top) - top, min(band.last_line + 1, bottom) - top
-        if first >= last:
-            continue
-        for rank, (column, colors, contrast) in enumerate(band.columns):
-            stop = band.columns[rank + 1][0] if rank + 1 < len(band.columns) else right
+        for place, (column, colors, contrast) in enumerate(band.columns):
+            stop = band.columns[place + 1][0] if place + 1 < len(band.columns) else right
             start, end = max(column, left) - left, min(stop, right) - left
             if start < end:
                 mapped[first:last, start:end] += 4 + 4 * len(quads)
@@ -588,11 +595,18 @@ class _PixelKeys:
                 out[rank] = found
                 continue
             pending.setdefault(geometry, []).append((rank, config))
-        for geometry, group in pending.items():
-            self._decode(packet, states, geometry, group, out)
+        if pending:
+            size = _u16(packet.payload, 0)
+            try:
+                with self.budget.reserve(4 * size + 64):  # quartets du paquet, partagés par ses zones
+                    nibbles = _nibbles(packet.payload[:size])
+                    for geometry, group in pending.items():
+                        self._decode(packet, nibbles, states, geometry, group, out)
+            except BudgetExceeded:
+                self.refused += sum(len(group) for group in pending.values())
         return out
 
-    def _decode(self, packet: VobSubPacket, states: list[VobSubScreenState], geometry: bytes,
+    def _decode(self, packet: VobSubPacket, nibbles: bytes, states: list[VobSubScreenState], geometry: bytes,
                 group: list[tuple[int, bytes]], out: list[_Result]) -> None:
         """Index d'une zone et de ses adresses décodés une fois pour tous les états qui l'emploient."""
         state = states[group[0][0]]
@@ -603,7 +617,7 @@ class _PixelKeys:
             with self.budget.reserve(decode_cost(width, height, size) + _PIXEL_WORK_BYTES
                                      + _TABLE_WORK_PER_BYTE * size + (2 * width * height if banded else 0)):
                 try:
-                    indices = decode_indices(packet.payload, state.area, state.offsets)
+                    indices = decode_indices(packet.payload, state.area, state.offsets, nibbles)
                 except VobSubDecodeError as exc:
                     _keep(self.errors, geometry, str(exc))
                     for rank, _config in group:
@@ -902,11 +916,12 @@ def decode_field(nibbles: bytes, size: int, start: int, width: int, lines: int) 
     return values, counts
 
 
-def decode_indices(payload: bytes, area: _Quad, offsets: tuple[int, int]) -> np.ndarray:
-    """Valeurs de pixel (0–3) de la zone : champ haut sur les lignes paires, champ bas sur les impaires."""
+def decode_indices(payload: bytes, area: _Quad, offsets: tuple[int, int], nibbles: bytes | None = None) -> np.ndarray:
+    """Valeurs de pixel (0–3) de la zone : champ haut sur les lignes paires, champ bas sur les impaires ;
+    ``nibbles`` : quartets du paquet déjà construits (:func:`_nibbles`)."""
     width, height = area[2] - area[0] + 1, area[3] - area[1] + 1
     size = _u16(payload, 0)
-    nibbles = _nibbles(payload[:size])
+    nibbles = _nibbles(payload[:size]) if nibbles is None else nibbles
     out = np.empty((height, width), dtype=np.uint8)
     for parity, (start, lines) in enumerate(((offsets[0], (height + 1) // 2), (offsets[1], height // 2))):
         if start >= size:
