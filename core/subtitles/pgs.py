@@ -15,28 +15,31 @@ des dépendances d'une image qui emploie l'entrée refusée) ; palettes complét
 déclarée jamais dépassée), recadrage, forcés. PCS illisible (tronqué, plan hors bornes) : jeu ignoré, l'écran ne
 change pas.
 
-**État d'écran** : intervalle où l'image visible ne change pas. Clé = pixels présentés : pour chaque placement, zone
-visible dans le plan (objet recadré ∩ fenêtre ∩ plan), forçage et couleur (Y, Cr, Cb, alpha) de chaque pixel de la
-zone, transparentes confondues ; index décodés sous budget, une fois par objet et par zone tant que le rang des
-couleurs employées ne change pas (seules les couleurs effectivement affichées comptent). Même clé = même image,
-quels que soient le RLE, les index, la partie de l'objet montrée, les autres entrées de la palette ou l'ordre de
-deux placements disjoints (ordre de composition gardé s'ils se chevauchent). Placement sans pixel opaque dans sa
-zone écarté, écran sans rien de visible = pas d'état. Décodage refusé par le budget : placement réputé visible,
-objet gardé mais non vérifié (état incomplet), avertissement ; RLE illisible : objet invalide, une erreur par objet.
-Début = jeu qui compose l'image ; fin = prochain jeu qui la change, bornée par la ``BlockDuration`` de la dernière
-présentation acceptée (absente : jusqu'au changement suivant) ; un jeu sans effet visible est rattaché à l'état en
-cours, aussi à l'instant exact de l'échéance (présentations contiguës ; sa durée, ou son absence, remplace
-l'échéance ; ses dépendances s'ajoutent), un jeu ignoré ne prolonge rien ; dernier état sans fin : ouvert
-(``end_ns`` ``None``, fin d'observation finie : :func:`state_cues`). Objet invalide (fragment incomplet ou
-contradictoire, dimensions hors du plan courant ou de 4 096 × 4 096, longueur incohérente, recadrage hors de
-l'objet, RLE illisible), ressource absente ou composition tronquée : état marqué incomplet, jamais fusionné, gardé
-même sans rien de visible, avertissement. Dépendances (ressources de l'image, pas ses bornes : un état peut s'ouvrir
-sur une image déjà vue avant un effacement) : jeux qui ont défini l'époque, la dernière purge, la composition,
-chaque entrée de la palette, les fenêtres et les objets affichés, ou rendu invalide un objet absent.
+**État d'écran** : intervalle où l'image visible ne change pas. Clé = pixels présentés : empreinte additive
+(:mod:`core.subtitles.pixel_hash`) de la couleur RGBA, du forçage et de la position dans le plan de chaque pixel
+non transparent des zones visibles (objet recadré ∩ fenêtre ∩ plan), sommée sur les placements disjoints ; index
+décodés sous budget une fois par objet, zone et place, quelle que soit la palette. Même clé ⇔ même image (sauf
+collision ≈ 2⁻¹²⁸), quels que soient le RLE, les index, la palette qui la produit, la partie de l'objet montrée,
+ses marges transparentes, le découpage de l'image en placements disjoints ou leur ordre ; placements qui se
+chevauchent : empreinte de chacun dans l'ordre de composition (même clé ⇒ même image ; deux compositions de même
+rendu peuvent différer, clé prudente). Placement sans pixel opaque dans sa zone écarté, écran sans rien de
+visible = pas d'état. Décodage refusé par le budget : placement réputé visible, objet gardé mais non vérifié
+(état incomplet), avertissement ; RLE illisible : objet invalide, une erreur par objet. Début = jeu qui compose
+l'image ; fin = prochain jeu qui la change, bornée par la ``BlockDuration`` de la dernière présentation acceptée
+(absente : jusqu'au changement suivant) ; un jeu sans effet visible est rattaché à l'état en cours, aussi à
+l'instant exact de l'échéance (présentations contiguës ; sa durée, ou son absence, remplace l'échéance ; ses
+dépendances s'ajoutent), un jeu ignoré ne prolonge rien ; dernier état sans fin : ouvert (``end_ns`` ``None``,
+fin d'observation finie : :func:`state_cues`). Objet invalide (fragment incomplet ou contradictoire, dimensions
+hors du plan courant ou de 4 096 × 4 096, longueur incohérente, recadrage hors de l'objet, RLE illisible),
+ressource absente ou composition tronquée : état marqué incomplet, jamais fusionné, gardé même sans rien de
+visible, avertissement. Dépendances (ressources de l'image, pas ses bornes : un état peut s'ouvrir sur une image
+déjà vue avant un effacement) : jeux qui ont défini l'époque, la dernière purge, la composition, la palette et
+chacune de ses entrées, les fenêtres et les objets affichés, ou rendu invalide un objet absent.
 
 À la lecture, seuls les index des objets montrés sont décodés (clé) : :func:`rendered` compose l'image RGBA à la
-demande, chaque tampon réservé d'abord sous un :class:`~core.subtitles.budget.DecodeBudget`. Couleurs : Y'CbCr à plage
-limitée → RGB en BT.709 au-delà de 576 lignes de plan, BT.601 sinon (règle de ``pgssubdec``). ``pgssubdec`` rend
+demande, chaque tampon réservé d'abord sous un :class:`~core.subtitles.budget.DecodeBudget`. Couleurs : chaque entrée
+de palette Y'CbCr à plage limitée convertie en RGB à sa définition, en BT.709 si le plan du jeu qui la définit
+dépasse 576 lignes, BT.601 sinon (règle de ``pgssubdec`` : une palette reprise garde sa conversion). ``pgssubdec`` rend
 l'objet entier, sans recadrage ni fenêtre : un oracle FFmpeg (réécriture) doit en tenir compte. Instants bruts en ns
 (bloc Matroska ou PTS 90 kHz) ; l'axe source s'obtient en retirant l'origine que FFmpeg retire de l'entrée
 (:func:`state_cues`).
@@ -44,6 +47,7 @@ l'objet entier, sans recadrage ni fenêtre : un oracle FFmpeg (réécriture) doi
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
@@ -56,6 +60,7 @@ import numpy as np
 
 from core.bluray_p7.pgs import END, EPOCH_START, ODS, PCS, PDS, WDS, PgsDecodeError, decode_rle, decode_rle_cost
 
+from . import pixel_hash
 from .budget import BudgetExceeded, DecodeBudget
 from .cues import LAST_CUE_DEFAULT_MS, SubtitleCue, SubtitleSyncError, to_source_axis
 from .signature import ImageSignature, image_signature
@@ -136,14 +141,15 @@ class PgsScreenState:
     objects: tuple[PgsObject | None, ...]
     #: Placement qui montre au moins un pixel opaque (ou non vérifié faute de budget).
     visible: tuple[bool, ...]
-    #: 256 entrées (Y, Cr, Cb, alpha), entrées non définies à zéro ; ``None`` : palette absente.
+    #: 256 entrées RGBA converties à leur définition (BT.709 si le plan de leur jeu dépasse 576 lignes, BT.601 sinon),
+    #: transparentes et non définies à zéro ; ``None`` : palette absente.
     palette: bytes | None
     display_sets: tuple[int, ...]
     dependencies: tuple[int, ...]
     complete: bool
-    #: Clé de l'image présentée : même clé ⇒ même image. Même image ⇒ même clé pour des placements disjoints, dans tout
-    #: ordre ; placements qui se chevauchent : ordre de composition et zone entière de chacun gardés (pixels masqués
-    #: compris), deux compositions de même rendu peuvent alors différer (clé prudente).
+    #: Clé de l'image présentée : même clé ⇔ même image pour des placements disjoints, quels que soient leur
+    #: découpage, leur ordre et leurs marges transparentes ; placements qui se chevauchent : empreinte de chacun dans
+    #: l'ordre de composition (même clé ⇒ même image, deux compositions de même rendu peuvent différer : clé prudente).
     key: str
 
     @property
@@ -396,10 +402,14 @@ def _palette(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> Non
         epoch.palette_entries[data[0]] = index
     table = bytearray(previous[0] if previous is not None else bytes(1024))
     sources = list(previous[1]) if previous is not None else [-1] * 256
-    for offset in range(2, len(data), 5):
-        entry = data[offset]
-        table[4 * entry:4 * entry + 4] = data[offset + 1:offset + 5]
-        sources[entry] = index
+    given: dict[int, bytes] = {}
+    for offset in range(2, len(data), 5):  # entrée répétée : la dernière (pgssubdec)
+        given[data[offset]] = data[offset + 1:offset + 5]
+        sources[data[offset]] = index
+    if given:  # converties en RGBA à leur définition, selon le plan du jeu (pgssubdec)
+        converted = _rgba(np.frombuffer(b"".join(given.values()), dtype=np.uint8).reshape(-1, 4), epoch.plane[1])
+        for entry, colour in zip(given, converted):
+            table[4 * entry:4 * entry + 4] = colour.tobytes()
     epoch.palettes[data[0]] = (bytes(table), tuple(sources))
 
 
@@ -490,58 +500,19 @@ def _object(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> None
 
 
 # ── Clé de l'image présentée ────────────────────────────────────────────────────────────────────────────────────
-#: Pixels traités à la fois pour compter les index présents et hacher l'image des rangs de couleur.
-_PIXEL_BLOCK = 64 * 1024
-#: Mémoire de travail de la clé d'une zone, réservée avec ses index : bloc copié (1 octet par pixel) puis converti en
-#: entiers natifs par ``bincount`` ou ``take`` (8 octets), bloc classé (1 octet) ; tables de 256 entrées.
-_PIXEL_WORK_BYTES = 10 * _PIXEL_BLOCK + 64 * 1024
-#: Zones décodées gardées d'un jeu à l'autre (index présents, empreintes par table de rangs), et RLE illisibles.
+#: Zones décodées gardées d'un jeu à l'autre (sommes de position par index), et RLE illisibles.
 _ZONE_CACHE_SIZE = 1024
-_CLASSES_PER_ZONE = 8
 
 _Rect = tuple[int, int, int, int]  # x, y, largeur, hauteur dans l'objet
 
 
 @dataclass
 class _Zone:
-    """Zone visible d'un objet : index de palette présents, empreinte de l'image des rangs de couleur par table de rangs
-    (:func:`_ranks`)."""
+    """Zone visible d'un objet à sa place dans le plan : index présents et sommes de position de chacun
+    (:func:`core.subtitles.pixel_hash.index_sums`)."""
 
-    present: np.ndarray
-    classes: dict[bytes, bytes] = field(default_factory=dict)
-
-
-def _present(part: np.ndarray) -> np.ndarray:
-    """Index présents dans la zone (256 booléens), comptés par blocs de lignes (``bincount`` convertit son entrée en
-    entiers natifs : un bloc à la fois)."""
-    counts = np.zeros(256, dtype=np.int64)
-    rows = max(1, _PIXEL_BLOCK // max(1, part.shape[1]))
-    for start in range(0, part.shape[0], rows):
-        counts += np.bincount(part[start:start + rows].ravel(), minlength=256)
-    return counts > 0
-
-
-def _ranks(present: np.ndarray, colours: np.ndarray) -> tuple[np.ndarray | None, bytes]:
-    """Table index → rang de sa couleur parmi les couleurs distinctes des seuls index présents (transparentes
-    confondues, nulles), et ces couleurs ; ``None`` : aucun pixel opaque."""
-    shown = colours[present]
-    if not shown.any():
-        return None, b""
-    distinct = np.unique(shown)
-    lut = np.zeros(256, dtype=np.uint8)  # au plus 256 couleurs distinctes
-    lut[present] = np.searchsorted(distinct, shown)
-    return lut, distinct.astype("<u4").tobytes()
-
-
-def _class_digest(part: np.ndarray, lut: np.ndarray) -> bytes:
-    """Empreinte de l'image des rangs de couleur de la zone, par blocs de lignes (``take`` convertit les index d'un
-    bloc en entiers natifs ; aucune copie de la zone entière)."""
-    height, width = part.shape
-    digest = hashlib.sha256(width.to_bytes(2, "big") + height.to_bytes(2, "big"))
-    rows = max(1, _PIXEL_BLOCK // max(1, width))
-    for start in range(0, height, rows):
-        digest.update(np.take(lut, part[start:start + rows]))
-    return digest.digest()[:16]
+    indices: np.ndarray
+    sums: np.ndarray
 
 
 _K = TypeVar("_K")
@@ -557,58 +528,53 @@ def _keep(table: OrderedDict[_K, _V], key: _K, value: _V) -> None:
 
 
 class _PixelKeys:
-    """Clés des pixels montrés par chaque placement, décodées sous budget ; zones gardées (LRU) d'un jeu à l'autre :
-    un objet n'est décodé qu'une fois par zone tant que le rang des couleurs qu'il emploie ne change pas."""
+    """Empreintes des pixels montrés par chaque placement, décodées sous budget ; zones gardées (LRU) d'un jeu à
+    l'autre : un objet n'est décodé qu'une fois par zone et par place, quelle que soit la palette."""
 
     def __init__(self, budget: DecodeBudget) -> None:
         self.budget = budget
-        self.zones: OrderedDict[tuple[bytes, int, int, int, int], _Zone] = OrderedDict()
+        self.zones: OrderedDict[tuple[bytes, int, int, int, int, int, int], _Zone] = OrderedDict()
         #: RLE illisible, par objet (l'objet entier est décodé et validé avant d'en extraire une zone).
         self.errors: OrderedDict[bytes, str] = OrderedDict()
         self.refused = 0
         self.reported: set[bytes] = set()
 
-    def placement(self, found: PgsObject, rect: _Rect, colours: np.ndarray) -> tuple[str, bytes]:
-        """``("hidden", b"")`` : aucun pixel opaque ; ``("shown", clé)`` ; ``("error", message)`` : RLE illisible ;
-        ``("refused", b"")`` : décodage refusé par le budget."""
+    def placement(self, found: PgsObject, rect: _Rect, origin: tuple[int, int], colours: np.ndarray,
+                  forced: bool) -> tuple[str, bytes]:
+        """Zone ``rect`` de l'objet montrée en ``origin`` du plan : ``("hidden", b"")`` aucun pixel opaque ;
+        ``("shown", empreinte additive)`` ; ``("error", message)`` RLE illisible ; ``("refused", b"")`` décodage
+        refusé par le budget."""
         error = self.errors.get(found.key)
         if error is not None:
             self.errors.move_to_end(found.key)
             return "error", error.encode()
-        key = (found.key, *rect)
+        key = (found.key, *rect, *origin)
         zone = self.zones.get(key)
         if zone is not None:
             self.zones.move_to_end(key)
-            lut, distinct = _ranks(zone.present, colours)
-            if lut is None:
-                return "hidden", b""
-            image = zone.classes.get(lut.tobytes())
-            if image is not None:
-                return "shown", hashlib.blake2b(image + distinct, digest_size=16).digest()
-        try:
-            with self.budget.reserve(decode_rle_cost(len(found.rle), found.width, found.height) + _PIXEL_WORK_BYTES):
-                try:
-                    indices = decode_rle(found.rle, found.width, found.height)
-                except PgsDecodeError as exc:
-                    _keep(self.errors, found.key, str(exc))
-                    return "error", str(exc).encode()
-                x, y, width, height = rect
-                part = indices[y:y + height, x:x + width]
-                if zone is None:
-                    zone = _Zone(_present(part))
-                    _keep(self.zones, key, zone)
-                lut, distinct = _ranks(zone.present, colours)
-                if lut is None:
-                    return "hidden", b""
-                image = _class_digest(part, lut)
-                del indices, part
-        except BudgetExceeded:
-            self.refused += 1
-            return "refused", b""
-        if len(zone.classes) >= _CLASSES_PER_ZONE:
-            zone.classes.pop(next(iter(zone.classes)))
-        zone.classes[lut.tobytes()] = image
-        return "shown", hashlib.blake2b(image + distinct, digest_size=16).digest()
+        else:
+            try:
+                with self.budget.reserve(decode_rle_cost(len(found.rle), found.width, found.height)
+                                         + pixel_hash.INDEX_WORK_BYTES):
+                    try:
+                        indices = decode_rle(found.rle, found.width, found.height)
+                    except PgsDecodeError as exc:
+                        _keep(self.errors, found.key, str(exc))
+                        return "error", str(exc).encode()
+                    x, y, width, height = rect
+                    present, sums = pixel_hash.index_sums(indices[y:y + height, x:x + width], *origin)
+                    del indices
+            except BudgetExceeded:
+                self.refused += 1
+                return "refused", b""
+            shown = np.flatnonzero(present)
+            zone = _Zone(shown.astype(np.uint8), sums[:, shown].copy())
+            del sums
+            _keep(self.zones, key, zone)
+        used = colours[zone.indices]
+        if not used.any():
+            return "hidden", b""
+        return "shown", pixel_hash.index_contribution(zone.sums, used, forced).astype("<u8").tobytes()
 
 
 @dataclass
@@ -647,7 +613,8 @@ def _snapshot(epoch: _Epoch, pixels: _PixelKeys, warnings: list[str], index: int
     complete = not epoch.partial
     palette_entry = epoch.palettes.get(epoch.palette_id)
     palette = palette_entry[0] if palette_entry is not None else None
-    if palette_entry is not None:
+    if palette_entry is not None:  # jeu qui l'a admise (même sans entrée définie) et provenance de chaque entrée
+        dependencies.add(epoch.palette_entries[epoch.palette_id])
         dependencies.update(value for value in palette_entry[1] if value >= 0)
     elif epoch.composition:
         complete = False
@@ -662,9 +629,7 @@ def _snapshot(epoch: _Epoch, pixels: _PixelKeys, warnings: list[str], index: int
         if palette is not None and epoch.composition:
             try:
                 held.enter_context(pixels.budget.reserve(_PALETTE_WORK_BYTES))
-                table = np.frombuffer(palette, dtype=np.uint8).reshape(256, 4)
-                colours = np.where(table[:, 3] > 0, table.view("<u4").ravel(), 0).astype("<u4")
-                del table
+                colours = np.frombuffer(palette, dtype="<u4").copy()  # RGBA, transparentes nulles
             except BudgetExceeded:
                 colours = None
         opaque = colours is None or bool(colours.any())
@@ -698,7 +663,7 @@ def _snapshot(epoch: _Epoch, pixels: _PixelKeys, warnings: list[str], index: int
                     status, value = "refused", b""
                     pixels.refused += 1
                 else:
-                    status, value = pixels.placement(usable, rect, colours)
+                    status, value = pixels.placement(usable, rect, (box[0], box[1]), colours, forced)
                 if status == "error":
                     complete = False
                     parts.append(missing + usable.key)
@@ -714,13 +679,20 @@ def _snapshot(epoch: _Epoch, pixels: _PixelKeys, warnings: list[str], index: int
                     drawn.append(box)
                 elif status == "shown":
                     shows = True
-                    parts.append(b"=" + shape + value)
+                    parts.append(b"=" + value)
                     drawn.append(box)
             placements.append(placement)
             objects.append(usable)
             visible.append(shows)
     if not any(_overlap(first, second) for rank, first in enumerate(drawn) for second in drawn[rank + 1:]):
-        parts.sort()  # placements disjoints : même image dans tout ordre de composition
+        # placements disjoints : empreintes additives sommées (image indépendante de son découpage et de l'ordre)
+        total = np.zeros(pixel_hash.LANES, dtype=np.uint64)
+        for part in parts:
+            if part[:1] == b"=":
+                total += np.frombuffer(part[1:], dtype="<u8")
+        parts = sorted(part for part in parts if part[:1] != b"=")
+        if total.any():
+            parts.insert(0, b"=" + total.astype("<u8").tobytes())
     key = ""
     if parts or not complete:
         digest = hashlib.blake2b((b"!" if not complete else b"=") + plane[0].to_bytes(2, "big")
@@ -896,7 +868,7 @@ def state_cues(track: PgsTrack, *, origin_ns: int = 0, track_key: str = "",
         start_ms = to_source_axis(state.start_ns, origin_ns)
         if state.end_ns is not None:
             stop_ms = to_source_axis(state.end_ns, origin_ns)
-        elif observation_end_ms is not None and observation_end_ms > start_ms:
+        elif observation_end_ms is not None and math.isfinite(observation_end_ms) and observation_end_ms > start_ms:
             stop_ms = observation_end_ms
         else:
             stop_ms = start_ms + LAST_CUE_DEFAULT_MS
@@ -926,7 +898,12 @@ def _visible_box(plane: tuple[int, int], placement: PgsPlacement,
 def palette_rgba(entries: bytes, plane_height: int) -> np.ndarray:
     """Palette (Y, Cr, Cb, alpha) à plage limitée → RGBA 8 bits ; BT.709 au-delà de 576 lignes, BT.601 sinon ;
     entrée transparente : (0, 0, 0, 0)."""
-    table = np.frombuffer(entries, dtype=np.uint8).reshape(256, 4).astype(np.float32)
+    return _rgba(np.frombuffer(entries, dtype=np.uint8).reshape(256, 4), plane_height)
+
+
+def _rgba(entries: np.ndarray, plane_height: int) -> np.ndarray:
+    """Entrées (Y, Cr, Cb, alpha) → RGBA (règle de :func:`palette_rgba`)."""
+    table = entries.astype(np.float32)
     y = (table[:, 0] - 16.0) * (255.0 / 219.0)
     cr = (table[:, 1] - 128.0) * (255.0 / 224.0)
     cb = (table[:, 2] - 128.0) * (255.0 / 224.0)
@@ -938,7 +915,7 @@ def palette_rgba(entries: bytes, plane_height: int) -> np.ndarray:
     red = y + 2.0 * (1.0 - kr) * cr
     blue = y + 2.0 * (1.0 - kb) * cb
     green = y - (2.0 * kb * (1.0 - kb) / kg) * cb - (2.0 * kr * (1.0 - kr) / kg) * cr
-    rgba = np.empty((256, 4), dtype=np.uint8)
+    rgba = np.empty((len(table), 4), dtype=np.uint8)
     rgba[:, :3] = np.clip(np.rint(np.stack([red, green, blue], axis=1)), 0, 255).astype(np.uint8)
     rgba[:, 3] = table[:, 3].astype(np.uint8)
     rgba[rgba[:, 3] == 0] = 0  # entrées transparentes (ou non définies) : noir transparent
@@ -965,7 +942,7 @@ def rendered(state: PgsScreenState, *, budget: DecodeBudget | None = None) -> It
             yield RenderedState(left, top, None, (f"PGS : image non rendue ({exc}).",))
             return
         region = np.zeros((bottom - top, right - left), dtype=np.uint32)  # pixel RGBA sur 32 bits
-        table = palette_rgba(state.palette, state.plane[1])
+        table = np.frombuffer(state.palette, dtype=np.uint8).reshape(256, 4)  # RGBA converti à la définition
         alpha = table[:, 3] != 0
         colors = table.view(np.uint32).ravel()
         del table

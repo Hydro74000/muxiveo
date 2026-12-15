@@ -143,6 +143,23 @@ def test_palette_matrices_follow_the_plane_height() -> None:
     assert color(red_601, 1080)[1] > 10  # mauvaise matrice : vert parasite
 
 
+def test_a_kept_palette_keeps_the_conversion_of_its_definition_like_pgssubdec() -> None:
+    red_601 = (81, 240, 90, 255)
+    small = [pcs([(0, 0, False, 100, 400)], plane=(720, 576)), wds([(0, 100, 400, 4, 2)]), pds([(1, *red_601)]),
+             *ods(0, GLYPH), end()]
+    larger = [pcs([(0, 0, False, 100, 400)], plane=(1920, 1080), state=0), end()]
+    kept = track_from_segments(stamped((1.0, small), (2.0, larger), (3.0, clear())))
+    assert [state.plane for state in kept.states] == [(720, 576), (1920, 1080)]
+    for state in kept.states:  # entrée convertie en BT.601 à sa définition (plan de 576 lignes), reprise telle quelle
+        with rendered(state) as image:
+            assert all(abs(a - b) <= 2 for a, b in zip(image.rgba[0, 0].tolist(), [255, 0, 0, 255]))
+    redefined = [pcs([(0, 0, False, 100, 400)], plane=(1920, 1080), state=0), pds([(1, *red_601)], version=1),
+                 end()]
+    track = track_from_segments(stamped((1.0, small), (2.0, redefined), (3.0, clear())))
+    with rendered(track.states[-1]) as image:
+        assert image.rgba[0, 0, 1] > 10  # redéfinie sous un plan de 1 080 lignes : BT.709
+
+
 # ── Flux de segments ────────────────────────────────────────────────────────────────────────────────────────────
 def test_segment_and_display_set_per_block_and_straddling_segments_give_the_same_states() -> None:
     sets = [(1.0, show(), 0.5), (2.0, show(GLYPH[::-1], color=YELLOW, object_id=1), 4.0), (5.0, clear())]
@@ -546,6 +563,36 @@ def test_order_of_disjoint_placements_does_not_change_the_key_but_overlapping_on
         assert not np.array_equal(before.rgba, after.rgba)
 
 
+def _split(widths, *, x=100, y=900, margin=0, state=0x80) -> list[bytes]:
+    """Même image (glyphes blancs sur 8 colonnes) découpée en objets de largeurs ``widths`` posés côte à côte ;
+    ``margin`` colonnes transparentes ajoutées à droite du dernier objet."""
+    image = [[1, 1, 0, 1, 1, 1, 0, 1], [0, 1, 1, 1, 0, 1, 1, 1]]
+    placements, objects, left = [], [], 0
+    for rank, width in enumerate(widths):
+        rows = [row[left:left + width] + ([0] * margin if rank == len(widths) - 1 else []) for row in image]
+        placements.append((rank, 0, False, x + left, y))
+        objects += ods(rank, rows)
+        left += width
+    return [pcs(placements, state=state), wds([(0, 0, 0, 1920, 1080)]), pds([(1, *WHITE)]), *objects, end()]
+
+
+def test_the_key_does_not_depend_on_how_disjoint_placements_split_the_image() -> None:
+    for first, second in (((8,), (4, 4)), ((4, 4), (3, 5)), ((8,), (5, 3)), ((2, 6), (6, 2))):
+        track = track_from_segments(stamped((1.0, _split(first)), (2.0, _split(second)), (3.0, clear())))
+        assert [(state.start_ns, state.end_ns, state.display_sets) for state in track.states] == [
+            (S, 3 * S, (0, 1))], (first, second)
+        apart = track_from_segments(stamped((1.0, _split(first)), (2.0, clear()), (3.0, _split(second)),
+                                            (4.0, clear())))
+        one, two = apart.states
+        with rendered(one) as left, rendered(two) as right:
+            assert (left.x, left.y) == (right.x, right.y) and np.array_equal(left.rgba, right.rgba)
+        assert one.key == two.key and state_signature(one) == state_signature(two)
+    margins = track_from_segments(stamped((1.0, _split((8,))), (2.0, _split((8,), margin=3)), (3.0, clear())))
+    assert [state.display_sets for state in margins.states] == [(0, 1)]  # colonnes transparentes : même image
+    moved = track_from_segments(stamped((1.0, _split((4, 4))), (2.0, _split((4, 4), x=101)), (3.0, clear())))
+    assert len(moved.states) == 2 and moved.states[0].key != moved.states[1].key
+
+
 def test_an_unverified_object_never_makes_a_complete_state() -> None:
     broken = [pcs([(0, 0, False, 100, 900)]), wds([(0, 100, 900, 4, 1)]), pds([(1, *WHITE)]),
               *ods_raw(0, 4, 1, bytes([0, 0x85, 1, 0, 0])), end()]  # cinq pixels sur une ligne de quatre
@@ -702,13 +749,20 @@ def test_dependencies_rebuild_each_state() -> None:
         (3.0, [pcs([(64, 0, False, 100, 900)], state=0), *ods(64, GLYPH[::-1]), end()]),
         (4.0, clear())))
     assert not full_objects.states[-1].complete and 1 in full_objects.states[-1].dependencies
+    empty_palette = track_from_segments(stamped(
+        (1.0, [pcs([]), window, *ods(0, GLYPH), end()]),
+        (2.0, [pcs([], state=0), pds([]), end()]),
+        (3.0, [pcs([(0, 0, False, 100, 900), (1, 0, False, 300, 900)], state=0), end()]),
+        (4.0, clear())))
+    assert not empty_palette.states[-1].complete and 1 in empty_palette.states[-1].dependencies
     inverted = track_from_segments(stamped((3.0, _refresh()), (1.0, show(), 1.0), (4.0, clear())))  # dates du fichier
     assert [(state.start_ns, state.end_ns, state.display_sets) for state in inverted.states] == [
         (S, 2 * S, (1,)), (3 * S, 4 * S, (0,))]
     same_time = track_from_segments(stamped((1.0, show()), (1.0, _refresh(pds([(1, *YELLOW)], version=1))),
                                             (2.0, clear())))
     assert [state.display_sets for state in same_time.states] == [(0,), (1,)]
-    for track in (palettes, invalidated, purged, reappeared, full_palettes, full_objects, inverted, same_time):
+    for track in (palettes, invalidated, purged, reappeared, full_palettes, full_objects, empty_palette, inverted,
+                  same_time):
         assert _replayed_keys(track) == [(state.key, state.complete) for state in track.states]
 
 
@@ -978,9 +1032,12 @@ class _RecordingBudget(DecodeBudget):
             yield
 
 
-def test_image_keys_stay_within_their_reservation_and_a_tiny_budget_reads_without_decoding() -> None:
+@pytest.mark.parametrize("background_first", [False, True], ids=["plein", "fond-en-tete"])
+def test_image_keys_stay_within_their_reservation_and_a_tiny_budget_reads_without_decoding(background_first) -> None:
     plane = (4096, 4096)
     data = _full_plane_object(4096, 4096)  # objet plein, six octets par ligne : 16 Mio d'index
+    if background_first:  # un pixel transparent en tête de chaque ligne : presque tous hors de l'index déduit
+        data = (bytes([0, 1, 0, 0xC0 | (4095 >> 8), 4095 & 0xFF, 1]) + b"\0\0") * 4096
     sets = stamped((1.0, [pcs([(0, 0, False, 0, 0)], plane=plane), wds([(0, 0, 0, 4096, 4096)]), pds([(1, *WHITE)]),
                           *ods_raw(0, 4096, 4096, data), end()]),
                    (2.0, [pcs([(0, 0, False, 0, 0)], plane=plane, state=0), pds([(1, *YELLOW)], version=1), end()]),
@@ -1037,6 +1094,8 @@ def test_observation_end_is_on_the_source_axis_with_a_non_zero_origin() -> None:
     cues = state_cues(track, origin_ns=600 * S, observation_end_ms=60_000)
     assert [(cue.start_ms, cue.end_ms) for cue in cues] == [(4000, 60_000)]
     assert state_cues(track, origin_ns=600 * S, observation_end_ms=3000)[0].end_ms == 9000
+    for unusable in (float("nan"), float("inf"), float("-inf")):  # fin d'observation toujours finie
+        assert state_cues(track, origin_ns=600 * S, observation_end_ms=unusable)[0].end_ms == 9000
 
 
 def test_correlation_on_the_states_of_two_sup_tracks_finds_their_offset(tmp_path) -> None:
@@ -1228,8 +1287,8 @@ def _blocks(segments: list[tuple[int, int | None, bytes]]) -> list[tuple[int, in
 
 def test_timing_of_two_thousand_display_sets_stays_within_the_plan_budget() -> None:
     """Budget du plan (2 000 jeux < 1 s sur la machine de référence) : flux de sous-titres réel, chaque réplique
-    affichée puis effacée, flux de segments et clés des images compris (0,7 s mesuré ; pistes réelles du banc OCR :
-    0,5 s pour 2 000 jeux) ; seuil élargi pour les machines de CI."""
+    affichée puis effacée, flux de segments et clés des images compris (1,0 s mesuré sur ce flux synthétique dense ;
+    pistes réelles du banc OCR : 0,6 à 0,7 s pour 2 000 jeux) ; seuil élargi pour les machines de CI."""
     blocks = _blocks(_film(1000, clears=True))
     assert len(blocks) == 2000
     started = time.perf_counter()
@@ -1240,7 +1299,7 @@ def test_timing_of_two_thousand_display_sets_stays_within_the_plan_budget() -> N
 
 def test_timing_of_two_thousand_consecutive_images_of_the_same_geometry() -> None:
     """Pire cas synthétique, hors du budget du plan (qui vaut pour un flux réel) : 2 000 objets denses tous
-    différents, même géométrie, sans effacement, chaque image décodée une fois pour sa clé (1,4 s sur la machine de
+    différents, même géométrie, sans effacement, chaque image décodée une fois pour sa clé (2,0 s sur la machine de
     référence) ; garde-fou contre une régression, seuil élargi pour les machines de CI."""
     blocks = _blocks(_film(2000, clears=False))
     started = time.perf_counter()
