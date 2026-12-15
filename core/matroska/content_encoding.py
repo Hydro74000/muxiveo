@@ -69,6 +69,20 @@ class TrackEncodings:
         """Frame telle que l'écrirait un muxeur sans encodage (portée 1)."""
         return self._decode(payload, SCOPE_FRAMES, "frame")
 
+    def frame_bound(self, size: int) -> int:
+        """Borne haute des octets alloués par :meth:`decode_frame` pour une frame de ``size`` octets (sortie de chaque
+        étape, entrée non comprise ; 0 sans transformation)."""
+        total, current = 0, size
+        for step in self.steps:
+            if not step.scope & SCOPE_FRAMES:
+                continue
+            if step.algorithm == ALGO_HEADER_STRIPPING:
+                current = min(len(step.settings) + current, MAX_DECODED_BYTES)
+            else:
+                current = MAX_DECODED_BYTES + 1
+            total += current
+        return total
+
     def decode_private(self, private: bytes) -> bytes:
         """CodecPrivate décodée (portée 2), bornée à :data:`MAX_DECODED_BYTES` même sans transformation ; une
         CodecPrivate absente reste vide."""

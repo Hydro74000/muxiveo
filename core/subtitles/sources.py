@@ -237,7 +237,7 @@ def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _Cancel
                 return pgs.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
                                              on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle)
             return vobsub.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
-                                            on_kept=on_kept)
+                                            on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle)
         except TaskCancelledError as exc:
             raise SubtitleSyncError(CANCELLED_MESSAGE) from exc
         except (RuntimeError, OSError, ValueError) as exc:
@@ -266,7 +266,8 @@ def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, ca
             track = pgs.read_pgs(path, index, cancel_event=cancel_event, budget=budget, on_kept=on_kept,
                                  on_temporary=on_temporary, on_settle=on_settle)
         elif route == "matroska":
-            track = vobsub.read_vobsub(path, index, cancel_event=cancel_event, budget=budget, on_kept=on_kept)
+            track = vobsub.read_vobsub(path, index, cancel_event=cancel_event, budget=budget, on_kept=on_kept,
+                                       on_temporary=on_temporary, on_settle=on_settle)
         else:
             track = _streamed(path, index, codec, ffmpeg=ffmpeg, watch=watch, budget=budget, on_kept=on_kept,
                               on_temporary=on_temporary, on_settle=on_settle, work_dir=work_dir)

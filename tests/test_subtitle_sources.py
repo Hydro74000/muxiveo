@@ -10,11 +10,13 @@ import struct
 import threading
 import tracemalloc
 import weakref
+import zlib
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from core.matroska.reader import MatroskaReader
 from core.matroska.stream_source import open_stream_reader
 from core.subtitles import pgs as pgs_mod
 from core.subtitles import sources as sources_mod
@@ -36,6 +38,7 @@ from core.subtitles.vobsub import track_from_blocks as vobsub_from_blocks
 from core.workflows.common import native_stream_inputs
 from tests._bluray_ts import rle
 from tests.test_subtitles_pgs import GLYPH, clear, end, ods, ods_raw, pcs, pds, show, stamped, sup, wds
+from tests.test_subtitles_pgs import _compression as pgs_compression
 from tests.test_subtitles_pgs import _el, _uint
 from tests.test_subtitles_pgs import _mkv as pgs_mkv
 from tests.test_subtitles_vobsub import COLORS, OPAQUE, PRIVATE, STA, STP, colcon, shown, spu
@@ -681,18 +684,32 @@ def test_a_sup_file_is_given_back_before_the_states_are_built(tmp_path) -> None:
     assert events[0] == ("tampon", size) and release == 1 + segments  # regroupement, fichier rendu, puis états
 
 
-def test_a_block_stays_debited_while_the_next_one_is_awaited() -> None:
-    big = bytes([0x99]) + (60_000).to_bytes(2, "big") + bytes(60_000)
+def test_a_block_is_debited_before_its_reading_and_given_back_before_the_next(tmp_path, monkeypatch) -> None:
+    big = (bytes([0x99]) + (60_000).to_bytes(2, "big") + bytes(60_000)) * 8 + b"".join(show())
+    path = tmp_path / "pgs.mkv"
+    pgs_mkv(path, [(1000, None, big), (3000, None, b"".join(clear()))])
+    reader = MatroskaReader(path)
     balance: list[int] = []
-    during_wait: list[int] = []
+    at_request: list[int] = []
+    during_split: list[int] = []
+    real_blocks, real_feed = reader.blocks, pgs_mod._SegmentStream.feed
 
-    def blocks():
-        yield S, None, big * 8 + b"".join(show())
-        during_wait.append(sum(balance))  # le lecteur attend le bloc suivant : la charge précédente vit encore
-        yield 2 * S, None, b"".join(clear())
+    def blocks(**kwargs):
+        before = kwargs["before_payload"]
+        kwargs["before_payload"] = lambda size: (at_request.append(sum(balance)), before(size))
+        yield from real_blocks(**kwargs)
 
-    pgs_mod.track_from_blocks(blocks(), on_temporary=balance.append)
-    assert during_wait == [len(big) * 8 + len(b"".join(show()))] and sum(balance) == 0
+    def feed(self, time_ns, duration_ns, payload):
+        during_split.append(sum(balance))
+        yield from real_feed(self, time_ns, duration_ns, payload)
+
+    monkeypatch.setattr(reader, "blocks", blocks)
+    monkeypatch.setattr(pgs_mod._SegmentStream, "feed", feed)
+    track = pgs_mod.track_from_reader(reader, reader.tracks()[0], on_temporary=balance.append)
+    assert len(track.states) == 1
+    assert during_split[0] == len(big)  # charge vivante pendant son découpage : débitée
+    assert at_request == [0, 0]  # rendue avant la demande du bloc suivant (et rien avant le premier)
+    assert sum(balance) == 0
 
 
 def test_preloaded_objects_stay_temporary_and_never_raise_the_floor() -> None:
@@ -756,3 +773,26 @@ def test_a_failed_sup_reading_leaves_its_buffer_to_the_owner(tmp_path) -> None:
                                                             on_temporary=load.grow_temporary,
                                                             on_settle=load.settle, budget=load.budget)))
     assert store.used == 0
+
+
+def test_a_compressed_block_is_admitted_before_being_decompressed(tmp_path) -> None:
+    unknown = (bytes([0x99]) + (60_000).to_bytes(2, "big") + bytes(60_000)) * 32  # ≈ 2 Mio de zéros
+    path = tmp_path / "zlib.mkv"
+    pgs_mkv(path, [(1000, None, zlib.compress(unknown + b"".join(show()))), (3000, None, zlib.compress(
+        b"".join(clear())))], encoding=pgs_compression(0))
+
+    def read(load):
+        return read_pgs(path, on_kept=load.grow, on_temporary=load.grow_temporary, on_settle=load.settle,
+                        budget=load.budget)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(StoreRefused):  # borne de sortie (16 Mio) au-delà du plafond : rien décompressé
+            SubtitleTrackStore(8 * MIB).get(TrackRequest("serré", read))
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < len(unknown) // 2
+    store = SubtitleTrackStore(64 * MIB)
+    assert len(store.get(TrackRequest("large", read)).states) == 1
+    assert store.used == sum(size for size, _pins in store.cached().values())

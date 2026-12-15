@@ -838,7 +838,9 @@ def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], codec_pri
 
 
 def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Event | None = None,
-                budget: DecodeBudget | None = None, on_kept: Callable[[int], None] | None = None) -> VobSubTrack:
+                budget: DecodeBudget | None = None, on_kept: Callable[[int], None] | None = None,
+                on_temporary: Callable[[int], None] | None = None,
+                on_settle: Callable[[int], None] | None = None) -> VobSubTrack:
     """Piste VobSub d'un Matroska (piste au rang ``stream_index`` du TrackEntry, blocs et CodecPrivate décodés de
     leurs ContentEncodings ; encodage non pris en charge : refus explicite) ; ``on_kept`` : octets gardés."""
     from core.matroska.reader import MatroskaReader
@@ -855,14 +857,18 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
         raise VobSubReadError(f"Matroska illisible ({exc}).") from exc
     if not 0 <= stream_index < len(tracks) or tracks[stream_index].codec_id != VOBSUB_CODEC_ID:
         raise VobSubReadError(f"Piste {stream_index} : pas de sous-titres VobSub.")
-    return track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_kept=on_kept)
+    return track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_kept=on_kept,
+                             on_temporary=on_temporary, on_settle=on_settle)
 
 
 def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluster: Callable[[], None] | None = None,
                       budget: DecodeBudget | None = None,
-                      on_kept: Callable[[int], None] | None = None) -> VobSubTrack:
-    """Piste VobSub lue par ``reader`` (fichier ou flux) ; charges copiées (jamais une vue sur la lecture),
-    ``on_kept(octets)`` à chaque charge, paquet et état gardés ; ``on_cluster`` : annulation. ``TrackTimestampScale``
+                      on_kept: Callable[[int], None] | None = None,
+                      on_temporary: Callable[[int], None] | None = None,
+                      on_settle: Callable[[int], None] | None = None) -> VobSubTrack:
+    """Piste VobSub lue par ``reader`` (fichier ou flux) ; charges copiées (jamais une vue sur la lecture) ;
+    ``on_temporary`` : bloc et sorties du décodage débités avant la lecture, ``on_settle`` : charge gardée ;
+    ``on_kept`` : paquets et états ; ``on_cluster`` : annulation. ``TrackTimestampScale``
     autre que 1 : refus (instants des blocs calculés sans elle)."""
     from core.matroska.content_encoding import ContentEncodingError, track_encodings
 
@@ -877,11 +883,23 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
     undated = 0
     default_ns = track.default_duration_ns or None
     scale = reader.timestamp_scale_ns()
+    kept, temporary = on_kept or (lambda _size: None), on_temporary or (lambda _size: None)
+    debited = [0]
+
+    def settle(size: int) -> None:
+        temporary(-size)
+        kept(size)
+
+    def before(size: int) -> None:  # bloc brut, sa copie éventuelle et les sorties du décodage, avant toute lecture
+        if debited[0]:  # bloc précédent sans frame retenue (laçage non daté)
+            temporary(-debited[0])
+        debited[0] = 2 * size + encodings.frame_bound(size)
+        temporary(debited[0])
 
     def blocks() -> Iterator[tuple[int, int | None, bytes]]:
         nonlocal undated
         time_ns, ticks, dated = 0, 0, True
-        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster):
+        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster, before_payload=before):
             laces, rank = block.lace_count, block.lace_index
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
@@ -905,13 +923,19 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
                 payload = bytes(encodings.decode_frame(block.payload))
             except ContentEncodingError as exc:
                 raise VobSubReadError(f"Sous-titres VobSub : bloc illisible ({exc}).") from exc
-            if on_kept is not None:
-                on_kept(len(payload))  # forfait compté par paquet
+            if debited[0]:  # première frame du bloc : débit préalable ramené à la charge gardée
+                (on_settle or settle)(len(payload))
+                temporary(len(payload) - debited[0])
+                debited[0] = 0
+            else:  # frame lacée suivante
+                kept(len(payload))
             yield frame_ns, duration_ns, payload
 
     try:
         result = track_from_blocks(blocks(), private, default_duration_ns=default_ns, budget=budget, on_kept=on_kept,
                                    check=on_cluster)
+        if debited[0]:
+            temporary(-debited[0])
     except (OSError, ValueError) as exc:
         raise VobSubReadError(f"Blocs VobSub illisibles ({exc}).") from exc
     if undated:

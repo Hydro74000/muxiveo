@@ -250,24 +250,7 @@ class SubtitleTrackStore:
         """Chaque clé retenue (gardée) ou rejointe (en cours) ; les manquantes réservées ensemble puis lancées."""
         while True:
             with self._changed:
-                joined: dict[Hashable, _Pending] = {}
-                missing: list[TrackRequest] = []
-                present = 0
-                for request in requests:
-                    entry = self._entries.get(request.key)
-                    pending = self._loads.get(request.key)
-                    if entry is not None:
-                        entry.holds += 1
-                        self._entries.move_to_end(request.key)
-                        joined[request.key] = _Pending(None, 0, published=True)
-                        joined[request.key].done.set()
-                        present += entry.size
-                    elif pending is not None:
-                        pending.requesters += 1
-                        joined[request.key] = pending
-                        present += pending.load.floor if pending.load is not None else 0
-                    else:
-                        missing.append(request)
+                joined, missing, present = self._classify(requests)
                 need = sum(min(request.estimate, self.limit) for request in missing)
                 if missing and present + need > self.limit:
                     self._undo(joined, notify=False)
@@ -299,6 +282,29 @@ class SubtitleTrackStore:
                                        f"sur {_mib(self.limit)}) ; piste refusée.")
                 self._changed.wait(_WAIT_S)
             _check(cancel_event)
+
+    def _classify(self, requests: list[TrackRequest]) -> tuple[dict[Hashable, _Pending], list[TrackRequest], int]:
+        """Sous le verrou : pistes gardées retenues, lectures en cours rejointes, pistes manquantes, et borne basse des
+        présentes (cadre à part : aucune piste n'est retenue par la trace d'un refus d'admission)."""
+        joined: dict[Hashable, _Pending] = {}
+        missing: list[TrackRequest] = []
+        present = 0
+        for request in requests:
+            entry = self._entries.get(request.key)
+            pending = self._loads.get(request.key)
+            if entry is not None:
+                entry.holds += 1
+                self._entries.move_to_end(request.key)
+                joined[request.key] = _Pending(None, 0, published=True)
+                joined[request.key].done.set()
+                present += entry.size
+            elif pending is not None:
+                pending.requesters += 1
+                joined[request.key] = pending
+                present += pending.load.floor if pending.load is not None else 0
+            else:
+                missing.append(request)
+        return joined, missing, present
 
     def _undo(self, joined: dict[Hashable, _Pending], *, notify: bool = True) -> None:
         for key, pending in joined.items():

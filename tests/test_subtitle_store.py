@@ -553,3 +553,22 @@ def test_a_joined_reading_already_too_large_refuses_the_pair_at_once() -> None:
     assert time.monotonic() - begun < 0.5
     release.set()
     first.join(5)
+
+
+def test_a_refused_admission_does_not_keep_an_evicted_track_alive() -> None:
+    store = SubtitleTrackStore(512)
+    refs: list[weakref.ref] = []
+
+    def read_a(load: TrackLoad) -> object:
+        value = _Blob()
+        refs.append(weakref.ref(value))
+        load.grow(400)
+        return value
+
+    store.get(TrackRequest("a", read_a, 400))
+    with pytest.raises(StoreRefused, match="ensemble") as caught:  # A examinée en dernier
+        store.get_pair(TrackRequest("b", _reader(150), 150, at_least=True), TrackRequest("a", read_a, 400))
+    kept = caught.value  # le demandeur garde l'exception
+    store.get(TrackRequest("c", _reader(400), 400))  # A évincée
+    gc.collect()
+    assert "a" not in store.cached() and refs[0]() is None and kept is not None

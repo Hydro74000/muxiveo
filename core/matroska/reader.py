@@ -1262,6 +1262,7 @@ class MatroskaReader:
         read_payload: bool = True,
         first_lace_only: bool = False,
         on_cluster: Callable[[], None] | None = None,
+        before_payload: Callable[[int], None] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         """Yield SimpleBlock and BlockGroup frames, including all lacing modes.
 
@@ -1272,6 +1273,7 @@ class MatroskaReader:
         créer les objets des frames suivantes que le writer n'utilise pas.
         ``on_cluster`` est appelé à l'entrée de chaque Cluster parcouru, même sans
         bloc retenu (annulation d'une piste rare : l'exception levée interrompt la lecture).
+        ``before_payload(taille)`` : appelé pour chaque bloc retenu avant la lecture de sa charge (débit préalable).
         """
         if read_payload:
             with self.path.open("rb") as fh:
@@ -1283,16 +1285,17 @@ class MatroskaReader:
                     with closing(mapped):
                         # Les erreurs de parsing ne déclenchent jamais un
                         # second parcours qui dupliquerait les paquets émis.
-                        yield from self._blocks_windowed(mapped, track_numbers, first_lace_only, on_cluster)
+                        yield from self._blocks_windowed(mapped, track_numbers, first_lace_only, on_cluster,
+                                                         before_payload)
                     return
         yield from self._blocks_stream(
             track_numbers=track_numbers, read_payload=read_payload,
-            first_lace_only=first_lace_only, on_cluster=on_cluster,
+            first_lace_only=first_lace_only, on_cluster=on_cluster, before_payload=before_payload,
         )
 
     def _blocks_windowed(
         self, data: _WindowedInput, track_numbers: set[int] | None, first_lace_only: bool,
-        on_cluster: Callable[[], None] | None = None,
+        on_cluster: Callable[[], None] | None = None, before_payload: Callable[[int], None] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         scale_ns = self.timestamp_scale_ns()
         segment = self.segment()
@@ -1335,6 +1338,8 @@ class MatroskaReader:
                     track_no = first & 0x7F if vint_len == 1 else _read_vint_value(data[payload_offset:payload_offset + vint_len])[0]
                     if track_numbers is not None and track_no not in track_numbers:
                         continue
+                    if before_payload is not None:
+                        before_payload(cursor - payload_offset)
                     yield from self._decode_block(
                         data, timestamp, raw_offset=payload_offset, raw_end=cursor,
                         timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
@@ -1365,6 +1370,8 @@ class MatroskaReader:
                     references = tuple(int.from_bytes(item, "big", signed=True) for item in values.get(0xFB, []))
                     duration_raw = values.get(0x9B)
                     duration_ticks = int.from_bytes(duration_raw[0], "big") if duration_raw else None
+                    if before_payload is not None:
+                        before_payload(block_end - block_offset)
                     yield from self._decode_block(
                         data, timestamp, raw_offset=block_offset, raw_end=block_end,
                         timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
@@ -1382,6 +1389,7 @@ class MatroskaReader:
     def _blocks_stream(
         self, *, track_numbers: set[int] | None = None, read_payload: bool = True,
         first_lace_only: bool = False, on_cluster: Callable[[], None] | None = None,
+        before_payload: Callable[[int], None] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         size = self.path.stat().st_size
         scale_ns = self.timestamp_scale_ns()
@@ -1408,6 +1416,8 @@ class MatroskaReader:
                             continue
                         decoded: Iterator[MatroskaBlock] | tuple[MatroskaBlock, ...]
                         if read_payload:
+                            if before_payload is not None:
+                                before_payload(child.size)
                             fh.seek(child.payload_offset)
                             raw = _read_exact(fh, child.size)
                             decoded = self._decode_block(
@@ -1474,6 +1484,8 @@ class MatroskaReader:
                                             for key in values)
 
                         if read_payload:
+                            if before_payload is not None:
+                                before_payload(block_elem.size)
                             fh.seek(block_elem.payload_offset)
                             raw = _read_exact(fh, block_elem.size)
                             decoded = self._decode_block(

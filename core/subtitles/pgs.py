@@ -936,23 +936,14 @@ def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], *,
                       on_temporary: Callable[[int], None] | None = None,
                       on_settle: Callable[[int], None] | None = None,
                       check: Callable[[], None] | None = None) -> PgsTrack:
-    """Piste PGS depuis des blocs Matroska décodés (instant ns, ``BlockDuration`` ns, charge) ; ``on_temporary`` :
-    chaque charge jusqu'à l'arrivée de la suivante (lâchée en amont), segment à cheval en attente ; segments gardés
-    débités par :func:`_group`."""
-    temporary = on_temporary or _ignore
-    stream = _SegmentStream(temporary=temporary)
+    """Piste PGS depuis des blocs Matroska décodés (instant ns, ``BlockDuration`` ns, charge ; débitée par son
+    lecteur) ; ``on_temporary`` : segment à cheval en attente ; segments gardés débités par :func:`_group`."""
+    stream = _SegmentStream(temporary=on_temporary or _ignore)
 
     def segments() -> Iterator[tuple[int, int | None, bytes]]:
-        previous = 0
         for time_ns, duration_ns, payload in blocks:
-            if previous:
-                temporary(-previous)  # charge précédente lâchée par le lecteur et le découpage
-            previous = len(payload)
-            temporary(previous)
             yield from stream.feed(time_ns, duration_ns, payload)
-            del payload
-        if previous:
-            temporary(-previous)
+            del payload  # lâchée avant la demande du bloc suivant
         stream.close()
 
     warnings: list[str] = BoundedWarnings()
@@ -1049,8 +1040,15 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
     except ContentEncodingError as exc:
         raise PgsReadError(f"Sous-titres PGS : encodage de la piste non pris en charge ({exc}).") from exc
 
+    temporary = on_temporary or _ignore
+    debited = [0]
+
+    def before(size: int) -> None:  # bloc brut, sa copie éventuelle et les sorties du décodage, avant toute lecture
+        debited[0] = 2 * size + encodings.frame_bound(size)
+        temporary(debited[0])
+
     def blocks() -> Iterator[tuple[int, int | None, bytes]]:
-        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster):
+        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster, before_payload=before):
             time_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
@@ -1059,8 +1057,12 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
             except ContentEncodingError as exc:
                 raise PgsReadError(f"Sous-titres PGS : bloc illisible ({exc}).") from exc
             del block
-            yield time_ns, duration_ns, payload  # débitée par track_from_blocks
-            del payload  # lâchée avant le bloc suivant
+            size = len(payload)
+            temporary(size - debited[0])  # débit ramené à la charge décodée seule
+            debited[0] = 0
+            yield time_ns, duration_ns, payload
+            del payload  # lâchée par le découpage et ici : rendue avant la demande du bloc suivant
+            temporary(-size)
 
     try:
         return track_from_blocks(blocks(), budget=budget, on_kept=on_kept, on_temporary=on_temporary,
