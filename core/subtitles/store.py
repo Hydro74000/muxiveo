@@ -67,6 +67,11 @@ class TrackLoad:
         self._debit(int(size))
         self.temporary += int(size)
 
+    def settle(self, size: int) -> None:
+        """``size`` octets d'un tampon devenus gardés (objet affiché) : transfert sans toucher au plafond."""
+        self.temporary -= int(size)
+        self.durable += int(size)
+
     def _debit(self, size: int) -> None:
         """Au-delà de la réservation, débit sur le plafond ou refus (rien de compté) ; rendus : le débit au-delà de la
         réservation revient au plafond."""
@@ -327,6 +332,9 @@ class SubtitleTrackStore:
             if pending.abandoned:
                 self._orphans -= 1
             release = load.held
+            leftover = load.budget.used  # réservations de décodage laissées par une erreur, rendues après détachement
+            if leftover:
+                load.budget.release(leftover)
             if error is None and owner:  # lecture abandonnée (sans demandeur) : jamais publiée
                 entry = self._entries.get(request.key)
                 if entry is None:

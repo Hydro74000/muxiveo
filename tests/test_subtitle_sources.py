@@ -30,12 +30,12 @@ from core.subtitles.sources import (
     source_files,
     source_key,
 )
-from core.subtitles.store import StoreRefused, SubtitleTrackStore, TrackRequest
+from core.subtitles.store import StoreRefused, SubtitleTrackStore, TrackLoad, TrackRequest
 from core.subtitles.vobsub import VobSubReadError, read_vobsub
 from core.subtitles.vobsub import track_from_blocks as vobsub_from_blocks
 from core.workflows.common import native_stream_inputs
 from tests._bluray_ts import rle
-from tests.test_subtitles_pgs import GLYPH, clear, end, ods, pcs, pds, show, stamped, sup
+from tests.test_subtitles_pgs import GLYPH, clear, end, ods, ods_raw, pcs, pds, show, stamped, sup, wds
 from tests.test_subtitles_pgs import _el, _uint
 from tests.test_subtitles_pgs import _mkv as pgs_mkv
 from tests.test_subtitles_vobsub import COLORS, OPAQUE, PRIVATE, STA, STP, colcon, shown, spu
@@ -492,12 +492,18 @@ def _expected_pgs(track) -> int:
 
 def test_pgs_debits_are_exact_and_a_shown_object_is_never_given_back_early() -> None:
     segments, replaced = _scenario()
-    kept: list[int] = []
-    track = track_from_segments(segments, on_kept=kept.append)
+    load = TrackLoad(DecodeBudget(1 << 30), 0)
+    temporary: list[int] = []
+
+    def held(size: int) -> None:
+        temporary.append(size)
+        load.grow_temporary(size)
+
+    track = track_from_segments(segments, on_kept=load.grow, on_temporary=held, on_settle=load.settle)
     assert len(track.states) == 4 and any("inconnu" in warning for warning in track.warnings)
-    assert sum(kept) == _expected_pgs(track)
-    assert min(itertools.accumulate(kept)) >= 0
-    assert -(replaced + 128) not in kept  # l'objet affiché n'est jamais rendu, même remplacé ou purgé
+    assert load.durable == _expected_pgs(track) and load.temporary == 0
+    assert min(itertools.accumulate(temporary)) >= 0
+    assert -(replaced + 128) not in temporary  # l'objet affiché n'est jamais rendu, même remplacé ou purgé
 
 
 def test_every_refused_debit_leaves_nothing_counted() -> None:
@@ -509,16 +515,19 @@ def test_every_refused_debit_leaves_nothing_counted() -> None:
         def read(load, refused=refused):
             seen, balance = [0], [0]
 
-            def debit(size: int) -> None:
-                if size > 0:
-                    seen[0] += 1
-                    if seen[0] == refused:
-                        raise StoreRefused("Sous-titres : refus injecté.")
-                balance[0] += size
-                assert balance[0] >= 0, "débit rendu deux fois"
-                load.grow(size)
+            def debit(grow):
+                def counted(size: int) -> None:
+                    if size > 0:
+                        seen[0] += 1
+                        if seen[0] == refused:
+                            raise StoreRefused("Sous-titres : refus injecté.")
+                    balance[0] += size
+                    assert balance[0] >= 0, "débit rendu deux fois"
+                    grow(size)
+                return counted
 
-            return track_from_segments(segments, on_kept=debit, budget=load.budget)
+            return track_from_segments(segments, on_kept=debit(load.grow), on_temporary=debit(load.grow_temporary),
+                                       on_settle=load.settle, budget=load.budget)
 
         with pytest.raises(StoreRefused, match="injecté"):
             store.get(TrackRequest(("refus", refused), read))
@@ -527,7 +536,7 @@ def test_every_refused_debit_leaves_nothing_counted() -> None:
 
 def _debits(segments) -> list[int]:
     kept: list[int] = []
-    track_from_segments(segments, on_kept=kept.append)
+    track_from_segments(segments, on_kept=kept.append, on_temporary=kept.append, on_settle=lambda _size: None)
     return kept
 
 
@@ -655,7 +664,8 @@ def test_a_replaced_object_is_dropped_before_its_debit_is_given_back(monkeypatch
             alive_at_release.extend(len(found.rle) for ref in made if (found := ref()) is not None
                                     and len(found.rle) + 128 == -size)
 
-    track_from_segments(stamped((1.0, show()), *preload, (4.0, clear())), on_kept=kept)
+    track_from_segments(stamped((1.0, show()), *preload, (4.0, clear())), on_kept=kept, on_temporary=kept,
+                        on_settle=lambda _size: None)  # transfert d'un objet affiché : pas un rendu
     assert len(made) == 3 and alive_at_release == []
 
 
@@ -669,3 +679,80 @@ def test_a_sup_file_is_given_back_before_the_states_are_built(tmp_path) -> None:
     release = events.index(("tampon", -size))
     segments = sum(len(display_set.segments) for display_set in read_pgs(path).display_sets)
     assert events[0] == ("tampon", size) and release == 1 + segments  # regroupement, fichier rendu, puis états
+
+
+def test_a_block_stays_debited_while_the_next_one_is_awaited() -> None:
+    big = bytes([0x99]) + (60_000).to_bytes(2, "big") + bytes(60_000)
+    balance: list[int] = []
+    during_wait: list[int] = []
+
+    def blocks():
+        yield S, None, big * 8 + b"".join(show())
+        during_wait.append(sum(balance))  # le lecteur attend le bloc suivant : la charge précédente vit encore
+        yield 2 * S, None, b"".join(clear())
+
+    pgs_mod.track_from_blocks(blocks(), on_temporary=balance.append)
+    assert during_wait == [len(big) * 8 + len(b"".join(show()))] and sum(balance) == 0
+
+
+def test_preloaded_objects_stay_temporary_and_never_raise_the_floor() -> None:
+    rng = random.Random(9)
+    rows = [[rng.randint(0, 1) for _ in range(300)] for _ in range(30)]
+    preload = (2.0, [pcs([], state=0), *ods(1, rows), end()])  # objet 1 jamais affiché
+    segments = stamped((1.0, show()), preload, (3.0, show(GLYPH[::-1])))
+    load = TrackLoad(DecodeBudget(1 << 30), 0)
+    seen: list[tuple[int, int]] = []
+    real = pgs_mod._snapshot
+
+    def spy(epoch, pixels, warnings, index):
+        seen.append((load.durable, load.temporary))
+        return real(epoch, pixels, warnings, index)
+
+    pgs_mod_snapshot = pytest.MonkeyPatch()
+    pgs_mod_snapshot.setattr(pgs_mod, "_snapshot", spy)
+    try:
+        track = track_from_segments(segments, on_kept=load.grow, on_temporary=load.grow_temporary,
+                                    on_settle=load.settle)
+    finally:
+        pgs_mod_snapshot.undo()
+    one = len(rle([list(row) for row in rows]))
+    assert seen[1][1] >= one + 128 and load.floor == load.durable == _expected_pgs(track) and load.temporary == 0
+
+
+def test_an_invalid_fragment_is_dropped_before_its_debit_is_given_back(monkeypatch) -> None:
+    made: list[weakref.ref] = []
+    real = pgs_mod._Fragment
+
+    def tracked(*args, **kwargs):
+        found = real(*args, **kwargs)
+        made.append(weakref.ref(found))
+        return found
+
+    monkeypatch.setattr(pgs_mod, "_Fragment", tracked)
+    data = rle([[1] * 200 for _ in range(20)])
+    broken = [pcs([(0, 0, False, 100, 900)]), wds([(0, 100, 900, 200, 20)]), pds([(1, 235, 128, 128, 255)]),
+              *ods_raw(0, 200, 20, data, parts=2, length_delta=5), end()]  # longueur annoncée trop grande
+    alive: list[bool] = []
+
+    def held(size: int) -> None:
+        if size < 0:
+            alive.extend(ref() is not None for ref in made)
+
+    track = track_from_segments(stamped((1.0, broken), (2.0, clear())), on_temporary=held)
+    assert made and alive and not any(alive)
+    assert any("incohérente" in warning for warning in track.warnings)
+
+
+def test_a_failed_sup_reading_leaves_its_buffer_to_the_owner(tmp_path) -> None:
+    path = tmp_path / "film.sup"
+    path.write_bytes(sup(*SETS) + b"PG" + bytes(4))  # fin incohérente
+    temporary: list[int] = []
+    with pytest.raises(PgsReadError):
+        read_pgs(path, on_temporary=temporary.append)
+    assert temporary == [path.stat().st_size]  # rendu par le propriétaire après détachement de l'erreur
+    store = SubtitleTrackStore(1 << 30)
+    with pytest.raises(PgsReadError):
+        store.get(TrackRequest("sup", lambda load: read_pgs(path, on_kept=load.grow,
+                                                            on_temporary=load.grow_temporary,
+                                                            on_settle=load.settle, budget=load.budget)))
+    assert store.used == 0
