@@ -11,7 +11,7 @@ from core.subtitles.bitmap_retime import PgsRetimeError, retime_pgs
 from core.subtitles.pgs import rendered, track_from_blocks, track_from_segments
 from core.workflows.cadence import CadenceMismatch, CadenceType
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
-from tests.test_subtitles_pgs import GLYPH, WHITE, YELLOW, S, clear, end, ods, pcs, pds, show, stamped, wds
+from tests.test_subtitles_pgs import GLYPH, PLANE as PLANE_HD, WHITE, YELLOW, S, clear, end, ods, pcs, pds, show, stamped, wds
 
 
 def at(seconds: float) -> int:
@@ -51,7 +51,7 @@ def test_a_constant_shift_copies_every_display_set_byte_for_byte() -> None:
     result = retime_pgs(source, SyncCalibration.linear(500))
     assert [item.payload() for item in result.display_sets] == [b"".join(item.segments)
                                                                 for item in source.display_sets]
-    assert emitted(result) == [(at(1.5), at(2), "copie"), (at(3.5), None, "copie"), (at(5.5), at(2), "copie"),
+    assert emitted(result) == [(at(1.5), None, "copie"), (at(3.5), None, "copie"), (at(5.5), None, "copie"),
                                (at(7.5), None, "copie")]
     again = reread(result)
     assert spans(again) == [(at(1.5), at(3.5), source.states[0].key), (at(5.5), at(7.5), source.states[1].key)]
@@ -110,7 +110,7 @@ def test_once_a_state_is_regenerated_the_rest_of_its_epoch_is_too_until_the_next
                                      (at(14), at(16), second)]
     assert emitted(result) == [(at(1), at(1), "état"), (at(2), None, "effacement"), (at(7), at(1), "état"),
                                (at(8), None, "effacement"), (at(10), at(2), "état"), (at(12), None, "effacement"),
-                               (at(14), at(2), "copie"), (at(16), None, "copie")]
+                               (at(14), None, "copie"), (at(16), None, "copie")]
     assert (result.copied_states, result.regenerated_states) == (1, 2)
 
 
@@ -121,7 +121,7 @@ def test_a_lost_dependency_regenerates_a_state_that_would_otherwise_be_copied() 
     kept = retime_pgs(source, segments((0, 0), (4_000, -1_000)))  # coupe après le chargement : tout recopié
     assert all(item.copied for item in kept.display_sets)
     result = retime_pgs(source, segments((0, 0), (3_000, -1_000)))  # source [3 s, 4 s) coupée, chargement perdu
-    assert emitted(result) == [(at(1), at(1), "copie"), (at(2), None, "copie"), (at(4), at(2), "état"),
+    assert emitted(result) == [(at(1), None, "copie"), (at(2), None, "copie"), (at(4), at(2), "état"),
                                (at(6), None, "effacement")]
     assert spans(reread(result)) == [(at(1), at(2), source.states[0].key), (at(4), at(6), source.states[1].key)]
 
@@ -145,6 +145,7 @@ def test_crop_two_objects_and_forced_flags_survive_the_regeneration() -> None:
     source = track((9.0, two), (12.0, clear()))
     again = reread(retime_pgs(source, SILENCE_AT_10))
     original = source.states[0]
+    assert [(state.start_ns, state.end_ns) for state in again.states] == [(at(9), at(10)), (at(15), at(17))]
     for state in again.states:
         assert (state.key, state.forced, state.position, state.bounds()) == (
             original.key, original.forced, original.position, original.bounds())
@@ -158,7 +159,7 @@ def test_a_negative_start_is_clipped_by_regeneration_and_the_next_epoch_is_copie
     source = track((1.0, show()), (3.0, clear()), (4.0, show(x=300)), (6.0, clear()))
     result = retime_pgs(source, SyncCalibration.linear(-1_500))
     assert spans(reread(result)) == [(0, at(1.5), source.states[0].key), (at(2.5), at(4.5), source.states[1].key)]
-    assert emitted(result) == [(0, at(1.5), "état"), (at(1.5), None, "effacement"), (at(2.5), at(2), "copie"),
+    assert emitted(result) == [(0, at(1.5), "état"), (at(1.5), None, "effacement"), (at(2.5), None, "copie"),
                                (at(4.5), None, "copie")]
 
 
@@ -166,9 +167,9 @@ def test_a_clear_meeting_the_next_state_after_rounding_is_omitted() -> None:
     source = track((1.0, show()), (2.0, clear()), (2.0004, show(GLYPH[::-1], x=300)), (3.0, clear()))
     result = retime_pgs(source, segments((0, 0), (1_500, 5_000)))
     assert emitted(result) == [(at(1), at(0.5), "état"), (at(1.5), None, "effacement"), (at(6.5), at(0.5), "état"),
-                               (at(7), at(1), "copie"), (at(8), None, "copie")]
+                               (at(7.0004), None, "copie"), (at(8), None, "copie")]
     first, second = (state.key for state in source.states)
-    assert spans(reread(result)) == [(at(1), at(1.5), first), (at(6.5), at(7), first), (at(7), at(8), second)]
+    assert spans(reread(result)) == [(at(1), at(1.5), first), (at(6.5), at(7), first), (at(7.0004), at(8), second)]
 
 
 def test_an_open_final_state_keeps_only_its_last_piece_open() -> None:
@@ -206,6 +207,18 @@ def test_a_large_object_is_fragmented_within_the_segment_size_and_renders_alike(
         assert np.array_equal(image.rgba, expected.rgba)
 
 
+def test_generated_composition_numbers_skip_the_next_copied_one_and_wrap() -> None:
+    def numbered(number, x):
+        return [pcs([(0, 0, False, x, 900)], number=number), wds([(0, x, 900, 4, 2)]), pds([(1, *WHITE)]),
+                *ods(0, GLYPH), end()]
+
+    source = track((1.0, numbered(65_535, 100)), (3.0, numbered(5, 300)), (5.0, [pcs([], state=0, number=9), end()]),
+                   (7.0, numbered(0, 500)), (8.0, [pcs([], state=0, number=9), end()]))
+    result = retime_pgs(source, segments((0, 0), (4_000, 1_000)))  # silence au milieu du deuxième état
+    numbers = [(int.from_bytes(item.segments()[0][8:10], "big"), item.copied) for item in result.display_sets]
+    assert numbers == [(65_535, True), (1, False), (2, False), (3, False), (4, False), (0, True), (9, True)]
+
+
 def test_generated_composition_numbers_differ_from_their_neighbours() -> None:
     source = track((1.0, show()), (3.0, clear()), (4.0, show(x=300)), (6.0, clear()))
     result = retime_pgs(source, segments((0, 0), (2_000, 1_000)))
@@ -226,9 +239,112 @@ def test_a_state_replaced_at_the_same_instant_is_copied_with_its_successor() -> 
 def test_a_copied_state_whose_clear_is_cut_gets_a_clear_with_the_windows_of_its_epoch() -> None:
     source = track((1.0, show()), (3.0, clear()), (5.0, show(x=300)), (7.0, clear()))
     result = retime_pgs(source, segments((0, 0), (3_000, -1_000)))  # source [3 s, 4 s) coupée
-    assert emitted(result) == [(at(1), at(2), "copie"), (at(3), None, "effacement"), (at(4), at(2), "copie"),
+    assert emitted(result) == [(at(1), None, "copie"), (at(3), None, "effacement"), (at(4), None, "copie"),
                                (at(6), None, "copie")]
     written = result.display_sets[1].segments()
     assert [segment[0] for segment in written] == [0x16, 0x17, 0x80] and written[0][10] == 0  # PCS normal, WDS
     assert written[1] == wds([(0, 100, 900, 4, 2)])
     assert spans(reread(result)) == [(at(1), at(3), source.states[0].key), (at(4), at(6), source.states[1].key)]
+
+
+# ── Ressources actives : la recopie reproduit chaque époque à l'identique jusqu'au premier jeu non reproduit ──
+def _loader(*segments_: bytes) -> list[bytes]:
+    """Jeu sans END (jamais présenté) : ressources chargées pour la suite de l'époque."""
+    return [pcs([], state=0), *segments_]
+
+
+def test_display_sets_of_a_merged_state_keep_their_source_order() -> None:
+    same = [pcs([(1, 0, False, 100, 900)], state=0), end()]  # objet 1 identique à l'objet 0 : même image
+    source = track((1.0, show()), (2.0, _loader(*ods(1, GLYPH))), (2.0, same), (3.0, clear()))
+    assert len(source.states) == 1 and source.states[0].display_sets == (0, 2)
+    result = retime_pgs(source, SyncCalibration.linear(0))
+    assert [item.source.index for item in result.display_sets] == [0, 1, 2, 3]
+    again = reread(result)
+    assert spans(again) == spans(source) and again.states[0].complete
+
+
+def test_a_state_replaced_at_once_and_a_tiny_state_stay_copied_with_what_depends_on_them() -> None:
+    shifted = [pcs([(0, 0, False, 101, 900)], state=0), end()]  # même objet, autre image, sans purge
+    reuse = [pcs([(0, 0, False, 100, 900)], state=0), end()]
+    source = track((1.0, show()), (1.0, shifted, 0.0002), (3.0, reuse), (4.0, clear()))
+    assert [(state.start_ns, state.end_ns) for state in source.states] == [(at(1), at(1)), (at(1), at(1.0002)),
+                                                                           (at(3), at(4))]
+    result = retime_pgs(source, SyncCalibration.linear(0))
+    assert all(item.copied for item in result.display_sets) and len(result.display_sets) == 4
+    assert spans(reread(result)) == spans(source)
+
+
+def test_a_member_close_to_the_end_keeps_its_source_duration() -> None:
+    source = track((1.0, show()), (2.0001, show(), 0.0002))
+    assert spans(source) == [(at(1), at(2.0003), source.states[0].key)]
+    result = retime_pgs(source, SyncCalibration.linear(500))
+    assert spans(reread(result)) == [(at(1.5), at(2.5003), source.states[0].key)]
+
+
+def test_a_transparent_presentation_stays_hidden_when_its_palette_is_cut() -> None:
+    hidden = _loader(pds([(1, 235, 128, 128, 0)]))  # entrée blanche rendue transparente
+    reuse = [pcs([(0, 0, False, 100, 900)], state=0), end()]
+    source = track((1.0, show()), (2.0, clear()), (3.5, hidden), (5.0, reuse), (6.0, clear()))
+    assert len(source.states) == 1  # présentation de 5 s transparente : aucun état
+    result = retime_pgs(source, segments((0, 0), (3_000, -1_000)))  # source [3 s, 4 s) coupée
+    assert spans(reread(result)) == [(at(1), at(2), source.states[0].key)]
+
+
+def test_the_written_clear_uses_the_window_active_in_the_output() -> None:
+    moved = _loader(wds([(0, 300, 900, 4, 2)]))
+    uses = [pcs([(0, 0, False, 300, 900)], state=0), end()]
+    source = track((1.0, show()), (2.0, moved), (3.0, clear()), (5.0, uses), (6.0, clear()))
+    result = retime_pgs(source, segments((0, 0), (3_000, -1_000)))  # effacement de 3 s coupé
+    assert emitted(result) == [(at(1), None, "copie"), (at(2), None, "copie"), (at(3), None, "effacement"),
+                               (at(4), at(1), "état"), (at(5), None, "effacement")]
+    assert result.display_sets[2].segments()[1] == wds([(0, 300, 900, 4, 2)])
+    assert spans(reread(result)) == [(at(1), at(3), source.states[0].key), (at(4), at(5), source.states[1].key)]
+
+
+def test_the_written_clear_names_only_the_windows_of_its_composition() -> None:
+    windows = wds([(0, 100, 900, 4, 2), (1, 300, 900, 4, 2), (2, 500, 900, 4, 2)])
+    first = [pcs([(0, 2, False, 500, 900)]), windows, pds([(1, *WHITE)]), *ods(0, GLYPH), end()]
+    source = track((1.0, first), (3.0, clear()), (5.0, show(x=300)), (6.0, clear()))
+    result = retime_pgs(source, segments((0, 0), (3_000, -1_000)))
+    assert result.display_sets[1].segments()[1] == wds([(2, 500, 900, 4, 2)])
+
+
+def test_regeneration_keeps_placements_hidden_by_their_crop_like_pgssubdec() -> None:
+    edge = [[1, 0, 0, 0], [0, 0, 0, 0]]  # pixel opaque hors du recadrage
+    two = [pcs([(0, 0, False, 100, 900), (1, 1, True, 300, 900, (1, 0, 3, 2))]),
+           wds([(0, 100, 900, 4, 2), (1, 300, 900, 3, 2)]), pds([(1, *WHITE)]), *ods(0, GLYPH), *ods(1, edge), end()]
+    source = track((9.0, two), (12.0, clear()))
+    assert source.states[0].visible == (True, False)
+    result = retime_pgs(source, SILENCE_AT_10)
+    regenerated = result.display_sets[0].segments()[0]
+    assert regenerated[13] == 2  # deux objets de composition, recadrage et forçage gardés
+    again = reread(result)
+    assert [state.key for state in again.states] == [source.states[0].key] * 2
+    assert [placement.crop for placement in again.states[0].placements] == [None, (1, 0, 3, 2)]
+    assert [placement.forced for placement in again.states[0].placements] == [False, True]
+
+
+def test_regenerated_palettes_write_all_entries_and_keep_explicit_zero_ones() -> None:
+    two = [pcs([(0, 0, False, 100, 900)]), wds([(0, 100, 900, 4, 2)]), pds([(1, *WHITE), (2, 0, 0, 0, 0)]),
+           *ods(0, GLYPH), end()]
+    result = retime_pgs(track((9.0, two), (12.0, clear())), SILENCE_AT_10)
+    palette = next(segment for segment in result.display_sets[0].segments() if segment[0] == 0x14)
+    assert len(palette) == 3 + 2 + 256 * 5 and palette[5 + 2 * 5:5 + 3 * 5] == bytes([2, 0, 0, 0, 0])
+    assert palette[5 + 3 * 5:5 + 4 * 5] == bytes([3, 16, 128, 128, 0])  # non définie : noir transparent
+
+
+@pytest.mark.parametrize("colour, exact", [(YELLOW, True), ((81, 90, 240, 255), False)])
+def test_colours_defined_under_another_plane_height_are_reencoded_for_the_regenerated_plane(colour, exact) -> None:
+    small = (720, 480)
+    defined = [pcs([], plane=PLANE_HD), wds([(0, 100, 400, 4, 2)]), pds([(1, *colour)]), *ods(0, GLYPH), end()]
+    shown = [pcs([(0, 0, False, 100, 400)], plane=small, state=0), end()]
+    source = track((1.0, defined), (9.0, shown), (12.0, clear(plane=small)))
+    original = source.states[0]
+    result = retime_pgs(source, SILENCE_AT_10)
+    again = reread(result)
+    assert bool(result.warnings) is not exact
+    with rendered(original) as expected, rendered(again.states[0]) as image:
+        gap = np.abs(image.rgba.astype(int) - expected.rgba.astype(int)).max()
+    assert (gap == 0) if exact else (0 < gap <= 4)
+    if exact:
+        assert [state.key for state in again.states] == [original.key] * 2

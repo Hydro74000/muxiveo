@@ -19,10 +19,10 @@ pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg requi
 PLANE = (720, 480)
 
 
-def _frame(path: Path, time_s: float) -> np.ndarray:
-    """Image RGB du sous-titre incrusté sur fond noir à ``time_s`` (instants du fichier conservés)."""
+def _frame(path: Path, time_s: float, background: str = "black") -> np.ndarray:
+    """Image RGB du sous-titre incrusté sur ``background`` à ``time_s`` (instants du fichier conservés)."""
     result = subprocess.run(
-        ["ffmpeg", "-v", "error", "-copyts", "-f", "lavfi", "-i", f"color=c=black:s={PLANE[0]}x{PLANE[1]}:r=10",
+        ["ffmpeg", "-v", "error", "-copyts", "-f", "lavfi", "-i", f"color=c={background}:s={PLANE[0]}x{PLANE[1]}:r=10",
          "-canvas_size", f"{PLANE[0]}x{PLANE[1]}", "-i", str(path), "-filter_complex", "[0:v][1:s]overlay",
          "-ss", f"{time_s:.3f}", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
         check=True, capture_output=True, timeout=120)
@@ -35,12 +35,15 @@ def _check(tmp_path: Path, sets, calibration: SyncCalibration, pairs, blanks) ->
     result = retime_pgs(track_from_segments(stamped(*sets)), calibration)
     output = tmp_path / "output.sup"
     output.write_bytes(sup(*((item.time_ns / S, item.segments()) for item in result.display_sets)))
-    for before, after in pairs:
-        expected = _frame(source, before)
-        assert expected.any(), before
-        assert np.array_equal(_frame(output, after), expected), (before, after)
+    for before, after in pairs:  # deux fonds : un pixel transparent n'y prend pas la même valeur qu'un pixel opaque
+        for background in ("black", "0x406080"):
+            expected = _frame(source, before, background)
+            assert (expected != expected[0, 0]).any(), before
+            assert np.array_equal(_frame(output, after, background), expected), (before, after, background)
     for instant in blanks:
-        assert not _frame(output, instant).any(), instant
+        for background in ("black", "0x406080"):
+            image = _frame(output, instant, background)
+            assert (image == image[0, 0]).all(), (instant, background)
 
 
 def test_silence_and_cut_render_like_the_source(tmp_path) -> None:
@@ -67,3 +70,13 @@ def test_a_constant_shift_renders_like_the_source(tmp_path) -> None:
     sets = ((1.0, show(plane=PLANE, x=100, y=400)), (3.0, clear(plane=PLANE)),
             (5.0, show(GLYPH[::-1], plane=PLANE, x=300, y=100)), (7.0, clear(plane=PLANE)))
     _check(tmp_path, sets, SyncCalibration.linear(1_500), pairs=((1.5, 3.0), (5.5, 7.0)), blanks=(4.6, 8.6))
+
+
+def test_a_placement_hidden_by_its_crop_is_still_drawn_like_the_source(tmp_path) -> None:
+    edge = [[1, 0, 0, 0], [0, 0, 0, 0]]  # pixel opaque hors du recadrage : pgssubdec dessine l'objet entier
+    two = [pcs([(0, 0, False, 100, 400), (1, 1, True, 300, 400, (1, 0, 3, 2))], plane=PLANE),
+           wds([(0, 100, 400, 4, 2), (1, 300, 400, 3, 2)]), pds([(1, *WHITE)]), *ods(0, GLYPH), *ods(1, edge), end()]
+    sets = ((2.4, two), (4.8, clear(plane=PLANE)))
+    cadence = CadenceMismatch(CadenceType.CUSTOM, 24.0, 30.0, 0.8)
+    _check(tmp_path, sets, SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=cadence), pairs=((3.0, 4.0),),
+           blanks=(2.9, 6.5))

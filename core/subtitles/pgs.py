@@ -69,6 +69,10 @@ _BT601 = _matrix(1.40200 * 255.0 / 224.0, 0.34414 * 255.0 / 224.0, 0.71414 * 255
 _BT709 = _matrix(1.5747 * 255.0 / 224.0, 0.1873 * 255.0 / 224.0, 0.4682 * 255.0 / 224.0, 1.8556 * 255.0 / 224.0)
 _CROP = bytes(min(255, max(0, value - 1024)) for value in range(2 * 1024 + 256))
 
+#: Entrée non définie telle qu'un décodeur neuf la rend : noir transparent (couleur comprise, que le passage en 4:2:0
+#: d'un rendu mêle aux pixels voisins).
+UNDEFINED_ENTRY = bytes((16, 128, 128, 0))
+
 INCOMPLETE_STATE_WARNING = "PGS : image incomplète à {time} (objet invalide ou non vérifié, ou ressource absente)."
 
 
@@ -142,7 +146,7 @@ class PgsScreenState:
     key: str
     #: Lignes (haut, bas exclu) des pixels non transparents, relevées avec la clé ; ``None`` : non vérifiées.
     ink_rows: tuple[int, int] | None = None
-    #: Palette telle que définie : (Y, Cr, Cb, alpha) × 256, entrées non définies à zéro (régénération d'un jeu).
+    #: Palette telle que définie : (Y, Cr, Cb, alpha) × 256, entrées non définies à :data:`UNDEFINED_ENTRY`.
     palette_ycbcr: bytes | None = None
 
     @property
@@ -468,11 +472,11 @@ def _palette(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> Non
     # Après une purge, pgssubdec peut retrouver d'anciennes entrées dans l'emplacement réutilisé : non reproduit.
     table = bytearray(previous[0] if previous is not None else bytes(1024))
     sources = list(previous[1]) if previous is not None else [-1] * 256
-    raw = bytearray(previous[2] if previous is not None else bytes(1024))
+    raw = bytearray(previous[2] if previous is not None else UNDEFINED_ENTRY * 256)
     bt709 = not 0 < epoch.plane[1] <= 576  # hauteur du jeu (pgssubdec : inconnue = BT.709)
     for offset in range(2, len(data), 5):  # entrée répétée : la dernière (pgssubdec), convertie à sa définition
         entry = data[offset]
-        table[4 * entry:4 * entry + 4] = _entry_rgba(data[offset + 1], data[offset + 2], data[offset + 3],
+        table[4 * entry:4 * entry + 4] = entry_rgba(data[offset + 1], data[offset + 2], data[offset + 3],
                                                        data[offset + 4], bt709)
         sources[entry] = index
         raw[4 * entry:4 * entry + 4] = data[offset + 1:offset + 5]
@@ -1169,12 +1173,12 @@ def palette_rgba(entries: bytes, plane_height: int) -> np.ndarray:
     if len(entries) != 1024:
         raise ValueError(f"palette de {len(entries)} octets, 1 024 attendus (256 entrées Y, Cr, Cb, alpha)")
     bt709 = not 0 < plane_height <= 576
-    converted = b"".join(_entry_rgba(entries[offset], entries[offset + 1], entries[offset + 2], entries[offset + 3],
+    converted = b"".join(entry_rgba(entries[offset], entries[offset + 1], entries[offset + 2], entries[offset + 3],
                                        bt709) for offset in range(0, 1024, 4))
     return np.frombuffer(converted, dtype=np.uint8).reshape(256, 4).copy()
 
 
-def _entry_rgba(luma: int, cr: int, cb: int, alpha: int, bt709: bool) -> bytes:
+def entry_rgba(luma: int, cr: int, cb: int, alpha: int, bt709: bool) -> bytes:
     """Entrée (Y, Cr, Cb, alpha) → RGBA en entiers (``YUV_TO_RGB1_CCIR[_BT709]`` + ``YUV_TO_RGB2_CCIR``, décalage
     arithmétique comme en C) ; transparente : noir transparent."""
     if not alpha:
@@ -1244,7 +1248,8 @@ def state_signature(state: PgsScreenState, *, budget: DecodeBudget | None = None
 
 __all__ = [
     "INCOMPLETE_STATE_WARNING", "MAX_COMPOSITION_OBJECTS", "MAX_DIMENSION", "MAX_EPOCH_OBJECTS", "MAX_EPOCH_PALETTES",
-    "PGS_CODEC_ID", "PgsDisplaySet", "PgsObject", "PgsPlacement", "PgsReadError", "PgsScreenState", "PgsTrack",
-    "RenderedState", "ScreenState", "palette_rgba", "pcs_readable", "read_pgs", "rendered", "screen_state_cues", "screen_states",
-    "state_cues", "state_signature", "sup_segments", "track_from_blocks", "track_from_segments",
+    "PGS_CODEC_ID", "UNDEFINED_ENTRY", "PgsDisplaySet", "PgsObject", "PgsPlacement", "PgsReadError", "PgsScreenState",
+    "PgsTrack", "RenderedState", "ScreenState", "entry_rgba", "palette_rgba", "pcs_readable", "read_pgs", "rendered",
+    "screen_state_cues", "screen_states", "state_cues", "state_signature", "sup_segments", "track_from_blocks",
+    "track_from_segments",
 ]
