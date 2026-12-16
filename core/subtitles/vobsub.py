@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import pixel_hash
-from .budget import BlockReserves, BoundedWarnings, BudgetCache, BudgetExceeded, DecodeBudget, warnings_tuple
+from .budget import (
+    GROUP_DURATION_ONLY, READER_COPIES, BlockReserves, BoundedWarnings, BudgetCache, BudgetExceeded, DecodeBudget,
+    warnings_tuple,
+)
 from .cues import SubtitleCue, SubtitleSyncError, track_timestamp_scale
 from .pgs import RenderedState, screen_state_cues
 from .signature import ImageSignature, image_signature
@@ -858,6 +861,9 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
     try:
         reader = MatroskaReader(Path(path))
         reader.on_cluster = check
+        metadata = READER_COPIES * reader.tracks_bytes()
+        if on_temporary is not None:
+            on_temporary(metadata)  # TrackEntry matérialisées (CodecPrivate, entrées brutes), le temps de la lecture
         tracks = reader.tracks()
     except (OSError, ValueError) as exc:
         raise VobSubReadError(f"Matroska illisible ({exc}).") from exc
@@ -865,11 +871,11 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
         raise VobSubReadError(f"Piste {stream_index} : pas de sous-titres VobSub.")
     buffers = read_buffer_bytes(Path(path))
     if on_temporary is not None:
-        on_temporary(buffers)  # fenêtres du lecteur, le temps de la lecture (erreur : laissé au propriétaire)
+        on_temporary(buffers)  # fenêtres du lecteur, rendues à l'épuisement des blocs (erreur : au propriétaire)
     track = track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_kept=on_kept,
-                              on_temporary=on_temporary, on_settle=on_settle)
+                              on_temporary=on_temporary, on_settle=on_settle, buffers=buffers)
     if on_temporary is not None:
-        on_temporary(-buffers)
+        on_temporary(-metadata)
     return track
 
 
@@ -880,7 +886,7 @@ def _private_params(encodings: TrackEncodings, private: bytes, warnings: list[st
     from core.matroska.content_encoding import ContentEncodingError
 
     bound = encodings.private_bound(len(private))
-    reserve = bound + max(bound, len(private))
+    reserve = bound + 4 * max(bound, len(private))  # décodée, texte, puis ligne trouvée, épurée, découpée
     temporary(reserve)
     try:
         decoded = encodings.decode_private(private)
@@ -896,7 +902,7 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
                       budget: DecodeBudget | None = None,
                       on_kept: Callable[[int], None] | None = None,
                       on_temporary: Callable[[int], None] | None = None,
-                      on_settle: Callable[[int], None] | None = None) -> VobSubTrack:
+                      on_settle: Callable[[int], None] | None = None, buffers: int = 0) -> VobSubTrack:
     """Piste VobSub lue par ``reader`` (fichier ou flux) ; charges copiées (jamais une vue sur la lecture) ;
     ``on_temporary`` : bloc et sorties du décodage débités avant la lecture, ``on_settle`` : charge gardée ;
     ``on_kept`` : paquets et états ; ``on_cluster`` : annulation. ``TrackTimestampScale``
@@ -926,7 +932,7 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
         nonlocal undated
         time_ns, ticks, dated = 0, 0, True
         for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster,
-                                   before_payload=reserves.before):
+                                   before_payload=reserves.before, group_values=GROUP_DURATION_ONLY):
             laces, rank = block.lace_count, block.lace_index
             if rank == 0:
                 reserves.arrived()
@@ -958,6 +964,8 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
             temporary(len(payload) - bound)
             yield frame_ns, duration_ns, payload
         reserves.close()
+        if buffers:
+            temporary(-buffers)  # tampons du lecteur lâchés avec lui : rendus avant la construction des états
 
     try:
         result = track_from_blocks(blocks(), default_duration_ns=default_ns, budget=budget, on_kept=on_kept,

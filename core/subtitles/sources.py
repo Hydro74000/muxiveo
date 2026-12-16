@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import pgs, vobsub
-from .budget import BudgetExceeded, DecodeBudget
+from .budget import READER_COPIES, BudgetExceeded, DecodeBudget
 from .cues import (
     CANCELLED_MESSAGE,
     MATROSKA_SUFFIXES,
@@ -144,6 +144,18 @@ def _estimate(path: Path, entry: dict, payload: dict, cancel_event: threading.Ev
     return 0, False
 
 
+def _metadata_bytes(path: Path) -> int:
+    """TrackEntry qu'un lecteur Matroska matérialise pour ``path`` (borne : taille de Tracks × copies)."""
+    if path.suffix.lower() not in MATROSKA_SUFFIXES:
+        return 0
+    from core.matroska.reader import MatroskaReader
+
+    try:
+        return READER_COPIES * MatroskaReader(path).tracks_bytes()
+    except (OSError, ValueError):
+        return 0
+
+
 def _matroska_track(path: Path, payload: dict, index: int,
                     cancel_event: threading.Event | None) -> tuple[MatroskaReader, MatroskaTrack] | None:
     """Lecteur et piste d'un Matroska dont les TrackEntry sont les flux de FFmpeg, sinon ``None``."""
@@ -221,7 +233,7 @@ def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _Cancel
               on_kept: Callable[[int], None] | None, on_temporary: Callable[[int], None] | None,
               on_settle: Callable[[int], None] | None, work_dir: Path | None) -> PgsTrack | VobSubTrack:
     """Piste lue par un producteur FFmpeg (copie en Matroska sur un pipe, origine retirée par FFmpeg) ; tampons du
-    producteur débités jusqu'à sa fermeture (erreur : débit laissé au propriétaire de la lecture)."""
+    producteur débités jusqu'à l'épuisement de ses blocs, qui le ferme (erreur : débit laissé au propriétaire)."""
     from core.runner import TaskCancelledError
     from core.workflows.common.native_stream_inputs import STREAM_READ_BUFFER_BYTES, StreamInputs, StreamTrackSpec
 
@@ -237,19 +249,20 @@ def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _Cancel
             tracks = reader.tracks()
             if len(tracks) != 1:
                 raise SubtitleSyncError(f"Flux {index} de {path.name} : {len(tracks)} pistes reçues de FFmpeg.")
+            buffers = STREAM_READ_BUFFER_BYTES if on_temporary is not None else 0  # rendus avec le producteur
             if codec == PGS_CODEC:
                 track = pgs.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
-                                              on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle)
+                                              on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle,
+                                              buffers=buffers)
             else:
                 track = vobsub.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
-                                                 on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle)
+                                                 on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle,
+                                                 buffers=buffers)
         except TaskCancelledError as exc:
             raise SubtitleSyncError(CANCELLED_MESSAGE) from exc
         except (RuntimeError, OSError, ValueError) as exc:
             watch.check()
             raise SubtitleSyncError(f"Lecture du flux {index} de {path.name} par FFmpeg impossible ({exc}).") from exc
-    if on_temporary is not None:
-        on_temporary(-STREAM_READ_BUFFER_BYTES)  # producteur fermé : tampons lâchés
     return track
 
 
@@ -303,16 +316,23 @@ def read_bitmap_track(path: Path, stream: int | str | None = None, *, ffmpeg: st
 
 def bitmap_request(path: Path, stream: int | str | None = None, *, ffmpeg: str = "ffmpeg",
                    ffprobe: str = "ffprobe", cancel_event: threading.Event | None = None,
-                   cache: PreparationCache | None = None, work_dir: Path | None = None) -> TrackRequest:
-    """Requête du magasin pour une piste image : sonde faite ici (flux, codec, taille attendue)."""
+                   cache: PreparationCache | None = None, work_dir: Path | None = None,
+                   store: SubtitleTrackStore | None = None) -> TrackRequest:
+    """Requête du magasin pour une piste image : sonde faite ici (flux, codec, taille attendue), métadonnées des
+    pistes lues sous un compte du magasin."""
     path = Path(path)
     payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
     entry = _resolve(path, payload, stream, ffprobe, cancel_event, cache)
-    route = _route(path, entry, payload, cancel_event)
+    try:
+        with (store or shared_store()).account() as account:
+            account.add(2 * _metadata_bytes(path))  # TrackEntry de deux lecteurs au plus à la fois
+            route = _route(path, entry, payload, cancel_event)
+            estimate, at_least = _estimate(path, entry, payload, cancel_event)
+    except BudgetExceeded as exc:
+        raise StoreRefused(f"Sous-titres : métadonnées des pistes de {path.name} refusées ({exc}).") from exc
     key = source_key(path, int(entry["index"]), ffmpeg if route == "ffmpeg" else None)
     if key is None:
         raise SubtitleSyncError(f"{path.name} : fichier illisible.")
-    estimate, at_least = _estimate(path, entry, payload, cancel_event)
 
     def read(load: TrackLoad) -> BitmapTrack:
         return replace(_read(path, entry, payload, route, ffmpeg=ffmpeg, cancel_event=load.cancel_event,
@@ -326,7 +346,8 @@ def load_bitmap_track(path: Path, stream: int | str | None = None, *, store: Sub
                       pin: bool = False, cancel_event: threading.Event | None = None, ffmpeg: str = "ffmpeg",
                       ffprobe: str = "ffprobe", cache: PreparationCache | None = None) -> BitmapTrack:
     """Piste image chargée par le magasin (``pin`` : épinglée, à rendre par ``store.unpin(clé)``)."""
-    request = bitmap_request(path, stream, ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=cancel_event, cache=cache)
+    request = bitmap_request(path, stream, ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=cancel_event, cache=cache,
+                             store=store)
     return (store or shared_store()).get(request, cancel_event=cancel_event, pin=pin)
 
 
@@ -335,8 +356,8 @@ def load_bitmap_pair(reference: tuple[Path, int | str | None], target: tuple[Pat
                      cancel_event: threading.Event | None = None, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                      cache: PreparationCache | None = None) -> tuple[BitmapTrack, BitmapTrack]:
     """Référence et cible admises ensemble par le magasin ; si elles ne peuvent cohabiter : refus immédiat."""
-    requests = [bitmap_request(path, stream, ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=cancel_event, cache=cache)
-                for path, stream in (reference, target)]
+    requests = [bitmap_request(path, stream, ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=cancel_event, cache=cache,
+                               store=store) for path, stream in (reference, target)]
     return (store or shared_store()).get_pair(*requests, cancel_event=cancel_event, pin=pin)
 
 

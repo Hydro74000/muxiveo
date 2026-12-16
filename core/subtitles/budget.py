@@ -92,6 +92,8 @@ class DecodeBudget:
 #: Copies d'un bloc que le lecteur Matroska peut tenir à la fois (brut ou fenêtre agrandie, enfant Block d'un
 #: BlockGroup en flux, charge encodée, frames lacées).
 READER_COPIES = 4
+#: Seul élément de BlockGroup lu pour les sous-titres image (durée) : références et annexes parcourues sans être gardées.
+GROUP_DURATION_ONLY = frozenset({0x9B})
 
 
 class BlockReserves:
@@ -193,4 +195,4 @@ class BudgetCache(Generic[_K, _V]):
         return len(self._entries)
 
 
-__all__ = ["BlockReserves", "BoundedWarnings", "BudgetCache", "BudgetExceeded", "CACHE_ENTRY_OVERHEAD", "DEFAULT_DECODE_BUDGET_BYTES", "DecodeBudget", "READER_COPIES", "WARNINGS_LIMIT", "warnings_tuple"]
+__all__ = ["BlockReserves", "GROUP_DURATION_ONLY", "BoundedWarnings", "BudgetCache", "BudgetExceeded", "CACHE_ENTRY_OVERHEAD", "DEFAULT_DECODE_BUDGET_BYTES", "DecodeBudget", "READER_COPIES", "WARNINGS_LIMIT", "warnings_tuple"]

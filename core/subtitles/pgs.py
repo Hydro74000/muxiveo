@@ -20,7 +20,10 @@ import numpy as np
 from core.bluray_p7.pgs import END, EPOCH_START, ODS, PCS, PDS, WDS, PgsDecodeError, decode_rle, decode_rle_cost
 
 from . import pixel_hash
-from .budget import BlockReserves, BoundedWarnings, BudgetCache, BudgetExceeded, DecodeBudget, warnings_tuple
+from .budget import (
+    GROUP_DURATION_ONLY, READER_COPIES, BlockReserves, BoundedWarnings, BudgetCache, BudgetExceeded, DecodeBudget,
+    warnings_tuple,
+)
 from .cues import LAST_CUE_DEFAULT_MS, SubtitleCue, SubtitleSyncError, to_source_axis, track_timestamp_scale
 from .signature import ImageSignature, image_signature
 
@@ -1001,6 +1004,9 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
     try:
         reader = MatroskaReader(path)
         reader.on_cluster = check
+        metadata = READER_COPIES * reader.tracks_bytes()
+        if on_temporary is not None:
+            on_temporary(metadata)  # TrackEntry matérialisées (CodecPrivate, entrées brutes), le temps de la lecture
         tracks = reader.tracks()
     except (OSError, ValueError) as exc:
         raise PgsReadError(f"Matroska illisible ({exc}).") from exc
@@ -1008,11 +1014,11 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
         raise PgsReadError(f"Piste {stream_index} : pas de sous-titres PGS.")
     buffers = read_buffer_bytes(path)
     if on_temporary is not None:
-        on_temporary(buffers)  # fenêtres du lecteur, le temps de la lecture (erreur : laissé au propriétaire)
+        on_temporary(buffers)  # fenêtres du lecteur, rendues à l'épuisement des blocs (erreur : au propriétaire)
     track = track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_kept=on_kept,
-                              on_temporary=on_temporary, on_settle=on_settle)
+                              on_temporary=on_temporary, on_settle=on_settle, buffers=buffers)
     if on_temporary is not None:
-        on_temporary(-buffers)
+        on_temporary(-metadata)
     return track
 
 
@@ -1033,7 +1039,7 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
                       budget: DecodeBudget | None = None,
                       on_kept: Callable[[int], None] | None = None,
                       on_temporary: Callable[[int], None] | None = None,
-                      on_settle: Callable[[int], None] | None = None) -> PgsTrack:
+                      on_settle: Callable[[int], None] | None = None, buffers: int = 0) -> PgsTrack:
     """Piste PGS lue par ``reader`` (fichier ou flux) ; charges copiées (jamais une vue sur la lecture) ;
     ``on_kept`` / ``on_temporary`` : voir :func:`track_from_blocks` ; ``on_cluster`` : annulation. ``TrackTimestampScale``
     autre que 1 : refus (instants des blocs calculés sans elle)."""
@@ -1051,7 +1057,7 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
 
     def blocks() -> Iterator[tuple[int, int | None, bytes]]:
         for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster,
-                                   before_payload=reserves.before):
+                                   before_payload=reserves.before, group_values=GROUP_DURATION_ONLY):
             if block.lace_index == 0:
                 reserves.arrived()
             time_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
@@ -1070,6 +1076,8 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
             del payload  # lâchée par le découpage et ici : rendue avant la demande de la frame suivante
             temporary(-size)
         reserves.close()
+        if buffers:
+            temporary(-buffers)  # tampons du lecteur lâchés avec lui : rendus avant la construction des états
 
     try:
         return track_from_blocks(blocks(), budget=budget, on_kept=on_kept, on_temporary=on_temporary,

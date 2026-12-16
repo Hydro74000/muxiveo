@@ -479,10 +479,11 @@ class _ProducerReader(StreamedMatroskaReader):
         first_lace_only: bool = False,
         on_cluster: Callable[[], None] | None = None,
         before_payload: Callable[[int], None] | None = None,
+        group_values: frozenset[int] | None = None,
     ) -> Iterator[MatroskaBlock]:
         stream = super().blocks(
             track_numbers=track_numbers, read_payload=read_payload, first_lace_only=first_lace_only,
-            on_cluster=on_cluster, before_payload=before_payload,
+            on_cluster=on_cluster, before_payload=before_payload, group_values=group_values,
         )
         try:
             yield from stream

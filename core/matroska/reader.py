@@ -897,6 +897,11 @@ class MatroskaReader:
                 tags.append(MatroskaTag(targets, tuple(values)))
         return tuple(tags)
 
+    def tracks_bytes(self) -> int:
+        """Taille de l'élément Tracks (en-tête seul lu) : borne des métadonnées que :meth:`tracks` matérialise."""
+        element = self._first_level1(self.TRACKS_ID)
+        return element.size or 0 if element is not None else 0
+
     def tracks(self) -> list["MatroskaTrack"]:
         """Return core TrackEntry metadata while retaining its raw EBML body."""
         if self._tracks_cache is not None:
@@ -1276,6 +1281,7 @@ class MatroskaReader:
         first_lace_only: bool = False,
         on_cluster: Callable[[], None] | None = None,
         before_payload: Callable[[int], None] | None = None,
+        group_values: frozenset[int] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         """Yield SimpleBlock and BlockGroup frames, including all lacing modes.
 
@@ -1287,7 +1293,8 @@ class MatroskaReader:
         ``on_cluster`` est appelé à l'entrée de chaque Cluster parcouru, même sans
         bloc retenu (annulation d'une piste rare : l'exception levée interrompt la lecture).
         ``before_payload(taille)`` : appelé pour chaque bloc retenu, avec la taille de l'élément entier (BlockGroup :
-        annexes comprises), avant toute lecture de ses données (débit préalable).
+        annexes comprises), avant toute lecture de ses données (débit préalable). ``group_values`` : éléments de
+        BlockGroup lus (identifiants ; défaut : tous ceux que :class:`MatroskaBlock` représente).
         """
         if read_payload:
             with self.path.open("rb") as fh:
@@ -1300,16 +1307,18 @@ class MatroskaReader:
                         # Les erreurs de parsing ne déclenchent jamais un
                         # second parcours qui dupliquerait les paquets émis.
                         yield from self._blocks_windowed(mapped, track_numbers, first_lace_only, on_cluster,
-                                                         before_payload)
+                                                         before_payload, group_values)
                     return
         yield from self._blocks_stream(
             track_numbers=track_numbers, read_payload=read_payload,
             first_lace_only=first_lace_only, on_cluster=on_cluster, before_payload=before_payload,
+            group_values=group_values,
         )
 
     def _blocks_windowed(
         self, data: _WindowedInput, track_numbers: set[int] | None, first_lace_only: bool,
         on_cluster: Callable[[], None] | None = None, before_payload: Callable[[int], None] | None = None,
+        group_values: frozenset[int] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         scale_ns = self.timestamp_scale_ns()
         segment = self.segment()
@@ -1360,14 +1369,16 @@ class MatroskaReader:
                     )
                 elif element_id == 0xA0:  # BlockGroup
                     yield from self._windowed_group(data, payload_offset, cursor, timestamp, scale_ns, track_numbers,
-                                                    first_lace_only, before_payload)
+                                                    first_lace_only, before_payload, group_values)
 
     def _windowed_group(
         self, data: _WindowedInput, start: int, end: int, timestamp: int, scale_ns: int,
         track_numbers: set[int] | None, first_lace_only: bool, before_payload: Callable[[int], None] | None,
+        group_values: frozenset[int] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         """Frames d'un BlockGroup : Block et piste trouvés à mémoire constante, ``before_payload`` avant toute copie,
-        seuls les éléments utilisés copiés ; rien n'est retenu après la dernière frame."""
+        seuls les éléments demandés copiés ; rien n'est retenu après la dernière frame."""
+        wanted = _GROUP_VALUE_IDS if group_values is None else group_values
         block_offset = block_end = None
         cursor = start
         while cursor < end:
@@ -1392,7 +1403,7 @@ class MatroskaReader:
             if part_size is None:
                 break
             cursor = part_offset + part_size
-            if part_id in _GROUP_VALUE_IDS:
+            if part_id in wanted:
                 values.setdefault(part_id, []).append(data[part_offset:cursor])
             elif part_id not in _REPRESENTED_GROUP_IDS:
                 unrepresented = True
@@ -1416,7 +1427,7 @@ class MatroskaReader:
     def _blocks_stream(
         self, *, track_numbers: set[int] | None = None, read_payload: bool = True,
         first_lace_only: bool = False, on_cluster: Callable[[], None] | None = None,
-        before_payload: Callable[[int], None] | None = None,
+        before_payload: Callable[[int], None] | None = None, group_values: frozenset[int] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         size = self.path.stat().st_size
         scale_ns = self.timestamp_scale_ns()
@@ -1458,16 +1469,20 @@ class MatroskaReader:
                                 timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
                             )
                         yield from decoded
+                        del decoded  # bloc lâché avant le suivant (raw compris)
+                        if read_payload:
+                            del raw
                     elif child.element_id == self.BLOCK_GROUP_ID and child.size is not None:
                         yield from self._stream_group(fh, child, size, timestamp, scale_ns, track_numbers,
-                                                      read_payload, first_lace_only, before_payload)
+                                                      read_payload, first_lace_only, before_payload, group_values)
 
     def _stream_group(
         self, fh: BinaryIO, child: EbmlElement, size: int, timestamp: int, scale_ns: int,
         track_numbers: set[int] | None, read_payload: bool, first_lace_only: bool,
-        before_payload: Callable[[int], None] | None,
+        before_payload: Callable[[int], None] | None, group_values: frozenset[int] | None = None,
     ) -> Iterator["MatroskaBlock"]:
         """Frames d'un BlockGroup du parcours séquentiel (mêmes règles que :meth:`_windowed_group`)."""
+        wanted = _GROUP_VALUE_IDS if group_values is None else group_values
         assert child.size is not None  # taille connue : vérifiée par l'appelant
         fh.seek(child.payload_offset)
         block_elem = next((part for part in iter_children(fh, child, file_size=size)
@@ -1488,7 +1503,7 @@ class MatroskaReader:
         for part in iter_children(fh, child, file_size=size):
             if part.size is None or part.element_id == self.BLOCK_ID:
                 continue
-            if int.from_bytes(part.element_id, "big") in _GROUP_VALUE_IDS:
+            if int.from_bytes(part.element_id, "big") in wanted:
                 fh.seek(part.payload_offset)
                 values.setdefault(part.element_id, []).append(_read_exact(fh, part.size))
             elif int.from_bytes(part.element_id, "big") not in _REPRESENTED_GROUP_IDS:
@@ -1713,25 +1728,31 @@ class MatroskaReader:
     @classmethod
     def decode_block_group(
         cls, data: bytes, cluster_timestamp: int, *, timestamp_scale_ns: int, first_lace_only: bool = False,
+        group_values: frozenset[int] | None = None,
     ) -> Iterator["MatroskaBlock"]:
-        """Blocs d'un BlockGroup (payload complet) : Block, durée, références et compléments."""
+        """Blocs d'un BlockGroup (payload complet) : Block, durée, références et compléments ; ``group_values`` :
+        éléments lus (les autres sont parcourus sans être gardés)."""
         scale_ns = timestamp_scale_ns
+        wanted = _GROUP_VALUE_IDS if group_values is None else group_values
         values: dict[bytes, list[bytes]] = {}
+        block: bytes | None = None
+        unrepresented = False
         for child_id, child in payload_children(data):
-            values.setdefault(child_id, []).append(child)
-        blocks = values.get(cls.BLOCK_ID)
-        if not blocks:
+            key = int.from_bytes(child_id, "big")
+            if child_id == cls.BLOCK_ID:
+                block = child if block is None else block
+            elif key in wanted:
+                values.setdefault(child_id, []).append(child)
+            elif key not in _REPRESENTED_GROUP_IDS:
+                unrepresented = True
+        if block is None:
             raise ValueError("BlockGroup sans Block")
-        unrepresented = any(
-            int.from_bytes(child_id, "big") not in _REPRESENTED_GROUP_IDS
-            for child_id in values if child_id != cls.BLOCK_ID
-        )
         references = tuple(int.from_bytes(item, "big", signed=True)
                            for item in values.get(cls.REFERENCE_BLOCK_ID, []))
         duration_values = values.get(cls.BLOCK_DURATION_ID)
         duration_ticks = int.from_bytes(duration_values[0], "big") if duration_values else None
         yield from cls._decode_block(
-            blocks[0], cluster_timestamp, timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
+            block, cluster_timestamp, timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
             duration_ms=round(duration_ticks * scale_ns / 1_000_000) if duration_ticks is not None else None,
             duration_ns=duration_ticks * scale_ns if duration_ticks is not None else None,
             references=tuple(round(value * scale_ns / 1_000_000) for value in references),

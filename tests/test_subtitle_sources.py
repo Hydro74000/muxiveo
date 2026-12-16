@@ -851,15 +851,27 @@ def _streamed_reader(tmp_path: Path, data: bytes):
     return open_stream_reader(io.BytesIO(data), tmp_path / "header.mkv")
 
 
-def _traced_read(reader) -> tuple[int, int]:
-    """(pointe des allocations, plus fort débit temporaire) d'une lecture PGS."""
+def _traced_read(reader, monkeypatch=None) -> tuple[int, int]:
+    """(pointe des allocations, plus fort débit temporaire) d'une lecture PGS ; avec ``monkeypatch`` : écart le plus
+    grand entre allocations vivantes et débit relevés au même instant, à chaque découpage (rendu en premier, 0)."""
     balance: list[int] = []
+    gaps: list[int] = []
+    if monkeypatch is not None:
+        real_feed = pgs_mod._SegmentStream.feed
+
+        def feed(self, time_ns, duration_ns, payload):
+            gaps.append(tracemalloc.get_traced_memory()[0] - sum(balance))
+            yield from real_feed(self, time_ns, duration_ns, payload)
+
+        monkeypatch.setattr(pgs_mod._SegmentStream, "feed", feed)
     tracemalloc.start()
     try:
         pgs_mod.track_from_reader(reader, reader.tracks()[0], on_temporary=balance.append)
         _current, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
+    if monkeypatch is not None:
+        return max(gaps), 0
     return peak, max(itertools.accumulate(balance))
 
 
@@ -869,6 +881,8 @@ def test_reader_copies_of_a_streamed_block_group_are_covered(tmp_path) -> None:
     pgs_mkv(path, [(1000, None, unknown + b"".join(show())), (3000, None, b"".join(clear()))])
     peak, reserved = _traced_read(_streamed_reader(tmp_path, path.read_bytes()))
     assert peak <= reserved + 512 * 1024
+    gap, _ = _traced_read(_streamed_reader(tmp_path, path.read_bytes()), pytest.MonkeyPatch())
+    assert gap <= 512 * 1024  # au même instant : allocations vivantes couvertes par le débit
 
 
 def test_reader_copies_of_a_laced_simple_block_are_covered(tmp_path) -> None:
@@ -931,7 +945,7 @@ def test_a_compressed_codec_private_is_admitted_before_being_decompressed(tmp_pa
     with pytest.raises(StoreRefused):  # borne de la CodecPrivate (16 Mio) au-delà du plafond : rien décompressé
         SubtitleTrackStore(8 * MIB).get(TrackRequest("serré", read))
     assert calls == []
-    track = SubtitleTrackStore(64 * MIB).get(TrackRequest("large", read))
+    track = SubtitleTrackStore(128 * MIB).get(TrackRequest("large", read))  # 16 Mio + 4 copies d'analyse
     assert track.params.palette is not None and len(track.states) == 1
 
 
@@ -1031,3 +1045,124 @@ def test_children_of_a_block_group_are_walked_without_being_listed(tmp_path, mon
     finally:
         tracemalloc.stop()
     assert len(track_read.states) == 1 and peak < 4 * MIB  # aucune liste des 200 000 enfants
+
+
+
+def _pgs_file(path: Path, clusters: bytes, extra_tracks: bytes = b"") -> Path:
+    track = _el(0xAE, _uint(0xD7, 1) + _uint(0x73C5, 1) + _uint(0x83, 0x11) + _el(0x86, b"S_HDMV/PGS"))
+    info = _el(0x1549A966, _uint(0x2AD7B1, 1_000_000))
+    ebml = _el(0x1A45DFA3, _el(0x4282, b"matroska") + _uint(0x4287, 4) + _uint(0x4285, 2))
+    path.write_bytes(ebml + _el(0x18538067, info + _el(0x1654AE6B, track + extra_tracks) + clusters))
+    return path
+
+
+def _sequential(monkeypatch) -> None:
+    from core.matroska import reader as reader_mod
+
+    def refused(*_args, **_kwargs):
+        raise OSError("parcours par fenêtres écarté")
+
+    monkeypatch.setattr(reader_mod._WindowedInput, "__init__", refused)
+
+
+def test_a_large_simple_block_is_dropped_before_the_next_block_group(tmp_path, monkeypatch) -> None:
+    big = (bytes([0x99]) + (60_000).to_bytes(2, "big") + bytes(60_000)) * 50 + b"".join(show())  # ≈ 3 Mio
+    clusters = (_el(0x1F43B675, _uint(0xE7, 1000) + _el(0xA3, bytes([0x81, 0, 0, 0x80]) + big))
+                + b"".join(_el(0x1F43B675, _uint(0xE7, 3000 + 1000 * rank) + _el(0xA0, _el(
+                    0xA1, bytes([0x81, 0, 0, 0]) + b"".join(clear())))) for rank in range(3)))
+    reader = MatroskaReader(_pgs_file(tmp_path / "simple.mkv", clusters))
+    _sequential(monkeypatch)
+    alive: list[bool] = []
+    real_feed = pgs_mod._SegmentStream.feed
+
+    def feed(self, time_ns, duration_ns, payload):
+        if time_ns >= 3 * S:
+            alive.append(any(len(big) <= trace.size <= len(big) + 64 for trace in tracemalloc.take_snapshot().traces))
+        yield from real_feed(self, time_ns, duration_ns, payload)
+
+    monkeypatch.setattr(pgs_mod._SegmentStream, "feed", feed)
+    tracemalloc.start()
+    try:
+        pgs_mod.track_from_reader(reader, reader.tracks()[0])
+    finally:
+        tracemalloc.stop()
+    assert alive == [False, False, False]
+
+
+@pytest.mark.parametrize("route", ["fenêtres", "séquentiel", "flux"])
+def test_reference_blocks_are_walked_without_being_kept(tmp_path, monkeypatch, route) -> None:
+    references = b"\xfb\x81\x01" * 100_000  # 100 000 ReferenceBlock : 300 Ko encodés
+    group = _el(0xA0, _el(0xA1, bytes([0x81, 0, 0, 0]) + b"".join(show())) + references + _uint(0x9B, 2000))
+    clusters = _el(0x1F43B675, _uint(0xE7, 1000) + group)
+    path = _pgs_file(tmp_path / "references.mkv", clusters)
+    if route == "séquentiel":
+        _sequential(monkeypatch)
+    reader = _streamed_reader(tmp_path, path.read_bytes()) if route == "flux" else MatroskaReader(path)
+    data = path.read_bytes() if route == "flux" else b""
+    tracemalloc.start()
+    try:
+        track = pgs_mod.track_from_reader(reader, reader.tracks()[0])
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(track.states) == 1 and track.states[0].end_ns == 3 * S  # durée lue
+    assert peak < 3 * MIB + len(data)  # aucune collection de 100 000 références
+
+
+def test_a_long_codec_private_line_is_parsed_within_its_reservation(tmp_path) -> None:
+    from core.matroska.content_encoding import track_encodings
+
+    path = tmp_path / "vob.mkv"
+    private = b"   # " + b"x" * (15 * MIB) + b"   \n" + PRIVATE  # une très longue ligne, puis les paramètres
+    vobsub_mkv(path, [(1000, None, shown())], private=private, zlib_frames=True)
+    track = MatroskaReader(path).tracks()[0]
+    encodings = track_encodings(track)
+    balance: list[int] = []
+    warnings: list[str] = []
+    tracemalloc.start()
+    try:
+        params = vobsub_mod._private_params(encodings, track.codec_private, warnings, balance.append)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert params.palette is not None and sum(balance) == 0
+    assert peak <= max(itertools.accumulate(balance))  # réserve tenue pendant toute l'analyse
+
+
+def test_a_large_codec_private_of_another_track_is_admitted_before_being_read(tmp_path, probe) -> None:
+    other = _el(0xAE, _uint(0xD7, 2) + _uint(0x73C5, 2) + _uint(0x83, 0x11) + _el(0x86, b"S_TEXT/UTF8")
+                + _el(0x63A2, bytes(4 * MIB)))
+    clusters = _el(0x1F43B675, _uint(0xE7, 1000) + _el(0xA0, _el(0xA1, bytes([0x81, 0, 0, 0]) + b"".join(show()))))
+    path = _pgs_file(tmp_path / "autre.mkv", clusters, other)
+    probe["payload"] = {"format": {"start_time": "0.000000", "format_name": "matroska,webm"},
+                        "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"},
+                                    {"index": 1, "codec_type": "subtitle", "codec_name": "subrip"}]}
+    with pytest.raises(StoreRefused, match="métadonnées"):  # 2 × 4 × 4 Mio avant la lecture des pistes
+        bitmap_request(path, store=SubtitleTrackStore(16 * MIB))
+    store = SubtitleTrackStore(128 * MIB)
+    assert len(load_bitmap_track(path, store=store).track.states) == 1 and store.used == sum(
+        size for size, _pins in store.cached().values())
+
+
+@pytest.mark.parametrize("codec", ["hdmv_pgs_subtitle", "dvd_subtitle"])
+def test_reader_buffers_are_given_back_before_the_states_are_built(tmp_path, monkeypatch, codec) -> None:
+    path = tmp_path / "piste.mkv"
+    if codec == "hdmv_pgs_subtitle":
+        pgs_mkv(path, [(1000, None, b"".join(show())), (3000, None, b"".join(clear()))])
+        module = pgs_mod
+    else:
+        vobsub_mkv(path, [(1000, None, shown())])
+        module = vobsub_mod
+    load = TrackLoad(DecodeBudget(1 << 30), 0)
+    seen: list[int] = []
+    real = module.screen_states
+
+    def spy(*args, **kwargs):
+        seen.append(load.temporary)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "screen_states", spy)
+    read = pgs_mod.read_pgs if codec == "hdmv_pgs_subtitle" else vobsub_mod.read_vobsub
+    read(path, on_kept=load.grow, on_temporary=load.grow_temporary, on_settle=load.settle)
+    metadata = 4 * MatroskaReader(path).tracks_bytes()
+    assert seen == [metadata] and load.temporary == 0  # fenêtres rendues, métadonnées encore tenues par le lecteur

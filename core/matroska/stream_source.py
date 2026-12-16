@@ -186,8 +186,8 @@ class MatroskaStreamSource:
         self._check_in_segment(size, "Cluster")
         return size
 
-    def blocks(self, *, first_lace_only: bool = False,
-               before_payload: Callable[[int], None] | None = None) -> Iterator[MatroskaBlock]:
+    def blocks(self, *, first_lace_only: bool = False, before_payload: Callable[[int], None] | None = None,
+               group_values: frozenset[int] | None = None) -> Iterator[MatroskaBlock]:
         """Blocs du flux, dans l'ordre ; à usage unique, après :meth:`read_header` ; ``before_payload(taille)`` avant
         la lecture de chaque bloc."""
         if not self._header_read:
@@ -195,13 +195,13 @@ class MatroskaStreamSource:
         if self._blocks_started:
             raise ValueError("Blocs du flux Matroska déjà lus (lecture unique).")
         self._blocks_started = True
-        return self._iter_blocks(first_lace_only, before_payload)
+        return self._iter_blocks(first_lace_only, before_payload, group_values)
 
-    def _iter_blocks(self, first_lace_only: bool,
-                     before_payload: Callable[[int], None] | None = None) -> Iterator[MatroskaBlock]:
+    def _iter_blocks(self, first_lace_only: bool, before_payload: Callable[[int], None] | None = None,
+                     group_values: frozenset[int] | None = None) -> Iterator[MatroskaBlock]:
         cluster_size = self._pending_cluster
         while cluster_size is not None:
-            yield from self._cluster_blocks(cluster_size, first_lace_only, before_payload)
+            yield from self._cluster_blocks(cluster_size, first_lace_only, before_payload, group_values)
             cluster_size = None
             # Éléments suivants : autre Cluster, ou éléments de fin (Cues, Tags) ignorés.
             while True:
@@ -222,7 +222,8 @@ class MatroskaStreamSource:
                 self._stream.skip(size, "élément de fin")
 
     def _cluster_blocks(self, cluster_size: int, first_lace_only: bool,
-                        before_payload: Callable[[int], None] | None = None) -> Iterator[MatroskaBlock]:
+                        before_payload: Callable[[int], None] | None = None,
+                        group_values: frozenset[int] | None = None) -> Iterator[MatroskaBlock]:
         end = self._stream.position + cluster_size
         timestamp: int | None = None
         while self._stream.position < end:
@@ -249,6 +250,7 @@ class MatroskaStreamSource:
                 else:
                     yield from MatroskaReader.decode_block_group(
                         data, timestamp, timestamp_scale_ns=self._scale_ns, first_lace_only=first_lace_only,
+                        group_values=group_values,
                     )
             else:
                 self._stream.skip(size, "élément de Cluster")
@@ -282,9 +284,11 @@ class StreamedMatroskaReader(MatroskaReader):
         first_lace_only: bool = False,
         on_cluster: Callable[[], None] | None = None,
         before_payload: Callable[[int], None] | None = None,
+        group_values: frozenset[int] | None = None,
     ) -> Iterator[MatroskaBlock]:
         del read_payload  # le flux est lu tel quel, payload compris
-        for block in self._source.blocks(first_lace_only=first_lace_only, before_payload=before_payload):
+        for block in self._source.blocks(first_lace_only=first_lace_only, before_payload=before_payload,
+                                         group_values=group_values):
             if on_cluster is not None:
                 on_cluster()  # flux sans positions de Cluster : rappel à chaque bloc lu
             if track_numbers is None or block.track_number in track_numbers:
