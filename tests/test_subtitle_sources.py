@@ -487,7 +487,8 @@ def _expected_pgs(track) -> int:
     """Débit attendu d'une piste lue par ``track_from_segments`` (forfaits du lecteur, calcul indépendant)."""
     segments = sum(len(segment) + 128 for display_set in track.display_sets for segment in display_set.segments)
     objects = {id(found): found for state in track.states for found in state.objects if found is not None}
-    palettes = {id(state.palette): state.palette for state in track.states if state.palette is not None}
+    palettes = {id(table): table for state in track.states for table in (state.palette, state.palette_ycbcr)
+                if table is not None}
     return (segments + sum(len(found.rle) + 128 for found in objects.values())
             + sum(len(palette) + 128 for palette in palettes.values())
             + sum(512 + 256 * len(state.placements) + 40 * (len(state.display_sets) + len(state.dependencies))

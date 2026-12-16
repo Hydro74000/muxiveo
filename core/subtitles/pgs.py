@@ -142,6 +142,8 @@ class PgsScreenState:
     key: str
     #: Lignes (haut, bas exclu) des pixels non transparents, relevées avec la clé ; ``None`` : non vérifiées.
     ink_rows: tuple[int, int] | None = None
+    #: Palette telle que définie : (Y, Cr, Cb, alpha) × 256, entrées non définies à zéro (régénération d'un jeu).
+    palette_ycbcr: bytes | None = None
 
     @property
     def forced(self) -> bool:
@@ -308,8 +310,9 @@ class _Epoch:
     objects: dict[int, PgsObject | None] = field(default_factory=dict)  # None : objet invalide
     #: Jeu qui a rendu invalide chaque objet ``None`` (provenance de son absence).
     invalidated: dict[int, int] = field(default_factory=dict)
-    #: Table RGBA × 256 (chaque entrée convertie à sa définition) et jeu qui a défini chaque entrée (−1 : non définie).
-    palettes: dict[int, tuple[bytes, tuple[int, ...]]] = field(default_factory=dict)
+    #: Table RGBA × 256 (chaque entrée convertie à sa définition), jeu qui a défini chaque entrée (−1 : non définie)
+    #: et entrées (Y, Cr, Cb, alpha) telles que définies.
+    palettes: dict[int, tuple[bytes, tuple[int, ...], bytes]] = field(default_factory=dict)
     windows: dict[int, tuple[tuple[int, int, int, int], int]] = field(default_factory=dict)
     fragments: dict[int, _Fragment] = field(default_factory=dict)
     composition: tuple[_Composition, ...] = ()
@@ -362,6 +365,12 @@ def _u16(data: bytes, offset: int) -> int:
     return int.from_bytes(data[offset:offset + 2], "big")
 
 
+def pcs_readable(display_set: PgsDisplaySet) -> bool:
+    """PCS appliqué par la machine d'époque : en-tête complet, plan dans les bornes (sinon jeu ignoré)."""
+    pcs = display_set.segments[0][3:]
+    return len(pcs) >= 11 and 0 < _u16(pcs, 0) <= MAX_DIMENSION and 0 < _u16(pcs, 2) <= MAX_DIMENSION
+
+
 def _apply(epoch: _Epoch, display_set: PgsDisplaySet, warnings: list[str]) -> bool:
     """Jeu d'affichage appliqué à l'état d'époque ; ``False`` : PCS illisible, jeu ignoré (rien n'a changé)."""
     index = display_set.index
@@ -370,7 +379,7 @@ def _apply(epoch: _Epoch, display_set: PgsDisplaySet, warnings: list[str]) -> bo
         warnings.append(f"PGS : PCS tronqué (jeu {index}), jeu ignoré.")
         return False
     width, height = _u16(pcs, 0), _u16(pcs, 2)
-    if not (0 < width <= MAX_DIMENSION and 0 < height <= MAX_DIMENSION):
+    if not pcs_readable(display_set):
         warnings.append(f"PGS : plan graphique hors bornes ({width} × {height}, jeu {index}), jeu ignoré.")
         return False
     state, palette_id, count = display_set.composition_state, pcs[9], pcs[10]
@@ -459,13 +468,15 @@ def _palette(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> Non
     # Après une purge, pgssubdec peut retrouver d'anciennes entrées dans l'emplacement réutilisé : non reproduit.
     table = bytearray(previous[0] if previous is not None else bytes(1024))
     sources = list(previous[1]) if previous is not None else [-1] * 256
+    raw = bytearray(previous[2] if previous is not None else bytes(1024))
     bt709 = not 0 < epoch.plane[1] <= 576  # hauteur du jeu (pgssubdec : inconnue = BT.709)
     for offset in range(2, len(data), 5):  # entrée répétée : la dernière (pgssubdec), convertie à sa définition
         entry = data[offset]
         table[4 * entry:4 * entry + 4] = _entry_rgba(data[offset + 1], data[offset + 2], data[offset + 3],
                                                        data[offset + 4], bt709)
         sources[entry] = index
-    epoch.palettes[data[0]] = (bytes(table), tuple(sources))
+        raw[4 * entry:4 * entry + 4] = data[offset + 1:offset + 5]
+    epoch.palettes[data[0]] = (bytes(table), tuple(sources), bytes(raw))
 
 
 def _invalid(epoch: _Epoch, object_id: int, index: int, warnings: list[str], message: str) -> None:
@@ -671,6 +682,7 @@ class _Snapshot:
     complete: bool
     key: str
     ink_rows: tuple[int, int] | None
+    palette_ycbcr: bytes | None
 
 
 def _usable(plane: tuple[int, int], found: PgsObject | None,
@@ -795,14 +807,14 @@ def _snapshot(epoch: _Epoch, pixels: _PixelKeys, warnings: list[str], index: int
         key = digest.hexdigest()
     ink_rows = (min(top for top, _ in ink), max(bottom for _, bottom in ink)) if verified and ink else None
     return _Snapshot(tuple(placements), tuple(objects), tuple(visible), palette, frozenset(dependencies), complete,
-                     key, ink_rows)
+                     key, ink_rows, palette_entry[2] if palette_entry is not None else None)
 
 
 def _state(snapshot: _Snapshot, plane: tuple[int, int], start_ns: int, end_ns: int | None,
            display_sets: tuple[int, ...], dependencies: Iterable[int]) -> PgsScreenState:
     return PgsScreenState(start_ns, end_ns, plane, snapshot.placements, snapshot.objects, snapshot.visible,
                           snapshot.palette, display_sets, tuple(sorted(dependencies)), snapshot.complete,
-                          snapshot.key, snapshot.ink_rows)
+                          snapshot.key, snapshot.ink_rows, snapshot.palette_ycbcr)
 
 
 @dataclass
@@ -860,9 +872,10 @@ def _screen_states_of(display_sets: Iterable[PgsDisplaySet], warnings: list[str]
                     epoch.settle(epoch.held_objects.pop(found.object_id))  # tampon de l'époque devenu durable
                 else:  # déjà remplacé dans l'époque (débit rendu) : débité de nouveau
                     on_kept(len(found.rle) + _KEPT_OVERHEAD)
-        if snapshot.palette is not None and id(snapshot.palette) not in persisted:
-            on_kept(len(snapshot.palette) + _KEPT_OVERHEAD)
-            persisted.add(id(snapshot.palette))
+        for table in (snapshot.palette, snapshot.palette_ycbcr):
+            if table is not None and id(table) not in persisted:
+                on_kept(len(table) + _KEPT_OVERHEAD)
+                persisted.add(id(table))
 
     def close(end_ns: int | None) -> None:
         nonlocal current
@@ -1232,6 +1245,6 @@ def state_signature(state: PgsScreenState, *, budget: DecodeBudget | None = None
 __all__ = [
     "INCOMPLETE_STATE_WARNING", "MAX_COMPOSITION_OBJECTS", "MAX_DIMENSION", "MAX_EPOCH_OBJECTS", "MAX_EPOCH_PALETTES",
     "PGS_CODEC_ID", "PgsDisplaySet", "PgsObject", "PgsPlacement", "PgsReadError", "PgsScreenState", "PgsTrack",
-    "RenderedState", "ScreenState", "palette_rgba", "read_pgs", "rendered", "screen_state_cues", "screen_states",
+    "RenderedState", "ScreenState", "palette_rgba", "pcs_readable", "read_pgs", "rendered", "screen_state_cues", "screen_states",
     "state_cues", "state_signature", "sup_segments", "track_from_blocks", "track_from_segments",
 ]

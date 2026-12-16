@@ -1,0 +1,69 @@
+"""Recalage PGS rendu par FFmpeg (``overlay``) : piste recalée à l'instant de sortie = source à l'instant d'origine."""
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from core.subtitles.bitmap_retime import retime_pgs
+from core.workflows.cadence import CadenceMismatch, CadenceType
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+from tests.test_subtitles_pgs import GLYPH, WHITE, YELLOW, S, clear, end, ods, pcs, pds, show, stamped, sup, wds
+from core.subtitles.pgs import track_from_segments
+
+pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg requis")
+
+PLANE = (720, 480)
+
+
+def _frame(path: Path, time_s: float) -> np.ndarray:
+    """Image RGB du sous-titre incrusté sur fond noir à ``time_s`` (instants du fichier conservés)."""
+    result = subprocess.run(
+        ["ffmpeg", "-v", "error", "-copyts", "-f", "lavfi", "-i", f"color=c=black:s={PLANE[0]}x{PLANE[1]}:r=10",
+         "-canvas_size", f"{PLANE[0]}x{PLANE[1]}", "-i", str(path), "-filter_complex", "[0:v][1:s]overlay",
+         "-ss", f"{time_s:.3f}", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        check=True, capture_output=True, timeout=120)
+    return np.frombuffer(result.stdout, np.uint8).reshape(PLANE[1], PLANE[0], 3)
+
+
+def _check(tmp_path: Path, sets, calibration: SyncCalibration, pairs, blanks) -> None:
+    source = tmp_path / "source.sup"
+    source.write_bytes(sup(*sets))
+    result = retime_pgs(track_from_segments(stamped(*sets)), calibration)
+    output = tmp_path / "output.sup"
+    output.write_bytes(sup(*((item.time_ns / S, item.segments()) for item in result.display_sets)))
+    for before, after in pairs:
+        expected = _frame(source, before)
+        assert expected.any(), before
+        assert np.array_equal(_frame(output, after), expected), (before, after)
+    for instant in blanks:
+        assert not _frame(output, instant).any(), instant
+
+
+def test_silence_and_cut_render_like_the_source(tmp_path) -> None:
+    big = [[(column + row) % 3 for column in range(8)] for row in range(4)]
+    two = [pcs([(0, 0, True, 200, 100, (2, 1, 4, 2)), (1, 1, False, 300, 400)], plane=PLANE),
+           wds([(0, 200, 100, 4, 2), (1, 300, 400, 4, 2)]), pds([(1, *WHITE), (2, *YELLOW)]), *ods(0, big),
+           *ods(1, GLYPH[::-1]), end()]
+    sets = ((9.0, show(plane=PLANE, x=100, y=400)), (12.0, clear(plane=PLANE)), (13.0, two),
+            (14.0, clear(plane=PLANE)))
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 5_000), SyncSegment(13_500, 3_000)))
+    _check(tmp_path, sets, calibration, pairs=((9.5, 9.5), (11.0, 16.0), (13.2, 18.2)), blanks=(12.5, 17.5, 18.7))
+
+
+def test_palette_fade_under_a_cadence_renders_like_the_source(tmp_path) -> None:
+    fade = [pcs([(0, 0, False, 100, 400)], plane=PLANE, state=0, palette_update=True),
+            pds([(1, 235, 128, 128, 128)]), end()]
+    sets = ((2.4, show(plane=PLANE, x=100, y=400)), (3.6, fade), (4.8, clear(plane=PLANE)))
+    cadence = CadenceMismatch(CadenceType.CUSTOM, 24.0, 30.0, 0.8)
+    calibration = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=cadence)
+    _check(tmp_path, sets, calibration, pairs=((3.0, 3.8), (4.2, 5.3)), blanks=(2.9, 6.5))
+
+
+def test_a_constant_shift_renders_like_the_source(tmp_path) -> None:
+    sets = ((1.0, show(plane=PLANE, x=100, y=400)), (3.0, clear(plane=PLANE)),
+            (5.0, show(GLYPH[::-1], plane=PLANE, x=300, y=100)), (7.0, clear(plane=PLANE)))
+    _check(tmp_path, sets, SyncCalibration.linear(1_500), pairs=((1.5, 3.0), (5.5, 7.0)), blanks=(4.6, 8.6))
