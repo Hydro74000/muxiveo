@@ -349,3 +349,18 @@ def test_preview_describes_native_bitmap_steps_and_their_tools(tmp_path):
     disabled = plan_remux(container, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe",
                           sync_rewrite=SyncRewriteSettings(enabled=False))
     assert any("rewrite_enabled" in error for error in disabled.mapping_errors)
+
+
+def test_ui_label_of_an_advanced_vobsub_follows_its_forced_offset_mode():
+    from types import SimpleNamespace
+
+    from core.workflows.common.sync_rewrite import SYNC_REWRITE_OFFSET_LABEL, ui_sync_rewrite_label_for_track
+
+    def label(shift: int, mode: str = "") -> str:
+        track = SimpleNamespace(track_type="subtitle", codec="dvd_subtitle", time_shift_ms=shift, sync_rewrite_mode=mode,
+                                sync_calibration=None, title="", display_info="")
+        return ui_sync_rewrite_label_for_track(track, enabled=True)
+
+    assert label(-800) == "Sync réelle"
+    assert label(-800, "offset") == SYNC_REWRITE_OFFSET_LABEL  # décalage conteneur forcé (A3)
+    assert label(800) == SYNC_REWRITE_OFFSET_LABEL

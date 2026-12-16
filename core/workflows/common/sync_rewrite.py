@@ -492,8 +492,8 @@ def ui_sync_rewrite_preview_for_track(
     if track_type == "subtitle":
         if codec in REWRITE_SUBTITLE_CODECS:
             return SyncRewriteUiPreview(label="Sync réelle", can_toggle=True)
-        if codec == "dvd_subtitle" and offset_ms < 0:  # avance : images recalées (image à cheval sur zéro gardée)
-            return SyncRewriteUiPreview(label="Sync réelle")
+        if codec == "dvd_subtitle" and offset_ms < 0 and not sync_rewrite_forced_offset(track):
+            return SyncRewriteUiPreview(label="Sync réelle")  # avance : images recalées (image à zéro gardée)
         return SyncRewriteUiPreview(label=SYNC_REWRITE_OFFSET_LABEL)
     if track_type == "audio":
         object_audio = track_has_object_audio_metadata(

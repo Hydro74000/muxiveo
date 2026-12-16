@@ -338,28 +338,6 @@ def test_a_transport_stream_mapping_moves_the_bitmap_like_ffmpeg_does(tmp_path, 
     _assert_times(states, [(ref_start + 2500, ref_end + 2500)], "pgs")
 
 
-@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
-def test_a_rewritten_audio_and_a_late_bitmap_of_one_input_keep_their_own_times(tmp_path, backend) -> None:
-    sup_path = tmp_path / "in.sup"
-    sup_path.write_bytes(sup((300.0, show()), (302.0, clear())))
-    source = tmp_path / "shared.mkv"
-    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
-            "-copyts", "-i", str(sup_path), "-map", "0:v", "-map", "1:a", "-map", "2:s", "-c:v", "ffv1",
-            "-c:a", "ac3", "-c:s", "copy", str(source))
-    logs: list[str] = []
-    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
-    output = tmp_path / f"out_{backend}.mkv"
-    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True)
-    workflow.log_message.connect(lambda _level, message: logs.append(message))
-    state = wait_task(workflow.run(RemuxConfig(
-        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
-        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
-        mux_backend=backend, work_dir=tmp_path / "work", sync_calibrations={"0": SILENCE.to_dict()})), timeout=180.0)
-    assert state["failed"] is None, state["failed"]
-    assert any("Sync réelle audio" in line for line in logs)  # l'audio de la même entrée est réécrit
-    _assert_times(_states(output, "pgs", decoded=True), [(303_000, 305_000)], "pgs")
-
-
 def test_shift_subs_writes_the_track_of_a_real_idx_pair_as_mks(tmp_path) -> None:
     from cli.logging import Logger
     from cli.parser import build_parser
@@ -379,9 +357,10 @@ def test_shift_subs_writes_the_track_of_a_real_idx_pair_as_mks(tmp_path) -> None
 
 
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
-def test_seeking_into_the_final_mkv_renders_the_recalibrated_image_like_the_source(tmp_path, backend) -> None:
-    """Non-régression du seek : rendu FFmpeg après une recherche dans le MKV final, à l'instant recalé, égal au rendu
-    de la source à l'instant d'origine (vidéo au format du plan PGS)."""
+def test_seeking_into_the_final_mkv_finds_and_renders_the_recalibrated_image(tmp_path, backend) -> None:
+    """Recherche dans le MKV final juste avant l'image recalée [12 s ; 15 s) puis lecture : image retrouvée et rendue
+    comme la source à l'instant d'origine, absente hors de son intervalle (FFmpeg ne dessine pas une image commencée
+    avant le point de recherche : limite de son décodage, source comprise)."""
     sup_path = tmp_path / "in.sup"
     sup_path.write_bytes(sup((9.0, show(y=500)), (12.0, clear())))
     source = tmp_path / "seek.mkv"
@@ -389,10 +368,51 @@ def test_seeking_into_the_final_mkv_renders_the_recalibrated_image_like_the_sour
             "-map", "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "copy", str(source))
     output = _remux(tmp_path, source, backend)
 
-    def frame(path: Path, time_s: float) -> bytes:
-        return subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{time_s:.3f}", "-i", str(path), "-filter_complex",
-                               "[0:v][0:s]overlay", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
-                              check=True, capture_output=True, timeout=120).stdout
+    def frame(path: Path, seek_s: float, then_s: float) -> bytes:
+        return subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{seek_s:.3f}", "-i", str(path), "-ss", f"{then_s:.3f}",
+                               "-filter_complex", "[0:v][0:s]overlay", "-frames:v", "1", "-f", "rawvideo",
+                               "-pix_fmt", "gray", "-"], check=True, capture_output=True, timeout=120).stdout
 
-    for before, after in ((9.6, 9.6), (11.2, 16.2)):
-        assert frame(output, after) == frame(source, before), (before, after)
+    reference = frame(source, 8.6, 1.0)  # 9,6 s
+    assert max(reference) == 255
+    for seek_s, then_s in ((11.6, 1.0), (11.6, 2.6)):  # 12,6 s et 14,2 s
+        assert frame(output, seek_s, then_s) == reference, (seek_s, then_s)
+    for seek_s, then_s in ((11.0, 0.6), (15.0, 0.6)):  # 11,6 s et 15,6 s : rien
+        assert max(frame(output, seek_s, then_s)) == 0, (seek_s, then_s)
+
+
+def _loudness(path: Path, windows) -> list[float]:
+    """Niveau efficace de la première piste audio de ``path`` dans chaque fenêtre (s)."""
+    import numpy as np
+
+    pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", "8000",
+                          "-f", "f32le", "-"], check=True, capture_output=True, timeout=120).stdout
+    samples = np.frombuffer(pcm, np.float32)
+    return [float(np.sqrt(np.mean(samples[int(a * 8000):int(b * 8000)] ** 2))) for a, b in windows]
+
+
+@pytest.mark.parametrize("route", ["remux", "encode"])
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_a_rewritten_audio_and_a_late_bitmap_of_one_input_keep_their_own_times(tmp_path, qt_app, route,
+                                                                               backend) -> None:
+    sup_path = tmp_path / "in.sup"
+    sup_path.write_bytes(sup((300.0, show()), (302.0, clear())))
+    source = tmp_path / "shared.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=8", "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-copyts", "-i", str(sup_path), "-map", "0:v", "-map", "1:a", "-map", "2:s", "-c:v", "ffv1",
+            "-c:a", "ac3", "-c:s", "copy", str(source))
+    if route == "encode":
+        output = _encode(tmp_path, source, backend, SILENCE, audio=True)
+    else:
+        tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
+        output = tmp_path / f"out_{backend}.mkv"
+        state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True).run(
+            RemuxConfig(sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+                        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+                        mux_backend=backend, work_dir=tmp_path / "work", sync_calibrations={"0": SILENCE.to_dict()})),
+            timeout=180.0)
+        assert state["failed"] is None, state["failed"]
+    _assert_times(_states(output, "pgs", decoded=True), [(303_000, 305_000)], "pgs")
+    # Audio : [0 ; 2 s) gardé, silence de 3 s inséré, [2 s ; 4 s) repris à 5 s.
+    before, gap, after = _loudness(output, ((0.5, 1.5), (2.5, 4.5), (5.5, 6.5)))
+    assert before > 0.05 and after > 0.05 and gap < 0.005, (before, gap, after)  # sinus lavfi : 0,088
