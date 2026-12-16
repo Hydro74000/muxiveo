@@ -298,7 +298,8 @@ class _Retimer:
             else:
                 continue
             if end is not None and end != start and end in self.presented:  # fin due à un jeu : reproduite
-                self.ends.append(_End(end + emitted[display_set.index].time_ns - start, emitted[closing.index],
+                last = emitted[closing.index]  # jamais avant le dernier jeu recopié (décalages tolérés à 1 ns près)
+                self.ends.append(_End(max(end + emitted[display_set.index].time_ns - start, last.time_ns), last,
                                       (self.rank[closing.index], 1), _plane(closing), _frame_rate(closing),
                                       _composition_windows(closing)))
         for display_set in sets[count:]:

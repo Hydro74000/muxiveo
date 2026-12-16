@@ -46,6 +46,8 @@ def emitted(result) -> list[tuple[int, int | None, str]]:
 
 SILENCE_AT_10 = segments((0, 0), (10_000, 5_000))
 CADENCE = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=CadenceMismatch(CadenceType.CUSTOM, 24.0, 30.0, 0.8))
+HIDDEN = [pcs([(0, 0, False, 300, 900, (1, 0, 3, 2))]), wds([(0, 300, 900, 3, 2)]),
+          pds([(0, 16, 128, 128, 0), (1, *WHITE)]), *ods(0, [[1, 0, 0, 0], [0, 0, 0, 0]]), end()]
 INCOMPLETE = [pcs([(0, 0, False, 100, 900)], palette_id=3), wds([(0, 100, 900, 4, 2)]), pds([(1, *WHITE)]),
               *ods(0, GLYPH), end()]
 
@@ -382,11 +384,13 @@ def test_a_member_at_the_very_end_of_its_state_is_never_split_from_it(calibratio
     assert spans(reread(result)) == [(at(1), at(3), source.states[0].key)]
 
 
-def test_a_zero_length_state_is_dropped_when_its_replacer_in_another_epoch_is_not_copied() -> None:
+@pytest.mark.parametrize("first", ["visible", "masquée"])
+def test_a_zero_length_state_is_dropped_when_its_replacer_in_another_epoch_is_not_copied(first) -> None:
     loader = [pcs([], state=0x80), wds([(0, 300, 900, 4, 2)]), pds([(1, *WHITE)]), *ods(0, GLYPH[::-1])]
     replacer = [pcs([(0, 0, False, 300, 900)], state=0), end()]
-    source = track((1.0, show()), (1.0, loader), (1.0, replacer, 1.0))
-    assert [(state.start_ns, state.end_ns) for state in source.states] == [(at(1), at(1)), (at(1), at(2))]
+    source = track((1.0, show() if first == "visible" else HIDDEN), (1.0, loader), (1.0, replacer, 1.0))
+    expected = [(at(1), at(1)), (at(1), at(2))] if first == "visible" else [(at(1), at(2))]
+    assert [(state.start_ns, state.end_ns) for state in source.states] == expected
     result = retime_pgs(source, segments((0, 0), (1_000.1, -1_999.9)))  # source [1,0001 s ; 3 s) coupée
     assert reread(result).states == ()
     assert not any(item.presents for item in result.display_sets)
@@ -428,8 +432,6 @@ def test_resources_loaded_while_an_image_is_shown_stay_with_its_group(object_id)
     assert all(state.complete for state in again.states)
 
 
-HIDDEN = [pcs([(0, 0, False, 300, 900, (1, 0, 3, 2))]), wds([(0, 300, 900, 3, 2)]),
-          pds([(0, 16, 128, 128, 0), (1, *WHITE)]), *ods(0, [[1, 0, 0, 0], [0, 0, 0, 0]]), end()]
 
 
 def test_a_composition_without_state_is_copied_only_when_the_copy_reproduces_its_interval() -> None:
@@ -480,8 +482,23 @@ def test_no_replay_when_everything_is_copied_and_cancellation_is_checked(monkeyp
     class Cancelled(Exception):
         pass
 
-    def cancel() -> None:
-        raise Cancelled
+    calls: list[int] = []
 
+    def cancel() -> None:  # 1er appel : le groupe ; suivants : le rejeu des compositions
+        calls.append(1)
+        if len(calls) == 3:
+            raise Cancelled
+
+    reuse = [pcs([(0, 0, False, 100, 900)], state=0), end()]
+    one_group = track((1.0, show()), (2.0, reuse), (3.0, reuse), (4.0, clear()))
     with pytest.raises(Cancelled):
-        retime_pgs(source, CADENCE, check=cancel)
+        retime_pgs(one_group, CADENCE, check=cancel)
+    assert len(calls) == 3
+
+
+def test_a_written_clear_never_precedes_the_last_copied_member_of_its_state() -> None:
+    source = track((1.0, show()), (3.0, show()), (3.0, show(GLYPH[::-1], x=300)), (4.0, clear()))
+    assert [(state.start_ns, state.end_ns) for state in source.states][0] == (at(1), at(3))
+    result = retime_pgs(source, segments((0, 0), (3_000, 0.000001), (3_000.1, -1_000)))  # 1 ns de plus à 3 s
+    again = reread(result)
+    assert [(state.start_ns, state.end_ns) for state in again.states] == [(at(1), at(3) + 1)]
