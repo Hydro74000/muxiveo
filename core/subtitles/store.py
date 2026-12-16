@@ -140,6 +140,13 @@ class ByteAccount:
             raise BudgetExceeded(f"plafond de mémoire des sous-titres ({_mib(self._store.limit)}) atteint")
         self.held += size
 
+    def reserve(self, size: int, cancel_event: threading.Event | None = None) -> None:
+        """Comme :meth:`add`, en attendant que d'autres rendent de la place ; :class:`StoreRefused` si aucune attente
+        ne peut aboutir (pistes épinglées, rien en cours)."""
+        size = max(0, int(size))
+        self._store._wait_hold(size, cancel_event)
+        self.held += size
+
     def clear(self) -> None:
         self._store.ceiling.release(self.held)
         self.held = 0
@@ -180,6 +187,26 @@ class SubtitleTrackStore:
 
     def account(self) -> ByteAccount:
         return ByteAccount(self)
+
+    def knows(self, key: Hashable) -> bool:
+        """Piste gardée ou en cours de lecture : une demande la rejoindra sans rien relire."""
+        with self._lock:
+            return key in self._entries or key in self._loads
+
+    def _wait_hold(self, size: int, cancel_event: threading.Event | None) -> None:
+        """Débit de ``size`` octets pour un compte ouvert, en attendant tant que d'autres peuvent rendre de la place."""
+        while True:
+            if self.ceiling.hold(size):
+                return
+            with self._changed:
+                pinned = sum(entry.size for entry in self._entries.values() if entry.pins)
+                waiting = (bool(self._loads) or self._accounts > 1 or self._orphans > 0
+                           or any(entry.holds for entry in self._entries.values()))
+                if pinned + size > self.limit or not waiting:
+                    raise StoreRefused(f"Sous-titres : mémoire occupée ({_mib(self.used)} sur {_mib(self.limit)}) ; "
+                                       f"{_mib(size)} refusés.")
+                self._changed.wait(_WAIT_S)
+            _check(cancel_event)
 
     def _open(self, delta: int) -> None:
         with self._changed:

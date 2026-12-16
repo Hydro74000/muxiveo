@@ -144,14 +144,17 @@ def _estimate(path: Path, entry: dict, payload: dict, cancel_event: threading.Ev
     return 0, False
 
 
-def _metadata_bytes(path: Path) -> int:
-    """TrackEntry qu'un lecteur Matroska matérialise pour ``path`` (borne : taille de Tracks × copies)."""
+def _metadata_bytes(path: Path, cancel_event: threading.Event | None) -> int:
+    """TrackEntry qu'un lecteur Matroska matérialise pour ``path`` (borne : taille de Tracks × copies) ; parcours
+    éventuel des Clusters annulable."""
     if path.suffix.lower() not in MATROSKA_SUFFIXES:
         return 0
     from core.matroska.reader import MatroskaReader
 
     try:
-        return READER_COPIES * MatroskaReader(path).tracks_bytes()
+        reader = MatroskaReader(path)
+        reader.on_cluster = lambda: _check(cancel_event)
+        return READER_COPIES * reader.tracks_bytes()
     except (OSError, ValueError):
         return 0
 
@@ -318,24 +321,34 @@ def bitmap_request(path: Path, stream: int | str | None = None, *, ffmpeg: str =
                    ffprobe: str = "ffprobe", cancel_event: threading.Event | None = None,
                    cache: PreparationCache | None = None, work_dir: Path | None = None,
                    store: SubtitleTrackStore | None = None) -> TrackRequest:
-    """Requête du magasin pour une piste image : sonde faite ici (flux, codec, taille attendue), métadonnées des
-    pistes lues sous un compte du magasin."""
+    """Requête du magasin pour une piste image : sonde faite ici (flux, codec) ; route et taille attendue lues sous un
+    compte du magasin, sauf pour une piste déjà gardée ou en cours de lecture (rejointe sans rien relire)."""
     path = Path(path)
+    target = store or shared_store()
     payload = cached_subtitle_payload(path, ffprobe, cancel_event, cache)
     entry = _resolve(path, payload, stream, ffprobe, cancel_event, cache)
-    try:
-        with (store or shared_store()).account() as account:
-            account.add(2 * _metadata_bytes(path))  # TrackEntry de deux lecteurs au plus à la fois
-            route = _route(path, entry, payload, cancel_event)
-            estimate, at_least = _estimate(path, entry, payload, cancel_event)
-    except BudgetExceeded as exc:
-        raise StoreRefused(f"Sous-titres : métadonnées des pistes de {path.name} refusées ({exc}).") from exc
-    key = source_key(path, int(entry["index"]), ffmpeg if route == "ffmpeg" else None)
+    key = source_key(path, int(entry["index"]), ffmpeg)
     if key is None:
         raise SubtitleSyncError(f"{path.name} : fichier illisible.")
+    route: str | None = None
+    estimate, at_least = 0, False
+    if not target.knows(key):
+        with target.account() as account:
+            try:
+                account.reserve(2 * _metadata_bytes(path, cancel_event), cancel_event)  # deux lecteurs au plus
+            except StoreRefused as exc:
+                raise StoreRefused(f"Sous-titres : métadonnées des pistes de {path.name} refusées ({exc}).") from exc
+            route = _route(path, entry, payload, cancel_event)
+            estimate, at_least = _estimate(path, entry, payload, cancel_event)
 
     def read(load: TrackLoad) -> BitmapTrack:
-        return replace(_read(path, entry, payload, route, ffmpeg=ffmpeg, cancel_event=load.cancel_event,
+        chosen = route
+        if chosen is None:  # piste rejointe puis disparue : route décidée ici, métadonnées débitées le temps de le faire
+            metadata = 2 * _metadata_bytes(path, load.cancel_event)
+            load.grow_temporary(metadata)
+            chosen = _route(path, entry, payload, load.cancel_event)
+            load.grow_temporary(-metadata)
+        return replace(_read(path, entry, payload, chosen, ffmpeg=ffmpeg, cancel_event=load.cancel_event,
                              budget=load.budget, on_kept=load.grow, on_temporary=load.grow_temporary,
                              on_settle=load.settle, work_dir=work_dir), key=key)
 

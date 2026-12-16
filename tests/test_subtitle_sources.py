@@ -8,6 +8,7 @@ import os
 import random
 import struct
 import threading
+import time
 import tracemalloc
 import weakref
 import zlib
@@ -229,7 +230,7 @@ def test_tracks_are_loaded_once_by_the_store_and_pinned_on_request(tmp_path, pro
     first = load_bitmap_track(path, store=store, pin=True)
     again = load_bitmap_track(path, store=store)
     assert again is first and len(reads) == 1
-    key = source_key(path, 0)
+    key = source_key(path, 0, "ffmpeg")
     assert first.key == key and read_bitmap_track(path).key is None
     size, pins = store.cached()[key]
     assert pins == 1 and store.used == size > 0
@@ -418,9 +419,9 @@ def test_store_key_of_a_producer_track_names_its_ffmpeg(tmp_path, probe) -> None
     probe["payload"] = _payload(fmt="mpegts")
     keys = {bitmap_request(m2ts, ffmpeg=binary).key for binary in ("ffmpeg-7.1.5", "ffmpeg-8", "ffmpeg-8")}
     assert len(keys) == 2
-    mkv = pgs_mkv_path(tmp_path)
+    mkv = pgs_mkv_path(tmp_path)  # même règle pour une piste native : la clé ne dépend jamais de la route
     probe["payload"] = _payload()
-    assert len({bitmap_request(mkv, ffmpeg=binary).key for binary in ("ffmpeg-7.1.5", "ffmpeg-8")}) == 1
+    assert len({bitmap_request(mkv, ffmpeg=binary).key for binary in ("ffmpeg-7.1.5", "ffmpeg-8")}) == 2
 
 
 def pgs_mkv_path(tmp_path: Path, name: str = "pgs.mkv") -> Path:
@@ -875,17 +876,17 @@ def _traced_read(reader, monkeypatch=None) -> tuple[int, int]:
     return peak, max(itertools.accumulate(balance))
 
 
-def test_reader_copies_of_a_streamed_block_group_are_covered(tmp_path) -> None:
+def test_reader_copies_of_a_streamed_block_group_are_covered(tmp_path, monkeypatch) -> None:
     unknown = (bytes([0x99]) + (60_000).to_bytes(2, "big") + bytes(60_000)) * 64  # ≈ 4 Mio, sans compression
     path = tmp_path / "pgs.mkv"
     pgs_mkv(path, [(1000, None, unknown + b"".join(show())), (3000, None, b"".join(clear()))])
     peak, reserved = _traced_read(_streamed_reader(tmp_path, path.read_bytes()))
     assert peak <= reserved + 512 * 1024
-    gap, _ = _traced_read(_streamed_reader(tmp_path, path.read_bytes()), pytest.MonkeyPatch())
+    gap, _ = _traced_read(_streamed_reader(tmp_path, path.read_bytes()), monkeypatch)
     assert gap <= 512 * 1024  # au même instant : allocations vivantes couvertes par le débit
 
 
-def test_reader_copies_of_a_laced_simple_block_are_covered(tmp_path) -> None:
+def test_reader_copies_of_a_laced_simple_block_are_covered(tmp_path, monkeypatch) -> None:
     frame = (bytes([0x99]) + (60_000).to_bytes(2, "big") + bytes(60_000)) * 32  # ≈ 2 Mio par frame
     block = bytes([0x81, 0, 0, 0x84, 1]) + frame + frame  # piste 1, image clé, laçage fixe, deux frames
     track = _uint(0xD7, 1) + _uint(0x73C5, 1) + _uint(0x83, 0x11) + _el(0x86, b"S_HDMV/PGS")
@@ -895,6 +896,8 @@ def test_reader_copies_of_a_laced_simple_block_are_covered(tmp_path) -> None:
     data = ebml + _el(0x18538067, info + _el(0x1654AE6B, _el(0xAE, track)) + cluster)
     peak, reserved = _traced_read(_streamed_reader(tmp_path, data))
     assert peak <= reserved + 512 * 1024
+    gap, _ = _traced_read(_streamed_reader(tmp_path, data), monkeypatch)
+    assert gap <= 512 * 1024
 
 
 def test_a_block_group_annex_is_admitted_before_being_read(tmp_path, monkeypatch) -> None:
@@ -1166,3 +1169,58 @@ def test_reader_buffers_are_given_back_before_the_states_are_built(tmp_path, mon
     read(path, on_kept=load.grow, on_temporary=load.grow_temporary, on_settle=load.settle)
     metadata = 4 * MatroskaReader(path).tracks_bytes()
     assert seen == [metadata] and load.temporary == 0  # fenêtres rendues, métadonnées encore tenues par le lecteur
+
+
+
+def test_a_second_requester_joins_a_reading_in_flight_without_reading_metadata(tmp_path, probe, monkeypatch) -> None:
+    path = pgs_mkv_path(tmp_path)
+    store = SubtitleTrackStore(1 * MIB)
+    started, release = threading.Event(), threading.Event()
+    real = sources_mod._read
+    calls: list[int] = []
+
+    def slow(*args, **kwargs):
+        calls.append(1)
+        started.set()
+        release.wait(5)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sources_mod, "_read", slow)
+    results: list[object] = []
+
+    def ask() -> None:
+        try:
+            results.append(load_bitmap_track(path, store=store))
+        except BaseException as exc:
+            results.append(exc)
+
+    first = threading.Thread(target=ask)
+    first.start()
+    assert started.wait(5)
+    store.get(TrackRequest("x", lambda load: (load.grow(store.limit - 100), "x")[1]), pin=True)  # 100 octets libres
+    second = threading.Thread(target=ask)
+    second.start()
+    key = source_key(path, 0, "ffmpeg")
+    deadline = time.monotonic() + 5
+    while not (key in store._loads and store._loads[key].requesters == 2):
+        assert time.monotonic() < deadline and not results, results
+        time.sleep(0.01)
+    store.unpin("x")
+    release.set()
+    for thread in (first, second):
+        thread.join(5)
+    assert len(results) == 2 and results[0] is results[1] and calls == [1]
+
+
+def test_measuring_the_track_metadata_is_cancellable(tmp_path) -> None:
+    track = _el(0xAE, _uint(0xD7, 1) + _uint(0x73C5, 1) + _uint(0x83, 0x11) + _el(0x86, b"S_HDMV/PGS"))
+    clusters = b"".join(_el(0x1F43B675, _uint(0xE7, 1000 * rank)) for rank in range(1, 4))
+    info = _el(0x1549A966, _uint(0x2AD7B1, 1_000_000))
+    ebml = _el(0x1A45DFA3, _el(0x4282, b"matroska") + _uint(0x4287, 4) + _uint(0x4285, 2))
+    path = tmp_path / "pistes_en_fin.mkv"  # sans SeekHead, Tracks après les Clusters : parcours des Clusters
+    path.write_bytes(ebml + _el(0x18538067, info + clusters + _el(0x1654AE6B, track)))
+    assert sources_mod._metadata_bytes(path, None) > 0
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(SubtitleSyncError, match="annulée"):
+        sources_mod._metadata_bytes(path, cancel)
