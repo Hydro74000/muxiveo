@@ -218,3 +218,50 @@ def test_pitch_only_calibration_leaves_bitmap_subtitles_untouched(tmp_path):
     assert [mapped.track.track_type for mapped, *_rest in commands] == ["audio"]
     assert effective_calibration(pitch.to_dict(), "subtitle") is None
     assert effective_calibration(pitch.to_dict()) == pitch
+
+
+# ── Sous-titres image (lot B8) ──────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("codec", ["hdmv_pgs_subtitle", "dvd_subtitle", "S_HDMV/PGS", "VobSub"])
+def test_bitmap_subtitles_are_rewritten_only_under_an_effective_calibration(codec):
+    from core.workflows.common.sync_rewrite import REWRITE_BITMAP, normalized_rewrite_codec
+
+    service = SyncRewriteService(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    request = {"source_path": "in.mkv", "stream_index": 1, "track_type": "subtitle", "codec": codec}
+    assert service.decide(**request, offset_ms=256) is None  # décalage constant : conteneur
+    decision = service.decide(**request, offset_ms=0, calibration=_CUT)
+    assert decision is not None and decision.strategy == REWRITE_BITMAP
+    assert decision.codec_key == normalized_rewrite_codec(codec) in {"hdmv_pgs_subtitle", "dvd_subtitle"}
+
+
+def test_bitmap_rewrite_refusals_and_empty_tracks_are_reported(tmp_path, monkeypatch):
+    from core.subtitles import bitmap_artifact
+    from core.subtitles.bitmap_retime import PgsRetimeError
+    from core.workflows.common.sync_rewrite import EmptySubtitleRewrite
+
+    service = SyncRewriteService(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    request = {"source_path": tmp_path / "in.mkv", "stream_index": 1, "track_type": "subtitle",
+               "codec": "hdmv_pgs_subtitle", "offset_ms": 0, "calibration": _CUT, "tmp_dir": tmp_path, "input_idx": 3}
+    monkeypatch.setattr(bitmap_artifact, "write_retimed_bitmap", lambda *_args, **_kwargs: None)
+    with pytest.raises(EmptySubtitleRewrite):
+        service.maybe_materialize(**request)
+
+    def refused(*_args, **_kwargs):
+        raise PgsRetimeError("PGS : image incomplète à 12.000 s")
+
+    monkeypatch.setattr(bitmap_artifact, "write_retimed_bitmap", refused)
+    with pytest.raises(RemuxError, match="12.000 s"):
+        service.maybe_materialize(**request)
+
+
+def test_validation_accepts_a_calibrated_bitmap_only_where_it_is_rewritten(tmp_path):
+    from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+    from core.workflows.remux_validation import track_order_errors
+
+    pgs = TrackEntry(0, "subtitle", "hdmv_pgs_subtitle", "", "fra", "")
+    errors = {}
+    for mode in ("container", "physical"):
+        config = RemuxConfig([SourceInput(tmp_path / "in.mkv", 0, [pgs])], tmp_path / "out.mkv",
+                             [(0, 0, pgs.entry_id)], sync_mode=mode, sync_calibrations={"0": _CUT.to_dict()})
+        errors[mode] = track_order_errors(config, track_order_parts=lambda item: (item[0], item[1], item[2]))
+    assert not any("incompatible" in error for error in errors["container"])
+    assert any("incompatible" in error for error in errors["physical"])

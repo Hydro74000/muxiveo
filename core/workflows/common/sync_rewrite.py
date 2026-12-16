@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Mapping, cast
@@ -42,6 +43,8 @@ TEXT_SUBTITLE_CODECS: frozenset[str] = frozenset({
 })
 
 REWRITE_SUBTITLE_CODECS: frozenset[str] = TEXT_SUBTITLE_CODECS | CONVERT_TO_SRT
+#: Sous-titres image recalés sous une calibration effective (coupes, cadence) ; décalage constant : conteneur.
+BITMAP_REWRITE_SUBTITLE_CODECS: frozenset[str] = frozenset({"hdmv_pgs_subtitle", "dvd_subtitle"})
 REWRITE_AUDIO_CODECS: frozenset[str] = frozenset({"ac3", "eac3", "aac"})
 #: Downmix d'une variante AC-3 (5.1 au plus), comme ``build_audio_variant_command``.
 _DOWNMIX_51_ARGS = ("-ac:a", "6", "-channel_layout:a", "5.1")
@@ -114,6 +117,7 @@ class SyncRewritePreparedInput:
 
 #: Stratégies de réécriture (:class:`RewriteDecision`).
 REWRITE_SUBTITLE = "subtitle"    # texte : horodatages réécrits
+REWRITE_BITMAP = "bitmap"        # PGS / VobSub : états d'écran recalés (recopie ou régénération)
 REWRITE_AUDIO = "audio"          # AC-3 / E-AC-3 / AAC simple : PCM recalé puis réencodé
 REWRITE_ADVANCED = "advanced"    # autre codec, décalage constant : PCM recalé puis réencodé
 REWRITE_COPY_TRIM = "copy_trim"  # codec immersif : paquets copiés à partir de la coupe
@@ -132,6 +136,17 @@ class RewriteDecision:
 
 class EmptySubtitleRewrite(RemuxError):
     """La transformation a supprimé tous les événements de la piste."""
+
+
+class _CallbackEvent(threading.Event):
+    """Événement d'annulation levé aussi par un rappel (``cancel_cb`` du service), pour les lecteurs à événement."""
+
+    def __init__(self, callback: Callable[[], bool] | None) -> None:
+        super().__init__()
+        self._callback = callback
+
+    def is_set(self) -> bool:
+        return super().is_set() or bool(self._callback is not None and self._callback())
 
 
 def _positive_int(value: object) -> int | None:
@@ -168,6 +183,14 @@ def normalized_rewrite_codec(codec: str) -> str:
         "wma-lossless": "wmalossless",
         "wma1": "wmav1",
         "wma2": "wmav2",
+        "pgs": "hdmv_pgs_subtitle",
+        "pgssub": "hdmv_pgs_subtitle",
+        "s-hdmv-pgs": "hdmv_pgs_subtitle",
+        "hdmv-pgs-subtitle": "hdmv_pgs_subtitle",
+        "vobsub": "dvd_subtitle",
+        "dvdsub": "dvd_subtitle",
+        "s-vobsub": "dvd_subtitle",
+        "dvd-subtitle": "dvd_subtitle",
     }
     if compact in aliases:
         return aliases[compact]
@@ -627,7 +650,7 @@ class SyncRewriteService:
         tmp_dir.mkdir(parents=True, exist_ok=True)
         probe, kind, codec_key = decision.probe, decision.kind, decision.codec_key
         self._emit_stage_progress(
-            track_type="subtitle" if decision.strategy == REWRITE_SUBTITLE else "audio",
+            track_type="subtitle" if decision.strategy in (REWRITE_SUBTITLE, REWRITE_BITMAP) else "audio",
             title=title,
             stream_index=int(stream_index),
             probe=probe,
@@ -654,6 +677,17 @@ class SyncRewriteService:
                 codec=codec_key,
                 mode_label="Sync réelle",
             )
+
+        if decision.strategy == REWRITE_BITMAP:
+            assert calib is not None
+            out = self._rewrite_bitmap_subtitle(source=source, stream_index=int(stream_index), tmp_dir=tmp_dir,
+                                                token=token, cancel_cb=cancel_cb, calibration=calib)
+            self._log(f"Sync réelle sous-titre image : images recalées (stream={stream_index}, "
+                      f"{self._calibration_label(calib, offset_ms)}).")
+            # FFmpeg ramène un Matroska image à son premier bloc : départ rendu par l'entrée (comme l'audio).
+            return SyncRewritePreparedInput(path=out, input_idx=int(input_idx), track_type="subtitle",
+                                            codec=codec_key, mode_label="Sync réelle",
+                                            ffmpeg_timestamp_offset_s=self._output_timestamp_offset(out, cancel_cb))
 
         channels_count = decision.channels
         source_offset_s = timestamp_seconds(probe.get("_preroll_input_offset_s"))
@@ -831,6 +865,10 @@ class SyncRewriteService:
         track_type = str(track_type or "").strip().lower()
         codec_key = normalized_rewrite_codec(codec)
         if track_type == "subtitle":
+            if codec_key in BITMAP_REWRITE_SUBTITLE_CODECS:
+                if calib is None:  # décalage constant : porté exactement par le conteneur
+                    return None
+                return RewriteDecision(REWRITE_BITMAP, codec_key)
             if codec_key not in REWRITE_SUBTITLE_CODECS:
                 self._log(
                     "Sync réelle ignorée: sous-titre non texte ou non supporté "
@@ -1271,6 +1309,33 @@ class SyncRewriteService:
         self._run_checked(wrap_cmd, destination, "Encapsulation sous-titre sync réelle échouée", cancel_cb=cancel_cb)
         return destination
 
+    def _rewrite_bitmap_subtitle(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
+                                 cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration) -> Path:
+        """Piste image recalée (:mod:`core.subtitles.bitmap_artifact`) ; plus aucune image : ``EmptySubtitleRewrite``,
+        refus du recalage : ``RemuxError``."""
+        from core.subtitles.bitmap_artifact import write_retimed_bitmap
+        from core.subtitles.cues import SubtitleSyncError
+
+        cancel_event = _CallbackEvent(cancel_cb)
+
+        def check() -> None:
+            if cancel_cb is not None and cancel_cb():
+                raise TaskCancelledError()
+
+        destination = self._unique_path(tmp_dir, f"sync_rewrite_{token}.mks")
+        try:
+            artifact = write_retimed_bitmap(source, stream_index, calibration, destination, ffmpeg=self._ffmpeg,
+                                            ffprobe=self._ffprobe, cancel_event=cancel_event, work_dir=tmp_dir,
+                                            check=check)
+        except SubtitleSyncError as exc:
+            check()
+            raise RemuxError(f"Sync réelle sous-titre image impossible (stream={stream_index}) : {exc}") from exc
+        if artifact is None:
+            raise EmptySubtitleRewrite("La réécriture a supprimé toutes les images du sous-titre.")
+        for warning in artifact.warnings:
+            self._log(warning)
+        return destination
+
     @staticmethod
     def _subtitle_text_plan(codec_key: str) -> tuple[str, str, str]:
         if codec_key in {"ass", "ssa"}:
@@ -1649,6 +1714,8 @@ __all__ = [
     "advanced_rewrite_output_codec",
     "planned_rewrite_codec",
     "REWRITE_AUDIO_CODECS",
+    "BITMAP_REWRITE_SUBTITLE_CODECS",
+    "REWRITE_BITMAP",
     "REWRITE_SUBTITLE_CODECS",
     "SYNC_REWRITE_MODE_AUTO",
     "SYNC_REWRITE_MODE_OFFSET",

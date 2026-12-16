@@ -15,7 +15,7 @@ from core.file_types import windows_filename_error, windows_path_length_error
 from core.workflows.common.metadata import STREAM_SPEC_BY_TRACK_TYPE
 from core.workflows.common.path_safety import same_filesystem_target as _same_filesystem_target
 from core.workflows.common.sync_rewrite import (
-    REWRITE_AUDIO_CODECS, REWRITE_SUBTITLE_CODECS,
+    BITMAP_REWRITE_SUBTITLE_CODECS, REWRITE_AUDIO_CODECS, REWRITE_SUBTITLE_CODECS,
     normalized_rewrite_codec, requested_audio_reencode, track_has_object_audio_metadata,
 )
 from core.workflows.sync_calibration import effective_calibration
@@ -99,8 +99,10 @@ def track_order_errors(config: RemuxConfig, *, track_order_parts: TrackOrderPart
             target_codec = normalized_rewrite_codec(selected_track.codec)
             variant_target = (not physical_audio and selected_track.track_type == "audio"
                               and target_codec != codec and target_codec not in REWRITE_AUDIO_CODECS)
+            # Sous-titre image : recalé par la réécriture conteneur (lot B8) ; préparation physique : pas encore.
+            bitmap_ok = config.sync_mode == "container" and codec in BITMAP_REWRITE_SUBTITLE_CODECS
             unsupported = (
-                selected_track.track_type == "subtitle" and codec not in REWRITE_SUBTITLE_CODECS
+                selected_track.track_type == "subtitle" and codec not in REWRITE_SUBTITLE_CODECS and not bitmap_ok
             ) or (
                 selected_track.track_type == "audio" and (object_audio or codec not in audio_codecs or variant_target)
             )

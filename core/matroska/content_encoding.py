@@ -220,8 +220,16 @@ def decoded_track_entry(track: MatroskaTrack) -> bytes:
     return b"".join(parts)
 
 
+def entry_without(raw_entry: bytes, element_ids: frozenset[bytes]) -> bytes:
+    """Charge d'un TrackEntry sans les éléments ``element_ids`` (ni CRC-32, la charge changeant s'il y en a)."""
+    children = _children(raw_entry)
+    if not any(element_id in element_ids for element_id, _value, _raw in children):
+        return raw_entry
+    return b"".join(raw for element_id, _value, raw in children if element_id not in element_ids | {_CRC32_ID})
+
+
 __all__ = [
     "ALGO_HEADER_STRIPPING", "ALGO_ZLIB", "ContentEncoding", "ContentEncodingError", "MAX_DECODED_BYTES",
-    "SCOPE_FRAMES", "SCOPE_PRIVATE", "TrackEncodings", "UnsupportedContentEncoding", "decoded_track_entry",
+    "SCOPE_FRAMES", "SCOPE_PRIVATE", "TrackEncodings", "UnsupportedContentEncoding", "decoded_track_entry", "entry_without",
     "parse_track_encodings", "track_encodings",
 ]
