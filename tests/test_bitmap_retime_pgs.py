@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from core.subtitles.bitmap_retime import PgsRetimeError, retime_pgs
-from core.subtitles.pgs import rendered, track_from_blocks, track_from_segments
+from core.subtitles.pgs import entry_rgba, entry_ycbcr, rendered, track_from_blocks, track_from_segments
 from core.workflows.cadence import CadenceMismatch, CadenceType
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from tests.test_subtitles_pgs import GLYPH, PLANE as PLANE_HD, WHITE, YELLOW, S, clear, end, ods, pcs, pds, show, stamped, wds
@@ -36,7 +36,7 @@ def segments(*points: tuple[float, float]) -> SyncCalibration:
 
 def emitted(result) -> list[tuple[int, int | None, str]]:
     """Jeux émis : instant, durée, nature (recopie, état régénéré, effacement écrit)."""
-    return [(item.time_ns, item.duration_ns, "copie" if item.copied else ("état" if item.state else "effacement"))
+    return [(item.time_ns, item.duration_ns, "copie" if item.copied else ("état" if item.composition else "effacement"))
             for item in result.display_sets]
 
 
@@ -333,7 +333,7 @@ def test_regenerated_palettes_write_all_entries_and_keep_explicit_zero_ones() ->
     assert palette[5 + 3 * 5:5 + 4 * 5] == bytes([3, 16, 128, 128, 0])  # non définie : noir transparent
 
 
-@pytest.mark.parametrize("colour, exact", [(YELLOW, True), ((81, 90, 240, 255), False)])
+@pytest.mark.parametrize("colour, exact", [(YELLOW, True), ((81, 90, 240, 255), True), ((27, 136, 136, 255), False)])
 def test_colours_defined_under_another_plane_height_are_reencoded_for_the_regenerated_plane(colour, exact) -> None:
     small = (720, 480)
     defined = [pcs([], plane=PLANE_HD), wds([(0, 100, 400, 4, 2)]), pds([(1, *colour)]), *ods(0, GLYPH), end()]
@@ -348,3 +348,64 @@ def test_colours_defined_under_another_plane_height_are_reencoded_for_the_regene
     assert (gap == 0) if exact else (0 < gap <= 4)
     if exact:
         assert [state.key for state in again.states] == [original.key] * 2
+
+
+def test_exact_reencoding_searches_beyond_the_inverse_for_clipped_components() -> None:
+    target = entry_rgba(81, 90, 240, 255, True)  # bleu écrêté à 255
+    found, exact = entry_ycbcr(target, False)
+    assert exact and entry_rgba(*found, False) == target
+    assert entry_ycbcr(entry_rgba(27, 136, 136, 255, True), False)[1] is False  # recherche exhaustive : aucune
+
+
+# ── Relecture n° 2 : groupes, membres en bord d'état, remplaçant d'un état de durée nulle, compositions ──
+def test_an_epoch_start_without_end_between_merged_members_keeps_one_group() -> None:
+    reload = [pcs([], state=0x80), wds([(0, 100, 900, 4, 2)]), pds([(1, *WHITE)]), *ods(0, GLYPH)]  # sans END
+    again_a = [pcs([(0, 0, False, 100, 900)], state=0), end()]
+    source = track((1.0, show()), (2.0, reload), (3.0, again_a), (4.0, clear()))
+    assert [state.display_sets for state in source.states] == [(0, 2)]
+    copied = retime_pgs(source, SyncCalibration.linear(0))
+    assert all(item.copied for item in copied.display_sets) and spans(reread(copied)) == spans(source)
+    result = retime_pgs(source, segments((0, 0), (1_500, 5_000)))
+    key = source.states[0].key
+    assert spans(reread(result)) == [(at(1), at(1.5), key), (at(6.5), at(9), key)]
+
+
+@pytest.mark.parametrize("calibration", [segments((0, 0), (3_000, -1_000)), segments((0, 0), (3_000, 5_000))])
+def test_a_member_at_the_very_end_of_its_state_is_never_split_from_it(calibration) -> None:
+    source = track((1.0, show()), (3.0, show()), (3.0, clear()))
+    assert [(state.display_sets, state.end_ns) for state in source.states] == [((0, 1), at(3))]
+    result = retime_pgs(source, calibration)
+    assert spans(reread(result)) == [(at(1), at(3), source.states[0].key)]
+
+
+def test_a_zero_length_state_is_dropped_when_its_replacer_in_another_epoch_is_not_copied() -> None:
+    loader = [pcs([], state=0x80), wds([(0, 300, 900, 4, 2)]), pds([(1, *WHITE)]), *ods(0, GLYPH[::-1])]
+    replacer = [pcs([(0, 0, False, 300, 900)], state=0), end()]
+    source = track((1.0, show()), (1.0, loader), (1.0, replacer, 1.0))
+    assert [(state.start_ns, state.end_ns) for state in source.states] == [(at(1), at(1)), (at(1), at(2))]
+    result = retime_pgs(source, segments((0, 0), (1_000.1, -1_999.9)))  # source [1,0001 s ; 3 s) coupée
+    assert reread(result).states == ()
+    assert not any(item.presents for item in result.display_sets)
+
+
+def test_a_composition_invisible_for_the_epoch_machine_is_still_regenerated() -> None:
+    edge = [[1, 0, 0, 0], [0, 0, 0, 0]]  # seul pixel opaque hors du recadrage : pgssubdec le dessine
+    hidden = [pcs([(0, 0, False, 300, 900, (1, 0, 3, 2))]), wds([(0, 300, 900, 3, 2)]), pds([(1, *WHITE)]),
+              *ods(0, edge), end()]
+    source = track((2.4, hidden), (4.8, clear()))
+    assert source.states == ()
+    result = retime_pgs(source, CADENCE)
+    assert emitted(result) == [(at(3), at(3), "état"), (at(6), None, "effacement")]
+
+
+def test_merged_presentations_are_regenerated_one_by_one() -> None:
+    edge = [[1, 0, 0, 0], [0, 0, 0, 0]]
+    plus = [pcs([(0, 0, False, 100, 900), (1, 1, False, 300, 900, (1, 0, 3, 2))], state=0),
+            wds([(0, 100, 900, 4, 2), (1, 300, 900, 3, 2)]), *ods(1, edge), end()]
+    source = track((1.0, show()), (2.0, plus), (3.0, clear()))
+    assert [state.display_sets for state in source.states] == [(0, 1)]  # même image pour la machine d'époque
+    result = retime_pgs(source, CADENCE)
+    regenerated = [item for item in result.display_sets if item.composition is not None]
+    assert [(item.time_ns, len(item.composition.placements)) for item in regenerated] == [(at(1.25), 1),
+                                                                                          (at(2.5), 2)]
+    assert spans(reread(result)) == [(at(1.25), at(3.75), source.states[0].key)]

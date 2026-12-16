@@ -40,10 +40,9 @@ def _check(tmp_path: Path, sets, calibration: SyncCalibration, pairs, blanks) ->
             expected = _frame(source, before, background)
             assert (expected != expected[0, 0]).any(), before
             assert np.array_equal(_frame(output, after, background), expected), (before, after, background)
-    for instant in blanks:
+    for instant in blanks:  # référence : le fond seul (source avant son premier jeu)
         for background in ("black", "0x406080"):
-            image = _frame(output, instant, background)
-            assert (image == image[0, 0]).all(), (instant, background)
+            assert np.array_equal(_frame(output, instant, background), _frame(source, 0.0, background)), instant
 
 
 def test_silence_and_cut_render_like_the_source(tmp_path) -> None:
@@ -80,3 +79,16 @@ def test_a_placement_hidden_by_its_crop_is_still_drawn_like_the_source(tmp_path)
     cadence = CadenceMismatch(CadenceType.CUSTOM, 24.0, 30.0, 0.8)
     _check(tmp_path, sets, SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=cadence), pairs=((3.0, 4.0),),
            blanks=(2.9, 6.5))
+
+
+def test_a_composition_hidden_by_its_crop_and_merged_presentations_render_like_the_source(tmp_path) -> None:
+    edge = [[1, 0, 0, 0], [0, 0, 0, 0]]
+    hidden = [pcs([(0, 0, False, 300, 300, (1, 0, 3, 2))], plane=PLANE), wds([(0, 300, 300, 3, 2)]),
+              pds([(1, *WHITE)]), *ods(0, edge), end()]
+    plus = [pcs([(0, 0, False, 100, 400), (1, 1, False, 300, 400, (1, 0, 3, 2))], plane=PLANE, state=0),
+            wds([(0, 100, 400, 4, 2), (1, 300, 400, 3, 2)]), *ods(1, edge), end()]
+    sets = ((1.2, hidden), (1.6, clear(plane=PLANE)), (2.4, show(plane=PLANE, x=100, y=400)), (3.2, plus),
+            (4.0, clear(plane=PLANE)))
+    cadence = CadenceMismatch(CadenceType.CUSTOM, 24.0, 30.0, 0.8)
+    _check(tmp_path, sets, SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=cadence),
+           pairs=((1.28, 1.6), (2.56, 3.2), (3.6, 4.5)), blanks=(2.1, 5.1))

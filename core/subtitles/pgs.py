@@ -146,8 +146,6 @@ class PgsScreenState:
     key: str
     #: Lignes (haut, bas exclu) des pixels non transparents, relevées avec la clé ; ``None`` : non vérifiées.
     ink_rows: tuple[int, int] | None = None
-    #: Palette telle que définie : (Y, Cr, Cb, alpha) × 256, entrées non définies à :data:`UNDEFINED_ENTRY`.
-    palette_ycbcr: bytes | None = None
 
     @property
     def forced(self) -> bool:
@@ -477,7 +475,7 @@ def _palette(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> Non
     for offset in range(2, len(data), 5):  # entrée répétée : la dernière (pgssubdec), convertie à sa définition
         entry = data[offset]
         table[4 * entry:4 * entry + 4] = entry_rgba(data[offset + 1], data[offset + 2], data[offset + 3],
-                                                       data[offset + 4], bt709)
+                                                    data[offset + 4], bt709)
         sources[entry] = index
         raw[4 * entry:4 * entry + 4] = data[offset + 1:offset + 5]
     epoch.palettes[data[0]] = (bytes(table), tuple(sources), bytes(raw))
@@ -686,7 +684,6 @@ class _Snapshot:
     complete: bool
     key: str
     ink_rows: tuple[int, int] | None
-    palette_ycbcr: bytes | None
 
 
 def _usable(plane: tuple[int, int], found: PgsObject | None,
@@ -811,14 +808,14 @@ def _snapshot(epoch: _Epoch, pixels: _PixelKeys, warnings: list[str], index: int
         key = digest.hexdigest()
     ink_rows = (min(top for top, _ in ink), max(bottom for _, bottom in ink)) if verified and ink else None
     return _Snapshot(tuple(placements), tuple(objects), tuple(visible), palette, frozenset(dependencies), complete,
-                     key, ink_rows, palette_entry[2] if palette_entry is not None else None)
+                     key, ink_rows)
 
 
 def _state(snapshot: _Snapshot, plane: tuple[int, int], start_ns: int, end_ns: int | None,
            display_sets: tuple[int, ...], dependencies: Iterable[int]) -> PgsScreenState:
     return PgsScreenState(start_ns, end_ns, plane, snapshot.placements, snapshot.objects, snapshot.visible,
                           snapshot.palette, display_sets, tuple(sorted(dependencies)), snapshot.complete,
-                          snapshot.key, snapshot.ink_rows, snapshot.palette_ycbcr)
+                          snapshot.key, snapshot.ink_rows)
 
 
 @dataclass
@@ -876,10 +873,9 @@ def _screen_states_of(display_sets: Iterable[PgsDisplaySet], warnings: list[str]
                     epoch.settle(epoch.held_objects.pop(found.object_id))  # tampon de l'époque devenu durable
                 else:  # déjà remplacé dans l'époque (débit rendu) : débité de nouveau
                     on_kept(len(found.rle) + _KEPT_OVERHEAD)
-        for table in (snapshot.palette, snapshot.palette_ycbcr):
-            if table is not None and id(table) not in persisted:
-                on_kept(len(table) + _KEPT_OVERHEAD)
-                persisted.add(id(table))
+        if snapshot.palette is not None and id(snapshot.palette) not in persisted:
+            on_kept(len(snapshot.palette) + _KEPT_OVERHEAD)
+            persisted.add(id(snapshot.palette))
 
     def close(end_ns: int | None) -> None:
         nonlocal current
@@ -1103,6 +1099,48 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
         raise PgsReadError(f"Blocs PGS illisibles ({exc}).") from exc
 
 
+@dataclass(frozen=True)
+class PgsComposition:
+    """Composition d'un jeu présenté telle que la machine d'époque la résout, sans décodage : placements, objet de
+    chacun (``None`` : absent ou inutilisable), palette (RGBA convertie, entrées d'origine), complétude."""
+
+    plane: tuple[int, int]
+    placements: tuple[PgsPlacement, ...]
+    objects: tuple[PgsObject | None, ...]
+    palette: bytes | None
+    #: Entrées (Y, Cr, Cb, alpha) × 256 telles que définies, non définies à :data:`UNDEFINED_ENTRY`.
+    palette_ycbcr: bytes | None
+    complete: bool
+
+
+def compositions(display_sets: Iterable[PgsDisplaySet], *,
+                 check: Callable[[], None] | None = None) -> Iterator[tuple[PgsDisplaySet, PgsComposition]]:
+    """Composition de chaque jeu présenté, dans l'ordre (instant, rang) : machine d'époque rejouée sans décodage ni
+    fusion (deux présentations de même image restent distinctes)."""
+    epoch = _Epoch()
+    warnings: list[str] = []
+    for display_set in sorted(display_sets, key=lambda item: (item.time_ns, item.index)):
+        if check is not None:
+            check()
+        applied = _apply(epoch, display_set, warnings)
+        warnings.clear()
+        if not applied or not display_set.complete:
+            continue
+        entry = epoch.palettes.get(epoch.palette_id)
+        complete = not epoch.partial and (entry is not None or not epoch.composition)
+        placements: list[PgsPlacement] = []
+        objects: list[PgsObject | None] = []
+        for object_id, window_id, forced, x, y, crop in epoch.composition:
+            window = epoch.windows.get(window_id)
+            found = _usable(epoch.plane, epoch.objects.get(object_id), crop)
+            complete = complete and window is not None and found is not None
+            placements.append(PgsPlacement(object_id, window[0] if window is not None else None, forced, x, y, crop))
+            objects.append(found)
+        yield display_set, PgsComposition(epoch.plane, tuple(placements), tuple(objects),
+                                          entry[0] if entry is not None else None,
+                                          entry[2] if entry is not None else None, complete)
+
+
 class ScreenState(Protocol):
     """État d'écran d'une piste image (PGS, VobSub) tel que le lisent les répliques."""
 
@@ -1174,7 +1212,7 @@ def palette_rgba(entries: bytes, plane_height: int) -> np.ndarray:
         raise ValueError(f"palette de {len(entries)} octets, 1 024 attendus (256 entrées Y, Cr, Cb, alpha)")
     bt709 = not 0 < plane_height <= 576
     converted = b"".join(entry_rgba(entries[offset], entries[offset + 1], entries[offset + 2], entries[offset + 3],
-                                       bt709) for offset in range(0, 1024, 4))
+                                    bt709) for offset in range(0, 1024, 4))
     return np.frombuffer(converted, dtype=np.uint8).reshape(256, 4).copy()
 
 
@@ -1187,6 +1225,42 @@ def entry_rgba(luma: int, cr: int, cb: int, alpha: int, bt709: bool) -> bytes:
     base = _LUMA[luma] + 1024 * (1 << _SCALEBITS)
     return bytes((_CROP[(base + red[cr]) >> _SCALEBITS], _CROP[(base + green_cb[cb] + green_cr[cr]) >> _SCALEBITS],
                   _CROP[(base + blue[cb]) >> _SCALEBITS], alpha))
+
+
+def entry_ycbcr(rgba: bytes, bt709: bool) -> tuple[bytes, bool]:
+    """Entrée (Y, Cr, Cb, alpha) qui redonne ``rgba`` par :func:`entry_rgba` : exacte si elle existe (recherche sur
+    toutes les valeurs, écrêtage compris), sinon la plus proche du voisinage de l'inverse ; ``True`` si exacte."""
+    red, green, blue, alpha = rgba
+    if not alpha:
+        return UNDEFINED_ENTRY, red == green == blue == 0
+    kr, kb = (0.2126, 0.0722) if bt709 else (0.299, 0.114)
+    luma = kr * red + (1 - kr - kb) * green + kb * blue
+    centre = (16 + 219 * luma / 255, 128 + 224 * (red - luma) / (2 * (1 - kr)) / 255,
+              128 + 224 * (blue - luma) / (2 * (1 - kb)) / 255)
+    red_cr, green_cb, green_cr, blue_cb = (np.array(table, dtype=np.int64) for table in (_BT709 if bt709 else _BT601))
+    crop = np.frombuffer(_CROP, dtype=np.uint8)
+    values = np.arange(256)
+    for code in sorted(range(256), key=lambda value: abs(value - centre[0])):
+        base = _LUMA[code] + 1024 * (1 << _SCALEBITS)
+        crs = values[crop[(base + red_cr) >> _SCALEBITS] == red]
+        cbs = values[crop[(base + blue_cb) >> _SCALEBITS] == blue]
+        if not len(crs) or not len(cbs):
+            continue
+        greens = crop[(base + green_cb[cbs][None, :] + green_cr[crs][:, None]) >> _SCALEBITS] == green
+        if greens.any():
+            rows, columns = np.nonzero(greens)
+            best = int(np.argmin(np.abs(crs[rows] - centre[1]) + np.abs(cbs[columns] - centre[2])))
+            return bytes((code, int(crs[rows[best]]), int(cbs[columns[best]]), alpha)), True
+    nearest, error = bytes(4), math.inf
+    for dy in range(-2, 3):
+        for dr in range(-2, 3):
+            for db in range(-2, 3):
+                code, cr, cb = (min(255, max(0, round(base) + delta)) for base, delta in zip(centre, (dy, dr, db)))
+                found = entry_rgba(code, cr, cb, alpha, bt709)
+                gap = sum((first - second) ** 2 for first, second in zip(found[:3], rgba[:3]))
+                if gap < error:
+                    nearest, error = bytes((code, cr, cb, alpha)), gap
+    return nearest, False
 
 
 @contextmanager
@@ -1248,8 +1322,8 @@ def state_signature(state: PgsScreenState, *, budget: DecodeBudget | None = None
 
 __all__ = [
     "INCOMPLETE_STATE_WARNING", "MAX_COMPOSITION_OBJECTS", "MAX_DIMENSION", "MAX_EPOCH_OBJECTS", "MAX_EPOCH_PALETTES",
-    "PGS_CODEC_ID", "UNDEFINED_ENTRY", "PgsDisplaySet", "PgsObject", "PgsPlacement", "PgsReadError", "PgsScreenState",
-    "PgsTrack", "RenderedState", "ScreenState", "entry_rgba", "palette_rgba", "pcs_readable", "read_pgs", "rendered",
-    "screen_state_cues", "screen_states", "state_cues", "state_signature", "sup_segments", "track_from_blocks",
-    "track_from_segments",
+    "PGS_CODEC_ID", "PgsComposition", "PgsDisplaySet", "PgsObject", "PgsPlacement", "PgsReadError", "PgsScreenState",
+    "PgsTrack", "RenderedState", "ScreenState", "UNDEFINED_ENTRY", "compositions", "entry_rgba", "entry_ycbcr",
+    "palette_rgba", "pcs_readable", "read_pgs", "rendered", "screen_state_cues", "screen_states", "state_cues",
+    "state_signature", "sup_segments", "track_from_blocks", "track_from_segments",
 ]

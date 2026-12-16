@@ -1,7 +1,9 @@
 """Recalage d'une piste PGS sous une calibration : chaque époque recopiée à l'identique (instants translatés) jusqu'au
-premier jeu que la recopie ne reproduit pas, la suite de l'époque régénérée en jeux autonomes suivis d'un effacement."""
+premier jeu que la recopie ne reproduit pas ; chaque présentation suivante régénérée en jeux autonomes (un par morceau)
+suivis d'un effacement."""
 from __future__ import annotations
 
+import bisect
 import math
 from dataclasses import dataclass, field
 
@@ -10,8 +12,8 @@ from core.workflows.sync_calibration import SyncCalibration
 
 from .cues import SubtitleSyncError, to_source_axis
 from .pgs import (
-    MAX_COMPOSITION_OBJECTS, PgsDisplaySet, PgsObject, PgsPlacement, PgsScreenState, PgsTrack, entry_rgba,
-    pcs_readable,
+    MAX_COMPOSITION_OBJECTS, PgsComposition, PgsDisplaySet, PgsObject, PgsScreenState, PgsTrack, compositions,
+    entry_rgba, entry_ycbcr, pcs_readable,
 )
 
 #: Grille des instants écrits (Matroska à 1 ms) : morceaux qui s'y annulent écartés, effacement confondu omis.
@@ -25,7 +27,7 @@ _NEXT_ODS_HEADER = 4
 
 
 class PgsRetimeError(SubtitleSyncError):
-    """Piste PGS impossible à recaler sans perte (état incomplet à régénérer)."""
+    """Piste PGS impossible à recaler sans perte (composition incomplète à régénérer)."""
 
 
 _Window = tuple[int, int, int, int, int]  # identifiant, x, y, largeur, hauteur
@@ -40,7 +42,7 @@ class RetimedDisplaySet:
     time_ns: int
     duration_ns: int | None
     source: PgsDisplaySet | None = None
-    state: PgsScreenState | None = None
+    composition: PgsComposition | None = None
     #: Jeu régénéré : entrées (Y, Cr, Cb, alpha) × 256 écrites dans son PDS.
     palette: bytes | None = None
     #: Jeu régénéré ou effacement : fenêtres écrites (effacement : fenêtres actives de la composition effacée).
@@ -57,13 +59,13 @@ class RetimedDisplaySet:
     @property
     def presents(self) -> bool:
         """Jeu présenté (image ou écran vide) : complet, PCS lisible ; jeu généré toujours."""
-        return self.source is None or (self.source.complete and pcs_readable(self.source))
+        return self.source is None or _presents(self.source)
 
     def segments(self) -> tuple[bytes, ...]:
         if self.source is not None:
             return self.source.segments
-        if self.state is not None:
-            return _state_segments(self)
+        if self.composition is not None:
+            return _composition_segments(self)
         return _clear_segments(self)
 
     def payload(self) -> bytes:
@@ -83,7 +85,7 @@ class PgsRetime:
 
 @dataclass
 class _End:
-    """Fin d'état à reproduire après ``after`` : effacement écrit si aucun jeu présenté ne tombe à cet instant."""
+    """Fin à reproduire après ``after`` : effacement écrit si aucun jeu présenté ne tombe à cet instant."""
 
     time_ns: int
     after: RetimedDisplaySet
@@ -96,7 +98,7 @@ class _End:
 def retime_pgs(track: PgsTrack, calibration: SyncCalibration, *, origin_ns: int = 0,
                grid_ns: int = DEFAULT_GRID_NS) -> PgsRetime:
     """Piste PGS (instants bruts, origine ``origin_ns`` retirée pour l'axe source) → jeux sur l'axe de sortie de
-    ``calibration``. État incomplet à régénérer : :class:`PgsRetimeError`."""
+    ``calibration``. Composition incomplète à régénérer : :class:`PgsRetimeError`."""
     return _Retimer(track, calibration, origin_ns, grid_ns).run()
 
 
@@ -111,8 +113,8 @@ class _Retimer:
         self.items: list[tuple[int, _Order, RetimedDisplaySet]] = []
         self.ends: list[_End] = []
         self.warnings: list[str] = []
-        self.counts = [0, 0, 0]  # recopiés, régénérés, sans image
-        self.palettes: dict[tuple[int, bool], bytes] = {}
+        self.palettes: dict[tuple[int, int, bool], bytes] = {}
+        self.regenerated: set[int] = set()  # états B2 dont une présentation a été régénérée
 
     # ── Projection ──────────────────────────────────────────────────────────────────────────────────────────────
     def _cell(self, time_ns: int) -> int:
@@ -132,71 +134,67 @@ class _Retimer:
             return start if abs(origin - source) <= _TOLERANCE_NS else None
         return None
 
-    def _single(self, state: PgsScreenState) -> tuple[int, int | None] | None:
-        """Morceau unique, non écrêté, de même durée (ouvert ↔ ouvert), sinon ``None``."""
+    def _copyable(self, state: PgsScreenState) -> bool:
+        """État reproduit par la recopie : un morceau non écrêté de même durée (ouvert ↔ ouvert), chacun de ses
+        jeux joué tel quel avec le même décalage."""
         pieces = self._pieces(state.start_ns, state.end_ns)
         if len(pieces) != 1 or abs(pieces[0][2] - (state.start_ns - self.origin_ns)) > _TOLERANCE_NS:
-            return None
+            return False
         start, end, _origin = pieces[0]
         if (end is None) != (state.end_ns is None):
-            return None
+            return False
         if end is not None and state.end_ns is not None and abs(
                 (end - start) - (state.end_ns - state.start_ns)) > _TOLERANCE_NS:
-            return None
-        return start, end
+            return False
+        shift = start - (state.start_ns - self.origin_ns)
+        for index in state.display_sets:
+            out = self._point(self.by_index[index].time_ns)
+            if out is None or abs(out - (self.by_index[index].time_ns - self.origin_ns) - shift) > _TOLERANCE_NS:
+                return False
+        return True
 
     # ── Parcours ────────────────────────────────────────────────────────────────────────────────────────────────
     def run(self) -> PgsRetime:
         order = sorted(self.track.display_sets, key=lambda item: (item.time_ns, item.index))
+        self.order = order
         self.rank = {item.index: rank for rank, item in enumerate(order)}
         self.by_index = {item.index: item for item in order}
         self.opening = {state.display_sets[0]: state for state in self.track.states}
         self.state_of = {index: state for state in self.track.states for index in state.display_sets}
-        members = {index for state in self.track.states for index in state.display_sets[1:]}
+        self.presenting = [rank for rank, item in enumerate(order) if _presents(item)]
         # Instants où un jeu présenté termine l'état en cours (sinon : fin par sa BlockDuration).
-        self.presented = {item.time_ns for item in order if item.complete and pcs_readable(item)}
-        epochs: list[list[PgsDisplaySet]] = []
-        for display_set in order:  # début d'époque qui prolonge un état (même image) : même groupe
-            if not epochs or (pcs_readable(display_set) and display_set.composition_state & EPOCH_START
-                              and display_set.index not in members):
-                epochs.append([])
-            epochs[-1].append(display_set)
-        counts = [self._prefix(sets) for sets in epochs]
-        follower_copied = False  # jeu qui suit l'époque (début de la suivante) recopié
-        for rank in range(len(epochs) - 1, -1, -1):
-            if counts[rank] < len(epochs[rank]) or not follower_copied:
-                counts[rank] = self._trim(epochs[rank], counts[rank])
-            follower_copied = counts[rank] > 0
-        for sets, count in zip(epochs, counts):
-            self._epoch(sets, count)
-        return self._finish()
+        self.presented = {order[rank].time_ns for rank in self.presenting}
+        groups = self._groups(order)
+        counts = [self._prefix(sets) for sets in groups]
+        self._settle(groups, counts)
+        copied = {item.index for sets, count in zip(groups, counts) for item in sets[:count]}
+        shots = {item.index: composition for item, composition in compositions(order)
+                 if item.index not in copied}
+        for sets, count in zip(groups, counts):
+            self._group(sets, count, shots)
+        return self._finish(copied)
 
-    def _add(self, order: _Order, item: RetimedDisplaySet) -> RetimedDisplaySet:
-        self.items.append((item.time_ns, order, item))
-        return item
-
-    def _epoch(self, sets: list[PgsDisplaySet], count: int) -> None:
-        """Préfixe de l'époque reproduit à l'identique (rien de retiré, ordre gardé, instants translatés, durées
-        d'origine) : ressources de chaque jeu recopié actives comme dans la source ; suite régénérée."""
-        emitted: dict[int, RetimedDisplaySet] = {}
-        for display_set in sets[:count]:
-            out = self._point(display_set.time_ns)
-            assert out is not None
-            emitted[display_set.index] = self._add(
-                (self.rank[display_set.index], 0), RetimedDisplaySet(out, display_set.duration_ns, source=display_set))
-        for display_set in sets:
-            state = self.opening.get(display_set.index)
-            if state is None:
-                continue
-            if state.end_ns == state.start_ns:
-                self.counts[2] += 1  # remplacé au même instant : jamais visible
-            elif display_set.index in emitted:
-                self._copied(state, emitted[state.display_sets[-1]])
-            else:
-                self._regenerate(state)
+    def _groups(self, order: list[PgsDisplaySet]) -> list[list[PgsDisplaySet]]:
+        """Groupes d'époque : coupés à chaque début d'époque lisible qui ne tombe pas entre le premier et le dernier
+        jeu d'un état (B2 fusionne une même image à travers un début d'époque)."""
+        covered = [0] * (len(order) + 1)
+        for state in self.track.states:
+            first, last = self.rank[state.display_sets[0]], self.rank[state.display_sets[-1]]
+            if last > first:
+                covered[first + 1] += 1
+                covered[last + 1] -= 1
+        groups: list[list[PgsDisplaySet]] = []
+        inside = 0
+        for rank, display_set in enumerate(order):
+            inside += covered[rank]
+            if not groups or (not inside and pcs_readable(display_set)
+                              and display_set.composition_state & EPOCH_START):
+                groups.append([])
+            groups[-1].append(display_set)
+        return groups
 
     def _prefix(self, sets: list[PgsDisplaySet]) -> int:
-        """Jeux de tête joués tels quels dont chaque état ouvert est reproduit par la recopie."""
+        """Jeux de tête joués tels quels dont chaque état ouvert est reproduit en entier par la recopie."""
         if not self.copy_allowed:
             return 0
         count = 0
@@ -204,84 +202,117 @@ class _Retimer:
             if self._point(display_set.time_ns) is None:
                 break
             state = self.opening.get(display_set.index)
-            if state is not None and state.end_ns != state.start_ns and self._single(state) is None:
+            if state is not None and not _zero(state) and not self._copyable(state):
                 break
             count += 1
+        for position, display_set in enumerate(sets[:count]):  # état engagé : tous ses jeux dans le préfixe
+            state = self.opening.get(display_set.index)
+            if state is not None and any(self.rank[index] > self.rank[sets[count - 1].index]
+                                         for index in state.display_sets):
+                return position
         return count
 
-    def _trim(self, sets: list[PgsDisplaySet], count: int) -> int:
-        """Préfixe sans état de durée nulle à son bout (son remplaçant, non recopié, le laisserait visible) : coupé
-        avant le premier de ceux qui ne sont suivis que de jeux non présentés."""
-        cut = rank = count
-        while rank:
-            display_set = sets[rank - 1]
-            state = self.state_of.get(display_set.index)
-            if _zero(state):
-                cut = rank - 1
-            elif state is not None or display_set.complete and pcs_readable(display_set):
-                break
-            rank -= 1
-        return cut
+    def _settle(self, groups: list[list[PgsDisplaySet]], counts: list[int]) -> None:
+        """État de durée nulle recopié seulement si son remplaçant (jeu présenté suivant, toute époque) l'est aussi ;
+        sinon le préfixe de son groupe est coupé avant lui (parcours à rebours : chaînes comprises)."""
+        where = {item.index: (number, position) for number, sets in enumerate(groups)
+                 for position, item in enumerate(sets)}
+        for state in sorted((state for state in self.track.states if _zero(state)),
+                            key=lambda state: self.rank[state.display_sets[0]], reverse=True):
+            number, position = where[state.display_sets[0]]
+            if position >= counts[number]:
+                continue
+            following = bisect.bisect_right(self.presenting, self.rank[state.display_sets[-1]])
+            replacer = self.order[self.presenting[following]] if following < len(self.presenting) else None
+            if replacer is None or where[replacer.index][1] >= counts[where[replacer.index][0]]:
+                counts[number] = position
 
-    def _copied(self, state: PgsScreenState, last: RetimedDisplaySet) -> None:
-        self.counts[0] += 1
-        piece = self._single(state)
-        assert piece is not None
-        if piece[1] is not None and state.end_ns in self.presented:  # fin due à un jeu : reproduite par un jeu
-            closing = self.by_index[state.display_sets[-1]]
-            self.ends.append(_End(piece[1], last, (self.rank[closing.index], 1), state.plane, _frame_rate(closing),
-                                  _composition_windows(closing)))
+    def _add(self, order: _Order, item: RetimedDisplaySet) -> RetimedDisplaySet:
+        self.items.append((item.time_ns, order, item))
+        return item
 
-    def _regenerate(self, state: PgsScreenState) -> None:
-        pieces = [piece for piece in self._pieces(state.start_ns, state.end_ns)
+    def _group(self, sets: list[PgsDisplaySet], count: int, shots: dict[int, PgsComposition]) -> None:
+        """Préfixe reproduit à l'identique (ordre source, rien de retiré, instants translatés, durées d'origine) :
+        ressources, fusions et jeux transparents comme dans la source ; présentations suivantes régénérées."""
+        emitted: dict[int, RetimedDisplaySet] = {}
+        for display_set in sets[:count]:
+            out = self._point(display_set.time_ns)
+            assert out is not None
+            emitted[display_set.index] = self._add(
+                (self.rank[display_set.index], 0), RetimedDisplaySet(out, display_set.duration_ns, source=display_set))
+        for display_set in sets[:count]:
+            state = self.opening.get(display_set.index)
+            if state is not None and not _zero(state) and state.end_ns in self.presented:
+                closing = self.by_index[state.display_sets[-1]]  # fin due à un jeu : reproduite par un jeu
+                end = state.end_ns + emitted[display_set.index].time_ns - state.start_ns
+                self.ends.append(_End(end, emitted[closing.index], (self.rank[closing.index], 1), state.plane,
+                                      _frame_rate(closing), _composition_windows(closing)))
+        for display_set in sets[count:]:
+            shot = shots.get(display_set.index)
+            if shot is not None and shot.placements:  # composition vide : effacement porté par les morceaux
+                self._regenerate(display_set, shot)
+
+    def _presentation_end(self, display_set: PgsDisplaySet) -> int | None:
+        """Fin d'une présentation : jeu présenté suivant, ou sa BlockDuration si elle expire avant (machine B2)."""
+        following = bisect.bisect_right(self.presenting, self.rank[display_set.index])
+        upcoming = self.order[self.presenting[following]].time_ns if following < len(self.presenting) else None
+        if display_set.duration_ns is not None:
+            expiry = display_set.time_ns + display_set.duration_ns
+            if upcoming is None or expiry < upcoming:
+                return expiry
+        return upcoming
+
+    def _regenerate(self, display_set: PgsDisplaySet, shot: PgsComposition) -> None:
+        pieces = [piece for piece in self._pieces(display_set.time_ns, self._presentation_end(display_set))
                   if piece[1] is None or self._cell(piece[1]) > self._cell(piece[0])]
         if not pieces:
-            self.counts[2] += 1
             return
-        if not state.complete:
+        if not shot.complete:
             raise PgsRetimeError(
-                f"PGS : image incomplète à {to_source_axis(state.start_ns, self.origin_ns) / 1000:.3f} s, impossible "
-                "à recaler sans perte (coupe, cadence, écrêtage ou ressource perdue).")
-        self.counts[1] += 1
-        rank = self.rank[state.display_sets[0]]
-        frame_rate = _frame_rate(self.by_index[state.display_sets[0]])
-        palette = self._palette(state)
-        windows = _state_windows(state)
+                f"PGS : image incomplète à {to_source_axis(display_set.time_ns, self.origin_ns) / 1000:.3f} s, "
+                "impossible à recaler sans perte (coupe, cadence, écrêtage ou ressource perdue).")
+        state = self.state_of.get(display_set.index)
+        if state is not None:
+            self.regenerated.add(id(state))
+        rank = self.rank[display_set.index]
+        frame_rate = _frame_rate(display_set)
+        palette = self._palette(shot, display_set.time_ns)
+        windows = _composition_rects(shot)
         for number, (start, end, _source) in enumerate(pieces):
             item = self._add((rank, 2 + 2 * number), RetimedDisplaySet(
-                start, None if end is None else end - start, state=state, palette=palette, windows=windows,
-                plane=state.plane, frame_rate=frame_rate))
+                start, None if end is None else end - start, composition=shot, palette=palette, windows=windows,
+                plane=shot.plane, frame_rate=frame_rate))
             if end is not None:
-                self.ends.append(_End(end, item, (rank, 3 + 2 * number), state.plane, frame_rate,
+                self.ends.append(_End(end, item, (rank, 3 + 2 * number), shot.plane, frame_rate,
                                       tuple(window[0] for window in windows)))
 
-    def _palette(self, state: PgsScreenState) -> bytes:
+    def _palette(self, shot: PgsComposition, time_ns: int) -> bytes:
         """Entrées du PDS régénéré : celles d'origine, réencodées si la matrice du plan régénéré ne redonne pas les
-        couleurs gardées par l'état (entrée définie sous une autre hauteur de plan)."""
-        assert state.palette is not None and state.palette_ycbcr is not None
-        bt709 = not 0 < state.plane[1] <= 576
-        key = (id(state.palette_ycbcr), bt709)
+        couleurs de la composition (entrée définie sous une autre hauteur de plan)."""
+        assert shot.palette is not None and shot.palette_ycbcr is not None
+        bt709 = not 0 < shot.plane[1] <= 576
+        key = (id(shot.palette_ycbcr), id(shot.palette), bt709)
         cached = self.palettes.get(key)
         if cached is not None:
             return cached
-        raw = bytearray(state.palette_ycbcr)
+        raw = bytearray(shot.palette_ycbcr)
         lossy = False
         for entry in range(256):
-            target = state.palette[4 * entry:4 * entry + 4]
+            target = shot.palette[4 * entry:4 * entry + 4]
             luma, cr, cb, alpha = raw[4 * entry:4 * entry + 4]
             if entry_rgba(luma, cr, cb, alpha, bt709) != target:
-                found, exact = _reencode(target, bt709)
+                found, exact = entry_ycbcr(target, bt709)
                 raw[4 * entry:4 * entry + 4] = found
                 lossy |= not exact
         if lossy:
             self.warnings.append(
-                f"PGS : couleurs de l'état à {to_source_axis(state.start_ns, self.origin_ns) / 1000:.3f} s approchées "
+                f"PGS : couleurs de l'image à {to_source_axis(time_ns, self.origin_ns) / 1000:.3f} s approchées "
                 "(palette définie sous une autre hauteur de plan, sans équivalent exact).")
         self.palettes[key] = bytes(raw)
         return self.palettes[key]
 
     # ── Fin ─────────────────────────────────────────────────────────────────────────────────────────────────────
-    def _finish(self) -> PgsRetime:
+    def _finish(self, copied: set[int]) -> PgsRetime:
         self.items.sort(key=lambda entry: (entry[0], entry[1]))
         items = [item for _time, _order, item in self.items]
         position = {id(item): rank for rank, item in enumerate(items)}
@@ -300,8 +331,19 @@ class _Retimer:
         items = [item for _time, _order, item in self.items]
         _resolve_windows(items)
         _number(items)
-        copied, regenerated, removed = self.counts
-        return PgsRetime(tuple(items), copied, regenerated, removed, tuple(self.warnings))
+        counts = [0, 0, 0]  # recopiés, régénérés, sans image
+        for state in self.track.states:
+            if _zero(state):
+                counts[2] += 1
+            elif state.display_sets[0] in copied:
+                counts[0] += 1
+            else:
+                counts[1 if id(state) in self.regenerated else 2] += 1
+        return PgsRetime(tuple(items), counts[0], counts[1], counts[2], tuple(self.warnings))
+
+
+def _presents(display_set: PgsDisplaySet) -> bool:
+    return display_set.complete and pcs_readable(display_set)
 
 
 def _zero(state: PgsScreenState | None) -> bool:
@@ -318,7 +360,7 @@ def _resolve_windows(items: list[RetimedDisplaySet]) -> None:
                 if item.source.composition_state & EPOCH_START:
                     table = {}
                 table.update(_windows_of(item.source))
-        elif item.state is not None:
+        elif item.composition is not None:
             table = {key: (x, y, w, h) for key, x, y, w, h in item.windows}
         else:
             item.windows = tuple((key, *table[key]) for key in item._window_ids if key in table)
@@ -385,45 +427,13 @@ def _windows_of(display_set: PgsDisplaySet) -> dict[int, tuple[int, int, int, in
     return windows
 
 
-def _kept(state: PgsScreenState) -> list[tuple[PgsPlacement, PgsObject]]:
-    """Placements régénérés : tous ceux dont l'objet et la fenêtre existent (``pgssubdec`` montre l'objet entier,
-    même hors de sa fenêtre ou de son recadrage)."""
-    return [(placement, found) for placement, found in zip(state.placements, state.objects)
-            if found is not None and placement.window is not None]
-
-
-def _state_windows(state: PgsScreenState) -> tuple[_Window, ...]:
-    """Fenêtres du jeu régénéré : une par rectangle distinct des placements gardés, numérotées dans l'ordre."""
+def _composition_rects(shot: PgsComposition) -> tuple[_Window, ...]:
+    """Fenêtres du jeu régénéré : une par rectangle distinct des placements, numérotées dans l'ordre."""
     rects: list[tuple[int, int, int, int]] = []
-    for placement, _found in _kept(state):
+    for placement in shot.placements:
         if placement.window is not None and placement.window not in rects:
             rects.append(placement.window)
     return tuple((rank, *rect) for rank, rect in enumerate(rects))
-
-
-def _reencode(target: bytes, bt709: bool) -> tuple[bytes, bool]:
-    """Entrée (Y, Cr, Cb, alpha) qui redonne ``target`` (RGBA) sous la matrice du plan : exacte si elle existe au
-    voisinage de l'inverse, sinon la plus proche."""
-    red, green, blue, alpha = target
-    if not alpha:
-        return bytes(4), True
-    kr, kb = (0.2126, 0.0722) if bt709 else (0.299, 0.114)
-    luma = kr * red + (1 - kr - kb) * green + kb * blue
-    centre = (16 + 219 * luma / 255, 128 + 224 * (red - luma) / (2 * (1 - kr)) / 255,
-              128 + 224 * (blue - luma) / (2 * (1 - kb)) / 255)
-    best, best_error = bytes(4), math.inf
-    for dy in range(-2, 3):
-        for dr in range(-2, 3):
-            for db in range(-2, 3):
-                luma_code, cr_code, cb_code = (min(255, max(0, round(base) + delta))
-                                               for base, delta in zip(centre, (dy, dr, db)))
-                found = entry_rgba(luma_code, cr_code, cb_code, alpha, bt709)
-                error = sum((a - b) ** 2 for a, b in zip(found[:3], target[:3]))
-                if error < best_error:
-                    best, best_error = bytes((luma_code, cr_code, cb_code, alpha)), error
-                if not error:
-                    return best, True
-    return best, False
 
 
 def _segment(kind: int, data: bytes) -> bytes:
@@ -452,16 +462,16 @@ def _clear_segments(item: RetimedDisplaySet) -> tuple[bytes, ...]:
     return (*segments, _segment(END, b""))
 
 
-def _state_segments(item: RetimedDisplaySet) -> tuple[bytes, ...]:
-    """État complet en jeu autonome : PCS début d'époque, WDS, PDS (256 entrées), ODS fragmentés, END."""
-    state = item.state
-    assert state is not None and item.palette is not None
+def _composition_segments(item: RetimedDisplaySet) -> tuple[bytes, ...]:
+    """Composition complète en jeu autonome : PCS début d'époque (tous ses placements : ``pgssubdec`` dessine
+    l'objet entier, même hors fenêtre ou recadrage), WDS, PDS (256 entrées), ODS fragmentés, END."""
+    shot = item.composition
+    assert shot is not None and item.palette is not None
     window_ids = {(x, y, w, h): key for key, x, y, w, h in item.windows}
     composition = b""
     objects: dict[int, PgsObject] = {}
-    kept = _kept(state)
-    for placement, found in kept:
-        assert placement.window is not None
+    for placement, found in zip(shot.placements, shot.objects):
+        assert found is not None and placement.window is not None
         flags = (0x80 if placement.crop is not None else 0) | (0x40 if placement.forced else 0)
         composition += _u16(found.object_id) + bytes([window_ids[placement.window], flags]) + _u16(placement.x,
                                                                                                     placement.y)
@@ -469,7 +479,7 @@ def _state_segments(item: RetimedDisplaySet) -> tuple[bytes, ...]:
             composition += _u16(*placement.crop)
         objects.setdefault(found.object_id, found)
     entries = b"".join(bytes([entry]) + item.palette[4 * entry:4 * entry + 4] for entry in range(256))
-    segments = [_pcs(item, EPOCH_START, composition, len(kept)), _wds(item.windows),
+    segments = [_pcs(item, EPOCH_START, composition, len(shot.placements)), _wds(item.windows),
                 _segment(PDS, bytes([0, 0]) + entries)]
     for found in objects.values():
         segments.extend(_ods(found.object_id, found.width, found.height, found.rle))
