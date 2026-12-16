@@ -492,6 +492,8 @@ def ui_sync_rewrite_preview_for_track(
     if track_type == "subtitle":
         if codec in REWRITE_SUBTITLE_CODECS:
             return SyncRewriteUiPreview(label="Sync réelle", can_toggle=True)
+        if codec == "dvd_subtitle" and offset_ms < 0:  # avance : images recalées (image à cheval sur zéro gardée)
+            return SyncRewriteUiPreview(label="Sync réelle")
         return SyncRewriteUiPreview(label=SYNC_REWRITE_OFFSET_LABEL)
     if track_type == "audio":
         object_audio = track_has_object_audio_metadata(
@@ -1322,6 +1324,12 @@ class SyncRewriteService:
         self._run_checked(wrap_cmd, destination, "Encapsulation sous-titre sync réelle échouée", cancel_cb=cancel_cb)
         return destination
 
+    def rewrite_bitmap(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
+                       cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration) -> Path:
+        """Piste image recalée par ``calibration`` (sans décision : appelant qui l'a déjà prise)."""
+        return self._rewrite_bitmap_subtitle(source=source, stream_index=stream_index, tmp_dir=tmp_dir, token=token,
+                                             cancel_cb=cancel_cb, calibration=calibration)
+
     def _rewrite_bitmap_subtitle(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
                                  cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration) -> Path:
         """Piste image recalée (:mod:`core.subtitles.bitmap_artifact`) ; plus aucune image : ``EmptySubtitleRewrite``,
@@ -1343,10 +1351,10 @@ class SyncRewriteService:
         except SubtitleSyncError as exc:
             check()
             raise RemuxError(f"Sync réelle sous-titre image impossible (stream={stream_index}) : {exc}") from exc
-        if artifact is None:
-            raise EmptySubtitleRewrite("La réécriture a supprimé toutes les images du sous-titre.")
         for warning in artifact.warnings:
             self._log(warning)
+        if artifact.path is None:
+            raise EmptySubtitleRewrite("La réécriture a supprimé toutes les images du sous-titre.")
         return destination
 
     @staticmethod

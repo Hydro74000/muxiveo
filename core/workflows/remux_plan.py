@@ -1076,6 +1076,11 @@ def plan_remux(
         except RemuxError as exc:
             mapping_errors.append(str(exc))
             rewrite_intents = []
+        if decision.selected == "native":  # PGS à décalage constant : l'assemblage natif le place, image à zéro comprise
+            rewrite_intents = [intent for intent in rewrite_intents if not (
+                intent.calibration is None and intent.mapped_track.track.track_type == "subtitle"
+                and normalized_rewrite_codec(intent.mapped_track.track.orig_codec or intent.mapped_track.track.codec)
+                == "hdmv_pgs_subtitle")]
         for intent in rewrite_intents:
             mapped = intent.mapped_track
             branch = (

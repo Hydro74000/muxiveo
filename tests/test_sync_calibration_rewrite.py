@@ -245,9 +245,13 @@ def test_bitmap_rewrite_refusals_and_empty_tracks_are_reported(tmp_path, monkeyp
     service = SyncRewriteService(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
     request = {"source_path": tmp_path / "in.mkv", "stream_index": 1, "track_type": "subtitle",
                "codec": "hdmv_pgs_subtitle", "offset_ms": 0, "calibration": _CUT, "tmp_dir": tmp_path, "input_idx": 3}
-    monkeypatch.setattr(bitmap_artifact, "write_retimed_bitmap", lambda *_args, **_kwargs: None)
+    logged: list[str] = []
+    service = SyncRewriteService(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", log_cb=logged.append)
+    monkeypatch.setattr(bitmap_artifact, "write_retimed_bitmap", lambda *_args, **_kwargs: bitmap_artifact.BitmapArtifact(
+        None, 0, ("VobSub : morceau omis.",)))
     with pytest.raises(EmptySubtitleRewrite):
         service.maybe_materialize(**request)
+    assert "VobSub : morceau omis." in logged  # avertissements gardés même sans artefact
 
     def refused(*_args, **_kwargs):
         raise PgsRetimeError("PGS : image incomplète à 12.000 s")
@@ -319,3 +323,29 @@ def test_preview_of_bitmap_rewrites_needs_no_ffmpeg_for_a_matroska_source(tmp_pa
         kinds = [action.kind for action in plan.preparation_actions]
         assert kinds.count("sync_rewrite") == rewrites, (mode, kinds)
         assert "ffmpeg" not in plan.required_tools, (mode, plan.required_tools)
+
+
+def test_preview_describes_native_bitmap_steps_and_their_tools(tmp_path):
+    from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+    from core.workflows.remux_plan import plan_remux
+    from core.workflows.remux_sync_rewrite import SyncRewriteSettings
+
+    video = TrackEntry(0, "video", "mpeg2video", "", "und", "")
+    pgs = TrackEntry(1, "subtitle", "hdmv_pgs_subtitle", "", "fra", "")
+    for suffix, needs_ffmpeg in ((".mkv", False), (".m2ts", True)):
+        config = RemuxConfig([SourceInput(tmp_path / f"in{suffix}", 0, [video, pgs])], tmp_path / "out.mkv",
+                             [(0, 0, video.entry_id), (0, 1, pgs.entry_id)], mux_backend="native",
+                             sync_mode="physical", sync_calibrations={"0": _CUT.to_dict()})
+        plan = plan_remux(config, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+        steps = [action for action in plan.preparation_actions if action.kind == "physical_sync"]
+        assert len(steps) == 1 and steps[0].command == () and "natif" in steps[0].description
+        if suffix == ".mkv":
+            assert "ffmpeg" not in plan.required_tools
+        elif needs_ffmpeg:
+            assert "ffmpeg" in plan.required_tools
+    container = RemuxConfig([SourceInput(tmp_path / "in.mkv", 0, [video, pgs])], tmp_path / "out.mkv",
+                            [(0, 0, video.entry_id), (0, 1, pgs.entry_id)], mux_backend="native",
+                            sync_calibrations={"0": _CUT.to_dict()})
+    disabled = plan_remux(container, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe",
+                          sync_rewrite=SyncRewriteSettings(enabled=False))
+    assert any("rewrite_enabled" in error for error in disabled.mapping_errors)

@@ -13,6 +13,7 @@ from core.matroska.reader import MatroskaReader
 from core.subtitles import pgs, vobsub
 from core.workflows.remux import RemuxWorkflow
 from core.workflows.remux_models import RemuxConfig, SourceInput, tracks_from_file_info
+from core.workflows.cadence import CadenceMismatch, CadenceType
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from tests.test_subtitles_pgs import clear, show, sup
 from tests.test_subtitles_vobsub import PRIVATE, shown
@@ -27,6 +28,7 @@ pytestmark = [
 ]
 
 SILENCE = SyncCalibration((SyncSegment(0, 0), SyncSegment(2_000, 3_000)))  # 3 s de silence ajoutées à 2 s
+CADENCE = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=CadenceMismatch(CadenceType.CUSTOM, 24.0, 30.0, 0.8))
 
 
 def _assert_times(states, expected, codec: str) -> None:
@@ -108,26 +110,39 @@ def test_a_calibrated_bitmap_track_is_rewritten_at_its_projected_instants(tmp_pa
     assert {item[2] for item in states} == {key}
 
 
-@pytest.mark.parametrize("codec", ["pgs", "vobsub"])
-@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
-def test_a_calibrated_bitmap_track_is_rewritten_by_the_encode_routes(tmp_path, qt_app, codec, backend) -> None:
+def _encode(tmp_path: Path, source: Path, backend: str, calibration: SyncCalibration, *, audio: bool = False) -> Path:
     from core.workflows.common.track_types import TrackOffset
-    from core.workflows.encode import EncodeConfig, EncodeWorkflow, VideoEncodeSettings
+    from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, VideoEncodeSettings
 
-    source = _source(tmp_path, codec, 1.0)
-    ((_start, end, key),) = _states(source, codec)
+    subtitle = 2 if audio else 1
+    offsets = [TrackOffset("subtitle", source, subtitle, calibration=calibration.to_dict())]
+    if audio:
+        offsets.append(TrackOffset("audio", source, 1, calibration=calibration.to_dict()))
     config = EncodeConfig(
         source=source, output=tmp_path / f"encode_{backend}.mkv", work_dir=tmp_path / f"encode_work_{backend}",
-        video=VideoEncodeSettings(codec="copy"), audio_tracks=[], copy_subtitles=False,
-        subtitle_tracks=[(source, 1)], keep_chapters=False, mux_backend=backend,
-        track_time_offsets=[TrackOffset("subtitle", source, 1, calibration=SILENCE.to_dict())])
+        video=VideoEncodeSettings(codec="copy"), audio_tracks=[AudioTrackSettings(1)] if audio else [],
+        copy_subtitles=False, subtitle_tracks=[(source, subtitle)], keep_chapters=False, mux_backend=backend,
+        track_time_offsets=offsets)
     workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=True, generate_nfo=False)
     state = wait_task(workflow.run(config), timeout=180.0)
     assert state["failed"] is None, state["failed"]
-    states = _states(config.output, codec)
-    assert len(states) == 2 and {item[2] for item in states} == {key}
-    for (got_start, got_end, _key), (want_start, want_end) in zip(states, [(1000, 2000), (5000, 3000 + end)]):
-        assert got_end is not None and abs(got_start - want_start) <= 12 and abs(got_end - want_end) <= 12
+    return config.output
+
+
+@pytest.mark.parametrize("codec", ["pgs", "vobsub"])
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("case", ["silence", "advance", "cadence", "late"])
+def test_a_calibrated_bitmap_track_is_rewritten_by_the_encode_routes(tmp_path, qt_app, codec, backend, case) -> None:
+    first_s = {"silence": 1.0, "advance": 0.6, "cadence": 2.4, "late": 300.0}[case]
+    calibration = {"silence": SILENCE, "advance": SyncCalibration((SyncSegment(0, -400), SyncSegment(1, -400))),
+                   "cadence": CADENCE, "late": SILENCE}[case]
+    source = _source(tmp_path, codec, first_s)
+    ((start, end, key),) = _states(source, codec)
+    states = _states(_encode(tmp_path, source, backend, calibration), codec, decoded=True)
+    assert {item[2] for item in states} == {key}
+    expected = {"silence": [(1000, 2000), (5000, 3000 + end)], "advance": [(start - 400, end - 400)],
+                "cadence": [(round(start * 1.25), round(end * 1.25))], "late": [(start + 3000, end + 3000)]}[case]
+    _assert_times(states, expected, codec)
 
 
 @pytest.mark.parametrize("codec", ["pgs", "vobsub"])
@@ -162,11 +177,6 @@ def test_shift_subs_writes_the_bitmap_track_of_a_media_as_mks(tmp_path, codec) -
     assert {item[2] for item in states} == {key} and len(states) == 2
     for (got_start, got_end, _key), (want_start, want_end) in zip(states, [(1000, 2000), (5000, 3000 + end)]):
         assert got_end is not None and abs(got_start - want_start) <= 12 and abs(got_end - want_end) <= 12
-
-
-CADENCE = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=__import__(
-    "core.workflows.cadence", fromlist=["CadenceMismatch"]).CadenceMismatch(
-    __import__("core.workflows.cadence", fromlist=["CadenceType"]).CadenceType.CUSTOM, 24.0, 30.0, 0.8))
 
 
 @pytest.mark.parametrize("codec", ["pgs", "vobsub"])
@@ -219,7 +229,7 @@ def test_a_bitmap_track_of_a_transport_stream_is_placed_like_its_reading(tmp_pat
     _assert_times(states, expected, "pgs")
 
 
-@pytest.mark.parametrize("route", ["remux", "encode"])
+@pytest.mark.parametrize("route", ["container", "physical", "encode"])
 def test_a_compressed_vobsub_entirely_cut_keeps_a_decoded_empty_track(tmp_path, qt_app, route) -> None:
     from core.matroska.content_encoding import track_encodings
 
@@ -229,7 +239,7 @@ def test_a_compressed_vobsub_entirely_cut_keeps_a_decoded_empty_track(tmp_path, 
     video = tmp_path / "video.mkv"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-c:v", "ffv1", str(video))
     cut = SyncCalibration((SyncSegment(0, 0), SyncSegment(500, -4_000)))  # source [0,5 s ; 4,5 s) retirée
-    if route == "remux":
+    if route != "encode":
         sources = [SourceInput(path=path, file_index=index,
                                tracks=tracks_from_file_info(FileInspector().inspect(path), file_id=f"s{index}"))
                    for index, path in enumerate((video, subtitle))]
@@ -238,7 +248,8 @@ def test_a_compressed_vobsub_entirely_cut_keeps_a_decoded_empty_track(tmp_path, 
             RemuxConfig(sources=sources, output=output, keep_chapters=False, mux_backend="native",
                         track_order=[(source.file_index, track.mkv_tid, track.entry_id)
                                      for source in sources for track in source.tracks],
-                        work_dir=tmp_path / "remux_work", sync_calibrations={"1": cut.to_dict()})), timeout=180.0)
+                        work_dir=tmp_path / "remux_work", sync_mode=route,
+                        sync_calibrations={"1": cut.to_dict()})), timeout=180.0)
     else:
         from core.workflows.common.track_types import TrackOffset
         from core.workflows.encode import EncodeConfig, EncodeWorkflow, VideoEncodeSettings
@@ -295,3 +306,93 @@ def test_shift_subs_without_stream_takes_the_first_image_track_after_text_ones(t
     args = build_parser().parse_args(["shift-subs", "-i", str(source), "-o", str(output), "--offset-ms", "500"])
     assert args.func(args, AppConfig(), Logger(fmt="text")) == 0
     _assert_times(_states(output, "pgs"), [(1500, 3500)], "pgs")
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("mapping", ["video", "audio"])
+def test_a_transport_stream_mapping_moves_the_bitmap_like_ffmpeg_does(tmp_path, backend, mapping) -> None:
+    """Origine d'un TS = flux retenus : la piste réécrite suit le placement que FFmpeg donne à la même sélection
+    (référence : copie FFmpeg de la même sélection), décalée de la calibration."""
+    sup_path = tmp_path / "in.sup"
+    sup_path.write_bytes(sup((10.0, show()), (12.0, clear())))
+    source = tmp_path / "mapped.m2ts"
+    _ffmpeg("-itsoffset", "1", "-f", "lavfi", "-i", "color=s=64x64:r=25:d=14", "-itsoffset", "4", "-f", "lavfi",
+            "-i", "sine=frequency=440:duration=10", "-copyts", "-i", str(sup_path), "-map", "0:v", "-map", "1:a",
+            "-map", "2:s", "-c:v", "mpeg2video", "-c:a", "ac3", "-c:s", "copy", "-f", "mpegts", str(source))
+    kept = 0 if mapping == "video" else 1
+    reference = tmp_path / "reference.mkv"
+    _ffmpeg("-i", str(source), "-map", f"0:{kept}", "-map", "0:2", "-c", "copy", str(reference))
+    ((ref_start, ref_end, key),) = _states(reference, "pgs")
+    tracks = [track for track in tracks_from_file_info(FileInspector().inspect(source), file_id="ts")
+              if track.mkv_tid in (kept, 2)]
+    shifted = SyncCalibration((SyncSegment(0, 2_000), SyncSegment(1, 2_500)))  # recalage effectif : +2,5 s
+    output = tmp_path / f"out_{backend}.mkv"
+    state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True).run(
+        RemuxConfig(sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+                    track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+                    mux_backend=backend, work_dir=tmp_path / "work", sync_calibrations={"0": shifted.to_dict()})),
+        timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    states = _states(output, "pgs", decoded=True)
+    assert {item[2] for item in states} == {key}
+    _assert_times(states, [(ref_start + 2500, ref_end + 2500)], "pgs")
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_a_rewritten_audio_and_a_late_bitmap_of_one_input_keep_their_own_times(tmp_path, backend) -> None:
+    sup_path = tmp_path / "in.sup"
+    sup_path.write_bytes(sup((300.0, show()), (302.0, clear())))
+    source = tmp_path / "shared.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-copyts", "-i", str(sup_path), "-map", "0:v", "-map", "1:a", "-map", "2:s", "-c:v", "ffv1",
+            "-c:a", "ac3", "-c:s", "copy", str(source))
+    logs: list[str] = []
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
+    output = tmp_path / f"out_{backend}.mkv"
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True)
+    workflow.log_message.connect(lambda _level, message: logs.append(message))
+    state = wait_task(workflow.run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+        mux_backend=backend, work_dir=tmp_path / "work", sync_calibrations={"0": SILENCE.to_dict()})), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    assert any("Sync réelle audio" in line for line in logs)  # l'audio de la même entrée est réécrit
+    _assert_times(_states(output, "pgs", decoded=True), [(303_000, 305_000)], "pgs")
+
+
+def test_shift_subs_writes_the_track_of_a_real_idx_pair_as_mks(tmp_path) -> None:
+    from cli.logging import Logger
+    from cli.parser import build_parser
+    from core.config import AppConfig
+    from tests.integration.test_subtitle_sources import _idx_sub
+
+    idx = _idx_sub(tmp_path / "film", [("fr", [(1000, shown(90)), (4000, shown(90, x=300))]),
+                                       ("en", [(2000, shown(90, x=200))])])
+    output = tmp_path / "en.mks"
+    args = build_parser().parse_args(["shift-subs", "-i", str(idx), "--stream", "1", "-o", str(output),
+                                      "--offset-ms", "500"])
+    assert args.func(args, AppConfig(), Logger(fmt="text")) == 0
+    states = _states(output, "vobsub", decoded=True)
+    assert len(states) == 1 and abs(states[0][0] - 2500) <= 1  # CodecPrivate reconstituée relue dans le fichier
+    track = next(item for item in MatroskaReader(output).tracks() if item.codec_id == "S_VOBSUB")
+    assert b"palette:" in track.codec_private and b"size: 720x576" in track.codec_private
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_seeking_into_the_final_mkv_renders_the_recalibrated_image_like_the_source(tmp_path, backend) -> None:
+    """Non-régression du seek : rendu FFmpeg après une recherche dans le MKV final, à l'instant recalé, égal au rendu
+    de la source à l'instant d'origine (vidéo au format du plan PGS)."""
+    sup_path = tmp_path / "in.sup"
+    sup_path.write_bytes(sup((9.0, show(y=500)), (12.0, clear())))
+    source = tmp_path / "seek.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=5:d=20", "-copyts", "-i", str(sup_path),
+            "-map", "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "copy", str(source))
+    output = _remux(tmp_path, source, backend)
+
+    def frame(path: Path, time_s: float) -> bytes:
+        return subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{time_s:.3f}", "-i", str(path), "-filter_complex",
+                               "[0:v][0:s]overlay", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                              check=True, capture_output=True, timeout=120).stdout
+
+    for before, after in ((9.6, 9.6), (11.2, 16.2)):
+        assert frame(output, after) == frame(source, before), (before, after)

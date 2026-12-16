@@ -200,3 +200,27 @@ def test_planned_rewrite_codec_matches_the_service_rule(source, target, preserve
     assert planned_rewrite_codec(
         source, target, preserve_source=preserve, advanced_audio=advanced, offset_ms=offset,
     ) == expected
+
+
+def test_a_negative_native_route_of_a_bitmap_rewrite_is_folded_into_a_new_retime(tmp_path) -> None:
+    """Route native finale négative (origine de la source au-delà du départ de l'artefact) : l'image recalée à zéro
+    serait écartée par l'assemblage ; l'artefact est recalé de nouveau avec ce décalage, la route n'en porte plus."""
+    from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+    from core.workflows.remux_sync_rewrite import NativeRewrite, finalize_native_rewrite_shifts
+
+    calls: list[int] = []
+
+    def regenerate(shift_ms: int) -> Path:
+        calls.append(shift_ms)
+        return tmp_path / "placed.mks"
+
+    track = TrackEntry(0, "subtitle", "dvd_subtitle", "", "fra", "")
+    config = RemuxConfig([SourceInput(tmp_path / "artifact.mks", 1, [track])], tmp_path / "out.mkv",
+                         [(1, 0, track.entry_id)])
+    negative = NativeRewrite(1, 0, tmp_path / "in.mkv", -0.007, 0.0, regenerate)
+    result = finalize_native_rewrite_shifts(config, [negative], lambda _rewrite: 0.0)
+    assert calls == [-7]
+    assert result.sources[0].path == tmp_path / "placed.mks" and result.sources[0].tracks[0].time_shift_ms == 0
+    positive = NativeRewrite(1, 0, tmp_path / "in.mkv", 0.25, 0.0, regenerate)
+    result = finalize_native_rewrite_shifts(config, [positive], lambda _rewrite: 0.0)
+    assert calls == [-7] and result.sources[0].tracks[0].time_shift_ms == 250

@@ -311,6 +311,9 @@ class NativeRewrite:
     relative_s: float
     #: Origine à appliquer si la source d'origine n'a plus aucune route native : Δ(S) − itsoffset(S).
     ffmpeg_origin_s: float
+    #: Piste image : artefact recalé de nouveau avec un décalage de route (ms) intégré avant l'écrêtage (sinon
+    #: l'assemblage écarterait une image passée sous zéro).
+    regenerate: Callable[[int], Path] | None = field(default=None, compare=False)
 
 
 def _with_resolved_offsets(config: RemuxConfig, resolved: Sequence[MappedTrack]) -> RemuxConfig:
@@ -428,10 +431,33 @@ def prepare_native_sync_rewrites(
                 and (len(entry) < 3 or entry[2] == track.entry_id)
             ):
                 order[position] = (next_index, 0, new_track.entry_id)
-        rewrites.append(NativeRewrite(next_index, mapped.source_file_index, source_path, relative, ffmpeg_origin))
+        regenerate = None
+        if (item.prepared is not None
+                and normalized_rewrite_codec(item.prepared.codec) in BITMAP_REWRITE_SUBTITLE_CODECS):
+            regenerate = _bitmap_regeneration(item.intent, service, tmp_dir, cancel_cb, empty_subtitle_artifact)
+        rewrites.append(NativeRewrite(next_index, mapped.source_file_index, source_path, relative, ffmpeg_origin,
+                                      regenerate))
         next_index += 1
     # Mode container conservé, calibrations consommées par la réécriture.
     return replace(config, sources=sources, track_order=order), rewrites
+
+
+def _bitmap_regeneration(intent: SyncRewriteIntent, service: SyncRewriteService, tmp_dir: Path,
+                         cancel_cb: Callable[[], bool] | None,
+                         empty_subtitle_artifact: Callable[[MappedTrack], Path]) -> Callable[[int], Path]:
+    """Recalage de la piste image avec un décalage de route ``shift_ms`` intégré : même source, même calibration."""
+    def regenerate(shift_ms: int) -> Path:
+        calibration = intent.calibration or SyncCalibration.linear(intent.offset_ms)
+        moved = calibration.with_start_offset(calibration.segments[0].shift_ms + shift_ms)
+        mapped = intent.mapped_track
+        try:
+            return service.rewrite_bitmap(source=Path(mapped.source_path), stream_index=int(mapped.stream_index),
+                                          tmp_dir=tmp_dir, token=f"{rewrite_token(mapped)}_placed",
+                                          cancel_cb=cancel_cb, calibration=moved)
+        except EmptySubtitleRewrite:
+            return empty_subtitle_artifact(mapped)
+
+    return regenerate
 
 
 def _with_timeline_shifts(config: RemuxConfig, intents: list[SyncRewriteIntent]) -> list[SyncRewriteIntent]:
@@ -465,15 +491,21 @@ def finalize_native_rewrite_shifts(
     route native : la piste est alors placée comme FFmpeg place sa source.
     """
     shifts: dict[int, int] = {}
+    paths: dict[int, Path] = {}
     for rewrite in rewrites:
         origin_s = native_origin(rewrite)
         if origin_s is None:
             origin_s = rewrite.ffmpeg_origin_s
-        shifts[rewrite.source_index] = round((rewrite.relative_s - origin_s) * 1000)
+        shift = round((rewrite.relative_s - origin_s) * 1000)
+        if shift < 0 and rewrite.regenerate is not None:  # image : décalage intégré au recalage, avant l'écrêtage
+            paths[rewrite.source_index] = rewrite.regenerate(shift)
+            shift = 0
+        shifts[rewrite.source_index] = shift
     if not shifts:
         return config
     return replace(config, sources=[
-        replace(source, tracks=[replace(track, time_shift_ms=shifts[source.file_index]) for track in source.tracks])
+        replace(source, path=paths.get(source.file_index, source.path),
+                tracks=[replace(track, time_shift_ms=shifts[source.file_index]) for track in source.tracks])
         if source.file_index in shifts else source
         for source in config.sources
     ])

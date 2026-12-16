@@ -520,10 +520,10 @@ def _shift_bitmap_subtitles(request: ShiftSubtitlesRequest, calibration: SyncCal
         except SubtitleSyncError as exc:
             ctx.cancel.raise_if_cancelled()
             raise JobError(str(exc), EXIT_WORKFLOW) from exc
-        if artifact is None:
-            raise JobError("Le recalage retire toutes les images du sous-titre : rien à écrire.", EXIT_WORKFLOW)
         for warning in artifact.warnings:
             ctx.events.warning(warning)
+        if artifact.path is None:
+            raise JobError("Le recalage retire toutes les images du sous-titre : rien à écrire.", EXIT_WORKFLOW)
         ctx.cancel.raise_if_cancelled()
         publish_request_file(candidate, output, force=request.force, exists_message=str(output))
     ctx.events.artifact("subtitles", str(output))

@@ -18,7 +18,7 @@ from core.matroska.reader import MatroskaBlock, MatroskaReader, MatroskaTrack
 from core.matroska.writer import MatroskaWriter
 
 from .bitmap_retime import retime_pgs, retime_vobsub
-from .cues import SubtitleSyncError
+from .cues import CANCELLED_MESSAGE, SubtitleSyncError
 from .pgs import PGS_CODEC_ID, PgsTrack
 from .sources import PGS_CODEC, BitmapTrack, load_bitmap_track
 from .store import shared_store
@@ -31,9 +31,10 @@ _SUP_PTS_MAX = 0xFFFFFFFF
 
 @dataclass(frozen=True)
 class BitmapArtifact:
-    """Artefact écrit : chemin, premier instant (ns, arrondi à l'échelle écrite), avertissements du recalage."""
+    """Recalage écrit : chemin (``None`` : aucune image ne reste, rien d'écrit), premier instant (ns, arrondi à
+    l'échelle écrite), avertissements du recalage (gardés même sans artefact)."""
 
-    path: Path
+    path: Path | None
     start_ns: int
     warnings: tuple[str, ...]
 
@@ -41,11 +42,11 @@ class BitmapArtifact:
 def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, destination: Path, *,
                          ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                          cancel_event: threading.Event | None = None,
-                         check: Callable[[], None] | None = None, keep_origin: bool = False) -> BitmapArtifact | None:
+                         check: Callable[[], None] | None = None, keep_origin: bool = False) -> BitmapArtifact:
     """Piste image de ``source`` recalée par ``calibration`` (axe source de la piste → sortie) dans ``destination``
     (Matroska, ou ``.sup`` si la destination l'est) ; ``keep_origin`` : origine de lecture de la piste ajoutée à la
-    sortie avant tout écrêtage (fichier autonome : calibration identité → mêmes instants). ``None`` : aucune image ne
-    reste (rien d'écrit) ; refus du recalage (image incomplète…) : exception du moteur."""
+    sortie avant tout écrêtage (fichier autonome : calibration identité → mêmes instants). Refus du recalage (image
+    incomplète…) : exception du moteur ; annulation : ``SubtitleSyncError``."""
     store = shared_store()
     bitmap = load_bitmap_track(Path(source), stream, store=store, pin=True, cancel_event=cancel_event,
                                ffmpeg=ffmpeg, ffprobe=ffprobe)
@@ -53,27 +54,27 @@ def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, de
         if keep_origin and bitmap.reading_origin_ns:
             calibration = calibration.with_start_offset(calibration.segments[0].shift_ms
                                                         + bitmap.reading_origin_ns / 1_000_000)
-        return _write(Path(source), bitmap, calibration, Path(destination), check)
+        return _write(Path(source), bitmap, calibration, Path(destination), check, cancel_event)
     finally:
         if bitmap.key is not None:
             store.unpin(bitmap.key)
 
 
 def _write(source: Path, bitmap: BitmapTrack, calibration, destination: Path,
-           check: Callable[[], None] | None) -> BitmapArtifact | None:
+           check: Callable[[], None] | None, cancel_event: threading.Event | None) -> BitmapArtifact:
     items: list[tuple[int, int | None, Callable[[], bytes]]]
     if isinstance(bitmap.track, PgsTrack):
         pgs_result = retime_pgs(bitmap.track, calibration, origin_ns=bitmap.origin_ns, check=check)
-        if not pgs_result.has_images:
-            return None
         items = [(item.time_ns, item.duration_ns, item.payload) for item in pgs_result.display_sets]
         warnings = pgs_result.warnings
+        if not pgs_result.has_images:
+            return BitmapArtifact(None, 0, warnings)
     else:
         vob_result = retime_vobsub(bitmap.track, calibration, origin_ns=bitmap.origin_ns, check=check)
-        if not vob_result.packets:
-            return None
         items = [(packet.time_ns, packet.duration_ns, packet.payload) for packet in vob_result.packets]
         warnings = vob_result.warnings
+        if not items:
+            return BitmapArtifact(None, 0, warnings)
     destination.parent.mkdir(parents=True, exist_ok=True)
     start = _ms(min(time_ns for time_ns, _duration, _payload in items))
     if destination.suffix.lower() == ".sup":
@@ -89,10 +90,16 @@ def _write(source: Path, bitmap: BitmapTrack, calibration, destination: Path,
                 check()
             yield _packet(rank, time_ns, duration, payload())
 
-    MatroskaWriter().write(MatroskaMuxPlan(
-        output=destination, packets=packets(),
-        tracks=(MatroskaMuxTrack(source, track, 1, track.uid or 1, patch_language=False, patch_name=False,
-                                 patch_flags=False),)))
+    from core.matroska.writer import MatroskaWriteCancelled
+
+    try:
+        MatroskaWriter().write(MatroskaMuxPlan(
+            output=destination, packets=packets(),
+            tracks=(MatroskaMuxTrack(source, track, 1, track.uid or 1, patch_language=False, patch_name=False,
+                                     patch_flags=False),)),
+            cancel_cb=None if cancel_event is None else cancel_event.is_set)
+    except MatroskaWriteCancelled as exc:
+        raise SubtitleSyncError(CANCELLED_MESSAGE) from exc
     return BitmapArtifact(destination, start, warnings)
 
 
@@ -136,7 +143,7 @@ def _write_sup(destination: Path, items, check: Callable[[], None] | None) -> No
         for time_ns, _duration, payload in items:
             if check is not None:
                 check()
-            pts = (_ms(time_ns) * 90_000) // 1_000_000_000
+            pts = (time_ns * 90_000 + 500_000_000) // 1_000_000_000  # grille du .sup, sans arrondi intermédiaire
             if not 0 <= pts <= _SUP_PTS_MAX:
                 raise SubtitleSyncError(f"Instant {time_ns / 1e9:.3f} s hors de la plage d'un .sup (PTS 32 bits).")
             stamp = b"PG" + pts.to_bytes(4, "big") + bytes(4)

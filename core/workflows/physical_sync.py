@@ -390,10 +390,10 @@ def _prepare_bitmap(step: PhysicalNativeStep, mapped, ffmpeg, ffprobe, root: Pat
     except SubtitleSyncError as exc:
         check()
         raise RemuxError(f"Synchronisation physique du sous-titre image #{step.stream_index} impossible : {exc}") from exc
-    if artifact is not None:
-        for warning in artifact.warnings:
-            if log is not None:
-                log("WARN", warning)
+    for warning in artifact.warnings:
+        if log is not None:
+            log("WARN", warning)
+    if artifact.path is not None:
         return step.output
     if empty_subtitle_artifact is None:
         raise EmptySubtitleRewrite(f"Synchronisation physique : le recalage retire toutes les images du sous-titre "
