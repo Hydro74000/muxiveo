@@ -20,7 +20,7 @@ import numpy as np
 from core.bluray_p7.pgs import END, EPOCH_START, ODS, PCS, PDS, WDS, PgsDecodeError, decode_rle, decode_rle_cost
 
 from . import pixel_hash
-from .budget import BoundedWarnings, BudgetCache, BudgetExceeded, DecodeBudget, warnings_tuple
+from .budget import BlockReserves, BoundedWarnings, BudgetCache, BudgetExceeded, DecodeBudget, warnings_tuple
 from .cues import LAST_CUE_DEFAULT_MS, SubtitleCue, SubtitleSyncError, to_source_axis, track_timestamp_scale
 from .signature import ImageSignature, image_signature
 
@@ -1041,28 +1041,29 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
         raise PgsReadError(f"Sous-titres PGS : encodage de la piste non pris en charge ({exc}).") from exc
 
     temporary = on_temporary or _ignore
-    debited = [0]
-
-    def before(size: int) -> None:  # bloc brut, sa copie éventuelle et les sorties du décodage, avant toute lecture
-        debited[0] = 2 * size + encodings.frame_bound(size)
-        temporary(debited[0])
+    reserves = BlockReserves(temporary)
 
     def blocks() -> Iterator[tuple[int, int | None, bytes]]:
-        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster, before_payload=before):
+        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster,
+                                   before_payload=reserves.before):
+            if block.lace_index == 0:
+                reserves.arrived()
             time_ns = block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
+            bound = max(encodings.frame_bound(len(block.payload)), len(block.payload))
+            temporary(bound)  # sortie du décodage de cette frame, avant toute décompression
             try:
                 payload = bytes(encodings.decode_frame(block.payload))
             except ContentEncodingError as exc:
                 raise PgsReadError(f"Sous-titres PGS : bloc illisible ({exc}).") from exc
             del block
             size = len(payload)
-            temporary(size - debited[0])  # débit ramené à la charge décodée seule
-            debited[0] = 0
+            temporary(size - bound)  # ramené à la charge décodée
             yield time_ns, duration_ns, payload
-            del payload  # lâchée par le découpage et ici : rendue avant la demande du bloc suivant
+            del payload  # lâchée par le découpage et ici : rendue avant la demande de la frame suivante
             temporary(-size)
+        reserves.close()
 
     try:
         return track_from_blocks(blocks(), budget=budget, on_kept=on_kept, on_temporary=on_temporary,

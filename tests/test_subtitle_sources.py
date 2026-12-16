@@ -706,9 +706,10 @@ def test_a_block_is_debited_before_its_reading_and_given_back_before_the_next(tm
     monkeypatch.setattr(reader, "blocks", blocks)
     monkeypatch.setattr(pgs_mod._SegmentStream, "feed", feed)
     track = pgs_mod.track_from_reader(reader, reader.tracks()[0], on_temporary=balance.append)
+    reserve = 4 * (len(big) + 13)  # BlockGroup entier (Block : en-tête de 9 octets + 4 + charge), tampons du lecteur
     assert len(track.states) == 1
-    assert during_split[0] == len(big)  # charge vivante pendant son découpage : débitée
-    assert at_request == [0, 0]  # rendue avant la demande du bloc suivant (et rien avant le premier)
+    assert during_split[0] == reserve + len(big)  # tampons du lecteur et charge décodée : débités pendant le découpage
+    assert at_request == [0, reserve]  # charge rendue avant la demande suivante, tampons du lecteur pas encore lâchés
     assert sum(balance) == 0
 
 
@@ -796,3 +797,117 @@ def test_a_compressed_block_is_admitted_before_being_decompressed(tmp_path) -> N
     store = SubtitleTrackStore(64 * MIB)
     assert len(store.get(TrackRequest("large", read)).states) == 1
     assert store.used == sum(size for size, _pins in store.cached().values())
+
+
+def _laced(reader):
+    """Chaque bloc du lecteur livré en deux frames lacées (même charge)."""
+    real = reader.blocks
+
+    def blocks(**kwargs):
+        for block in real(**kwargs):
+            yield replace(block, lace_index=0, lace_count=2)
+            yield replace(block, lace_index=1, lace_count=2)
+
+    return blocks
+
+
+def test_each_laced_frame_reserves_its_decoding_before_decompression(tmp_path, monkeypatch) -> None:
+    from core.matroska import content_encoding
+
+    calls: list[int] = []
+    balance: list[int] = []
+    real_inflate = content_encoding._inflate
+
+    def inflate(data, what):
+        if what == "frame":  # la CodecPrivate n'est pas une frame
+            calls.append(sum(balance))  # débit en place au moment de la décompression
+        return real_inflate(data, what)
+
+    monkeypatch.setattr(content_encoding, "_inflate", inflate)
+    pgs_path = tmp_path / "pgs.mkv"
+    pgs_mkv(pgs_path, [(1000, None, zlib.compress(b"".join(show())))], encoding=pgs_compression(0))
+    reader = MatroskaReader(pgs_path)
+    monkeypatch.setattr(reader, "blocks", _laced(reader))
+    pgs_mod.track_from_reader(reader, reader.tracks()[0], on_temporary=balance.append)
+    assert len(calls) == 2 and all(value >= 16 * MIB for value in calls) and sum(balance) == 0
+    # VobSub : la charge de la première frame est gardée ; la seconde ne tient plus, refusée avant décompression.
+    vob_path = tmp_path / "vob.mkv"
+    vobsub_mkv(vob_path, [(1000, 2000, bytes(6 * MIB))], zlib_frames=True)
+    calls.clear()
+    reader = MatroskaReader(vob_path)
+    monkeypatch.setattr(reader, "blocks", _laced(reader))
+    store = SubtitleTrackStore(20 * MIB)
+
+    def read(load):
+        return vobsub_mod.track_from_reader(reader, reader.tracks()[0], on_kept=load.grow,
+                                            on_temporary=load.grow_temporary, on_settle=load.settle)
+
+    with pytest.raises(StoreRefused):
+        store.get(TrackRequest("lacé", read))
+    assert len(calls) == 1 and store.used == 0
+
+
+def _streamed_reader(tmp_path: Path, data: bytes):
+    return open_stream_reader(io.BytesIO(data), tmp_path / "header.mkv")
+
+
+def _traced_read(reader) -> tuple[int, int]:
+    """(pointe des allocations, plus fort débit temporaire) d'une lecture PGS."""
+    balance: list[int] = []
+    tracemalloc.start()
+    try:
+        pgs_mod.track_from_reader(reader, reader.tracks()[0], on_temporary=balance.append)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return peak, max(itertools.accumulate(balance))
+
+
+def test_reader_copies_of_a_streamed_block_group_are_covered(tmp_path) -> None:
+    unknown = (bytes([0x99]) + (60_000).to_bytes(2, "big") + bytes(60_000)) * 64  # ≈ 4 Mio, sans compression
+    path = tmp_path / "pgs.mkv"
+    pgs_mkv(path, [(1000, None, unknown + b"".join(show())), (3000, None, b"".join(clear()))])
+    peak, reserved = _traced_read(_streamed_reader(tmp_path, path.read_bytes()))
+    assert peak <= reserved + 512 * 1024
+
+
+def test_reader_copies_of_a_laced_simple_block_are_covered(tmp_path) -> None:
+    frame = (bytes([0x99]) + (60_000).to_bytes(2, "big") + bytes(60_000)) * 32  # ≈ 2 Mio par frame
+    block = bytes([0x81, 0, 0, 0x84, 1]) + frame + frame  # piste 1, image clé, laçage fixe, deux frames
+    track = _uint(0xD7, 1) + _uint(0x73C5, 1) + _uint(0x83, 0x11) + _el(0x86, b"S_HDMV/PGS")
+    cluster = _el(0x1F43B675, _uint(0xE7, 0) + _el(0xA3, block))
+    info = _el(0x1549A966, _uint(0x2AD7B1, 1_000_000))
+    ebml = _el(0x1A45DFA3, _el(0x4282, b"matroska") + _uint(0x4287, 4) + _uint(0x4285, 2))
+    data = ebml + _el(0x18538067, info + _el(0x1654AE6B, _el(0xAE, track)) + cluster)
+    peak, reserved = _traced_read(_streamed_reader(tmp_path, data))
+    assert peak <= reserved + 512 * 1024
+
+
+def test_a_block_group_annex_is_admitted_before_being_read(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "annexe.mkv"
+    pgs_mkv(path, [(1000, None, b"".join(show()))])
+    data = path.read_bytes()
+    group = data.index(b"\xa0\x01")  # BlockGroup (taille sur 8 octets)
+    size = int.from_bytes(data[group + 1:group + 9], "big") & ((1 << 56) - 1)
+    annex = _el(0x75A1, bytes(12 * MIB))  # BlockAdditions volumineux
+    segment = data.index(b"\x18\x53\x80\x67")
+    cluster = data.index(b"\x1f\x43\xb6\x75")
+    grow = len(annex)
+
+    def resized(at: int, raw: bytes) -> bytes:
+        return (((int.from_bytes(raw, "big") & ((1 << 56) - 1)) + grow) | (1 << 56)).to_bytes(8, "big")
+
+    end = group + 9 + size
+    data = (data[:segment + 4] + resized(segment, data[segment + 4:segment + 12]) + data[segment + 12:cluster + 4]
+            + resized(cluster, data[cluster + 4:cluster + 12]) + data[cluster + 12:group + 1]
+            + resized(group, data[group + 1:group + 9]) + data[group + 9:end] + annex + data[end:])
+    path.write_bytes(data)
+    reader = MatroskaReader(path)
+
+    def read(load):
+        return pgs_mod.track_from_reader(reader, reader.tracks()[0], on_kept=load.grow,
+                                         on_temporary=load.grow_temporary, on_settle=load.settle)
+
+    with pytest.raises(StoreRefused):  # 4 × 12 Mio réservés avant la copie de l'annexe : au-delà de 16 Mio
+        SubtitleTrackStore(16 * MIB).get(TrackRequest("annexe", read))
+    assert len(SubtitleTrackStore(128 * MIB).get(TrackRequest("annexe", read)).states) == 1

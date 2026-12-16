@@ -1273,7 +1273,8 @@ class MatroskaReader:
         créer les objets des frames suivantes que le writer n'utilise pas.
         ``on_cluster`` est appelé à l'entrée de chaque Cluster parcouru, même sans
         bloc retenu (annulation d'une piste rare : l'exception levée interrompt la lecture).
-        ``before_payload(taille)`` : appelé pour chaque bloc retenu avant la lecture de sa charge (débit préalable).
+        ``before_payload(taille)`` : appelé pour chaque bloc retenu, avec la taille de l'élément entier (BlockGroup :
+        annexes comprises), avant toute lecture de ses données (débit préalable).
         """
         if read_payload:
             with self.path.open("rb") as fh:
@@ -1363,6 +1364,8 @@ class MatroskaReader:
                     track_no, _ = _read_vint_value(data[block_offset:min(block_offset + 8, block_end)])
                     if track_numbers is not None and track_no not in track_numbers:
                         continue
+                    if before_payload is not None:
+                        before_payload(cursor - payload_offset)
                     values: dict[int, list[bytes]] = {}
                     for part_id, start, end in parts:
                         values.setdefault(part_id, []).append(data[start:end])
@@ -1370,8 +1373,6 @@ class MatroskaReader:
                     references = tuple(int.from_bytes(item, "big", signed=True) for item in values.get(0xFB, []))
                     duration_raw = values.get(0x9B)
                     duration_ticks = int.from_bytes(duration_raw[0], "big") if duration_raw else None
-                    if before_payload is not None:
-                        before_payload(block_end - block_offset)
                     yield from self._decode_block(
                         data, timestamp, raw_offset=block_offset, raw_end=block_end,
                         timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
@@ -1446,6 +1447,8 @@ class MatroskaReader:
                         track_no, vint_len = _read_vint_value(header)
                         if track_numbers is not None and track_no not in track_numbers:
                             continue
+                        if read_payload and before_payload is not None:
+                            before_payload(child.size)
                         values: dict[bytes, list[bytes]] = {}
                         for part in group_children:
                             if part.element_id == self.BLOCK_ID:
@@ -1484,8 +1487,6 @@ class MatroskaReader:
                                             for key in values)
 
                         if read_payload:
-                            if before_payload is not None:
-                                before_payload(block_elem.size)
                             fh.seek(block_elem.payload_offset)
                             raw = _read_exact(fh, block_elem.size)
                             decoded = self._decode_block(

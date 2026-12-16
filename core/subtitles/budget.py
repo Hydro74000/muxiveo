@@ -89,6 +89,34 @@ class DecodeBudget:
             self.release(size)
 
 
+#: Copies d'un bloc que le lecteur Matroska peut tenir à la fois (brut ou fenêtre agrandie, enfant Block d'un
+#: BlockGroup en flux, charge encodée, frames lacées).
+READER_COPIES = 4
+
+
+class BlockReserves:
+    """Tampons des blocs d'une lecture Matroska : chaque bloc réservé avant sa lecture (:data:`READER_COPIES` × sa
+    taille), rendu quand le lecteur a livré le bloc suivant (il a alors lâché ses tampons) ou à la fin."""
+
+    def __init__(self, temporary: Callable[[int], None]) -> None:
+        self._temporary = temporary
+        self._held: list[int] = []
+
+    def before(self, size: int) -> None:
+        reserve = READER_COPIES * max(0, int(size))
+        self._temporary(reserve)
+        self._held.append(reserve)
+
+    def arrived(self) -> None:
+        """Première frame d'un bloc livrée : réserves des blocs précédents rendues."""
+        while len(self._held) > 1:
+            self._temporary(-self._held.pop(0))
+
+    def close(self) -> None:
+        while self._held:
+            self._temporary(-self._held.pop())
+
+
 #: Avertissements détaillés gardés par lecture ; les suivants sont seulement comptés.
 WARNINGS_LIMIT = 200
 
@@ -165,4 +193,4 @@ class BudgetCache(Generic[_K, _V]):
         return len(self._entries)
 
 
-__all__ = ["BoundedWarnings", "BudgetCache", "BudgetExceeded", "CACHE_ENTRY_OVERHEAD", "DEFAULT_DECODE_BUDGET_BYTES", "DecodeBudget", "WARNINGS_LIMIT", "warnings_tuple"]
+__all__ = ["BlockReserves", "BoundedWarnings", "BudgetCache", "BudgetExceeded", "CACHE_ENTRY_OVERHEAD", "DEFAULT_DECODE_BUDGET_BYTES", "DecodeBudget", "READER_COPIES", "WARNINGS_LIMIT", "warnings_tuple"]

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import pixel_hash
-from .budget import BoundedWarnings, BudgetCache, BudgetExceeded, DecodeBudget, warnings_tuple
+from .budget import BlockReserves, BoundedWarnings, BudgetCache, BudgetExceeded, DecodeBudget, warnings_tuple
 from .cues import SubtitleCue, SubtitleSyncError, track_timestamp_scale
 from .pgs import RenderedState, screen_state_cues
 from .signature import ImageSignature, image_signature
@@ -884,23 +884,20 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
     default_ns = track.default_duration_ns or None
     scale = reader.timestamp_scale_ns()
     kept, temporary = on_kept or (lambda _size: None), on_temporary or (lambda _size: None)
-    debited = [0]
+    reserves = BlockReserves(temporary)
 
     def settle(size: int) -> None:
         temporary(-size)
         kept(size)
 
-    def before(size: int) -> None:  # bloc brut, sa copie éventuelle et les sorties du décodage, avant toute lecture
-        if debited[0]:  # bloc précédent sans frame retenue (laçage non daté)
-            temporary(-debited[0])
-        debited[0] = 2 * size + encodings.frame_bound(size)
-        temporary(debited[0])
-
     def blocks() -> Iterator[tuple[int, int | None, bytes]]:
         nonlocal undated
         time_ns, ticks, dated = 0, 0, True
-        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster, before_payload=before):
+        for block in reader.blocks(track_numbers={track.number}, on_cluster=on_cluster,
+                                   before_payload=reserves.before):
             laces, rank = block.lace_count, block.lace_index
+            if rank == 0:
+                reserves.arrived()
             duration_ns = block.duration_ns if block.duration_ns is not None else (
                 None if block.duration_ms is None else block.duration_ms * 1_000_000)
             duration_ns = duration_ns or None  # durée nulle = absente (matroskadec)
@@ -919,23 +916,20 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
                 dated = bool(lace)
             else:
                 frame_ns = time_ns
+            bound = max(encodings.frame_bound(len(block.payload)), len(block.payload))
+            temporary(bound)  # sortie du décodage de cette frame, avant toute décompression
             try:
                 payload = bytes(encodings.decode_frame(block.payload))
             except ContentEncodingError as exc:
                 raise VobSubReadError(f"Sous-titres VobSub : bloc illisible ({exc}).") from exc
-            if debited[0]:  # première frame du bloc : débit préalable ramené à la charge gardée
-                (on_settle or settle)(len(payload))
-                temporary(len(payload) - debited[0])
-                debited[0] = 0
-            else:  # frame lacée suivante
-                kept(len(payload))
+            (on_settle or settle)(len(payload))  # charge gardée par son paquet
+            temporary(len(payload) - bound)
             yield frame_ns, duration_ns, payload
+        reserves.close()
 
     try:
         result = track_from_blocks(blocks(), private, default_duration_ns=default_ns, budget=budget, on_kept=on_kept,
                                    check=on_cluster)
-        if debited[0]:
-            temporary(-debited[0])
     except (OSError, ValueError) as exc:
         raise VobSubReadError(f"Blocs VobSub illisibles ({exc}).") from exc
     if undated:
