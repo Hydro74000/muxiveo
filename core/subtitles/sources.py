@@ -220,10 +220,14 @@ class _CancelWatch:
 def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _CancelWatch, budget: DecodeBudget | None,
               on_kept: Callable[[int], None] | None, on_temporary: Callable[[int], None] | None,
               on_settle: Callable[[int], None] | None, work_dir: Path | None) -> PgsTrack | VobSubTrack:
-    """Piste lue par un producteur FFmpeg (copie en Matroska sur un pipe, origine retirée par FFmpeg)."""
+    """Piste lue par un producteur FFmpeg (copie en Matroska sur un pipe, origine retirée par FFmpeg) ; tampons du
+    producteur débités jusqu'à sa fermeture (erreur : débit laissé au propriétaire de la lecture)."""
     from core.runner import TaskCancelledError
-    from core.workflows.common.native_stream_inputs import StreamInputs, StreamTrackSpec
+    from core.workflows.common.native_stream_inputs import STREAM_READ_BUFFER_BYTES, StreamInputs, StreamTrackSpec
 
+    if on_temporary is not None:
+        on_temporary(STREAM_READ_BUFFER_BYTES)
+    track: PgsTrack | VobSubTrack
     with ExitStack() as stack:
         folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="muxiveo-subtitles-", dir=work_dir)))
         inputs = stack.enter_context(StreamInputs(ffmpeg, folder, ffprobe_bin=None, cancelled=watch.cancelled,
@@ -234,15 +238,19 @@ def _streamed(path: Path, index: int, codec: str, *, ffmpeg: str, watch: _Cancel
             if len(tracks) != 1:
                 raise SubtitleSyncError(f"Flux {index} de {path.name} : {len(tracks)} pistes reçues de FFmpeg.")
             if codec == PGS_CODEC:
-                return pgs.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
-                                             on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle)
-            return vobsub.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
-                                            on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle)
+                track = pgs.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
+                                              on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle)
+            else:
+                track = vobsub.track_from_reader(reader, tracks[0], on_cluster=watch.check, budget=budget,
+                                                 on_kept=on_kept, on_temporary=on_temporary, on_settle=on_settle)
         except TaskCancelledError as exc:
             raise SubtitleSyncError(CANCELLED_MESSAGE) from exc
         except (RuntimeError, OSError, ValueError) as exc:
             watch.check()
             raise SubtitleSyncError(f"Lecture du flux {index} de {path.name} par FFmpeg impossible ({exc}).") from exc
+    if on_temporary is not None:
+        on_temporary(-STREAM_READ_BUFFER_BYTES)  # producteur fermé : tampons lâchés
+    return track
 
 
 def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, cancel_event: threading.Event | None,

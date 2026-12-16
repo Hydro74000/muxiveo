@@ -24,6 +24,7 @@ from .pgs import RenderedState, screen_state_cues
 from .signature import ImageSignature, image_signature
 
 if TYPE_CHECKING:
+    from core.matroska.content_encoding import TrackEncodings
     from core.matroska.reader import MatroskaReader, MatroskaTrack
 
 VOBSUB_CODEC_ID = "S_VOBSUB"
@@ -218,13 +219,16 @@ def _palette_values(text: str) -> list[int]:
     return values
 
 
+_LINE = re.compile(r"[^\r\n]+")
+
+
 def parse_codec_private(data: bytes, warnings: list[str] | None = None) -> VobSubParams:
     """Lignes « size: LxH » et « palette: 16 couleurs RGB hexadécimales » (seules clés lues par ``dvdsubdec``)."""
     warnings = warnings if warnings is not None else []
     size: tuple[int, int] | None = None
     palette: tuple[int, ...] | None = None
-    for line in data.decode("latin-1").splitlines():
-        line = line.strip()
+    for found_line in _LINE.finditer(data.decode("latin-1")):  # lignes une à une, jamais toutes à la fois
+        line = found_line.group().strip()
         if line.startswith("size:"):
             found = re.match(r"\s*(\d+)\s*x\s*(\d+)", line[5:])
             if found:
@@ -818,11 +822,13 @@ def _sequence_bytes(sequence: SpuSequence) -> int:
 def track_from_blocks(blocks: Iterable[tuple[int, int | None, bytes]], codec_private: bytes = b"", *,
                       default_duration_ns: int | None = None, budget: DecodeBudget | None = None,
                       on_kept: Callable[[int], None] | None = None,
-                      check: Callable[[], None] | None = None) -> VobSubTrack:
+                      check: Callable[[], None] | None = None,
+                      params: VobSubParams | None = None, warnings: list[str] | None = None) -> VobSubTrack:
     """Piste VobSub depuis des blocs Matroska décodés (instant ns, ``BlockDuration`` ns, paquet SPU) ; ``on_kept`` /
-    ``check`` : voir :func:`screen_states` (paquets et séquences comptés, annulation à chaque bloc)."""
-    warnings: list[str] = BoundedWarnings()
-    params = parse_codec_private(codec_private, warnings)
+    ``check`` : voir :func:`screen_states` (paquets et séquences comptés, annulation à chaque bloc) ; ``params`` :
+    paramètres déjà lus (``codec_private`` alors ignorée)."""
+    warnings = warnings if warnings is not None else BoundedWarnings()
+    params = params if params is not None else parse_codec_private(codec_private, warnings)
     packets = []
     for index, (time_ns, duration_ns, payload) in enumerate(blocks):
         if check is not None:
@@ -843,7 +849,7 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
                 on_settle: Callable[[int], None] | None = None) -> VobSubTrack:
     """Piste VobSub d'un Matroska (piste au rang ``stream_index`` du TrackEntry, blocs et CodecPrivate décodés de
     leurs ContentEncodings ; encodage non pris en charge : refus explicite) ; ``on_kept`` : octets gardés."""
-    from core.matroska.reader import MatroskaReader
+    from core.matroska.reader import MatroskaReader, read_buffer_bytes
 
     def check() -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -857,8 +863,33 @@ def read_vobsub(path: Path, stream_index: int = 0, *, cancel_event: threading.Ev
         raise VobSubReadError(f"Matroska illisible ({exc}).") from exc
     if not 0 <= stream_index < len(tracks) or tracks[stream_index].codec_id != VOBSUB_CODEC_ID:
         raise VobSubReadError(f"Piste {stream_index} : pas de sous-titres VobSub.")
-    return track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_kept=on_kept,
-                             on_temporary=on_temporary, on_settle=on_settle)
+    buffers = read_buffer_bytes(Path(path))
+    if on_temporary is not None:
+        on_temporary(buffers)  # fenêtres du lecteur, le temps de la lecture (erreur : laissé au propriétaire)
+    track = track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_kept=on_kept,
+                              on_temporary=on_temporary, on_settle=on_settle)
+    if on_temporary is not None:
+        on_temporary(-buffers)
+    return track
+
+
+def _private_params(encodings: TrackEncodings, private: bytes, warnings: list[str],
+                    temporary: Callable[[int], None]) -> VobSubParams:
+    """Paramètres de la CodecPrivate, décodée et lue sous réservation (sortie du décodage, texte) ; les octets décodés
+    ne sont plus tenus au retour (erreur : débit laissé au propriétaire de la lecture)."""
+    from core.matroska.content_encoding import ContentEncodingError
+
+    bound = encodings.private_bound(len(private))
+    reserve = bound + max(bound, len(private))
+    temporary(reserve)
+    try:
+        decoded = encodings.decode_private(private)
+    except ContentEncodingError as exc:
+        raise VobSubReadError(f"Sous-titres VobSub : encodage de la piste non pris en charge ({exc}).") from exc
+    params = parse_codec_private(decoded, warnings)
+    del decoded
+    temporary(-reserve)
+    return params
 
 
 def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluster: Callable[[], None] | None = None,
@@ -874,16 +905,17 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
 
     if abs(track_timestamp_scale(track.raw_entry) - 1.0) > 1e-9:
         raise VobSubReadError("Sous-titres VobSub : TrackTimestampScale non pris en charge par la lecture native.")
+    kept, temporary = on_kept or (lambda _size: None), on_temporary or (lambda _size: None)
     try:
         encodings = track_encodings(track)
-        private = encodings.decode_private(track.codec_private)
     except ContentEncodingError as exc:
         raise VobSubReadError(f"Sous-titres VobSub : encodage de la piste non pris en charge ({exc}).") from exc
+    warnings: list[str] = BoundedWarnings()
+    params = _private_params(encodings, track.codec_private, warnings, temporary)
 
     undated = 0
     default_ns = track.default_duration_ns or None
     scale = reader.timestamp_scale_ns()
-    kept, temporary = on_kept or (lambda _size: None), on_temporary or (lambda _size: None)
     reserves = BlockReserves(temporary)
 
     def settle(size: int) -> None:
@@ -928,8 +960,8 @@ def track_from_reader(reader: MatroskaReader, track: MatroskaTrack, *, on_cluste
         reserves.close()
 
     try:
-        result = track_from_blocks(blocks(), private, default_duration_ns=default_ns, budget=budget, on_kept=on_kept,
-                                   check=on_cluster)
+        result = track_from_blocks(blocks(), default_duration_ns=default_ns, budget=budget, on_kept=on_kept,
+                                   check=on_cluster, params=params, warnings=warnings)
     except (OSError, ValueError) as exc:
         raise VobSubReadError(f"Blocs VobSub illisibles ({exc}).") from exc
     if undated:

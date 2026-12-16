@@ -831,8 +831,8 @@ def test_each_laced_frame_reserves_its_decoding_before_decompression(tmp_path, m
     pgs_mod.track_from_reader(reader, reader.tracks()[0], on_temporary=balance.append)
     assert len(calls) == 2 and all(value >= 16 * MIB for value in calls) and sum(balance) == 0
     # VobSub : la charge de la première frame est gardée ; la seconde ne tient plus, refusée avant décompression.
-    vob_path = tmp_path / "vob.mkv"
-    vobsub_mkv(vob_path, [(1000, 2000, bytes(6 * MIB))], zlib_frames=True)
+    vob_path = tmp_path / "vob.mkv"  # frames seules compressées (CodecPrivate absente)
+    pgs_mkv(vob_path, [(1000, 2000, zlib.compress(bytes(6 * MIB)))], codec="S_VOBSUB", encoding=pgs_compression(0))
     calls.clear()
     reader = MatroskaReader(vob_path)
     monkeypatch.setattr(reader, "blocks", _laced(reader))
@@ -911,3 +911,123 @@ def test_a_block_group_annex_is_admitted_before_being_read(tmp_path, monkeypatch
     with pytest.raises(StoreRefused):  # 4 × 12 Mio réservés avant la copie de l'annexe : au-delà de 16 Mio
         SubtitleTrackStore(16 * MIB).get(TrackRequest("annexe", read))
     assert len(SubtitleTrackStore(128 * MIB).get(TrackRequest("annexe", read)).states) == 1
+
+
+
+def test_a_compressed_codec_private_is_admitted_before_being_decompressed(tmp_path, monkeypatch) -> None:
+    from core.matroska import content_encoding
+
+    calls: list[str] = []
+    real_inflate = content_encoding._inflate
+    monkeypatch.setattr(content_encoding, "_inflate", lambda data, what: calls.append(what) or real_inflate(data, what))
+    path = tmp_path / "vob.mkv"
+    vobsub_mkv(path, [(1000, None, shown())], zlib_frames=True)  # CodecPrivate et frames compressées
+    reader = MatroskaReader(path)
+
+    def read(load):
+        return vobsub_mod.track_from_reader(reader, reader.tracks()[0], on_kept=load.grow,
+                                            on_temporary=load.grow_temporary, on_settle=load.settle)
+
+    with pytest.raises(StoreRefused):  # borne de la CodecPrivate (16 Mio) au-delà du plafond : rien décompressé
+        SubtitleTrackStore(8 * MIB).get(TrackRequest("serré", read))
+    assert calls == []
+    track = SubtitleTrackStore(64 * MIB).get(TrackRequest("large", read))
+    assert track.params.palette is not None and len(track.states) == 1
+
+
+def test_native_read_buffers_are_reserved_for_the_whole_reading(tmp_path) -> None:
+    path = tmp_path / "pgs.mkv"
+    pgs_mkv(path, [(1000, None, b"".join(show())), (3000, None, b"".join(clear()))])
+    data = path.read_bytes()
+    segment = data.index(b"\x18\x53\x80\x67")
+    filler = _el(0xEC, bytes(9 * MIB))  # Void avant les Clusters : fichier plus grand que la fenêtre
+    size = (int.from_bytes(data[segment + 4:segment + 12], "big") & ((1 << 56) - 1)) + len(filler)
+    body_start = segment + 12
+    path.write_bytes(data[:segment + 4] + (size | (1 << 56)).to_bytes(8, "big") + filler + data[body_start:])
+
+    def read(load):
+        return read_pgs(path, on_kept=load.grow, on_temporary=load.grow_temporary, on_settle=load.settle,
+                        budget=load.budget)
+
+    with pytest.raises(StoreRefused):  # trois fenêtres de 8 Mio avant tout bloc : au-delà de 16 Mio
+        SubtitleTrackStore(16 * MIB).get(TrackRequest("fenêtres", read))
+    store = SubtitleTrackStore(64 * MIB)
+    assert len(store.get(TrackRequest("fenêtres", read)).states) == 1
+    assert store.used == sum(size for size, _pins in store.cached().values())
+
+
+@pytest.mark.parametrize("windowed", [True, False])
+def test_annexes_of_a_block_group_are_not_kept_once_the_next_block_arrives(tmp_path, monkeypatch, windowed) -> None:
+    from core.matroska import reader as reader_mod
+
+    path = tmp_path / "annexe.mkv"
+    pgs_mkv(path, [(1000, None, b"".join(show()))])
+    data = path.read_bytes()
+    group = data.index(b"\xa0\x01")
+    size = int.from_bytes(data[group + 1:group + 9], "big") & ((1 << 56) - 1)
+    annex_len = 3 * MIB
+    annex = _el(0x75A1, bytes(annex_len))
+    simple = _el(0x1F43B675, _uint(0xE7, 3000) + _el(0xA3, bytes([0x81, 0, 0, 0x80]) + b"".join(clear())))
+    segment = data.index(b"\x18\x53\x80\x67")
+    cluster = data.index(b"\x1f\x43\xb6\x75")
+
+    def grown(raw: bytes, extra: int) -> bytes:
+        return (((int.from_bytes(raw, "big") & ((1 << 56) - 1)) + extra) | (1 << 56)).to_bytes(8, "big")
+
+    end = group + 9 + size
+    data = (data[:segment + 4] + grown(data[segment + 4:segment + 12], len(annex) + len(simple))
+            + data[segment + 12:cluster + 4] + grown(data[cluster + 4:cluster + 12], len(annex))
+            + data[cluster + 12:group + 1] + grown(data[group + 1:group + 9], len(annex)) + data[group + 9:end]
+            + annex + data[end:] + simple)
+    path.write_bytes(data)
+    if not windowed:  # parcours séquentiel de repli
+        def refused(*_args, **_kwargs):
+            raise OSError("parcours par fenêtres écarté")
+
+        monkeypatch.setattr(reader_mod._WindowedInput, "__init__", refused)
+    reader = MatroskaReader(path)
+    alive: list[bool] = []
+    real_feed = pgs_mod._SegmentStream.feed
+
+    def feed(self, time_ns, duration_ns, payload):
+        if time_ns == 3 * S:  # SimpleBlock livré : la copie de l'annexe du groupe précédent ne vit plus
+            gc.collect()
+            traces = tracemalloc.take_snapshot().traces
+            alive.append(any(annex_len <= trace.size <= annex_len + 64 for trace in traces))
+        yield from real_feed(self, time_ns, duration_ns, payload)
+
+    monkeypatch.setattr(pgs_mod._SegmentStream, "feed", feed)
+    tracemalloc.start()
+    try:
+        pgs_mod.track_from_reader(reader, reader.tracks()[0])
+    finally:
+        tracemalloc.stop()
+    assert alive == [False]
+
+
+@pytest.mark.parametrize("windowed", [True, False])
+def test_children_of_a_block_group_are_walked_without_being_listed(tmp_path, monkeypatch, windowed) -> None:
+    from core.matroska import reader as reader_mod
+
+    voids = b"\xec\x80" * 200_000  # 200 000 éléments Void vides : 400 Ko encodés
+    group = _el(0xA0, _el(0xA1, bytes([0x81, 0, 0, 0]) + b"".join(show())) + voids)
+    track = _uint(0xD7, 1) + _uint(0x73C5, 1) + _uint(0x83, 0x11) + _el(0x86, b"S_HDMV/PGS")
+    clusters = _el(0x1F43B675, _uint(0xE7, 1000) + group) + _el(0x1F43B675, _uint(0xE7, 3000) + _el(
+        0xA3, bytes([0x81, 0, 0, 0x80]) + b"".join(clear())))
+    info = _el(0x1549A966, _uint(0x2AD7B1, 1_000_000))
+    ebml = _el(0x1A45DFA3, _el(0x4282, b"matroska") + _uint(0x4287, 4) + _uint(0x4285, 2))
+    path = tmp_path / "vides.mkv"
+    path.write_bytes(ebml + _el(0x18538067, info + _el(0x1654AE6B, _el(0xAE, track)) + clusters))
+    if not windowed:
+        def refused(*_args, **_kwargs):
+            raise OSError("parcours par fenêtres écarté")
+
+        monkeypatch.setattr(reader_mod._WindowedInput, "__init__", refused)
+    reader = MatroskaReader(path)
+    tracemalloc.start()
+    try:
+        track_read = pgs_mod.track_from_reader(reader, reader.tracks()[0])
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(track_read.states) == 1 and peak < 4 * MIB  # aucune liste des 200 000 enfants

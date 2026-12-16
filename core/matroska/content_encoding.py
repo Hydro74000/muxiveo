@@ -72,9 +72,16 @@ class TrackEncodings:
     def frame_bound(self, size: int) -> int:
         """Borne haute des octets alloués par :meth:`decode_frame` pour une frame de ``size`` octets (sortie de chaque
         étape, entrée non comprise ; 0 sans transformation)."""
+        return self._bound(size, SCOPE_FRAMES)
+
+    def private_bound(self, size: int) -> int:
+        """Même borne pour :meth:`decode_private`."""
+        return self._bound(size, SCOPE_PRIVATE)
+
+    def _bound(self, size: int, scope: int) -> int:
         total, current = 0, size
         for step in self.steps:
-            if not step.scope & SCOPE_FRAMES:
+            if not step.scope & scope:
                 continue
             if step.algorithm == ALGO_HEADER_STRIPPING:
                 current = min(len(step.settings) + current, MAX_DECODED_BYTES)

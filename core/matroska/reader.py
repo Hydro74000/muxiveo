@@ -28,6 +28,10 @@ _INFO_DURATION_ID = bytes.fromhex("4489")
 #: Enfants de BlockGroup représentés par :class:`MatroskaBlock` (Block, ReferenceBlock,
 #: BlockDuration, DiscardPadding, CodecState, BlockAdditions ; Void et CRC-32 neutres).
 _REPRESENTED_GROUP_IDS = frozenset({0xA1, 0xFB, 0x9B, 0x75A2, 0xA4, 0x75A1, 0xEC, 0xBF})
+#: Fenêtres que le parcours par fenêtres tient à la fois (courante, anticipée, raccordement des deux).
+_WINDOWS_HELD = 3
+#: Éléments de BlockGroup lus (références, durée, DiscardPadding, CodecState, BlockAdditions) ; les autres sont sautés.
+_GROUP_VALUE_IDS = frozenset({0xFB, 0x9B, 0x75A2, 0xA4, 0x75A1})
 
 #: Lecture positionnelle sans position de fichier partagée (POSIX) ; sinon poignée dédiée au fil.
 _PREAD = getattr(os, "pread", None)
@@ -303,6 +307,15 @@ def read_element(fh: BinaryIO, *, limit: int | None = None) -> EbmlElement | Non
     if size is not None and limit is not None and payload_offset + size > limit:
         raise ValueError("Élément EBML hors limites")
     return EbmlElement(element_id, offset, payload_offset, size, id_len + size_len)
+
+
+def read_buffer_bytes(path: Path) -> int:
+    """Tampons de lecture que :meth:`MatroskaReader.blocks` tient pour ``path`` (fenêtres bornées à sa taille)."""
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        size = _WindowedInput._WINDOW_BYTES
+    return _WINDOWS_HELD * min(size, _WindowedInput._WINDOW_BYTES)
 
 
 def iter_children(fh: BinaryIO, parent: EbmlElement, *, file_size: int) -> Iterator[EbmlElement]:
@@ -1346,46 +1359,59 @@ class MatroskaReader:
                         timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
                     )
                 elif element_id == 0xA0:  # BlockGroup
-                    block_offset = block_end = None
-                    parts: list[tuple[int, int, int]] = []
-                    group_cursor = payload_offset
-                    while group_cursor < cursor:
-                        part_id, part_offset, part_size = data.element_header(group_cursor, cursor)
-                        if part_size is None:
-                            break
-                        group_cursor = part_offset + part_size
-                        if part_id == 0xA1:  # Block : premier, comme le reader flux
-                            if block_offset is None:
-                                block_offset, block_end = part_offset, group_cursor
-                        else:
-                            parts.append((part_id, part_offset, group_cursor))
-                    if block_offset is None or block_end is None:
-                        raise ValueError("BlockGroup sans Block")
-                    track_no, _ = _read_vint_value(data[block_offset:min(block_offset + 8, block_end)])
-                    if track_numbers is not None and track_no not in track_numbers:
-                        continue
-                    if before_payload is not None:
-                        before_payload(cursor - payload_offset)
-                    values: dict[int, list[bytes]] = {}
-                    for part_id, start, end in parts:
-                        values.setdefault(part_id, []).append(data[start:end])
-                    unrepresented = any(part_id not in _REPRESENTED_GROUP_IDS for part_id in values)
-                    references = tuple(int.from_bytes(item, "big", signed=True) for item in values.get(0xFB, []))
-                    duration_raw = values.get(0x9B)
-                    duration_ticks = int.from_bytes(duration_raw[0], "big") if duration_raw else None
-                    yield from self._decode_block(
-                        data, timestamp, raw_offset=block_offset, raw_end=block_end,
-                        timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
-                        duration_ms=round(duration_ticks * scale_ns / 1_000_000) if duration_ticks is not None else None,
-                        duration_ns=duration_ticks * scale_ns if duration_ticks is not None else None,
-                        references=tuple(round(value * scale_ns / 1_000_000) for value in references),
-                        references_ns=tuple(value * scale_ns for value in references),
-                        is_keyframe=not references,
-                        discard_padding_ns=int.from_bytes((values.get(0x75A2) or [b""])[0], "big", signed=True),
-                        codec_state=(values.get(0xA4) or [b""])[0],
-                        block_additions=(values.get(0x75A1) or [b""])[0],
-                        unrepresented_group_elements=unrepresented,
-                    )
+                    yield from self._windowed_group(data, payload_offset, cursor, timestamp, scale_ns, track_numbers,
+                                                    first_lace_only, before_payload)
+
+    def _windowed_group(
+        self, data: _WindowedInput, start: int, end: int, timestamp: int, scale_ns: int,
+        track_numbers: set[int] | None, first_lace_only: bool, before_payload: Callable[[int], None] | None,
+    ) -> Iterator["MatroskaBlock"]:
+        """Frames d'un BlockGroup : Block et piste trouvés à mémoire constante, ``before_payload`` avant toute copie,
+        seuls les éléments utilisés copiés ; rien n'est retenu après la dernière frame."""
+        block_offset = block_end = None
+        cursor = start
+        while cursor < end:
+            part_id, part_offset, part_size = data.element_header(cursor, end)
+            if part_size is None:
+                break
+            cursor = part_offset + part_size
+            if part_id == 0xA1 and block_offset is None:  # Block : premier, comme le reader flux
+                block_offset, block_end = part_offset, cursor
+        if block_offset is None or block_end is None:
+            raise ValueError("BlockGroup sans Block")
+        track_no, _ = _read_vint_value(data[block_offset:min(block_offset + 8, block_end)])
+        if track_numbers is not None and track_no not in track_numbers:
+            return
+        if before_payload is not None:
+            before_payload(end - start)
+        values: dict[int, list[bytes]] = {}
+        unrepresented = False
+        cursor = start
+        while cursor < end:
+            part_id, part_offset, part_size = data.element_header(cursor, end)
+            if part_size is None:
+                break
+            cursor = part_offset + part_size
+            if part_id in _GROUP_VALUE_IDS:
+                values.setdefault(part_id, []).append(data[part_offset:cursor])
+            elif part_id not in _REPRESENTED_GROUP_IDS:
+                unrepresented = True
+        references = tuple(int.from_bytes(item, "big", signed=True) for item in values.get(0xFB, []))
+        duration_raw = values.get(0x9B)
+        duration_ticks = int.from_bytes(duration_raw[0], "big") if duration_raw else None
+        yield from self._decode_block(
+            data, timestamp, raw_offset=block_offset, raw_end=block_end,
+            timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
+            duration_ms=round(duration_ticks * scale_ns / 1_000_000) if duration_ticks is not None else None,
+            duration_ns=duration_ticks * scale_ns if duration_ticks is not None else None,
+            references=tuple(round(value * scale_ns / 1_000_000) for value in references),
+            references_ns=tuple(value * scale_ns for value in references),
+            is_keyframe=not references,
+            discard_padding_ns=int.from_bytes((values.get(0x75A2) or [b""])[0], "big", signed=True),
+            codec_state=(values.get(0xA4) or [b""])[0],
+            block_additions=(values.get(0x75A1) or [b""])[0],
+            unrepresented_group_elements=unrepresented,
+        )
 
     def _blocks_stream(
         self, *, track_numbers: set[int] | None = None, read_payload: bool = True,
@@ -1433,92 +1459,102 @@ class MatroskaReader:
                             )
                         yield from decoded
                     elif child.element_id == self.BLOCK_GROUP_ID and child.size is not None:
-                        group_children: list[EbmlElement] = []
-                        fh.seek(child.payload_offset)
-                        for part in iter_children(fh, child, file_size=size):
-                            if part.size is not None:
-                                group_children.append(part)
-                        block_elem = next((p for p in group_children if p.element_id == self.BLOCK_ID), None)
-                        if block_elem is None or block_elem.size is None:
-                            raise ValueError("BlockGroup sans Block")
-                        probe_len = min(block_elem.size, 256 if not read_payload else 16)
-                        fh.seek(block_elem.payload_offset)
-                        header = _read_exact(fh, probe_len)
-                        track_no, vint_len = _read_vint_value(header)
-                        if track_numbers is not None and track_no not in track_numbers:
-                            continue
-                        if read_payload and before_payload is not None:
-                            before_payload(child.size)
-                        values: dict[bytes, list[bytes]] = {}
-                        for part in group_children:
-                            if part.element_id == self.BLOCK_ID:
-                                continue
-                            fh.seek(part.payload_offset)
-                            values.setdefault(part.element_id, []).append(_read_exact(fh, part.size or 0))
+                        yield from self._stream_group(fh, child, size, timestamp, scale_ns, track_numbers,
+                                                      read_payload, first_lace_only, before_payload)
 
-                        def uint(key: bytes) -> int:
-                            entries = values.get(key)
-                            return int.from_bytes(entries[0], "big") if entries else 0
+    def _stream_group(
+        self, fh: BinaryIO, child: EbmlElement, size: int, timestamp: int, scale_ns: int,
+        track_numbers: set[int] | None, read_payload: bool, first_lace_only: bool,
+        before_payload: Callable[[int], None] | None,
+    ) -> Iterator["MatroskaBlock"]:
+        """Frames d'un BlockGroup du parcours séquentiel (mêmes règles que :meth:`_windowed_group`)."""
+        assert child.size is not None  # taille connue : vérifiée par l'appelant
+        fh.seek(child.payload_offset)
+        block_elem = next((part for part in iter_children(fh, child, file_size=size)
+                           if part.size is not None and part.element_id == self.BLOCK_ID), None)
+        if block_elem is None or block_elem.size is None:
+            raise ValueError("BlockGroup sans Block")
+        probe_len = min(block_elem.size, 256 if not read_payload else 16)
+        fh.seek(block_elem.payload_offset)
+        header = _read_exact(fh, probe_len)
+        track_no, vint_len = _read_vint_value(header)
+        if track_numbers is not None and track_no not in track_numbers:
+            return
+        if read_payload and before_payload is not None:
+            before_payload(child.size)
+        values: dict[bytes, list[bytes]] = {}
+        unrepresented = False
+        fh.seek(child.payload_offset)
+        for part in iter_children(fh, child, file_size=size):
+            if part.size is None or part.element_id == self.BLOCK_ID:
+                continue
+            if int.from_bytes(part.element_id, "big") in _GROUP_VALUE_IDS:
+                fh.seek(part.payload_offset)
+                values.setdefault(part.element_id, []).append(_read_exact(fh, part.size))
+            elif int.from_bytes(part.element_id, "big") not in _REPRESENTED_GROUP_IDS:
+                unrepresented = True
 
-                        def sint_values(key: bytes) -> tuple[int, ...]:
-                            return tuple(
-                                int.from_bytes(item, "big", signed=True)
-                                for item in values.get(key, [])
-                            )
+        def uint(key: bytes) -> int:
+            entries = values.get(key)
+            return int.from_bytes(entries[0], "big") if entries else 0
 
-                        references = sint_values(self.REFERENCE_BLOCK_ID)
-                        duration_ticks = uint(self.BLOCK_DURATION_ID) if self.BLOCK_DURATION_ID in values else None
-                        duration_ms = (
-                            round(duration_ticks * scale_ns / 1_000_000)
-                            if duration_ticks is not None else None
-                        )
-                        duration_ns = (
-                            duration_ticks * scale_ns
-                            if duration_ticks is not None else None
-                        )
-                        references_ms = tuple(round(value * scale_ns / 1_000_000) for value in references)
-                        references_ns = tuple(value * scale_ns for value in references)
-                        is_keyframe = not references
-                        discard_padding_ns = (sint_values(self.DISCARD_PADDING_ID) or (0,))[0]
-                        codec_state = (values.get(self.CODEC_STATE_ID) or [b""])[0]
-                        block_additions = (values.get(self.BLOCK_ADDITIONS_ID) or [b""])[0]
-                        # Même signalement que le lecteur fenêtré : élément de BlockGroup non représenté ici.
-                        unrepresented = any(int.from_bytes(key, "big") not in _REPRESENTED_GROUP_IDS
-                                            for key in values)
+        def sint_values(key: bytes) -> tuple[int, ...]:
+            return tuple(
+                int.from_bytes(item, "big", signed=True)
+                for item in values.get(key, [])
+            )
 
-                        if read_payload:
-                            fh.seek(block_elem.payload_offset)
-                            raw = _read_exact(fh, block_elem.size)
-                            decoded = self._decode_block(
-                                raw, timestamp,
-                                timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
-                                duration_ms=duration_ms,
-                                duration_ns=duration_ns,
-                                references=references_ms,
-                                references_ns=references_ns,
-                                is_keyframe=is_keyframe,
-                                discard_padding_ns=discard_padding_ns,
-                                codec_state=codec_state,
-                                block_additions=block_additions,
-                                unrepresented_group_elements=unrepresented,
-                            )
-                        else:
-                            decoded = self._decode_block_header_only_stream(
-                                fh, block_elem.payload_offset, block_elem.size, timestamp,
-                                header=header, track_no=track_no, vint_len=vint_len,
-                                timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
-                                duration_ms=duration_ms,
-                                duration_ns=duration_ns,
-                                references=references_ms,
-                                references_ns=references_ns,
-                                is_keyframe=is_keyframe,
-                                discard_padding_ns=discard_padding_ns,
-                                codec_state=codec_state,
-                                block_additions=block_additions,
-                            )
-                            if unrepresented:
-                                decoded = tuple(replace(item, unrepresented_group_elements=True) for item in decoded)
-                        yield from decoded
+        references = sint_values(self.REFERENCE_BLOCK_ID)
+        duration_ticks = uint(self.BLOCK_DURATION_ID) if self.BLOCK_DURATION_ID in values else None
+        duration_ms = (
+            round(duration_ticks * scale_ns / 1_000_000)
+            if duration_ticks is not None else None
+        )
+        duration_ns = (
+            duration_ticks * scale_ns
+            if duration_ticks is not None else None
+        )
+        references_ms = tuple(round(value * scale_ns / 1_000_000) for value in references)
+        references_ns = tuple(value * scale_ns for value in references)
+        is_keyframe = not references
+        discard_padding_ns = (sint_values(self.DISCARD_PADDING_ID) or (0,))[0]
+        codec_state = (values.get(self.CODEC_STATE_ID) or [b""])[0]
+        block_additions = (values.get(self.BLOCK_ADDITIONS_ID) or [b""])[0]
+
+        decoded: Iterator[MatroskaBlock] | tuple[MatroskaBlock, ...]
+        if read_payload:
+            fh.seek(block_elem.payload_offset)
+            raw = _read_exact(fh, block_elem.size)
+            decoded = self._decode_block(
+                raw, timestamp,
+                timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
+                duration_ms=duration_ms,
+                duration_ns=duration_ns,
+                references=references_ms,
+                references_ns=references_ns,
+                is_keyframe=is_keyframe,
+                discard_padding_ns=discard_padding_ns,
+                codec_state=codec_state,
+                block_additions=block_additions,
+                unrepresented_group_elements=unrepresented,
+            )
+        else:
+            decoded = self._decode_block_header_only_stream(
+                fh, block_elem.payload_offset, block_elem.size, timestamp,
+                header=header, track_no=track_no, vint_len=vint_len,
+                timestamp_scale_ns=scale_ns, first_lace_only=first_lace_only,
+                duration_ms=duration_ms,
+                duration_ns=duration_ns,
+                references=references_ms,
+                references_ns=references_ns,
+                is_keyframe=is_keyframe,
+                discard_padding_ns=discard_padding_ns,
+                codec_state=codec_state,
+                block_additions=block_additions,
+            )
+            if unrepresented:
+                decoded = tuple(replace(item, unrepresented_group_elements=True) for item in decoded)
+        yield from decoded
 
     def simple_blocks(self) -> Iterator["MatroskaBlock"]:
         """Compatibility alias for callers predating BlockGroup support."""

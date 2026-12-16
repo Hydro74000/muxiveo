@@ -55,6 +55,8 @@ _STDERR_TAIL_LINES = 40
 PREFETCH_BYTES = 16 * 1024 * 1024
 #: Lecture unitaire du fil d'avance.
 _PREFETCH_CHUNK = 1024 * 1024
+#: Tampons d'un producteur tenus par son lecteur (avance, morceau courant, morceau en cours de lecture).
+STREAM_READ_BUFFER_BYTES = PREFETCH_BYTES + 2 * _PREFETCH_CHUNK
 #: Capacité demandée au pipe sous Linux (``pipe-max-size`` par défaut, sans privilège).
 _PIPE_BYTES = 1024 * 1024
 

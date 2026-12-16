@@ -996,7 +996,7 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
         if on_temporary is not None:
             on_temporary(-size)
         return _track(sets, warnings, budget, on_kept, on_temporary, on_settle, check)
-    from core.matroska.reader import MatroskaReader
+    from core.matroska.reader import MatroskaReader, read_buffer_bytes
 
     try:
         reader = MatroskaReader(path)
@@ -1006,8 +1006,14 @@ def read_pgs(path: Path, stream_index: int = 0, *, cancel_event: threading.Event
         raise PgsReadError(f"Matroska illisible ({exc}).") from exc
     if not 0 <= stream_index < len(tracks) or tracks[stream_index].codec_id != PGS_CODEC_ID:
         raise PgsReadError(f"Piste {stream_index} : pas de sous-titres PGS.")
-    return track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_kept=on_kept,
-                             on_temporary=on_temporary, on_settle=on_settle)
+    buffers = read_buffer_bytes(path)
+    if on_temporary is not None:
+        on_temporary(buffers)  # fenêtres du lecteur, le temps de la lecture (erreur : laissé au propriétaire)
+    track = track_from_reader(reader, tracks[stream_index], on_cluster=check, budget=budget, on_kept=on_kept,
+                              on_temporary=on_temporary, on_settle=on_settle)
+    if on_temporary is not None:
+        on_temporary(-buffers)
+    return track
 
 
 def _sup_sets(path: Path, size: int, warnings: list[str], on_kept: Callable[[int], None] | None,
