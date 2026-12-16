@@ -608,7 +608,10 @@ def run_native_remux(
                         origin_path, int(mapped.stream_index), "subtitle",
                         mapped.track.orig_codec or mapped.track.codec,
                     ))
-                origin_track = MatroskaReader(header).tracks()[index]
+                from core.subtitles.bitmap_artifact import bitmap_track_entry
+
+                # Image : TrackEntry décodée comme celle d'un artefact recalé (texte : inchangée).
+                origin_track = bitmap_track_entry(MatroskaReader(header).tracks()[index])
                 empty_count[0] += 1
                 target = rewrite_root / f"native_empty_subtitle_{empty_count[0]}.mks"
                 MatroskaWriter().write(MatroskaMuxPlan(

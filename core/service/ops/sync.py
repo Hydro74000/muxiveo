@@ -461,7 +461,9 @@ def sync_shift_subtitles(request: ShiftSubtitlesRequest, ctx: ExecutionContext) 
                    if request.calibration is not None else SyncCalibration.linear(float(request.offset_ms or 0.0)))
     from core.subtitles.cues import TEXT_FILE_SUFFIXES
 
-    if Path(request.input).suffix.lower() not in TEXT_FILE_SUFFIXES:
+    text = Path(request.input).suffix.lower() in TEXT_FILE_SUFFIXES
+    _check_shift_output(request, text)
+    if not text:
         return _shift_bitmap_subtitles(request, calibration, ctx)
     if request.stream is not None:
         raise JobError("--stream : réservé à un média ou à un .idx (sous-titres image).", EXIT_ARGS)
@@ -474,30 +476,46 @@ def sync_shift_subtitles(request: ShiftSubtitlesRequest, ctx: ExecutionContext) 
     return ShiftSubtitlesResult(output=str(request.output))
 
 
+def _check_shift_output(request: ShiftSubtitlesRequest, text: bool) -> None:
+    """Sortie du format de l'entrée (texte : même extension, ASS / SSA ensemble ; ``.sup`` → ``.sup`` ; piste image
+    d'un média ou d'un ``.idx`` → ``.mks``), distincte de chaque fichier lu (paire ``.idx`` / ``.sub``,
+    calibration ; liens compris)."""
+    from core.subtitles.sources import source_files
+    from core.workflows.common.path_safety import same_filesystem_target
+
+    source, output = Path(request.input), Path(request.output).expanduser()
+    suffix = source.suffix.lower()
+    if text:
+        allowed = {".ass", ".ssa"} if suffix in {".ass", ".ssa"} else {suffix}
+    else:
+        allowed = {".sup"} if suffix == ".sup" else {".mks"}
+    if output.suffix.lower() not in allowed:
+        raise JobError(f"Sortie {' ou '.join(sorted(allowed))} attendue pour {source.name}.", EXIT_ARGS)
+    protected = [*(source_files(source) if not text else (source,)),
+                 *((Path(request.calibration),) if request.calibration is not None else ())]
+    if any(same_filesystem_target(Path(item), output) for item in protected):
+        raise JobError("La sortie doit être distincte des fichiers lus.", EXIT_ARGS)
+
+
 def _shift_bitmap_subtitles(request: ShiftSubtitlesRequest, calibration: SyncCalibration,
                             ctx: ExecutionContext) -> ShiftSubtitlesResult:
-    """Piste image recalée : ``.sup`` → ``.sup``, piste d'un média ou d'un ``.idx`` → ``.mks`` ; origine de la source
-    gardée ; sortie distincte de chaque fichier lu ; sortie ``.idx`` / ``.sub`` refusée."""
+    """Piste image recalée (sortie contrôlée par :func:`_check_shift_output`) ; calibration sur l'axe source de la
+    piste, origine de lecture rendue avant tout écrêtage."""
     import tempfile
 
     from core.service.documents import publish_request_file
     from core.subtitles.bitmap_artifact import write_retimed_bitmap
     from core.subtitles.cues import SubtitleSyncError
-    from core.subtitles.sources import source_files
 
-    source, output = Path(request.input), Path(request.output)
-    wanted = ".sup" if source.suffix.lower() == ".sup" else ".mks"
-    if output.suffix.lower() != wanted:
-        raise JobError(f"Sortie {wanted} attendue pour {source.name} (sous-titres image ; .idx / .sub non écrits).",
-                       EXIT_ARGS)
-    if any(output.expanduser().resolve() == item.resolve() for item in source_files(source)):
-        raise JobError("La sortie doit être distincte des fichiers lus.", EXIT_ARGS)
-    with tempfile.TemporaryDirectory(dir=output.expanduser().parent, prefix=".muxiveo-shift-") as work:
+    source, output = Path(request.input), Path(request.output).expanduser()
+    wanted = output.suffix.lower()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".muxiveo-shift-") as work:
         candidate = Path(work) / f"shifted{wanted}"
         try:
             artifact = write_retimed_bitmap(source, request.stream, calibration, candidate, ffmpeg=ctx.tool("ffmpeg"),
                                             ffprobe=ctx.tool("ffprobe"), cancel_event=ctx.cancel.event,
-                                            work_dir=Path(work), check=ctx.cancel.raise_if_cancelled,
+                                            check=ctx.cancel.raise_if_cancelled,
                                             keep_origin=True)
         except SubtitleSyncError as exc:
             ctx.cancel.raise_if_cancelled()
@@ -506,6 +524,7 @@ def _shift_bitmap_subtitles(request: ShiftSubtitlesRequest, calibration: SyncCal
             raise JobError("Le recalage retire toutes les images du sous-titre : rien à écrire.", EXIT_WORKFLOW)
         for warning in artifact.warnings:
             ctx.events.warning(warning)
+        ctx.cancel.raise_if_cancelled()
         publish_request_file(candidate, output, force=request.force, exists_message=str(output))
     ctx.events.artifact("subtitles", str(output))
     return ShiftSubtitlesResult(output=str(output))

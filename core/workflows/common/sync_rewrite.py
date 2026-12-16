@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Mapping, cast
@@ -147,6 +148,16 @@ class CallbackEvent(threading.Event):
 
     def is_set(self) -> bool:
         return super().is_set() or bool(self._callback is not None and self._callback())
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Attente bornée qui consulte aussi le rappel (le drapeau interne seul ne le reflète pas)."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return False
+            super().wait(0.05 if remaining is None else min(0.05, remaining))
+        return True
 
 
 def _positive_int(value: object) -> int | None:
@@ -636,7 +647,7 @@ class SyncRewriteService:
         """Piste recalée réécrite dans ``tmp_dir``, ou ``None`` (décalage conteneur) : décision :meth:`decide`, puis
         exécution. ``native`` : assemblage natif, qui garde les horodatages d'un Matroska et écarte lui-même les blocs
         passés sous zéro (la copie avec coupe n'y sert jamais : décalage simple, exact)."""
-        from core.workflows.sync_calibration import resolve_track_sync
+        from core.workflows.sync_calibration import SyncCalibration, resolve_track_sync
 
         decision = self.decide(
             source_path=source_path, stream_index=stream_index, track_type=track_type, codec=codec, title=title,
@@ -679,9 +690,9 @@ class SyncRewriteService:
             )
 
         if decision.strategy == REWRITE_BITMAP:
-            assert calib is not None
             out = self._rewrite_bitmap_subtitle(source=source, stream_index=int(stream_index), tmp_dir=tmp_dir,
-                                                token=token, cancel_cb=cancel_cb, calibration=calib)
+                                                token=token, cancel_cb=cancel_cb,
+                                                calibration=calib or SyncCalibration.linear(int(offset_ms)))
             self._log(f"Sync réelle sous-titre image : images recalées (stream={stream_index}, "
                       f"{self._calibration_label(calib, offset_ms)}).")
             # FFmpeg ramène un Matroska image à son premier bloc : départ rendu par l'entrée (comme l'audio).
@@ -866,7 +877,9 @@ class SyncRewriteService:
         codec_key = normalized_rewrite_codec(codec)
         if track_type == "subtitle":
             if codec_key in BITMAP_REWRITE_SUBTITLE_CODECS:
-                if calib is None:  # décalage constant : porté exactement par le conteneur
+                # Décalage constant : porté exactement par le conteneur, sauf une avance qui couperait une image à
+                # cheval sur zéro que l'assemblage ne reprend pas (VobSub ; PGS hors assemblage natif) : recalée.
+                if calib is None and (int(offset_ms) >= 0 or (native and codec_key == "hdmv_pgs_subtitle")):
                     return None
                 return RewriteDecision(REWRITE_BITMAP, codec_key)
             if codec_key not in REWRITE_SUBTITLE_CODECS:
@@ -1325,7 +1338,7 @@ class SyncRewriteService:
         destination = self._unique_path(tmp_dir, f"sync_rewrite_{token}.mks")
         try:
             artifact = write_retimed_bitmap(source, stream_index, calibration, destination, ffmpeg=self._ffmpeg,
-                                            ffprobe=self._ffprobe, cancel_event=cancel_event, work_dir=tmp_dir,
+                                            ffprobe=self._ffprobe, cancel_event=cancel_event,
                                             check=check)
         except SubtitleSyncError as exc:
             check()

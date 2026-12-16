@@ -30,6 +30,7 @@ from core.workflows.common.attachments import (
 )
 from core.workflows.common.metadata import matroska_video_tag_args
 from core.workflows.common.sync_rewrite import (
+    BITMAP_REWRITE_SUBTITLE_CODECS,
     audio_bitrate_kbps_from_display_info,
     normalized_rewrite_codec,
     requested_audio_reencode,
@@ -1066,6 +1067,7 @@ def plan_remux(
         ))
 
     rewrite_intents: list = []
+    native_bitmap_rewrites: dict[str, Path] = {}  # action → source d'une réécriture d'images (moteur natif)
     if sync_rewrite is not None:
         from core.workflows.remux_sync_rewrite import plan_sync_rewrites
 
@@ -1080,15 +1082,21 @@ def plan_remux(
                 "réécriture requise (calibration)" if intent.required
                 else "réécriture si la piste est éligible après sonde, sinon décalage conteneur"
             )
+            bitmap = (mapped.track.track_type == "subtitle"
+                      and normalized_rewrite_codec(mapped.track.orig_codec or mapped.track.codec)
+                      in BITMAP_REWRITE_SUBTITLE_CODECS)
+            target = f"sync_rewrite_{mapped.source_file_index}_{mapped.stream_index}_{mapped.out_type_index}"
+            if bitmap:  # moteur natif ; FFmpeg seulement pour une piste lue par son producteur
+                native_bitmap_rewrites[target] = Path(mapped.source_path)
             preparation_actions.append(RemuxPreparationAction(
                 kind="sync_rewrite",
                 description=(
                     f"Synchro de {Path(mapped.source_path).name} #{mapped.stream_index} "
                     f"({mapped.track.track_type}, {intent.offset_ms:+d} ms) : {branch} ; "
-                    "commande FFmpeg déterminée après sonde de la piste"
+                    + ("images recalées en natif" if bitmap else "commande FFmpeg déterminée après sonde de la piste")
                 ),
                 source_file_index=mapped.source_file_index,
-                target_name=f"sync_rewrite_{mapped.source_file_index}_{mapped.stream_index}_{mapped.out_type_index}",
+                target_name=target,
             ))
 
     canonical_index_maps: dict[int, dict[int, int]] = {}
@@ -1111,8 +1119,11 @@ def plan_remux(
             ))
 
     if decision.selected == "native":
+        from core.workflows.physical_sync import natively_read_bitmap
+
         needs_ffmpeg_preparation = streamed_steps or any(
-            action.command or action.kind == "sync_rewrite"
+            not natively_read_bitmap(path) for path in native_bitmap_rewrites.values()) or any(
+            action.command or (action.kind == "sync_rewrite" and action.target_name not in native_bitmap_rewrites)
             for action in preparation_actions
             if action.kind in {
                 "canonicalize_source", "stream_source", "stream_context", "extract_attachment",

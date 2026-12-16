@@ -33,6 +33,7 @@ from core.workflows.common.audio_timestamps import (
 )
 
 from core.workflows.common.sync_rewrite import (
+    BITMAP_REWRITE_SUBTITLE_CODECS,
     EmptySubtitleRewrite,
     RewriteDecision,
     SyncRewritePreparedInput,
@@ -134,6 +135,10 @@ def plan_sync_rewrites(
             continue
         if calibration is None and sync_rewrite_forced_offset(mapped.track):
             continue
+        if (calibration is None and offset_ms > 0 and mapped.track.track_type == "subtitle"
+                and normalized_rewrite_codec(mapped.track.orig_codec or mapped.track.codec)
+                in BITMAP_REWRITE_SUBTITLE_CODECS):
+            continue  # image retardée : décalage conteneur, jamais réécrite (sonde inutile)
         intents.append(SyncRewriteIntent(index, mapped, int(offset_ms), calibration))
     return tracks, intents
 

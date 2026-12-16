@@ -89,6 +89,14 @@ class PgsRetime:
     removed_states: int
     warnings: tuple[str, ...] = ()
 
+    @property
+    def has_images(self) -> bool:
+        """Au moins une composition avec objet écrite (recopiée ou régénérée, visible ou non pour B2 : pgssubdec
+        dessine l'objet entier) ; sinon piste vidée."""
+        return any(item.composition is not None
+                   or (item.source is not None and item.presents and _object_count(item.source) > 0)
+                   for item in self.display_sets)
+
 
 @dataclass
 class _End:

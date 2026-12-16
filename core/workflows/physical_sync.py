@@ -217,6 +217,11 @@ _TEXT_SUBTITLE_CODECS = frozenset({"ass", "ssa", "subrip", "srt", "webvtt", "mov
 _NATIVE_BITMAP_SUFFIXES = frozenset({".mkv", ".mks", ".mka", ".mk3d", ".webm", ".sup"})
 
 
+def natively_read_bitmap(path: Path) -> bool:
+    """Piste image lue en natif (sinon par le producteur FFmpeg) d'après l'extension de sa source."""
+    return Path(path).suffix.lower() in _NATIVE_BITMAP_SUFFIXES
+
+
 @dataclass(frozen=True)
 class PhysicalNativeStep:
     """Préparation sans commande d'un sous-titre image : piste de ``source`` recalée par ``calibration`` (origine
@@ -335,7 +340,7 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
                 restored[output] = restored_ms
             result.append((mapped, output, PhysicalNativeStep(
                 source, int(mapped.stream_index), calibration, output,
-                source.suffix.lower() not in _NATIVE_BITMAP_SUFFIXES), calibration))
+                not natively_read_bitmap(source)), calibration))
             continue
         else:
             codec = track.codec.casefold()
@@ -366,7 +371,7 @@ def _subtitle_has_events(path: Path) -> bool:
 
 def _prepare_bitmap(step: PhysicalNativeStep, mapped, ffmpeg, ffprobe, root: Path,
                     cancel_cb: Callable[[], bool] | None,
-                    empty_subtitle_artifact: Callable[[Any], Path] | None) -> Path:
+                    empty_subtitle_artifact: Callable[[Any], Path] | None, log=None) -> Path:
     """Sous-titre image recalé (:mod:`core.subtitles.bitmap_artifact`) ; plus aucune image : piste vide (assemblage
     natif) ou refus ; refus du recalage : ``RemuxError``."""
     from core.subtitles.bitmap_artifact import write_retimed_bitmap
@@ -381,11 +386,14 @@ def _prepare_bitmap(step: PhysicalNativeStep, mapped, ffmpeg, ffprobe, root: Pat
     try:
         artifact = write_retimed_bitmap(step.source, step.stream_index, step.calibration, step.output,
                                         ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),
-                                        cancel_event=CallbackEvent(cancel_cb), work_dir=root, check=check)
+                                        cancel_event=CallbackEvent(cancel_cb), check=check)
     except SubtitleSyncError as exc:
         check()
         raise RemuxError(f"Synchronisation physique du sous-titre image #{step.stream_index} impossible : {exc}") from exc
     if artifact is not None:
+        for warning in artifact.warnings:
+            if log is not None:
+                log("WARN", warning)
         return step.output
     if empty_subtitle_artifact is None:
         raise EmptySubtitleRewrite(f"Synchronisation physique : le recalage retire toutes les images du sous-titre "
@@ -493,7 +501,8 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
                     f"({track.track_type} {track.codec}){cadence_info} — décalage {shift:+.1f} ms"
                 )
         if isinstance(command, PhysicalNativeStep):
-            output = _prepare_bitmap(command, mapped, ffmpeg, ffprobe, root, cancel_cb, empty_subtitle_artifact)
+            output = _prepare_bitmap(command, mapped, ffmpeg, ffprobe, root, cancel_cb, empty_subtitle_artifact,
+                                     log=log)
             if output == command.output:  # départ de l'artefact rendu au muxage FFmpeg (comme l'audio)
                 payload = probe_timestamp_payload(output, ffprobe, cancel_cb=cancel_cb)
                 fmt = payload.get("format")

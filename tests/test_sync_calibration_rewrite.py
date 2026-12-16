@@ -227,10 +227,14 @@ def test_bitmap_subtitles_are_rewritten_only_under_an_effective_calibration(code
 
     service = SyncRewriteService(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
     request = {"source_path": "in.mkv", "stream_index": 1, "track_type": "subtitle", "codec": codec}
-    assert service.decide(**request, offset_ms=256) is None  # décalage constant : conteneur
+    assert service.decide(**request, offset_ms=256) is None  # retard constant : conteneur
     decision = service.decide(**request, offset_ms=0, calibration=_CUT)
     assert decision is not None and decision.strategy == REWRITE_BITMAP
     assert decision.codec_key == normalized_rewrite_codec(codec) in {"hdmv_pgs_subtitle", "dvd_subtitle"}
+    # Avance constante : l'image à cheval sur zéro n'est reprise que par l'assemblage natif d'un PGS.
+    pgs = decision.codec_key == "hdmv_pgs_subtitle"
+    assert (service.decide(**request, offset_ms=-256, native=True) is None) is pgs
+    assert service.decide(**request, offset_ms=-256, native=False).strategy == REWRITE_BITMAP
 
 
 def test_bitmap_rewrite_refusals_and_empty_tracks_are_reported(tmp_path, monkeypatch):
@@ -269,3 +273,49 @@ def test_validation_accepts_a_calibrated_bitmap_in_both_sync_modes(tmp_path):
                          sync_calibrations={"0": _CUT.to_dict()})
     assert any("incompatible" in error
                for error in track_order_errors(config, track_order_parts=lambda item: (item[0], item[1], item[2])))
+
+
+def test_callback_event_waits_are_ended_by_the_callback():
+    import threading
+    import time
+
+    from core.workflows.common.sync_rewrite import CallbackEvent
+
+    cancelled = threading.Event()
+    event = CallbackEvent(cancelled.is_set)
+    assert event.wait(0.1) is False
+    threading.Timer(0.1, cancelled.set).start()
+    started = time.monotonic()
+    assert event.wait(5) is True and time.monotonic() - started < 1
+
+
+def test_retimed_track_with_only_a_composition_invisible_for_b2_is_not_empty():
+    from core.subtitles.bitmap_retime import retime_pgs
+    from core.workflows.cadence import CadenceMismatch, CadenceType
+    from tests.test_bitmap_retime_pgs import HIDDEN, track
+    from tests.test_subtitles_pgs import clear
+
+    source = track((2.4, HIDDEN), (4.8, clear()))
+    assert source.states == ()
+    cadence = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=CadenceMismatch(CadenceType.CUSTOM, 24, 30, 0.8))
+    assert retime_pgs(source, cadence).has_images
+    assert not retime_pgs(track((2.4, clear())), cadence).has_images
+
+
+def test_preview_of_bitmap_rewrites_needs_no_ffmpeg_for_a_matroska_source(tmp_path):
+    from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+    from core.workflows.remux_plan import plan_remux
+    from core.workflows.remux_sync_rewrite import SyncRewriteSettings
+
+    video = TrackEntry(0, "video", "ffv1", "", "und", "")
+    for mode, calibration, shift, rewrites in (("container", _CUT, 0, 1), ("container", None, 500, 0),
+                                               ("physical", _CUT, 0, 0)):
+        pgs = TrackEntry(1, "subtitle", "hdmv_pgs_subtitle", "", "fra", "", time_shift_ms=shift)
+        config = RemuxConfig([SourceInput(tmp_path / "in.mkv", 0, [video, pgs])], tmp_path / "out.mkv",
+                             [(0, 0, video.entry_id), (0, 1, pgs.entry_id)], mux_backend="native", sync_mode=mode,
+                             sync_calibrations={"0": calibration.to_dict()} if calibration else {})
+        plan = plan_remux(config, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe",
+                          sync_rewrite=SyncRewriteSettings(enabled=True))
+        kinds = [action.kind for action in plan.preparation_actions]
+        assert kinds.count("sync_rewrite") == rewrites, (mode, kinds)
+        assert "ffmpeg" not in plan.required_tools, (mode, plan.required_tools)

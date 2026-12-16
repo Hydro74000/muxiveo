@@ -620,7 +620,10 @@ def rewrite_native_sync_tracks(
             target = work_dir / f"native_empty_subtitle_{len(cleanup_paths)}.mks"
             cleanup_paths.append(target)
             metadata, metadata_index = preparation.metadata_for_track(source, stream_index)
-            track = MatroskaReader(metadata).tracks()[metadata_index]
+            from core.subtitles.bitmap_artifact import bitmap_track_entry
+
+            # Image : TrackEntry décodée comme celle d'un artefact recalé (texte : inchangée).
+            track = bitmap_track_entry(MatroskaReader(metadata).tracks()[metadata_index])
             MatroskaWriter().write(
                 MatroskaMuxPlan(
                     output=target,

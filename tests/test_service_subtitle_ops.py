@@ -395,3 +395,33 @@ def test_shift_subtitles_retimes_a_sup_into_a_sup_and_refuses_other_outputs(tmp_
             _call("sync.shift_subtitles", {"input": str(source), "output": str(tmp_path / wrong), "offset_ms": 100})
     with pytest.raises(Exception, match="distincte"):
         _call("sync.shift_subtitles", {"input": str(source), "output": str(source), "offset_ms": 100, "force": True})
+
+
+def test_shift_subtitles_keeps_the_origin_before_clipping_and_creates_the_output_folder(tmp_path):
+    from core.subtitles.pgs import read_pgs
+    from tests.test_subtitles_pgs import clear, show, sup
+
+    source = tmp_path / "in.sup"
+    source.write_bytes(sup((10.0, show()), (12.0, clear())))
+    output = tmp_path / "nouveau" / "dossier" / "out.sup"
+    _call("sync.shift_subtitles", {"input": str(source), "output": str(output), "offset_ms": -400})
+    assert [(state.start_ns, state.end_ns) for state in read_pgs(output).states] == [(9_600_000_000,
+                                                                                      11_600_000_000)]
+    _call("sync.shift_subtitles", {"input": str(source), "output": str(tmp_path / "early.sup"), "offset_ms": -3_000})
+    assert [(state.start_ns, state.end_ns) for state in read_pgs(tmp_path / "early.sup").states] == [
+        (7_000_000_000, 9_000_000_000)]
+
+
+def test_shift_subtitles_protects_the_files_it_reads_and_keeps_the_text_format(tmp_path):
+    text = _srt(tmp_path / "in.srt", _film(5))
+    calibration = tmp_path / "calib.srt"
+    calibration.write_text(json.dumps(SyncCalibration.linear(100).to_dict()))
+    for request, message in (({"output": str(text), "offset_ms": 100, "force": True}, "distincte"),
+                             ({"output": str(calibration), "calibration": str(calibration), "force": True},
+                              "distincte"),
+                             ({"output": str(tmp_path / "out.sup"), "offset_ms": 100}, "attendue"),
+                             ({"output": str(tmp_path / "out.idx"), "offset_ms": 100}, "attendue"),
+                             ({"output": str(tmp_path / "out.srt"), "offset_ms": 100, "stream": "0:s:0"}, "stream")):
+        with pytest.raises(Exception, match=message):
+            _call("sync.shift_subtitles", {"input": str(text), **request})
+    assert text.read_text(encoding="utf-8") == _srt(tmp_path / "copy.srt", _film(5)).read_text(encoding="utf-8")

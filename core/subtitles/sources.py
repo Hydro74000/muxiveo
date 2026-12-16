@@ -52,7 +52,8 @@ _WATCH_S = 0.1
 @dataclass(frozen=True)
 class BitmapTrack:
     """Piste image lue : états d'écran, origine à retirer (ns, 0 si FFmpeg l'a retirée), lecteur, piste ; ``key`` :
-    clé du magasin (``store.unpin(key)`` après un chargement épinglé)."""
+    clé du magasin (``store.unpin(key)`` après un chargement épinglé) ; ``reading_origin_ns`` : origine de la piste
+    lue seule par FFmpeg (à rendre pour un fichier autonome, même si le producteur l'a déjà retirée)."""
 
     track: PgsTrack | VobSubTrack
     origin_ns: int
@@ -61,6 +62,7 @@ class BitmapTrack:
     stream_index: int
     language: str = "und"
     key: Hashable | None = None
+    reading_origin_ns: int = 0
 
     def cues(self, *, track_key: str = "", observation_end_ms: float | None = None) -> list[SubtitleCue]:
         """États d'écran → répliques sur l'axe source (ms)."""
@@ -109,7 +111,14 @@ def _route(path: Path, entry: dict, payload: dict, cancel_event: threading.Event
 
 def _resolve(path: Path, payload: dict, stream: int | str | None, ffprobe: str,
              cancel_event: threading.Event | None, cache: PreparationCache | None) -> dict:
-    """Entrée de sonde du flux désigné (mêmes sélecteurs que la lecture des répliques)."""
+    """Entrée de sonde du flux désigné (mêmes sélecteurs que la lecture des répliques) ; omis : premier sous-titre
+    image du fichier."""
+    if stream is None:
+        found = next((item for item in _payload_streams(payload)
+                      if str(item.get("codec_name") or "").lower() in BITMAP_CODECS), None)
+        if found is None:
+            raise SubtitleSyncError(f"{path.name} : aucun sous-titre image (PGS, VobSub).")
+        return found
     spec = stream.rstrip("?") if isinstance(stream, str) else stream
     index = resolve_subtitle_stream(payload, spec)
     if index is None and isinstance(spec, str):
@@ -301,8 +310,9 @@ def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, ca
     finally:
         watch.close()
     watch.check()
-    origin_ns = 0 if route == "ffmpeg" else round(ffmpeg_input_origin(payload, [index]) * 1_000_000_000)
-    return BitmapTrack(track, origin_ns, route, codec, index, language)
+    reading = round(ffmpeg_input_origin(payload, [index], ffmpeg=ffmpeg) * 1_000_000_000)
+    return BitmapTrack(track, 0 if route == "ffmpeg" else reading, route, codec, index, language,
+                       reading_origin_ns=reading)
 
 
 def read_bitmap_track(path: Path, stream: int | str | None = None, *, ffmpeg: str = "ffmpeg",

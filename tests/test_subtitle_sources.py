@@ -108,8 +108,10 @@ def test_other_streams_are_refused_explicitly(tmp_path, probe) -> None:
     path = tmp_path / "pgs.mkv"
     pgs_mkv(path, _pgs_blocks())
     probe["payload"] = _payload("subrip")
-    with pytest.raises(SubtitleSyncError, match="ni PGS ni VobSub"):
+    with pytest.raises(SubtitleSyncError, match="aucun sous-titre image"):  # omis : premier sous-titre image
         read_bitmap_track(path)
+    with pytest.raises(SubtitleSyncError, match="ni PGS ni VobSub"):  # désigné : refus explicite
+        read_bitmap_track(path, "0:s:0")
     probe["payload"] = _payload()
     with pytest.raises(MissingStreamError):
         read_bitmap_track(path, 3)

@@ -1,9 +1,10 @@
-"""Piste image (PGS, VobSub) recalée sous une calibration et écrite en Matroska mono-piste par le writer natif :
-lecture B4, recalage B6 / B7, TrackEntry décodée (ni ContentEncodings ni DefaultDuration)."""
+"""Piste image (PGS, VobSub) recalée sous une calibration et écrite en Matroska mono-piste par le writer natif (ou en
+``.sup``) : lecture B4 sous le magasin, recalage B6 / B7, TrackEntry décodée (ni ContentEncodings ni
+DefaultDuration), blocs produits au fil de l'écriture."""
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -17,16 +18,20 @@ from core.matroska.reader import MatroskaBlock, MatroskaReader, MatroskaTrack
 from core.matroska.writer import MatroskaWriter
 
 from .bitmap_retime import retime_pgs, retime_vobsub
+from .cues import SubtitleSyncError
 from .pgs import PGS_CODEC_ID, PgsTrack
-from .sources import PGS_CODEC, BitmapTrack, read_bitmap_track
+from .sources import PGS_CODEC, BitmapTrack, load_bitmap_track
+from .store import shared_store
 from .vobsub import VOBSUB_CODEC_ID, VobSubParams, VobSubTrack
 
 _SUBTITLE_TRACK_TYPE = 0x11
+_BITMAP_CODEC_IDS = frozenset({PGS_CODEC_ID, VOBSUB_CODEC_ID})
+_SUP_PTS_MAX = 0xFFFFFFFF
 
 
 @dataclass(frozen=True)
 class BitmapArtifact:
-    """Artefact écrit : chemin, premier instant (ns, axe de sortie), avertissements du recalage."""
+    """Artefact écrit : chemin, premier instant (ns, arrondi à l'échelle écrite), avertissements du recalage."""
 
     path: Path
     start_ns: int
@@ -35,78 +40,75 @@ class BitmapArtifact:
 
 def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, destination: Path, *,
                          ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
-                         cancel_event: threading.Event | None = None, work_dir: Path | None = None,
+                         cancel_event: threading.Event | None = None,
                          check: Callable[[], None] | None = None, keep_origin: bool = False) -> BitmapArtifact | None:
     """Piste image de ``source`` recalée par ``calibration`` (axe source de la piste → sortie) dans ``destination``
-    (Matroska, ou ``.sup`` si la destination l'est) ; ``keep_origin`` : origine de la source rendue aux instants
-    (fichier autonome : calibration identité → mêmes instants). ``None`` : aucune image ne reste (rien d'écrit) ;
-    refus du recalage (image incomplète…) : exception du moteur."""
-    bitmap = read_bitmap_track(Path(source), stream, ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=cancel_event,
-                               work_dir=work_dir)
-    blocks: list[tuple[int, int | None, bytes]]
+    (Matroska, ou ``.sup`` si la destination l'est) ; ``keep_origin`` : origine de lecture de la piste ajoutée à la
+    sortie avant tout écrêtage (fichier autonome : calibration identité → mêmes instants). ``None`` : aucune image ne
+    reste (rien d'écrit) ; refus du recalage (image incomplète…) : exception du moteur."""
+    store = shared_store()
+    bitmap = load_bitmap_track(Path(source), stream, store=store, pin=True, cancel_event=cancel_event,
+                               ffmpeg=ffmpeg, ffprobe=ffprobe)
+    try:
+        if keep_origin and bitmap.reading_origin_ns:
+            calibration = calibration.with_start_offset(calibration.segments[0].shift_ms
+                                                        + bitmap.reading_origin_ns / 1_000_000)
+        return _write(Path(source), bitmap, calibration, Path(destination), check)
+    finally:
+        if bitmap.key is not None:
+            store.unpin(bitmap.key)
+
+
+def _write(source: Path, bitmap: BitmapTrack, calibration, destination: Path,
+           check: Callable[[], None] | None) -> BitmapArtifact | None:
+    items: list[tuple[int, int | None, Callable[[], bytes]]]
     if isinstance(bitmap.track, PgsTrack):
         pgs_result = retime_pgs(bitmap.track, calibration, origin_ns=bitmap.origin_ns, check=check)
-        if not pgs_result.copied_states + pgs_result.regenerated_states:
+        if not pgs_result.has_images:
             return None
-        blocks = [(item.time_ns, item.duration_ns, item.payload()) for item in pgs_result.display_sets]
+        items = [(item.time_ns, item.duration_ns, item.payload) for item in pgs_result.display_sets]
         warnings = pgs_result.warnings
     else:
         vob_result = retime_vobsub(bitmap.track, calibration, origin_ns=bitmap.origin_ns, check=check)
         if not vob_result.packets:
             return None
-        blocks = [(packet.time_ns, packet.duration_ns, packet.payload()) for packet in vob_result.packets]
+        items = [(packet.time_ns, packet.duration_ns, packet.payload) for packet in vob_result.packets]
         warnings = vob_result.warnings
-    if keep_origin and bitmap.origin_ns:
-        blocks = [(time_ns + bitmap.origin_ns, duration, payload) for time_ns, duration, payload in blocks]
     destination.parent.mkdir(parents=True, exist_ok=True)
+    start = _ms(min(time_ns for time_ns, _duration, _payload in items))
     if destination.suffix.lower() == ".sup":
         if not isinstance(bitmap.track, PgsTrack):
-            raise ValueError("sortie .sup réservée aux sous-titres PGS")
-        destination.write_bytes(b"".join(_sup_segments(time_ns, payload) for time_ns, _duration, payload in blocks))
-        return BitmapArtifact(destination, min(time_ns for time_ns, _duration, _payload in blocks), warnings)
-    origin = _artifact_track(Path(source), bitmap)
+            raise SubtitleSyncError("Sortie .sup réservée aux sous-titres PGS.")
+        _write_sup(destination, items, check)
+        return BitmapArtifact(destination, start, warnings)
+    track = bitmap_track_entry(_source_track(source, bitmap))
+
+    def packets() -> Iterator[MatroskaMuxPacket]:
+        for rank, (time_ns, duration, payload) in enumerate(items):
+            if check is not None:
+                check()
+            yield _packet(rank, time_ns, duration, payload())
+
     MatroskaWriter().write(MatroskaMuxPlan(
-        output=destination,
-        tracks=(MatroskaMuxTrack(Path(source), origin, 1, origin.uid or 1, patch_language=False, patch_name=False,
-                                 patch_flags=False),),
-        packets=tuple(_packet(rank, time_ns, duration, payload) for rank, (time_ns, duration, payload) in enumerate(blocks)),
-    ))
-    return BitmapArtifact(destination, _ms(min(time_ns for time_ns, _duration, _payload in blocks)), warnings)
+        output=destination, packets=packets(),
+        tracks=(MatroskaMuxTrack(source, track, 1, track.uid or 1, patch_language=False, patch_name=False,
+                                 patch_flags=False),)))
+    return BitmapArtifact(destination, start, warnings)
 
 
-def _sup_segments(time_ns: int, payload: bytes) -> bytes:
-    """Jeu d'affichage en ``.sup`` : chaque segment précédé de l'en-tête « PG », PTS à 90 kHz (DTS nul)."""
-    pts = ((time_ns * 90_000 + 500_000_000) // 1_000_000_000).to_bytes(4, "big")
-    out = bytearray()
-    position = 0
-    while position + 3 <= len(payload):
-        size = int.from_bytes(payload[position + 1:position + 3], "big")
-        out += b"PG" + pts + bytes(4) + payload[position:position + 3 + size]
-        position += 3 + size
-    return bytes(out)
+def bitmap_track_entry(track: MatroskaTrack) -> MatroskaTrack:
+    """TrackEntry d'une piste image réécrite (artefact ou piste vidée) : décodée (ni ContentEncodings, CodecPrivate en
+    clair), sans DefaultDuration (un état ouvert garde sa fin ouverte) ; autre piste : inchangée."""
+    if track.codec_id not in _BITMAP_CODEC_IDS:
+        return track
+    entry = entry_without(decoded_track_entry(track), frozenset({DEFAULT_DURATION_ID}))
+    return replace(track, raw_entry=entry, default_duration_ns=0)
 
 
-def _ms(time_ns: int) -> int:
-    """Instant arrondi à la milliseconde (échelle de l'artefact), à la demi-unité supérieure."""
-    return (time_ns + 500_000) // 1_000_000 * 1_000_000
-
-
-def _packet(rank: int, time_ns: int, duration_ns: int | None, payload: bytes) -> MatroskaMuxPacket:
-    """Bloc à l'échelle de 1 ms : extrémités arrondies chacune (comme l'assemblage natif), ordre du recalage gardé."""
-    start = _ms(time_ns)
-    duration = None if duration_ns is None else max(0, _ms(time_ns + duration_ns) - start) or None
-    return MatroskaMuxPacket(1, MatroskaBlock(1, start // 1_000_000, 0x80, payload,
-                                              duration_ms=None if duration is None else duration // 1_000_000,
-                                              timestamp_ns=start, duration_ns=duration), rank)
-
-
-def _artifact_track(source: Path, bitmap: BitmapTrack) -> MatroskaTrack:
-    """TrackEntry de l'artefact : celle de la source Matroska décodée, sans DefaultDuration (un état ouvert garde sa
-    fin ouverte) ; sinon construite (codec, langue, CodecPrivate VobSub reconstituée)."""
+def _source_track(source: Path, bitmap: BitmapTrack) -> MatroskaTrack:
+    """TrackEntry de la source Matroska lue en natif, sinon construite (codec, langue, CodecPrivate VobSub)."""
     if bitmap.reader == "matroska":
-        track = MatroskaReader(source).tracks()[bitmap.stream_index]
-        decoded = entry_without(decoded_track_entry(track), frozenset({DEFAULT_DURATION_ID}))
-        return replace(track, raw_entry=decoded, default_duration_ns=0)
+        return MatroskaReader(source).tracks()[bitmap.stream_index]
     pgs = bitmap.codec == PGS_CODEC
     codec_id = PGS_CODEC_ID if pgs else VOBSUB_CODEC_ID
     private = _idx_header(bitmap.track.params) if isinstance(bitmap.track, VobSubTrack) else b""
@@ -127,4 +129,38 @@ def _idx_header(params: VobSubParams) -> bytes:
     return ("\n".join(lines) + "\n").encode() if lines else b""
 
 
-__all__ = ["BitmapArtifact", "write_retimed_bitmap"]
+def _write_sup(destination: Path, items, check: Callable[[], None] | None) -> None:
+    """Jeux d'affichage en ``.sup``, écrits l'un après l'autre : segments précédés de l'en-tête « PG », PTS à
+    90 kHz (DTS nul) ; PTS au-delà de 32 bits : refus."""
+    with destination.open("wb") as handle:
+        for time_ns, _duration, payload in items:
+            if check is not None:
+                check()
+            pts = (_ms(time_ns) * 90_000) // 1_000_000_000
+            if not 0 <= pts <= _SUP_PTS_MAX:
+                raise SubtitleSyncError(f"Instant {time_ns / 1e9:.3f} s hors de la plage d'un .sup (PTS 32 bits).")
+            stamp = b"PG" + pts.to_bytes(4, "big") + bytes(4)
+            data = payload()
+            position = 0
+            while position + 3 <= len(data):
+                size = int.from_bytes(data[position + 1:position + 3], "big")
+                handle.write(stamp + data[position:position + 3 + size])
+                position += 3 + size
+
+
+def _ms(time_ns: int) -> int:
+    """Instant arrondi à la milliseconde (échelle de l'artefact), à la demi-unité supérieure."""
+    return (time_ns + 500_000) // 1_000_000 * 1_000_000
+
+
+def _packet(rank: int, time_ns: int, duration_ns: int | None, payload: bytes) -> MatroskaMuxPacket:
+    """Bloc à l'échelle de 1 ms : extrémités arrondies chacune (comme l'assemblage natif), ordre du recalage gardé ;
+    durée devenue nulle à l'arrondi : une unité (jamais une durée absente, qui laisserait l'image ouverte)."""
+    start = _ms(time_ns)
+    duration = None if duration_ns is None else max(1_000_000, _ms(time_ns + duration_ns) - start)
+    return MatroskaMuxPacket(1, MatroskaBlock(1, start // 1_000_000, 0x80, payload,
+                                              duration_ms=None if duration is None else duration // 1_000_000,
+                                              timestamp_ns=start, duration_ns=duration), rank)
+
+
+__all__ = ["BitmapArtifact", "bitmap_track_entry", "write_retimed_bitmap"]
