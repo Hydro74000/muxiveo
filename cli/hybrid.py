@@ -69,6 +69,8 @@ def cmd_sync_scan(args, config, logger):
 def cmd_shift_subs(args, config, logger):
     """``shift-subs`` : opération ``sync.shift_subtitles``."""
     payload = {"input": args.input, "output": args.output, "force": bool(args.force)}
+    if getattr(args, "stream", None) is not None:
+        payload["stream"] = args.stream
     if args.calibration:
         payload["calibration"] = args.calibration
     else:

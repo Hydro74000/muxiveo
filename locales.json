@@ -10947,13 +10947,13 @@
     "fra": "Recalculer le HDR10+ depuis la mesure complète de l'image (profil A).",
     "eng": "Recompute HDR10+ from the full image measurement (profile A)."
   },
-  "Recaler des sous-titres texte.": {
-    "fra": "Recaler des sous-titres texte.",
-    "eng": "Re-time text subtitles."
+  "Recaler des sous-titres texte ou image.": {
+    "fra": "Recaler des sous-titres texte ou image.",
+    "eng": "Re-time text or image subtitles."
   },
-  "Recaler un fichier de sous-titres texte (SRT, ASS) : décalage fixe ou calibration.": {
-    "fra": "Recaler un fichier de sous-titres texte (SRT, ASS) : décalage fixe ou calibration.",
-    "eng": "Re-time a text subtitle file (SRT, ASS): fixed offset or calibration."
+  "Recaler des sous-titres : fichier texte (SRT, ASS, WebVTT : même format), .sup (→ .sup) ou piste image d'un média ou d'un .idx (→ .mks) ; décalage fixe ou calibration.": {
+    "fra": "Recaler des sous-titres : fichier texte (SRT, ASS, WebVTT : même format), .sup (→ .sup) ou piste image d'un média ou d'un .idx (→ .mks) ; décalage fixe ou calibration.",
+    "eng": "Re-time subtitles: text file (SRT, ASS, WebVTT: same format), .sup (→ .sup) or image track of a media file or an .idx (→ .mks); fixed offset or calibration."
   },
   "Recette exportée par le Hybrid Studio (JSON).": {
     "fra": "Recette exportée par le Hybrid Studio (JSON).",
@@ -12714,6 +12714,10 @@
   "Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte.": {
     "fra": "Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte.",
     "eng": "Stream: FFmpeg specifier (“0:s:1”); omitted: first text subtitle."
+  },
+  "Flux d'un média ou d'un .idx (spécificateur FFmpeg) ; omis : premier sous-titre image.": {
+    "fra": "Flux d'un média ou d'un .idx (spécificateur FFmpeg) ; omis : premier sous-titre image.",
+    "eng": "Stream of a media file or an .idx (FFmpeg specifier); omitted: first image subtitle."
   },
   "Langue de la cible (défaut : celle de la piste).": {
     "fra": "Langue de la cible (défaut : celle de la piste).",

@@ -33,13 +33,15 @@ class BitmapArtifact:
     warnings: tuple[str, ...]
 
 
-def write_retimed_bitmap(source: Path, stream_index: int, calibration, destination: Path, *,
+def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, destination: Path, *,
                          ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                          cancel_event: threading.Event | None = None, work_dir: Path | None = None,
-                         check: Callable[[], None] | None = None) -> BitmapArtifact | None:
-    """Piste image de ``source`` recalée par ``calibration`` (axe source de la piste → sortie) dans ``destination`` ;
-    ``None`` : aucune image ne reste (rien d'écrit). Refus du recalage (image incomplète…) : exception du moteur."""
-    bitmap = read_bitmap_track(Path(source), stream_index, ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=cancel_event,
+                         check: Callable[[], None] | None = None, keep_origin: bool = False) -> BitmapArtifact | None:
+    """Piste image de ``source`` recalée par ``calibration`` (axe source de la piste → sortie) dans ``destination``
+    (Matroska, ou ``.sup`` si la destination l'est) ; ``keep_origin`` : origine de la source rendue aux instants
+    (fichier autonome : calibration identité → mêmes instants). ``None`` : aucune image ne reste (rien d'écrit) ;
+    refus du recalage (image incomplète…) : exception du moteur."""
+    bitmap = read_bitmap_track(Path(source), stream, ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=cancel_event,
                                work_dir=work_dir)
     blocks: list[tuple[int, int | None, bytes]]
     if isinstance(bitmap.track, PgsTrack):
@@ -54,8 +56,15 @@ def write_retimed_bitmap(source: Path, stream_index: int, calibration, destinati
             return None
         blocks = [(packet.time_ns, packet.duration_ns, packet.payload()) for packet in vob_result.packets]
         warnings = vob_result.warnings
-    origin = _artifact_track(Path(source), bitmap)
+    if keep_origin and bitmap.origin_ns:
+        blocks = [(time_ns + bitmap.origin_ns, duration, payload) for time_ns, duration, payload in blocks]
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.suffix.lower() == ".sup":
+        if not isinstance(bitmap.track, PgsTrack):
+            raise ValueError("sortie .sup réservée aux sous-titres PGS")
+        destination.write_bytes(b"".join(_sup_segments(time_ns, payload) for time_ns, _duration, payload in blocks))
+        return BitmapArtifact(destination, min(time_ns for time_ns, _duration, _payload in blocks), warnings)
+    origin = _artifact_track(Path(source), bitmap)
     MatroskaWriter().write(MatroskaMuxPlan(
         output=destination,
         tracks=(MatroskaMuxTrack(Path(source), origin, 1, origin.uid or 1, patch_language=False, patch_name=False,
@@ -63,6 +72,18 @@ def write_retimed_bitmap(source: Path, stream_index: int, calibration, destinati
         packets=tuple(_packet(rank, time_ns, duration, payload) for rank, (time_ns, duration, payload) in enumerate(blocks)),
     ))
     return BitmapArtifact(destination, _ms(min(time_ns for time_ns, _duration, _payload in blocks)), warnings)
+
+
+def _sup_segments(time_ns: int, payload: bytes) -> bytes:
+    """Jeu d'affichage en ``.sup`` : chaque segment précédé de l'en-tête « PG », PTS à 90 kHz (DTS nul)."""
+    pts = ((time_ns * 90_000 + 500_000_000) // 1_000_000_000).to_bytes(4, "big")
+    out = bytearray()
+    position = 0
+    while position + 3 <= len(payload):
+        size = int.from_bytes(payload[position + 1:position + 3], "big")
+        out += b"PG" + pts + bytes(4) + payload[position:position + 3 + size]
+        position += 3 + size
+    return bytes(out)
 
 
 def _ms(time_ns: int) -> int:

@@ -57,7 +57,7 @@ Depuis les sources, `python3 main.py --cli ...` lance aussi le mode CLI sans ini
 | `batch --profile` | applique un profil à un dossier |
 | `hybrid` | hybridation (moteur du Hybrid Studio) : sources à rôles, appariement, recette, plan, exact-jobs ; voir « Cas 2 » |
 | `sync-scan` | corrélation acoustique FFT et extraction de calibration |
-| `shift-subs` | recalage physique de fichiers sous-titres (SRT, ASS) |
+| `shift-subs` | recalage physique de sous-titres (SRT, ASS, WebVTT, .sup, pistes PGS / VobSub → .mks) |
 | `encode` | encode (job + bloc `encode` ou options d'encodage), ou aperçus `--preview-image/--preview-video` ; voir « Encodage » |
 | `encode-preset list\|show\|save\|import\|export\|delete` | presets d'encodage (communs avec l'interface) |
 | `extract` | extrait des pistes, couches Dolby Vision (EL, BL, RPU), HDR10+ ou pièces jointes ; voir « Extraction » |
@@ -1273,6 +1273,12 @@ Muxiveo-cli shift-subs \
 Muxiveo-cli shift-subs \
   -i "film1_sous-titre.ass" \
   -o "film1_sous-titre_cale.ass" \
+  --calibration "calibration_film1.json"
+
+# Sous-titres image : .sup → .sup, piste PGS / VobSub d'un média ou d'un .idx → .mks
+Muxiveo-cli shift-subs \
+  -i "film1.mkv" --stream 0:s:1 \
+  -o "film1_pgs_cale.mks" \
   --calibration "calibration_film1.json"
 ```
 

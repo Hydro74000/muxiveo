@@ -370,3 +370,28 @@ def test_an_overflowing_pitch_analysis_is_dropped_not_the_calibration():
                                      "cadence_pitch_analysis": {"confidence": 10 ** 400}}))
     calibration = SyncCalibration.from_dict(payload)
     assert calibration.cadence_pitch_analysis is None and calibration.cadence_mismatch is not None
+
+
+# ── sync.shift_subtitles : sous-titres image (lot B8) ───────────────────────────────────────────────────────────
+def test_shift_subtitles_retimes_a_sup_into_a_sup_and_refuses_other_outputs(tmp_path):
+    from core.subtitles.pgs import read_pgs
+    from tests.test_subtitles_pgs import clear, show, sup
+
+    source = tmp_path / "in.sup"
+    source.write_bytes(sup((10.0, show()), (12.0, clear())))
+    calibration = tmp_path / "calib.json"
+    calibration.write_text(json.dumps(SyncCalibration((SyncSegment(0, 0), SyncSegment(1_000, 3_000))).to_dict()))
+    output = tmp_path / "out.sup"
+    result, _sink = _call("sync.shift_subtitles", {"input": str(source), "output": str(output),
+                                                   "calibration": str(calibration)})
+    assert result.output == str(output)
+    # Calibration sur l'axe source (premier PTS du .sup retiré, comme à la mesure), origine rendue à l'écriture :
+    # image [0 s ; 2 s) de l'axe coupée par la jonction à 1 s (+3 s).
+    states = read_pgs(output).states
+    assert [(state.start_ns, state.end_ns) for state in states] == [(10_000_000_000, 11_000_000_000),
+                                                                    (14_000_000_000, 15_000_000_000)]
+    for wrong in ("out.mks", "out.sub", "out.idx"):
+        with pytest.raises(Exception, match="attendue"):
+            _call("sync.shift_subtitles", {"input": str(source), "output": str(tmp_path / wrong), "offset_ms": 100})
+    with pytest.raises(Exception, match="distincte"):
+        _call("sync.shift_subtitles", {"input": str(source), "output": str(source), "offset_ms": 100, "force": True})

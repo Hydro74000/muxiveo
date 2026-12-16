@@ -11,7 +11,7 @@ from typing import Any, Literal
 from core.bluray import (
     analysis_probe_args, analysis_title, disc_write_conflict, playlist_disc_files, require_bluray_opens,
 )
-from core.jobs.constants import EXIT_EXISTS
+from core.jobs.constants import EXIT_ARGS, EXIT_EXISTS, EXIT_WORKFLOW
 from core.jobs.errors import JobError
 from core.jobs.options import call_supported
 from core.service.context import ExecutionContext
@@ -158,12 +158,15 @@ class SyncScanResult(Model):
 
 @dataclass(frozen=True)
 class ShiftSubtitlesRequest(Model):
-    """Recalage d'un fichier de sous-titres texte (SRT, ASS…)."""
+    """Recalage d'un fichier de sous-titres : texte (SRT, ASS, WebVTT : même format), ``.sup`` (→ ``.sup``) ou piste
+    image d'un média ou d'un ``.idx`` (→ ``.mks``)."""
 
     input: Path
     output: Path
     offset_ms: float | None = field(default=None, description="Décalage linéaire (ms).")
     calibration: Path | None = field(default=None, description="Calibration JSON (coupures, cadence).")
+    stream: str | None = field(default=None, description="Flux d'un média ou d'un .idx (spécificateur FFmpeg) ; "
+                                                         "omis : premier sous-titre image.")
     force: bool = False
 
 
@@ -447,7 +450,7 @@ def _cancellable_analysis(ctx: ExecutionContext, analyse: Any) -> Any:
 
 
 @operation("sync.shift_subtitles", request=ShiftSubtitlesRequest, result=ShiftSubtitlesResult,
-           summary="Recaler un fichier de sous-titres texte (décalage ou calibration).", mutating=True,
+           summary="Recaler des sous-titres texte ou image (décalage ou calibration).", mutating=True,
            errors=(ErrorCode.INVALID_REQUEST, ErrorCode.OUTPUT_EXISTS, ErrorCode.WORKFLOW_FAILED))
 def sync_shift_subtitles(request: ShiftSubtitlesRequest, ctx: ExecutionContext) -> ShiftSubtitlesResult:
     if (request.offset_ms is None) == (request.calibration is None):
@@ -456,6 +459,12 @@ def sync_shift_subtitles(request: ShiftSubtitlesRequest, ctx: ExecutionContext) 
         raise JobError(str(request.output), EXIT_EXISTS)
     calibration = (SyncCalibration.from_dict(json.loads(Path(request.calibration).read_text(encoding="utf-8-sig")))
                    if request.calibration is not None else SyncCalibration.linear(float(request.offset_ms or 0.0)))
+    from core.subtitles.cues import TEXT_FILE_SUFFIXES
+
+    if Path(request.input).suffix.lower() not in TEXT_FILE_SUFFIXES:
+        return _shift_bitmap_subtitles(request, calibration, ctx)
+    if request.stream is not None:
+        raise JobError("--stream : réservé à un média ou à un .idx (sous-titres image).", EXIT_ARGS)
     with Path(request.input).open(encoding="utf-8-sig", newline="") as stream:
         shifted = shift_text(stream.read(), calibration, suffix=Path(request.input).suffix)
     # Destination réservée jusqu'à la publication : sans force, jamais d'écrasement, même concurrent.
@@ -463,6 +472,43 @@ def sync_shift_subtitles(request: ShiftSubtitlesRequest, ctx: ExecutionContext) 
                              exists_message=str(request.output))
     ctx.events.artifact("subtitles", str(request.output))
     return ShiftSubtitlesResult(output=str(request.output))
+
+
+def _shift_bitmap_subtitles(request: ShiftSubtitlesRequest, calibration: SyncCalibration,
+                            ctx: ExecutionContext) -> ShiftSubtitlesResult:
+    """Piste image recalée : ``.sup`` → ``.sup``, piste d'un média ou d'un ``.idx`` → ``.mks`` ; origine de la source
+    gardée ; sortie distincte de chaque fichier lu ; sortie ``.idx`` / ``.sub`` refusée."""
+    import tempfile
+
+    from core.service.documents import publish_request_file
+    from core.subtitles.bitmap_artifact import write_retimed_bitmap
+    from core.subtitles.cues import SubtitleSyncError
+    from core.subtitles.sources import source_files
+
+    source, output = Path(request.input), Path(request.output)
+    wanted = ".sup" if source.suffix.lower() == ".sup" else ".mks"
+    if output.suffix.lower() != wanted:
+        raise JobError(f"Sortie {wanted} attendue pour {source.name} (sous-titres image ; .idx / .sub non écrits).",
+                       EXIT_ARGS)
+    if any(output.expanduser().resolve() == item.resolve() for item in source_files(source)):
+        raise JobError("La sortie doit être distincte des fichiers lus.", EXIT_ARGS)
+    with tempfile.TemporaryDirectory(dir=output.expanduser().parent, prefix=".muxiveo-shift-") as work:
+        candidate = Path(work) / f"shifted{wanted}"
+        try:
+            artifact = write_retimed_bitmap(source, request.stream, calibration, candidate, ffmpeg=ctx.tool("ffmpeg"),
+                                            ffprobe=ctx.tool("ffprobe"), cancel_event=ctx.cancel.event,
+                                            work_dir=Path(work), check=ctx.cancel.raise_if_cancelled,
+                                            keep_origin=True)
+        except SubtitleSyncError as exc:
+            ctx.cancel.raise_if_cancelled()
+            raise JobError(str(exc), EXIT_WORKFLOW) from exc
+        if artifact is None:
+            raise JobError("Le recalage retire toutes les images du sous-titre : rien à écrire.", EXIT_WORKFLOW)
+        for warning in artifact.warnings:
+            ctx.events.warning(warning)
+        publish_request_file(candidate, output, force=request.force, exists_message=str(output))
+    ctx.events.artifact("subtitles", str(output))
+    return ShiftSubtitlesResult(output=str(output))
 
 
 @dataclass(frozen=True)

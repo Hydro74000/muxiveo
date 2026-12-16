@@ -1135,14 +1135,14 @@ muxiveo --cli sync-scan --ref uhd.mkv --target vf.mkv --detect-cuts
 
 ### `shift-subs`
 
-Recaler un fichier de sous-titres texte (SRT, ASS) : décalage fixe ou calibration.
+Recaler des sous-titres : fichier texte (SRT, ASS, WebVTT : même format), .sup (→ .sup) ou piste image d'un média ou d'un .idx (→ .mks) ; décalage fixe ou calibration.
 
 ```text
 muxiveo --cli shift-subs [-h] [--config CONFIG] [--ffmpeg FFMPEG] [--ffprobe FFPROBE] [--mediainfo MEDIAINFO]
                          [--work-dir WORK_DIR] [--threads THREADS] [--mux-backend {auto,native,ffmpeg}]
                          [--output-template OUTPUT_TEMPLATE] [--output-all] [--log-format {text,jsonl,events}]
-                         [--verbose] -i INPUT -o OUTPUT (--offset-ms OFFSET_MS | --calibration CALIBRATION)
-                         [--force]
+                         [--verbose] -i INPUT -o OUTPUT [--stream STREAM]
+                         (--offset-ms OFFSET_MS | --calibration CALIBRATION) [--force]
 ```
 
 | Option | Effet |
@@ -1160,6 +1160,7 @@ muxiveo --cli shift-subs [-h] [--config CONFIG] [--ffmpeg FFMPEG] [--ffprobe FFP
 | `--verbose` | Affiche la sortie ffmpeg en direct (progression, codecs, timing). Par défaut, seule la progression des étapes de workflow est affichée. |
 | `-i`, `--input` | Source (répétable). |
 | `-o`, `--output` | Sortie : fichier, ou dossier (avec / final). |
+| `--stream` | Flux d'un média ou d'un .idx (spécificateur FFmpeg) ; omis : premier sous-titre image. |
 | `--offset-ms` | Décalage à appliquer (ms). |
 | `--calibration` | Fichier JSON de calibration explicite (remplace l'analyse). |
 | `--force` | Remplacer une sortie existante. |
@@ -1169,6 +1170,7 @@ muxiveo --cli shift-subs [-h] [--config CONFIG] [--ffmpeg FFMPEG] [--ffprobe FFP
 ```bash
 muxiveo --cli shift-subs -i vf.srt -o vf.cale.srt --offset-ms 1250
 muxiveo --cli shift-subs -i vf.srt -o vf.cale.srt --calibration calib.json
+muxiveo --cli shift-subs -i film.mkv --stream 0:s:1 -o vf.cale.mks --calibration calib.json
 ```
 
 ### `calibration`
@@ -2748,7 +2750,7 @@ Appelables par `muxiveo --cli call OPÉRATION --request requête.json` ; schéma
 | `schema.get` | Schémas JSON publiés : contrat des jobs, profils, catalogue de l'API. | — |
 | `subtitle.cues` | Lire les répliques d'une piste de sous-titres texte (axe source, ms). | longue |
 | `sync.scan` | Analyser le calage d'une piste (audio ou sous-titres) face à une référence. | longue, écrit |
-| `sync.shift_subtitles` | Recaler un fichier de sous-titres texte (décalage ou calibration). | écrit |
+| `sync.shift_subtitles` | Recaler des sous-titres texte ou image (décalage ou calibration). | écrit |
 | `sync.subtitle_compare` | Comparer deux pistes de sous-titres texte : mesure libre ou couples sous des calibrations données (Synchro Studio). | longue |
 | `sync.waveform` | Forme d'onde d'une piste audio sur une plage (pics par tranche), données du Synchro Studio. | longue |
 | `system.capabilities` | Capacités de la machine : encodeurs, préréglages, Vulkan, NVOF / TensorRT, moteur vidéo MVO. | longue, GPU |

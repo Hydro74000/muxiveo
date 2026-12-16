@@ -376,10 +376,12 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--type", choices=("auto", "audio", "subtitle"), default="auto", help="Type d'analyse : auto (détection par extension/flux), audio ou subtitle.")
     scan.add_argument("--output-json")
     scan.set_defaults(func=cmd_sync_scan)
-    subs = sub.add_parser("shift-subs", help="Recaler des sous-titres texte.")
+    subs = sub.add_parser("shift-subs", help="Recaler des sous-titres texte ou image.")
     _add_base_options(subs)
     subs.add_argument("-i", "--input", required=True)
     subs.add_argument("-o", "--output", required=True)
+    subs.add_argument("--stream", default=None,
+                      help="Flux d'un média ou d'un .idx (spécificateur FFmpeg) ; omis : premier sous-titre image.")
     calibration = subs.add_mutually_exclusive_group(required=True)
     calibration.add_argument("--offset-ms", type=float)
     calibration.add_argument("--calibration")

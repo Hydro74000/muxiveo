@@ -125,3 +125,25 @@ def test_a_constant_bitmap_shift_in_physical_mode_is_placed_by_every_backend(tmp
     output = _remux(tmp_path, source, backend, "physical", SyncCalibration.linear(2_500))
     ((got_start, got_end, got_key),) = _states(output, codec)
     assert got_key == key and abs(got_start - start - 2500) <= 1 and abs(got_end - end - 2500) <= 12
+
+
+@pytest.mark.parametrize("codec", ["pgs", "vobsub"])
+def test_shift_subs_writes_the_bitmap_track_of_a_media_as_mks(tmp_path, codec) -> None:
+    import json
+
+    from cli.logging import Logger
+    from cli.parser import build_parser
+    from core.config import AppConfig
+
+    source = _source(tmp_path, codec, 1.0)
+    ((_start, end, key),) = _states(source, codec)
+    calibration = tmp_path / "calib.json"
+    calibration.write_text(json.dumps(SILENCE.to_dict()))
+    output = tmp_path / "shifted.mks"
+    args = build_parser().parse_args(["shift-subs", "-i", str(source), "--stream", "0:s:0", "-o", str(output),
+                                      "--calibration", str(calibration)])
+    assert args.func(args, AppConfig(), Logger(fmt="text")) == 0
+    states = _states(output, codec)
+    assert {item[2] for item in states} == {key} and len(states) == 2
+    for (got_start, got_end, _key), (want_start, want_end) in zip(states, [(1000, 2000), (5000, 3000 + end)]):
+        assert got_end is not None and abs(got_start - want_start) <= 12 and abs(got_end - want_end) <= 12

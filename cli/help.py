@@ -155,9 +155,11 @@ COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "sync-scan": ("Mesurer le calage d'une piste (audio ou sous-titres) face à une référence ; calibration JSON.",
                   ("sync-scan --ref uhd.mkv --target vf.mkv --output-json calib.json",
                    "sync-scan --ref uhd.mkv --target vf.mkv --detect-cuts")),
-    "shift-subs": ("Recaler un fichier de sous-titres texte (SRT, ASS) : décalage fixe ou calibration.",
+    "shift-subs": ("Recaler des sous-titres : fichier texte (SRT, ASS, WebVTT : même format), .sup (→ .sup) ou "
+                   "piste image d'un média ou d'un .idx (→ .mks) ; décalage fixe ou calibration.",
                    ("shift-subs -i vf.srt -o vf.cale.srt --offset-ms 1250",
-                    "shift-subs -i vf.srt -o vf.cale.srt --calibration calib.json")),
+                    "shift-subs -i vf.srt -o vf.cale.srt --calibration calib.json",
+                    "shift-subs -i film.mkv --stream 0:s:1 -o vf.cale.mks --calibration calib.json")),
     "calibration": ("Calibrations de synchro : lire, éditer (Synchro Studio), composer, inverser.",
                     ("calibration show calib.json", "calibration edit calib.json --cut 600000-602500 -o calib2.json")),
     "call": ("Appeler une opération de la couche de service avec une requête JSON stricte.",
