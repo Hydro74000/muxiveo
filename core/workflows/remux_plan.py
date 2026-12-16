@@ -1044,11 +1044,17 @@ def plan_remux(
     if config.sync_subtitles not in {"mirror", "none"} or not 0 <= config.crossfade_ms <= 1000:
         raise RemuxError("Options de synchronisation invalides")
     # En mode container, les calibrations sont appliquées par la réécriture sync réelle (remux_runtime).
-    from core.workflows.physical_sync import preparation_commands
+    from core.workflows.physical_sync import PhysicalNativeStep, preparation_commands
+    streamed_steps = False  # étape native d'une piste lue par le producteur FFmpeg (M2TS, MP4, .idx)
     for mapped, output, command, calibration in preparation_commands(
             config, PREVIEW_TEMPORARY_DIR, ffmpeg_bin, native=decision.selected == "native"):
+        native_step = isinstance(command, PhysicalNativeStep)
+        streamed_steps = streamed_steps or (native_step and command.needs_ffmpeg)
         preparation_actions.append(RemuxPreparationAction(
-            kind="physical_sync", description="Synchronisation physique", command=tuple(command),
+            kind="physical_sync",
+            description="Synchronisation physique (images recalées en natif)" if native_step
+            else "Synchronisation physique",
+            command=() if native_step else tuple(command),
             source_file_index=mapped.source_file_index, target_name=output.name,
         ))
     if config.tmdb_cover is not None:
@@ -1105,7 +1111,7 @@ def plan_remux(
             ))
 
     if decision.selected == "native":
-        needs_ffmpeg_preparation = any(
+        needs_ffmpeg_preparation = streamed_steps or any(
             action.command or action.kind == "sync_rewrite"
             for action in preparation_actions
             if action.kind in {

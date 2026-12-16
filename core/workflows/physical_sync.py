@@ -17,6 +17,7 @@ from core.workflows.remux_models import RemuxError, SourceInput
 from core.workflows.remux_mapping import resolve_mapped_tracks, track_sync_payload
 from core.workflows.sync_calibration import SyncCalibration, effective_calibration
 from core.workflows.common.sync_rewrite import (
+    BITMAP_REWRITE_SUBTITLE_CODECS,
     SYNC_AUDIO_ORIGIN_FILTER,
     SYNC_REWRITE_MODE_OFFSET,
     EmptySubtitleRewrite,
@@ -212,6 +213,20 @@ def _origin_fold(calibration: SyncCalibration, origin_ms: float) -> float:
 
 
 _TEXT_SUBTITLE_CODECS = frozenset({"ass", "ssa", "subrip", "srt", "webvtt", "mov_text", "text"})
+#: Sources dont la piste image est lue en natif (sinon par le producteur FFmpeg : M2TS, MP4, ``.idx``).
+_NATIVE_BITMAP_SUFFIXES = frozenset({".mkv", ".mks", ".mka", ".mk3d", ".webm", ".sup"})
+
+
+@dataclass(frozen=True)
+class PhysicalNativeStep:
+    """Préparation sans commande d'un sous-titre image : piste de ``source`` recalée par ``calibration`` (origine
+    rendue comprise) et écrite dans ``output`` ; ``needs_ffmpeg`` : piste lue par le producteur FFmpeg."""
+
+    source: Path
+    stream_index: int
+    calibration: SyncCalibration
+    output: Path
+    needs_ffmpeg: bool
 #: Sous-titres image dont l'état à zéro est repris par l'assembleur natif (VobSub : durée interne au paquet, non).
 _NATIVE_OFFSET_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "pgs", "s_hdmv/pgs"})
 
@@ -236,7 +251,7 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
     place, image qui chevauche zéro comprise ; le muxage FFmpeg la perdrait (D2) : refus inchangé.
     ``only`` : rang de la seule piste de sortie décrite (miroirs calculés sur toutes).
     """
-    result: list[tuple[Any, Path, list[str], SyncCalibration]] = []
+    result: list[tuple[Any, Path, list[str] | PhysicalNativeStep, SyncCalibration]] = []
     root = Path(root)
     if config.sync_mode != "physical":
         return result
@@ -313,6 +328,15 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
                 # le CodecDelay Matroska (+5 ms avec AC-3/E-AC-3 à 48 kHz).
             # bitexact : en-têtes (UID, SegmentUID) déterministes, l'UID de sortie en dérive.
             command += ["-fflags", "+bitexact", *matroska_output_args(ffmpeg, output), str(output)]
+        elif normalized_rewrite_codec(track.orig_codec or track.codec) in BITMAP_REWRITE_SUBTITLE_CODECS:
+            output = root / f"sync_{index}.mks"
+            source = Path(mapped.source_path)
+            if restored is not None:
+                restored[output] = restored_ms
+            result.append((mapped, output, PhysicalNativeStep(
+                source, int(mapped.stream_index), calibration, output,
+                source.suffix.lower() not in _NATIVE_BITMAP_SUFFIXES), calibration))
+            continue
         else:
             codec = track.codec.casefold()
             if codec in {"ass", "ssa"}:
@@ -338,6 +362,35 @@ def _subtitle_has_events(path: Path) -> bool:
     if path.suffix.lower() == ".ass":
         return bool(re.search(r"^Dialogue:", text, re.MULTILINE | re.IGNORECASE))
     return "-->" in text
+
+
+def _prepare_bitmap(step: PhysicalNativeStep, mapped, ffmpeg, ffprobe, root: Path,
+                    cancel_cb: Callable[[], bool] | None,
+                    empty_subtitle_artifact: Callable[[Any], Path] | None) -> Path:
+    """Sous-titre image recalé (:mod:`core.subtitles.bitmap_artifact`) ; plus aucune image : piste vide (assemblage
+    natif) ou refus ; refus du recalage : ``RemuxError``."""
+    from core.subtitles.bitmap_artifact import write_retimed_bitmap
+    from core.subtitles.cues import SubtitleSyncError
+    from core.runner import TaskCancelledError
+    from core.workflows.common.sync_rewrite import CallbackEvent
+
+    def check() -> None:
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelledError()
+
+    try:
+        artifact = write_retimed_bitmap(step.source, step.stream_index, step.calibration, step.output,
+                                        ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),
+                                        cancel_event=CallbackEvent(cancel_cb), work_dir=root, check=check)
+    except SubtitleSyncError as exc:
+        check()
+        raise RemuxError(f"Synchronisation physique du sous-titre image #{step.stream_index} impossible : {exc}") from exc
+    if artifact is not None:
+        return step.output
+    if empty_subtitle_artifact is None:
+        raise EmptySubtitleRewrite(f"Synchronisation physique : le recalage retire toutes les images du sous-titre "
+                                   f"#{step.stream_index}.")
+    return empty_subtitle_artifact(mapped)
 
 
 def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffprobe",
@@ -439,12 +492,19 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
                     f"Synchronisation physique (réécriture exacte) : piste #{mapped.stream_index} "
                     f"({track.track_type} {track.codec}){cadence_info} — décalage {shift:+.1f} ms"
                 )
-        run(command, "physical-sync")
+        if isinstance(command, PhysicalNativeStep):
+            output = _prepare_bitmap(command, mapped, ffmpeg, ffprobe, root, cancel_cb, empty_subtitle_artifact)
+            if output == command.output:  # départ de l'artefact rendu au muxage FFmpeg (comme l'audio)
+                payload = probe_timestamp_payload(output, ffprobe, cancel_cb=cancel_cb)
+                fmt = payload.get("format")
+                timestamp_offsets[output] = timestamp_seconds(fmt.get("start_time")) if isinstance(fmt, dict) else 0.0
+        else:
+            run(command, "physical-sync")
         if mapped.track.track_type == "audio":
             payload = probe_timestamp_payload(output, ffprobe, cancel_cb=cancel_cb)
             fmt = payload.get("format")
             timestamp_offsets[output] = timestamp_seconds(fmt.get("start_time")) if isinstance(fmt, dict) else 0.0
-        if mapped.track.track_type == "subtitle":
+        if mapped.track.track_type == "subtitle" and not isinstance(command, PhysicalNativeStep):
             # Reste de l'origine que FFmpeg retire d'une extraction sans -copyts : chronologie de la piste préparée
             # inchangée.
             base, origin = subtitle_origins.get((Path(mapped.source_path), int(mapped.stream_index)), (0.0, 0.0))

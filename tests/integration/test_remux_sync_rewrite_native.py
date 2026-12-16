@@ -599,9 +599,9 @@ def test_physical_sync_keeps_a_pgs_delay_on_a_matroska_starting_late(tmp_path: P
     assert _shown(output, (0, end - 1, end)) == [True, True, False]
 
 
-def test_physical_sync_with_ffmpeg_still_refuses_a_shifted_pgs(tmp_path: Path) -> None:
-    """Muxage FFmpeg : une image PGS qui chevauche zéro y serait perdue (D2) ; la synchro physique d'un PGS reste
-    refusée explicitement, au lieu d'une sortie sans sous-titre."""
+def test_physical_sync_with_ffmpeg_keeps_a_shifted_pgs_display_that_overlaps_zero(tmp_path: Path) -> None:
+    """Muxage FFmpeg : l'image PGS qui chevauche zéro, perdue par un décalage conteneur (D2), est recalée en natif
+    (lot B8) et garde sa partie visible."""
     from tests._bluray_ts import erase, subtitle
 
     sup = tmp_path / "in.sup"
@@ -611,11 +611,13 @@ def test_physical_sync_with_ffmpeg_still_refuses_a_shifted_pgs(tmp_path: Path) -
             "-c:v", "ffv1", "-c:s", "copy", str(source))
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="pgs")
     tracks = [replace(track, time_shift_ms=-800) if track.track_type == "subtitle" else track for track in tracks]
-    errors = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").validate(RemuxConfig(
-        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=tmp_path / "out.mkv",
+    output = tmp_path / "out.mkv"
+    state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
         track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
-        mux_backend="ffmpeg", sync_mode="physical", work_dir=tmp_path / "work"))
-    assert any("bitmap" in error for error in errors), errors
+        mux_backend="ffmpeg", sync_mode="physical", work_dir=tmp_path / "work")), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    assert _shown(output, (100, 300, 500)) == [True, True, False]
 
 
 @pytest.mark.parametrize("sync_mode", ["container", "physical"])

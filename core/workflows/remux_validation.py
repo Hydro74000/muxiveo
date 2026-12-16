@@ -99,8 +99,8 @@ def track_order_errors(config: RemuxConfig, *, track_order_parts: TrackOrderPart
             target_codec = normalized_rewrite_codec(selected_track.codec)
             variant_target = (not physical_audio and selected_track.track_type == "audio"
                               and target_codec != codec and target_codec not in REWRITE_AUDIO_CODECS)
-            # Sous-titre image : recalé par la réécriture conteneur (lot B8) ; préparation physique : pas encore.
-            bitmap_ok = config.sync_mode == "container" and codec in BITMAP_REWRITE_SUBTITLE_CODECS
+            # Sous-titre image : recalé par la réécriture conteneur ou la préparation physique (images recalées).
+            bitmap_ok = codec in BITMAP_REWRITE_SUBTITLE_CODECS
             unsupported = (
                 selected_track.track_type == "subtitle" and codec not in REWRITE_SUBTITLE_CODECS and not bitmap_ok
             ) or (

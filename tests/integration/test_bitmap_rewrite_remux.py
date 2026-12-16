@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -47,13 +46,14 @@ def _source(tmp_path: Path, codec: str, first_s: float) -> Path:
     return source
 
 
-def _remux(tmp_path: Path, source: Path, backend: str) -> Path:
+def _remux(tmp_path: Path, source: Path, backend: str, sync_mode: str = "container",
+           calibration: SyncCalibration = SILENCE) -> Path:
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
-    output = tmp_path / f"out_{backend}.mkv"
+    output = tmp_path / f"out_{backend}_{sync_mode}.mkv"
     config = RemuxConfig(sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
                          track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
-                         mux_backend=backend, work_dir=tmp_path / f"work_{backend}",
-                         sync_calibrations={"0": SILENCE.to_dict()})
+                         mux_backend=backend, work_dir=tmp_path / f"work_{backend}_{sync_mode}",
+                         sync_mode=sync_mode, sync_calibrations={"0": calibration.to_dict()})
     workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True)
     state = wait_task(workflow.run(config), timeout=180.0)
     assert state["failed"] is None, state["failed"]
@@ -76,10 +76,12 @@ def _states(path: Path, codec: str) -> list[tuple[int, int | None, str]]:
 @pytest.mark.parametrize("codec", ["pgs", "vobsub"])
 @pytest.mark.parametrize("first_s", [1.0, 300.0])
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
-def test_a_calibrated_bitmap_track_is_rewritten_at_its_projected_instants(tmp_path, codec, first_s, backend) -> None:
+@pytest.mark.parametrize("sync_mode", ["container", "physical"])
+def test_a_calibrated_bitmap_track_is_rewritten_at_its_projected_instants(tmp_path, codec, first_s, backend,
+                                                                          sync_mode) -> None:
     source = _source(tmp_path, codec, first_s)
     ((start, end, key),) = _states(source, codec)
-    output = _remux(tmp_path, source, backend)
+    output = _remux(tmp_path, source, backend, sync_mode)
     states = _states(output, codec)
     if first_s < 2:  # image coupée par le silence : [1 s, 2 s) puis [5 s, 6 s)
         expected = [(1000, 2000), (5000, 3000 + end)]
@@ -111,3 +113,15 @@ def test_a_calibrated_bitmap_track_is_rewritten_by_the_encode_routes(tmp_path, q
     assert len(states) == 2 and {item[2] for item in states} == {key}
     for (got_start, got_end, _key), (want_start, want_end) in zip(states, [(1000, 2000), (5000, 3000 + end)]):
         assert got_end is not None and abs(got_start - want_start) <= 12 and abs(got_end - want_end) <= 12
+
+
+@pytest.mark.parametrize("codec", ["pgs", "vobsub"])
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_a_constant_bitmap_shift_in_physical_mode_is_placed_by_every_backend(tmp_path, codec, backend) -> None:
+    """Décalage constant en mode physique : assemblage natif d'un PGS (décalage d'assemblage), sinon images
+    recalées (FFmpeg, qui perdait l'image chevauchant zéro, et VobSub) ; mêmes instants partout."""
+    source = _source(tmp_path, codec, 1.0)
+    ((start, end, key),) = _states(source, codec)
+    output = _remux(tmp_path, source, backend, "physical", SyncCalibration.linear(2_500))
+    ((got_start, got_end, got_key),) = _states(output, codec)
+    assert got_key == key and abs(got_start - start - 2500) <= 1 and abs(got_end - end - 2500) <= 12

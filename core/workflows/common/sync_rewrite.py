@@ -138,7 +138,7 @@ class EmptySubtitleRewrite(RemuxError):
     """La transformation a supprimé tous les événements de la piste."""
 
 
-class _CallbackEvent(threading.Event):
+class CallbackEvent(threading.Event):
     """Événement d'annulation levé aussi par un rappel (``cancel_cb`` du service), pour les lecteurs à événement."""
 
     def __init__(self, callback: Callable[[], bool] | None) -> None:
@@ -1316,7 +1316,7 @@ class SyncRewriteService:
         from core.subtitles.bitmap_artifact import write_retimed_bitmap
         from core.subtitles.cues import SubtitleSyncError
 
-        cancel_event = _CallbackEvent(cancel_cb)
+        cancel_event = CallbackEvent(cancel_cb)
 
         def check() -> None:
             if cancel_cb is not None and cancel_cb():
@@ -1715,6 +1715,7 @@ __all__ = [
     "planned_rewrite_codec",
     "REWRITE_AUDIO_CODECS",
     "BITMAP_REWRITE_SUBTITLE_CODECS",
+    "CallbackEvent",
     "REWRITE_BITMAP",
     "REWRITE_SUBTITLE_CODECS",
     "SYNC_REWRITE_MODE_AUTO",

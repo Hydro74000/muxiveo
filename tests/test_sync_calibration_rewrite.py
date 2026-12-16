@@ -253,7 +253,7 @@ def test_bitmap_rewrite_refusals_and_empty_tracks_are_reported(tmp_path, monkeyp
         service.maybe_materialize(**request)
 
 
-def test_validation_accepts_a_calibrated_bitmap_only_where_it_is_rewritten(tmp_path):
+def test_validation_accepts_a_calibrated_bitmap_in_both_sync_modes(tmp_path):
     from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
     from core.workflows.remux_validation import track_order_errors
 
@@ -263,5 +263,9 @@ def test_validation_accepts_a_calibrated_bitmap_only_where_it_is_rewritten(tmp_p
         config = RemuxConfig([SourceInput(tmp_path / "in.mkv", 0, [pgs])], tmp_path / "out.mkv",
                              [(0, 0, pgs.entry_id)], sync_mode=mode, sync_calibrations={"0": _CUT.to_dict()})
         errors[mode] = track_order_errors(config, track_order_parts=lambda item: (item[0], item[1], item[2]))
-    assert not any("incompatible" in error for error in errors["container"])
-    assert any("incompatible" in error for error in errors["physical"])
+    assert not any("incompatible" in error for error in errors["container"] + errors["physical"])
+    dvb = TrackEntry(0, "subtitle", "dvb_subtitle", "", "fra", "")
+    config = RemuxConfig([SourceInput(tmp_path / "in.mkv", 0, [dvb])], tmp_path / "out.mkv", [(0, 0, dvb.entry_id)],
+                         sync_calibrations={"0": _CUT.to_dict()})
+    assert any("incompatible" in error
+               for error in track_order_errors(config, track_order_parts=lambda item: (item[0], item[1], item[2])))
