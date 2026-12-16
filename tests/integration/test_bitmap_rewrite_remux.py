@@ -89,3 +89,25 @@ def test_a_calibrated_bitmap_track_is_rewritten_at_its_projected_instants(tmp_pa
     for (got_start, got_end, _key), (want_start, want_end) in zip(states, expected):  # une unité SPU au plus (VobSub)
         assert got_end is not None and abs(got_start - want_start) <= 12 and abs(got_end - want_end) <= 12
     assert {item[2] for item in states} == {key}
+
+
+@pytest.mark.parametrize("codec", ["pgs", "vobsub"])
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_a_calibrated_bitmap_track_is_rewritten_by_the_encode_routes(tmp_path, qt_app, codec, backend) -> None:
+    from core.workflows.common.track_types import TrackOffset
+    from core.workflows.encode import EncodeConfig, EncodeWorkflow, VideoEncodeSettings
+
+    source = _source(tmp_path, codec, 1.0)
+    ((_start, end, key),) = _states(source, codec)
+    config = EncodeConfig(
+        source=source, output=tmp_path / f"encode_{backend}.mkv", work_dir=tmp_path / f"encode_work_{backend}",
+        video=VideoEncodeSettings(codec="copy"), audio_tracks=[], copy_subtitles=False,
+        subtitle_tracks=[(source, 1)], keep_chapters=False, mux_backend=backend,
+        track_time_offsets=[TrackOffset("subtitle", source, 1, calibration=SILENCE.to_dict())])
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=True, generate_nfo=False)
+    state = wait_task(workflow.run(config), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    states = _states(config.output, codec)
+    assert len(states) == 2 and {item[2] for item in states} == {key}
+    for (got_start, got_end, _key), (want_start, want_end) in zip(states, [(1000, 2000), (5000, 3000 + end)]):
+        assert got_end is not None and abs(got_start - want_start) <= 12 and abs(got_end - want_end) <= 12
