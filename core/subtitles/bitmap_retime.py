@@ -664,6 +664,8 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
             continue
         packets: list[RetimedSpuPacket] = []
         while _ticks(end_ns - first) > MAX_SPU_TICKS:  # scindé : chaque fragment remplacé par le suivant
+            if check is not None:
+                check()
             following_ns = first + _tick_ns(MAX_SPU_TICKS - 1) // grid_ns * grid_ns
             packets.append(RetimedSpuPacket(first, following_ns - first, state, None))
             first = following_ns
@@ -675,10 +677,14 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
             ticks = _ticks(end_ns - first)
             packets.append(RetimedSpuPacket(first, _tick_ns(ticks), state, ticks))
         written[rank] = packets
-    verified: dict[int, object] = {}
+    reference: tuple[VobSubScreenState | None, object] = (None, None)  # répétitions de l'état courant seul
     for packets in written:
         for packet in packets:
-            _check_fields(packet, verified)  # champs lus autrement une fois régénérés : refus avant toute écriture
+            if check is not None:
+                check()
+            if packet.state is not reference[0]:  # morceaux d'un état consécutifs : répétitions lues une fois
+                reference = (packet.state, field_runs(packet.state.payload, packet.state.area, packet.state.offsets))
+            _check_fields(packet, reference[1])  # champs lus autrement une fois régénérés : refus avant toute écriture
     return VobSubRetime(tuple(packet for packets in written for packet in packets), regenerated, removed, omitted,
                         warnings_tuple(warnings))
 
@@ -739,14 +745,12 @@ def _body_end(state: VobSubScreenState, stop_ticks: int | None, time_ns: int) ->
     raise VobSubRetimeError(f"VobSub : paquet placé à {time_ns / 1e9:.3f} s trop grand une fois régénéré.")
 
 
-def _check_fields(packet: RetimedSpuPacket, verified: dict[int, object]) -> None:
-    """Paquet régénéré de taille admise, champs lus comme ceux de la source (une adresse dans l'en-tête ou une
-    lecture qui déborde de la partie recopiée verrait d'autres octets) ; sinon refus."""
+def _check_fields(packet: RetimedSpuPacket, source_runs: object) -> None:
+    """Paquet régénéré de taille admise, champs lus comme ceux de la source (``source_runs``) : une adresse dans
+    l'en-tête ou une lecture qui déborde de la partie recopiée verrait d'autres octets ; sinon refus."""
     state = packet.state
     _body_end(state, packet.stop_ticks, packet.time_ns)
-    if id(state) not in verified:  # états tenus par la piste : identité stable
-        verified[id(state)] = field_runs(state.payload, state.area, state.offsets)
-    if field_runs(packet.payload(), state.area, state.offsets) != verified[id(state)]:
+    if field_runs(packet.payload(), state.area, state.offsets) != source_runs:
         raise VobSubRetimeError(f"VobSub : image placée à {packet.time_ns / 1e9:.3f} s dont les champs lisent "
                                 "l'en-tête ou les commandes du paquet, impossible à recaler sans perte.")
 

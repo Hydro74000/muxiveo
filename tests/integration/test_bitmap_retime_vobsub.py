@@ -78,3 +78,26 @@ def test_registers_of_a_previous_packet_render_like_the_source(tmp_path) -> None
 def test_a_packet_without_stop_ended_by_its_block_duration_renders_like_the_source(tmp_path) -> None:
     calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(1_500, 3_000)))
     _check(tmp_path, [(1000, 1200, shown(None))], calibration, pairs=((1.2, 1.2), (2.0, 5.0)), blanks=(2.5, 6.0))
+
+
+def test_a_packet_without_stop_nor_duration_is_written_as_the_dvd_model_shows_it(tmp_path) -> None:
+    """``dvdsubdec`` n'affiche pas un paquet sans arrêt ni durée ; le modèle DVD (B3) l'affiche jusqu'au paquet
+    suivant : la sortie, arrêtée ou remplacée explicitement, se rend comme ce paquet muni d'un arrêt."""
+    blocks = [(1000, None, shown(None)), (3000, None, shown(180, x=300))]
+    source, reference, output = tmp_path / "source.mks", tmp_path / "reference.mks", tmp_path / "output.mks"
+    _mkv(source, blocks)
+    _mkv(reference, [(1000, None, shown(170)), (3000, None, shown(180, x=300))])
+    track = track_from_blocks([(time_ms * 1_000_000, None, payload) for time_ms, _duration, payload in blocks], PRIVATE)
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(2_000, 3_000)))
+    result = retime_vobsub(track, calibration)
+    _mkv(output, [(packet.time_ns // 1_000_000,
+                   None if packet.duration_ns is None else round(packet.duration_ns / 1_000_000), packet.payload())
+                  for packet in result.packets])
+    assert np.array_equal(_frame(source, 1.5, "black"), _frame(source, 0.0, "black"))  # constat dvdsubdec
+    for before, after in ((1.5, 1.5), (1.5, 5.5), (4.0, 7.0)):
+        for background in ("black", "0x406080"):
+            expected = _frame(reference, before, background)
+            assert (expected != expected[0, 0]).any(), before
+            assert np.array_equal(_frame(output, after, background), expected), (before, after, background)
+    for background in ("black", "0x406080"):
+        assert np.array_equal(_frame(output, 3.5, background), _frame(source, 0.0, background))

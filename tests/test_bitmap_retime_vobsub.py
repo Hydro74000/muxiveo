@@ -239,3 +239,25 @@ def test_a_field_reading_the_packet_header_is_refused() -> None:
 def test_a_grid_too_coarse_for_the_split_is_rejected() -> None:
     with pytest.raises(ValueError, match="grille"):
         retime_vobsub(track((1.0, shown(180))), CADENCE, grid_ns=800 * S)
+
+
+def test_cancellation_is_checked_while_a_long_piece_is_split(monkeypatch) -> None:
+    from core.subtitles import bitmap_retime
+
+    built: list[int] = []
+    original = bitmap_retime.RetimedSpuPacket
+    monkeypatch.setattr(bitmap_retime, "RetimedSpuPacket", lambda *args: built.append(1) or original(*args))
+
+    class Cancelled(Exception):
+        pass
+
+    calls: list[int] = []
+
+    def cancel() -> None:  # 1 : l'état ; 2 : son morceau ; 3 : première scission
+        calls.append(1)
+        if len(calls) == 4:
+            raise Cancelled
+
+    with pytest.raises(Cancelled):
+        retime_vobsub(track((0.0, shown(None), 100_000.0)), SyncCalibration.linear(0), check=cancel)
+    assert len(built) == 1  # arrêté pendant la scission, pas après les 135 fragments
