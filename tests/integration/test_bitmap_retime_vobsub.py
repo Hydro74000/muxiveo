@@ -1,6 +1,6 @@
 """Recalage VobSub rendu par FFmpeg (``dvdsubdec`` + ``overlay``) : sortie à l'instant recalé = source à l'instant
-d'origine, écrans vides égaux au fond seul. Paquets à une seule image : ``dvdsubdec`` garde les registres de la
-première image pour tout le paquet et ignore CHG_COLCON (modèle DVD suivi par B3, oracle du lot)."""
+d'origine, écrans vides égaux au fond seul. Paquets à une seule image : ``dvdsubdec`` garde l'image décodée lors d'un
+changement de couleur sans nouvelles adresses et ignore CHG_COLCON (modèle DVD suivi par B3, oracle du lot)."""
 from __future__ import annotations
 
 import shutil
@@ -52,7 +52,7 @@ def _check(tmp_path: Path, blocks, calibration: SyncCalibration, pairs, blanks) 
 
 
 def test_a_cut_and_a_silence_render_like_the_source(tmp_path) -> None:
-    blocks = [(1000, None, shown(180)), (5000, None, shown(180, x=300))]  # sans arrêt, dvdsubdec n'affiche rien
+    blocks = [(1000, None, shown(180)), (5000, None, shown(180, x=300))]
     calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(1_500, -1_000), SyncSegment(6_000, 4_000)))
     _check(tmp_path, blocks, calibration, pairs=((1.2, 1.2), (2.8, 1.8), (5.5, 4.5), (6.5, 10.5)),
            blanks=(2.3, 5.5, 12.5))
@@ -73,3 +73,8 @@ def test_registers_of_a_previous_packet_render_like_the_source(tmp_path) -> None
     calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(4_000, 2_000)))
     _check(tmp_path, [(1000, None, first), (5000, None, second)], calibration, pairs=((1.5, 1.5), (5.5, 7.5)),
            blanks=(3.5, 9.0))
+
+
+def test_a_packet_without_stop_ended_by_its_block_duration_renders_like_the_source(tmp_path) -> None:
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(1_500, 3_000)))
+    _check(tmp_path, [(1000, 1200, shown(None))], calibration, pairs=((1.2, 1.2), (2.0, 5.0)), blanks=(2.5, 6.0))

@@ -1048,6 +1048,19 @@ def decode_indices(payload: bytes, area: _Quad, offsets: tuple[int, int], nibble
     return out
 
 
+def field_runs(payload: bytes, area: _Quad, offsets: tuple[int, int]) -> tuple[tuple[list[int], list[int]], ...] | None:
+    """Répétitions (valeurs, longueurs) des deux champs, lus comme :func:`decode_indices` sans construire l'image ;
+    ``None`` : illisibles."""
+    width, height = area[2] - area[0] + 1, area[3] - area[1] + 1
+    size = _u16(payload, 0)
+    nibbles = _nibbles(memoryview(payload)[:size])
+    try:
+        return tuple(decode_field(nibbles, size, start, width, lines) if start < size else ([], [])
+                     for start, lines in ((offsets[0], (height + 1) // 2), (offsets[1], height // 2)))
+    except VobSubDecodeError:
+        return None
+
+
 def decode_cost(width: int, height: int, size: int) -> int:
     """Octets réservés pour décoder les index d'une zone ``width`` × ``height`` d'un paquet de ``size`` octets : index
     et champ décodé (2 par pixel), quartets et répétitions du paquet (au plus une par quartet : listes et tableaux, 64

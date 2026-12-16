@@ -17,7 +17,9 @@ from .pgs import (
     MAX_COMPOSITION_OBJECTS, PgsComposition, PgsDisplaySet, PgsObject, PgsScreenState, PgsTrack, compositions,
     entry_rgba, entry_ycbcr, pcs_readable,
 )
-from .vobsub import MAX_SPU_SIZE, SPU_TICK_NS_DEN, SPU_TICK_NS_NUM, ColconBands, VobSubScreenState, VobSubTrack
+from .vobsub import (
+    MAX_SPU_SIZE, SPU_TICK_NS_DEN, SPU_TICK_NS_NUM, ColconBands, VobSubScreenState, VobSubTrack, field_runs,
+)
 
 #: Grille des instants écrits (Matroska à 1 ms) : morceaux qui s'y annulent écartés, effacement confondu omis.
 DEFAULT_GRID_NS = 1_000_000
@@ -617,11 +619,18 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
                   grid_ns: int = DEFAULT_GRID_NS, check: Callable[[], None] | None = None) -> VobSubRetime:
     """Piste VobSub (instants bruts, origine ``origin_ns`` retirée pour l'axe source) → un paquet autonome par
     morceau d'état (registres explicites, octets d'origine recopiés à leur place) ; début arrondi au-dessus sur
-    ``grid_ns``, arrêt au-dessous en unités SPU (jamais au-delà du morceau) ; morceau suivi sans écart d'un autre :
-    remplacé par lui (aucun arrêt, aucun clignotement) ; morceau plus court qu'une unité : omis, signalé."""
+    ``grid_ns``, arrêt au-dessous en unités SPU (jamais au-delà du morceau) ; morceau plus court qu'une unité : omis,
+    signalé ; plus long que :data:`MAX_SPU_TICKS` : scindé ; dernier paquet d'un morceau suivi sans écart d'un autre :
+    remplacé par lui (aucun arrêt, aucun clignotement)."""
+    if not 0 < grid_ns < _tick_ns(MAX_SPU_TICKS - 1):
+        raise ValueError(f"grille de {grid_ns} ns hors des bornes du recalage VobSub")
     warnings: list[str] = BoundedWarnings()
     pieces: list[tuple[VobSubScreenState, int, int | None]] = []
-    regenerated = removed = 0
+    regenerated = removed = omitted = 0
+
+    def ceil(time_ns: int) -> int:
+        return -(-time_ns // grid_ns) * grid_ns
+
     for state in sorted(track.states, key=lambda item: item.start_ns):
         if check is not None:
             check()
@@ -636,51 +645,52 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
                 f"VobSub : image incomplète à {to_source_axis(state.start_ns, origin_ns) / 1000:.3f} s, impossible à "
                 "recaler sans perte.")
         regenerated += 1
-        pieces.extend((state, start, end) for start, end in found)
-
-    def ceil(time_ns: int) -> int:
-        return -(-time_ns // grid_ns) * grid_ns
-
-    def floor(time_ns: int) -> int:
-        return time_ns // grid_ns * grid_ns
-
-    # À rebours : un morceau est remplacé par le suivant seulement si celui-ci commence à sa fin et est écrit.
+        for start_ns, end_ns in found:
+            if end_ns is not None and _ticks(end_ns - ceil(start_ns)) < 1:
+                omitted += 1
+                warnings.append(f"VobSub : morceau de l'image de {to_source_axis(state.start_ns, origin_ns) / 1000:.3f}"
+                                f" s placé à {start_ns / 1e9:.3f} s, plus court qu'une unité SPU après arrondi, omis.")
+            else:
+                pieces.append((state, start_ns, end_ns))
+    # À rebours : le dernier paquet d'un morceau est remplacé par le suivant si celui-ci commence à sa fin.
     written: list[list[RetimedSpuPacket]] = [[] for _ in pieces]
-    omitted = 0
     for rank in range(len(pieces) - 1, -1, -1):
+        if check is not None:
+            check()
         state, start_ns, end_ns = pieces[rank]
         first = ceil(start_ns)
         if end_ns is None:
             written[rank] = [RetimedSpuPacket(first, None, state, None)]
             continue
-        following = (written[rank + 1] if rank + 1 < len(pieces)
-                     and abs(pieces[rank + 1][1] - end_ns) <= _TOLERANCE_NS else [])
-        if following and following[0].time_ns > first:
-            written[rank] = [RetimedSpuPacket(first, following[0].time_ns - first, state, None)]
-            continue
-        if _ticks(end_ns - first) < 1:
-            omitted += 1
-            warnings.append(f"VobSub : morceau de l'image de {to_source_axis(state.start_ns, origin_ns) / 1000:.3f} s "
-                            f"placé à {start_ns / 1e9:.3f} s, plus court qu'une unité SPU après arrondi, omis.")
-            continue
         packets: list[RetimedSpuPacket] = []
-        while _ticks(end_ns - first) > MAX_SPU_TICKS:  # scindé : chaque paquet remplacé par le suivant
-            following_ns = floor(first + _tick_ns(MAX_SPU_TICKS - 1))
+        while _ticks(end_ns - first) > MAX_SPU_TICKS:  # scindé : chaque fragment remplacé par le suivant
+            following_ns = first + _tick_ns(MAX_SPU_TICKS - 1) // grid_ns * grid_ns
             packets.append(RetimedSpuPacket(first, following_ns - first, state, None))
             first = following_ns
-        ticks = _ticks(end_ns - first)
-        packets.append(RetimedSpuPacket(first, _tick_ns(ticks), state, ticks))
+        following = (written[rank + 1] if rank + 1 < len(pieces)
+                     and abs(pieces[rank + 1][1] - end_ns) <= _TOLERANCE_NS else [])
+        if following:
+            packets.append(RetimedSpuPacket(first, following[0].time_ns - first, state, None))
+        else:
+            ticks = _ticks(end_ns - first)
+            packets.append(RetimedSpuPacket(first, _tick_ns(ticks), state, ticks))
         written[rank] = packets
+    verified: dict[int, object] = {}
     for packets in written:
         for packet in packets:
-            _body_end(packet.state, packet.stop_ticks, packet.time_ns)  # trop grand : refus avant toute écriture
+            _check_fields(packet, verified)  # champs lus autrement une fois régénérés : refus avant toute écriture
     return VobSubRetime(tuple(packet for packets in written for packet in packets), regenerated, removed, omitted,
                         warnings_tuple(warnings))
 
 
 def _ticks(duration_ns: int) -> int:
-    """Unités SPU entières contenues dans ``duration_ns`` (arrondi au-dessous)."""
-    return duration_ns * SPU_TICK_NS_DEN // SPU_TICK_NS_NUM
+    """Plus grand nombre d'unités SPU dont la durée (arrondie au ns comme à la lecture) tient dans ``duration_ns``."""
+    ticks = max(0, duration_ns * SPU_TICK_NS_DEN // SPU_TICK_NS_NUM)
+    while _tick_ns(ticks + 1) <= duration_ns:
+        ticks += 1
+    while ticks and _tick_ns(ticks) > duration_ns:
+        ticks -= 1
+    return ticks
 
 
 def _tick_ns(ticks: int) -> int:
@@ -727,6 +737,18 @@ def _body_end(state: VobSubScreenState, stop_ticks: int | None, time_ns: int) ->
     if max(state.offsets) < pixels and pixels + control <= MAX_SPU_SIZE:
         return pixels
     raise VobSubRetimeError(f"VobSub : paquet placé à {time_ns / 1e9:.3f} s trop grand une fois régénéré.")
+
+
+def _check_fields(packet: RetimedSpuPacket, verified: dict[int, object]) -> None:
+    """Paquet régénéré de taille admise, champs lus comme ceux de la source (une adresse dans l'en-tête ou une
+    lecture qui déborde de la partie recopiée verrait d'autres octets) ; sinon refus."""
+    state = packet.state
+    _body_end(state, packet.stop_ticks, packet.time_ns)
+    if id(state) not in verified:  # états tenus par la piste : identité stable
+        verified[id(state)] = field_runs(state.payload, state.area, state.offsets)
+    if field_runs(packet.payload(), state.area, state.offsets) != verified[id(state)]:
+        raise VobSubRetimeError(f"VobSub : image placée à {packet.time_ns / 1e9:.3f} s dont les champs lisent "
+                                "l'en-tête ou les commandes du paquet, impossible à recaler sans perte.")
 
 
 def _spu_payload(state: VobSubScreenState, stop_ticks: int | None) -> bytes:

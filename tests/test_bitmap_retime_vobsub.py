@@ -164,3 +164,78 @@ def test_identical_contiguous_packets_stay_one_image() -> None:
     assert len(source.states) == 1
     again = reread(retime_vobsub(source, CADENCE))
     assert [(state.start_ns, state.key) for state in again.states] == [(at(1.25), source.states[0].key)]
+
+
+# ── Relecture n° 1 ──────────────────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("stop", [3, 93, 180])
+def test_durations_on_the_spu_grid_keep_every_unit(stop) -> None:
+    source = track((1.0, shown(stop)))
+    result = retime_vobsub(source, SyncCalibration.linear(0))
+    assert [packet.stop_ticks for packet in result.packets] == [stop]
+    assert spans(reread(result)) == spans(source)
+
+
+def test_a_short_piece_between_two_kept_ones_is_omitted_and_its_neighbour_stopped() -> None:
+    steps = [(0, STA + COLORS + OPAQUE), (90, quad(3, (0, 3, 2, 1))), (91, quad(3, (0, 2, 3, 1))), (180, STP)]
+    source = track((1.0, spu(steps)))
+    assert len(source.states) == 3
+    result = retime_vobsub(source, SyncCalibration.linear(0.4))  # 1 unité décalée de 0,4 ms : 10,8 ms
+    assert result.omitted_pieces == 1
+    first, last = result.packets
+    assert first.stop_ticks is not None and first.time_ns + ticks_ns(first.stop_ticks) <= S + ticks_ns(90) + 400_000
+    assert last.time_ns >= S + ticks_ns(91) + 400_000
+
+
+def test_a_long_piece_followed_without_gap_is_split_then_replaced() -> None:
+    source = track((0.0, shown(None)), (800.0, shown(180, x=300)))
+    result = retime_vobsub(source, SyncCalibration.linear(0))
+    long = [packet for packet in result.packets if packet.state is source.states[0]]
+    assert len(long) == 2 and all(packet.stop_ticks is None for packet in long)
+    assert long[1].time_ns + long[1].duration_ns == at(800)
+    assert [(start, key) for start, _end, key in spans(reread(result))] == [
+        (0, source.states[0].key), (at(800), source.states[1].key)]
+
+
+def test_registers_inherited_from_a_packet_removed_by_a_cut_are_written_in_the_packet() -> None:
+    first = shown(180)
+    second = spu([(0, STA), (90, STP)], x=300)  # couleurs et contrastes du premier paquet
+    source = track((1.0, first), (5.0, second))
+    result = retime_vobsub(source, segments((0, 0), (500, -3_500)))  # source [0,5 s ; 4 s) coupée
+    (packet,) = result.packets
+    alone = track_from_blocks([(packet.time_ns, packet.duration_ns, packet.payload())], PRIVATE)
+    assert [state.key for state in alone.states] == [source.states[1].key]
+    same_image(source.states[1], alone.states[0])
+
+
+def _with_tail(payload: bytes, size: int, *, top: int | None = None) -> bytes:
+    """Paquet porté à ``size`` octets par des octets inertes après ses commandes ; ``top`` : adresse du champ haut."""
+    grown = size.to_bytes(2, "big") + payload[2:] + bytes(size - len(payload))
+    if top is not None:  # SET_DSPXA après l'en-tête de séquence (4) et SET_DAREA (7) : cf. ``head``
+        position = int.from_bytes(payload[2:4], "big") + 4 + 7
+        assert grown[position] == 6
+        grown = grown[:position + 1] + top.to_bytes(2, "big") + grown[position + 3:]
+    return grown
+
+
+def test_a_packet_too_large_with_its_new_commands_keeps_only_its_pixel_data() -> None:
+    payload = _with_tail(shown(180), 65_530)
+    source = track((1.0, payload))
+    result = retime_vobsub(source, CADENCE)
+    (packet,) = result.packets
+    assert len(packet.payload()) < 1_000
+    same_image(source.states[0], reread(result).states[0])
+
+
+def test_a_field_reading_the_packet_header_is_refused() -> None:
+    rows = [[1], [1]]
+    payload = spu([(0, STA + COLORS + OPAQUE), (90, STP)], rows)
+    payload = _with_tail(payload, 0x50, top=1)  # octet faible de la taille lu comme RLE : 0x5 → un pixel de 1
+    source = track((1.0, payload))
+    assert source.states and source.states[0].complete
+    with pytest.raises(VobSubRetimeError, match="en-tête"):
+        retime_vobsub(source, CADENCE)
+
+
+def test_a_grid_too_coarse_for_the_split_is_rejected() -> None:
+    with pytest.raises(ValueError, match="grille"):
+        retime_vobsub(track((1.0, shown(180))), CADENCE, grid_ns=800 * S)
