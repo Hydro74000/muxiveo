@@ -312,9 +312,9 @@ class _Epoch:
     objects: dict[int, PgsObject | None] = field(default_factory=dict)  # None : objet invalide
     #: Jeu qui a rendu invalide chaque objet ``None`` (provenance de son absence).
     invalidated: dict[int, int] = field(default_factory=dict)
-    #: Table RGBA × 256 (chaque entrée convertie à sa définition), jeu qui a défini chaque entrée (−1 : non définie)
-    #: et entrées (Y, Cr, Cb, alpha) telles que définies.
-    palettes: dict[int, tuple[bytes, tuple[int, ...], bytes]] = field(default_factory=dict)
+    #: Table RGBA × 256 (chaque entrée convertie à sa définition), jeu qui a défini chaque entrée (−1 : non définie),
+    #: entrées (Y, Cr, Cb, alpha) telles que définies et matrice de chacune (1 : BT.709).
+    palettes: dict[int, tuple[bytes, tuple[int, ...], bytes, bytes]] = field(default_factory=dict)
     windows: dict[int, tuple[tuple[int, int, int, int], int]] = field(default_factory=dict)
     fragments: dict[int, _Fragment] = field(default_factory=dict)
     composition: tuple[_Composition, ...] = ()
@@ -471,6 +471,7 @@ def _palette(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> Non
     table = bytearray(previous[0] if previous is not None else bytes(1024))
     sources = list(previous[1]) if previous is not None else [-1] * 256
     raw = bytearray(previous[2] if previous is not None else UNDEFINED_ENTRY * 256)
+    matrices = bytearray(previous[3] if previous is not None else bytes(256))
     bt709 = not 0 < epoch.plane[1] <= 576  # hauteur du jeu (pgssubdec : inconnue = BT.709)
     for offset in range(2, len(data), 5):  # entrée répétée : la dernière (pgssubdec), convertie à sa définition
         entry = data[offset]
@@ -478,7 +479,8 @@ def _palette(epoch: _Epoch, data: bytes, index: int, warnings: list[str]) -> Non
                                                     data[offset + 4], bt709)
         sources[entry] = index
         raw[4 * entry:4 * entry + 4] = data[offset + 1:offset + 5]
-    epoch.palettes[data[0]] = (bytes(table), tuple(sources), bytes(raw))
+        matrices[entry] = bt709
+    epoch.palettes[data[0]] = (bytes(table), tuple(sources), bytes(raw), bytes(matrices))
 
 
 def _invalid(epoch: _Epoch, object_id: int, index: int, warnings: list[str], message: str) -> None:
@@ -1110,6 +1112,8 @@ class PgsComposition:
     palette: bytes | None
     #: Entrées (Y, Cr, Cb, alpha) × 256 telles que définies, non définies à :data:`UNDEFINED_ENTRY`.
     palette_ycbcr: bytes | None
+    #: Matrice de conversion de chaque entrée à sa définition (1 : BT.709), couleur des transparentes comprise.
+    palette_bt709: bytes | None
     complete: bool
 
 
@@ -1138,7 +1142,8 @@ def compositions(display_sets: Iterable[PgsDisplaySet], *,
             objects.append(found)
         yield display_set, PgsComposition(epoch.plane, tuple(placements), tuple(objects),
                                           entry[0] if entry is not None else None,
-                                          entry[2] if entry is not None else None, complete)
+                                          entry[2] if entry is not None else None,
+                                          entry[3] if entry is not None else None, complete)
 
 
 class ScreenState(Protocol):

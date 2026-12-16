@@ -92,3 +92,21 @@ def test_a_composition_hidden_by_its_crop_and_merged_presentations_render_like_t
     cadence = CadenceMismatch(CadenceType.CUSTOM, 24.0, 30.0, 0.8)
     _check(tmp_path, sets, SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=cadence),
            pairs=((1.28, 1.6), (2.56, 3.2), (3.6, 4.5)), blanks=(2.1, 5.1))
+
+
+def test_a_composition_hidden_by_its_crop_across_a_silence_renders_like_the_source(tmp_path) -> None:
+    edge = [[1, 0, 0, 0], [0, 0, 0, 0]]
+    hidden = [pcs([(0, 0, False, 300, 300, (1, 0, 3, 2))], plane=PLANE), wds([(0, 300, 300, 3, 2)]),
+              pds([(0, 16, 128, 128, 0), (1, *WHITE)]), *ods(0, edge), end()]
+    sets = ((1.0, hidden), (4.0, clear(plane=PLANE)))
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(2_000, 5_000)))
+    _check(tmp_path, sets, calibration, pairs=((1.5, 1.5), (3.0, 8.0)), blanks=(4.5, 9.5))
+
+
+def test_a_transparent_coloured_entry_next_to_an_opaque_one_renders_like_the_source(tmp_path) -> None:
+    defined = [pcs([], plane=(1920, 1080)), wds([(0, 100, 400, 4, 2)]), pds([(1, *WHITE), (2, 81, 90, 240, 0)]),
+               *ods(0, [[1, 2, 2, 1], [2, 1, 1, 2]]), end()]
+    shown = [pcs([(0, 0, False, 100, 400)], plane=PLANE, state=0), end()]
+    sets = ((1.0, defined), (2.0, shown), (4.0, clear(plane=PLANE)))
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(3_000, 5_000)))
+    _check(tmp_path, sets, calibration, pairs=((2.5, 2.5), (3.5, 8.5)), blanks=(4.0, 9.5))

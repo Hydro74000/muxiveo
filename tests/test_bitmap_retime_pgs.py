@@ -11,7 +11,11 @@ from core.subtitles.bitmap_retime import PgsRetimeError, retime_pgs
 from core.subtitles.pgs import entry_rgba, entry_ycbcr, rendered, track_from_blocks, track_from_segments
 from core.workflows.cadence import CadenceMismatch, CadenceType
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
-from tests.test_subtitles_pgs import GLYPH, PLANE as PLANE_HD, WHITE, YELLOW, S, clear, end, ods, pcs, pds, show, stamped, wds
+from core.bluray_p7 import pgs as p7
+from core.subtitles.budget import DecodeBudget
+from tests.test_subtitles_pgs import (
+    GLYPH, PLANE as PLANE_HD, WHITE, YELLOW, S, clear, end, ods, ods_raw, pcs, pds, seg, show, stamped, wds,
+)
 
 
 def at(seconds: float) -> int:
@@ -409,3 +413,75 @@ def test_merged_presentations_are_regenerated_one_by_one() -> None:
     assert [(item.time_ns, len(item.composition.placements)) for item in regenerated] == [(at(1.25), 1),
                                                                                           (at(2.5), 2)]
     assert spans(reread(result)) == [(at(1.25), at(3.75), source.states[0].key)]
+
+
+# ── Relecture n° 3 : chargement pendant une image, compositions hors état, complétude, couleur des transparentes ──
+@pytest.mark.parametrize("object_id", [1, 0])
+def test_resources_loaded_while_an_image_is_shown_stay_with_its_group(object_id) -> None:
+    loader = [pcs([], state=0x80), wds([(0, 300, 900, 4, 2)]), pds([(1, *YELLOW)]), *ods(object_id, GLYPH[::-1])]
+    uses = [pcs([(object_id, 0, False, 300, 900)], state=0), end()]
+    source = track((1.0, show()), (2.0, loader), (4.0, uses), (5.0, clear()))
+    first, second = (state.key for state in source.states)
+    result = retime_pgs(source, segments((0, 0), (3_000, 5_000)))
+    again = reread(result)
+    assert spans(again) == [(at(1), at(3), first), (at(8), at(9), first), (at(9), at(10), second)]
+    assert all(state.complete for state in again.states)
+
+
+HIDDEN = [pcs([(0, 0, False, 300, 900, (1, 0, 3, 2))]), wds([(0, 300, 900, 3, 2)]),
+          pds([(0, 16, 128, 128, 0), (1, *WHITE)]), *ods(0, [[1, 0, 0, 0], [0, 0, 0, 0]]), end()]
+
+
+def test_a_composition_without_state_is_copied_only_when_the_copy_reproduces_its_interval() -> None:
+    source = track((1.0, HIDDEN), (4.0, clear()))
+    assert source.states == ()
+    assert all(item.copied for item in retime_pgs(source, SyncCalibration.linear(500)).display_sets)
+    result = retime_pgs(source, segments((0, 0), (2_000, 5_000)))
+    assert emitted(result) == [(at(1), at(1), "état"), (at(2), None, "effacement"), (at(7), at(2), "état"),
+                               (at(9), None, "effacement")]
+    cut = retime_pgs(track((1.0, HIDDEN), (3.0, clear())), segments((0, 0), (3_000, -1_000)))
+    assert emitted(cut) == [(at(1), None, "copie"), (at(3), None, "effacement")]
+
+
+def test_unreadable_objects_truncated_compositions_and_refused_budgets_are_refused_like_b2() -> None:
+    broken = [pcs([(0, 0, False, 100, 900)]), wds([(0, 100, 900, 4, 1)]), pds([(1, *WHITE)]),
+              *ods_raw(0, 4, 1, bytes([0, 0x85, 1, 0, 0])), end()]  # cinq pixels sur une ligne de quatre
+    first_cut = seg(p7.PCS, pcs([(0, 0, False, 100, 900)], state=0)[3:-4])  # premier placement tronqué
+    sources = [track((1.0, broken), (3.0, clear())),
+               track((1.0, show()), (2.0, [first_cut, end()]), (3.0, clear())),
+               track_from_segments(stamped((1.0, show()), (3.0, clear())), budget=DecodeBudget(0))]
+    for source in sources:
+        assert not source.states[-1].complete
+        with pytest.raises(PgsRetimeError, match=r"\d\.000 s"):
+            retime_pgs(source, CADENCE)
+
+
+def test_transparent_defined_entries_keep_their_colour_under_the_regenerated_matrix() -> None:
+    small = (720, 480)
+    defined = [pcs([], plane=PLANE_HD), wds([(0, 100, 400, 4, 2)]), pds([(1, *WHITE), (2, 81, 90, 240, 0)]),
+               *ods(0, [[1, 2, 2, 1], [2, 1, 1, 2]]), end()]
+    shown = [pcs([(0, 0, False, 100, 400)], plane=small, state=0), end()]
+    result = retime_pgs(track((1.0, defined), (9.0, shown), (12.0, clear(plane=small))), SILENCE_AT_10)
+    regenerated = next(item for item in result.display_sets if item.composition is not None)
+    palette = next(segment for segment in regenerated.segments() if segment[0] == 0x14)
+    entry = palette[5 + 2 * 5 + 1:5 + 2 * 5 + 5]
+    assert entry[3] == 0 and entry_rgba(entry[0], entry[1], entry[2], 255, False) == entry_rgba(81, 90, 240, 255, True)
+    assert not result.warnings
+
+
+def test_no_replay_when_everything_is_copied_and_cancellation_is_checked(monkeypatch) -> None:
+    from core.subtitles import bitmap_retime
+
+    source = track((1.0, show()), (3.0, clear()), (5.0, show(x=300)), (7.0, clear()))
+    monkeypatch.setattr(bitmap_retime, "compositions", lambda *args, **kwargs: pytest.fail("rejeu inutile"))
+    assert all(item.copied for item in retime_pgs(source, SyncCalibration.linear(500)).display_sets)
+    monkeypatch.undo()
+
+    class Cancelled(Exception):
+        pass
+
+    def cancel() -> None:
+        raise Cancelled
+
+    with pytest.raises(Cancelled):
+        retime_pgs(source, CADENCE, check=cancel)
