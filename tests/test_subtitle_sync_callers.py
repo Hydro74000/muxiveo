@@ -205,9 +205,9 @@ def probed(monkeypatch):
 
 def test_omitted_selectors_choose_eligible_subtitles_of_the_target_language(probed, tmp_path):
     probed["ref.mkv"] = _streams((0, "video", "hevc", "und"), (1, "audio", "eac3", "eng"),
-                                 (2, "subtitle", "hdmv_pgs_subtitle", "fre"), (3, "subtitle", "subrip", "eng"),
+                                 (2, "subtitle", "dvb_subtitle", "fre"), (3, "subtitle", "subrip", "eng"),
                                  (4, "subtitle", "subrip", "fre"))
-    probed["tgt.mkv"] = _streams((0, "audio", "ac3", "fre"), (1, "subtitle", "hdmv_pgs_subtitle", "fre"),
+    probed["tgt.mkv"] = _streams((0, "audio", "ac3", "fre"), (1, "subtitle", "dvb_subtitle", "fre"),
                                  (2, "subtitle", "ass", "fre"))
     ref, tgt = tmp_path / "ref.mkv", tmp_path / "tgt.mkv"
     # PGS placé avant le texte de même langue : jamais choisi d'office.
@@ -232,11 +232,11 @@ def test_language_specifier_target_resolved_by_the_probe(probed, monkeypatch, tm
 
 
 def test_reference_without_text_subtitles_falls_back_to_audio_and_target_without_is_refused(probed, tmp_path):
-    probed["ref.mkv"] = _streams((0, "audio", "truehd", "eng"), (1, "subtitle", "hdmv_pgs_subtitle", "eng"))
+    probed["ref.mkv"] = _streams((0, "audio", "truehd", "eng"), (1, "subtitle", "dvb_subtitle", "eng"))
     probed["tgt.mkv"] = _streams((0, "subtitle", "subrip", "eng"))
     assert default_sync_streams("ffprobe", tmp_path / "ref.mkv", tmp_path / "tgt.mkv", None, None) == (
         "0:0", "0:0", "audio")
-    with pytest.raises(SubtitleSyncError, match="Aucune piste de sous-titres texte"):
+    with pytest.raises(SubtitleSyncError, match=r"Aucune piste de sous-titres \(texte, PGS, VobSub\)"):
         default_sync_streams("ffprobe", tmp_path / "tgt.mkv", tmp_path / "ref.mkv", None, None)
 
 
@@ -292,11 +292,11 @@ def test_service_explicit_bitmap_target_is_a_validation_error(probed, tmp_path):
 
     for name in ("ref.mkv", "tgt.mkv"):
         (tmp_path / name).touch()
-        probed[name] = _streams((0, "subtitle", "subrip", "eng"), (1, "subtitle", "hdmv_pgs_subtitle", "eng"))
+        probed[name] = _streams((0, "subtitle", "subrip", "eng"), (1, "subtitle", "dvb_subtitle", "eng"))
     with pytest.raises(ApiError) as caught:
         _call({"ref": str(tmp_path / "ref.mkv"), "target": str(tmp_path / "tgt.mkv"), "type": "subtitle",
                "stream_ref": "0:0", "stream_target": "0:1"}, ports={"video_fps": lambda _path: None})
-    assert caught.value.code is ErrorCode.VALIDATION and "bitmap" in str(caught.value)
+    assert caught.value.code is ErrorCode.VALIDATION and "image non pris en charge" in str(caught.value)
 
 
 def _cli(argv: list[str], capsys, fmt: str = "text"):
@@ -351,7 +351,7 @@ def test_pair_kind_prefers_audio_then_eligible_subtitles():
 
     audio = _entry(0, "audio", "eac3", "eng", "a")
     srt = _entry(1, "subtitle", "subrip", "eng", "a")
-    pgs = _entry(2, "subtitle", "hdmv_pgs_subtitle", "eng", "a")
+    pgs = _entry(2, "subtitle", "dvb_subtitle", "eng", "a")
     assert _pair_kind([audio, srt], [audio, srt]) == "audio"
     assert _pair_kind([audio, srt], [pgs, srt]) == "subtitle"
     assert _pair_kind([audio, pgs], [srt]) is None  # référence audio : mesure acoustique (règle de pick_track)
@@ -377,11 +377,11 @@ def _resolve_all(tmp_path, master: list[TrackEntry], donor: list[TrackEntry]) ->
 
 
 def test_auto_sync_all_measures_audio_pairs_first_and_subtitle_only_donors_on_subtitles(tmp_path):
-    master = [_entry(0, "audio", "eac3", "eng", "m"), _entry(1, "subtitle", "hdmv_pgs_subtitle", "fre", "m"),
+    master = [_entry(0, "audio", "eac3", "eng", "m"), _entry(1, "subtitle", "dvb_subtitle", "fre", "m"),
               _entry(2, "subtitle", "subrip", "fre", "m")]
     donor = [_entry(0, "audio", "ac3", "fre", "d"), _entry(1, "subtitle", "subrip", "fre", "d")]
     assert [(r.mkv_tid, t.mkv_tid) for r, t, _k in _resolve_all(tmp_path, master, donor)] == [(0, 0)]
-    subtitles_only = [_entry(0, "subtitle", "hdmv_pgs_subtitle", "fre", "d"), _entry(1, "subtitle", "ass", "fre", "d")]
+    subtitles_only = [_entry(0, "subtitle", "dvb_subtitle", "fre", "d"), _entry(1, "subtitle", "ass", "fre", "d")]
     ((reference, target, _kind),) = _resolve_all(tmp_path, master, subtitles_only)
     assert (reference.mkv_tid, target.mkv_tid) == (2, 1)  # SRT de la référence, jamais son PGS ni son audio
 
@@ -401,8 +401,8 @@ def test_hybrid_matrix_measures_text_subtitles_before_bitmaps(tmp_path, monkeypa
 
     excluded: list = []
     master = [TrackEntry(0, "video", "HEVC", "", "", "", file_id="src0"),
-              _entry(1, "subtitle", "hdmv_pgs_subtitle", "fre", "src0"), _entry(2, "subtitle", "subrip", "fre", "src0")]
-    donor = [_entry(0, "subtitle", "hdmv_pgs_subtitle", "fre", "src1"), _entry(1, "subtitle", "subrip", "fre", "src1")]
+              _entry(1, "subtitle", "dvb_subtitle", "fre", "src0"), _entry(2, "subtitle", "subrip", "fre", "src0")]
+    donor = [_entry(0, "subtitle", "dvb_subtitle", "fre", "src1"), _entry(1, "subtitle", "subrip", "fre", "src1")]
     monkeypatch.setattr("tests.test_hybrid_sync_unavailable.measured", lambda _result, **_k: spy)
     _prepare(tmp_path, monkeypatch, master, [donor])
     assert seen == [(2, 1, True)]
@@ -431,10 +431,10 @@ def mirror(qt_app, tmp_path):
         entries[1].orig_codec = "subrip"
         subs = [_subtitle(index=2)]
         if name == "B":
-            pgs = _track(3, "subtitle", codec="PGS", file_id=name)
-            pgs.orig_codec = "hdmv_pgs_subtitle"
+            pgs = _track(3, "subtitle", codec="DVB", file_id=name)
+            pgs.orig_codec = "dvb_subtitle"
             entries.append(pgs)
-            subs.append(_subtitle(index=3, codec="hdmv_pgs_subtitle"))
+            subs.append(_subtitle(index=3, codec="dvb_subtitle"))
         info = _file_info(path=path, audios=[_audio(index=1)], subs=subs)
         panel._source_files.append(SourceFile(id=name, path=path, color=_COLOR_A, info=info, tracks=entries))
         panel._source_names[name] = f"{name}.mkv"

@@ -349,7 +349,8 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
             elif codec in {"subrip", "srt", "webvtt", "mov_text", "text"}:
                 suffix, encoder = ".srt", "srt"
             else:
-                raise RemuxError("Recalage miroir bitmap PGS/VobSub non pris en charge ; fournir des sous-titres texte ou choisir --sync-subtitles none.")
+                raise RemuxError(f"Recalage miroir du sous-titre « {track.codec} » non pris en charge (texte, PGS et "
+                                 "VobSub seuls) ; choisir --sync-subtitles none.")
             output = root / f"sync_{index}{suffix}"
             command = base + ["-c:s", encoder, str(output)]
         if restored is not None:

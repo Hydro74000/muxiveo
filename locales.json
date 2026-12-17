@@ -12938,5 +12938,49 @@
   "Rétablir les couples ignorés": {
     "fra": "Rétablir les couples ignorés",
     "eng": "Restore ignored pairs"
+  },
+  "sous-titre image non pris en charge par la synchro automatique (PGS et VobSub seuls)": {
+    "fra": "sous-titre image non pris en charge par la synchro automatique (PGS et VobSub seuls)",
+    "eng": "image subtitle not supported by automatic sync (PGS and VobSub only)"
+  },
+  "Sous-titre image non pris en charge par la synchro automatique (PGS et VobSub seuls).": {
+    "fra": "Sous-titre image non pris en charge par la synchro automatique (PGS et VobSub seuls).",
+    "eng": "Image subtitle not supported by automatic sync (PGS and VobSub only)."
+  },
+  "Comparer deux pistes de sous-titres (texte, PGS, VobSub) réplique par réplique : mesure libre (calibration, couples, jonctions à relire) ou couples sous une calibration donnée (Synchro Studio) ; JSON.": {
+    "fra": "Comparer deux pistes de sous-titres (texte, PGS, VobSub) réplique par réplique : mesure libre (calibration, couples, jonctions à relire) ou couples sous une calibration donnée (Synchro Studio) ; JSON.",
+    "eng": "Compare two subtitle tracks (text, PGS, VobSub) cue by cue: free measurement (calibration, pairs, junctions to review) or pairs under a given calibration (Sync Studio); JSON."
+  },
+  "Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier PGS / VobSub.": {
+    "fra": "Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier PGS / VobSub.",
+    "eng": "Stream: FFmpeg specifier (“0:s:1”); omitted: first text subtitle, otherwise first PGS / VobSub."
+  },
+  "Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : premier sous-titre d'un .sup / .idx, 0:a:0 d'un média avec audio, sinon premier sous-titre ; type subtitle : sous-titre de la langue de la cible (de sa nature d'abord : texte ou image), puis premier sous-titre, sinon premier audio.": {
+    "fra": "Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : premier sous-titre d'un .sup / .idx, 0:a:0 d'un média avec audio, sinon premier sous-titre ; type subtitle : sous-titre de la langue de la cible (de sa nature d'abord : texte ou image), puis premier sous-titre, sinon premier audio.",
+    "eng": "Reference stream (FFmpeg specifier); omitted: 0:a:0 (audio type); auto type: first subtitle of a .sup / .idx, 0:a:0 of a media with audio, otherwise first subtitle; subtitle type: subtitle in the target's language (same kind first: text or image), then first subtitle, otherwise first audio."
+  },
+  "Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : comme --stream-ref ; type subtitle : premier sous-titre texte, sinon premier PGS / VobSub.": {
+    "fra": "Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : comme --stream-ref ; type subtitle : premier sous-titre texte, sinon premier PGS / VobSub.",
+    "eng": "Stream to align (FFmpeg specifier); omitted: 0:a:0 (audio type); auto type: as --stream-ref; subtitle type: first text subtitle, otherwise first PGS / VobSub."
+  },
+  "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null) ; JSON.": {
+    "fra": "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null) ; JSON.",
+    "eng": "Cues of a subtitle track (source axis, ms): text, lines, position, forced; PGS / VobSub: screen states (key, lines, image box, null text); JSON."
+  },
+  "Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre de la langue de la cible (de sa nature d'abord : texte ou image), sinon le premier.": {
+    "fra": "Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre de la langue de la cible (de sa nature d'abord : texte ou image), sinon le premier.",
+    "eng": "Reference subtitle (FFmpeg specifier); omitted: subtitle in the target's language (same kind first: text or image), otherwise the first."
+  },
+  "Sous-titre à caler (spécificateur FFmpeg) ; omis : premier sous-titre texte, sinon premier PGS / VobSub.": {
+    "fra": "Sous-titre à caler (spécificateur FFmpeg) ; omis : premier sous-titre texte, sinon premier PGS / VobSub.",
+    "eng": "Subtitle to align (FFmpeg specifier); omitted: first text subtitle, otherwise first PGS / VobSub."
+  },
+  "Répliques d'une piste de sous-titres (texte, PGS, VobSub ; JSON).": {
+    "fra": "Répliques d'une piste de sous-titres (texte, PGS, VobSub ; JSON).",
+    "eng": "Cues of a subtitle track (text, PGS, VobSub; JSON)."
+  },
+  "Comparer deux pistes de sous-titres (mesure libre ou sous une calibration).": {
+    "fra": "Comparer deux pistes de sous-titres (mesure libre ou sous une calibration).",
+    "eng": "Compare two subtitle tracks (free measurement or under a calibration)."
   }
 }

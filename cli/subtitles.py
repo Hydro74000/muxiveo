@@ -1,5 +1,5 @@
 """Commandes ``subtitle-cues`` et ``sync-subtitle-compare`` (opérations ``subtitle.cues`` et
-``sync.subtitle_compare``) : répliques d'une piste de sous-titres texte, comparaison de deux pistes."""
+``sync.subtitle_compare``) : répliques d'une piste de sous-titres (texte, PGS, VobSub), comparaison de deux pistes."""
 
 from __future__ import annotations
 
@@ -25,23 +25,25 @@ def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
 
 
 def add_subtitle_parsers(sub: Any) -> None:
-    cues = sub.add_parser("subtitle-cues", help="Répliques d'une piste de sous-titres texte (JSON).")
+    cues = sub.add_parser("subtitle-cues", help="Répliques d'une piste de sous-titres (texte, PGS, VobSub ; JSON).")
     cues.add_argument("-i", "--input", required=True, metavar="FICHIER",
                       help="Fichier de sous-titres (SRT, WebVTT, ASS) ou média qui en contient.")
     cues.add_argument("--stream", default=None,
-                      help="Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte.")
+                      help="Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier "
+                           "PGS / VobSub.")
     _add_runtime_options(cues)
     cues.set_defaults(func=cmd_subtitle_cues)
 
     compare = sub.add_parser("sync-subtitle-compare",
-                             help="Comparer deux pistes de sous-titres texte (mesure libre ou sous une calibration).")
+                             help="Comparer deux pistes de sous-titres (mesure libre ou sous une calibration).")
     compare.add_argument("--ref", required=True, help="Fichier de référence.")
     compare.add_argument("--target", required=True, help="Fichier à caler.")
     compare.add_argument("--stream-ref", default=None,
-                         help="Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre texte de la langue "
-                              "de la cible, sinon le premier.")
+                         help="Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre de la langue de la "
+                              "cible (de sa nature d'abord : texte ou image), sinon le premier.")
     compare.add_argument("--stream-target", default=None,
-                         help="Sous-titre à caler (spécificateur FFmpeg) ; omis : premier sous-titre texte.")
+                         help="Sous-titre à caler (spécificateur FFmpeg) ; omis : premier sous-titre texte, sinon "
+                              "premier PGS / VobSub.")
     compare.add_argument("--calibration", metavar="FICHIER",
                          help="Position de la cible (calibration JSON) : couples cherchés sous elle, sans mesure.")
     compare.add_argument("--reference-calibration", metavar="FICHIER",

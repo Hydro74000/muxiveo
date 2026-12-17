@@ -417,20 +417,21 @@ l'annulation de sa synchro.
 piste garde sa calibration (écrite même constante, 0 ms comprise, ou égale à celle
 de sa source) et ne suit jamais la synchro de sa source, à l'export comme au
 réimport : `user` = mesure, studio ou saisie ; `protected` = position conservée
-automatiquement (sous-titre image qu'une mesure à coupures ou cadence ne peut pas
-recaler). Absent (anciens jobs) : règle ci-dessus.
+automatiquement (sous-titre image hors PGS / VobSub qu'une mesure à coupures ou
+cadence ne peut pas recaler). Absent (anciens jobs) : règle ci-dessus.
 
 Une synchro mesurée sur un **sous-titre** (`--auto-sync`, `sources[i].sync` avec
 `type: "subtitle"` ou source sans audio, Hybrid) ne déplace que les sous-titres de
-la source : sous-titres texte recalés (synchro propre `user`, quel que soit
-`sync_subtitles`) ; sous-titre image décalé dans le conteneur si la mesure est
-constante, sinon laissé à sa position (`protected`, avertissement) ; l'audio de la
+la source : sous-titres texte, PGS et VobSub recalés (synchro propre `user`, quel
+que soit `sync_subtitles`) ; autre sous-titre image décalé dans le conteneur si la
+mesure est constante, sinon laissé à sa position (`protected`, avertissement) ; l'audio de la
 source ne bouge pas. Une synchro `user` existante est conservée (aussi sur la piste
 désignée par `sources[i].sync.track` ; un bloc `tracks[i].sync` sans calibration fournie
 n'y lance aucune mesure) ; seule la cible du Synchro Studio la remplace.
-Choix automatiques des pistes mesurées : sous-titres texte seulement ; un
-sous-titre image choisi explicitement pour une mesure est refusé (« sous-titre
-bitmap non pris en charge par la synchro automatique »).
+Choix automatiques des pistes mesurées : sous-titres texte d'abord, puis PGS /
+VobSub ; un autre sous-titre image choisi explicitement pour une mesure est refusé
+(« sous-titre image non pris en charge par la synchro automatique (PGS et VobSub
+seuls) »).
 
 ### `track_order`
 

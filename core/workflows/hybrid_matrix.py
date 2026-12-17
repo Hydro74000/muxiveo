@@ -1179,7 +1179,7 @@ def _sync_unavailable_reason(ref_audio: Any, ref_sub: Any, sync_audio: Any, targ
                              bitmap_only: bool = False) -> str | None:
     """Motif structurel d'une synchro automatique impossible, ``None`` si une paire de référence existe : audio
     master ↔ audio donneur, sinon sous-titre ou audio master ↔ sous-titre donneur. ``bitmap_only`` : le donneur
-    n'apporte que des sous-titres image (non mesurables en phase A)."""
+    n'apporte que des sous-titres non mesurables (image hors PGS / VobSub)."""
     if sync_audio is not None and ref_audio is not None:
         return None
     if target_sub is not None and (ref_sub is not None or ref_audio is not None):
@@ -1310,7 +1310,7 @@ def prepare_matrix_episode(
     ref_audio = next((t for t in master_source.tracks if t.track_type == "audio" and t.enabled), None)
     if ref_audio is None:
         ref_audio = next((t for t in master_source.tracks if t.track_type == "audio"), None)
-    # Choix automatiques : sous-titres éligibles à la mesure seulement (jamais un sous-titre image).
+    # Choix automatiques : sous-titres éligibles à la mesure seulement (texte, puis PGS / VobSub).
     ref_sub = first_eligible_subtitle(master_source.tracks, enabled_first=False)
 
     # 2. Sources 1..N : Donneurs (Audio VF, Sous-titres)
@@ -1369,7 +1369,7 @@ def prepare_matrix_episode(
             if t.track_type == "audio" and reference_language and _language_key(t.language) == reference_language
         ), None) or target_audio
         target_sub = first_eligible_subtitle([t for t in donor_source.tracks if t.enabled])
-        # Sous-titres image seuls (aucun audio ni sous-titre texte de sortie) : à placer quand même, jamais ignorés.
+        # Sous-titres non mesurables seuls (aucun audio ni sous-titre éligible de sortie) : à placer quand même.
         bitmap_only = target_audio is None and target_sub is None and any(
             t.track_type == "subtitle" and t.enabled for t in donor_source.tracks)
 

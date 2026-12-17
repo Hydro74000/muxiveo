@@ -16,7 +16,7 @@ from core.subtitles.cues import SubtitleCue
 from core.subtitles.match import CueId, CuePair, SubtitleComparison, known_pairs
 from core.workflows.cadence import parse_framerate_fraction
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations
-from core.workflows.sync_ownership import subtitle_sync_eligible
+from core.workflows.sync_ownership import subtitle_kind
 from ui.widgets.subtitle_compare_view import SubtitleCompareView
 from ui.widgets.subtitle_pairs_view import (
     PairRow, SubtitlePairsPanel, SubtitleTextPanel, build_rows, summarize,
@@ -36,9 +36,14 @@ ELSEWHERE_TOLERANCE_MS = 1.0
 OutputPositions = tuple[SyncCalibration, "SyncCalibration | None"]
 
 
+def _text_subtitle(entry: object) -> bool:
+    return (getattr(entry, "track_type", "") == "subtitle"
+            and subtitle_kind(getattr(entry, "orig_codec", "") or getattr(entry, "codec", "")) == "text")
+
+
 def subtitle_mode(target: object, reference: object | None) -> bool:
     """Vue des répliques : cible texte, référence texte ou absente ; sinon forme d'onde."""
-    return subtitle_sync_eligible(target) and (reference is None or subtitle_sync_eligible(reference))
+    return _text_subtitle(target) and (reference is None or _text_subtitle(reference))
 
 
 def frame_duration_ms(frame_rate: object) -> float | None:

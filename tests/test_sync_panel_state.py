@@ -42,9 +42,9 @@ def panel_env(qt_app, tmp_path):
         entries[1].orig_codec = "subrip"
         subs = [_subtitle(index=2)]
         if name == "B":
-            entries.append(_track(3, "subtitle", codec="PGS", file_id=name))
-            entries[2].orig_codec = "hdmv_pgs_subtitle"
-            subs.append(_subtitle(index=3, codec="hdmv_pgs_subtitle"))
+            entries.append(_track(3, "subtitle", codec="DVB", file_id=name))
+            entries[2].orig_codec = "dvb_subtitle"
+            subs.append(_subtitle(index=3, codec="dvb_subtitle"))
         info = _file_info(path=path, audios=[_audio(index=1)], subs=subs)
         panel._source_files.append(SourceFile(id=name, path=path, color=_COLOR_A, info=info, tracks=entries))
         panel._source_names[name] = f"{name}.mkv"

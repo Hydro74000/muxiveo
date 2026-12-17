@@ -1,5 +1,6 @@
-"""Opérations sur les répliques de sous-titres texte : lecture (``subtitle.cues``) et comparaison de deux pistes
-(``sync.subtitle_compare`` : mesure libre, ou couples sous des calibrations données), données du Synchro Studio.
+"""Opérations sur les répliques de sous-titres (texte, PGS, VobSub) : lecture (``subtitle.cues``) et comparaison de
+deux pistes (``sync.subtitle_compare`` : mesure libre, ou couples sous des calibrations données), données du Synchro
+Studio.
 
 Temps en millisecondes sur l'axe source de chaque piste (celui de sa lecture par FFmpeg sans ``-copyts``) ;
 répliques désignées par leur rang dans la piste (``id``), commun aux deux opérations.
@@ -27,11 +28,12 @@ _ERRORS = (ErrorCode.INVALID_REQUEST, ErrorCode.VALIDATION, ErrorCode.TOOL_MISSI
 # ── subtitle.cues ───────────────────────────────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class SubtitleCuesRequest(Model):
-    """Répliques d'une piste de sous-titres texte."""
+    """Répliques d'une piste de sous-titres (texte, ou états d'écran d'une piste PGS / VobSub)."""
 
-    input: Path = field(description="Fichier de sous-titres (SRT, WebVTT, ASS) ou média qui en contient.")
+    input: Path = field(description="Fichier de sous-titres (SRT, WebVTT, ASS, .sup, .idx) ou média qui en contient.")
     stream: str | None = field(
-        default=None, description="Flux (spécificateur FFmpeg, « 0:s:1 », « 0:5 ») ; omis : premier sous-titre texte.")
+        default=None, description="Flux (spécificateur FFmpeg, « 0:s:1 », « 0:5 ») ; omis : premier sous-titre texte, "
+                                  "sinon premier PGS / VobSub.")
 
 
 @dataclass(frozen=True)
@@ -40,12 +42,21 @@ class SubtitleCueItem(Model):
 
     id: int = field(description="Rang de la réplique dans la piste (identifiant des couples).", minimum=0)
     start_ms: float = field(description="Début (ms).")
-    end_ms: float = field(description="Fin (ms).")
-    text: str = field(description="Lignes visibles séparées par « \\n » (balises retirées).")
-    lines: tuple[str, ...] = field(description="Lignes visibles.")
+    end_ms: float = field(description="Fin (ms ; état d'écran resté ouvert : fin d'observation finie).")
+    text: str | None = field(description="Lignes visibles séparées par « \\n » (balises retirées) ; null : image sans "
+                                         "texte reconnu (PGS, VobSub).")
+    lines: tuple[str, ...] = field(description="Lignes visibles (image : aucune).")
     position: Literal["bottom", "top", "free"] = field(description="Position à l'écran.")
-    italic: bool = field(description="Toutes les lignes visibles en italique.")
+    italic: bool = field(description="Toutes les lignes visibles en italique (image : faux).")
     forced: bool = field(description="Réplique marquée forcée dans le flux (sous-titres texte : toujours faux).")
+    image_id: str | None = field(default=None, omit_none=True,
+                                 description="Image (PGS, VobSub) : clé de l'image affichée (même image ⇒ même clé).")
+    line_count: int | None = field(default=None, omit_none=True, minimum=0,
+                                   description="Image : nombre de lignes encrées (absent si l'image n'est pas lue).")
+    box: tuple[int, ...] | None = field(
+        default=None, omit_none=True,
+        description="Image : boîte encrée (x, y, largeur, hauteur) en pixels du plan (absente si l'image n'est pas "
+                    "lue).")
 
 
 @dataclass(frozen=True)
@@ -53,10 +64,13 @@ class SubtitleCuesResult(Model):
     stream: str = field(description="Flux lu (spécificateur FFmpeg).")
     codec: str = field(description="Codec FFmpeg de la piste (subrip, ass, webvtt…).")
     language: str = field(description="Langue de la piste (ISO 639-2, « und » inconnue).")
-    reader: Literal["file", "matroska-cues", "matroska", "ffmpeg"] = field(
-        description="Lecteur : fichier autonome, Matroska par les Cues ou séquentiel, repli FFmpeg.")
-    cues: tuple[SubtitleCueItem, ...] = field(description="Répliques, dans l'ordre de la piste.")
+    reader: Literal["file", "matroska-cues", "matroska", "ffmpeg", "sup"] = field(
+        description="Lecteur : fichier autonome, Matroska par les Cues ou séquentiel, repli FFmpeg ; image : .sup, "
+                    "Matroska natif ou producteur FFmpeg.")
+    cues: tuple[SubtitleCueItem, ...] = field(description="Répliques (image : états d'écran), dans l'ordre de la piste.")
     warnings: tuple[str, ...] = ()
+    plane: tuple[int, ...] | None = field(default=None, omit_none=True,
+                                          description="Image : plan (largeur, hauteur) des états d'écran.")
 
 
 def _rank(cue_id: tuple[str, int] | None, fallback: int) -> int:
@@ -82,10 +96,10 @@ def _subtitle_errors(exc: Exception, ctx: ExecutionContext) -> Exception:
     inutilisable : ``invalid_request`` ; FFmpeg ou FFprobe introuvable au lancement : ``tool_missing`` ; le reste
     tel quel."""
     from core.subtitles.cues import IMAGE_SUBTITLES_UNSUPPORTED, MissingStreamError
-    from core.workflows.subtitle_sync_scan import NoEligibleStreamError, StreamSelectionError
-    from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
-
     from core.subtitles.match import CalibrationUnusableError
+    from core.subtitles.store import StoreRefused
+    from core.workflows.subtitle_sync_scan import NoEligibleStreamError, StreamSelectionError
+    from core.workflows.sync_ownership import NOT_ELIGIBLE_SENTENCE
 
     if isinstance(exc, CalibrationUnusableError):
         field_name = "calibration" if exc.side == "target" else "reference_calibration"
@@ -94,18 +108,34 @@ def _subtitle_errors(exc: Exception, ctx: ExecutionContext) -> Exception:
         tool = next((name for name in ("ffmpeg", "ffprobe") if exc.filename == ctx.tool(name)), None)
         return ApiError(ErrorCode.TOOL_MISSING, f"Outil introuvable : {tool} ({exc.filename}).") if tool else exc
     if str(exc) == IMAGE_SUBTITLES_UNSUPPORTED:
-        return ApiError(ErrorCode.VALIDATION, f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.")
-    if isinstance(exc, (MissingStreamError, StreamSelectionError, NoEligibleStreamError)):
+        return ApiError(ErrorCode.VALIDATION, NOT_ELIGIBLE_SENTENCE)
+    if isinstance(exc, (MissingStreamError, StreamSelectionError, NoEligibleStreamError, StoreRefused)):
         return _validation(exc)
     return exc
 
 
+def _image_item(cue: Any, index: int, signatures: Any, plane: tuple[int, int] | None) -> SubtitleCueItem:
+    """État d'écran d'une piste image : texte null, clé, lignes et boîte de son empreinte."""
+    signature = signatures.get(cue.image) if cue.image else None
+    box = None
+    if signature is not None and plane is not None:
+        box = (round(signature.box[0] * plane[0]), round(signature.box[1] * plane[1]), *signature.pixels)
+    return SubtitleCueItem(id=_rank(cue.cue_id, index), start_ms=round(float(cue.start_ms), 3),
+                           end_ms=round(float(cue.end_ms), 3), text=None, lines=(),
+                           position=cue.position if cue.position in ("bottom", "top", "free") else "bottom",
+                           italic=False, forced=bool(cue.forced), image_id=cue.image or None,
+                           line_count=len(signature.lines) if signature is not None else None, box=box)
+
+
 @operation("subtitle.cues", request=SubtitleCuesRequest, result=SubtitleCuesResult,
-           summary="Lire les répliques d'une piste de sous-titres texte (axe source, ms).",
+           summary="Lire les répliques d'une piste de sous-titres (texte, ou états d'écran PGS / VobSub ; axe source, "
+                   "ms).",
            long_running=True, progress=True, errors=_ERRORS)
 def subtitle_cues(request: SubtitleCuesRequest, ctx: ExecutionContext) -> SubtitleCuesResult:
-    from core.subtitles.cues import SubtitleSyncError, read_subtitle_cues
-    from core.workflows.subtitle_sync_scan import normalized_selector, subtitle_track_stream, unusable_selector
+    from core.subtitles.cues import ImageTrackError, SubtitleSyncError, read_subtitle_cues
+    from core.workflows.subtitle_sync_scan import (
+        BITMAP_SUBTITLE_CODECS, SubtitleSyncScanner, normalized_selector, subtitle_track_stream, unusable_selector,
+    )
 
     reason = unusable_selector(request.stream)
     if reason is not None:
@@ -113,17 +143,34 @@ def subtitle_cues(request: SubtitleCuesRequest, ctx: ExecutionContext) -> Subtit
     _open_analysis(ctx, request.input)
     ffprobe, cache = ctx.tool("ffprobe"), PreparationCache()
     ctx.events.progress(pct=0.0, stage="lecture")
+    signatures: Any = None
+
+    def read() -> Any:
+        nonlocal signatures
+        try:
+            return read_subtitle_cues(request.input, stream, ffmpeg=ctx.tool("ffmpeg"), ffprobe=ffprobe,
+                                      cancel_event=ctx.cancel.event, cache=cache)
+        except ImageTrackError as exc:
+            if exc.codec and exc.codec not in BITMAP_SUBTITLE_CODECS:
+                raise
+        scanner = SubtitleSyncScanner(ctx.tool("ffmpeg"), ffprobe, cancel_event=ctx.cancel.event)
+        tracks, signatures = scanner.bitmap_tracks([(request.input, stream)], cache)
+        return tracks[0]
+
     try:
         stream = _cancellable_analysis(ctx, lambda: subtitle_track_stream(
             ffprobe, request.input, normalized_selector(request.stream), cancel_event=ctx.cancel.event, cache=cache))
-        track = _cancellable_analysis(ctx, lambda: read_subtitle_cues(
-            request.input, stream, ffmpeg=ctx.tool("ffmpeg"), ffprobe=ffprobe, cancel_event=ctx.cancel.event,
-            cache=cache))
+        track = _cancellable_analysis(ctx, read)
     except (SubtitleSyncError, FileNotFoundError) as exc:
         raise _subtitle_errors(exc, ctx) from exc
     ctx.events.progress(pct=100.0, stage="lecture")
     for warning in track.warnings:
         ctx.events.log("warning", warning)
+    if signatures is not None:
+        plane = tuple(track.canvas) if track.canvas else None
+        cues = tuple(_image_item(cue, index, signatures, plane) for index, cue in enumerate(track.cues))
+        return SubtitleCuesResult(stream=str(stream), codec=track.codec, language=track.language or "und",
+                                  reader=track.reader, cues=cues, warnings=tuple(track.warnings), plane=plane)
     cues = tuple(
         SubtitleCueItem(id=_rank(cue.cue_id, index), start_ms=round(float(cue.start_ms), 3),
                         end_ms=round(float(cue.end_ms), 3), text=cue.text,
@@ -138,16 +185,17 @@ def subtitle_cues(request: SubtitleCuesRequest, ctx: ExecutionContext) -> Subtit
 # ── sync.subtitle_compare ───────────────────────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class SubtitleCompareRequest(Model):
-    """Comparaison de deux pistes de sous-titres texte : mesure libre (sans ``calibration``), ou couples cherchés sous
-    des calibrations données (« Réapparier » du Synchro Studio)."""
+    """Comparaison de deux pistes de sous-titres (texte, PGS, VobSub, mixtes) : mesure libre (sans ``calibration``),
+    ou couples cherchés sous des calibrations données (« Réapparier » du Synchro Studio)."""
 
     ref: Path = field(description="Fichier de référence.")
     target: Path = field(description="Fichier à caler.")
     stream_ref: str | None = field(
-        default=None, description="Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre texte de la "
-                                  "langue de la cible, sinon premier sous-titre texte.")
+        default=None, description="Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre de la langue de "
+                                  "la cible (de sa nature d'abord : texte ou image), sinon premier sous-titre.")
     stream_target: str | None = field(default=None,
-                                      description="Sous-titre à caler ; omis : premier sous-titre texte.")
+                                      description="Sous-titre à caler ; omis : premier sous-titre texte, sinon "
+                                                  "premier PGS / VobSub.")
     calibration: CalibrationInput | None = field(
         default=None, description="Position de la cible (calibration) : couples cherchés sous elle ; omise : mesure "
                                   "libre, relative à la référence.")
@@ -179,8 +227,9 @@ class CuePairItem(Model):
     delta_start_ms: float = field(description="Début de la cible placée moins début de la référence placée.")
     delta_end_ms: float = field(description="Fin de la cible placée moins fin de la référence placée.")
     score: float = field(minimum=0, maximum=1)
-    kind: Literal["text", "layout", "group"] = field(
-        description="text : texte ; layout : indices neutres ; group : groupe 1↔2 ou 2↔1.")
+    kind: Literal["text", "layout", "group", "image"] = field(
+        description="text : texte ; layout : indices neutres (langues différentes, image ↔ texte) ; group : groupe "
+                    "1↔2 ou 2↔1 ; image : empreintes des images.")
 
 
 @dataclass(frozen=True)
@@ -189,9 +238,10 @@ class SubtitleCompareResult(Model):
         description="free : mesure libre ; calibrated : couples sous les calibrations données.")
     stream_ref: str = field(description="Sous-titre de référence lu.")
     stream_target: str = field(description="Sous-titre cible lu.")
-    method: Literal["text", "layout", "correlation"] = field(
-        description="text : texte des répliques ; layout : indices neutres (langues différentes) ; correlation : "
-                    "corrélation historique (repli de la mesure libre, sans couple).")
+    method: Literal["text", "layout", "image", "correlation"] = field(
+        description="text : texte des répliques ; layout : indices neutres (langues différentes, image ↔ texte) ; "
+                    "image : empreintes (image ↔ image) ; correlation : corrélation de l'activité (repli de la mesure "
+                    "libre, sans couple).")
     calibration: dict[str, Any] = field(
         description="Calibration mesurée (free) ou donnée (calibrated), contrat `sync-calibration`.")
     pairs: tuple[CuePairItem, ...] = field(description="Couples, dans l'ordre de la référence.")
@@ -255,7 +305,7 @@ def _cadence_options(request: SubtitleCompareRequest, ctx: ExecutionContext, cac
 def _compare_streams(request: SubtitleCompareRequest, ctx: ExecutionContext, cache: PreparationCache
                      ) -> tuple[str, str]:
     """Flux comparés : sélecteurs normalisés, contrôlés comme ceux de ``sync.scan --type subtitle`` ; les deux doivent
-    être des sous-titres texte éligibles."""
+    être des sous-titres éligibles (texte, PGS, VobSub)."""
     from core.service.ops.sync import known_kind, require_kind, selector_kind
     from core.workflows.subtitle_sync_scan import (
         check_explicit_streams, check_same_selectors, default_sync_streams, normalized_selector, unusable_selector,
@@ -279,15 +329,15 @@ def _compare_streams(request: SubtitleCompareRequest, ctx: ExecutionContext, cac
     require_kind(known_kind(known, "target"), ("subtitle",), chosen_target, request.target)
     ref_kind = known_kind(known, "ref") or ref_kind
     if ref_kind and ref_kind != "subtitle":
-        raise ApiError(ErrorCode.VALIDATION, f"Aucune piste de sous-titres texte de référence dans {request.ref.name}"
+        raise ApiError(ErrorCode.VALIDATION, f"Aucune piste de sous-titres de référence dans {request.ref.name}"
                        if not given[0] else
                        f"Flux « {chosen_ref} » de {request.ref.name} : sous-titre attendu pour cette comparaison.")
     return chosen_ref, chosen_target
 
 
 @operation("sync.subtitle_compare", request=SubtitleCompareRequest, result=SubtitleCompareResult,
-           summary="Comparer deux pistes de sous-titres texte : mesure libre ou couples sous des calibrations "
-                   "données (Synchro Studio).",
+           summary="Comparer deux pistes de sous-titres (texte, PGS, VobSub) : mesure libre ou couples sous des "
+                   "calibrations données (Synchro Studio).",
            long_running=True, progress=True, errors=_ERRORS)
 def sync_subtitle_compare(request: SubtitleCompareRequest, ctx: ExecutionContext) -> SubtitleCompareResult:
     from core.subtitles.cues import SubtitleSyncError
@@ -332,7 +382,7 @@ def sync_subtitle_compare(request: SubtitleCompareRequest, ctx: ExecutionContext
             log("warning", warning)
         return SubtitleCompareResult(
             mode="calibrated", stream_ref=stream_ref, stream_target=stream_target,
-            method="text" if comparison.method == "text" else "layout", calibration=calibration.to_dict(),
+            method=comparison.method, calibration=calibration.to_dict(),
             pairs=_pair_items(comparison.pairs), unmatched_reference=_ranks(comparison.unmatched_reference),
             unmatched_target=_ranks(comparison.unmatched_target),
             removed_reference=_ranks(comparison.removed_reference), removed_target=_ranks(comparison.removed_target),

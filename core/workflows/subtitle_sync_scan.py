@@ -262,22 +262,33 @@ def _established_stream(ffprobe: str, path: Path, selector: str | int, cancel_ev
     return item
 
 
-def _eligible_subtitle(item: dict) -> bool:
-    """Sous-titre texte éligible à la synchro automatique (codec de la réécriture texte)."""
-    from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
+def _subtitle_kind(item: dict) -> str | None:
+    """Nature d'un flux sondé éligible à la synchro automatique (``text``, ``image``), sinon ``None``."""
+    from core.workflows.sync_ownership import subtitle_kind
 
-    return (item.get("codec_type") == "subtitle"
-            and normalized_rewrite_codec(str(item.get("codec_name") or "")) in REWRITE_SUBTITLE_CODECS)
+    if item.get("codec_type") != "subtitle":
+        return None
+    return subtitle_kind(str(item.get("codec_name") or ""))
+
+
+def _eligible_subtitle(item: dict) -> bool:
+    """Sous-titre éligible à la synchro automatique : texte (codec de la réécriture texte), PGS ou VobSub."""
+    return _subtitle_kind(item) is not None
+
+
+def _eligible_in_order(items: list[dict], *, kind: str | None = "text") -> list[dict]:
+    """Sous-titres éligibles, de la nature ``kind`` d'abord (texte avant image par défaut), ordre du fichier sinon."""
+    return sorted((item for item in items if _eligible_subtitle(item)), key=lambda item: _subtitle_kind(item) != kind)
 
 
 def _require_eligible(item: dict, path: Path) -> None:
-    """Sous-titre non éligible (image, codec hors réécriture texte ou inconnu) : refus explicite."""
+    """Sous-titre non éligible (image hors PGS / VobSub, codec hors réécriture ou inconnu) : refus explicite."""
     from core.subtitles.cues import IMAGE_CODECS
-    from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
+    from core.workflows.sync_ownership import NOT_ELIGIBLE_SENTENCE
 
     codec = str(item.get("codec_name") or "").lower()
-    if codec in IMAGE_CODECS:
-        raise StreamSelectionError(f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.")
+    if codec in IMAGE_CODECS and not _eligible_subtitle(item):
+        raise StreamSelectionError(NOT_ELIGIBLE_SENTENCE)
     if not _eligible_subtitle(item):
         raise StreamSelectionError(
             f"Sous-titre « {codec or 'codec inconnu'} » ({Path(path).name}) non pris en charge par la synchro "
@@ -286,14 +297,13 @@ def _require_eligible(item: dict, path: Path) -> None:
 
 def subtitle_track_stream(ffprobe: str, path: Path, selector: str | None, *, cancel_event=None,
                           cache: PreparationCache | None = None) -> str:
-    """Flux de sous-titres texte lu seul (``subtitle.cues``) : sélecteur omis → premier sous-titre éligible ; donné →
-    flux unique établi par la sonde, sous-titre éligible (sinon :class:`StreamSelectionError`). Fichier texte : son
-    flux unique."""
+    """Flux de sous-titres lu seul (``subtitle.cues``) : sélecteur omis → premier sous-titre éligible (texte avant
+    image) ; donné → flux unique établi par la sonde, sous-titre éligible (sinon :class:`StreamSelectionError`).
+    Fichier texte : son flux unique."""
     if selector is None:
-        item = next((item for item in _probed_streams(ffprobe, path, cancel_event, cache) if _eligible_subtitle(item)),
-                    None)
+        item = next(iter(_eligible_in_order(_probed_streams(ffprobe, path, cancel_event, cache))), None)
         if item is None:
-            raise NoEligibleStreamError(f"Aucune piste de sous-titres texte dans {Path(path).name}.")
+            raise NoEligibleStreamError(f"Aucune piste de sous-titres (texte, PGS, VobSub) dans {Path(path).name}.")
         return f"0:{item['index']}"
     item = _established_stream(ffprobe, path, selector, cancel_event, cache)
     if item.get("codec_type") != "subtitle":
@@ -336,8 +346,9 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
                          cache: PreparationCache | None = None) -> tuple[str, str, str]:
     """Flux d'une mesure de sous-titres : ``(référence, cible, nature de la référence)``.
 
-    Cible omise : premier sous-titre **éligible** (texte). Référence omise : premier sous-titre éligible de la langue
-    de la cible, sinon premier éligible, sinon premier audio (mesure acoustique). Référence et cible dans le même
+    Cible omise : premier sous-titre **éligible** (texte avant image). Référence omise : premier sous-titre éligible de
+    la langue de la cible, sinon premier éligible (à langue égale, de la nature de la cible), sinon premier audio
+    (mesure acoustique). Référence et cible dans le même
     fichier : jamais le même flux (:class:`SameStreamError`). Sélecteur donné : conservé tel quel, nature de la
     référence lue dans la sonde (``""`` si elle ne la désigne pas). ``cache`` : sondes partagées avec la mesure (une
     par fichier et sélecteur)."""
@@ -354,18 +365,17 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
         tags = item.get("tags") if item is not None else None
         return (language_key(str(tags.get("language") or "")) or "und") if isinstance(tags, dict) else "und"
 
-    eligible = _eligible_subtitle
-
     same_file = same_media_file(reference, target)
     ref_item = designated(reference, stream_ref) if stream_ref is not None else None
     if stream_target is None:
         excluded = str(ref_item.get("index")) if same_file and ref_item is not None else None
-        target_item = next((item for item in streams(target)
-                            if eligible(item) and str(item.get("index")) != excluded), None)
+        target_item = next((item for item in _eligible_in_order(streams(target))
+                            if str(item.get("index")) != excluded), None)
         if target_item is None:
-            raise NoEligibleStreamError(f"Aucune autre piste de sous-titres texte dans {Path(target).name}."
-                                    if excluded is not None else
-                                    f"Aucune piste de sous-titres texte dans {Path(target).name}.")
+            raise NoEligibleStreamError(
+                f"Aucune autre piste de sous-titres (texte, PGS, VobSub) dans {Path(target).name}."
+                if excluded is not None else
+                f"Aucune piste de sous-titres (texte, PGS, VobSub) dans {Path(target).name}.")
         stream_target = f"0:{target_item['index']}"
     else:
         target_item = designated(target, stream_target)
@@ -378,7 +388,9 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
     target_language = language(target_item)
     excluded = str(target_item.get("index")) if same_file and target_item is not None else None
     items = streams(reference)
-    subtitles = [item for item in items if eligible(item) and str(item.get("index")) != excluded]
+    target_kind = _subtitle_kind(target_item) if target_item is not None else "text"
+    subtitles = [item for item in _eligible_in_order(items, kind=target_kind or "text")
+                 if str(item.get("index")) != excluded]
     found = (next((item for item in subtitles if target_language != "und" and language(item) == target_language), None)
              or next(iter(subtitles), None))
     if found is not None:
@@ -386,8 +398,29 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
     audio = next((item for item in items if item.get("codec_type") == "audio"), None)
     if audio is None:
         raise NoEligibleStreamError(
-            f"Aucune piste de référence (sous-titres texte ou audio) dans {Path(reference).name}.")
+            f"Aucune piste de référence (sous-titres ou audio) dans {Path(reference).name}.")
     return f"0:{audio['index']}", stream_target, "audio"
+
+
+def auto_sync_stream(ffprobe: str, path: Path, *, cancel_event=None, cache: PreparationCache | None = None) -> str:
+    """Flux d'une analyse ``auto`` au sélecteur omis : fichier de sous-titres autonome (``.sup``, ``.idx``) → son
+    premier sous-titre ; média avec audio (ou sonde impossible) → ``0:a:0`` (historique) ; sans audio → premier
+    sous-titre éligible (texte avant image)."""
+    suffix = Path(path).suffix.lower()
+    if suffix in IMAGE_FILE_SUFFIXES:
+        return "0:s:0"
+    if suffix in TEXT_FILE_SUFFIXES:
+        return "0:a:0"  # fichier texte : lu entier par la mesure, sélecteur sans effet (historique)
+    try:
+        items = _probed_streams(ffprobe, Path(path), cancel_event, cache)
+    except SubtitleSyncError:
+        if cancel_event is not None and cancel_event.is_set():
+            raise
+        return "0:a:0"
+    if any(item.get("codec_type") == "audio" for item in items):
+        return "0:a:0"
+    found = next(iter(_eligible_in_order(items)), None)
+    return f"0:{found['index']}" if found is not None else "0:a:0"
 
 
 def with_cadence_method(calibration: SyncCalibration, method: str | None) -> SyncCalibration:

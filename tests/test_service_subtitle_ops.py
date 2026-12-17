@@ -94,20 +94,56 @@ def test_subtitle_cues_lists_the_cues_with_rank_lines_position_and_italic(tmp_pa
     assert (second["id"], second["position"], second["italic"], second["forced"]) == (1, "bottom", False, False)
 
 
-def test_subtitle_cues_refuses_bitmaps_and_files_without_text_subtitles(monkeypatch, tmp_path):
+def test_subtitle_cues_refuses_unsupported_images_and_files_without_subtitles(monkeypatch, tmp_path):
     payload = {"format": {"start_time": "0.000000", "format_name": "matroska,webm"},
                "streams": [{"index": 0, "codec_type": "video", "codec_name": "hevc", "tags": {}},
-                           {"index": 1, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle",
+                           {"index": 1, "codec_type": "subtitle", "codec_name": "dvb_subtitle",
                             "tags": {"language": "fre"}}]}
     monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda *_a: payload)
     media = tmp_path / "film.mkv"
     media.write_bytes(b"")
     with pytest.raises(ApiError) as caught:
         _call("subtitle.cues", {"input": str(media)})
-    assert caught.value.code is ErrorCode.VALIDATION and "sous-titres texte" in str(caught.value)
+    assert caught.value.code is ErrorCode.VALIDATION and "texte, PGS, VobSub" in str(caught.value)
     with pytest.raises(ApiError) as caught:
         _call("subtitle.cues", {"input": str(media), "stream": "0:1"})
-    assert caught.value.code is ErrorCode.VALIDATION and "bitmap" in str(caught.value).lower()
+    assert caught.value.code is ErrorCode.VALIDATION and "image non pris en charge" in str(caught.value)
+
+
+def test_subtitle_cues_of_a_pgs_track_lists_its_screen_states(monkeypatch, tmp_path):
+    """PGS (lot B9) : une réplique par état d'écran, texte null, clé, lignes et boîte de l'empreinte, plan."""
+    from core.subtitles.cues import SubtitleCue, SubtitleCueTrack
+    from core.subtitles.signature import ImageSignature
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+
+    payload = {"format": {"start_time": "0.000000", "format_name": "matroska,webm"},
+               "streams": [{"index": 0, "codec_type": "subtitle", "codec_name": "subrip", "tags": {}},
+                           {"index": 1, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle",
+                            "tags": {"language": "fre"}}]}
+    monkeypatch.setattr(cues_mod, "probe_subtitle_payload", lambda *_a: payload)
+    states = (SubtitleCue(1000.0, 2000.0, "", cue_id=("f#1", 0), image="a", position="top", forced=True),
+              SubtitleCue(3000.0, 4000.0, "", cue_id=("f#1", 1), image="b"))
+    signature = ImageSignature((0.25, 0.5, 0.5, 0.1), ((0.0, 0.4), (0.6, 1.0)), (0.3, 0.2), "top",
+                               __import__("numpy").zeros((16, 128), "float32"), (960, 108))
+    seen = []
+
+    def bitmap_tracks(self, sides, cache=None):
+        seen.append(sides)
+        return [SubtitleCueTrack("bitmap", "hdmv_pgs_subtitle", "fre", (1920, 1080), states, "matroska")], \
+            {"a": signature, "b": None}
+
+    monkeypatch.setattr(SubtitleSyncScanner, "bitmap_tracks", bitmap_tracks)
+    media = tmp_path / "film.mkv"
+    media.write_bytes(b"")
+    result, _sink = _call("subtitle.cues", {"input": str(media), "stream": "0:1"})
+    data = json.loads(json.dumps(result.to_dict()))
+    assert result_errors("subtitle.cues", result) == []
+    assert seen == [[(media, "0:1")]] and data["plane"] == [1920, 1080] and data["reader"] == "matroska"
+    first, second = data["cues"]
+    assert (first["text"], first["lines"], first["image_id"], first["line_count"], first["box"]) == (
+        None, [], "a", 2, [480, 540, 960, 108])
+    assert first["position"] == "top" and first["forced"] and not first["italic"]
+    assert second["image_id"] == "b" and "line_count" not in second and "box" not in second
 
 
 @pytest.fixture

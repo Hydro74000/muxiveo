@@ -32,7 +32,7 @@ def _donor(*, mirror_shift: int = 0) -> list[TrackEntry]:
     return [
         TrackEntry(0, "audio", "EAC3", "5.1", "fra", "VF", file_id="src1", time_shift_ms=mirror_shift),
         TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "Complets", file_id="src1", orig_codec="subrip"),
-        TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+        TrackEntry(2, "subtitle", "DVB", "", "fra", "Image", file_id="src1", orig_codec="dvb_subtitle"),
         TrackEntry(3, "subtitle", "ASS", "", "fra", "Forcés", file_id="src1", orig_codec="ass"),
     ]
 
@@ -405,14 +405,51 @@ def test_audio_measurement_reaches_apply_with_its_nature(tmp_path):
 def test_automatic_subtitle_choice_skips_bitmaps_and_explicit_bitmap_is_diagnosed(tmp_path):
     from core.jobs.source_sync import measure_pair, pick_track
 
-    pgs_first = [TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+    pgs_first = [TrackEntry(2, "subtitle", "DVB", "", "fra", "Image", file_id="src1", orig_codec="dvb_subtitle"),
                  TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "Texte", file_id="src1", orig_codec="subrip")]
     source = SourceInput(tmp_path / "d.mkv", 1, pgs_first)
     assert pick_track(source, None, kind="subtitle") is pgs_first[1]
     master = _sources(tmp_path, _donor())[0]
-    with pytest.raises(JobError, match="bitmap non pris en charge"):
+    with pytest.raises(JobError, match="image non pris en charge"):
         measure_pair(master, master.tracks[1], source, pgs_first[0], kind="subtitle", mode="auto", config=None,
                      options=None, logger=None)
+
+
+def test_automatic_subtitle_choice_prefers_text_and_measures_an_explicit_pgs(tmp_path):
+    """PGS et VobSub éligibles (lot B9) : le choix automatique prend le texte d'abord, un PGS désigné est mesuré ;
+    la référence d'office suit la langue, puis la nature de la cible."""
+    from core.jobs.source_sync import pick_track
+    from core.workflows.sync_ownership import ensure_measurable, first_eligible_subtitle, reference_subtitle
+
+    pgs = TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle")
+    srt = TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "Texte", file_id="src1", orig_codec="subrip")
+    source = SourceInput(tmp_path / "d.mkv", 1, [pgs, srt])
+    assert pick_track(source, None, kind="subtitle") is srt
+    assert first_eligible_subtitle([pgs]) is pgs
+    ensure_measurable(pgs)  # aucun diagnostic
+    vobsub = TrackEntry(3, "subtitle", "VOBSUB", "", "fra", "", file_id="src0", orig_codec="dvd_subtitle")
+    english = TrackEntry(4, "subtitle", "PGS", "", "eng", "", file_id="src0", orig_codec="hdmv_pgs_subtitle")
+    text = TrackEntry(5, "subtitle", "SUBRIP", "", "fra", "", file_id="src0", orig_codec="subrip")
+    assert reference_subtitle([english, text, vobsub], pgs) is vobsub
+    assert reference_subtitle([english, text, vobsub], srt) is text
+
+
+def test_phase_a_job_reimported_recalibrates_a_protected_pgs_and_keeps_a_user_one(tmp_path):
+    """Job de la phase A réimporté : PGS ``protected`` recalé par la nouvelle mesure (synchro propre ``user``), PGS
+    ``user`` à 0 ms inchangé."""
+    tracks = _donor()
+    protected = TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle",
+                           time_shift_ms=300, sync_own="protected",
+                           sync_calibration=SyncCalibration.linear(300).to_dict())
+    user = TrackEntry(4, "subtitle", "PGS", "", "fra", "Image 2", file_id="src1", orig_codec="hdmv_pgs_subtitle",
+                      sync_own="user", sync_calibration=SyncCalibration.linear(0).to_dict())
+    tracks[2:3] = [protected]
+    tracks.append(user)
+    sources = _sources(tmp_path, tracks)
+    apply_measured_sync(MeasuredSync(CUTS, "subtitle", tracks[1]), sync_mode="container", sources=sources,
+                        sync_subtitles="mirror")
+    assert protected.sync_own == "user" and SyncCalibration.from_dict(protected.sync_calibration) == CUTS
+    assert user.sync_own == "user" and SyncCalibration.from_dict(user.sync_calibration) == SyncCalibration.linear(0)
 
 
 def test_dynamic_sync_picks_eligible_subtitles(tmp_path, monkeypatch):
@@ -423,9 +460,9 @@ def test_dynamic_sync_picks_eligible_subtitles(tmp_path, monkeypatch):
     seen: list = []
     monkeypatch.setattr(dynamic_sync, "measure_pair",
                         lambda ref, ref_track, target, target_track, **k: seen.append((ref_track, target_track)) or CUTS)
-    master = [TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="src0", orig_codec="hdmv_pgs_subtitle"),
+    master = [TrackEntry(0, "subtitle", "DVB", "", "fra", "", file_id="src0", orig_codec="dvb_subtitle"),
               TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "", file_id="src0", orig_codec="subrip")]
-    donor = [TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+    donor = [TrackEntry(0, "subtitle", "DVB", "", "fra", "", file_id="src1", orig_codec="dvb_subtitle"),
              TrackEntry(1, "subtitle", "ASS", "", "fra", "", file_id="src1", orig_codec="ass")]
     measured = dynamic_sync.perform_dynamic_sync(
         [SourceInput(tmp_path / "m.mkv", 0, master), SourceInput(tmp_path / "d.mkv", 1, donor)], [], None, None,
@@ -433,27 +470,32 @@ def test_dynamic_sync_picks_eligible_subtitles(tmp_path, monkeypatch):
     assert seen == [(master[1], donor[1])] and measured.measured_track is donor[1] and not measured.designated
 
 
-def test_protected_bitmap_keeps_its_physical_mirror_offset(tmp_path):
+def test_mirrored_pgs_is_recalibrated_by_a_subtitle_measurement(tmp_path):
     """Physique sans calibration de source : le PGS en miroir suit l'audio à +300 ms ; une mesure SRT à coupes le
-    protège à cette position (jamais à 0 ms)."""
-    from core.workflows.physical_sync import preparation_commands
+    recale (synchro propre, étape native de la préparation), l'audio reste à sa place."""
+    from core.workflows.physical_sync import PhysicalNativeStep, preparation_commands
 
     tracks = _donor(mirror_shift=300)
+    tracks[2] = TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle")
     sources = _sources(tmp_path, tracks)
     config = RemuxConfig(sources, tmp_path / "out.mkv", [(1, 0), (1, 1), (1, 2)], sync_mode="physical",
                          sync_subtitles="mirror")
 
-    def pgs_offset() -> int | None:
+    def pgs_preparation() -> tuple[int | None, object]:
         kept: dict = {}
-        preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
-        return kept.get((1, tracks[2].entry_id))  # décalage conteneur natif du PGS
+        commands = preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
+        step = next((command for mapped, _out, command, _calibration in commands
+                     if mapped.track is tracks[2]), None)
+        return kept.get((1, tracks[2].entry_id)), step  # décalage conteneur natif, étape native
 
-    assert pgs_offset() == 300
+    assert pgs_preparation() == (300, None)
     apply_measured_sync(MeasuredSync(CUTS, "subtitle", tracks[1]), sync_mode="physical", sources=sources,
                         sync_subtitles="mirror")
     pgs = tracks[2]
-    assert pgs.sync_own == "protected" and SyncCalibration.from_dict(pgs.sync_calibration) == SyncCalibration.linear(300)
-    assert pgs.time_shift_ms == 300 and tracks[0].time_shift_ms == 300 and pgs_offset() == 300
+    assert pgs.sync_own == "user" and SyncCalibration.from_dict(pgs.sync_calibration) == CUTS
+    kept, step = pgs_preparation()
+    assert kept is None and isinstance(step, PhysicalNativeStep) and step.calibration == CUTS
+    assert tracks[0].time_shift_ms == 300
 
 
 def test_hybrid_pair_with_profile_measures_once_after_filtering(tmp_path, monkeypatch):
@@ -468,7 +510,7 @@ def test_hybrid_pair_with_profile_measures_once_after_filtering(tmp_path, monkey
     master = [TrackEntry(0, "video", "HEVC", "", "und", "", file_id="src0"),
               TrackEntry(1, "audio", "EAC3", "5.1", "eng", "VO", file_id="src0"),
               TrackEntry(2, "subtitle", "SUBRIP", "", "eng", "Réf.", file_id="src0", orig_codec="subrip")]
-    donor = [TrackEntry(0, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+    donor = [TrackEntry(0, "subtitle", "DVB", "", "fra", "Image", file_id="src1", orig_codec="dvb_subtitle"),
              TrackEntry(1, "subtitle", "SUBRIP", "", "eng", "EN", file_id="src1", orig_codec="subrip"),
              TrackEntry(2, "subtitle", "SUBRIP", "", "fra", "FR", file_id="src1", orig_codec="subrip"),
              TrackEntry(3, "subtitle", "SUBRIP", "", "spa", "ES", file_id="src1", orig_codec="subrip")]
@@ -531,8 +573,8 @@ def test_given_offset_with_bitmap_only_reference_is_applied(tmp_path):
 
     tracks = _donor()
     sources = _sources(tmp_path, tracks)
-    sources[0].tracks[1] = TrackEntry(1, "subtitle", "PGS", "", "fra", "", file_id="src0",
-                                      orig_codec="hdmv_pgs_subtitle")
+    sources[0].tracks[1] = TrackEntry(1, "subtitle", "DVB", "", "fra", "", file_id="src0",
+                                      orig_codec="dvb_subtitle")
     applied: list = []
     resolve_syncs({"sync_subtitles": "mirror"}, sources, {1: {"reference": 0, "type": "subtitle", "offset_ms": 400}},
                   [], config=None, options=None, logger=SimpleNamespace(emit=lambda *a, **k: None),
@@ -573,20 +615,18 @@ def test_hybrid_pair_without_profile_builds_without_measuring(tmp_path, monkeypa
 # ── Relecture 3 ─────────────────────────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(("case", "expected"), [("source_zero", 300), ("forced_offset", 0), ("audio_unmapped", 0)])
+@pytest.mark.parametrize(("case", "expected"), [("forced_offset", 0), ("audio_unmapped", 0)])
 def test_protected_bitmap_keeps_the_position_the_preparation_gives(tmp_path, case, expected):
-    """Physique, miroir, audio du donneur à +300 ms : la position conservée d'un PGS protégé est celle que la
-    préparation physique lui donne (calibration de source explicite à 0 → miroir ; mode « offset » → aucun miroir ;
-    audio absent de la sortie → aucun miroir), jamais une règle réimplémentée."""
+    """Physique, miroir, audio du donneur à +300 ms : la position conservée d'un sous-titre image non éligible protégé
+    est celle que la préparation physique lui donne (mode « offset » → aucun miroir ; audio absent de la sortie →
+    aucun miroir), jamais une règle réimplémentée."""
     from core.workflows.physical_sync import preparation_commands
 
     tracks = _donor(mirror_shift=300)
     sources = _sources(tmp_path, tracks)
     order = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2)]
     calibrations: dict = {}
-    if case == "source_zero":
-        calibrations = {"1": SyncCalibration.linear(0).to_dict()}
-    elif case == "forced_offset":
+    if case == "forced_offset":
         tracks[2].sync_rewrite_mode = "offset"
     else:
         order = [(0, 0), (0, 1), (1, 1), (1, 2)]

@@ -57,8 +57,8 @@ OPTION_HELP: dict[str, str] = {
     "--exclude": "Motif de fichiers écartés (glob, répétable).",
     "--summary": "Résumé JSON du lot écrit dans ce fichier.",
     "--target": "Fichier à caler.",
-    "--stream-ref": "Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle un sous-titre texte de la langue de la cible, sinon le premier sous-titre texte, sinon le premier audio.",
-    "--stream-target": "Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle le premier sous-titre texte.",
+    "--stream-ref": "Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : premier sous-titre d'un .sup / .idx, 0:a:0 d'un média avec audio, sinon premier sous-titre ; type subtitle : sous-titre de la langue de la cible (de sa nature d'abord : texte ou image), puis premier sous-titre, sinon premier audio.",
+    "--stream-target": "Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : comme --stream-ref ; type subtitle : premier sous-titre texte, sinon premier PGS / VobSub.",
     "--output-json": "Calibration écrite dans ce fichier JSON.",
     "--offset-ms": "Décalage à appliquer (ms).",
     "--calibration": "Fichier JSON de calibration explicite (remplace l'analyse).",
@@ -173,10 +173,10 @@ COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
                            ("calibration invert synchro.json -o inverse.json",)),
     "sync-waveform": ("Forme d'onde d'une piste audio sur une plage (pics par tranche, JSON).",
                       ("sync-waveform -i film.mkv --stream 0:a:0 --start 1:00:00 --duration 30",)),
-    "subtitle-cues": ("Répliques d'une piste de sous-titres texte (axe source, ms) : texte, lignes, position, forcé ; "
-                      "JSON.",
-                      ("subtitle-cues -i vf.srt", "subtitle-cues -i film.mkv --stream 0:s:1")),
-    "sync-subtitle-compare": ("Comparer deux pistes de sous-titres texte réplique par réplique : mesure libre "
+    "subtitle-cues": ("Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; "
+                      "PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null) ; JSON.",
+                      ("subtitle-cues -i vf.srt", "subtitle-cues -i film.mkv --stream 0:s:1", "subtitle-cues -i vf.sup")),
+    "sync-subtitle-compare": ("Comparer deux pistes de sous-titres (texte, PGS, VobSub) réplique par réplique : mesure libre "
                               "(calibration, couples, jonctions à relire) ou couples sous une calibration donnée "
                               "(Synchro Studio) ; JSON.",
                               ("sync-subtitle-compare --ref uhd.mkv --target vf.mkv",

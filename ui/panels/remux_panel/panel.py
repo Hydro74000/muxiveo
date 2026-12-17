@@ -2841,13 +2841,14 @@ class RemuxPanel(QWidget):
             return
         from core.workflows.sync_ownership import subtitle_sync_eligible
 
-        # Mesure automatique : cible et référence éligibles seules (phase A : sous-titres texte), comme le Studio.
+        # Mesure automatique : cible et référence éligibles seules (texte, PGS, VobSub), comme le Studio.
         if not subtitle_sync_eligible(entry):
             from core.subtitles.cues import IMAGE_CODECS
 
             codec = str(entry.orig_codec or entry.codec or "").lower()
             self.log_message.emit("WARN", translate_text(
-                "Sous-titre bitmap non pris en charge par la synchro automatique.") if codec in IMAGE_CODECS
+                "Sous-titre image non pris en charge par la synchro automatique (PGS et VobSub seuls).")
+                if codec in IMAGE_CODECS
                 else translate_text("Sous-titre « {codec} » non pris en charge par la synchro automatique.",
                                     codec=codec or "?"))
             return

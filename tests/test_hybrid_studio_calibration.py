@@ -61,7 +61,7 @@ def _config(tmp_path, *, mode="container", sync_subtitles="mirror", master_posit
     donor = [
         TrackEntry(0, "audio", "EAC3", "5.1", "fra", "VF", file_id="src1"),
         TrackEntry(1, "subtitle", "SUBRIP", "", "fra", "Complets", file_id="src1", orig_codec="subrip"),
-        TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+        TrackEntry(2, "subtitle", "DVB", "", "fra", "Image", file_id="src1", orig_codec="dvb_subtitle"),
     ]
     sources = [SourceInput(tmp_path / "master.mkv", 0, [master_audio, master_sub]),
                SourceInput(tmp_path / "donor.mkv", 1, donor)]
@@ -82,7 +82,7 @@ def _open(panel, config, *, target_type="audio", reference_type="audio"):
     panel.table.selectRow(0)
     target = next(i for i in range(panel.sync_target.count())
                   if panel.sync_target.itemData(i)[1].track_type == target_type
-                  and panel.sync_target.itemData(i)[1].orig_codec != "hdmv_pgs_subtitle")
+                  and panel.sync_target.itemData(i)[1].orig_codec != "dvb_subtitle")
     panel.sync_target.setCurrentIndex(target)
     reference = next(i for i in range(panel.sync_reference.count())
                      if panel.sync_reference.itemData(i).track_type == reference_type)
@@ -336,22 +336,24 @@ def test_pitch_resolution_by_plan_keeps_own_track(tmp_path, monkeypatch):
 # ── Relecture 2 ─────────────────────────────────────────────────────────────────────────────────────────
 
 
-def test_physical_mirror_bitmap_protected_at_its_mirror_position(tmp_path):
-    """Physique, miroir, audio du donneur à +300 ms sans calibration de source : la mesure SRT à coupes protège le
-    PGS à +300 ms (position du miroir), jamais à 0."""
-    from core.workflows.physical_sync import preparation_commands
+def test_physical_mirror_pgs_is_recalibrated_by_the_subtitle_measurement(tmp_path):
+    """Physique, miroir, audio du donneur à +300 ms sans calibration de source : la mesure SRT à coupes recale aussi
+    le PGS (lot B9 : synchro propre, étape native), l'audio reste à +300 ms."""
+    from core.workflows.physical_sync import PhysicalNativeStep, preparation_commands
 
     config = _config(tmp_path, mode="physical")
-    audio, srt, pgs = config.sources[1].tracks
+    audio, srt, _image = config.sources[1].tracks
+    pgs = TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle")
+    config.sources[1].tracks[2] = pgs
     audio.time_shift_ms = 300
     config.hybrid_sync = None
     cuts = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -1_600)))
     store_plan_measurement(config, 1, MeasuredSync(cuts, "subtitle", srt))
-    assert pgs.sync_own == "protected"
-    assert SyncCalibration.from_dict(pgs.sync_calibration).segments == (SyncSegment(0, 300),)
+    assert pgs.sync_own == "user" and SyncCalibration.from_dict(pgs.sync_calibration) == cuts
     kept: dict = {}
-    preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
-    assert kept[(1, pgs.entry_id)] == 300
+    steps = [command for mapped, _out, command, _calibration in preparation_commands(
+        config, tmp_path, "ffmpeg", native=True, kept_offsets=kept) if mapped.track is pgs]
+    assert (1, pgs.entry_id) not in kept and isinstance(steps[0], PhysicalNativeStep)
     assert _donor_position(config, 0).segments[0].shift_ms == 300  # audio inchangé
 
 
@@ -444,7 +446,7 @@ def test_unmapped_audio_never_places_the_mirrored_bitmap(tmp_path):
 def test_master_without_audio_defaults_to_an_eligible_reference(panel, tmp_path):
     config = _config(tmp_path)
     master = config.sources[0].tracks
-    master[:] = [TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src0", orig_codec="hdmv_pgs_subtitle"),
+    master[:] = [TrackEntry(2, "subtitle", "DVB", "", "fra", "Image", file_id="src0", orig_codec="dvb_subtitle"),
                  master[1]]
     config.track_order = [(0, 2), (0, 1), (1, 0), (1, 1)]
     panel.jobs[0] = (config, None)
@@ -515,7 +517,7 @@ def test_own_track_with_divergent_fields_never_moved_by_another_donor(tmp_path):
     from core.workflows.hybrid_matrix import _output_positions
 
     config = _config(tmp_path, mode="physical")
-    pgs = TrackEntry(0, "subtitle", "PGS", "", "spa", "Image", file_id="src2", orig_codec="hdmv_pgs_subtitle",
+    pgs = TrackEntry(0, "subtitle", "DVB", "", "spa", "Image", file_id="src2", orig_codec="dvb_subtitle",
                      time_shift_ms=100, sync_rewrite_mode="offset")
     pgs.sync_own, pgs.sync_calibration = "user", SyncCalibration.linear(500).to_dict()
     _second_donor(config, tmp_path, [pgs])
@@ -532,7 +534,7 @@ def test_mirrored_bitmap_fixed_by_projection_stays_recalable(tmp_path):
     config = _config(tmp_path, mode="physical")
     donor_b = [TrackEntry(0, "audio", "EAC3", "5.1", "spa", "VE", file_id="src2", time_shift_ms=300),
                TrackEntry(1, "subtitle", "SUBRIP", "", "spa", "ES", file_id="src2", orig_codec="subrip"),
-               TrackEntry(2, "subtitle", "PGS", "", "spa", "Image", file_id="src2", orig_codec="hdmv_pgs_subtitle")]
+               TrackEntry(2, "subtitle", "DVB", "", "spa", "Image", file_id="src2", orig_codec="dvb_subtitle")]
     _second_donor(config, tmp_path, donor_b)
     config.sync_calibrations = {"2": SyncCalibration.linear(0).to_dict()}
     store_plan_measurement(config, 2, MeasuredSync(SyncCalibration.linear(650), "subtitle", donor_b[1]))

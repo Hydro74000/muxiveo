@@ -36,7 +36,7 @@ def detect_stream_kind(ffprobe: str, path: Path | str, stream_spec: str | int, d
     path = Path(path)
     # Playlist Blu-ray de plusieurs segments : ValueError remontée (motif du refus), avant tout raccourci.
     analysis_title(path)
-    if path.suffix.lower() in {".srt", ".vtt", ".ass", ".ssa"}:
+    if path.suffix.lower() in {".srt", ".vtt", ".ass", ".ssa", ".sup", ".idx"}:
         return "subtitle"
     # « ? » final (flux facultatif) : accepté par `-map`, refusé par `-select_streams`.
     raw_spec = str(stream_spec).strip().rstrip("?")
@@ -97,12 +97,14 @@ class SyncScanRequest(Model):
     ref: Path = field(description="Fichier de référence.")
     target: Path = field(description="Fichier à caler.")
     stream_ref: str | None = field(
-        default=None, description="Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0 (types audio, auto), "
-                                  "sous-titre texte de la langue de la cible puis premier sous-titre texte, sinon "
-                                  "premier audio (type subtitle).")
+        default=None, description="Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : "
+                                  "premier sous-titre d'un .sup / .idx, 0:a:0 d'un média avec audio, sinon premier "
+                                  "sous-titre ; type subtitle : sous-titre de la langue de la cible (de sa nature "
+                                  "d'abord : texte ou image), puis premier sous-titre, sinon premier audio.")
     stream_target: str | None = field(
-        default=None, description="Flux cible (spécificateur FFmpeg) ; omis : 0:a:0 (types audio, auto), premier "
-                                  "sous-titre texte (type subtitle).")
+        default=None, description="Flux cible (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : comme "
+                                  "la référence ; type subtitle : premier sous-titre texte, sinon premier PGS / "
+                                  "VobSub.")
     type: Literal["auto", "audio", "subtitle"] = field(default="auto", description="Nature de l'analyse.")
     detect_cuts: bool = field(default=False, description="Détecter coupures et ruptures (multi-segments).")
     drift_threshold_ms: int = field(default=25, description="Seuil de dérive d'une coupure (ms).")
@@ -280,7 +282,14 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
     log = ctx.events.log
     stream_ref, stream_target = request.stream_ref, request.stream_target
     if request.type == "auto":
-        stream_ref, stream_target = stream_ref or "0:a:0", stream_target or "0:a:0"
+        from core.workflows.subtitle_sync_scan import auto_sync_stream
+
+        # Sélecteur omis : résolu par fichier (sous-titres autonomes → sous-titre ; média avec audio → « 0:a:0 »,
+        # historique ; sans audio → premier sous-titre éligible), jamais « audio » conclu sur un défaut.
+        if stream_target is None:
+            stream_target = auto_sync_stream(ffprobe, request.target, cancel_event=ctx.cancel.event, cache=probe_cache)
+        if stream_ref is None:
+            stream_ref = auto_sync_stream(ffprobe, request.ref, cancel_event=ctx.cancel.event, cache=probe_cache)
         # Sélecteurs donnés établis par la sonde (sinon refus ou arrêt) ; défaut « 0:a:0 » : historique, la mesure
         # tranche ; même fichier : flux effectifs établis et distincts. Type d'un flux établi : celui de la sonde,
         # sinon détection.
@@ -336,7 +345,7 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
         from core.workflows.subtitle_sync_scan import (
             SubtitleSyncError, SubtitleSyncScanner, measurement_warnings, video_cadence_options, with_cadence_method,
         )
-        from core.workflows.sync_ownership import NOT_ELIGIBLE_MESSAGE
+        from core.workflows.sync_ownership import NOT_ELIGIBLE_SENTENCE
 
         is_ref_sub = ref_kind == "subtitle"
         cadence = None
@@ -355,7 +364,7 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
             from core.subtitles.cues import MissingStreamError
 
             if str(exc) == IMAGE_SUBTITLES_UNSUPPORTED:
-                raise ApiError(ErrorCode.VALIDATION, f"{NOT_ELIGIBLE_MESSAGE.capitalize()}.") from exc
+                raise ApiError(ErrorCode.VALIDATION, NOT_ELIGIBLE_SENTENCE) from exc
             if isinstance(exc, MissingStreamError):  # absence établie à la lecture : même code qu'au contrôle
                 raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
             raise

@@ -7,8 +7,8 @@ absent (anciens jobs et sessions) : règle historique de chaque lecteur.
 
 Une mesure transporte sa nature (:class:`MeasuredSync`) jusqu'à son application : mesurée sur l'audio, elle
 synchronise la source ; mesurée sur un sous-titre, elle ne déplace que les sous-titres de la source donneuse
-(synchro propre des pistes éligibles ; sous-titre image : décalage conteneur forcé si la mesure est constante,
-sinon position conservée et protégée).
+(synchro propre des pistes éligibles : texte, PGS, VobSub ; autre sous-titre image : décalage conteneur forcé si la
+mesure est constante, sinon position conservée et protégée).
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from dataclasses import replace
 
 from core.jobs.constants import SYNC_OWN_VALUES
 from core.workflows.common.sync_rewrite import (
+    BITMAP_REWRITE_SUBTITLE_CODECS,
     REWRITE_SUBTITLE_CODECS,
     normalized_rewrite_codec,
     sync_rewrite_forced_offset,
@@ -33,41 +34,53 @@ SYNC_REWRITE_MODE_OFFSET = "offset"
 
 __all__ = ["SYNC_OWN_VALUES"]
 
-NOT_ELIGIBLE_MESSAGE = "sous-titre bitmap non pris en charge par la synchro automatique"
+NOT_ELIGIBLE_MESSAGE = "sous-titre image non pris en charge par la synchro automatique (PGS et VobSub seuls)"
+NOT_ELIGIBLE_SENTENCE = "Sous-titre image non pris en charge par la synchro automatique (PGS et VobSub seuls)."
 PROTECTED_WARNING = ("Sous-titre image #{track} de {source} non recalé : coupes ou cadence (position conservée, "
                      "synchro propre protégée).")
 
 
-def subtitle_sync_eligible(track: Any) -> bool:
-    """Sous-titre recalable par une mesure de sous-titres (phase A : codecs texte de la réécriture)."""
+def subtitle_kind(codec: str) -> str | None:
+    """Nature d'un sous-titre recalable par une mesure : ``text`` (codecs de la réécriture texte), ``image`` (PGS,
+    VobSub), sinon ``None`` (non éligible)."""
+    normalized = normalized_rewrite_codec(codec)
+    if normalized in REWRITE_SUBTITLE_CODECS:
+        return "text"
+    return "image" if normalized in BITMAP_REWRITE_SUBTITLE_CODECS else None
+
+
+def _track_kind(track: Any) -> str | None:
     if getattr(track, "track_type", "") != "subtitle":
-        return False
-    codec = getattr(track, "orig_codec", "") or getattr(track, "codec", "")
-    return normalized_rewrite_codec(codec) in REWRITE_SUBTITLE_CODECS
+        return None
+    return subtitle_kind(getattr(track, "orig_codec", "") or getattr(track, "codec", ""))
+
+
+def subtitle_sync_eligible(track: Any) -> bool:
+    """Sous-titre recalable par une mesure de sous-titres : texte, PGS ou VobSub."""
+    return _track_kind(track) is not None
 
 
 def first_eligible_subtitle(tracks: Iterable[Any], *, enabled_first: bool = True) -> Any:
-    """Premier sous-titre éligible à une mesure de sous-titres (activé d'abord si ``enabled_first``) : choix
-    automatique, jamais un sous-titre image (non pris en charge en phase A)."""
+    """Premier sous-titre éligible à une mesure de sous-titres (activé d'abord si ``enabled_first``, texte avant
+    image) : choix automatique."""
     eligible = [track for track in tracks if subtitle_sync_eligible(track)]
-    if enabled_first:
-        found = next((track for track in eligible if getattr(track, "enabled", True)), None)
-        if found is not None:
-            return found
+    eligible.sort(key=lambda track: (enabled_first and not getattr(track, "enabled", True),
+                                     _track_kind(track) != "text"))
     return next(iter(eligible), None)
 
 
 def reference_subtitle(tracks: Iterable[Any], target: Any) -> Any:
     """Référence choisie d'office pour mesurer le sous-titre ``target`` (règle commune des jobs, de ``sync-scan``
-    et d'Hybrid) : sous-titre éligible de sa langue, sinon premier éligible (activés d'abord), jamais la cible
-    elle-même, sinon ``None`` (référence audio, mesure acoustique)."""
+    et d'Hybrid) : sous-titre éligible de sa langue, sinon premier éligible ; à langue égale, de la nature de la cible
+    (texte, image), puis activé ; jamais la cible elle-même, sinon ``None`` (référence audio, mesure acoustique)."""
     from core.lang_tags import language_key
 
-    eligible = [track for track in tracks if subtitle_sync_eligible(track) and track is not target]
-    eligible.sort(key=lambda track: not getattr(track, "enabled", True))  # activés d'abord (ordre stable)
     wanted = language_key(getattr(target, "language", None) or getattr(target, "physical_language", None))
-    same = next((track for track in eligible if wanted and language_key(track.language) == wanted), None)
-    return same or next(iter(eligible), None)
+    kind = _track_kind(target)
+    eligible = [track for track in tracks if subtitle_sync_eligible(track) and track is not target]
+    eligible.sort(key=lambda track: (not (wanted and language_key(track.language) == wanted),
+                                     _track_kind(track) != kind, not getattr(track, "enabled", True)))
+    return next(iter(eligible), None)
 
 
 def ensure_measurable(*tracks: Any) -> None:
@@ -128,8 +141,9 @@ def apply_subtitle_measurement(
     source_name: str = "",
 ) -> list[Any]:
     """Mesure faite sur un sous-titre, appliquée aux sous-titres d'une source donneuse (jobs et Hybrid) :
-    synchro propre (``user``) des sous-titres éligibles, quel que soit ``sync_subtitles`` ; sous-titre image :
-    mesure constante → décalage conteneur forcé, sinon position conservée (``protected``) et avertissement.
+    synchro propre (``user``) des sous-titres éligibles (texte, PGS, VobSub), quel que soit ``sync_subtitles`` ;
+    autre sous-titre image : mesure constante → décalage conteneur forcé, sinon position conservée (``protected``)
+    et avertissement.
     Synchros propres ``user`` des pistes voisines jamais écrasées ; seule une cible désignée (studio) les remplace.
     ``position`` : position actuelle d'une piste dans la sortie (``output_position`` ; défaut : sa calibration ou
     son décalage), lue **avant** toute modification. Rend les pistes déplacées."""

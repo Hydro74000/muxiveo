@@ -82,16 +82,32 @@ def test_one_of_two_donors_unsyncable_names_that_donor(tmp_path, monkeypatch):
     assert [index for index, _reason in caught.value.donors] == [2]
 
 
-def test_bitmap_only_donor_is_reported_unmeasurable(tmp_path, monkeypatch):
-    """Donneur dont seul un PGS est conservé : jamais « plan prêt » sans synchro, motif explicite."""
+def test_unmeasurable_image_only_donor_is_reported(tmp_path, monkeypatch):
+    """Donneur dont seul un sous-titre DVB est conservé : jamais « plan prêt » sans synchro, motif explicite."""
     master = [_VIDEO, TrackEntry(1, "subtitle", "SUBRIP", "", "eng", "", file_id="src0", orig_codec="subrip")]
-    donor = [TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="src1", orig_codec="hdmv_pgs_subtitle")]
+    donor = [TrackEntry(0, "subtitle", "DVB", "", "fra", "", file_id="src1", orig_codec="dvb_subtitle")]
     with pytest.raises(SyncUnavailableError) as caught:
         _prepare(tmp_path, monkeypatch, master, [donor])
     from core.i18n import translate_text
 
-    assert caught.value.donors == ((1, translate_text("sous-titre bitmap non pris en charge par la synchro "
-                                                      "automatique")),)
+    assert caught.value.donors == ((1, translate_text("sous-titre image non pris en charge par la synchro "
+                                                      "automatique (PGS et VobSub seuls)")),)
+
+
+@pytest.mark.parametrize("master_subtitle", [True, False])
+def test_pgs_only_donor_is_measured_against_the_master(tmp_path, monkeypatch, master_subtitle):
+    """Donneur PGS seul (lot B9) : mesuré sur le sous-titre du master, sinon sur son audio (branche acoustique) ;
+    le PGS reçoit la mesure en synchro propre."""
+    from core.workflows.sync_calibration import SyncCalibration
+
+    master = [_VIDEO, TrackEntry(1, "audio", "AC3", "", "eng", "", file_id="src0")]
+    if master_subtitle:
+        master.append(TrackEntry(2, "subtitle", "SUBRIP", "", "fra", "", file_id="src0", orig_codec="subrip"))
+    donor = [TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="src1", orig_codec="hdmv_pgs_subtitle")]
+    result, _calibration = _prepare(tmp_path, monkeypatch, master, [donor],
+                                    subtitle_calibration=SyncCalibration.linear(-700))
+    pgs = next(track for track in result.sources[1].tracks if track.track_type == "subtitle")
+    assert pgs.sync_own == "user" and pgs.time_shift_ms == -700
 
 
 def test_deferred_preparation_never_reports_unavailable(tmp_path, monkeypatch):

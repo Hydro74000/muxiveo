@@ -1121,8 +1121,8 @@ muxiveo --cli sync-scan [-h] [--sync-mode {physical,container}] [--sync-subtitle
 | `--verbose` | Affiche la sortie ffmpeg en direct (progression, codecs, timing). Par défaut, seule la progression des étapes de workflow est affichée. |
 | `--ref` | Fichier de référence (master : vidéo, chapitres). |
 | `--target` | Fichier à caler. |
-| `--stream-ref` | Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle un sous-titre texte de la langue de la cible, sinon le premier sous-titre texte, sinon le premier audio. |
-| `--stream-target` | Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0, ou avec --type subtitle le premier sous-titre texte. |
+| `--stream-ref` | Flux de référence (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : premier sous-titre d'un .sup / .idx, 0:a:0 d'un média avec audio, sinon premier sous-titre ; type subtitle : sous-titre de la langue de la cible (de sa nature d'abord : texte ou image), puis premier sous-titre, sinon premier audio. |
+| `--stream-target` | Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : comme --stream-ref ; type subtitle : premier sous-titre texte, sinon premier PGS / VobSub. |
 | `--type` | Type d'analyse : auto (détection par extension/flux), audio ou subtitle. (défaut : `auto`) — `auto`, `audio`, `subtitle` |
 | `--output-json` | Calibration écrite dans ce fichier JSON. |
 
@@ -1319,7 +1319,7 @@ muxiveo --cli sync-waveform -i film.mkv --stream 0:a:0 --start 1:00:00 --duratio
 
 ### `subtitle-cues`
 
-Répliques d'une piste de sous-titres texte (axe source, ms) : texte, lignes, position, forcé ; JSON.
+Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null) ; JSON.
 
 ```text
 muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--ffmpeg FFMPEG] [--ffprobe FFPROBE]
@@ -1329,7 +1329,7 @@ muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--ffmpeg FFMPEG] 
 | Option | Effet |
 |---|---|
 | `-i`, `--input` | Fichier de sous-titres (SRT, WebVTT, ASS) ou média qui en contient. |
-| `--stream` | Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte. |
+| `--stream` | Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier PGS / VobSub. |
 | `--ffmpeg` | Chemin ffmpeg override. |
 | `--ffprobe` | Chemin ffprobe override. |
 | `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |
@@ -1340,11 +1340,12 @@ muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--ffmpeg FFMPEG] 
 ```bash
 muxiveo --cli subtitle-cues -i vf.srt
 muxiveo --cli subtitle-cues -i film.mkv --stream 0:s:1
+muxiveo --cli subtitle-cues -i vf.sup
 ```
 
 ### `sync-subtitle-compare`
 
-Comparer deux pistes de sous-titres texte réplique par réplique : mesure libre (calibration, couples, jonctions à relire) ou couples sous une calibration donnée (Synchro Studio) ; JSON.
+Comparer deux pistes de sous-titres (texte, PGS, VobSub) réplique par réplique : mesure libre (calibration, couples, jonctions à relire) ou couples sous une calibration donnée (Synchro Studio) ; JSON.
 
 ```text
 muxiveo --cli sync-subtitle-compare [-h] --ref REF --target TARGET [--stream-ref STREAM_REF]
@@ -1361,8 +1362,8 @@ muxiveo --cli sync-subtitle-compare [-h] --ref REF --target TARGET [--stream-ref
 |---|---|
 | `--ref` | Fichier de référence. |
 | `--target` | Fichier à caler. |
-| `--stream-ref` | Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre texte de la langue de la cible, sinon le premier. |
-| `--stream-target` | Sous-titre à caler (spécificateur FFmpeg) ; omis : premier sous-titre texte. |
+| `--stream-ref` | Sous-titre de référence (spécificateur FFmpeg) ; omis : sous-titre de la langue de la cible (de sa nature d'abord : texte ou image), sinon le premier. |
+| `--stream-target` | Sous-titre à caler (spécificateur FFmpeg) ; omis : premier sous-titre texte, sinon premier PGS / VobSub. |
 | `--calibration` | Position de la cible (calibration JSON) : couples cherchés sous elle, sans mesure. |
 | `--reference-calibration` | Position de la référence (calibration JSON, mode absolu) ; avec --calibration. |
 | `--no-detect-cuts` | Mesure libre : un seul décalage, sans coupure. (défaut : `True`) |
@@ -2748,10 +2749,10 @@ Appelables par `muxiveo --cli call OPÉRATION --request requête.json` ; schéma
 | `profile.show` | Contenu d'un profil décisionnel enregistré. | — |
 | `profile.validate` | Valider un profil décisionnel v1. | — |
 | `schema.get` | Schémas JSON publiés : contrat des jobs, profils, catalogue de l'API. | — |
-| `subtitle.cues` | Lire les répliques d'une piste de sous-titres texte (axe source, ms). | longue |
+| `subtitle.cues` | Lire les répliques d'une piste de sous-titres (texte, ou états d'écran PGS / VobSub ; axe source, ms). | longue |
 | `sync.scan` | Analyser le calage d'une piste (audio ou sous-titres) face à une référence. | longue, écrit |
 | `sync.shift_subtitles` | Recaler des sous-titres texte ou image (décalage ou calibration). | écrit |
-| `sync.subtitle_compare` | Comparer deux pistes de sous-titres texte : mesure libre ou couples sous des calibrations données (Synchro Studio). | longue |
+| `sync.subtitle_compare` | Comparer deux pistes de sous-titres (texte, PGS, VobSub) : mesure libre ou couples sous des calibrations données (Synchro Studio). | longue |
 | `sync.waveform` | Forme d'onde d'une piste audio sur une plage (pics par tranche), données du Synchro Studio. | longue |
 | `system.capabilities` | Capacités de la machine : encodeurs, préréglages, Vulkan, NVOF / TensorRT, moteur vidéo MVO. | longue, GPU |
 | `system.tools` | Commandes d'outils externes résolues par Muxiveo ; avec versions, build et provenance. | — |

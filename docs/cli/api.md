@@ -343,18 +343,20 @@ utilisateur dédié, conteneur, dossiers montés — rôle d'une extension, avec
 
 ## Synchro des sous-titres (`sync.scan`)
 
-Sous-titre ↔ sous-titre (texte) : **appariement réplique par réplique** (texte, ou indices neutres entre langues
-différentes), rapport de cadence évalué d'abord (conversion des vidéos prioritaire si `cadence_auto`), coupes et
-silences placés là où aucune réplique n'est coupée ; corrélation historique en repli. Référence audio : corrélation
-acoustique, inchangée. Mêmes règles que le Synchro Studio, le clic droit du panneau Conteneur, les jobs
+Sous-titre ↔ sous-titre (texte, PGS, VobSub) : **appariement réplique par réplique** (texte ; indices neutres entre
+langues différentes ou entre image et texte ; empreintes entre deux pistes image), rapport de cadence évalué d'abord (conversion des vidéos prioritaire si `cadence_auto`), coupes et
+silences placés là où aucune réplique n'est coupée ; corrélation historique en repli (piste image : activité de ses
+états d'écran). Référence audio : corrélation acoustique, inchangée (piste image : intervalles de ses états
+d'écran). Mêmes règles que le Synchro Studio, le clic droit du panneau Conteneur, les jobs
 (`sources[i].sync`, `--auto-sync-all` : paire audio ↔ audio d'abord, puis sous-titre ↔ sous-titre, puis audio →
 sous-titre) et Hybrid.
 
-- `stream_ref` / `stream_target` omis (≠ explicites) : `0:a:0` pour les types `audio` et `auto` ; type `subtitle` :
-  cible = premier sous-titre texte, référence = sous-titre texte de la langue de la cible, sinon premier sous-titre
-  texte, sinon premier audio. Sélecteur donné : espaces et « ? » final retirés (flux toujours obligatoire), index
+- `stream_ref` / `stream_target` omis (≠ explicites) : `0:a:0` pour le type `audio` ; type `auto` : premier
+  sous-titre d'un `.sup` / `.idx`, `0:a:0` d'un média avec audio, sinon premier sous-titre éligible ; type
+  `subtitle` : cible = premier sous-titre texte, sinon premier PGS / VobSub ; référence = sous-titre de la langue de
+  la cible (de sa nature d'abord : texte ou image), sinon premier sous-titre éligible, sinon premier audio. Sélecteur donné : espaces et « ? » final retirés (flux toujours obligatoire), index
   nu préfixé de l'entrée (`1?` = `0:1`). Refusés avant lecture (`validation`) : un sous-titre désigné explicitement
-  hors des codecs texte de la synchro automatique (image, autre codec ou codec inconnu) ; un flux de nature
+  hors des codecs de la synchro automatique (texte, PGS, VobSub : image DVB, autre codec ou codec inconnu refusés) ; un flux de nature
   inattendue (vidéo, cible audio en type `subtitle`, sous-titre en type `audio`, référence sous-titre d'une cible
   audio) ; un sélecteur donné vide, dont le premier élément est un index non décimal (`0x8`, `010` : écrire `0:8`)
   ou finit par `??` (« ? » seul : vide), qui ne désigne aucun flux ou plusieurs ; aucun flux convenable pour un
@@ -364,7 +366,7 @@ sous-titre) et Hybrid.
   : fichier texte ou sélecteurs égaux une fois normalisés refusés sans sonde, sinon les deux flux effectifs (donnés
   ou par défaut) doivent être établis par la sonde (ni absents, ni ambigus) et distincts.
 - Résultat : `calibration` et, pour une mesure sous-titre ↔ sous-titre, `subtitle_match` (méthode `text` |
-  `layout` | `correlation`, couples, écart médian, `review_zones`, confiance mesurée, provenance de la cadence) ;
+  `layout` | `image` | `correlation`, couples, écart médian, `review_zones`, confiance mesurée, provenance de la cadence) ;
   champ **omis** (jamais `null`) sinon. Le CLI écrit toujours la seule calibration sur stdout et dans
   `--output-json` ; l'enveloppe du mode `events` porte le résultat complet.
 - Jonction sans position sûre : avertissement `sync_unverified` (`kind: junctions`, `zones`), calibration
@@ -375,15 +377,20 @@ sous-titre) et Hybrid.
 
 Données du mode sous-titres du Synchro Studio, pour un client graphique. Temps en millisecondes sur l'axe source
 de chaque piste (sa lecture par FFmpeg sans `-copyts`) ; une réplique est désignée par son rang dans la piste (`id`
-de `subtitle.cues`, rangs des couples), commun aux deux opérations. Pistes texte seulement (SRT, WebVTT, ASS,
-fichier ou piste d'un média) ; sous-titre image : `validation` ; FFmpeg ou FFprobe introuvable : `tool_missing`.
+de `subtitle.cues`, rangs des couples), commun aux deux opérations. Pistes texte (SRT, WebVTT, ASS, fichier ou piste
+d'un média) et image PGS / VobSub (`.sup`, `.idx`, piste d'un média : états d'écran) ; autre sous-titre image :
+`validation` ; FFmpeg ou FFprobe introuvable : `tool_missing`.
 File `analysis`. `codec` : celui de la piste lue (jamais le format intermédiaire du repli FFmpeg).
 
-- `subtitle.cues` : `input`, `stream` facultatif (omis : premier sous-titre texte) ; résultat : flux lu, codec,
-  langue, lecteur (`file`, `matroska-cues`, `matroska`, `ffmpeg`), répliques (`id`, `start_ms`, `end_ms`, `text`,
-  `lines`, `position` `bottom` | `top` | `free`, `italic` = toutes les lignes visibles en italique, `forced`).
+- `subtitle.cues` : `input`, `stream` facultatif (omis : premier sous-titre texte, sinon premier PGS / VobSub) ;
+  résultat : flux lu, codec, langue, lecteur (`file`, `matroska-cues`, `matroska`, `ffmpeg`, `sup`), répliques
+  (`id`, `start_ms`, `end_ms`, `text`, `lines`, `position` `bottom` | `top` | `free`, `italic` = toutes les lignes
+  visibles en italique, `forced`). Piste image : une réplique par état d'écran, `text` null, `lines` vide,
+  `image_id` (même image ⇒ même clé), `line_count` et `box` (x, y, largeur, hauteur en pixels du plan) si l'image
+  est lue, `plane` du résultat ; état resté ouvert : fin d'observation finie (durée du média, sinon début + 5 s).
 - `sync.subtitle_compare` : `ref`, `target`, `stream_ref` / `stream_target` (règles de `sync.scan --type
-  subtitle`, les deux flux doivent être des sous-titres texte).
+  subtitle`, les deux flux doivent être des sous-titres éligibles : texte, PGS, VobSub, paires mixtes comprises ;
+  méthode et couples `image` entre deux pistes image).
   - Sans `calibration` : **mesure libre** (`mode: free`), mêmes calculs que `sync.scan` sous-titre ↔ sous-titre
     et que « Synchro sous-titres » du studio : `detect_cuts`, `cadence` (`video` | `candidate` | `off` |
     `explicit` avec `cadence_reference_fps` et `cadence_target_fps` ; défaut : réglage `[sync]`),

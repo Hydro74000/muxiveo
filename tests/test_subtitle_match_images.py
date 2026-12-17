@@ -212,3 +212,38 @@ def test_many_unique_images_are_anchored_in_bounded_chunks(monkeypatch) -> None:
     assert len(full) >= 0.9 * len(reference) and all(i == j for i, j, _score in full)
     measurement = measure_subtitle_sync(reference, target, signatures=both)
     assert [s.shift_ms for s in measurement.calibration.segments] == [-60_000.0]
+
+
+def _as_text(cues, texts, place, prefix: str = "t"):
+    """Piste texte des mêmes répliques (texte de vérité), placée par ``place``."""
+    out = []
+    for index, (cue, body) in enumerate(zip(cues, texts)):
+        placed = place(cue)
+        if placed is None:
+            continue
+        text = "\n".join(body)
+        out.append(SubtitleCue(placed[0], placed[1], text, cue_id=(prefix, index), plain=text, lines=body,
+                               position=cue.position))
+    return out
+
+
+def test_late_twenty_second_cut_between_images_and_text_is_reanchored() -> None:
+    """Image ↔ texte, aucune ancre (indices neutres seulement) : rupture de 20 s au dernier tiers retrouvée."""
+    reference, signatures, texts = _bitmap_track(n=450, seed=11)
+    cut = reference[300].start_ms - 50
+    target = _as_text(reference, texts, lambda c: (c.start_ms, c.end_ms) if c.start_ms < cut
+                      else (c.start_ms - 20_000, c.end_ms - 20_000))
+    measurement = measure_subtitle_sync(reference, target, signatures=signatures)
+    shifts = [segment.shift_ms for segment in measurement.calibration.segments]
+    assert measurement.method == "layout" and shifts[0] == 0.0 and shifts[-1] == 20_000.0
+
+
+def test_sparse_image_track_over_a_very_long_duration_stays_bounded() -> None:
+    from core.subtitles.match import COARSE_ACTIVITY_WARNING
+
+    reference, signatures, texts = _bitmap_track(n=40, seed=12)
+    spread = [SubtitleCue(i * 5_000_000.0, i * 5_000_000.0 + cue.duration_ms, "", cue_id=cue.cue_id,
+                          image=cue.image, position=cue.position) for i, cue in enumerate(reference)]
+    target = _as_text(spread, texts, lambda c: (c.start_ms + 300, c.end_ms + 300))
+    measurement = measure_subtitle_sync(spread, target, signatures=signatures)
+    assert COARSE_ACTIVITY_WARNING in measurement.warnings

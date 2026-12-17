@@ -936,10 +936,10 @@ class SyncStudioDialog(QDialog):
             self.btn_auto_sub_sync.setIcon(_bolt_icon())
             self.btn_auto_sub_sync.setToolTip(translate_text("Lancer l'alignement automatique des sous-titres"))
             if not self._subtitle_sync_measurable():
-                # Sous-titre image (phase A) : jamais envoyé au lecteur de répliques, raison affichée.
+                # Sous-titre image hors PGS / VobSub : jamais envoyé au lecteur de répliques, raison affichée.
                 self.btn_auto_sub_sync.setEnabled(False)
                 self.btn_auto_sub_sync.setToolTip(translate_text(
-                    "Sous-titre bitmap non pris en charge par la synchro automatique."))
+                    "Sous-titre image non pris en charge par la synchro automatique (PGS et VobSub seuls)."))
             self.btn_auto_sub_sync.clicked.connect(self._run_auto_subtitle_sync)
             ctrl_row.addWidget(self.btn_auto_sub_sync)
         elif self.reference_entry is not None and not self.reference_entry.is_subtitle:
@@ -1907,7 +1907,7 @@ class SyncStudioDialog(QDialog):
         return tuple(converted)
 
     def _subtitle_sync_measurable(self) -> bool:
-        """Sous-titres de la synchro automatique éligibles (sous-titres texte en phase A)."""
+        """Sous-titres de la synchro automatique éligibles (texte, PGS, VobSub)."""
         from core.workflows.sync_ownership import subtitle_sync_eligible
 
         return all(subtitle_sync_eligible(entry) for entry in (self.target_entry, self.reference_entry)

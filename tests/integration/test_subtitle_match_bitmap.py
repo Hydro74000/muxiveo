@@ -126,3 +126,142 @@ def test_short_sup_without_final_clear_falls_back_on_its_state_activity(tmp_path
     measurement = SubtitleSyncScanner().measure(reference, None, target, None)
     assert measurement.method == "correlation"
     assert abs(measurement.calibration.segments[0].shift_ms + 600) <= 20
+
+
+# ── Contrats publics : subtitle.cues, sync.subtitle_compare, sync-scan ────────────────────────────────────────────
+def _service(operation: str, request: dict, ports: dict | None = None):
+    from types import SimpleNamespace
+
+    from core.service import ExecutionContext, ListSink
+    from core.service.catalog import CATALOG
+    from core.service.operations import call
+
+    config = SimpleNamespace(tool_ffprobe="ffprobe", tool_ffmpeg="ffmpeg", tool_mediainfo="mediainfo",
+                             sync_cadence_auto_apply=True, sync_cadence_audio_method="auto")
+    return call(CATALOG, operation, request, ExecutionContext.create(config, ListSink(), ports=ports or {}))
+
+
+def _cli(argv: list[str], capsys) -> object:
+    import json
+
+    from cli.logging import Logger
+    from cli.parser import build_parser
+    from core.config import AppConfig
+
+    args = build_parser().parse_args(argv)
+    assert args.func(args, AppConfig(), Logger(fmt="text")) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_subtitle_cues_of_a_sup_lists_its_screen_states_in_the_service_and_the_cli(tmp_path, capsys) -> None:
+    import json
+
+    from tests._json_schema import result_errors
+
+    film = _film(10, seed=6)
+    path = _sup(tmp_path / "vf.sup", film)
+    result = _service("subtitle.cues", {"input": str(path)})
+    assert result_errors("subtitle.cues", result) == []
+    data = json.loads(json.dumps(result.to_dict()))
+    assert data["reader"] == "sup" and data["codec"] == "hdmv_pgs_subtitle" and data["plane"] == [1920, 1080]
+    assert len(data["cues"]) == len(film)
+    for cue, (_start, _stop, lines) in zip(data["cues"], film):
+        assert cue["text"] is None and cue["lines"] == [] and cue["image_id"]
+        assert cue["line_count"] == len(lines) and cue["box"][0] == 200 and cue["box"][1] == 880
+    assert _cli(["subtitle-cues", "-i", str(path)], capsys) == data
+
+
+def test_pgs_srt_comparison_gives_the_same_pairs_in_the_service_and_the_cli(tmp_path, capsys) -> None:
+    import json
+
+    film = _film(60, seed=8)
+    reference, target = _mkv(tmp_path / "ref.mkv", film), _srt(tmp_path / "tgt.srt", film, shift_s=-0.8)
+    free = json.loads(json.dumps(_service("sync.subtitle_compare", {"ref": str(reference),
+                                                                    "target": str(target)}).to_dict()))
+    assert free["method"] == "layout" and free["stream_ref"] == "0:1"
+    assert [segment["shift_ms"] for segment in free["calibration"]["segments"]] == [800.0]
+    assert len(free["pairs"]) >= 0.9 * len(film) and {pair["kind"] for pair in free["pairs"]} == {"layout"}
+    assert _cli(["sync-subtitle-compare", "--ref", str(reference), "--target", str(target)], capsys) == free
+    placed = _service("sync.subtitle_compare", {"ref": str(reference), "target": str(target),
+                                                "calibration": {"value": free["calibration"]}}).to_dict()
+    assert placed["mode"] == "calibrated" and placed["method"] == "layout"
+    assert [pair["reference"] for pair in placed["pairs"]] == [pair["reference"] for pair in free["pairs"]]
+
+
+def _vobsub_idx(path: Path, film, *, shift_s: float = 0.0) -> Path:
+    from tests.integration.test_subtitle_sources import _idx_sub
+    from tests.test_subtitles_vobsub import shown
+
+    rng, alphabet = random.Random(13), {}
+    events = [(round((start + shift_s) * 1000), shown(min(1000, round((stop - start) * 90_000 / 1024)),
+                                                       rows=_image(lines[:1], rng, alphabet), x=60, y=480))
+              for start, stop, lines in film]
+    return _idx_sub(path, [("fr", events)])
+
+
+def _pgs_without_audio(path: Path, film, **kwargs) -> Path:
+    """MKV vidéo + PGS, sans audio."""
+    return _mkv(path, film, **kwargs)
+
+
+@pytest.mark.parametrize("kind", ["sup", "idx", "mkv"])
+def test_sync_scan_auto_detects_image_subtitles_without_audio(tmp_path, kind) -> None:
+    """Type auto, sélecteurs omis : ``.sup`` / ``.idx`` autonomes et MKV image sans audio lus comme sous-titres (jamais
+    « audio » conclu sur le défaut 0:a:0)."""
+    film = _film(40, seed=9)
+    if kind == "sup":
+        reference, target = _mkv(tmp_path / "ref.mkv", film), _sup(tmp_path / "tgt.sup", film, shift_s=1.0, x=230)
+    elif kind == "idx":
+        reference = _vobsub_idx(tmp_path / "ref", film)
+        target = _vobsub_idx(tmp_path / "tgt", film, shift_s=1.0)
+    else:
+        reference = _pgs_without_audio(tmp_path / "ref.mkv", film)
+        target = _pgs_without_audio(tmp_path / "tgt.mkv", film, shift_s=1.0, x=230)
+    result = _service("sync.scan", {"ref": str(reference), "target": str(target)},
+                      ports={"video_fps": lambda _path: None})
+    assert result.subtitle_match is not None and result.subtitle_match.method in ("image", "correlation")
+    shift = result.calibration["segments"][0]["shift_ms"]
+    # .sup autonome : axe depuis son premier PTS (6 s) ; .idx et MKV : temps du fichier.
+    assert abs(shift - (5000.0 if kind == "sup" else -1000.0)) <= 20, shift
+
+
+def test_sync_scan_explicit_incompatible_selector_is_diagnosed(tmp_path, capsys) -> None:
+    from core.service.errors import ApiError, ErrorCode
+
+    film = _film(12, seed=10)
+    reference, target = _mkv(tmp_path / "ref.mkv", film), _sup(tmp_path / "tgt.sup", film)
+    with pytest.raises(ApiError) as caught:
+        _service("sync.scan", {"ref": str(reference), "target": str(target), "stream_target": "0:a:0"},
+                 ports={"video_fps": lambda _path: None})
+    assert caught.value.code is ErrorCode.VALIDATION
+    from cli.main import main
+    from core.jobs.constants import EXIT_VALIDATION
+
+    assert main(["sync-scan", "--ref", str(reference), "--target", str(target), "--stream-target",
+                 "0:a:0"]) == EXIT_VALIDATION
+    assert "Aucun flux ne correspond à « 0:a:0 » dans tgt.sup" in capsys.readouterr().err
+
+
+def test_audio_master_against_a_pgs_only_target_uses_its_screen_states(tmp_path, monkeypatch) -> None:
+    """Master audio seul, donneur PGS seul (type auto) : branche acoustique sur les intervalles des états d'écran."""
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+    from core.workflows.sync_calibration import SyncCalibration
+
+    film = _film(15, seed=12)
+    reference = tmp_path / "master.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=60", "-c:a", "flac",
+                    str(reference)], check=True, timeout=120)
+    target = _pgs_without_audio(tmp_path / "donor.mkv", film)
+    seen = []
+
+    def acoustic(self, _ref, stream, cues, **_kwargs):
+        seen.append((stream, [(round(cue.start_ms), round(cue.end_ms)) for cue in cues]))
+        return SyncCalibration.linear(-250), 0.7
+
+    monkeypatch.setattr(SubtitleSyncScanner, "acoustic_calibration", acoustic)
+    result = _service("sync.scan", {"ref": str(reference), "target": str(target)},
+                      ports={"video_fps": lambda _path: None})
+    assert result.calibration["segments"][0]["shift_ms"] == -250.0
+    assert seen[0][0] == "0:a:0" and len(seen[0][1]) == len(film)
+    assert all(abs(start - round(film_start * 1000)) <= 1 for (start, _end), (film_start, _stop, _lines)
+               in zip(seen[0][1], film))
