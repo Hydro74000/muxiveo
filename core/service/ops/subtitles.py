@@ -400,3 +400,111 @@ def sync_subtitle_compare(request: SubtitleCompareRequest, ctx: ExecutionContext
                            for a, b in measurement.review_ranges_ms()),
         confidence=round(max(0.0, min(1.0, float(measurement.confidence))), 4),
         cadence_provenance=measurement.cadence_provenance, warnings=measurement.warnings)
+
+
+# ── subtitle.export_images ──────────────────────────────────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class SubtitleExportImagesRequest(Model):
+    """Images d'une piste PGS / VobSub écrites en PNG (RGBA), une par état d'écran affiché."""
+
+    input: Path = field(description="Fichier .sup / .idx ou média qui contient la piste.")
+    output_dir: Path = field(description="Dossier des PNG (créé au besoin).")
+    stream: str | None = field(default=None, description="Flux (spécificateur FFmpeg) ; omis : premier PGS / VobSub.")
+    force: bool = field(default=False, description="Remplacer des PNG déjà présents (sinon refus avant écriture).")
+
+
+@dataclass(frozen=True)
+class SubtitleImageItem(Model):
+    """PNG d'un état d'écran : rang (``id`` de ``subtitle.cues``), instants (ms, axe source), zone visible."""
+
+    id: int = field(description="Rang de l'état d'écran (``id`` de ``subtitle.cues``).", minimum=0)
+    start_ms: float = field(description="Début (ms).")
+    end_ms: float = field(description="Fin (ms).")
+    file: str = field(description="Chemin du PNG écrit.")
+    x: int = field(description="Abscisse de l'image dans le plan (px).")
+    y: int = field(description="Ordonnée de l'image dans le plan (px).")
+    width: int = field(description="Largeur (px).", minimum=1)
+    height: int = field(description="Hauteur (px).", minimum=1)
+
+
+@dataclass(frozen=True)
+class SubtitleExportImagesResult(Model):
+    stream: str = field(description="Flux lu.")
+    codec: str = field(description="Codec FFmpeg de la piste (hdmv_pgs_subtitle, dvd_subtitle).")
+    plane: tuple[int, ...] = field(description="Plan (largeur, hauteur) des états d'écran.")
+    images: tuple[SubtitleImageItem, ...] = field(description="PNG écrits, dans l'ordre de la piste.")
+    warnings: tuple[str, ...] = ()
+
+
+def _image_name(rank: int) -> str:
+    return f"{rank:05d}.png"
+
+
+@operation("subtitle.export_images", request=SubtitleExportImagesRequest, result=SubtitleExportImagesResult,
+           summary="Écrire les images d'une piste PGS / VobSub en PNG (RGBA), une par état d'écran.",
+           long_running=True, progress=True, mutating=True,
+           errors=(*_ERRORS, ErrorCode.OUTPUT_EXISTS, ErrorCode.BUSY))
+def subtitle_export_images(request: SubtitleExportImagesRequest, ctx: ExecutionContext) -> SubtitleExportImagesResult:
+    from core.output_commit import OutputBusyError, OutputExistsError, publish_document
+    from core.png import png_bytes
+    from core.service.errors import ErrorDetail
+    from core.subtitles import pgs, vobsub
+    from core.subtitles.budget import DecodeBudget
+    from core.subtitles.cues import SubtitleSyncError
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, normalized_selector, unusable_selector
+
+    reason = unusable_selector(request.stream)
+    if reason is not None:
+        raise ApiError(ErrorCode.VALIDATION, f"{reason} (stream)")
+    _open_analysis(ctx, request.input)
+    ctx.events.progress(pct=0.0, stage="lecture")
+    scanner = SubtitleSyncScanner(ctx.tool("ffmpeg"), ctx.tool("ffprobe"), cancel_event=ctx.cancel.event)
+    try:
+        track, bitmap = _cancellable_analysis(ctx, lambda: scanner.bitmap_cues(
+            request.input, normalized_selector(request.stream), PreparationCache()))
+    except (SubtitleSyncError, FileNotFoundError) as exc:
+        raise _subtitle_errors(exc, ctx) from exc
+    module = pgs if isinstance(bitmap.track, pgs.PgsTrack) else vobsub
+    shown = [(cue, state) for cue, state in zip(track.cues, bitmap.track.states)
+             if state.key and state.bounds() is not None]
+    folder = Path(request.output_dir).expanduser()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ApiError(ErrorCode.VALIDATION, f"Dossier {folder} inutilisable : {exc}") from exc
+    names = [_image_name(_rank(cue.cue_id, position)) for position, (cue, _state) in enumerate(shown)]
+    if not request.force:
+        taken = [name for name in names if (folder / name).exists()]
+        if taken:
+            raise ApiError(ErrorCode.OUTPUT_EXISTS, f"{len(taken)} PNG déjà présent(s) dans {folder} (premier : "
+                                                    f"{taken[0]}) ; rien n'est écrit sans « force ».")
+    budget = DecodeBudget()
+    written: list[SubtitleImageItem] = []
+    warnings = list(track.warnings)
+    for position, (cue, state) in enumerate(shown):
+        if ctx.cancel.cancelled:
+            raise ApiError(ErrorCode.CANCELLED, f"Export annulé : {len(written)} PNG écrit(s).",
+                           details=[ErrorDetail(f"images[{index}]", item.file) for index, item in enumerate(written)])
+        with module.rendered(state, budget=budget) as image:
+            if image.rgba is None:
+                warnings.append(f"Image {_rank(cue.cue_id, position)} non rendue : aucun PNG.")
+                continue
+            content, x, y = png_bytes(image.rgba), image.x, image.y
+            height, width = image.rgba.shape[:2]
+            warnings.extend(image.warnings)
+        path = folder / names[position]
+        try:
+            publish_document(path, content, force=request.force, mode=0o644)
+        except OutputExistsError as exc:
+            raise ApiError(ErrorCode.OUTPUT_EXISTS, str(exc)) from exc
+        except OutputBusyError as exc:
+            raise ApiError(ErrorCode.BUSY, str(exc)) from exc
+        written.append(SubtitleImageItem(id=_rank(cue.cue_id, position), start_ms=round(float(cue.start_ms), 3),
+                                         end_ms=round(float(cue.end_ms), 3), file=str(path), x=x, y=y, width=width,
+                                         height=height))
+        ctx.events.progress(pct=round(100.0 * (position + 1) / max(1, len(shown)), 1), stage="écriture")
+    for warning in dict.fromkeys(warnings):
+        ctx.events.log("warning", warning)
+    return SubtitleExportImagesResult(stream=str(request.stream or f"0:{bitmap.stream_index}"), codec=bitmap.codec,
+                                      plane=tuple(track.canvas or ()), images=tuple(written),
+                                      warnings=tuple(dict.fromkeys(warnings)))

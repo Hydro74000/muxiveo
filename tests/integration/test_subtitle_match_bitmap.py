@@ -313,3 +313,14 @@ def test_studio_pairs_pgs_with_srt_like_the_service_and_releases_its_pins(tmp_pa
         dialog.close()
         wait(lambda: dialog._shutdown.done.is_set())
     assert not any(pins for key, (_size, pins) in shared_store().cached().items() if key in pinned)
+
+
+def test_images_of_a_real_sup_are_exported_by_the_cli(tmp_path, capsys) -> None:
+    film = _film(6, seed=15)
+    path = _sup(tmp_path / "vf.sup", film)
+    printed = _cli(["subtitle-cues", "-i", str(path), "--images", str(tmp_path / "png")], capsys)
+    assert [item["id"] for item in printed["images"]] == list(range(len(film)))
+    for item in printed["images"]:
+        data = Path(item["file"]).read_bytes()
+        assert data[:8] == b"\x89PNG\r\n\x1a\n" and data[25] == 6  # RGBA
+        assert (item["x"], item["y"]) == (200, 880)

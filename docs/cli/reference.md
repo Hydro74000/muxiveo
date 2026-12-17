@@ -1319,17 +1319,19 @@ muxiveo --cli sync-waveform -i film.mkv --stream 0:a:0 --start 1:00:00 --duratio
 
 ### `subtitle-cues`
 
-Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null) ; JSON.
+Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null), images en PNG avec --images ; JSON.
 
 ```text
-muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--ffmpeg FFMPEG] [--ffprobe FFPROBE]
-                            [--log-format {text,jsonl,events}] [--verbose]
+muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--images DOSSIER] [--force] [--ffmpeg FFMPEG]
+                            [--ffprobe FFPROBE] [--log-format {text,jsonl,events}] [--verbose]
 ```
 
 | Option | Effet |
 |---|---|
-| `-i`, `--input` | Fichier de sous-titres (SRT, WebVTT, ASS) ou média qui en contient. |
-| `--stream` | Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier PGS / VobSub. |
+| `-i`, `--input` | Fichier de sous-titres (SRT, WebVTT, ASS, .sup, .idx) ou média qui en contient. |
+| `--stream` | Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier PGS / VobSub (avec --images : premier PGS / VobSub). |
+| `--images` | PGS / VobSub : écrire l'image de chaque état d'écran en PNG (RGBA) dans ce dossier. |
+| `--force` | Avec --images : remplacer des PNG déjà présents. |
 | `--ffmpeg` | Chemin ffmpeg override. |
 | `--ffprobe` | Chemin ffprobe override. |
 | `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |
@@ -1341,6 +1343,7 @@ muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--ffmpeg FFMPEG] 
 muxiveo --cli subtitle-cues -i vf.srt
 muxiveo --cli subtitle-cues -i film.mkv --stream 0:s:1
 muxiveo --cli subtitle-cues -i vf.sup
+muxiveo --cli subtitle-cues -i film.mkv --stream 0:s:2 --images images/
 ```
 
 ### `sync-subtitle-compare`
@@ -2750,6 +2753,7 @@ Appelables par `muxiveo --cli call OPÉRATION --request requête.json` ; schéma
 | `profile.validate` | Valider un profil décisionnel v1. | — |
 | `schema.get` | Schémas JSON publiés : contrat des jobs, profils, catalogue de l'API. | — |
 | `subtitle.cues` | Lire les répliques d'une piste de sous-titres (texte, ou états d'écran PGS / VobSub ; axe source, ms). | longue |
+| `subtitle.export_images` | Écrire les images d'une piste PGS / VobSub en PNG (RGBA), une par état d'écran. | longue, écrit |
 | `sync.scan` | Analyser le calage d'une piste (audio ou sous-titres) face à une référence. | longue, écrit |
 | `sync.shift_subtitles` | Recaler des sous-titres texte ou image (décalage ou calibration). | écrit |
 | `sync.subtitle_compare` | Comparer deux pistes de sous-titres (texte, PGS, VobSub) : mesure libre ou couples sous des calibrations données (Synchro Studio). | longue |

@@ -66,6 +66,7 @@ CATALOG = Catalog((
     sync.sync_waveform,
     subtitles.subtitle_cues,
     subtitles.sync_subtitle_compare,
+    subtitles.subtitle_export_images,
     calibration.calibration_show,
     calibration.calibration_edit,
     calibration.calibration_compose,

@@ -8,8 +8,6 @@ from __future__ import annotations
 import base64
 import html
 import json
-import struct
-import zlib
 from dataclasses import asdict
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -305,15 +303,10 @@ def png_data_uri(image: np.ndarray) -> str:
 
 
 def png_bytes(image: np.ndarray) -> bytes:
-    """Image RGB 8 bits (H × W × 3) → fichier PNG (sans dépendance d'imagerie)."""
-    height, width = image.shape[:2]
-    raw = b"".join(b"\x00" + np.ascontiguousarray(image[row], dtype=np.uint8).tobytes() for row in range(height))
+    """Image RGB 8 bits (H × W × 3) → fichier PNG (:func:`core.png.png_bytes`)."""
+    from core.png import png_bytes as encode
 
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+    return encode(image)
 
 
 def _findings_html(report: InspectionReport) -> str:

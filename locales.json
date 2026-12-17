@@ -12990,5 +12990,25 @@
   "Texte indisponible (OCR non installé)": {
     "fra": "Texte indisponible (OCR non installé)",
     "eng": "Text unavailable (OCR not installed)"
+  },
+  "Fichier de sous-titres (SRT, WebVTT, ASS, .sup, .idx) ou média qui en contient.": {
+    "fra": "Fichier de sous-titres (SRT, WebVTT, ASS, .sup, .idx) ou média qui en contient.",
+    "eng": "Subtitle file (SRT, WebVTT, ASS, .sup, .idx) or media containing it."
+  },
+  "Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier PGS / VobSub (avec --images : premier PGS / VobSub).": {
+    "fra": "Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier PGS / VobSub (avec --images : premier PGS / VobSub).",
+    "eng": "Stream: FFmpeg specifier (“0:s:1”); omitted: first text subtitle, otherwise first PGS / VobSub (with --images: first PGS / VobSub)."
+  },
+  "PGS / VobSub : écrire l'image de chaque état d'écran en PNG (RGBA) dans ce dossier.": {
+    "fra": "PGS / VobSub : écrire l'image de chaque état d'écran en PNG (RGBA) dans ce dossier.",
+    "eng": "PGS / VobSub: write the image of each screen state as PNG (RGBA) into this folder."
+  },
+  "Avec --images : remplacer des PNG déjà présents.": {
+    "fra": "Avec --images : remplacer des PNG déjà présents.",
+    "eng": "With --images: replace PNG files already present."
+  },
+  "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null), images en PNG avec --images ; JSON.": {
+    "fra": "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null), images en PNG avec --images ; JSON.",
+    "eng": "Cues of a subtitle track (source axis, ms): text, lines, position, forced; PGS / VobSub: screen states (key, lines, image box, null text), images as PNG with --images; JSON."
   }
 }

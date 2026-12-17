@@ -461,3 +461,141 @@ def test_shift_subtitles_protects_the_files_it_reads_and_keeps_the_text_format(t
         with pytest.raises(Exception, match=message):
             _call("sync.shift_subtitles", {"input": str(text), **request})
     assert text.read_text(encoding="utf-8") == _srt(tmp_path / "copy.srt", _film(5)).read_text(encoding="utf-8")
+
+
+# ── subtitle.export_images ──────────────────────────────────────────────────────────────────────────────────────
+def _read_png(data: bytes):
+    """PNG 8 bits (filtre 0) → tableau H × W × canaux, type de couleur."""
+    import struct
+    import zlib
+
+    import numpy as np
+
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    position, idat, header = 8, b"", None
+    while position < len(data):
+        (length,) = struct.unpack(">I", data[position:position + 4])
+        kind, body = data[position + 4:position + 8], data[position + 8:position + 8 + length]
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+        position += 12 + length
+    width, height, _depth, color_type = header[:4]
+    channels = {2: 3, 6: 4}[color_type]
+    rows = np.frombuffer(zlib.decompress(idat), np.uint8).reshape(height, 1 + width * channels)
+    assert not rows[:, 0].any()
+    return rows[:, 1:].reshape(height, width, channels), color_type
+
+
+@pytest.fixture
+def pgs_source(monkeypatch, tmp_path):
+    """Piste PGS en mémoire (deux images, chacune effacée) servie par ``bitmap_cues`` : aucun outil lancé."""
+    from core.subtitles.pgs import track_from_segments
+    from core.subtitles.sources import BitmapTrack
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, bitmap_cue_track
+    from tests.test_subtitles_pgs import clear, show, stamped
+
+    track = track_from_segments(stamped((1.0, show([[1, 1, 0, 1]] * 3, x=100, y=900)), (2.0, clear()),
+                                        (3.0, show([[1, 0], [0, 1]], x=40, y=60)), (4.0, clear())))
+    bitmap = BitmapTrack(track, 0, "sup", "hdmv_pgs_subtitle", 0)
+    source = tmp_path / "vf.sup"
+    source.write_bytes(b"")
+    monkeypatch.setattr(SubtitleSyncScanner, "bitmap_cues", lambda self, path, stream, cache=None, pin=False: (
+        bitmap_cue_track(path, bitmap, {"format": {"duration": "10"}}), bitmap))
+    return source, bitmap
+
+
+def test_export_images_writes_one_rgba_png_per_shown_state(pgs_source, tmp_path):
+    import os
+
+    from core.subtitles import pgs
+
+    source, bitmap = pgs_source
+    result, _sink = _call("subtitle.export_images", {"input": str(source), "output_dir": str(tmp_path / "out")})
+    assert result_errors("subtitle.export_images", result) == []
+    shown = [state for state in bitmap.track.states if state.key]
+    assert [item.id for item in result.images] == [0, 1] and len(shown) == 2
+    for item, state in zip(result.images, shown):
+        data = Path(item.file).read_bytes()
+        pixels, color_type = _read_png(data)
+        with pgs.rendered(state) as image:
+            assert color_type == 6 and (pixels == image.rgba).all()
+            assert (item.x, item.y, item.width, item.height) == (image.x, image.y, *image.rgba.shape[1::-1])
+        assert Path(item.file).name == f"{item.id:05d}.png" and os.stat(item.file).st_mode & 0o777 == 0o644
+    assert (result.images[0].start_ms, result.images[0].end_ms) == (1000.0, 2000.0)
+
+
+def test_export_images_refuses_existing_pngs_before_writing_unless_forced(pgs_source, tmp_path):
+    source, _bitmap = pgs_source
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "00001.png").write_bytes(b"autre")
+    with pytest.raises(ApiError) as caught:
+        _call("subtitle.export_images", {"input": str(source), "output_dir": str(out)})
+    assert caught.value.code is ErrorCode.OUTPUT_EXISTS and not (out / "00000.png").exists()
+    result, _sink = _call("subtitle.export_images", {"input": str(source), "output_dir": str(out), "force": True})
+    assert len(result.images) == 2 and (out / "00001.png").read_bytes()[:4] == b"\x89PNG"
+
+
+def test_export_images_never_replaces_a_png_created_after_the_check(pgs_source, tmp_path, monkeypatch):
+    """Destination apparue entre le contrôle et la publication (autre écrivain) : conservée, ``output_exists``."""
+    import core.png as png_mod
+
+    source, _bitmap = pgs_source
+    out = tmp_path / "out"
+    real = png_mod.png_bytes
+    calls = []
+
+    def racing(image):
+        calls.append(1)
+        if len(calls) == 2:
+            (out / "00001.png").write_bytes(b"concurrent")
+        return real(image)
+
+    monkeypatch.setattr(png_mod, "png_bytes", racing)
+    with pytest.raises(ApiError) as caught:
+        _call("subtitle.export_images", {"input": str(source), "output_dir": str(out)})
+    assert caught.value.code is ErrorCode.OUTPUT_EXISTS
+    assert (out / "00001.png").read_bytes() == b"concurrent" and (out / "00000.png").exists()
+
+
+def test_export_images_cancelled_after_the_first_png_lists_it(pgs_source, tmp_path, monkeypatch):
+    from core.service import ExecutionContext, ListSink
+    from core.service.catalog import CATALOG
+    from core.service.context import CancelToken
+    from core.service.operations import call
+    import core.output_commit as commit
+
+    source, _bitmap = pgs_source
+    cancel = CancelToken()
+    real = commit.publish_document
+
+    def publish(*args, **kwargs):
+        path = real(*args, **kwargs)
+        cancel.cancel()
+        return path
+
+    monkeypatch.setattr(commit, "publish_document", publish)
+    config = SimpleNamespace(tool_ffprobe="ffprobe", tool_ffmpeg="ffmpeg", tool_mediainfo="mediainfo",
+                             sync_cadence_auto_apply=True, sync_cadence_audio_method="auto")
+    with pytest.raises(ApiError) as caught:
+        call(CATALOG, "subtitle.export_images", {"input": str(source), "output_dir": str(tmp_path / "out")},
+             ExecutionContext.create(config, ListSink(), cancel=cancel))
+    assert caught.value.code is ErrorCode.CANCELLED
+    assert [detail.message for detail in caught.value.details] == [str(tmp_path / "out" / "00000.png")]
+    assert not (tmp_path / "out" / "00001.png").exists()
+
+
+def test_export_images_cli_prints_the_service_result(pgs_source, tmp_path, capsys):
+    from cli.logging import Logger
+    from cli.parser import build_parser
+    from core.config import AppConfig
+
+    source, _bitmap = pgs_source
+    service, _sink = _call("subtitle.export_images", {"input": str(source), "output_dir": str(tmp_path / "a")})
+    args = build_parser().parse_args(["subtitle-cues", "-i", str(source), "--images", str(tmp_path / "b")])
+    assert args.func(args, AppConfig(), Logger(fmt="text")) == 0
+    printed = json.loads(capsys.readouterr().out)
+    expected = json.loads(json.dumps(service.to_dict()).replace(str(tmp_path / "a"), str(tmp_path / "b")))
+    assert printed == expected

@@ -23,7 +23,7 @@ EXPECTED: dict[str, tuple[str, bool]] = {
         "encode_preset.show", "hdr.inspect", "media.bluray_titles", "media.inspect", "media.preview",
         "media.validate", "nvencc.status", "plugins.list", "profile.capture", "profile.delete", "profile.list",
         "profile.preview", "profile.save", "profile.show", "profile.validate", "schema.get", "subtitle.cues",
-        "sync.scan", "sync.shift_subtitles", "sync.subtitle_compare", "sync.waveform", "system.capabilities",
+        "subtitle.export_images", "sync.scan", "sync.shift_subtitles", "sync.subtitle_compare", "sync.waveform", "system.capabilities",
         "system.tools", "system.version", "tmdb.details", "tmdb.search", "workdir.list")},
     **{name: (_J, False) for name in (
         "media.run", "media.extract", "media.batch", "profile.apply", "profile.batch", "hybrid.plan", "hybrid.run",

@@ -7,14 +7,14 @@ processus), le worker `serve` (JSON-RPC sur stdio, plusieurs jobs) et l'import P
 
 ## Catalogue
 
-58 opérations, par famille :
+59 opérations, par famille :
 
 | Famille | Opérations |
 |---|---|
 | Média | `media.inspect`, `media.validate`, `media.preview`, `media.run`, `media.batch`, `media.extract`, `media.bluray_titles` |
 | Encodage | `encode.preview_capture`, `encode_preset.list/show/save/import/export/delete` |
 | HDR | `hdr.inspect`, `hdr.patch` |
-| Synchro | `sync.scan`, `sync.subtitle_compare`, `subtitle.cues`, `sync.shift_subtitles`, `sync.waveform`, `calibration.show/edit/compose/invert` |
+| Synchro | `sync.scan`, `sync.subtitle_compare`, `subtitle.cues`, `subtitle.export_images`, `sync.shift_subtitles`, `sync.waveform`, `calibration.show/edit/compose/invert` |
 | Hybrid | `hybrid.plan`, `hybrid.run` |
 | Profils, TMDB | `profile.validate/preview/apply/batch`, `profile.list/show/save/delete/capture`, `tmdb.search`, `tmdb.details` |
 | Système | `system.version`, `system.tools`, `system.capabilities`, `schema.get`, `config.path/show/get/set/unset/reset`, `workdir.list/clean`, `plugins.list/install/update/remove`, `nvencc.status/install/remove`, `app.update_install` |
@@ -388,6 +388,13 @@ File `analysis`. `codec` : celui de la piste lue (jamais le format intermédiair
   visibles en italique, `forced`). Piste image : une réplique par état d'écran, `text` null, `lines` vide,
   `image_id` (même image ⇒ même clé), `line_count` et `box` (x, y, largeur, hauteur en pixels du plan) si l'image
   est lue, `plane` du résultat ; état resté ouvert : fin d'observation finie (durée du média, sinon début + 5 s).
+- `subtitle.export_images` (`mutating`, CLI `subtitle-cues --images DOSSIER [--force]`) : `input`, `output_dir`
+  (créé au besoin), `stream` facultatif (omis : premier PGS / VobSub ; piste texte : `validation`), `force` ; un PNG
+  RGBA par état d'écran affiché (`<id>.png`, `id` de `subtitle.cues`, zone visible), résultat : `images` (`id`,
+  instants, `file`, `x`, `y`, `width`, `height`), `plane`. Sans `force`, tout PNG déjà présent est refusé avant la
+  première écriture (`output_exists`), puis chaque PNG est publié sans remplacement sous réservation (`busy` si un
+  autre écrivain le tient, `output_exists` s'il apparaît entre-temps) ; annulation vérifiée entre deux PNG :
+  `cancelled`, PNG déjà écrits listés dans `details`.
 - `sync.subtitle_compare` : `ref`, `target`, `stream_ref` / `stream_target` (règles de `sync.scan --type
   subtitle`, les deux flux doivent être des sous-titres éligibles : texte, PGS, VobSub, paires mixtes comprises ;
   méthode et couples `image` entre deux pistes image).

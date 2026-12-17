@@ -27,10 +27,13 @@ def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
 def add_subtitle_parsers(sub: Any) -> None:
     cues = sub.add_parser("subtitle-cues", help="Répliques d'une piste de sous-titres (texte, PGS, VobSub ; JSON).")
     cues.add_argument("-i", "--input", required=True, metavar="FICHIER",
-                      help="Fichier de sous-titres (SRT, WebVTT, ASS) ou média qui en contient.")
+                      help="Fichier de sous-titres (SRT, WebVTT, ASS, .sup, .idx) ou média qui en contient.")
     cues.add_argument("--stream", default=None,
                       help="Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier "
-                           "PGS / VobSub.")
+                           "PGS / VobSub (avec --images : premier PGS / VobSub).")
+    cues.add_argument("--images", metavar="DOSSIER", default=None,
+                      help="PGS / VobSub : écrire l'image de chaque état d'écran en PNG (RGBA) dans ce dossier.")
+    cues.add_argument("--force", action="store_true", help="Avec --images : remplacer des PNG déjà présents.")
     _add_runtime_options(cues)
     cues.set_defaults(func=cmd_subtitle_cues)
 
@@ -93,11 +96,20 @@ def build_compare_request(args: argparse.Namespace) -> dict[str, Any]:
     return request
 
 
+def build_export_request(args: argparse.Namespace) -> dict[str, Any]:
+    request = build_cues_request(args)
+    request.update({"output_dir": args.images, "force": bool(args.force)})
+    return request
+
+
 def cmd_subtitle_cues(args: argparse.Namespace, config: AppConfig, logger: Logger) -> int:
+    """``subtitle-cues`` (``subtitle.cues``) ; avec ``--images`` : ``subtitle.export_images``."""
+    name, request = (("subtitle.export_images", build_export_request(args)) if args.images is not None
+                     else ("subtitle.cues", build_cues_request(args)))
     with interrupt_guard(CancelToken()) as cancel:
-        result, ctx = run_operation("subtitle.cues", build_cues_request(args), config=config, logger=logger,
-                                    overrides=overrides_from_args(args), cancel=cancel, documents=argv_documents(args))
-    return _print_result(args, "subtitle.cues", result, ctx)
+        result, ctx = run_operation(name, request, config=config, logger=logger, overrides=overrides_from_args(args),
+                                    cancel=cancel, documents=argv_documents(args))
+    return _print_result(args, name, result, ctx)
 
 
 def cmd_sync_subtitle_compare(args: argparse.Namespace, config: AppConfig, logger: Logger) -> int:
