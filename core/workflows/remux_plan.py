@@ -32,6 +32,7 @@ from core.workflows.common.metadata import matroska_video_tag_args
 from core.workflows.common.sync_rewrite import (
     BITMAP_REWRITE_SUBTITLE_CODECS,
     audio_bitrate_kbps_from_display_info,
+    converted,
     normalized_rewrite_codec,
     requested_audio_reencode,
 )
@@ -1033,7 +1034,8 @@ def plan_remux(
                 stream_index=mapped.stream_index,
                 entry_id=mapped.track.entry_id,
                 track_type=mapped.track.track_type,
-                codec=mapped.track.codec,
+                # Sous-titre image converti par OCR : texte en sortie (la préparation garde le codec source).
+                codec="subrip" if converted(mapped.track) else mapped.track.codec,
             ))
             mapped_track_entries.append(mapped.track)
     except RemuxError as exc:

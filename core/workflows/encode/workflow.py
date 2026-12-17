@@ -243,6 +243,7 @@ from core.workflows.encode.planning.offsets import (
     track_offset_ms as _track_offset_ms_plan,
     track_time_offset_mode_lookup as _track_time_offset_mode_lookup_plan,
     track_time_offset_calibration_lookup as _track_time_offset_calibration_lookup_plan,
+    subtitle_conversion_lookup,
     video_map_arg as _video_map_arg_plan,
 )
 from core.workflows.encode.planning.preview import (
@@ -1634,7 +1635,7 @@ class EncodeWorkflow(QObject):
         calibration_lookup = _track_time_offset_calibration_lookup_plan(config)
         rewrite_remap: dict[tuple[Path, int, str], tuple[int, int]] = {}
         timestamp_offsets: dict[Path, float] = {}
-        conversions = {(("subtitle", path, index)): value for (path, index), value in config.subtitle_conversions.items()}
+        conversions = subtitle_conversion_lookup(config)
         if (allow_sync_rewrite and not self._sync_rewrite_enabled
                 and any(key not in conversions for key in calibration_lookup)):
             raise EncodeError(
@@ -1725,6 +1726,11 @@ class EncodeWorkflow(QObject):
                 rewrite_remap[map_key] = (next_input_index, 0)
                 offset_lookup.pop((track_type, Path(source_path), int(source_stream_index)), None)
                 next_input_index += 1
+            remapped = {(Path(path), int(index), kind) for path, index, kind in rewrite_remap}
+            missing = [key for key in conversions if (key[1], key[2], key[0]) not in remapped]
+            if missing:
+                raise EncodeError("Conversion OCR non réalisée pour un sous-titre image "
+                                  f"(#{missing[0][2]} de {Path(missing[0][1]).name}) : jamais copié en image.")
             if any(key[2] == "audio" for key in rewrite_remap):
                 # La vidéo peut venir d'une autre source qui porte son propre
                 # pré-roll audio, même si cet audio n'est pas sélectionné.
@@ -4897,7 +4903,10 @@ class EncodeWorkflow(QObject):
         )
 
     def _sync_rewrite_errors(self, config: EncodeConfig) -> list[str]:
-        converted = {("subtitle", Path(path), int(index)) for path, index in config.subtitle_conversions}
+        try:
+            converted = set(subtitle_conversion_lookup(config))
+        except EncodeError as exc:
+            return [str(exc)]
         if not self._sync_rewrite_enabled and any(key not in converted
                                                   for key in _track_time_offset_calibration_lookup_plan(config)):
             return [

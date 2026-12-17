@@ -99,9 +99,56 @@ def test_converted_track_on_the_encode_routes(tmp_path, backend) -> None:
         video=VideoEncodeSettings(codec="copy"), audio_tracks=[], copy_subtitles=False,
         subtitle_tracks=[(source, 1)], keep_chapters=False, mux_backend=backend,
         track_time_offsets=[TrackOffset("subtitle", source, 1, calibration=SILENCE.to_dict())],
-        subtitle_conversions={(source, 1): ("srt", "fre")})
+        subtitle_entry_ids=["sous-titre"], subtitle_conversions={"sous-titre": ("srt", "fre")})
     workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=False, generate_nfo=False)
     state = wait_task(workflow.run(config), timeout=180.0)
     assert state["failed"] is None, state["failed"]
     assert [(start, text) for start, _duration, text in _text(config.output, language=False)] == [(1000, "Bonjour."),
                                                                                   (5000, "Bonjour.")]
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("shift, expected", [(400, [(1400, 2000, "Bonjour.")]), (-1500, [(0, 1500, "Bonjour.")])])
+def test_forced_container_offset_is_kept_by_a_physical_conversion(tmp_path, backend, shift, expected) -> None:
+    source = _source(tmp_path)
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
+    for track in tracks:
+        if track.track_type == "subtitle":
+            track.subtitle_convert, track.language = "srt", "fre"
+            track.time_shift_ms, track.sync_rewrite_mode = shift, "offset"
+    output = tmp_path / f"forced_{backend}.mkv"
+    config = RemuxConfig(sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+                         track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+                         mux_backend=backend, work_dir=tmp_path / f"forced_work_{backend}", sync_mode="physical")
+    state = wait_task(RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").run(config), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    assert _text(output) == expected  # réplique à cheval sur zéro rognée, jamais perdue
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_vobsub_is_converted_on_the_remux_routes(tmp_path, backend) -> None:
+    from tests.test_subtitles_vobsub import _mkv as vobsub_mks
+    from tests.test_subtitles_vobsub import shown
+
+    subtitle = tmp_path / "in.mks"
+    vobsub_mks(subtitle, [(1000, None, shown(176, rows=[[1] * 20] * 12))])  # 176 unités ≈ 2,003 s
+    source = tmp_path / "vobsub.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(subtitle),
+            "-map", "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "copy", str(source))
+    output = _remux(tmp_path, source, backend, "container", SILENCE, rewrite=True)
+    texts = _text(output)
+    assert [(start, text) for start, _duration, text in texts] == [(1000, "Bonjour."), (5000, "Bonjour.")]
+    assert texts[0][1] == 1000 and abs(texts[1][1] - 1003) <= 12  # fin à une unité SPU près
+
+
+def test_edited_language_is_written_in_the_extracted_matroska(tmp_path) -> None:
+    from core.jobs import extract as ex
+    from tests.test_ocr_text import _session
+
+    source = _source(tmp_path)
+    info = FileInspector().inspect(source)
+    stream = info.subtitle_tracks[0].index
+    output = tmp_path / "piste.mks"
+    ex.extract(info, ex.plan_track(info, str(stream), convert="srt", container=True, language="fre"), output,
+               tools=ex.ExtractTools("ffmpeg", ffprobe="ffprobe"), run=lambda *_a: None, ocr=_session())
+    assert MatroskaReader(output).tracks()[0].language == "fre"

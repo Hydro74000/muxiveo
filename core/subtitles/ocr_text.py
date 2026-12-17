@@ -150,11 +150,12 @@ def text_track_entry(track: MatroskaTrack, language: str = "") -> MatroskaTrack:
 def write_ocr_text(source: Path, stream: int | str | None, calibration, destination: Path, *, session: OcrSession,
                    language: str, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                    observation_end_ms: float | None = None, cancel_event: threading.Event | None = None,
-                   keep_origin: bool = False, srt: bool | None = None) -> TextArtifact:
+                   keep_origin: bool = False, srt: bool | None = None, entry_language: str = "") -> TextArtifact:
     """Piste image de ``source`` reconnue par OCR et écrite dans ``destination`` : Matroska ``S_TEXT/UTF8`` placé
     comme l'artefact image recalé (axe source de la piste → sortie par ``calibration``), ou SRT (``srt``, défaut :
     extension ``.srt``). ``keep_origin``
-    : origine de lecture rendue (fichier autonome, comme :func:`core.subtitles.bitmap_artifact.write_retimed_bitmap`).
+    : origine de lecture rendue (fichier autonome, comme :func:`core.subtitles.bitmap_artifact.write_retimed_bitmap`) ;
+    ``entry_language`` : langue imposée à la piste écrite.
     OCR indisponible : :class:`OcrUnavailable` ; annulation : ``SubtitleSyncError``."""
     from core.workflows.sync_calibration import SyncCalibration
 
@@ -178,8 +179,10 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
         if destination.suffix.lower() == ".srt" if srt is None else srt:
             destination.write_text(srt_content(placed), encoding="utf-8", newline="\n")
             return TextArtifact(destination, text, text.warnings)
-        # Langue de la piste demandée posée sur une source qui n'en porte pas (.sup, .sup de la lecture unique).
-        override = "" if bitmap.reader == "matroska" or not language or language == "und" else language
+        # Langue posée sur la piste écrite : ``entry_language`` (modifiée dans le tableau), sinon celle de la piste
+        # demandée pour une source qui n'en porte pas (.sup, .sup de la lecture unique).
+        override = entry_language or ("" if bitmap.reader == "matroska" or not language or language == "und"
+                                      else language)
         _write_matroska(Path(source), bitmap, placed, destination, cancel_event, source_track, override)
         return TextArtifact(destination, text, text.warnings)
     finally:

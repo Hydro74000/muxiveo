@@ -152,6 +152,17 @@ def plan_sync_rewrites(
     return tracks, intents
 
 
+def require_conversions_done(config: RemuxConfig) -> None:
+    """Après les préparations : aucune piste sélectionnée encore à convertir par OCR (sinon l'image serait copiée à
+    la place du texte demandé) ; ``RemuxError``."""
+    selected = {(int(item[0]), str(item[2])) for item in config.track_order if len(item) > 2}
+    for source in config.sources:
+        for track in source.tracks:
+            if converted(track) and (not selected or (source.file_index, track.entry_id) in selected):
+                raise RemuxError(f"Conversion OCR non réalisée pour le sous-titre image #{track.mkv_tid} : "
+                                 "jamais copié en image.")
+
+
 def audio_rewrite_preserve_source(track) -> bool:
     """Réécriture aux paramètres de la source (codec, débit) : aucune variante demandée sur la piste."""
     source_codec = normalized_rewrite_codec(str(getattr(track, "orig_codec", "") or getattr(track, "codec", "") or ""))

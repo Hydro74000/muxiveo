@@ -664,8 +664,9 @@ class EncodeConfig:
     track_meta_edits: list[TrackMetaEdit] = field(default_factory=list)
     # Décalages temporels par piste (ms), appliqués directement au runtime encode.
     track_time_offsets: list[TrackTimeOffset] = field(default_factory=list)
-    #: Sous-titres image convertis en texte par OCR : (source, index) → (conversion ``srt``, langue de la piste).
-    subtitle_conversions: dict[tuple[Path, int], tuple[str, str]] = field(default_factory=dict)
+    #: Sous-titres image convertis en texte par OCR : identifiant de ligne (``subtitle_entry_ids``) → (conversion
+    #: ``srt``, langue de la piste) ; clé (source, index) résolue à l'usage (chemins absolus, alias, artefact P7).
+    subtitle_conversions: dict[str, tuple[str, str]] = field(default_factory=dict)
     file_title:       str          = ""     # balise Title du segment de sortie
     duration_s:       float | None = None   # requis pour le mode taille cible
     #: Taille du fichier complet (Mio) visée par les pistes vidéo en mode taille.

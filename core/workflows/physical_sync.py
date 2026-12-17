@@ -15,7 +15,7 @@ from core.workflows.common.audio_timestamps import (
 
 from core.workflows.remux_models import RemuxError, SourceInput
 from core.workflows.remux_mapping import resolve_mapped_tracks, track_sync_payload
-from core.workflows.sync_calibration import SyncCalibration, effective_calibration
+from core.workflows.sync_calibration import SyncCalibration, effective_calibration, resolve_track_sync
 from core.workflows.common.sync_rewrite import (
     BITMAP_REWRITE_SUBTITLE_CODECS,
     SYNC_AUDIO_ORIGIN_FILTER,
@@ -271,7 +271,11 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
         planned = _planned_calibration(config, mapped_tracks, mapped)
         conversion = converted(track)
         if planned is None and conversion:
-            planned = SyncCalibration.linear(0.0)  # converti en texte sans recalage
+            # Converti sans recalage préparé : son décalage conteneur (mode « offset » forcé compris), que la piste
+            # substituée ne porte plus, est intégré à la conversion.
+            offset_ms, _calibration = resolve_track_sync(track_sync_payload(config, track, mapped.source_file_index),
+                                                         int(track.time_shift_ms or 0), track.track_type)
+            planned = SyncCalibration.linear(float(offset_ms))
         if planned is None:
             continue
         calibration = planned

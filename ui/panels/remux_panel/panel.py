@@ -73,6 +73,7 @@ from core.workflows.sync_links import (
     measure_track,
     same_applied_sync,
 )
+from core.workflows.common.sync_rewrite import converted
 from core.workflows.sync_ownership import StudioResult
 from core.workflows.sync_panel_state import (
     CURRENT as _SYNC_CURRENT,
@@ -2772,8 +2773,9 @@ class RemuxPanel(QWidget):
             frame_duration_ms=frame_duration_ms(self._output_frame_rate()),
             ignored_pairs=self._ignored_cue_pairs,
             output_positions=output_positions if action is not None else None,
+            # Piste convertie par OCR : toujours réécrite (coupes et cadence comprises), même réécriture désactivée.
             rewrite_disabled=(str(self._workflow_options.get("sync_mode", "") or "") != "physical"
-                              and not self._config.sync_rewrite_enabled),
+                              and not self._config.sync_rewrite_enabled and not converted(entry)),
             listen_plan=((lambda dialog: listen_plan(self, action(dialog), entry, reference_entry))
                          if action is not None else None),
             listen_memory=self._listen_memory,

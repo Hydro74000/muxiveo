@@ -76,4 +76,40 @@ def test_encode_bridge_passes_the_conversions(tmp_path: Path) -> None:
     encode = EncodeConfig(source=remux.sources[0].path, output=tmp_path / "enc.mkv",
                           video=VideoEncodeSettings(codec="copy"))
     merged = merge_remux_into_encode_config(encode, remux)
-    assert merged.subtitle_conversions == {(remux.sources[0].path, 1): ("srt", "fre")}
+    pgs = remux.sources[0].tracks[1]
+    assert merged.subtitle_conversions == {pgs.entry_id: ("srt", "fre")}
+
+
+def test_encode_conversions_follow_their_line_not_their_stream(tmp_path: Path) -> None:
+    from core.workflows.encode import EncodeConfig, VideoEncodeSettings
+    from core.workflows.encode.models import EncodeError
+    from core.workflows.encode.planning.offsets import subtitle_conversion_lookup
+
+    source, alias = tmp_path / "film.mkv", tmp_path / "work" / "film.alias.mkv"
+    config = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy"),
+                          subtitle_tracks=[(source, 3), (alias, 3)], subtitle_entry_ids=["image", "texte"],
+                          subtitle_conversions={"texte": ("srt", "fre")})
+    assert subtitle_conversion_lookup(config) == {("subtitle", alias, 3): ("srt", "fre")}  # seconde occurrence
+    orphan = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy"),
+                          subtitle_tracks=[(source, 3)], subtitle_entry_ids=["image"],
+                          subtitle_conversions={"ailleurs": ("srt", "fre")})
+    with pytest.raises(EncodeError, match="introuvable"):
+        subtitle_conversion_lookup(orphan)
+
+
+def test_other_calibrated_tracks_stay_refused_with_rewrite_disabled(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.sync_calibrations = {"0": {"segments": [{"start_ms": 0, "shift_ms": 0},
+                                                   {"start_ms": 10_000, "shift_ms": 900}]}}
+    config.sources[0].tracks.append(TrackEntry(3, "audio", "EAC3", "", "fre", ""))
+    config.track_order.append((0, 3, config.sources[0].tracks[-1].entry_id))
+    with pytest.raises(RemuxError, match="réécriture sync réelle est requise"):
+        plan_sync_rewrites(config, resolve_mapped_tracks(config), SyncRewriteSettings(enabled=False))
+
+
+def test_an_unmade_conversion_is_refused(tmp_path: Path) -> None:
+    from core.workflows.remux_sync_rewrite import require_conversions_done
+
+    with pytest.raises(RemuxError, match="jamais copié en image"):
+        require_conversions_done(_config(tmp_path))
+    require_conversions_done(_config(tmp_path, convert=""))

@@ -57,6 +57,7 @@ from core.matroska.writer import (
 )
 from core.workflows.encode.planning.offsets import (
     track_time_offset_calibration_lookup,
+    subtitle_conversion_lookup,
     track_time_offset_lookup,
     track_time_offset_mode_lookup,
 )
@@ -556,8 +557,7 @@ def rewrite_native_sync_tracks(
     offsets = track_time_offset_lookup(config)
     modes = track_time_offset_mode_lookup(config)
     calibrations = track_time_offset_calibration_lookup(config)
-    conversions = {("subtitle", Path(path), int(index)): value
-                   for (path, index), value in config.subtitle_conversions.items()}
+    conversions = subtitle_conversion_lookup(config)
     if service is None and any(key not in conversions for key in calibrations):
         raise EncodeError(
             "Synchronisation multi-segments : la réécriture sync réelle est requise "
@@ -586,6 +586,8 @@ def rewrite_native_sync_tracks(
         convert, language = conversions.get(key, ("", ""))
         rewriter = (service or converter) if convert else service
         if rewriter is None:
+            if convert:
+                raise EncodeError("Conversion OCR demandée sans convertisseur : jamais une copie de l'image.")
             return None
         if not convert and offset_ms == 0 and calibration is None:
             return None
@@ -674,6 +676,10 @@ def rewrite_native_sync_tracks(
         path = _rewrite("subtitle", subtitle_path, subtitle_index)
         if path is not None:
             result.subtitles[(subtitle_path, subtitle_index)] = path
+    missing = [key for key in conversions if (key[1], key[2]) not in result.subtitles]
+    if missing:
+        raise EncodeError(f"Conversion OCR non réalisée pour un sous-titre image (#{missing[0][2]} de "
+                          f"{Path(missing[0][1]).name}) : jamais copié en image.")
     return result
 
 

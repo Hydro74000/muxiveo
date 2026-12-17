@@ -79,6 +79,7 @@ from core.workflows.remux_sync_rewrite import (
     finalize_native_rewrite_shifts,
     prepare_native_sync_rewrites,
     probe_origin_payload,
+    require_conversions_done,
 )
 from core.matroska.validation import interleave_warning_lines, mux_track_labels
 from core.workflows.common.native_stream_inputs import (
@@ -659,6 +660,7 @@ def run_native_remux(
                 if native_rewrites:
                     log_step(2, "Réécriture réelle des décalages audio/sous-titres (assemblage natif)")
                 _check_cancel()
+            require_conversions_done(prepared_config)
             execution_plan = (plan if prepared_config is runtime_config else None) or plan_remux(
                 prepared_config, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin,
             )

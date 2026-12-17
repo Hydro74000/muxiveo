@@ -191,7 +191,7 @@ def merge_remux_into_encode_config(
         _append_track_offset(TrackType.AUDIO.value, src_path, audio_settings.stream_index, audio_entry)
 
     sub_offset = audio_offset + len(encode_cfg.audio_tracks)
-    subtitle_conversions: dict[tuple[Path, int], tuple[str, str]] = {}
+    subtitle_conversions: dict[str, tuple[str, str]] = {}
     for sub_order, (sub_path, subtitle_entry) in enumerate(sub_lines):
         sub_sid = subtitle_entry.mkv_tid
         edit = _make_edit(sub_offset + sub_order, subtitle_entry)
@@ -199,8 +199,7 @@ def merge_remux_into_encode_config(
             track_meta_edits.append(edit)
         _append_track_offset(TrackType.SUBTITLE.value, sub_path, sub_sid, subtitle_entry)
         if converted(subtitle_entry):
-            subtitle_conversions[(Path(sub_path), int(sub_sid))] = (subtitle_entry.subtitle_convert,
-                                                                    subtitle_entry.language)
+            subtitle_conversions[subtitle_entry.entry_id] = (subtitle_entry.subtitle_convert, subtitle_entry.language)
 
     chapter_overrides = remux_cfg.chapter_overrides
     if (

@@ -806,8 +806,10 @@ def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tool
             except PgsDecodeError as exc:
                 raise JobError(f"Extraction PGS : {exc}", EXIT_WORKFLOW) from exc
             path, stream = exact, None
+        source_language = str(getattr(track, "language", "") or "und")
+        edited = plan.language if plan.language and plan.language != source_language else ""
         artifact = write_ocr_text(path, stream, None, candidate, session=ocr,
-                                  language=plan.language or str(getattr(track, "language", "") or "und"),
+                                  language=plan.language or source_language, entry_language=edited,
                                   ffmpeg=tools.ffmpeg,
                                   ffprobe=tools.ffprobe,
                                   observation_end_ms=(info.duration_s or 0) * 1000 or None,
