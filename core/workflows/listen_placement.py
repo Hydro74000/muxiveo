@@ -23,7 +23,13 @@ from core.workflows.common.audio_timestamps import (
     file_identity,
     probe_origin_payload,
 )
-from core.workflows.common.sync_rewrite import REWRITE_COPY_TRIM, SyncRewriteService, requested_audio_reencode
+from core.workflows.common.sync_rewrite import (
+    BITMAP_REWRITE_SUBTITLE_CODECS,
+    REWRITE_COPY_TRIM,
+    SyncRewriteService,
+    normalized_rewrite_codec,
+    requested_audio_reencode,
+)
 from core.workflows.physical_sync import preparation_commands, track_calibration
 from core.workflows.remux_mapping import MappedTrack, resolve_mapped_tracks, track_order_parts
 from core.workflows.remux_models import RemuxConfig, RemuxError, TrackEntry
@@ -118,13 +124,15 @@ class ListenPlacement:
 
     ``axis_ms`` : axe de lecture = axe du studio + ``axis_ms`` (piste audio d'un format à discontinuités : le studio
     part du premier paquet de la piste, la réécriture du départ du fichier). ``audio`` : piste à décoder.
-    ``draft`` : motif du refus au lancement."""
+    ``draft`` : motif du refus au lancement. ``drops_before_zero`` : un sous-titre commencé avant zéro est écarté en
+    entier par la route (image recopiée : VobSub, ou PGS hors assemblage natif)."""
 
     calibration: SyncCalibration
     axis_ms: float = 0.0
     audio: WindowTrack | None = None
     crossfade_ms: float = 80
     draft: str = ""
+    drops_before_zero: bool = False
 
     def output_ms(self, view_ms: float) -> tuple[float, bool]:
         """(instant de sortie d'un instant de la piste, vrai s'il est joué) ; retiré : reprise qui suit, faux."""
@@ -146,8 +154,12 @@ class ListenPlacement:
         return max(0.0, heard)
 
     def shown(self, start_ms: float, end_ms: float) -> list[tuple[float, float]]:
-        """Plages de sortie où une réplique (axe du studio) est affichée."""
-        return list(self.calibration.intervals(start_ms + self.axis_ms, end_ms + self.axis_ms))
+        """Plages de sortie où une réplique (axe du studio) est affichée ; commencée avant zéro sur une route qui
+        l'écarte : aucune."""
+        pieces = list(self.calibration.source_intervals(start_ms + self.axis_ms, end_ms + self.axis_ms))
+        if self.drops_before_zero and pieces and pieces[0][2] > start_ms + self.axis_ms + 1e-6:
+            return []
+        return [(low, high) for low, high, _source in pieces]
 
 
 class ListenResolver:
@@ -282,7 +294,11 @@ class ListenResolver:
                                    apart=lambda item: self._apart(config, mapped_tracks, item, plan.settings, native,
                                                                   cancel_cb),
                                    cancel_cb=cancel_cb)
-        return ListenPlacement(calibration, axis_ms, audio, 0)
+        codec = normalized_rewrite_codec(mapped.track.orig_codec or mapped.track.codec)
+        # Image recopiée : l'assemblage natif reprend à zéro un PGS commencé avant ; tout autre cas l'écarte.
+        drops = (mapped.track.track_type == "subtitle" and codec in BITMAP_REWRITE_SUBTITLE_CODECS
+                 and not (native and codec == "hdmv_pgs_subtitle"))
+        return ListenPlacement(calibration, axis_ms, audio, 0, drops_before_zero=drops)
 
     def video(self, plan: ListenPlan, *, cancel_cb: Callable[[], bool] | None = None) -> Any:
         """Première vidéo de la sortie prévue (:class:`core.workflows.listen_video.ListenVideo`), placée comme le muxage

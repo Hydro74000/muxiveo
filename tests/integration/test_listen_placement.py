@@ -371,3 +371,89 @@ def test_a_refused_track_makes_any_excerpt_indicative(tmp_path: Path) -> None:
     allowed = ListenPlan(config, _workflow().sync_rewrite_settings(), target=keys[(1, "audio")],
                          reference=keys[(0, "audio")])
     assert resolver.refusal(allowed) == ""
+
+
+@_BACKENDS
+@pytest.mark.parametrize("mode", ["container", "physical"])
+@pytest.mark.parametrize("offset_ms", [0, -1_500])
+def test_image_subtitle_is_shown_where_the_output_shows_it(tmp_path: Path, backend: str, mode: str,
+                                                           offset_ms: int) -> None:
+    """PGS d'un donneur qui commence à +500 ms (coupes, ou décalage qui fait passer une image sous zéro) : les
+    images de l'écoute (incrustation de l'aperçu vidéo) sont celles de la sortie réellement muxée, aux mêmes
+    instants."""
+    from core.subtitles.sources import read_bitmap_track
+    from core.workflows.subtitle_sync_scan import bitmap_cue_track
+    from tests.test_subtitles_pgs import clear, show, sup
+
+    master = _media(tmp_path / "master.mkv", Donor(codec="ac3", subtitles=False), video=True, seed=3)
+    sup_path = tmp_path / "vf.sup"
+    sup_path.write_bytes(sup(*[item for at, rows in ((0.9, 2), (2.4, 3), (4.1, 4), (6.2, 5))
+                               for item in ((at, show([[1] * (10 * rows)] * rows, x=100, y=900)),
+                                            (at + 1.0, clear()))]))
+    donor = tmp_path / "donneur.mkv"
+    _ffmpeg("-f", "lavfi", "-i", f"anoisesrc=d=9:c=pink:r={_RATE}:a=0.5:seed=7", "-copyts", "-i", str(sup_path),
+            "-map", "0:a", "-map", "1:s", "-c:a", "eac3", "-c:s", "copy", "-output_ts_offset", "0.5", str(donor))
+    sources, order = [], []
+    for index, path in enumerate((master, donor)):
+        tracks = tracks_from_file_info(FileInspector().inspect(path), file_id=f"src-{index}")
+        sources.append(SourceInput(path, index, tracks))
+        order += [(index, track.mkv_tid, track.entry_id) for track in tracks if not index or track.track_type != "video"]
+    calibration = _CUTS if offset_ms == 0 else SyncCalibration.linear(offset_ms)
+    config = RemuxConfig(sources=sources, output=tmp_path / "sortie.mkv", track_order=order, keep_chapters=False,
+                         mux_backend=backend, work_dir=tmp_path / "work", sync_mode=mode,
+                         sync_calibrations={"1": calibration.to_dict()})
+    workflow = _workflow()
+    plan = ListenPlan(config, workflow.sync_rewrite_settings())
+    state = wait_task(workflow.run(config), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    key = next((1, track.entry_id) for track in sources[1].tracks if track.track_type == "subtitle")
+    placement = ListenResolver("ffmpeg", "ffprobe").place(plan, key)
+    bitmap = read_bitmap_track(donor, 1)
+    cues = bitmap_cue_track(donor, bitmap).cues
+    shown = sorted(piece for cue in cues for piece in placement.shown(cue.start_ms, cue.end_ms))
+    output = read_bitmap_track(config.output)  # premier sous-titre image de la sortie
+    wanted = sorted((round(state.start_ns / 1e6), round(state.end_ns / 1e6)) for state in output.track.states
+                    if state.key and state.end_ns is not None and state.end_ns > 0)
+    assert len(shown) == len(wanted) and np.abs(np.array(shown) - np.array(wanted)).max() <= 2, (shown, wanted)
+
+
+@_BACKENDS
+@pytest.mark.parametrize("codec", ["vobsub", "pgs"])
+def test_forced_offset_image_across_zero_is_shown_as_the_output_keeps_it(tmp_path: Path, backend: str,
+                                                                          codec: str) -> None:
+    """Sous-titre image en décalage conteneur forcé (A3) de −1,5 s : l'image à cheval sur zéro est montrée à l'écoute
+    exactement comme la sortie la garde (paquet VobSub écarté, PGS repris à zéro par l'assemblage natif)."""
+    from core.subtitles.sources import read_bitmap_track
+    from core.workflows.subtitle_sync_scan import bitmap_cue_track
+    from tests.test_subtitles_pgs import clear, show, sup
+    from tests.test_subtitles_vobsub import _mkv as vobsub_mks
+    from tests.test_subtitles_vobsub import shown as spu_shown
+
+    if codec == "pgs":
+        subtitle = tmp_path / "in.sup"
+        subtitle.write_bytes(sup((1.0, show()), (3.0, clear()), (5.0, show(x=300)), (7.0, clear())))
+    else:
+        subtitle = tmp_path / "in.mks"
+        vobsub_mks(subtitle, [(1000, None, spu_shown(176)), (5000, None, spu_shown(176, x=300))])
+    source = tmp_path / "vobsub.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=9", "-copyts", "-i", str(subtitle), "-map", "0:v", "-map",
+            "1:s", "-c:v", "ffv1", "-c:s", "copy", str(source))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
+    for track in tracks:
+        if track.track_type == "subtitle":
+            track.time_shift_ms, track.sync_rewrite_mode = -1500, "offset"
+            key = (0, track.entry_id)
+    config = RemuxConfig(sources=[SourceInput(source, 0, tracks)], output=tmp_path / "sortie.mkv",
+                         track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+                         mux_backend=backend, work_dir=tmp_path / "work")
+    workflow = _workflow()
+    plan = ListenPlan(config, workflow.sync_rewrite_settings())
+    state = wait_task(workflow.run(config), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    placement = ListenResolver("ffmpeg", "ffprobe").place(plan, key)
+    cues = bitmap_cue_track(source, read_bitmap_track(source, 1)).cues
+    shown = sorted(piece for cue in cues for piece in placement.shown(cue.start_ms, cue.end_ms))
+    output = read_bitmap_track(config.output)
+    wanted = sorted((round(item.start_ns / 1e6), round(item.end_ns / 1e6)) for item in output.track.states
+                    if item.key and item.end_ns is not None and item.end_ns > 0)
+    assert len(shown) == len(wanted) and np.abs(np.array(shown) - np.array(wanted)).max() <= 12, (shown, wanted)
