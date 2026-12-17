@@ -16,7 +16,10 @@ from core.bluray import analysis_input_args
 from core.subprocess_utils import run_interruptible, subprocess_windows_no_window_kwargs
 from core.subtitles.cues import (  # noqa: F401  (réexportés : API historique de ce module)
     IMAGE_CODECS,
+    IMAGE_FILE_SUFFIXES,
     IMAGE_SUBTITLES_UNSUPPORTED,
+    TEXT_FILE_SUFFIXES,
+    ImageTrackError,
     SubtitleCue,
     SubtitleCueTrack,
     SubtitleSyncError,
@@ -26,8 +29,20 @@ from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 if TYPE_CHECKING:
-    from core.subtitles.match import CadenceOptions, ExcludedPairs, SubtitleComparison, SubtitleSyncMeasurement
+    import threading
+
+    from core.subtitles.match import (
+        CadenceOptions,
+        ExcludedPairs,
+        ImageSignatures,
+        SubtitleComparison,
+        SubtitleSyncMeasurement,
+    )
+    from core.subtitles.sources import BitmapTrack
     from core.workflows.preparation_cache import PreparationCache
+
+#: Sous-titres image recalables et appariables (PGS, VobSub).
+BITMAP_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "dvd_subtitle"})
 
 
 @dataclass(frozen=True)
@@ -428,6 +443,31 @@ class SubtitleSyncReviewRequired(SubtitleSyncError):
         return self._ranges
 
 
+def _observation_end_ms(payload: dict | None) -> float | None:
+    """Fin d'observation d'un état ouvert sur l'axe source : durée du média d'après la sonde (``None`` : inconnue)."""
+    value = ((payload or {}).get("format") or {}).get("duration")
+    try:
+        duration = float(value) if value is not None else math.nan
+    except (TypeError, ValueError):
+        return None
+    return duration * 1000.0 if math.isfinite(duration) and duration > 0 else None
+
+
+def bitmap_cue_track(path: Path, bitmap: BitmapTrack, payload: dict | None = None) -> SubtitleCueTrack:
+    """États d'écran d'une piste image → répliques sur l'axe source (texte vide, ``image`` = clé de l'image),
+    identifiants comme ceux des pistes texte (fichier # index) ; piste vide : refus explicite."""
+    from core.workflows.preparation_cache import file_identity
+
+    identity = file_identity(Path(path))
+    base_key = str(identity[0]) if identity else str(path)
+    cues = bitmap.cues(track_key=f"{base_key}#{bitmap.stream_index}", observation_end_ms=_observation_end_ms(payload))
+    if not cues:
+        raise SubtitleSyncError(f"Aucune réplique de sous-titre trouvée dans {Path(path).name}.")
+    plane = bitmap.track.states[0].plane if bitmap.track.states else None
+    return SubtitleCueTrack("bitmap", bitmap.codec, bitmap.language, plane, tuple(cues), bitmap.reader,
+                            tuple(bitmap.track.warnings))
+
+
 class SubtitleSyncScanner:
     """Scanner de synchronisation de sous-titres (sous-titre vs sous-titre ou sous-titre vs audio)."""
 
@@ -441,6 +481,56 @@ class SubtitleSyncScanner:
         self.ffmpeg = str(ffmpeg)
         self.ffprobe = str(ffprobe)
         self.cancel_event = cancel_event
+
+    def _event(self) -> threading.Event | None:
+        """Annulation sous la forme attendue par les lecteurs d'images (événement, rappel consulté)."""
+        import threading
+
+        from core.workflows.common.sync_rewrite import CallbackEvent
+
+        if self.cancel_event is None or isinstance(self.cancel_event, threading.Event):
+            return self.cancel_event
+        return CallbackEvent(self.cancel_event.is_set)
+
+    def bitmap_tracks(self, sides: list[tuple[Path, int | str | None]], cache: PreparationCache | None = None,
+                      ) -> tuple[list[SubtitleCueTrack], ImageSignatures]:
+        """Pistes image (PGS, VobSub) lues par le magasin, admises ensemble, et empreintes de leurs images."""
+        from core.subtitles.cues import cached_subtitle_payload
+        from core.subtitles.sources import bitmap_signatures, load_bitmap_pair, load_bitmap_track
+
+        event = self._event()
+        if len(sides) == 2:
+            loaded = list(load_bitmap_pair(sides[0], sides[1], cancel_event=event, ffmpeg=self.ffmpeg,
+                                           ffprobe=self.ffprobe, cache=cache))
+        else:
+            loaded = [load_bitmap_track(path, stream, cancel_event=event, ffmpeg=self.ffmpeg, ffprobe=self.ffprobe,
+                                        cache=cache) for path, stream in sides]
+        tracks: list[SubtitleCueTrack] = []
+        signatures: dict = {}
+        for (path, _stream), bitmap in zip(sides, loaded):
+            payload = cached_subtitle_payload(Path(path), self.ffprobe, event, cache)
+            tracks.append(bitmap_cue_track(Path(path), bitmap, payload))
+            signatures.update(bitmap_signatures(bitmap, cancel_event=event))
+        return tracks, signatures
+
+    def is_bitmap(self, path: Path, stream: int | str | None, info: SubtitleTrackInfo | None,
+                  cache: PreparationCache | None = None) -> bool:
+        """Piste PGS / VobSub : codec de l'inspection, suffixe du fichier, sinon sonde (sélecteur simple)."""
+        from core.subtitles.cues import _payload_streams, cached_subtitle_payload, resolve_subtitle_stream
+
+        codec = ((info.codec if info is not None else None) or "").lower()
+        if codec:
+            return codec in BITMAP_SUBTITLE_CODECS
+        suffix = Path(path).suffix.lower()
+        if suffix in IMAGE_FILE_SUFFIXES or suffix in TEXT_FILE_SUFFIXES:
+            return suffix in IMAGE_FILE_SUFFIXES
+        try:
+            payload = cached_subtitle_payload(Path(path), self.ffprobe, self._event(), cache)
+        except SubtitleSyncError:
+            return False
+        index = resolve_subtitle_stream(payload, stream)
+        entry = next((item for item in _payload_streams(payload) if str(item.get("index")) == str(index)), {})
+        return str(entry.get("codec_name") or "").lower() in BITMAP_SUBTITLE_CODECS
 
     def _run(self, command: list[str], *, timeout: float = 60.0, **kwargs) -> subprocess.CompletedProcess:
         return run_interruptible(command, timeout=timeout, error=SubtitleSyncError,
@@ -810,10 +900,11 @@ class SubtitleSyncScanner:
         cache: PreparationCache | None = None,
         excluded: ExcludedPairs = (),
     ) -> SubtitleSyncMeasurement:
-        """Mesure de la synchro d'une piste de sous-titres texte.
+        """Mesure de la synchro d'une piste de sous-titres (texte, PGS, VobSub).
 
         Sous-titre ↔ sous-titre : appariement réplique par réplique (:func:`core.subtitles.match.measure_subtitle_sync`,
-        répliques lues nativement), corrélation historique en repli (lue seulement si elle sert). Référence audio :
+        répliques lues nativement ; images : états d'écran et empreintes), corrélation historique en repli (lue
+        seulement si elle sert ; piste image : activité de ses états). Référence audio :
         corrélation acoustique historique, inchangée (méthode ``acoustic``). ``reference`` / ``target`` : codec, langue
         et nombre d'éléments de l'inspection ; sans eux, la sonde du lecteur (mise en cache) les fournit.
         ``cadence`` : rapports à évaluer (choix explicite, refus, conversion des vidéos) ; référence audio : seule une
@@ -830,14 +921,16 @@ class SubtitleSyncScanner:
         reference_source, target_source = Path(reference_source), Path(target_source)
         target = target or SubtitleTrackInfo()
         if not is_ref_sub:
-            # Branche acoustique inchangée : entrée historique de la cible.
-            if (target.codec or "").lower() in IMAGE_CODECS:
+            # Branche acoustique inchangée : entrée historique de la cible (piste image : ses états d'écran).
+            bitmap = self.is_bitmap(target_source, target_stream_index, target, cache)
+            if not bitmap and (target.codec or "").lower() in IMAGE_CODECS:
                 raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
             _log(f"Extraction des sous-titres cibles ({target_source.name} #{target_stream_index})…")
             # Conversion imposée (case du Synchro Studio cochée) : répliques comparées sur ses temps, comme l'ancien
             # ``scan(target_time_scale=…)`` ; aucun rapport n'est déduit d'une corrélation acoustique.
             explicit = cadence.explicit if cadence is not None and not cadence.refused else None
-            target_cues = self.historic_cues(target_source, target_stream_index)
+            target_cues = (list(self.bitmap_tracks([(target_source, target_stream_index)], cache)[0][0].cues)
+                           if bitmap else self.historic_cues(target_source, target_stream_index))
             if explicit is not None and explicit.time_stretch_ratio != 1.0:
                 scale = float(explicit.time_stretch_ratio)
                 target_cues = [SubtitleCue(cue.start_ms * scale, cue.end_ms * scale, cue.text) for cue in target_cues]
@@ -850,19 +943,23 @@ class SubtitleSyncScanner:
             _log(measurement_summary(measurement))
             return measurement
         reference = reference or SubtitleTrackInfo()
-        ref_track, tgt_track, warnings = self._read_pair(reference_source, reference_stream_index, reference,
-                                                         target_source, target_stream_index, target, _log, cache)
+        ref_track, tgt_track, warnings, signatures = self._read_pair(
+            reference_source, reference_stream_index, reference, target_source, target_stream_index, target, _log,
+            cache)
         ignored = known_pairs(excluded, ref_track.cues, tgt_track.cues)
         if ignored:
             _log(f"{len(ignored)} couple(s) de répliques ignoré(s) dans le Synchro Studio, écarté(s) de la mesure.")
         historic: dict[str, list[SubtitleCue]] = {}
 
         def fallback(ratio: float) -> tuple[SyncCalibration, float]:
-            # Ancien scan sur l'entrée historique (lue une seule fois, au premier repli).
+            # Ancien scan sur l'entrée historique (lue une seule fois, au premier repli) ; piste image : activité de
+            # ses états d'écran (aucun historique).
             _log("Appariement insuffisant : corrélation historique.")
             if not historic:
-                historic["ref"] = self.historic_cues(reference_source, reference_stream_index)
-                historic["tgt"] = self.historic_cues(target_source, target_stream_index)
+                historic["ref"] = (list(ref_track.cues) if ref_track.kind == "bitmap"
+                                   else self.historic_cues(reference_source, reference_stream_index))
+                historic["tgt"] = (list(tgt_track.cues) if tgt_track.kind == "bitmap"
+                                   else self.historic_cues(target_source, target_stream_index))
             scaled = [SubtitleCue(cue.start_ms * ratio, cue.end_ms * ratio, cue.text) for cue in historic["tgt"]]
             return self.correlation_calibration(historic["ref"], scaled, detect_cuts=detect_cuts, log=_log,
                                                 scale=ratio)
@@ -873,6 +970,7 @@ class SubtitleSyncScanner:
             target_language=_known_language(target.language, tgt_track.language),
             detect_cuts=detect_cuts, cadence=cadence, fallback=fallback,
             cancel=(self.cancel_event.is_set if self.cancel_event is not None else None), excluded=excluded,
+            signatures=signatures,
         )
         if warnings:
             measurement = replace(measurement, warnings=tuple(dict.fromkeys((*measurement.warnings, *warnings))))
@@ -884,22 +982,33 @@ class SubtitleSyncScanner:
     def _read_pair(self, reference_source: Path, reference_stream_index: int | str | None,
                    reference: SubtitleTrackInfo, target_source: Path, target_stream_index: int | str | None,
                    target: SubtitleTrackInfo, log: Callable[[str], None], cache: PreparationCache | None,
-                   ) -> tuple[SubtitleCueTrack, SubtitleCueTrack, list[str]]:
-        """Répliques de la référence et de la cible (lecture native, cible d'abord) et avertissements de lecture."""
-        log(f"Lecture des sous-titres cibles ({target_source.name} #{target_stream_index})…")
-        warnings: list[str] = []
-        tgt_track = read_subtitle_cues(
-            target_source, target_stream_index, codec=target.codec, element_count=target.element_count,
-            ffmpeg=self.ffmpeg, ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
-        warnings.extend(tgt_track.warnings)
-        log(f"{len(tgt_track.cues)} répliques lues pour la cible.")
-        log(f"Lecture des sous-titres de référence ({reference_source.name} #{reference_stream_index})…")
-        ref_track = read_subtitle_cues(
-            reference_source, reference_stream_index, codec=reference.codec, element_count=reference.element_count,
-            ffmpeg=self.ffmpeg, ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
-        warnings.extend(ref_track.warnings)
-        log(f"{len(ref_track.cues)} répliques lues pour la référence.")
-        return ref_track, tgt_track, warnings
+                   ) -> tuple[SubtitleCueTrack, SubtitleCueTrack, list[str], ImageSignatures]:
+        """Répliques de la référence et de la cible (lecture native, cible d'abord ; pistes image par le magasin,
+        admises ensemble), avertissements de lecture et empreintes des images."""
+        sides = (("cibles", "la cible", target_source, target_stream_index, target),
+                 ("de référence", "la référence", reference_source, reference_stream_index, reference))
+        texts: dict[str, SubtitleCueTrack] = {}
+        images: list[tuple[str, Path, int | str | None]] = []
+        for label, owner, path, stream, info in sides:
+            log(f"Lecture des sous-titres {label} ({path.name} #{stream})…")
+            try:
+                texts[owner] = read_subtitle_cues(
+                    path, stream, codec=info.codec, element_count=info.element_count, ffmpeg=self.ffmpeg,
+                    ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
+            except ImageTrackError as exc:
+                if exc.codec and exc.codec not in BITMAP_SUBTITLE_CODECS:
+                    raise
+                images.append((owner, path, stream))
+            else:
+                log(f"{len(texts[owner].cues)} répliques lues pour {owner}.")
+        signatures: ImageSignatures = {}
+        if images:
+            tracks, signatures = self.bitmap_tracks([(path, stream) for _owner, path, stream in images], cache)
+            for (owner, _path, _stream), track in zip(images, tracks):
+                texts[owner] = track
+                log(f"{len(track.cues)} images lues pour {owner}.")
+        warnings = [warning for _label, owner, _path, _stream, _info in sides for warning in texts[owner].warnings]
+        return texts["la référence"], texts["la cible"], warnings, signatures
 
     def compare(
         self,
@@ -928,16 +1037,18 @@ class SubtitleSyncScanner:
             cache = PreparationCache()
         reference, target = reference or SubtitleTrackInfo(), target or SubtitleTrackInfo()
         for info in (reference, target):
-            if (info.codec or "").lower() in IMAGE_CODECS:
+            codec = (info.codec or "").lower()
+            if codec in IMAGE_CODECS and codec not in BITMAP_SUBTITLE_CODECS:
                 raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
-        ref_track, tgt_track, warnings = self._read_pair(Path(reference_source), reference_stream_index, reference,
-                                                         Path(target_source), target_stream_index, target, _log,
-                                                         cache)
+        ref_track, tgt_track, warnings, signatures = self._read_pair(
+            Path(reference_source), reference_stream_index, reference, Path(target_source), target_stream_index,
+            target, _log, cache)
         comparison = compare_under_calibration(
             list(ref_track.cues), list(tgt_track.cues), calibration, reference_calibration=reference_calibration,
             reference_language=_known_language(reference.language, ref_track.language),
             target_language=_known_language(target.language, tgt_track.language),
             cancel=(self.cancel_event.is_set if self.cancel_event is not None else None), excluded=excluded,
+            signatures=signatures,
         )
         comparison = replace(comparison, warnings=tuple(dict.fromkeys(warnings)))
         _log(f"Appariement sous la calibration : {len(comparison.pairs)} couple(s).")

@@ -61,6 +61,14 @@ class SubtitleSyncError(Exception):
     """Erreur survenue pendant la lecture, l'analyse ou la synchronisation de sous-titres."""
 
 
+class ImageTrackError(SubtitleSyncError):
+    """Piste image : aucune réplique texte à lire. ``codec`` : codec FFmpeg de la piste (vide : inconnu)."""
+
+    def __init__(self, codec: str = "") -> None:
+        super().__init__(IMAGE_SUBTITLES_UNSUPPORTED)
+        self.codec = codec
+
+
 class MissingStreamError(SubtitleSyncError):
     """Aucun flux ne correspond au sélecteur (établi par FFprobe, ou ``-map`` sans correspondance) : requête à
     corriger (``validation``), jamais une autre piste lue."""
@@ -73,7 +81,7 @@ def missing_stream(selector: object, path: Path) -> MissingStreamError:
 def ffmpeg_failure(err: str, selector: object, path: Path) -> SubtitleSyncError:
     """Erreur d'une extraction FFmpeg : sous-titres image, flux sans correspondance, sinon échec générique."""
     if "from text to text or bitmap to bitmap" in err:
-        return SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
+        return ImageTrackError()
     if "matches no streams" in err:
         return missing_stream(selector, path)
     return SubtitleSyncError(f"Échec de l'extraction des sous-titres : {err}")
@@ -382,7 +390,7 @@ def _matroska_events(path: Path, stream_index: int, element_count: int | None,
         raise _NativeUnavailable("piste absente")
     track = tracks[stream_index]
     if track.codec_id in _IMAGE_CODEC_IDS:
-        raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
+        raise ImageTrackError({"S_HDMV/PGS": "hdmv_pgs_subtitle", "S_VOBSUB": "dvd_subtitle"}.get(track.codec_id, ""))
     text_codec = (track.codec_id in _SRT_CODEC_IDS or track.codec_id in _ASS_CODEC_IDS
                   or track.codec_id in _WEBM_VTT_CODEC_IDS or track.codec_id == _MATROSKA_VTT_CODEC_ID)
     if track.track_type != _SUBTITLE_TRACK_TYPE or not text_codec:
@@ -852,7 +860,7 @@ def read_subtitle_cues(
     _check(cancel_event)
     suffix = path.suffix.lower()
     if suffix in IMAGE_FILE_SUFFIXES or (codec or "").lower() in IMAGE_CODECS:
-        raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
+        raise ImageTrackError((codec or "").lower() or ("hdmv_pgs_subtitle" if suffix == ".sup" else "dvd_subtitle"))
     identity = file_identity(path)
     base_key = str(identity[0]) if identity else str(path)
     if suffix in TEXT_FILE_SUFFIXES:
@@ -921,7 +929,7 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
     entry = next((item for item in _payload_streams(payload) if str(item.get("index")) == str(index)), {}) \
         if index is not None else {}
     if str(entry.get("codec_name") or codec or "").lower() in IMAGE_CODECS:
-        raise SubtitleSyncError(IMAGE_SUBTITLES_UNSUPPORTED)
+        raise ImageTrackError(str(entry.get("codec_name") or codec or "").lower())
     tags = entry.get("tags")
     language = str(tags.get("language") or "und") if isinstance(tags, dict) else "und"
     result: SubtitleCueTrack | None = None

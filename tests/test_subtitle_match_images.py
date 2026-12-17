@@ -1,0 +1,214 @@
+"""Appariement des sous-titres image (lot B9) : empreintes image ↔ image, indices image ↔ texte, ancres, repli."""
+from __future__ import annotations
+
+import random
+
+import numpy as np
+import pytest
+
+from core.subtitles.cues import SubtitleCue
+from core.subtitles.match import (
+    CadenceOptions,
+    compare_under_calibration,
+    measure_subtitle_sync,
+)
+from core.subtitles.signature import ImageSignature
+from core.workflows.sync_calibration import SyncCalibration
+
+WORDS = ("je tu il nous vous ils maison voiture partir venir rester demain hier jamais toujours pourquoi comment "
+         "capitaine docteur Paris Londres argent mission vaisseau planète soleil lune nuit jour vite lentement").split()
+
+
+def _thumb(rng: np.random.Generator, lines: int) -> np.ndarray:
+    """Vignette « texte » : mots (plages encrées) sur chaque bande de ligne."""
+    thumb = np.zeros((16, 128), dtype=np.float32)
+    height = 16 // lines
+    for line in range(lines):
+        x, stop = 0, int(rng.integers(60, 128))
+        while x < stop:
+            width = int(rng.integers(5, 20))
+            thumb[line * height + 1:(line + 1) * height - 1, x:x + width] = rng.uniform(0.3, 0.8)
+            x += width + int(rng.integers(2, 5))
+    return thumb
+
+
+def _signature(thumb: np.ndarray, texts: tuple[str, ...], position: str = "bottom") -> ImageSignature:
+    """Empreinte cohérente avec ``texts`` : lignes, part encrée proportionnelle à la longueur de chaque ligne."""
+    longest = max(len(text) for text in texts)
+    lines = len(texts)
+    return ImageSignature(
+        box=(0.2, 0.8, 0.6, 0.1 * lines), lines=tuple((index / lines, (index + 0.9) / lines) for index in range(lines)),
+        ink=tuple(0.4 * len(text) / longest for text in texts), position=position, thumb=thumb,
+        pixels=(20 * longest, 50 * lines))
+
+
+def _bitmap_track(n: int = 300, seed: int = 3, start: float = 5000.0, prefix: str = "r"):
+    """Piste image : répliques (texte de vérité gardé à part), empreintes par clé."""
+    rng, words = np.random.default_rng(seed), random.Random(seed)
+    cues, signatures, texts, t = [], {}, [], start
+    for i in range(n):
+        duration = words.uniform(900, 3500)
+        lines = 1 if words.random() < 0.6 else 2
+        body = tuple(" ".join(words.sample(WORDS, words.randint(2, 6))) for _ in range(lines))
+        key = f"{prefix}{i:04d}"
+        position = "top" if words.random() < 0.05 else "bottom"
+        signatures[key] = _signature(_thumb(rng, lines), body, position)
+        cues.append(SubtitleCue(t, t + duration, "", cue_id=(prefix, i), image=key, position=position))
+        texts.append(body)
+        t += duration + words.uniform(300, 6000)
+    return cues, signatures, texts
+
+
+def _other_master(cues, signatures, place, *, prefix: str = "t", noise: float = 0.05, seed: int = 9):
+    """Même piste issue d'un autre master : images rééchantillonnées (clés différentes, vignettes bruitées)."""
+    rng = np.random.default_rng(seed)
+    out, out_signatures = [], {}
+    for i, cue in enumerate(cues):
+        placed = place(cue)
+        if placed is None:
+            continue
+        source = signatures[cue.image]
+        key = f"{prefix}{i:04d}"
+        thumb = np.clip(source.thumb + rng.normal(0.0, noise, source.thumb.shape), 0.0, 1.0).astype(np.float32)
+        out_signatures[key] = ImageSignature(source.box, source.lines, source.ink, source.position, thumb,
+                                             source.pixels)
+        out.append(SubtitleCue(placed[0], placed[1], "", cue_id=(prefix, i), image=key, position=cue.position))
+    return out, out_signatures
+
+
+def test_same_images_from_another_master_give_the_offset_with_every_pair() -> None:
+    reference, signatures, _texts = _bitmap_track()
+    target, target_signatures = _other_master(reference, signatures, lambda c: (c.start_ms - 1234, c.end_ms - 1234))
+    measurement = measure_subtitle_sync(reference, target, signatures={**signatures, **target_signatures})
+    assert measurement.method == "image" and measurement.confidence >= 0.9
+    assert [(s.start_ms, s.shift_ms) for s in measurement.calibration.segments] == [(0.0, 1234.0)]
+    assert len(measurement.pairs) == len(reference)
+    assert all(pair.kind == "image" and abs(pair.delta_start_ms) < 1 for pair in measurement.pairs)
+    assert all(pair.reference_ids[0][1] == pair.target_ids[0][1] for pair in measurement.pairs)
+
+
+def test_identical_keys_pair_even_without_signatures() -> None:
+    """Même disque : mêmes images, mêmes clés ; empreintes absentes (états incomplets) : la clé suffit."""
+    reference, _signatures, _texts = _bitmap_track(seed=4)
+    target = [SubtitleCue(cue.start_ms + 700, cue.end_ms + 700, "", cue_id=("t", index), image=cue.image)
+              for index, cue in enumerate(reference)]
+    measurement = measure_subtitle_sync(reference, target)
+    assert measurement.method == "image"
+    assert [s.shift_ms for s in measurement.calibration.segments] == [-700.0]
+    assert len(measurement.pairs) == len(reference)
+
+
+@pytest.mark.parametrize("jump", [-2000.0, 2000.0])
+def test_a_cut_between_two_masters_gives_two_segments(jump) -> None:
+    reference, signatures, _texts = _bitmap_track()
+    cut = reference[150].end_ms + 100
+    target, target_signatures = _other_master(
+        reference, signatures, lambda c: (c.start_ms + 500, c.end_ms + 500) if c.start_ms < cut
+        else (c.start_ms + 500 + jump, c.end_ms + 500 + jump))
+    measurement = measure_subtitle_sync(reference, target, signatures={**signatures, **target_signatures})
+    segments = measurement.calibration.segments
+    assert [s.shift_ms for s in segments] == [-500.0, -500.0 - jump]
+    assert target[150].end_ms <= segments[1].start_ms <= target[151].start_ms
+
+
+def test_pal_images_are_found_without_video_metadata_and_refused_explicitly() -> None:
+    reference, signatures, _texts = _bitmap_track(n=400)
+    ratio = 25 / 24
+    target, target_signatures = _other_master(reference, signatures,
+                                              lambda c: (c.start_ms / ratio + 300, c.end_ms / ratio + 300))
+    both = {**signatures, **target_signatures}
+    measurement = measure_subtitle_sync(reference, target, signatures=both)
+    assert measurement.cadence is not None and abs(measurement.cadence.time_stretch_ratio - ratio) < 1e-3
+    assert measurement.cadence_provenance == "inferred"
+    assert len(measurement.pairs) >= 0.95 * len(reference)
+    refused = measure_subtitle_sync(reference, target, signatures=both, cadence=CadenceOptions(refused=True))
+    assert refused.cadence is None
+
+
+def test_repeated_and_near_identical_images_are_not_anchors() -> None:
+    from core.subtitles import match as match_mod
+
+    reference, signatures, _texts = _bitmap_track(n=40)
+    # Carton répété (même clé) et quasi-doublon (même vignette, autre clé) à 20 s d'écart.
+    reference[10] = SubtitleCue(reference[10].start_ms, reference[10].end_ms, "", cue_id=("r", 10),
+                                image=reference[3].image)
+    signatures["near"] = signatures[reference[20].image]
+    reference[21] = SubtitleCue(reference[21].start_ms, reference[21].end_ms, "", cue_id=("r", 21), image="near")
+    guard = match_mod._Cancel(None)
+    items = match_mod._items(reference, guard, signatures)
+    assert not items[3].unique and not items[10].unique
+    assert not items[20].unique and not items[21].unique
+    assert items[4].unique
+
+
+def test_images_pair_with_text_by_layout_indices() -> None:
+    """Image ↔ texte (sans OCR) : quantité de texte, lignes, position, durées et écarts."""
+    reference, signatures, texts = _bitmap_track(n=300)
+    target = []
+    for index, (cue, body) in enumerate(zip(reference, texts)):
+        text = "\n".join(body)
+        target.append(SubtitleCue(cue.start_ms + 2500, cue.end_ms + 2500, text, cue_id=("t", index), plain=text,
+                                  lines=body, position=cue.position))
+    measurement = measure_subtitle_sync(reference, target, signatures=signatures)
+    assert measurement.method == "layout"
+    assert [s.shift_ms for s in measurement.calibration.segments] == [-2500.0]
+    assert len(measurement.pairs) >= 0.95 * len(reference)
+    assert all(pair.kind == "layout" for pair in measurement.pairs)
+    good = sum(pair.reference_ids[0][1] == pair.target_ids[0][1] for pair in measurement.pairs)
+    assert good >= 0.95 * len(measurement.pairs)
+
+
+def test_text_reference_and_image_target_pair_too() -> None:
+    reference_images, signatures, texts = _bitmap_track(n=300, seed=7)
+    reference = [SubtitleCue(cue.start_ms, cue.end_ms, "\n".join(body), cue_id=("r", index),
+                             plain="\n".join(body), lines=body, position=cue.position)
+                 for index, (cue, body) in enumerate(zip(reference_images, texts))]
+    target = [SubtitleCue(cue.start_ms - 800, cue.end_ms - 800, "", cue_id=("t", index), image=cue.image,
+                          position=cue.position) for index, cue in enumerate(reference_images)]
+    measurement = measure_subtitle_sync(reference, target, signatures=signatures)
+    assert measurement.method == "layout"
+    assert [s.shift_ms for s in measurement.calibration.segments] == [800.0]
+
+
+def test_insufficient_image_pairing_uses_the_state_activity_fallback() -> None:
+    reference, signatures, _texts = _bitmap_track(n=12)
+    target, target_signatures = _other_master(reference, signatures, lambda c: (c.start_ms + 400, c.end_ms + 400))
+    calls = []
+
+    def fallback(ratio: float):
+        calls.append(ratio)
+        return SyncCalibration.linear(-400), 0.8
+
+    measurement = measure_subtitle_sync(reference, target, signatures={**signatures, **target_signatures},
+                                        fallback=fallback)
+    assert calls == [1.0] and measurement.method == "correlation"
+    assert [s.shift_ms for s in measurement.calibration.segments] == [-400.0]
+
+
+def test_comparison_under_a_calibration_pairs_images() -> None:
+    reference, signatures, _texts = _bitmap_track(n=120)
+    target, target_signatures = _other_master(reference, signatures, lambda c: (c.start_ms - 900, c.end_ms - 900))
+    both = {**signatures, **target_signatures}
+    comparison = compare_under_calibration(reference, target, SyncCalibration.linear(900), signatures=both)
+    assert comparison.method == "image" and len(comparison.pairs) == len(reference)
+    assert all(abs(pair.delta_start_ms) < 1 for pair in comparison.pairs)
+    unshifted = compare_under_calibration(reference, target, SyncCalibration.linear(0), signatures=both)
+    assert all(abs(pair.delta_start_ms + 900) < 1 for pair in unshifted.pairs)  # écarts sous cette calibration
+
+
+def test_many_unique_images_are_anchored_in_bounded_chunks(monkeypatch) -> None:
+    """Corrélations des ancres par tranches (mémoire bornée) : même résultat avec des tranches de 7 lignes."""
+    from core.subtitles import match as match_mod
+
+    reference, signatures, _texts = _bitmap_track(n=200, seed=5)
+    target, target_signatures = _other_master(reference, signatures, lambda c: (c.start_ms + 60_000,
+                                                                                 c.end_ms + 60_000))
+    both = {**signatures, **target_signatures}
+    guard = match_mod._Cancel(None)
+    ref_items, tgt_items = match_mod._items(reference, guard, both), match_mod._items(target, guard, both)
+    full = match_mod._image_anchor_pairs(ref_items, tgt_items, guard)
+    monkeypatch.setattr(match_mod, "_IMAGE_CHUNK", 7)
+    assert match_mod._image_anchor_pairs(ref_items, tgt_items, guard) == full
+    assert len(full) >= 0.9 * len(reference) and all(i == j for i, j, _score in full)
+    measurement = measure_subtitle_sync(reference, target, signatures=both)
+    assert [s.shift_ms for s in measurement.calibration.segments] == [-60_000.0]

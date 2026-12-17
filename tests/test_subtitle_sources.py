@@ -1226,3 +1226,30 @@ def test_measuring_the_track_metadata_is_cancellable(tmp_path) -> None:
     cancel.set()
     with pytest.raises(SubtitleSyncError, match="annulée"):
         sources_mod._metadata_bytes(path, cancel)
+
+
+def test_image_signatures_are_computed_once_and_counted_by_the_store(tmp_path, probe, monkeypatch) -> None:
+    """Empreintes (lot B9) : une par clé d'image, gardées par le magasin à côté de la piste, octets comptés ;
+    annulation entre deux images ; piste lue hors du magasin : calculées sans lui."""
+    from core.subtitles.sources import SIGNATURE_BYTES, bitmap_signatures
+
+    path = tmp_path / "film.sup"
+    path.write_bytes(sup(*SETS, (9.0, show()), (11.0, clear())))  # deux fois la même image
+    store = SubtitleTrackStore(64 * MIB)
+    bitmap = load_bitmap_track(path, store=store)
+    computed = []
+    original = pgs_mod.state_signature
+    monkeypatch.setattr(pgs_mod, "state_signature", lambda state, **kwargs: computed.append(state.key)
+                        or original(state, **kwargs))
+    signatures = bitmap_signatures(bitmap, store=store)
+    keys = {state.key for state in bitmap.track.states if state.key}
+    assert set(signatures) == keys and len(computed) == len(keys) == 2
+    assert all(signature is not None and signature.lines for signature in signatures.values())
+    assert bitmap_signatures(bitmap, store=store) is signatures and len(computed) == 2  # gardées
+    assert store.cached()[(bitmap.key, "signatures", sources_mod.SIGNATURES_VERSION)][0] == 2 * SIGNATURE_BYTES
+    cancelled = threading.Event()
+    cancelled.set()
+    with pytest.raises(SubtitleSyncError, match="annulée"):
+        bitmap_signatures(replace(bitmap, key="autre"), store=store, cancel_event=cancelled)
+    alone = read_bitmap_track(path)
+    assert alone.key is None and set(bitmap_signatures(alone)) == keys

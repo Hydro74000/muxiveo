@@ -33,6 +33,7 @@ from .cues import (
     track_timestamp_scale,
 )
 from .pgs import PgsTrack, screen_state_cues
+from .signature import THUMB_COLUMNS, THUMB_ROWS, ImageSignature
 from .store import StoreRefused, SubtitleTrackStore, TrackLoad, TrackRequest, shared_store
 from .vobsub import VobSubTrack
 
@@ -384,5 +385,49 @@ def load_bitmap_pair(reference: tuple[Path, int | str | None], target: tuple[Pat
     return (store or shared_store()).get_pair(*requests, cancel_event=cancel_event, pin=pin)
 
 
-__all__ = ["BITMAP_CODECS", "BITMAP_READER_VERSION", "BitmapTrack", "bitmap_request", "load_bitmap_pair",
-           "load_bitmap_track", "read_bitmap_track", "source_files", "source_key"]
+#: Version du calcul des empreintes (clé du magasin) ; octets gardés par empreinte (vignette 16 × 128 en flottants
+#: 32 bits, boîte, lignes, objet).
+SIGNATURES_VERSION = 1
+SIGNATURE_BYTES = THUMB_ROWS * THUMB_COLUMNS * 4 + 1024
+
+
+def _signature_states(track: BitmapTrack) -> list:
+    """Un état par clé d'image (même clé ⇒ même image, même empreinte)."""
+    seen: dict[str, object] = {}
+    for state in track.track.states:
+        if state.key and state.key not in seen:
+            seen[state.key] = state
+    return list(seen.values())
+
+
+def _signatures(track: BitmapTrack, states: list, budget: DecodeBudget, cancel_event: threading.Event | None,
+                on_kept: Callable[[int], None] | None) -> dict[str, ImageSignature | None]:
+    module = pgs if isinstance(track.track, PgsTrack) else vobsub
+    found: dict[str, ImageSignature | None] = {}
+    for state in states:
+        if cancel_event is not None and cancel_event.is_set():
+            raise SubtitleSyncError(CANCELLED_MESSAGE)
+        if on_kept is not None:
+            on_kept(SIGNATURE_BYTES)
+        found[state.key] = module.state_signature(state, budget=budget)
+    return found
+
+
+def bitmap_signatures(track: BitmapTrack, *, store: SubtitleTrackStore | None = None,
+                      cancel_event: threading.Event | None = None) -> dict[str, ImageSignature | None]:
+    """Empreintes des images d'une piste (clé d'image → empreinte, ``None`` : état incomplet ou rendu refusé),
+    gardées par le magasin à côté de la piste (calculées une fois) ; piste lue hors du magasin : calculées ici."""
+    states = _signature_states(track)
+    if track.key is None:
+        return _signatures(track, states, DecodeBudget(), cancel_event, None)
+
+    def read(load: TrackLoad) -> dict[str, ImageSignature | None]:
+        return _signatures(track, states, load.budget, load.cancel_event, load.grow)
+
+    request = TrackRequest((track.key, "signatures", SIGNATURES_VERSION), read, len(states) * SIGNATURE_BYTES)
+    return (store or shared_store()).get(request, cancel_event=cancel_event)
+
+
+__all__ = ["BITMAP_CODECS", "BITMAP_READER_VERSION", "BitmapTrack", "SIGNATURES_VERSION", "SIGNATURE_BYTES",
+           "bitmap_request", "bitmap_signatures", "load_bitmap_pair", "load_bitmap_track", "read_bitmap_track",
+           "source_files", "source_key"]

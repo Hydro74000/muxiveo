@@ -132,16 +132,31 @@ def test_review_junctions_raise_when_refused_and_warning_lists_the_zones(monkeyp
     assert "1 jonction(s)" in message
 
 
-def test_acoustic_branch_is_unpaired_and_bitmaps_are_refused(monkeypatch, tmp_path):
+def test_acoustic_branch_is_unpaired_and_reads_bitmap_states(monkeypatch, tmp_path):
+    from core.subtitles.cues import SubtitleCue, SubtitleCueTrack
 
     target = _srt(tmp_path / "tgt.srt", _film(10))
-    monkeypatch.setattr(SubtitleSyncScanner, "acoustic_calibration",
-                        lambda self, *a, **k: (SyncCalibration.linear(250), 0.4))
+    seen = []
+
+    def acoustic(self, _ref, _stream, cues, **_kwargs):
+        seen.append([(cue.start_ms, cue.end_ms) for cue in cues])
+        return SyncCalibration.linear(250), 0.4
+
+    monkeypatch.setattr(SubtitleSyncScanner, "acoustic_calibration", acoustic)
     measurement = _scanner().measure(tmp_path / "ref.mkv", "0:a:0", target, 0, is_ref_sub=False)
     assert measurement.method == "acoustic" and not measurement.pairs and measurement.confidence == 0.4
+    # Piste image : intervalles de ses états d'écran (aucune lecture historique FFmpeg).
+    states = (SubtitleCue(1000.0, 2000.0, "", cue_id=("p", 0), image="a"),
+              SubtitleCue(3000.0, 4500.0, "", cue_id=("p", 1), image="b"))
+    monkeypatch.setattr(SubtitleSyncScanner, "bitmap_tracks", lambda self, sides, cache=None: (
+        [SubtitleCueTrack("bitmap", "hdmv_pgs_subtitle", "fre", (1920, 1080), states)], {}))
+    monkeypatch.setattr(SubtitleSyncScanner, "historic_cues", lambda *_a, **_k: pytest.fail("lecture historique"))
+    measurement = _scanner().measure(tmp_path / "ref.mkv", "0:a:0", tmp_path / "t.mkv", 2, is_ref_sub=False,
+                                     target=SubtitleTrackInfo(codec="hdmv_pgs_subtitle"))
+    assert measurement.method == "acoustic" and seen[-1] == [(1000.0, 2000.0), (3000.0, 4500.0)]
     with pytest.raises(SubtitleSyncError, match="Sous-titres image"):
         _scanner().measure(tmp_path / "ref.mkv", "0:a:0", tmp_path / "t.mkv", 2, is_ref_sub=False,
-                           target=SubtitleTrackInfo(codec="hdmv_pgs_subtitle"))
+                           target=SubtitleTrackInfo(codec="dvb_subtitle"))
 
 
 def test_budget_indexed_matroska_measure_under_three_seconds(tmp_path, monkeypatch):

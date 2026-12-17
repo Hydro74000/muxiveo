@@ -1,7 +1,8 @@
-"""Appariement réplique par réplique de deux pistes de sous-titres texte (sans Qt).
+"""Appariement réplique par réplique de deux pistes de sous-titres (sans Qt).
 
 Cadence d'abord, ancrage sur les répliques uniques, alignement monotone, segments et jonctions (sûres ou à relire) ;
-repli sur la corrélation historique fournie par l'appelant. Langues différentes : indices de mise en page.
+repli sur la corrélation fournie par l'appelant. Langues différentes et image ↔ texte : indices de mise en page ;
+image ↔ image : empreintes (:mod:`core.subtitles.signature`).
 """
 from __future__ import annotations
 
@@ -13,11 +14,12 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
-from typing import Callable, Collection, Iterable, Sequence
+from typing import Callable, Collection, Iterable, Mapping, Sequence
 
 import numpy as np
 
 from core.subtitles.cues import CANCELLED_MESSAGE, SubtitleCue, SubtitleSyncError
+from core.subtitles.signature import THUMB_COLUMNS, THUMB_ROWS, ImageSignature, similarity as image_similarity
 from core.workflows.cadence import CadenceMismatch, manual_cadence_choices
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
@@ -63,6 +65,15 @@ _GROUP_PREFILTER = 0.15
 _GROUP_MAX_SPAN_ERROR_MS = 1_500.0
 _MIN_TEXT_SCORE = 0.5
 _MIN_LAYOUT_SCORE = 0.55
+#: Images (lot B9) : couple retenu, ancre (empreintes uniques, marge sur la suivante), doublon dans la piste, image
+#: assez fournie pour une ancre (largeur des lignes / hauteur de ligne cumulée : ≈ 6 caractères), position opposée.
+_MIN_IMAGE_SCORE = 0.6
+_IMAGE_ANCHOR_SCORE = 0.9
+_IMAGE_ANCHOR_MARGIN = 0.05
+_IMAGE_DUPLICATE = 0.92
+_IMAGE_RICH = 3.0
+_IMAGE_POSITION_FACTOR = 0.7
+_IMAGE_CHUNK = 256
 
 LOW_MARGIN_WARNING = "Ancrage peu marqué : plusieurs écarts possibles, confiance réduite."
 CADENCE_CONFLICT_WARNING = ("Les répliques suggèrent une autre conversion de cadence que celle des vidéos : "
@@ -75,6 +86,8 @@ MATCH_WARNINGS = (LOW_MARGIN_WARNING, CADENCE_CONFLICT_WARNING, COARSE_ACTIVITY_
                   FALLBACK_TOO_LONG_WARNING)
 
 CueId = tuple[str, int]
+#: Empreintes des répliques image, par clé d'image (``SubtitleCue.image``) ; ``None`` : état sans empreinte.
+ImageSignatures = Mapping[str, ImageSignature | None]
 #: Couples écartés par l'utilisateur (« Ignorer ce couple ») : (réplique de référence, réplique cible).
 ExcludedPairs = Collection[tuple[CueId, CueId]]
 
@@ -243,7 +256,8 @@ class SubtitleSyncMeasurement:
     #: ``none``, ``explicit``, ``video`` ou ``inferred``.
     cadence_provenance: str
     confidence: float
-    #: ``text``, ``layout``, ``correlation`` (repli) ou ``acoustic`` (référence audio, cible sous-titre).
+    #: ``text``, ``layout`` (langues différentes, image ↔ texte), ``image`` (image ↔ image), ``correlation`` (repli)
+    #: ou ``acoustic`` (référence audio, cible sous-titre).
     method: str
     correlation_confidence: float | None = None
     warnings: tuple[str, ...] = ()
@@ -291,19 +305,31 @@ class _Item:
     gap: float
     unique: bool = False
     masks: dict[str, int] = field(default_factory=dict)  # positions des caractères du texte (:func:`_char_masks`)
+    signature: ImageSignature | None = None  # réplique image : empreinte (``None`` : aucune)
+    #: Identité exacte : texte normalisé, ou clé d'image (préfixée) ; vide : aucune.
+    identity: str = ""
 
 
-def _items(cues: Sequence[SubtitleCue], cancel: _Cancel) -> list[_Item]:
-    """Répliques préparées une fois (texte normalisé, trigrammes, indices, unicité) ; temps non mis à l'échelle."""
+def _items(cues: Sequence[SubtitleCue], cancel: _Cancel, signatures: ImageSignatures | None = None) -> list[_Item]:
+    """Répliques préparées une fois (texte normalisé, trigrammes, indices, unicité ; empreinte d'une réplique
+    image) ; temps non mis à l'échelle."""
     items: list[_Item] = []
     previous_end: float | None = None
     for index, cue in enumerate(cues):
         cancel.tick()
-        norm = normalize_text(cue.plain or cue.text)
         gap = cue.start_ms - previous_end if previous_end is not None else 10_000.0
-        items.append(_Item(index, cue, cue.start_ms, cue.end_ms, norm, _trigrams(norm), _layout(cue), max(0.0, gap),
-                           masks=_char_masks(norm)))
         previous_end = cue.end_ms
+        if cue.image is not None:
+            signature = signatures.get(cue.image) if signatures is not None else None
+            items.append(_Item(index, cue, cue.start_ms, cue.end_ms, "", frozenset(), _layout(cue), max(0.0, gap),
+                               signature=signature, identity=f"\0{cue.image}" if cue.image else ""))
+            continue
+        norm = normalize_text(cue.plain or cue.text)
+        items.append(_Item(index, cue, cue.start_ms, cue.end_ms, norm, _trigrams(norm), _layout(cue), max(0.0, gap),
+                           masks=_char_masks(norm), identity=norm))
+    if items and all(item.cue.image is not None for item in items):
+        _image_uniqueness(items, cancel)
+        return items
     by_text: dict[str, list[float]] = defaultdict(list)
     for item in items:
         cancel.tick()
@@ -499,6 +525,155 @@ def _text_anchor_pairs(reference: list[_Item], target: list[_Item], cancel: _Can
     return pairs
 
 
+# ── Images ──────────────────────────────────────────────────────────────────────────────────────────────────────
+def _pairing_mode(reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue]) -> str:
+    """``text`` (deux pistes texte), ``image`` (deux pistes image) ou ``mixed`` (image ↔ texte)."""
+    images = [all(cue.image is not None for cue in cues) for cues in (reference, target)]
+    return "image" if all(images) else "mixed" if any(images) else "text"
+
+
+def _image_vectors(items: Sequence[_Item]) -> np.ndarray:
+    """Vignettes centrées et normées (une ligne par réplique ; nulle sans empreinte ou vignette uniforme) : le produit
+    scalaire de deux lignes est leur corrélation."""
+    vectors = np.zeros((len(items), THUMB_ROWS * THUMB_COLUMNS), dtype=np.float32)
+    for row, item in enumerate(items):
+        if item.signature is None:
+            continue
+        values = item.signature.thumb.ravel().astype(np.float32)
+        values = values - values.mean()
+        norm = float(np.linalg.norm(values))
+        if norm > 0:
+            vectors[row] = values / norm
+    return vectors
+
+
+def _rich(signature: ImageSignature | None) -> bool:
+    """Image assez fournie pour une ancre : largeur de ses lignes, en hauteurs de ligne, ≥ :data:`_IMAGE_RICH`."""
+    if signature is None or not signature.lines:
+        return False
+    return signature.aspect * len(signature.lines) >= _IMAGE_RICH
+
+
+def _image_uniqueness(items: list[_Item], cancel: _Cancel) -> None:
+    """Réplique image unique : image fournie, clé présente une seule fois dans la piste et aucune image presque
+    identique (corrélation ≥ :data:`_IMAGE_DUPLICATE`) à ±60 s."""
+    counts: dict[str, int] = defaultdict(int)
+    for item in items:
+        counts[item.identity] += 1
+    vectors = _image_vectors(items)
+    starts = [item.start for item in items]
+    for position, item in enumerate(items):
+        cancel.tick()
+        if not item.identity or counts[item.identity] > 1 or not _rich(item.signature):
+            continue
+        low = bisect.bisect_left(starts, item.start - UNIQUE_WINDOW_MS)
+        high = bisect.bisect_right(starts, item.start + UNIQUE_WINDOW_MS)
+        near = vectors[low:high] @ vectors[position]
+        near[position - low] = 0.0
+        item.unique = not near.size or float(near.max()) < _IMAGE_DUPLICATE
+
+
+def _image_score(ref: _Item, tgt: _Item) -> float:
+    """Ressemblance de deux répliques image : même clé = 1 ; sinon empreintes (:func:`image_similarity`), réduite si
+    l'une est en haut et l'autre en bas."""
+    if ref.identity and ref.identity == tgt.identity:
+        return 1.0
+    if ref.signature is None or tgt.signature is None:
+        return 0.0
+    score = image_similarity(ref.signature, tgt.signature)
+    if ref.signature.position != tgt.signature.position:
+        score *= _IMAGE_POSITION_FACTOR
+    return score
+
+
+def _image_anchor_pairs(reference: list[_Item], target: list[_Item],
+                        cancel: _Cancel) -> list[tuple[int, int, float]]:
+    """Couples (réf., cible, score) d'images uniques identiques ou presque, sans contrainte de temps : même clé, ou
+    meilleure empreinte ≥ :data:`_IMAGE_ANCHOR_SCORE` avec une marge sur la suivante (corrélations calculées par
+    tranches de :data:`_IMAGE_CHUNK` lignes, mémoire bornée)."""
+    ref_positions = [position for position, item in enumerate(reference) if item.unique]
+    tgt_positions = [position for position, item in enumerate(target) if item.unique]
+    if not ref_positions or not tgt_positions:
+        return []
+    exact = {target[position].identity: position for position in tgt_positions}
+    ref_vectors = _image_vectors([reference[position] for position in ref_positions])
+    tgt_vectors = _image_vectors([target[position] for position in tgt_positions])
+    keep = min(4, len(tgt_positions))
+    pairs: list[tuple[int, int, float]] = []
+    for low in range(0, len(ref_positions), _IMAGE_CHUNK):
+        cancel.check()
+        block = ref_vectors[low:low + _IMAGE_CHUNK] @ tgt_vectors.T
+        best = np.argpartition(-block, keep - 1, axis=1)[:, :keep]
+        for row, candidates in enumerate(best):
+            cancel.tick()
+            i = ref_positions[low + row]
+            same = exact.get(reference[i].identity)
+            if same is not None:
+                pairs.append((i, same, 1.0))
+                continue
+            scored = sorted(((_image_score(reference[i], target[tgt_positions[column]]), tgt_positions[column])
+                             for column in candidates.tolist()), reverse=True)
+            score, j = scored[0]
+            second = scored[1][0] if len(scored) > 1 else 0.0
+            if score >= _IMAGE_ANCHOR_SCORE and score - second >= _IMAGE_ANCHOR_MARGIN:
+                pairs.append((i, j, score))
+    return pairs
+
+
+def _amount(item: _Item) -> float | None:
+    """Quantité de texte d'une réplique, comparable entre image et texte après normalisation par la piste : image =
+    largeur encrée de ses lignes en hauteurs de ligne (part couverte × largeur / hauteur) ; texte = caractères
+    visibles. ``None`` : inconnue (image sans empreinte, texte vide)."""
+    if item.cue.image is not None:
+        signature = item.signature
+        if signature is None or not signature.lines:
+            return None
+        width, height = signature.pixels
+        total = sum(ink * width / max(1.0, (bottom - top) * height)
+                    for (top, bottom), ink in zip(signature.lines, signature.ink))
+        return total or None
+    count = len(_SPACES.sub("", item.cue.plain or item.cue.text))
+    return float(count) or None
+
+
+def _normalized_amounts(items: Sequence[_Item]) -> list[float | None]:
+    """Quantités rapportées à la médiane de la piste (police, définition et largeur de caractère neutralisées)."""
+    amounts = [_amount(item) for item in items]
+    known = [value for value in amounts if value is not None]
+    median = float(np.median(known)) if known else 0.0
+    return [value / median if value is not None and median > 0 else None for value in amounts]
+
+
+def _lines_of(item: _Item) -> int | None:
+    if item.cue.image is not None:
+        return len(item.signature.lines) if item.signature is not None and item.signature.lines else None
+    return item.layout.lines
+
+
+def _position_of(item: _Item) -> str:
+    if item.signature is not None:
+        return item.signature.position
+    return item.cue.position
+
+
+def mixed_similarity(ref: _Item, tgt: _Item, ref_amount: float | None, tgt_amount: float | None,
+                     ratio: float = 1.0) -> float:
+    """Similarité image ↔ texte (indices neutres) : quantité de texte normalisée, nombre de lignes, position, durée et
+    écart précédent (cible mise à l'échelle)."""
+    score = 0.0
+    if ref_amount is not None and tgt_amount is not None:
+        score += 0.35 * max(0.0, 1.0 - abs(math.log(ref_amount / tgt_amount)) / math.log(2.0))
+    lines = (_lines_of(ref), _lines_of(tgt))
+    score += 0.15 * (1.0 if lines[0] is not None and lines[0] == lines[1] else 0.0)
+    positions = (_position_of(ref), _position_of(tgt))
+    score += 0.10 * (1.0 if positions[0] == positions[1] else 0.5 if "free" in positions else 0.0)
+    da, db = ref.cue.duration_ms, tgt.cue.duration_ms * ratio
+    score += 0.20 * (min(da, db) / max(da, db) if max(da, db) > 0 else 1.0)
+    ga, gb = min(ref.gap, 10_000.0), min(tgt.gap * ratio, 10_000.0)
+    score += 0.20 * (1.0 - min(1.0, abs(ga - gb) / 2_000.0))
+    return score
+
+
 def _offset_peaks(offsets: Sequence[float], weights: Sequence[float], *, width_ms: float = 300.0,
                   count: int = 5) -> list[tuple[float, float]]:
     """Écarts les plus soutenus (fenêtre glissante ``width_ms``) : (écart médian du pic, poids)."""
@@ -609,26 +784,34 @@ class _Aligner:
 
     def __init__(self, reference: list[_Item], target: list[_Item], same: bool, cancel: _Cancel,
                  ratio: float, texts: _TextCache | None = None,
-                 excluded: frozenset[tuple[int, int]] = frozenset()) -> None:
+                 excluded: frozenset[tuple[int, int]] = frozenset(), mode: str = "text") -> None:
         self.reference, self.target, self.same, self.cancel, self.ratio = reference, target, same, cancel, ratio
+        self.mode = mode  # ``text``, ``image`` ou ``mixed`` (:func:`_pairing_mode`)
         self.excluded = excluded  # rangs (référence, cible) jamais rapprochés, seuls ou dans un groupe
-        # Similarités de texte indépendantes du rapport de cadence : partagées par les alignements de la mesure.
+        # Similarités de texte ou d'image indépendantes du rapport de cadence : partagées par les alignements.
         self.texts = texts if texts is not None else _TextCache()
         self.target_starts = [item.start for item in target]
         self.index = _rare_gram_index(target) if same else {}
         self.exact: dict[str, list[int]] = defaultdict(list)
         for position, item in enumerate(target):
-            self.exact[item.norm].append(position)
+            if item.identity:
+                self.exact[item.identity].append(position)
+        self.amounts = ((_normalized_amounts(reference), _normalized_amounts(target)) if mode == "mixed"
+                        else ([], []))
         self._cache: dict[tuple[int, int], float] = {}
 
     def similarity(self, i: int, j: int) -> float:
         key = (i, j)
-        cache = self.texts.singles if self.same else self._cache
+        cache = self.texts.singles if self.same or self.mode == "image" else self._cache
         cached = cache.get(key)
         if cached is not None:
             return cached
         ref, tgt = self.reference[i], self.target[j]
-        if self.same:
+        if self.mode == "image":
+            score = _image_score(ref, tgt)
+        elif self.mode == "mixed":
+            score = mixed_similarity(ref, tgt, self.amounts[0][i], self.amounts[1][j], self.ratio)
+        elif self.same:
             score = self._text(ref.norm, tgt.norm, ref.grams, tgt.grams) * self._number_factor(ref, tgt)
         else:
             score = layout_similarity(ref.cue, tgt.cue, ref.layout, tgt.layout, ref.gap, tgt.gap, self.ratio)
@@ -678,7 +861,7 @@ class _Aligner:
         if high - low <= MAX_CANDIDATES * 3:
             return list(range(low, high))
         chosen: set[int] = set()
-        same = self.exact.get(ref.norm, [])
+        same = self.exact.get(ref.identity, []) if ref.identity else []
         left, right = bisect.bisect_left(same, low), bisect.bisect_left(same, high)
         chosen.update(same[left:right][:MAX_CANDIDATES * 3])
         if self.same:
@@ -697,8 +880,9 @@ class _Aligner:
         """Arêtes : couples 1↔1 au-dessus du seuil (``MAX_CANDIDATES`` meilleurs par réplique), puis groupes 1↔2 et
         2↔1 évalués sur leur texte réuni et leurs bornes, indépendamment des couples simples ; ``offsets`` : (écart
         local, bande) par réplique de référence."""
-        kind = "text" if self.same else "layout"
-        threshold = _MIN_TEXT_SCORE if self.same else _MIN_LAYOUT_SCORE
+        kind = "image" if self.mode == "image" else "text" if self.same else "layout"
+        threshold = (_MIN_IMAGE_SCORE if self.mode == "image" else _MIN_TEXT_SCORE if self.same
+                     else _MIN_LAYOUT_SCORE)
         edges: list[_Edge] = []
         singles: dict[tuple[int, int], float] = {}
         bands: list[list[int]] = []
@@ -1596,23 +1780,26 @@ def measure_subtitle_sync(
     fallback: HistoricFallback | None = None,
     cancel: Callable[[], bool] | None = None,
     excluded: ExcludedPairs = (),
+    signatures: ImageSignatures | None = None,
 ) -> SubtitleSyncMeasurement:
     """Mesure la synchro de ``target`` sur ``reference`` (voir le module). ``fallback`` : corrélation historique
-    (ancien ``scan``) utilisée quand l'appariement ne suffit pas ; sans elle, l'appariement est rendu tel quel.
-    ``excluded`` : couples écartés par l'utilisateur, ni ancres ni couples (la corrélation historique, sans couple,
-    les ignore)."""
+    (ancien ``scan``, ou activité des états d'écran d'une piste image) utilisée quand l'appariement ne suffit pas ;
+    sans elle, l'appariement est rendu tel quel. ``excluded`` : couples écartés par l'utilisateur, ni ancres ni
+    couples (la corrélation, sans couple, les ignore). ``signatures`` : empreintes des répliques image."""
     guard = _Cancel(cancel)
     options = cadence or CadenceOptions()
     if not reference or not target:
         raise SubtitleSyncError("Sous-titres insuffisants pour la corrélation.")
     reference = sorted(reference, key=lambda cue: (cue.start_ms, cue.end_ms))
     target = sorted(target, key=lambda cue: (cue.start_ms, cue.end_ms))
-    same = same_language(reference, target, reference_language, target_language)
-    ref_items = _items(reference, guard)
-    base_targets = _items(target, guard)
+    mode = _pairing_mode(reference, target)
+    same = mode == "text" and same_language(reference, target, reference_language, target_language)
+    ref_items = _items(reference, guard, signatures)
+    base_targets = _items(target, guard, signatures)
     forbidden = _excluded_positions(ref_items, base_targets, excluded)
-    text_pairs = ([pair for pair in _text_anchor_pairs(ref_items, base_targets, guard) if pair[:2] not in forbidden]
-                  if same else [])
+    anchoring = (_image_anchor_pairs if mode == "image" else _text_anchor_pairs if same else None)
+    text_pairs = ([pair for pair in anchoring(ref_items, base_targets, guard) if pair[:2] not in forbidden]
+                  if anchoring is not None else [])
 
     # 1–2. Rapports de cadence comparés sur un score d'alignement commun (pics de l'histogramme des ancres et de la
     # corrélation d'activité, alignement échantillonné), puis marge et priorités de provenance.
@@ -1634,7 +1821,7 @@ def measure_subtitle_sync(
         for offset, weight in [*text_peaks[:2], *activity[:1], *text_peaks[2:], *activity[1:]]:
             if all(abs(offset - other) > 1000.0 for other, _weight in peaks):
                 peaks.append((offset, weight))
-        aligner = _Aligner(ref_items, tgt_items, same, guard, ratio, texts, forbidden)
+        aligner = _Aligner(ref_items, tgt_items, same, guard, ratio, texts, forbidden, mode)
         aligners[ratio] = aligner
         score = max((_evaluate(aligner, ref_items, anchors, offset, sample, global_only=True)[0]
                      for offset, _w in peaks[:5]), default=0.0)
@@ -1767,9 +1954,13 @@ def measure_subtitle_sync(
         cadence=cadence_mismatch,
         cadence_provenance=provenance,
         confidence=confidence,
-        method="text" if same else "layout",
+        method=_method(mode, same),
         warnings=tuple(dict.fromkeys(warnings)),
     )
+
+
+def _method(mode: str, same: bool) -> str:
+    return "image" if mode == "image" else "text" if same else "layout"
 
 
 def _placed_span(calibration: SyncCalibration, cues: Sequence[SubtitleCue]) -> tuple[float, float] | None:
@@ -1808,7 +1999,7 @@ class SubtitleComparison:
     unmatched_target: tuple[CueId, ...]
     removed_reference: tuple[CueId, ...]
     removed_target: tuple[CueId, ...]
-    #: ``text`` (même langue) ou ``layout`` (indices neutres).
+    #: ``text`` (même langue), ``layout`` (indices neutres) ou ``image`` (empreintes).
     method: str
     warnings: tuple[str, ...] = ()
 
@@ -1890,29 +2081,31 @@ def compare_under_calibration(
     target_language: str | None = None,
     cancel: Callable[[], bool] | None = None,
     excluded: ExcludedPairs = (),
+    signatures: ImageSignatures | None = None,
 ) -> SubtitleComparison:
     """Couples de ``target`` placée par ``calibration`` face à ``reference`` (à ses temps, ou placée par
     ``reference_calibration`` : position de la référence, mode absolu du Hybrid Studio), sans rien mesurer :
     alignement monotone dans une bande de ±2 s autour des positions données, écarts sous ces calibrations (une autre
-    calibration donne d'autres couples). Même similarité que la mesure (texte, ou indices neutres entre langues).
-    ``excluded`` : couples écartés par l'utilisateur."""
+    calibration donne d'autres couples). Même similarité que la mesure (texte, indices neutres, empreintes).
+    ``excluded`` : couples écartés par l'utilisateur ; ``signatures`` : empreintes des répliques image."""
     guard = _Cancel(cancel)
     guard.check()
     reference, target = _identified(reference), _identified(target)
     _check_placeable(reference_calibration, reference, "reference")
     _check_placeable(calibration, target, "target")
-    same = same_language(reference, target, reference_language, target_language)
+    mode = _pairing_mode(reference, target)
+    same = mode == "text" and same_language(reference, target, reference_language, target_language)
     ref_placed, ref_removed = _placed(reference, reference_calibration, guard)
     tgt_placed, tgt_removed = _placed(target, calibration, guard)
-    method = "text" if same else "layout"
+    method = _method(mode, same)
     guard.check()
     if not ref_placed or not tgt_placed:
         return SubtitleComparison((), tuple(cue.cue_id for cue in ref_placed if cue.cue_id is not None),
                                   tuple(cue.cue_id for cue in tgt_placed if cue.cue_id is not None),
                                   ref_removed, tgt_removed, method)
-    ref_items, tgt_items = _items(ref_placed, guard), _items(tgt_placed, guard)
+    ref_items, tgt_items = _items(ref_placed, guard, signatures), _items(tgt_placed, guard, signatures)
     aligner = _Aligner(ref_items, tgt_items, same, guard, 1.0,
-                       excluded=_excluded_positions(ref_items, tgt_items, excluded))
+                       excluded=_excluded_positions(ref_items, tgt_items, excluded), mode=mode)
     chain = _best_chain(aligner.edges([(0.0, ANCHORED_BAND_MS)] * len(ref_items)), len(tgt_items), guard)
     pairs = []
     for edge in chain:
