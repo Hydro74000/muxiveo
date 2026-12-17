@@ -30,10 +30,12 @@ _LOCK = threading.Lock()
 
 @dataclass(frozen=True)
 class OcrText:
-    """Texte reconnu d'une image : lignes, confiance (la plus faible des lignes)."""
+    """Texte reconnu d'une image : lignes, confiance (la plus faible des lignes), confiance du caractère le plus faible
+    (signal des répliques douteuses, B14)."""
 
     lines: tuple[str, ...]
     confidence: float
+    weakest: float = 1.0
 
     @property
     def text(self) -> str:
@@ -129,7 +131,7 @@ def _recognize(pending: list[tuple[str, list[np.ndarray]]], engine: OcrEngine, m
     """Lignes reconnues par lots d'au plus :data:`MAX_BATCH`, rendues à leur image."""
     batch: list[np.ndarray] = []
     owners: list[str] = []
-    results: dict[str, list[tuple[str, float]]] = {}
+    results: dict[str, list[tuple[str, float, float]]] = {}
 
     def flush() -> None:
         if not batch:
@@ -137,7 +139,8 @@ def _recognize(pending: list[tuple[str, list[np.ndarray]]], engine: OcrEngine, m
         if cancel is not None and cancel():
             raise SubtitleSyncError(CANCELLED_MESSAGE)
         for owner, line in zip(owners, engine.recognize(batch, language)):
-            results.setdefault(owner, []).append((line.text.strip(), float(line.confidence)))
+            weakest = min(line.char_confidences, default=float(line.confidence))
+            results.setdefault(owner, []).append((line.text.strip(), float(line.confidence), float(weakest)))
         batch.clear()
         owners.clear()
 
@@ -149,9 +152,9 @@ def _recognize(pending: list[tuple[str, list[np.ndarray]]], engine: OcrEngine, m
             owners.append(key)
     flush()
     for key, _lines_of_key in pending:
-        read = [(text, confidence) for text, confidence in results.get(key, []) if text]
-        text = OcrText(tuple(text for text, _confidence in read),
-                       min((confidence for _text, confidence in read), default=0.0))
+        read = [item for item in results.get(key, []) if item[0]]
+        text = OcrText(tuple(item[0] for item in read), min((item[1] for item in read), default=0.0),
+                       min((item[2] for item in read), default=0.0))
         found[key] = text
         with _LOCK:
             _CACHE[_cache_key(engine, model, key)] = text

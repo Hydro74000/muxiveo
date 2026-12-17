@@ -82,7 +82,7 @@ def _write(source: Path, bitmap: BitmapTrack, calibration, destination: Path,
             raise SubtitleSyncError("Sortie .sup réservée aux sous-titres PGS.")
         _write_sup(destination, items, check)
         return BitmapArtifact(destination, start, warnings)
-    track = bitmap_track_entry(_source_track(source, bitmap))
+    track = bitmap_track_entry(source_track(source, bitmap))
 
     def packets() -> Iterator[MatroskaMuxPacket]:
         for rank, (time_ns, duration, payload) in enumerate(items):
@@ -112,7 +112,7 @@ def bitmap_track_entry(track: MatroskaTrack) -> MatroskaTrack:
     return replace(track, raw_entry=entry, default_duration_ns=0)
 
 
-def _source_track(source: Path, bitmap: BitmapTrack) -> MatroskaTrack:
+def source_track(source: Path, bitmap: BitmapTrack) -> MatroskaTrack:
     """TrackEntry de la source Matroska lue en natif, sinon construite (codec, langue, CodecPrivate VobSub)."""
     if bitmap.reader == "matroska":
         return MatroskaReader(source).tracks()[bitmap.stream_index]
@@ -170,4 +170,4 @@ def _packet(rank: int, time_ns: int, duration_ns: int | None, payload: bytes) ->
                                               timestamp_ns=start, duration_ns=duration), rank)
 
 
-__all__ = ["BitmapArtifact", "bitmap_track_entry", "write_retimed_bitmap"]
+__all__ = ["BitmapArtifact", "bitmap_track_entry", "source_track", "write_retimed_bitmap"]
