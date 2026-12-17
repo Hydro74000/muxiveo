@@ -106,12 +106,86 @@ def no_process(monkeypatch):
     (_entry("b"), _entry("a"), True),
     (_entry("b"), None, True),
     (_entry("b"), _entry("a", track_type="audio", codec="AC3", orig="ac3"), False),
-    (_entry("b"), _entry("a", codec="PGS", orig="hdmv_pgs_subtitle"), False),
-    (_entry("b", codec="PGS", orig="hdmv_pgs_subtitle"), _entry("a"), False),
+    (_entry("b"), _entry("a", codec="PGS", orig="hdmv_pgs_subtitle"), True),
+    (_entry("b", codec="PGS", orig="hdmv_pgs_subtitle"), _entry("a"), True),
+    (_entry("b", codec="VOBSUB", orig="dvd_subtitle"), _entry("a", codec="PGS", orig="hdmv_pgs_subtitle"), True),
+    (_entry("b", codec="DVB", orig="dvb_subtitle"), _entry("a"), False),
+    (_entry("b"), _entry("a", codec="DVB", orig="dvb_subtitle"), False),
     (_entry("b", track_type="audio", codec="AC3", orig="ac3"), None, False),
 ])
-def test_cue_view_needs_text_on_both_sides(target, reference, expected):
+def test_cue_view_needs_eligible_subtitles_on_both_sides(target, reference, expected):
     assert subtitle_mode(target, reference) is expected
+
+
+def _pgs_images():
+    """Images d'une piste PGS en mémoire (deux états : en bas, puis en haut) et leurs clés."""
+    from core.subtitles.pgs import track_from_segments
+    from core.subtitles.sources import BitmapTrack
+    from tests.test_subtitles_pgs import clear, show, stamped
+    from ui.widgets.subtitle_images import SubtitleImages
+
+    glyph = [[1] * 40 + [0] * 4 + [1] * 30] * 12
+    track = track_from_segments(stamped((1.0, show(glyph, x=400, y=900)), (2.0, clear()),
+                                        (3.0, show(glyph[:6], x=100, y=100)), (4.0, clear())))
+    images = SubtitleImages()
+    images.add_track(BitmapTrack(track, 0, "sup", "hdmv_pgs_subtitle", 0))
+    keys = [state.key for state in track.states if state.key and state.bounds() is not None]
+    return images, keys
+
+
+def test_images_render_thumbnails_and_frames_once(qt_app):
+    images, (bottom, top) = _pgs_images()
+    thumb = images.thumbnail(bottom, 24)
+    assert thumb is not None and thumb.height() == 24 and thumb.width() == round(74 * 24 / 12)
+    assert images.thumbnail(bottom, 24) is thumb  # cache
+    framed = images.framed(top, 192)
+    assert framed is not None and (framed.width(), framed.height()) == (192, 108)
+    from PySide6.QtGui import QColor
+
+    from ui.design_system import colors
+
+    assert framed.pixelColor(0, 107) == QColor(colors.SUBTITLE_IMAGE_BG)  # fond sombre neutre
+    assert framed.pixelColor(12, 10).lightness() > 200  # image à sa place (x 100 → 10, y 100 → 10), à l'échelle
+    assert images.thumbnail("inconnue", 24) is None and images.framed(None, 192) is None
+
+
+def test_compare_view_draws_image_thumbnails_and_says_text_is_unavailable(qt_app):
+    from PySide6.QtCore import QPoint
+
+    from ui.widgets.subtitle_compare_view import SubtitleCompareView
+
+    images, (bottom, top) = _pgs_images()
+    view = SubtitleCompareView()
+    view.images = images
+    view.resize(900, view.minimumHeight())
+    target = [SubtitleCue(1000, 6000, "", cue_id=("t", 0), image=bottom)]
+    view.set_cues([], target)
+    view.set_window(0, 8000)
+    picture = view.grab().toImage()
+    lane = view.lane_rects()["target"]
+    row = lane.center().y()
+    x0, x1 = int(view.axis.x_at_time(1000)), int(view.axis.x_at_time(6000))
+    assert max(picture.pixelColor(x, row).lightness() for x in range(x0, x1)) > 200  # vignette dessinée
+    tip = view.tooltip_text(QPoint((x0 + x1) // 2, row))
+    from core.i18n import translate_text
+
+    assert translate_text("Texte indisponible (OCR non installé)") in tip
+
+
+def test_text_panel_shows_the_framed_image_without_text(qt_app):
+    from ui.widgets.subtitle_pairs_view import PairRow, SubtitleTextPanel
+
+    images, (bottom, _top) = _pgs_images()
+    panel = SubtitleTextPanel()
+    panel.images = images
+    image_cue = SubtitleCue(1000, 2000, "", cue_id=("t", 0), image=bottom)
+    text_cue = _cue("r", 0, 1000, 2000, "Bonjour à tous")
+    panel.show_row(PairRow(None, (text_cue,), (image_cue,), (1000, 2000), (1000, 2000), 1000.0))
+    assert not panel.pictures["reference"].isVisibleTo(panel) and panel.pictures["target"].isVisibleTo(panel)
+    from core.i18n import translate_text
+
+    assert translate_text("Texte indisponible (OCR non installé)") in panel.labels["target"][1].text()
+    assert "Bonjour" in panel.labels["reference"][1].text()
 
 
 @pytest.mark.parametrize(("rate", "expected"), [

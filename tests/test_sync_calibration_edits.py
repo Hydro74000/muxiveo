@@ -589,19 +589,19 @@ def test_studio_keeps_each_role_cue_diagnostic_until_that_role_is_read_again(qt_
         from core.workflows.subtitle_sync_scan import SubtitleCue
         warning = "Répliques de la référence : Dernière réplique sans durée : 5 s retenues."
         first, second = [SubtitleCue(1000, 2000, "A")], [SubtitleCue(1000, 2000, "A")]
-        dialog._cue_role_status.emit({"ref": ("Avertissement de la première lecture", first)})
+        dialog._cue_role_status.emit({"ref": ("Avertissement de la première lecture", first, None)})
         qt_app.processEvents()
         assert dialog._ref_cues is first and "première lecture" in dialog.cue_status.text()  # publiés ensemble
-        dialog._cue_role_status.emit({"ref": (warning, second), "tgt": ("Échec cible", [])})
+        dialog._cue_role_status.emit({"ref": (warning, second, None), "tgt": ("Échec cible", [], None)})
         qt_app.processEvents()
         assert dialog._ref_cues is second
         assert "5 s retenues" in dialog.cue_status.text() and "première lecture" not in dialog.cue_status.text()
-        dialog._cue_role_status.emit({"ref": ("Échec tardif", [])})  # lecture plus lente, en échec
+        dialog._cue_role_status.emit({"ref": ("Échec tardif", [], None)})  # lecture plus lente, en échec
         qt_app.processEvents()
         assert "Échec tardif" not in dialog.cue_status.text() and "Échec cible" in dialog.cue_status.text()
-        dialog._cue_role_status.emit({"ref": ("", second)})
+        dialog._cue_role_status.emit({"ref": ("", second, None)})
         dialog._tgt_cues = [SubtitleCue(1, 2, "B")]
-        dialog._cue_role_status.emit({"tgt": ("", dialog._tgt_cues)})
+        dialog._cue_role_status.emit({"tgt": ("", dialog._tgt_cues, None)})
         qt_app.processEvents()
         assert not dialog.cue_status.isVisibleTo(dialog)
     finally:

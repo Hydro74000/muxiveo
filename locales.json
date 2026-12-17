@@ -12982,5 +12982,13 @@
   "Comparer deux pistes de sous-titres (mesure libre ou sous une calibration).": {
     "fra": "Comparer deux pistes de sous-titres (mesure libre ou sous une calibration).",
     "eng": "Compare two subtitle tracks (free measurement or under a calibration)."
+  },
+  "Image": {
+    "fra": "Image",
+    "eng": "Image"
+  },
+  "Texte indisponible (OCR non installé)": {
+    "fra": "Texte indisponible (OCR non installé)",
+    "eng": "Text unavailable (OCR not installed)"
   }
 }

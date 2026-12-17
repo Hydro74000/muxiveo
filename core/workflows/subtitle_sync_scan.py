@@ -546,6 +546,25 @@ class SubtitleSyncScanner:
             signatures.update(bitmap_signatures(bitmap, cancel_event=event))
         return tracks, signatures
 
+    def bitmap_cues(self, path: Path, stream: int | str | None, cache: PreparationCache | None = None, *,
+                    pin: bool = False) -> tuple[SubtitleCueTrack, BitmapTrack]:
+        """États d'écran d'une piste image et la piste lue (``pin`` : épinglée dans le magasin, à rendre par
+        ``shared_store().unpin(piste.key)``)."""
+        from core.subtitles.cues import cached_subtitle_payload
+        from core.subtitles.sources import load_bitmap_track
+        from core.subtitles.store import shared_store
+
+        event = self._event()
+        bitmap = load_bitmap_track(Path(path), stream, pin=pin, cancel_event=event, ffmpeg=self.ffmpeg,
+                                   ffprobe=self.ffprobe, cache=cache)
+        try:
+            payload = cached_subtitle_payload(Path(path), self.ffprobe, event, cache)
+            return bitmap_cue_track(Path(path), bitmap, payload), bitmap
+        except BaseException:
+            if pin and bitmap.key is not None:
+                shared_store().unpin(bitmap.key)
+            raise
+
     def is_bitmap(self, path: Path, stream: int | str | None, info: SubtitleTrackInfo | None,
                   cache: PreparationCache | None = None) -> bool:
         """Piste PGS / VobSub : codec de l'inspection, suffixe du fichier, sinon sonde (sélecteur simple)."""

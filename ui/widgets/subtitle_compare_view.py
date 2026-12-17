@@ -201,6 +201,8 @@ class SubtitleCompareView(QWidget):
         self._drag_shift_ms = 0.0
         self._drag_segment = 0
         self._drag_from_ms = 0.0  # début de sortie du segment saisi : seule la suite bouge
+        #: Images des répliques PGS / VobSub (vignettes) ; ``None`` : aucune.
+        self.images: Any = None
         self.setMouseTracking(True)
         self.setMinimumHeight(self._total_height())
 
@@ -520,8 +522,10 @@ class SubtitleCompareView(QWidget):
         reference = found.lane == "reference"
         title = self.reference_label if reference else self.target_label
         piece = found.piece
+        text = (translate_text("Texte indisponible (OCR non installé)") if found.cue.image is not None
+                else found.cue.text)
         lines = [f"{title}  {format_time_tick(piece.out_start_ms, True)} → "
-                 f"{format_time_tick(piece.out_end_ms, True)}", found.cue.text]
+                 f"{format_time_tick(piece.out_end_ms, True)}", text]
         state = self.cue_state(found.lane, found.cue.cue_id)
         if state == MATCHED and found.pair is not None:
             delta = self.pair_delta_ms(found.pair)
@@ -751,8 +755,12 @@ class SubtitleCompareView(QWidget):
         return QRect(x1, lane.top() + pad, max(_scale(3), x2 - x1), lane.height() - 2 * pad)
 
     def _draw_cue_content(self, painter: QPainter, rect: QRect, cue: SubtitleCue) -> None:
-        """Texte élidé de la réplique (masqué sous :data:`TEXT_MIN_PX`) ; phase B : vignette bitmap à sa place."""
+        """Texte élidé de la réplique (masqué sous :data:`TEXT_MIN_PX`) ; réplique image : vignette sur fond sombre
+        neutre, réduite à la place disponible."""
         if rect.width() < _scale(TEXT_MIN_PX):
+            return
+        if cue.image is not None:
+            self._draw_thumbnail(painter, rect, cue)
             return
         painter.setPen(QColor(_C.TEXT_PRI))
         inner = rect.adjusted(_scale(3), 0, -_scale(3), 0)
@@ -763,6 +771,19 @@ class SubtitleCompareView(QWidget):
                          painter.fontMetrics().elidedText(_cue_label(cue), Qt.TextElideMode.ElideRight, inner.width()))
         font.setItalic(False)
         painter.setFont(font)
+
+    def _draw_thumbnail(self, painter: QPainter, rect: QRect, cue: SubtitleCue) -> None:
+        inner = rect.adjusted(_scale(2), _scale(2), -_scale(2), -_scale(2))
+        painter.fillRect(inner, QColor(_C.SUBTITLE_IMAGE_BG))
+        thumb = self.images.thumbnail(cue.image, inner.height()) if self.images is not None else None
+        if thumb is None or thumb.isNull():
+            painter.setPen(QColor(_C.TEXT_DIM))
+            painter.drawText(inner, Qt.AlignmentFlag.AlignCenter, translate_text("Image"))
+            return
+        if thumb.width() > inner.width():
+            thumb = thumb.scaledToWidth(inner.width(), Qt.TransformationMode.SmoothTransformation)
+        top = inner.top() + (inner.height() - thumb.height()) // 2
+        painter.drawImage(inner.left(), top, thumb)
 
     def _paint_cues(self, painter: QPainter, lane: QRect, side: str) -> None:
         """Morceaux visibles d'un couloir (cible : décalage du glisser en cours compris) ; texte dans la plus large

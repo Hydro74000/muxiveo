@@ -14,7 +14,7 @@ from statistics import median
 from typing import Any, Callable, Mapping, Sequence
 
 from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, QPersistentModelIndex, QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel, QSizePolicy, QStyledItemDelegate,
     QStyleOptionViewItem, QTableView, QVBoxLayout, QWidget,
@@ -160,8 +160,10 @@ def summarize(rows: Sequence[PairRow], frame_ms: float, *, elsewhere: int = 0) -
 
 
 def cue_text(cues: Sequence[SubtitleCue], separator: str = " / ") -> str:
-    """Texte visible d'une réplique ou d'un groupe."""
-    return separator.join(separator.join(cue.lines) if cue.lines else cue.text.replace("\n", separator) for cue in cues)
+    """Texte visible d'une réplique ou d'un groupe (réplique image : « Image »)."""
+    return separator.join(translate_text("Image") if cue.image is not None
+                          else separator.join(cue.lines) if cue.lines else cue.text.replace("\n", separator)
+                          for cue in cues)
 
 
 def diff_html(reference: str, target: str) -> tuple[str, str]:
@@ -506,8 +508,13 @@ class SubtitlePairsPanel(QWidget):
 
 
 # ── Comparaison ─────────────────────────────────────────────────────────────────────────────────────────────────
+#: Largeur des images cadrées de la carte « Comparaison » (px, avant mise à l'échelle de l'interface).
+IMAGE_WIDTH = 360
+
+
 class SubtitleTextPanel(QWidget):
-    """Carte « Comparaison » : textes du couple choisi côte à côte, différences surlignées."""
+    """Carte « Comparaison » : textes du couple choisi côte à côte, différences surlignées ; réplique image : plan
+    réduit avec l'image à sa place et à son échelle, texte indisponible sans OCR."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -515,10 +522,15 @@ class SubtitleTextPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(_scale(12))
         self.labels: dict[str, tuple[QLabel, QLabel]] = {}
+        self.pictures: dict[str, QLabel] = {}
+        #: Images des répliques PGS / VobSub (``ui.widgets.subtitle_images.SubtitleImages``) ; ``None`` : aucune.
+        self.images: Any = None
         for side, color in (("reference", _C.WAVE_REF), ("target", _C.ACCENT)):
             column = QVBoxLayout()
             column.setSpacing(_scale(2))
-            title, text = QLabel(""), QLabel("")
+            title, text, picture = QLabel(""), QLabel(""), QLabel("")
+            picture.hide()
+            self.pictures[side] = picture
             title.setStyleSheet(f"color: {color}; font-size: {_font_px(10)}px; font-weight: 600;")
             text.setStyleSheet(f"color: {_C.TEXT_PRI}; font-size: {_font_px(12)}px;")
             text.setTextFormat(Qt.TextFormat.RichText)
@@ -526,6 +538,7 @@ class SubtitleTextPanel(QWidget):
             text.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
             text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             column.addWidget(title)
+            column.addWidget(picture)
             column.addWidget(text, 1)
             layout.addLayout(column, 1)
             self.labels[side] = (title, text)
@@ -533,7 +546,8 @@ class SubtitleTextPanel(QWidget):
     def show_row(self, row: PairRow, *, highlight: bool = True) -> None:
         """Textes et horaires de la ligne ; ``highlight`` faux (langues différentes) : aucune différence surlignée."""
         reference, target = cue_text(row.reference, "\n"), cue_text(row.target, "\n")
-        if row.reference and row.target and highlight:
+        images = any(cue.image is not None for cue in (*row.reference, *row.target))
+        if row.reference and row.target and highlight and not images:
             html = diff_html(reference, target)
         else:
             html = (escape(reference).replace("\n", "<br>"), escape(target).replace("\n", "<br>"))
@@ -542,10 +556,19 @@ class SubtitleTextPanel(QWidget):
             ("target", translate_text("Cible"), row.target, row.target_span, html[1]),
         ):
             title, text = self.labels[side]
+            picture = self.pictures[side]
+            picture.hide()
             if not cues:
                 title.setText(name)
                 text.setText(escape(translate_text("Aucune réplique appariée.")))
                 continue
+            if cues[0].image is not None:
+                framed = (self.images.framed(cues[0].image, _scale(IMAGE_WIDTH)) if self.images is not None
+                          else None)
+                if framed is not None:
+                    picture.setPixmap(QPixmap.fromImage(framed))
+                    picture.show()
+                shown = escape(translate_text("Texte indisponible (OCR non installé)"))
             moment = (f"{format_time_tick(span[0], True)} → {format_time_tick(span[1], True)}" if span is not None
                       else translate_text("non jouée"))
             title.setText(f"{name}  {moment}")

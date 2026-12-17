@@ -265,3 +265,51 @@ def test_audio_master_against_a_pgs_only_target_uses_its_screen_states(tmp_path,
     assert seen[0][0] == "0:a:0" and len(seen[0][1]) == len(film)
     assert all(abs(start - round(film_start * 1000)) <= 1 for (start, _end), (film_start, _stop, _lines)
                in zip(seen[0][1], film))
+
+
+def test_studio_pairs_pgs_with_srt_like_the_service_and_releases_its_pins(tmp_path, qt_app) -> None:
+    """Synchro Studio, cible PGS (MKV) et référence SRT : mode sous-titres, mêmes couples que
+    ``sync.subtitle_compare`` sous la synchro affichée, vignettes disponibles, piste rendue au magasin à la
+    fermeture."""
+    import json
+    import time
+
+    from core.subtitles.store import shared_store
+    from core.workflows.remux_models import TrackEntry
+    from core.workflows.sync_calibration import SyncCalibration
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+
+    def wait(predicate, timeout_s: float = 30.0) -> None:
+        end = time.monotonic() + timeout_s
+        while not predicate() and time.monotonic() < end:
+            qt_app.processEvents()
+            time.sleep(0.005)
+        assert predicate()
+
+    film = _film(50, seed=14)
+    target = _mkv(tmp_path / "tgt.mkv", film)
+    reference = _srt(tmp_path / "ref.srt", film, shift_s=0.5)
+    pgs = TrackEntry(1, "subtitle", "PGS", "", "fra", "", file_id="tgt", orig_codec="hdmv_pgs_subtitle")
+    srt = TrackEntry(0, "subtitle", "SRT", "", "fra", "", file_id="ref", orig_codec="subrip")
+    calibration = SyncCalibration.linear(500)
+    dialog = SyncStudioDialog(pgs, target, 1, srt, reference, 0, calibration=calibration)
+    try:
+        assert dialog.cues is not None
+        wait(lambda: dialog._paired and dialog.cues.pairs_panel.rematch_btn.isEnabled() and bool(dialog.cues.pairs))
+        images = dialog.cues.view.cues("target")
+        assert len(images) == len(film) and all(cue.image for cue in images)
+        assert dialog._images.thumbnail(images[0].image, 30) is not None
+        service = _service("sync.subtitle_compare", {"ref": str(reference), "target": str(target),
+                                                     "stream_target": "0:1",
+                                                     "calibration": {"value": calibration.to_dict()}})
+        studio_pairs = {(tuple(rank for _key, rank in pair.reference_ids), tuple(rank for _key, rank in pair.target_ids))
+                        for pair in dialog.cues.pairs}
+        service_pairs = {(tuple(pair.reference), tuple(pair.target)) for pair in service.pairs}
+        assert studio_pairs == service_pairs and len(service_pairs) >= 0.9 * len(film)
+        assert json.dumps(service.method) == '"layout"'
+        pinned = [key for key, (_size, pins) in shared_store().cached().items() if pins]
+        assert pinned
+    finally:
+        dialog.close()
+        wait(lambda: dialog._shutdown.done.is_set())
+    assert not any(pins for key, (_size, pins) in shared_store().cached().items() if key in pinned)

@@ -332,10 +332,14 @@ class SyncStudioDialog(QDialog):
         self._duration_requested = False
         self._duration_ms = 0
 
-        # Données de sous-titres
+        # Données de sous-titres (pistes image : épinglées tant que le studio les affiche)
         self._ref_cues: list = []
         self._tgt_cues: list = []
         self._is_sub_sync_running: bool = False
+        from ui.widgets.subtitle_images import SubtitleImages
+
+        self._images = SubtitleImages()
+        self._pinned_tracks: list = []
 
         self._temp_dir = tempfile.TemporaryDirectory(prefix="mediarecode_sync_studio_")
         self._listen_message = ""  # état affiché par l'écoute (effacé avec elle, jamais celui d'une mesure)
@@ -823,6 +827,7 @@ class SyncStudioDialog(QDialog):
                 self, has_reference=self.reference_entry is not None, frame_ms=self._frame_duration_ms,
                 ignored=self._ignored_pairs,
                 positions=self._read_output_positions if self._output_positions is not None else None,
+                images=self._images,
             )
             self.cues.view.set_reference_calibration(self._reference_projection)
             self.cues.view.set_message(translate_text("Lecture des répliques…"))
@@ -1654,6 +1659,22 @@ class SyncStudioDialog(QDialog):
         if not self._closing:
             self._load_segment_audio_async(self._current_segment_index, self._current_start_s, self._current_cut_ms)
 
+    def _read_role_cues(self, scanner, path, stream, count, warnings: list[str]) -> tuple[list, object]:
+        """Répliques d'un rôle (fil de travail) : texte, sinon états d'écran d'une piste PGS / VobSub, lue épinglée
+        (rendue à la fermeture du studio)."""
+        from core.subtitles.cues import ImageTrackError
+        from core.workflows.subtitle_sync_scan import BITMAP_SUBTITLE_CODECS
+
+        try:
+            return scanner.extract_cues(path, stream, cache=self._cue_cache, element_count=count,
+                                        warnings=warnings), None
+        except ImageTrackError as exc:
+            if exc.codec and exc.codec not in BITMAP_SUBTITLE_CODECS:
+                raise
+        track, bitmap = scanner.bitmap_cues(path, stream, self._cue_cache, pin=True)
+        warnings.extend(track.warnings)
+        return list(track.cues), bitmap
+
     def _read_missing_cues(self) -> None:
         """Lit les répliques des rôles qui n'en ont pas encore (fil de travail). Chaque rôle est (re)tenté, même si
         l'autre en a déjà : un échec transitoire n'immobilise pas la piste, et le statut suit la dernière tentative."""
@@ -1666,17 +1687,18 @@ class SyncStudioDialog(QDialog):
             self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event,
         )
         from core.workflows.subtitle_sync_scan import SubtitleSyncError
-        new_ref_cues = []
-        new_tgt_cues = []
-        role_messages: dict[str, tuple[str, list]] = {}
+        new_ref_cues: list = []
+        new_tgt_cues: list = []
+        role_messages: dict[str, tuple[str, list, object]] = {}
         if (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
                 and self.reference_stream_index is not None):
             ref_messages: list[str] = []
+            ref_bitmap = None
             try:
                 ref_warnings: list[str] = []
-                new_ref_cues = sub_scanner.extract_cues(
-                    self.reference_source_path, self.reference_stream_index, cache=self._cue_cache,
-                    element_count=self._cue_counts["ref"], warnings=ref_warnings)
+                new_ref_cues, ref_bitmap = self._read_role_cues(
+                    sub_scanner, self.reference_source_path, self.reference_stream_index, self._cue_counts["ref"],
+                    ref_warnings)
                 ref_messages.extend(translate_text("Répliques de la référence : {warning}",
                                                    warning=translate_text(item)) for item in ref_warnings)
             except SubtitleSyncError as exc:
@@ -1686,14 +1708,15 @@ class SyncStudioDialog(QDialog):
                     "une piste de sous-titres texte.", error=translate_text(str(exc))))
             except Exception:
                 new_ref_cues = []
-            role_messages["ref"] = ("\n".join(ref_messages), new_ref_cues)
+            role_messages["ref"] = ("\n".join(ref_messages), new_ref_cues, ref_bitmap)
         if is_tgt_sub and not self._tgt_cues:
             tgt_messages: list[str] = []
+            tgt_bitmap = None
             try:
                 tgt_warnings: list[str] = []
-                new_tgt_cues = sub_scanner.extract_cues(
-                    self.target_source_path, self.target_stream_index, cache=self._cue_cache,
-                    element_count=self._cue_counts["tgt"], warnings=tgt_warnings)
+                new_tgt_cues, tgt_bitmap = self._read_role_cues(
+                    sub_scanner, self.target_source_path, self.target_stream_index, self._cue_counts["tgt"],
+                    tgt_warnings)
                 tgt_messages.extend(translate_text("Répliques de la cible : {warning}",
                                                    warning=translate_text(item)) for item in tgt_warnings)
             except SubtitleSyncError as exc:
@@ -1703,12 +1726,24 @@ class SyncStudioDialog(QDialog):
                     "la recaler.", error=translate_text(str(exc))))
             except Exception:
                 new_tgt_cues = []
-            role_messages["tgt"] = ("\n".join(tgt_messages), new_tgt_cues)
+            role_messages["tgt"] = ("\n".join(tgt_messages), new_tgt_cues, tgt_bitmap)
         if not self._closing:
             # Répliques et diagnostic de chaque rôle lu à cette tentative, publiés ensemble (lectures
             # concurrentes : jamais les répliques de l'une avec le diagnostic de l'autre) ; l'autre
             # rôle garde les siens.
             self._cue_role_status.emit(role_messages)
+        else:
+            self._release_tracks(item[2] for item in role_messages.values())
+
+    @staticmethod
+    def _release_tracks(tracks) -> None:
+        """Épingles des pistes image rendues au magasin."""
+        from core.subtitles.store import shared_store
+
+        for track in tracks:
+            key = getattr(track, "key", None)
+            if key is not None:
+                shared_store().unpin(key)
 
     def _load_segment_audio_async(self, idx: int, start_s: float, cut_ms: float | None) -> None:
         if self._closing:
@@ -2155,15 +2190,23 @@ class SyncStudioDialog(QDialog):
         self._set_loading("")
 
     def _on_cue_role_status(self, messages: dict) -> None:
-        """``{rôle: (texte, répliques lues)}`` : répliques affichées puis diagnostic de la lecture dont les répliques
-        sont affichées (lectures concurrentes : ni l'échec tardif, ni l'avertissement d'une autre lecture réussie)."""
+        """``{rôle: (texte, répliques lues, piste image lue ou None)}`` : répliques affichées puis diagnostic de la
+        lecture dont les répliques sont affichées (lectures concurrentes : ni l'échec tardif, ni l'avertissement d'une
+        autre lecture réussie) ; pistes image confiées aux images du studio."""
+        bitmaps = [item[2] for item in messages.values() if item[2] is not None]
+        if self._closing:
+            self._release_tracks(bitmaps)
+            return
+        for bitmap in bitmaps:
+            self._images.add_track(bitmap)
+            self._pinned_tracks.append(bitmap)
         ref, tgt = messages.get("ref"), messages.get("tgt")
         if (ref and ref[1]) or (tgt and tgt[1]):
             self._on_subtitles_ready(ref[1] if ref else [], tgt[1] if tgt else [])
         if self.cues is not None:
             self._set_loading("")
         current = {"ref": self._ref_cues, "tgt": self._tgt_cues}
-        for role, (text, cues) in messages.items():
+        for role, (text, cues, _bitmap) in messages.items():
             if cues is current.get(role) or (not cues and not current.get(role)):
                 self._cue_role_messages[role] = text
         self._on_cues_unavailable("\n".join(text for text in (self._cue_role_messages.get("ref"),
@@ -2306,6 +2349,8 @@ class SyncStudioDialog(QDialog):
             self.listen.close_session()
             if self.cues is not None:
                 self.cues.stop()
+            self._release_tracks(self._pinned_tracks)
+            self._pinned_tracks = []
             self._shutdown = Shutdown(executors=(self._executor, self.listen.executor))
         return self._shutdown
 

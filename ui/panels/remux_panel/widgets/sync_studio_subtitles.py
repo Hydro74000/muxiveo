@@ -18,6 +18,7 @@ from core.workflows.cadence import parse_framerate_fraction
 from core.workflows.sync_calibration import SyncCalibration, compose_calibrations
 from core.workflows.sync_ownership import subtitle_kind
 from ui.widgets.subtitle_compare_view import SubtitleCompareView
+from ui.widgets.subtitle_images import SubtitleImages
 from ui.widgets.subtitle_pairs_view import (
     PairRow, SubtitlePairsPanel, SubtitleTextPanel, build_rows, summarize,
 )
@@ -36,14 +37,15 @@ ELSEWHERE_TOLERANCE_MS = 1.0
 OutputPositions = tuple[SyncCalibration, "SyncCalibration | None"]
 
 
-def _text_subtitle(entry: object) -> bool:
+def _eligible_subtitle(entry: object) -> bool:
     return (getattr(entry, "track_type", "") == "subtitle"
-            and subtitle_kind(getattr(entry, "orig_codec", "") or getattr(entry, "codec", "")) == "text")
+            and subtitle_kind(getattr(entry, "orig_codec", "") or getattr(entry, "codec", "")) is not None)
 
 
 def subtitle_mode(target: object, reference: object | None) -> bool:
-    """Vue des répliques : cible texte, référence texte ou absente ; sinon forme d'onde."""
-    return _text_subtitle(target) and (reference is None or _text_subtitle(reference))
+    """Vue des répliques : cible sous-titre (texte, PGS, VobSub), référence sous-titre ou absente ; sinon forme
+    d'onde."""
+    return _eligible_subtitle(target) and (reference is None or _eligible_subtitle(reference))
 
 
 def frame_duration_ms(frame_rate: object) -> float | None:
@@ -98,9 +100,11 @@ class SubtitleStudio(QObject):
 
     def __init__(self, parent: QWidget, *, has_reference: bool, frame_ms: float | None = None,
                  ignored: MutableSet[tuple[CueId, CueId]] | None = None,
-                 positions: Callable[[], OutputPositions | None] | None = None) -> None:
+                 positions: Callable[[], OutputPositions | None] | None = None,
+                 images: SubtitleImages | None = None) -> None:
         """``ignored`` : couples écartés, partagés par l'appelant pour la session ; ``frame_ms`` : durée d'une image de
-        la vidéo de sortie ; ``positions`` : positions de sortie si la synchro affichée était validée."""
+        la vidéo de sortie ; ``positions`` : positions de sortie si la synchro affichée était validée ; ``images`` :
+        images des pistes PGS / VobSub (vignettes, comparaison)."""
         super().__init__(parent)
         self.has_reference = has_reference
         self.ignored: MutableSet[tuple[CueId, CueId]] = ignored if ignored is not None else set()
@@ -115,10 +119,12 @@ class SubtitleStudio(QObject):
         self.view = SubtitleCompareView(parent, reference_label=translate_text("Référence"),
                                         target_label=translate_text("Cible décalée"))
         self.view.set_reference_visible(has_reference)
+        self.view.images = images
         if frame_ms is not None:
             self.view.set_frame_duration_ms(frame_ms)
         self.pairs_panel = SubtitlePairsPanel(parent)
         self.text_panel = SubtitleTextPanel(parent)
+        self.text_panel.images = images
         if not has_reference:
             self.pairs_panel.hide()
             self.text_panel.hide()
