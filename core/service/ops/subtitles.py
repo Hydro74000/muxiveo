@@ -65,7 +65,7 @@ class SubtitleCueItem(Model):
     end_ms: float = field(description="Fin (ms ; état d'écran resté ouvert : fin d'observation finie).")
     text: str | None = field(description="Lignes visibles séparées par « \\n » (balises retirées) ; image : texte "
                                          "reconnu par OCR, null sans OCR ou non reconnu.")
-    lines: tuple[str, ...] = field(description="Lignes visibles (image : aucune).")
+    lines: tuple[str, ...] = field(description="Lignes visibles (image : lignes reconnues par OCR, aucune sans).")
     position: Literal["bottom", "top", "free"] = field(description="Position à l'écran.")
     italic: bool = field(description="Toutes les lignes visibles en italique (image : faux).")
     forced: bool = field(description="Réplique marquée forcée dans le flux (sous-titres texte : toujours faux).")

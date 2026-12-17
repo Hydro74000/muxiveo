@@ -2925,10 +2925,15 @@ class RemuxPanel(QWidget):
                 from core.workflows.subtitle_sync_scan import (
                     SubtitleSyncReviewRequired, SubtitleSyncScanner, with_cadence_method,
                 )
+                from core.ocr.engine import ocr_session
+
+                # OCR des sous-titres image : moteur chargé pour cette mesure, libéré à sa fin.
+                ocr = ocr_session("auto", enabled=bool(getattr(self._config, "ocr_enabled", True)))
                 scanner = SubtitleSyncScanner(
                     ffmpeg=self._config.tool_ffmpeg,
                     ffprobe=self._config.tool_ffprobe,
                     cancel_event=self._scan_cancel,
+                    ocr=ocr,
                 )
                 try:
                     measurement = scanner.measure(
@@ -2949,6 +2954,9 @@ class RemuxPanel(QWidget):
                         exc.output_ranges_ms(), exc,
                     )
                     return
+                finally:
+                    if ocr is not None:
+                        ocr.close()
                 for warning in measurement.warnings:
                     self.log_message.emit("WARN", translate_text("Analyse sous-titres : {warning}",
                                                                  warning=translate_text(warning)))

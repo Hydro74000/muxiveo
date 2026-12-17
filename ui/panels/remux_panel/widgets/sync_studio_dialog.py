@@ -2366,8 +2366,8 @@ class SyncStudioDialog(QDialog):
                 self.cues.stop()
             self._release_tracks(self._pinned_tracks)
             self._pinned_tracks = []
-            self._ocr.close()
-            self._shutdown = Shutdown(executors=(self._executor, self.listen.executor))
+            # Moteur OCR libéré hors du fil de l'interface, une fois les lectures et appariements arrêtés.
+            self._shutdown = Shutdown(executors=(self._executor, self.listen.executor), after=(self._ocr.close,))
         return self._shutdown
 
     def _finish_done_when_ready(self) -> None:

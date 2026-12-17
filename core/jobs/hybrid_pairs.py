@@ -216,7 +216,11 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
             SubtitleSyncScanner, SubtitleTrackInfo, measurement_warnings, video_cadence_options,
         )
 
-        sub_scanner = SubtitleSyncScanner(common.ffmpeg or config.tool_ffmpeg, common.ffprobe or config.tool_ffprobe)
+        from core.ocr.engine import ocr_session
+
+        # OCR des sous-titres image : moteur chargé pour cette mesure, libéré à sa fin.
+        sub_scanner = SubtitleSyncScanner(common.ffmpeg or config.tool_ffmpeg, common.ffprobe or config.tool_ffprobe,
+                                          ocr=ocr_session("auto", enabled=bool(getattr(config, "ocr_enabled", True))))
         measured_track = target_sub
         # Référence : sous-titre éligible de la langue de la cible, sinon premier éligible, sinon audio.
         ref_sub = reference_subtitle(result.sources[0].tracks, target_sub)
@@ -224,13 +228,18 @@ def prepare_pair(pair: HybridPair, options: HybridOptions, config: AppConfig, lo
         if measured_reference is None:
             raise JobError("Une piste de référence audio ou sous-titre est requise.", EXIT_ARGS)
         is_ref_sub = ref_sub is not None
-        measurement = sub_scanner.measure(
-            pair.reference, measured_reference.mkv_tid, pair.donor, target_sub.mkv_tid,
-            reference=SubtitleTrackInfo.of(ref_sub) if is_ref_sub else None, target=SubtitleTrackInfo.of(target_sub),
-            is_ref_sub=is_ref_sub, detect_cuts=common.detect_cuts if is_ref_sub else False,
-            cadence=video_cadence_options(ref_fps, donor_fps, auto=bool(cadence_auto)) if is_ref_sub else None,
-            accept_review=coherent_sync_accepted(common), log=lambda text: logger.emit("info", text),
-            cache=PreparationCache())
+        try:
+            measurement = sub_scanner.measure(
+                pair.reference, measured_reference.mkv_tid, pair.donor, target_sub.mkv_tid,
+                reference=SubtitleTrackInfo.of(ref_sub) if is_ref_sub else None,
+                target=SubtitleTrackInfo.of(target_sub), is_ref_sub=is_ref_sub,
+                detect_cuts=common.detect_cuts if is_ref_sub else False,
+                cadence=video_cadence_options(ref_fps, donor_fps, auto=bool(cadence_auto)) if is_ref_sub else None,
+                accept_review=coherent_sync_accepted(common), log=lambda text: logger.emit("info", text),
+                cache=PreparationCache())
+        finally:
+            if sub_scanner.ocr is not None:
+                sub_scanner.ocr.close()
         for message, fields in measurement_warnings(measurement):
             logger.emit("warning", message, **fields)
         calibration = measurement.calibration

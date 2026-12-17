@@ -174,8 +174,8 @@ COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "sync-waveform": ("Forme d'onde d'une piste audio sur une plage (pics par tranche, JSON).",
                       ("sync-waveform -i film.mkv --stream 0:a:0 --start 1:00:00 --duration 30",)),
     "subtitle-cues": ("Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; "
-                      "PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null), images en PNG avec "
-                      "--images ; JSON.",
+                      "PGS / VobSub : états d'écran (clé, lignes, boîte de l'image ; texte reconnu avec --ocr, sinon "
+                      "null), images en PNG avec --images ; JSON.",
                       ("subtitle-cues -i vf.srt", "subtitle-cues -i film.mkv --stream 0:s:1", "subtitle-cues -i vf.sup",
                        "subtitle-cues -i film.mkv --stream 0:s:2 --images images/")),
     "sync-subtitle-compare": ("Comparer deux pistes de sous-titres (texte, PGS, VobSub) réplique par réplique : mesure libre "

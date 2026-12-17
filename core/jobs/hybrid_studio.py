@@ -196,6 +196,10 @@ def prepare_episodes(spec: StudioSpec, episodes: Sequence[MatrixEpisode], config
     if getattr(spec.common, "crossfade_ms", None) is not None:
         recipe = dataclasses.replace(recipe, crossfade_ms=int(spec.common.crossfade_ms or 0))
     workers = CALIBRATE_WORKERS if recipe.sync_strategy == "auto" else PREPARE_WORKERS
+    from core.ocr.engine import OcrSession, ocr_session
+
+    # OCR des sous-titres image : un moteur pour toute la saison (appels sérialisés), libéré à la fin.
+    ocr = ocr_session("auto", enabled=bool(getattr(config, "ocr_enabled", True))) or OcrSession(enabled=False)
 
     def prepare(episode: MatrixEpisode) -> PreparedEpisode:
         if cancel.cancelled:
@@ -204,12 +208,12 @@ def prepare_episodes(spec: StudioSpec, episodes: Sequence[MatrixEpisode], config
             remux_config, calibration = prepare_matrix_episode(
                 episode, recipe, spec.output_dir, config, options, logger_for(episode),
                 detect_cuts=spec.common.detect_cuts, drift_threshold_ms=spec.common.drift_threshold_ms or 25,
-                cache=cache)
+                cache=cache, ocr=ocr)
             return PreparedEpisode(episode, remux_config, calibration)
         except Exception as exc:
             return PreparedEpisode(episode, error=exc)
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
+    with ocr, ThreadPoolExecutor(max_workers=workers) as executor:
         prepared = list(executor.map(prepare, episodes))
     ffmpeg = spec.common.ffmpeg or config.tool_ffmpeg
     ffprobe = spec.common.ffprobe or config.tool_ffprobe

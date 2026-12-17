@@ -130,6 +130,8 @@ class OcrSession:
         self.enabled = enabled
         self._engine: OcrEngine | None = None
         self._reason = ""
+        self._failed = False
+        self._closed = False
         self._lock = threading.Lock()
         self.use = threading.Lock()
 
@@ -138,19 +140,23 @@ class OcrSession:
         if not self.enabled:
             raise OcrUnavailable("OCR désactivé")
         with self._lock:
-            if self._engine is None and not self._reason:
+            if self._closed:
+                raise OcrUnavailable("OCR fermé")  # jamais de moteur rechargé après la fin de la session
+            if self._engine is None and not self._failed:
                 try:
                     self._engine = self._factory()
                 except OcrUnavailable as exc:
-                    self._reason = exc.reason
+                    self._failed, self._reason = True, exc.reason
                 except OcrError as exc:
-                    self._reason = str(exc)
+                    self._failed, self._reason = True, str(exc) or "moteur OCR inutilisable"
             if self._engine is None:
                 raise OcrUnavailable(self._reason)
             return self._engine
 
     def close(self) -> None:
-        with self.use, self._lock:  # après la reconnaissance en cours
+        """Moteur libéré (après la reconnaissance en cours) ; la session ne le recharge plus."""
+        with self.use, self._lock:
+            self._closed = True
             engine, self._engine = self._engine, None
         if engine is not None:
             engine.close()

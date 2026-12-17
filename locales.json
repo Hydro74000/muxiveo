@@ -13050,5 +13050,9 @@
   "OCR des sous-titres image (extension mvo-ocr)": {
     "fra": "OCR des sous-titres image (extension mvo-ocr)",
     "eng": "OCR of image subtitles (mvo-ocr extension)"
+  },
+  "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image ; texte reconnu avec --ocr, sinon null), images en PNG avec --images ; JSON.": {
+    "fra": "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image ; texte reconnu avec --ocr, sinon null), images en PNG avec --images ; JSON.",
+    "eng": "Cues of a subtitle track (source axis, ms): text, lines, position, forced; PGS / VobSub: screen states (key, lines, image box; text recognized with --ocr, otherwise null), images as PNG with --images; JSON."
   }
 }

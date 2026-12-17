@@ -188,13 +188,21 @@ def _measure_pair(reference: SourceInput, reference_track: TrackEntry, target: S
     if is_ref_sub:
         cadence = video_cadence_options(_source_fps(reference), _source_fps(target),
                                         auto=_option(options, config, "cadence_auto", "sync_cadence_auto_apply", True))
-    measurement = SubtitleSyncScanner(ffmpeg, ffprobe, cancel_event=cancel_event).measure(
-        reference.path, reference_track.mkv_tid, target.path, target_track.mkv_tid,
-        reference=SubtitleTrackInfo.of(reference_track) if is_ref_sub else None,
-        target=SubtitleTrackInfo.of(target_track), is_ref_sub=is_ref_sub,
-        detect_cuts=detect_cuts if is_ref_sub else False, cadence=cadence,
-        accept_review=coherent_sync_accepted(options), log=lambda msg: logger.emit("info", msg),
-        cache=PreparationCache())  # une sonde par fichier
+    from core.ocr.engine import ocr_session
+
+    # OCR des sous-titres image : moteur chargé pour cette mesure, libéré à sa fin.
+    ocr = ocr_session("auto", enabled=bool(getattr(config, "ocr_enabled", True)))
+    try:
+        measurement = SubtitleSyncScanner(ffmpeg, ffprobe, cancel_event=cancel_event, ocr=ocr).measure(
+            reference.path, reference_track.mkv_tid, target.path, target_track.mkv_tid,
+            reference=SubtitleTrackInfo.of(reference_track) if is_ref_sub else None,
+            target=SubtitleTrackInfo.of(target_track), is_ref_sub=is_ref_sub,
+            detect_cuts=detect_cuts if is_ref_sub else False, cadence=cadence,
+            accept_review=coherent_sync_accepted(options), log=lambda msg: logger.emit("info", msg),
+            cache=PreparationCache())  # une sonde par fichier
+    finally:
+        if ocr is not None:
+            ocr.close()
     for message, fields in measurement_warnings(measurement):
         logger.emit("warning", message, **fields)
     # Méthode explicite seulement : « auto » resterait non tranchée (aucune analyse de hauteur dans un job).

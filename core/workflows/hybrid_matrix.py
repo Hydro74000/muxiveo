@@ -1203,6 +1203,34 @@ def prepare_matrix_episode(
     *,
     calibrate: bool = True,
     cache: PreparationCache | None = None,
+    ocr: Any = None,
+) -> tuple[RemuxConfig, SyncCalibration | None]:
+    """Plan d'un épisode (voir :func:`_prepare_matrix_episode`) ; ``ocr`` : session OCR partagée par la saison,
+    sinon une session propre à l'épisode, libérée à sa fin."""
+    from core.ocr.engine import ocr_session
+
+    own = ocr_session("auto", enabled=bool(getattr(config, "ocr_enabled", True))) if ocr is None else None
+    try:
+        return _prepare_matrix_episode(episode, recipe, output_dir, config, options, logger, detect_cuts,
+                                       drift_threshold_ms, calibrate=calibrate, cache=cache, ocr=ocr or own)
+    finally:
+        if own is not None:
+            own.close()
+
+
+def _prepare_matrix_episode(
+    episode: MatrixEpisode,
+    recipe: HybridRecipe,
+    output_dir: Path | str,
+    config: Any,
+    options: Any,
+    logger: Any,
+    detect_cuts: bool = True,
+    drift_threshold_ms: int = 25,
+    *,
+    calibrate: bool = True,
+    cache: PreparationCache | None = None,
+    ocr: Any = None,
 ) -> tuple[RemuxConfig, SyncCalibration | None]:
     """Construit le plan ; calibrate=False diffère la synchro automatique de la GUI, et l'analyse
     de hauteur d'un décalage manuel à cadence (tranchée avant traitement : `resolve_plan_cadence_methods`).
@@ -1333,7 +1361,8 @@ def prepare_matrix_episode(
         # Hybrid : synchro cohérente en partie non vérifiée acceptée (avertissement au journal).
         accept_coherent=coherent_sync_accepted(options),
     ) if calibrate and recipe.sync_strategy == "auto" else None
-    sub_scanner = SubtitleSyncScanner(ffmpeg_bin, ffprobe_bin, cancel_event=cancel_event) if calibrate and recipe.sync_strategy == "auto" else None
+    sub_scanner = (SubtitleSyncScanner(ffmpeg_bin, ffprobe_bin, cancel_event=cancel_event, ocr=ocr)
+                   if calibrate and recipe.sync_strategy == "auto" else None)
 
     unavailable: list[tuple[int, str]] = []
     # Mesures faites sur un sous-titre : appliquées aux seuls sous-titres du donneur, après le choix du mode.

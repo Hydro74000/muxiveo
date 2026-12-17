@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import QTimer
 from core.runner import TaskSignals
@@ -17,7 +17,8 @@ class Shutdown:
     """
 
     def __init__(self, *, executors: Sequence[ThreadPoolExecutor] = (),
-                 tasks: Sequence[TaskSignals | None] = ()) -> None:
+                 tasks: Sequence[TaskSignals | None] = (), after: Sequence[Callable[[], None]] = ()) -> None:
+        """``after`` : libérations faites hors du fil de l'interface, une fois tous les travaux arrêtés."""
         self.done = threading.Event()
         active_tasks = [task for task in tasks if task is not None]
         terminal_events = []
@@ -41,6 +42,8 @@ class Shutdown:
                 terminal.wait()
             for task in active_tasks:
                 task.wait_for_workers()
+            for release in after:
+                release()
             self.done.set()
 
         threading.Thread(target=finish, name="widget-shutdown", daemon=True).start()

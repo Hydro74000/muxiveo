@@ -1320,7 +1320,7 @@ muxiveo --cli sync-waveform -i film.mkv --stream 0:a:0 --start 1:00:00 --duratio
 
 ### `subtitle-cues`
 
-Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null), images en PNG avec --images ; JSON.
+Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image ; texte reconnu avec --ocr, sinon null), images en PNG avec --images ; JSON.
 
 ```text
 muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--images DOSSIER] [--force] [--ocr]
