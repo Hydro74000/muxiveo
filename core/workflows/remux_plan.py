@@ -1129,6 +1129,7 @@ def plan_remux(
                 target_name="chapters.ffmetadata",
             ))
 
+    required_tools: tuple[str, ...]
     if decision.selected == "native":
         from core.workflows.physical_sync import natively_read_bitmap
 

@@ -1482,8 +1482,8 @@ def _prepare_matrix_episode(
                         log=lambda msg: logger.emit("info", f"[{episode.display_name}] {msg}"),
                         cache=context.cache, excluded=getattr(options, "excluded_cue_pairs", ()),
                     )
-                for message, fields in measurement_warnings(measurement):
-                    logger.emit("warning", f"[{episode.display_name}] {message}", **fields)
+                for message, details in measurement_warnings(measurement):
+                    logger.emit("warning", f"[{episode.display_name}] {message}", **details)
                 donor_calib = measurement.calibration
 
         if donor_calib:

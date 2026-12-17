@@ -181,7 +181,9 @@ class Emitter:
 
     def progress(self, *, pct: float | None = None, stage: str | None = None, **fields: Any) -> None:
         """Progression ; champs inconnus (``None``) omis."""
-        payload = {key: value for key, value in (("pct", pct), ("stage", stage), *fields.items()) if value is not None}
+        payload: dict[str, Any] = {
+            key: value for key, value in (("pct", pct), ("stage", stage), *fields.items()) if value is not None
+        }
         self.emit(EventType.PROGRESS, **payload)
 
     def artifact(self, kind: str, path: str, **fields: Any) -> None:
