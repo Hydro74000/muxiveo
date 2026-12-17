@@ -52,7 +52,8 @@ Opérations publiées : toutes les commandes existantes du CLI, plus l'encodage 
 | Synchro Studio : coupes, silences, jonctions, décalage depuis un segment | `calibration edit` (+ `show`, `compose`, `invert`) | `calibration.*` | ✅ |
 | Synchro Studio : cadence (méthode audio, résolution) | `--cadence-method` ; `calibration edit --cadence-method --resolve-cadence` | `media.run`, `calibration.edit` | ✅ |
 | Synchro Studio : forme d'onde | `sync-waveform` | `sync.waveform` | ✅ (données pour un client graphique) |
-| Synchro Studio : répliques d'une piste de sous-titres (texte, états d'écran PGS / VobSub) | `subtitle-cues` | `subtitle.cues` | ✅ (données pour un client graphique) |
+| Synchro Studio : répliques d'une piste de sous-titres (texte, états d'écran PGS / VobSub, texte OCR) | `subtitle-cues` (`--ocr`) | `subtitle.cues` (`ocr`) | ✅ (données pour un client graphique) |
+| Synchro Studio : appariement des sous-titres image par leur texte reconnu (extension OCR, réglage `[plugins] ocr_enabled`) | `sync-scan`, `sync-subtitle-compare` (`--no-ocr`) | `sync.scan`, `sync.subtitle_compare` (`ocr`) | ✅ |
 | Synchro Studio : images des répliques PGS / VobSub (vignettes, comparaison) | `subtitle-cues --images` | `subtitle.export_images` | ✅ (PNG RGBA pour un client graphique) |
 | Synchro Studio : « Synchro sous-titres » (mesure libre), couples sous la synchro éditée (« Réapparier ») | `sync-subtitle-compare` (`--calibration`, `--reference-calibration`) | `sync.subtitle_compare` | ✅ |
 | Synchro Studio : pré-écoute | — | — | ⛔ lecture audio locale |
