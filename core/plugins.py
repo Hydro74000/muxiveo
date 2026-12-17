@@ -259,6 +259,7 @@ def installed_problem(spec: PluginSpec, root: Path | None = None, platform: str 
     base = _plugin_dir(spec, root)
     try:
         pointer = json.loads((base / _POINTER).read_text(encoding="utf-8"))
+        str(pointer["version"])  # mêmes clés exigées que :func:`installed_plugin`
         path = base / str(pointer["dir"])
     except FileNotFoundError:
         return ""

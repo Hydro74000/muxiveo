@@ -179,3 +179,18 @@ def test_refused_installed_version_keeps_its_reason(monkeypatch) -> None:
     assert conversion_unavailable("fre") == "extension OCR inutilisable : Interface OCR incompatible"
     status = plugin_status(plugins.OCR, object(), None)
     assert status["installed_version"] is None and "Interface OCR incompatible" in status["status"]
+
+
+def test_incomplete_pointer_and_cli_listing_give_the_reason(monkeypatch, capsys) -> None:
+    from cli.plugins import _print_status
+    from core.service.ops.plugins import plugin_status
+
+    monkeypatch.setattr(plugins, "platform_tag", lambda *_a, **_k: "linux-x86_64")
+    base = plugins.plugins_root() / plugins.OCR_PLUGIN_ID
+    (base / "0.1.0").mkdir(parents=True)
+    (base / "current.json").write_text(json.dumps({"dir": "0.1.0"}), encoding="utf-8")
+    assert "illisible" in plugins.installed_problem(plugins.OCR)
+    (base / "0.1.0" / "manifest.json").write_text(json.dumps({"name": "mvo-ocr", "abi": 2}), encoding="utf-8")
+    (base / "current.json").write_text(json.dumps({"version": "0.1.0", "dir": "0.1.0"}), encoding="utf-8")
+    _print_status(plugin_status(plugins.OCR, object(), None))
+    assert "Interface OCR incompatible" in capsys.readouterr().out

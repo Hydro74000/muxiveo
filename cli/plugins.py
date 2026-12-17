@@ -46,7 +46,7 @@ def _print_status(status: dict) -> None:
         detail = "" if status["ready"] or status["status"] in ("", "compatible") else f" ({status['status']})"
         print(f"  GPU : {status['device'] or '?'} — {'compatible' if status['compatible'] else 'incompatible'}"
               f"{' — active' if status['ready'] else ''}{detail}")
-    elif not status["compatible"]:
+    elif status["status"]:  # plate-forme refusée, ou version installée refusée (motif)
         print(f"  {status['status']}")
     if status.get("license"):
         print(f"  Licences : {status['license']} — notices : {status['notices']}")
