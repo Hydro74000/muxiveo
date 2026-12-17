@@ -22,6 +22,7 @@ from core.workflows.common.sync_rewrite import (
     SYNC_REWRITE_MODE_OFFSET,
     EmptySubtitleRewrite,
     audio_bitrate_kbps_from_display_info,
+    converted,
     normalized_rewrite_codec,
     requested_audio_reencode,
     sync_rewrite_forced_offset,
@@ -232,6 +233,8 @@ class PhysicalNativeStep:
     calibration: SyncCalibration
     output: Path
     needs_ffmpeg: bool
+    convert: str = ""   # converti en texte par OCR (``srt``)
+    language: str = ""
 #: Sous-titres image dont l'état à zéro est repris par l'assembleur natif (VobSub : durée interne au paquet, non).
 _NATIVE_OFFSET_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "pgs", "s_hdmv/pgs"})
 
@@ -266,10 +269,13 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
             continue
         track = mapped.track
         planned = _planned_calibration(config, mapped_tracks, mapped)
+        conversion = converted(track)
+        if planned is None and conversion:
+            planned = SyncCalibration.linear(0.0)  # converti en texte sans recalage
         if planned is None:
             continue
         calibration = planned
-        if (native and track.track_type == "subtitle"
+        if (native and not conversion and track.track_type == "subtitle"
                 and (track.orig_codec or track.codec).casefold() in _NATIVE_OFFSET_SUBTITLE_CODECS
                 and len(calibration.segments) == 1 and calibration.active_cadence is None):
             if kept_offsets is not None:
@@ -340,7 +346,8 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
                 restored[output] = restored_ms
             result.append((mapped, output, PhysicalNativeStep(
                 source, int(mapped.stream_index), calibration, output,
-                not natively_read_bitmap(source)), calibration))
+                not natively_read_bitmap(source), track.subtitle_convert if conversion else "", track.language),
+                calibration))
             continue
         else:
             codec = track.codec.casefold()
@@ -384,6 +391,12 @@ def _prepare_bitmap(step: PhysicalNativeStep, mapped, ffmpeg, ffprobe, root: Pat
         if cancel_cb is not None and cancel_cb():
             raise TaskCancelledError()
 
+    if step.convert:
+        from core.workflows.common.sync_rewrite import write_ocr_artifact
+
+        return write_ocr_artifact(step.source, step.stream_index, step.calibration, step.output,
+                                  language=step.language, ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),
+                                  cancel_cb=cancel_cb, log=None if log is None else (lambda text: log("WARN", text)))
     try:
         artifact = write_retimed_bitmap(step.source, step.stream_index, step.calibration, step.output,
                                         ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),
@@ -530,6 +543,8 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
         track = replace(mapped.track, mkv_tid=0, time_shift_ms=restored_ms, sync_rewrite_label="",
                         sync_rewrite_mode=SYNC_REWRITE_MODE_OFFSET if restored_ms else "",
                         sync_calibration=None, is_new=False, orig_codec=mapped.track.codec)
+        if isinstance(command, PhysicalNativeStep) and command.convert:  # piste texte désormais (OCR)
+            track = replace(track, codec="subrip", orig_codec="subrip", subtitle_convert="")
         source_index = max(s.file_index for s in sources) + 1
         origin = next(s for s in config.sources if s.file_index == mapped.source_file_index)
         # UID de sortie stable d'une exécution à l'autre : identité de la source d'origine (artefact P7, flux), sinon

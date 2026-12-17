@@ -39,6 +39,7 @@ from core.workflows.common.sync_rewrite import (
     SyncRewritePreparedInput,
     SyncRewriteService,
     audio_bitrate_kbps_from_display_info,
+    converted,
     normalized_rewrite_codec,
     sync_rewrite_forced_offset,
 )
@@ -71,11 +72,12 @@ class SyncRewriteIntent:
     mapped_track: MappedTrack
     offset_ms: int
     calibration: SyncCalibration | None
+    convert: str = ""  # sous-titre image converti en texte (OCR), recalé ou non
 
     @property
     def required(self) -> bool:
-        """Une calibration effective n'a pas d'équivalent en décalage conteneur."""
-        return self.calibration is not None
+        """Une calibration effective n'a pas d'équivalent en décalage conteneur ; une conversion non plus."""
+        return self.calibration is not None or bool(self.convert)
 
 
 @dataclass(frozen=True)
@@ -103,14 +105,16 @@ def plan_sync_rewrites(
     Règles de l'étape historique du backend FFmpeg : décalage nul sans
     calibration → rien ; mode « offset » forcé → décalage conteneur, seulement
     sans calibration ; réécriture désactivée avec une calibration effective →
-    erreur. Mode ``physical`` : la préparation physique s'en charge.
+    erreur. Mode ``physical`` : la préparation physique s'en charge. Sous-titre
+    image converti en texte (``subtitle_convert``) : toujours réécrit (conversion
+    et recalage ensemble), réécriture désactivée ou décalage forcé compris.
     """
     tracks = list(mapped_tracks)
     if config.sync_mode != "container":
         return tracks, []
     if not settings.enabled:
         if any(
-            mapped.track.track_type in {"audio", "subtitle"}
+            mapped.track.track_type in {"audio", "subtitle"} and not converted(mapped.track)
             and effective_calibration(
                 track_sync_payload(config, mapped.track, mapped.source_file_index),
                 mapped.track.track_type,
@@ -118,10 +122,11 @@ def plan_sync_rewrites(
             for mapped in tracks
         ):
             raise RemuxError(_CALIBRATION_NEEDS_REWRITE)
-        return tracks, []
     intents: list[SyncRewriteIntent] = []
     for index, mapped in enumerate(tracks):
         if mapped.track.track_type not in {"audio", "subtitle"}:
+            continue
+        if not settings.enabled and not converted(mapped.track):
             continue
         offset_ms, calibration = resolve_track_sync(
             track_sync_payload(config, mapped.track, mapped.source_file_index),
@@ -131,6 +136,10 @@ def plan_sync_rewrites(
         if offset_ms != mapped.track.time_shift_ms:
             mapped = replace(mapped, track=replace(mapped.track, time_shift_ms=offset_ms))
             tracks[index] = mapped
+        if converted(mapped.track):
+            intents.append(SyncRewriteIntent(index, mapped, int(offset_ms), calibration,
+                                             convert=mapped.track.subtitle_convert))
+            continue
         if offset_ms == 0 and calibration is None:
             continue
         if calibration is None and sync_rewrite_forced_offset(mapped.track):
@@ -186,6 +195,8 @@ def _rewrite_request(intent: SyncRewriteIntent, *, native: bool,
         "cancel_cb": cancel_cb,
         "calibration": intent.calibration,
         "native": native,
+        "convert": intent.convert,
+        "language": track.language,
     }
 
 
@@ -432,8 +443,9 @@ def prepare_native_sync_rewrites(
             ):
                 order[position] = (next_index, 0, new_track.entry_id)
         regenerate = None
-        if (item.prepared is not None
-                and normalized_rewrite_codec(item.prepared.codec) in BITMAP_REWRITE_SUBTITLE_CODECS):
+        if item.prepared is not None and (
+                item.intent.convert
+                or normalized_rewrite_codec(item.prepared.codec) in BITMAP_REWRITE_SUBTITLE_CODECS):
             regenerate = _bitmap_regeneration(item.intent, service, tmp_dir, cancel_cb, empty_subtitle_artifact)
         rewrites.append(NativeRewrite(next_index, mapped.source_file_index, source_path, relative, ffmpeg_origin,
                                       regenerate))
@@ -445,11 +457,16 @@ def prepare_native_sync_rewrites(
 def _bitmap_regeneration(intent: SyncRewriteIntent, service: SyncRewriteService, tmp_dir: Path,
                          cancel_cb: Callable[[], bool] | None,
                          empty_subtitle_artifact: Callable[[MappedTrack], Path]) -> Callable[[int], Path]:
-    """Recalage de la piste image avec un décalage de route ``shift_ms`` intégré : même source, même calibration."""
+    """Recalage de la piste image avec un décalage de route ``shift_ms`` intégré : même source, même calibration ;
+    piste convertie : de nouveau convertie (textes repris du cache de l'OCR)."""
     def regenerate(shift_ms: int) -> Path:
         calibration = intent.calibration or SyncCalibration.linear(intent.offset_ms)
         moved = calibration.with_start_offset(calibration.segments[0].shift_ms + shift_ms)
         mapped = intent.mapped_track
+        if intent.convert:
+            return service.convert_bitmap(source=Path(mapped.source_path), stream_index=int(mapped.stream_index),
+                                          tmp_dir=tmp_dir, token=f"{rewrite_token(mapped)}_placed",
+                                          cancel_cb=cancel_cb, calibration=moved, language=mapped.track.language)
         try:
             return service.rewrite_bitmap(source=Path(mapped.source_path), stream_index=int(mapped.stream_index),
                                           tmp_dir=tmp_dir, token=f"{rewrite_token(mapped)}_placed",

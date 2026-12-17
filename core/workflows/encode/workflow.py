@@ -1266,6 +1266,7 @@ class EncodeWorkflow(QObject):
             ffmpeg_bin=self._ffmpeg,
             ffprobe_bin=self._ffprobe_path(),
             sync_rewrite=self._native_sync_rewrite(signals),
+            ocr_converter=self._native_ocr_converter(signals, config),
         )
 
     def _native_assemble_multi(
@@ -1319,6 +1320,7 @@ class EncodeWorkflow(QObject):
             ffmpeg_bin=self._ffmpeg,
             ffprobe_bin=self._ffprobe_path(),
             sync_rewrite=self._native_sync_rewrite(signals),
+            ocr_converter=self._native_ocr_converter(signals, config),
         )
 
     def _build_encode_plan(self, config: EncodeConfig) -> _EncodePlan:
@@ -1595,6 +1597,11 @@ class EncodeWorkflow(QObject):
         """Réécriture sync réelle de l'assemblage natif ; ``None`` si désactivée."""
         return self._sync_rewrite_service(signals) if self._sync_rewrite_enabled else None
 
+    def _native_ocr_converter(self, signals: TaskSignals | None, config: EncodeConfig) -> SyncRewriteService | None:
+        """Service des conversions OCR de l'assemblage natif (faites même réécriture désactivée) ; ``None`` sans
+        conversion."""
+        return self._sync_rewrite_service(signals) if config.subtitle_conversions else None
+
     def _resolve_track_assembly_and_offset_remap(
         self,
         *,
@@ -1627,13 +1634,15 @@ class EncodeWorkflow(QObject):
         calibration_lookup = _track_time_offset_calibration_lookup_plan(config)
         rewrite_remap: dict[tuple[Path, int, str], tuple[int, int]] = {}
         timestamp_offsets: dict[Path, float] = {}
-        if calibration_lookup and allow_sync_rewrite and not self._sync_rewrite_enabled:
+        conversions = {(("subtitle", path, index)): value for (path, index), value in config.subtitle_conversions.items()}
+        if (allow_sync_rewrite and not self._sync_rewrite_enabled
+                and any(key not in conversions for key in calibration_lookup)):
             raise EncodeError(
                 "Synchronisation multi-segments : la réécriture sync réelle est requise "
                 "(activer sync.rewrite_enabled) ; le décalage du 1er segment seul décalerait tout le fichier."
             )
         next_input_index = int(start_input_index)
-        if allow_sync_rewrite and self._sync_rewrite_enabled:
+        if allow_sync_rewrite and (self._sync_rewrite_enabled or conversions):
             audio_settings_by_key = {
                 (Path(audio.source_path or config.source), int(audio.stream_index), "audio"): audio
                 for audio in config.audio_tracks
@@ -1652,12 +1661,16 @@ class EncodeWorkflow(QObject):
                     stream_index=int(source_stream_index),
                 )
                 calibration = calibration_lookup.get((track_type, Path(source_path), int(source_stream_index)))
-                if offset_ms == 0 and calibration is None:
+                convert, language = conversions.get((track_type, Path(source_path), int(source_stream_index)),
+                                                    ("", ""))
+                if not convert and not self._sync_rewrite_enabled:
+                    continue  # réécriture désactivée : seules les conversions OCR sont faites
+                if not convert and offset_ms == 0 and calibration is None:
                     continue
                 mode = normalized_sync_rewrite_mode(
                     offset_mode_lookup.get((track_type, Path(source_path), int(source_stream_index)), "")
                 )
-                if mode == SYNC_REWRITE_MODE_OFFSET and calibration is None:
+                if not convert and mode == SYNC_REWRITE_MODE_OFFSET and calibration is None:
                     continue
                 codec = ""
                 input_path_obj = Path(str(input_path))
@@ -1690,6 +1703,8 @@ class EncodeWorkflow(QObject):
                     ),
                     cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
                     calibration=calibration,
+                    convert=convert,
+                    language=language,
                 )
                 if prepared is None:
                     if calibration is not None:
@@ -4882,7 +4897,9 @@ class EncodeWorkflow(QObject):
         )
 
     def _sync_rewrite_errors(self, config: EncodeConfig) -> list[str]:
-        if not self._sync_rewrite_enabled and _track_time_offset_calibration_lookup_plan(config):
+        converted = {("subtitle", Path(path), int(index)) for path, index in config.subtitle_conversions}
+        if not self._sync_rewrite_enabled and any(key not in converted
+                                                  for key in _track_time_offset_calibration_lookup_plan(config)):
             return [
                 "Synchronisation multi-segments : la réécriture sync réelle est requise "
                 "(activer sync.rewrite_enabled)."
@@ -5067,6 +5084,7 @@ class EncodeWorkflow(QObject):
                     ffmpeg_bin=self._ffmpeg,
                     ffprobe_bin=self._ffprobe_path(),
                     sync_rewrite=self._native_sync_rewrite(signals),
+                    ocr_converter=self._native_ocr_converter(signals, config),
                 )
                 signals.finished.emit(str(config.output))
             except TaskCancelledError:

@@ -540,6 +540,7 @@ def rewrite_native_sync_tracks(
     cleanup_paths: list[Path],
     cancel_cb: Callable[[], bool] | None = None,
     source_shift_ms: Mapping[Path, int] | None = None,
+    converter: SyncRewriteService | None = None,
 ) -> NativeSyncRewrites:
     """Réécriture sync réelle des pistes audio/sous-titres décalées (miroir du chemin FFmpeg).
 
@@ -549,18 +550,21 @@ def rewrite_native_sync_tracks(
     Pistes en mode « offset » sans calibration : décalage laissé au TimeShift
     de l'assemblage. Une calibration multi-segments exige la réécriture ;
     sans service (réécriture désactivée) ou si la piste n'est pas éligible,
-    l'assemblage est refusé plutôt que de décaler tout le fichier.
+    l'assemblage est refusé plutôt que de décaler tout le fichier. Sous-titres image convertis en texte
+    (``config.subtitle_conversions``) : toujours réécrits par ``converter`` (ou ``service``), recalés ou non.
     """
     offsets = track_time_offset_lookup(config)
     modes = track_time_offset_mode_lookup(config)
     calibrations = track_time_offset_calibration_lookup(config)
-    if calibrations and service is None:
+    conversions = {("subtitle", Path(path), int(index)): value
+                   for (path, index), value in config.subtitle_conversions.items()}
+    if service is None and any(key not in conversions for key in calibrations):
         raise EncodeError(
             "Synchronisation multi-segments : la réécriture sync réelle est requise "
             "(activer sync.rewrite_enabled) ; le décalage du 1er segment seul décalerait tout le fichier."
         )
     result = NativeSyncRewrites()
-    if service is None:
+    if service is None and not conversions:
         return result
     probed: dict[Path, dict[int, ProbedStream] | None] = {}
 
@@ -579,9 +583,13 @@ def rewrite_native_sync_tracks(
         key = (track_type, source, int(stream_index))
         offset_ms = offsets.get(key, 0)
         calibration = calibrations.get(key)
-        if offset_ms == 0 and calibration is None:
+        convert, language = conversions.get(key, ("", ""))
+        rewriter = (service or converter) if convert else service
+        if rewriter is None:
             return None
-        if modes.get(key) == SYNC_REWRITE_MODE_OFFSET and calibration is None:
+        if not convert and offset_ms == 0 and calibration is None:
+            return None
+        if not convert and modes.get(key) == SYNC_REWRITE_MODE_OFFSET and calibration is None:
             return None
         shift = int((source_shift_ms or {}).get(Path(source), 0))
         if shift:
@@ -595,7 +603,7 @@ def rewrite_native_sync_tracks(
         # non MKV, ou source d'origine d'une piste lue en flux (jamais un en-tête seul).
         artifact, artifact_index = preparation.rewrite_input_for_track(source, stream_index)
         try:
-            prepared = service.maybe_materialize(
+            prepared = rewriter.maybe_materialize(
                 source_path=artifact,
                 stream_index=artifact_index,
                 track_type=track_type,
@@ -608,6 +616,8 @@ def rewrite_native_sync_tracks(
                 calibration=calibration,
                 # Assemblage natif : un Matroska garde ses horodatages, décalage simple exact (pas de copie coupée).
                 native=True,
+                convert=convert,
+                language=language,
                 **audio_kwargs,
             )
         except EmptySubtitleRewrite:
@@ -1017,6 +1027,7 @@ def assemble_encode_output_native(
     track_metadata: tuple[PlannedTrackMetadata, ...] | None = None,
     validation_override: ValidationOverride | None = None,
     sync_rewrite: SyncRewriteService | None = None,
+    ocr_converter: SyncRewriteService | None = None,
 ) -> Path:
     """Assemblage final natif : matérialisation audio, contrat, écriture atomique.
 
@@ -1078,6 +1089,7 @@ def assemble_encode_output_native(
             cleanup_paths=audio_cleanup_paths,
             cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
             source_shift_ms=playlist_shifts_ms(config, source_origins),
+            converter=ocr_converter,
         )
         materialized_audio = materialize_audio_artifacts(
             config,

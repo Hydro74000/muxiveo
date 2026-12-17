@@ -1,0 +1,79 @@
+"""Conversion d'un sous-titre image à la sortie (lot B14, étape 3) : intention de réécriture toujours posée, job exact,
+contrat, pont vers l'encodage, aperçu."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from core.jobs.contract import validate_job_contract
+from core.profiles.selectors import remux_config_to_exact_job
+from core.workflows.common.sync_rewrite import REWRITE_OCR, SyncRewriteService, converted
+from core.workflows.remux_mapping import resolve_mapped_tracks
+from core.workflows.remux_models import RemuxConfig, RemuxError, SourceInput, TrackEntry
+from core.workflows.remux_sync_rewrite import SyncRewriteSettings, plan_sync_rewrites
+
+
+def _config(tmp_path: Path, *, convert: str = "srt", offset: int = 0, mode: str = "") -> RemuxConfig:
+    source = tmp_path / "film.mkv"
+    source.write_bytes(b"")
+    video = TrackEntry(0, "video", "HEVC", "", "und", "")
+    pgs = TrackEntry(1, "subtitle", "hdmv_pgs_subtitle", "", "fre", "", time_shift_ms=offset, orig_codec="hdmv_pgs_subtitle",
+                     subtitle_convert=convert, sync_rewrite_mode=mode)
+    text = TrackEntry(2, "subtitle", "subrip", "", "fre", "", subtitle_convert=convert)
+    return RemuxConfig(sources=[SourceInput(source, 0, [video, pgs, text])], output=tmp_path / "out.mkv",
+                       track_order=[(0, 0, video.entry_id), (0, 1, pgs.entry_id), (0, 2, text.entry_id)])
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("mode", ["", "offset"])
+def test_conversion_is_always_an_intent(tmp_path: Path, enabled: bool, mode: str) -> None:
+    config = _config(tmp_path, offset=400 if mode else 0, mode=mode)
+    _tracks, intents = plan_sync_rewrites(config, resolve_mapped_tracks(config), SyncRewriteSettings(enabled=enabled))
+    assert [(intent.mapped_track.stream_index, intent.convert, intent.required) for intent in intents] == [
+        (1, "srt", True)]  # piste texte : « srt » sans effet (déjà texte)
+
+
+def test_only_image_subtitles_are_converted(tmp_path: Path) -> None:
+    tracks = _config(tmp_path).sources[0].tracks
+    assert [converted(track) for track in tracks] == [False, True, False]
+    assert not converted(_config(tmp_path, convert="").sources[0].tracks[1])
+
+
+def test_decision_converts_even_without_sync_and_refuses_text(tmp_path: Path) -> None:
+    service = SyncRewriteService(ffmpeg_bin="ffmpeg")
+    decision = service.decide(source_path=tmp_path / "f.mkv", stream_index=1, track_type="subtitle",
+                              codec="hdmv_pgs_subtitle", offset_ms=0, convert="srt")
+    assert decision is not None and decision.strategy == REWRITE_OCR
+    assert service.decide(source_path=tmp_path / "f.mkv", stream_index=1, track_type="subtitle",
+                          codec="hdmv_pgs_subtitle", offset_ms=0) is None
+    with pytest.raises(RemuxError, match="réservée aux sous-titres image"):
+        service.decide(source_path=tmp_path / "f.mkv", stream_index=2, track_type="subtitle", codec="subrip",
+                       offset_ms=0, convert="srt")
+
+
+def test_exact_job_keeps_the_conversion_and_the_contract_checks_it(tmp_path: Path) -> None:
+    from core.jobs.contract import ContractError
+    from core.profiles.selectors import apply_track_spec
+
+    job = remux_config_to_exact_job(_config(tmp_path))
+    specs = [track for track in job["tracks"] if track.get("subtitle_convert")]
+    assert len(specs) == 2  # la piste texte garde son choix (sans effet), comme dans le tableau
+    validate_job_contract(job)
+    track = TrackEntry(1, "subtitle", "hdmv_pgs_subtitle", "", "fre", "")
+    apply_track_spec(track, {"subtitle_convert": "srt"})
+    assert track.subtitle_convert == "srt"
+    specs[0]["subtitle_convert"] = "vtt"
+    with pytest.raises(ContractError, match="subtitle_convert"):
+        validate_job_contract(job)
+
+
+def test_encode_bridge_passes_the_conversions(tmp_path: Path) -> None:
+    from core.workflows.encode import EncodeConfig, VideoEncodeSettings
+    from core.workflows.encode.remux_bridge import merge_remux_into_encode_config
+
+    remux = _config(tmp_path)
+    encode = EncodeConfig(source=remux.sources[0].path, output=tmp_path / "enc.mkv",
+                          video=VideoEncodeSettings(codec="copy"))
+    merged = merge_remux_into_encode_config(encode, remux)
+    assert merged.subtitle_conversions == {(remux.sources[0].path, 1): ("srt", "fre")}

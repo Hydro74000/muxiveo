@@ -208,7 +208,8 @@ class RemuxRuntimeRunner:
                 # Pistes réécrites : lues dans leur artefact Matroska (entrées après les sources) ;
                 # les autres pistes étrangères sont lues directement dans leur source.
                 rewritten_by_index: dict[int, MappedTrack] = {}
-                if rewrite_settings.enabled:
+                # Conversions OCR : intentions faites même réécriture désactivée (seules alors, plan_sync_rewrites).
+                if rewrite_settings.enabled or rewrite_intents:
                     cb.log_step(4, "Réécriture réelle des décalages audio/sous-titres")
                     rewrite_service = SyncRewriteService(
                         ffmpeg_bin=cb.ffmpeg_bin,

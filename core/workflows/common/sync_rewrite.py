@@ -119,6 +119,7 @@ class SyncRewritePreparedInput:
 #: Stratégies de réécriture (:class:`RewriteDecision`).
 REWRITE_SUBTITLE = "subtitle"    # texte : horodatages réécrits
 REWRITE_BITMAP = "bitmap"        # PGS / VobSub : états d'écran recalés (recopie ou régénération)
+REWRITE_OCR = "ocr"              # PGS / VobSub convertis en texte (SRT) par OCR, même sans recalage
 REWRITE_AUDIO = "audio"          # AC-3 / E-AC-3 / AAC simple : PCM recalé puis réencodé
 REWRITE_ADVANCED = "advanced"    # autre codec, décalage constant : PCM recalé puis réencodé
 REWRITE_COPY_TRIM = "copy_trim"  # codec immersif : paquets copiés à partir de la coupe
@@ -167,6 +168,13 @@ def _positive_int(value: object) -> int | None:
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+def converted(track) -> bool:
+    """Sous-titre image converti en texte à la sortie (OCR)."""
+    return (getattr(track, "track_type", "") == "subtitle" and bool(getattr(track, "subtitle_convert", ""))
+            and normalized_rewrite_codec(str(getattr(track, "orig_codec", "") or getattr(track, "codec", "") or ""))
+            in BITMAP_REWRITE_SUBTITLE_CODECS)
 
 
 def normalized_rewrite_codec(codec: str) -> str:
@@ -645,6 +653,8 @@ class SyncRewriteService:
         calibration: SyncCalibration | dict | None = None,
         crossfade_ms: int = 80,
         native: bool = False,
+        convert: str = "",
+        language: str = "",
     ) -> SyncRewritePreparedInput | None:
         """Piste recalée réécrite dans ``tmp_dir``, ou ``None`` (décalage conteneur) : décision :meth:`decide`, puis
         exécution. ``native`` : assemblage natif, qui garde les horodatages d'un Matroska et écarte lui-même les blocs
@@ -654,7 +664,8 @@ class SyncRewriteService:
         decision = self.decide(
             source_path=source_path, stream_index=stream_index, track_type=track_type, codec=codec, title=title,
             display_info=display_info, offset_ms=offset_ms, preserve_source_audio_params=preserve_source_audio_params,
-            audio_target_codec=audio_target_codec, cancel_cb=cancel_cb, calibration=calibration, native=native)
+            audio_target_codec=audio_target_codec, cancel_cb=cancel_cb, calibration=calibration, native=native,
+            convert=convert, language=language)
         if decision is None:
             return None
         offset_ms, calib = resolve_track_sync(calibration, int(offset_ms or 0), str(track_type or ""))
@@ -663,7 +674,7 @@ class SyncRewriteService:
         tmp_dir.mkdir(parents=True, exist_ok=True)
         probe, kind, codec_key = decision.probe, decision.kind, decision.codec_key
         self._emit_stage_progress(
-            track_type="subtitle" if decision.strategy in (REWRITE_SUBTITLE, REWRITE_BITMAP) else "audio",
+            track_type="subtitle" if decision.strategy in (REWRITE_SUBTITLE, REWRITE_BITMAP, REWRITE_OCR) else "audio",
             title=title,
             stream_index=int(stream_index),
             probe=probe,
@@ -690,6 +701,17 @@ class SyncRewriteService:
                 codec=codec_key,
                 mode_label="Sync réelle",
             )
+
+        if decision.strategy == REWRITE_OCR:
+            out = self.convert_bitmap(source=source, stream_index=int(stream_index), tmp_dir=tmp_dir, token=token,
+                                      cancel_cb=cancel_cb, language=language,
+                                      calibration=calib or SyncCalibration.linear(int(offset_ms)))
+            self._log(f"Sous-titre image converti en texte par OCR (stream={stream_index}, "
+                      f"{self._calibration_label(calib, offset_ms)}).")
+            # Placé comme l'artefact image : FFmpeg ramène un Matroska à son premier bloc, départ rendu par l'entrée.
+            return SyncRewritePreparedInput(path=out, input_idx=int(input_idx), track_type="subtitle", codec="subrip",
+                                            mode_label="Conversion OCR",
+                                            ffmpeg_timestamp_offset_s=self._output_timestamp_offset(out, cancel_cb))
 
         if decision.strategy == REWRITE_BITMAP:
             out = self._rewrite_bitmap_subtitle(source=source, stream_index=int(stream_index), tmp_dir=tmp_dir,
@@ -863,11 +885,17 @@ class SyncRewriteService:
         cancel_cb: Callable[[], bool] | None = None,
         calibration: SyncCalibration | dict | None = None,
         native: bool = False,
+        convert: str = "",
+        language: str = "",
     ) -> RewriteDecision | None:
         """Stratégie retenue pour une piste recalée, après sonde et sans rien écrire (partagée par la réécriture et
         l'écoute du Synchro Studio) ; ``None`` : décalage conteneur. Calibration à coupures ou cadence sans stratégie :
-        ``RemuxError``."""
+        ``RemuxError``. ``convert`` : piste image convertie en texte par OCR, recalée ou non."""
         from core.workflows.sync_calibration import resolve_track_sync
+        if convert and str(track_type or "").strip().lower() == "subtitle":
+            if normalized_rewrite_codec(codec) not in BITMAP_REWRITE_SUBTITLE_CODECS:
+                raise RemuxError(f"Conversion OCR réservée aux sous-titres image (stream={stream_index}).")
+            return RewriteDecision(REWRITE_OCR, normalized_rewrite_codec(codec))
         # Calibration multi-segments/cadence : seule une réécriture physique la respecte.
         offset_ms, calib = resolve_track_sync(calibration, int(offset_ms or 0), str(track_type or ""))
         if int(offset_ms or 0) == 0 and calib is None:
@@ -1324,6 +1352,13 @@ class SyncRewriteService:
         self._run_checked(wrap_cmd, destination, "Encapsulation sous-titre sync réelle échouée", cancel_cb=cancel_cb)
         return destination
 
+    def convert_bitmap(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
+                       cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration, language: str) -> Path:
+        """Piste image convertie en texte par OCR et placée sous ``calibration`` (:func:`write_ocr_artifact`)."""
+        return write_ocr_artifact(source, stream_index, calibration, self._unique_path(tmp_dir, f"ocr_{token}.mks"),
+                                  language=language, ffmpeg=self._ffmpeg, ffprobe=self._ffprobe, cancel_cb=cancel_cb,
+                                  log=self._log)
+
     def rewrite_bitmap(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
                        cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration) -> Path:
         """Piste image recalée par ``calibration`` (sans décision : appelant qui l'a déjà prise)."""
@@ -1730,12 +1765,47 @@ class SyncRewriteService:
             index += 1
 
 
+def write_ocr_artifact(source: Path, stream_index: int, calibration: SyncCalibration, destination: Path, *,
+                       language: str, ffmpeg: str, ffprobe: str, cancel_cb: Callable[[], bool] | None = None,
+                       log: Callable[[str], None] | None = None) -> Path:
+    """Piste image convertie en texte par OCR (:mod:`core.subtitles.ocr_text`), placée sous ``calibration`` dans
+    l'artefact Matroska ``S_TEXT/UTF8`` ``destination`` ; session OCR propre à la conversion. OCR indisponible, aucun
+    texte reconnu : ``RemuxError`` (jamais une copie de l'image à la place)."""
+    from core.ocr import engine as ocr_engine
+    from core.subtitles.cues import SubtitleSyncError
+    from core.subtitles.ocr_text import doubt_warning, write_ocr_text
+
+    session = ocr_engine.OcrSession(ocr_engine.installed_engine_factory())
+    try:
+        artifact = write_ocr_text(source, stream_index, calibration, destination, session=session, language=language,
+                                  ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=CallbackEvent(cancel_cb), srt=False)
+    except ocr_engine.OcrUnavailable as exc:
+        raise RemuxError(f"Conversion OCR impossible (stream={stream_index}) : {exc.reason}.") from exc
+    except ocr_engine.OcrError as exc:
+        raise RemuxError(f"Conversion OCR en échec (stream={stream_index}) : {exc}.") from exc
+    except SubtitleSyncError as exc:
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelledError() from exc
+        raise RemuxError(f"Conversion OCR (stream={stream_index}) : {exc}") from exc
+    finally:
+        session.close()
+    for warning in (*artifact.warnings, *filter(None, [doubt_warning(artifact.text)])):
+        if log is not None:
+            log(warning)
+    if artifact.path is None:
+        raise RemuxError(f"Conversion OCR : aucun texte reconnu dans le sous-titre image (stream={stream_index}).")
+    return destination
+
+
 __all__ = [
     "EmptySubtitleRewrite",
     "advanced_rewrite_output_codec",
     "planned_rewrite_codec",
     "REWRITE_AUDIO_CODECS",
     "BITMAP_REWRITE_SUBTITLE_CODECS",
+    "REWRITE_OCR",
+    "converted",
+    "write_ocr_artifact",
     "CallbackEvent",
     "REWRITE_BITMAP",
     "REWRITE_SUBTITLE_CODECS",

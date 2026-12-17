@@ -1,0 +1,107 @@
+"""Sous-titre image converti en texte par OCR (lot B14, étape 3) sur les vraies routes : remux conteneur / physique,
+FFmpeg / natif, encodage FFmpeg / natif ; piste S_TEXT/UTF8 relue dans le MKV final aux instants projetés (moteur OCR
+simulé), conversion faite même réécriture désactivée et sans aucune synchro."""
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+from core.inspector import FileInspector
+from core.matroska.reader import MatroskaReader
+from core.ocr import engine as ocr_engine
+from core.subtitles.ocr_text import TEXT_CODEC_ID
+from core.workflows.remux import RemuxWorkflow
+from core.workflows.remux_models import RemuxConfig, SourceInput, tracks_from_file_info
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+from tests.test_ocr_text import _reader
+from tests.test_subtitles_pgs import clear, show, sup
+
+from ._synth import wait_task
+from .test_bitmap_rewrite_remux import _ffmpeg
+
+pytestmark = [
+    pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+                       reason="ffmpeg/ffprobe requis"),
+    pytest.mark.usefixtures("qt_app"),
+]
+
+SILENCE = SyncCalibration((SyncSegment(0, 0), SyncSegment(2_000, 3_000)))  # 3 s de silence ajoutées à 2 s
+
+
+@pytest.fixture(autouse=True)
+def simulated_ocr(monkeypatch):
+    monkeypatch.setattr(ocr_engine, "installed_engine_factory",
+                        lambda: lambda: ocr_engine.SimulatedOcrEngine(read=_reader))
+
+
+def _source(tmp_path: Path, first_s: float = 1.0) -> Path:
+    """Vidéo FFV1 + PGS : « Bonjour. » de ``first_s`` à ``first_s`` + 2 s (instants gardés)."""
+    subtitle = tmp_path / "in.sup"
+    subtitle.write_bytes(sup((first_s, show([[1] * 20] * 12)), (first_s + 2, clear())))
+    source = tmp_path / "pgs.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(subtitle),
+            "-map", "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "copy", str(source))
+    return source
+
+
+def _text(path: Path, *, language: bool = True) -> list[tuple[int, int, str]]:
+    """Répliques de la piste texte du MKV ; ``language`` : langue de la piste du job exigée (l'encodage construit à la
+    main ici n'a pas les éditions de langue que pose le pont Conteneur → Encodage)."""
+    reader = MatroskaReader(path)
+    (track,) = [item for item in reader.tracks() if item.track_type == 0x11]
+    assert track.codec_id == TEXT_CODEC_ID and (not language or track.language in {"fre", "fra"})
+    return [(round(block.timestamp_ns / 1e6), round(block.duration_ns / 1e6), block.payload.decode("utf-8"))
+            for block in reader.blocks(track_numbers={track.number})]
+
+
+def _remux(tmp_path: Path, source: Path, backend: str, sync_mode: str, calibration: SyncCalibration | None,
+           rewrite: bool) -> Path:
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
+    for track in tracks:
+        if track.track_type == "subtitle":
+            track.subtitle_convert, track.language = "srt", "fre"
+    output = tmp_path / f"out_{backend}_{sync_mode}.mkv"
+    config = RemuxConfig(sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+                         track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+                         mux_backend=backend, work_dir=tmp_path / f"work_{backend}_{sync_mode}",
+                         sync_mode=sync_mode,
+                         sync_calibrations={} if calibration is None else {"0": calibration.to_dict()})
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=rewrite)
+    state = wait_task(workflow.run(config), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    return output
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("sync_mode", ["container", "physical"])
+def test_converted_track_follows_the_calibration_on_every_remux_route(tmp_path, backend, sync_mode) -> None:
+    output = _remux(tmp_path, _source(tmp_path), backend, sync_mode, SILENCE, rewrite=True)
+    # Réplique coupée par le silence comme l'image le serait : [1 s, 2 s) puis [5 s, 6 s).
+    assert _text(output) == [(1000, 1000, "Bonjour."), (5000, 1000, "Bonjour.")]
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_conversion_happens_without_sync_and_with_rewrite_disabled(tmp_path, backend) -> None:
+    output = _remux(tmp_path, _source(tmp_path, 300.0), backend, "container", None, rewrite=False)
+    assert _text(output) == [(300_000, 2000, "Bonjour.")]  # départ tardif gardé
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_converted_track_on_the_encode_routes(tmp_path, backend) -> None:
+    from core.workflows.common.track_types import TrackOffset
+    from core.workflows.encode import EncodeConfig, EncodeWorkflow, VideoEncodeSettings
+
+    source = _source(tmp_path)
+    config = EncodeConfig(
+        source=source, output=tmp_path / f"encode_{backend}.mkv", work_dir=tmp_path / f"encode_work_{backend}",
+        video=VideoEncodeSettings(codec="copy"), audio_tracks=[], copy_subtitles=False,
+        subtitle_tracks=[(source, 1)], keep_chapters=False, mux_backend=backend,
+        track_time_offsets=[TrackOffset("subtitle", source, 1, calibration=SILENCE.to_dict())],
+        subtitle_conversions={(source, 1): ("srt", "fre")})
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=False, generate_nfo=False)
+    state = wait_task(workflow.run(config), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    assert [(start, text) for start, _duration, text in _text(config.output, language=False)] == [(1000, "Bonjour."),
+                                                                                  (5000, "Bonjour.")]

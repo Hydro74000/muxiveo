@@ -81,6 +81,8 @@ class TrackEntry:
     #: Synchro propre marquée (``core.workflows.sync_ownership``) : ``user`` (mesure, studio, saisie) ou
     #: ``protected`` (protection automatique) ; vide = règle historique de chaque lecteur.
     sync_own: str = field(default="", repr=False)
+    #: Sous-titre image converti en texte à la sortie : ``srt`` (OCR, :mod:`core.subtitles.ocr_text`), ``""`` copié.
+    subtitle_convert: str = field(default="", repr=False)
     #: Piste d'origine (source, index) d'une piste réécrite par la synchro (artefact
     #: mono-piste) : ses tags et son TrackEntry suivent la piste de sortie.
     rewrite_origin: tuple[Path, int] | None = field(default=None, repr=False)

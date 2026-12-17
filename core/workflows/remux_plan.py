@@ -1053,8 +1053,9 @@ def plan_remux(
         streamed_steps = streamed_steps or (native_step and command.needs_ffmpeg)
         preparation_actions.append(RemuxPreparationAction(
             kind="physical_sync",
-            description="Synchronisation physique (images recalées en natif)" if native_step
-            else "Synchronisation physique",
+            description=("Conversion OCR en texte (SRT) et synchronisation physique" if native_step and command.convert
+                         else "Synchronisation physique (images recalées en natif)" if native_step
+                         else "Synchronisation physique"),
             command=() if native_step else tuple(command),
             source_file_index=mapped.source_file_index, target_name=output.name,
         ))
@@ -1078,7 +1079,7 @@ def plan_remux(
             rewrite_intents = []
         if decision.selected == "native":  # PGS à décalage constant : l'assemblage natif le place, image à zéro comprise
             rewrite_intents = [intent for intent in rewrite_intents if not (
-                intent.calibration is None and intent.mapped_track.track.track_type == "subtitle"
+                not intent.convert and intent.calibration is None and intent.mapped_track.track.track_type == "subtitle"
                 and normalized_rewrite_codec(intent.mapped_track.track.orig_codec or intent.mapped_track.track.codec)
                 == "hdmv_pgs_subtitle")]
         for intent in rewrite_intents:
@@ -1096,6 +1097,9 @@ def plan_remux(
             preparation_actions.append(RemuxPreparationAction(
                 kind="sync_rewrite",
                 description=(
+                    f"Conversion OCR de {Path(mapped.source_path).name} #{mapped.stream_index} en texte (SRT), "
+                    f"{intent.offset_ms:+d} ms : extension mvo-ocr, placée comme le sous-titre d'origine"
+                    if intent.convert else
                     f"Synchro de {Path(mapped.source_path).name} #{mapped.stream_index} "
                     f"({mapped.track.track_type}, {intent.offset_ms:+d} ms) : {branch} ; "
                     + ("images recalées en natif" if bitmap else "commande FFmpeg déterminée après sonde de la piste")

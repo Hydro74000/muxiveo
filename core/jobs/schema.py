@@ -9,6 +9,7 @@ from core.jobs.constants import (
     FLAG_NAMES,
     MUX_BACKEND_CHOICES,
     SYNC_MODES,
+    SUBTITLE_CONVERT_VALUES,
     SYNC_OWN_VALUES,
     SYNC_REWRITE_MODES,
     SYNC_SUBTITLE_MODES,
@@ -100,6 +101,11 @@ def _track_edit_schema(flag_properties: dict[str, Any]) -> dict[str, Any]:
                 "type": "string", "enum": list(SYNC_OWN_VALUES),
                 "description": "Synchro propre de la piste : user (mesure, studio, saisie) ou protected "
                                "(protection automatique) ; jamais remplacée par celle de sa source.",
+            },
+            "subtitle_convert": {
+                "type": "string", "enum": list(SUBTITLE_CONVERT_VALUES),
+                "description": "Sous-titre image (PGS, VobSub) converti en texte à la sortie : srt (OCR, extension "
+                               "mvo-ocr) ; recalé comme le sous-titre d'origine.",
             },
             "sync": sync_spec_schema(track_level=True),
         },
@@ -311,6 +317,7 @@ def build_cli_json_schema() -> dict[str, Any]:
                     "sync_calibration": {"oneOf": [{"$ref": "#/$defs/calibration"}, {"type": "null"}]},
                     "sync_rewrite_mode": {"type": "string", "enum": list(SYNC_REWRITE_MODES)},
                     "sync_own": {"type": "string", "enum": list(SYNC_OWN_VALUES)},
+                    "subtitle_convert": {"type": "string", "enum": list(SUBTITLE_CONVERT_VALUES)},
                 },
             },
             "chapters": {

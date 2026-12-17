@@ -31,6 +31,8 @@ SYNC_SUBTITLE_MODES = ("mirror", "none")
 SYNC_REWRITE_MODES = ("", "offset")
 #: Synchro propre d'une piste (``TrackEntry.sync_own``) : aucune, mesure / studio / saisie, protection automatique.
 SYNC_OWN_VALUES = ("", "user", "protected")
+#: Conversion d'un sous-titre image à la sortie (``TrackEntry.subtitle_convert``) : aucune, SRT par OCR.
+SUBTITLE_CONVERT_VALUES = ("", "srt")
 MUX_BACKEND_CHOICES = ("auto", "native", "ffmpeg")
 TMDB_KINDS = ("all", "movie", "tv")
 
