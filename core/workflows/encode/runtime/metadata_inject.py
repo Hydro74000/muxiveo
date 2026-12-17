@@ -1042,7 +1042,8 @@ class MetadataInjectRunner:
                 # remplace son décalage configuré (entrée auxiliaire -itsoffset).
                 offset_lookup = dict(encode_plan.offset_lookup)
                 offset_lookup[("video", Path(video_source), int(video_stream))] = intended_video_ms
-                # Réécriture de synchro et conversions OCR comme les autres routes FFmpeg (jamais un décalage seul).
+                # Sous-titres réécrits et conversions OCR par le mécanisme commun ; audio inchangé sur cette route
+                # (pré-roll et variantes non repris ici).
                 track_assembly, offset_remap = cb.resolve_track_assembly_and_offset_remap(
                     cmd=recon_cmd,
                     config=config,
@@ -1057,6 +1058,7 @@ class MetadataInjectRunner:
                     video_default_map=video_default_map,
                     video_fallback_input=current_video_input,
                     allow_sync_rewrite=True,
+                    rewrite_types=("subtitle",),
                     sync_rewrite_work_dir=tmp,
                     signals=signals,
                 )

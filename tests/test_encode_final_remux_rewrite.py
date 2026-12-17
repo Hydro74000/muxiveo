@@ -92,3 +92,27 @@ def test_conversion_guard_reads_pairs_in_the_track_order(tmp_path: Path) -> None
     selected = [item[:2] for item in config.track_order]
     with pytest.raises(RemuxError, match="jamais copié en image"):
         require_conversions_done(type(config)(**{**config.__dict__, "track_order": selected}))
+
+
+def test_nvencc_remux_leaves_audio_to_its_previous_handling(tmp_path: Path) -> None:
+    from core.workflows.common.track_types import TrackOffset
+    from core.workflows.encode import AudioTrackSettings
+    from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+
+    source, encoded, artifact = tmp_path / "main.mkv", tmp_path / "nvencc.mkv", tmp_path / "ocr.mks"
+    for path in (source, encoded, artifact):
+        path.touch()
+    cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(5_000, 400))).to_dict()
+    config = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=_make_video_settings(codec="nvencc_hevc"),
+                          audio_tracks=[AudioTrackSettings(stream_index=1, codec="aac")], copy_subtitles=False,
+                          subtitle_tracks=[(source, 3)], subtitle_entry_ids=["pgs"],
+                          subtitle_conversions={"pgs": ("srt", "fre")}, duration_s=60.0,
+                          track_time_offsets=[TrackOffset("audio", source, 1, calibration=cuts)])
+    workflow = _make_workflow()
+    workflow._sync_rewrite_enabled = True
+    converter = _Converter(artifact)
+    with patch.object(workflow, "_strict_interleave", return_value=False), \
+            patch.object(workflow, "_sync_rewrite_service", return_value=converter), \
+            patch.object(workflow, "_stream_codec_of", return_value="hdmv_pgs_subtitle"):
+        workflow._build_runtime_nvencc_remux_cmd(config, encoded)
+    assert [call["track_type"] for call in converter.calls] == ["subtitle"]  # audio : ni pré-roll ni réencodage ici

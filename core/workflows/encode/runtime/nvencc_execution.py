@@ -486,7 +486,8 @@ class NvenccRuntimeRemuxBuilder:
             leading_inputs=(encoded_video,),
             all_sources=all_sources,
         ) + subtitle_inputs.paths
-        # Réécriture de synchro et conversions OCR comme les autres routes FFmpeg (jamais un décalage seul).
+        # Sous-titres réécrits et conversions OCR par le mécanisme commun ; audio inchangé sur cette route
+        # (pré-roll et variantes non repris ici).
         track_assembly, offset_remap = cb.resolve_track_assembly_and_offset_remap(
             cmd=cmd,
             config=config,
@@ -496,6 +497,7 @@ class NvenccRuntimeRemuxBuilder:
             start_input_index=metadata_inputs.next_input_index,
             sync_remap=sync_remap,
             allow_sync_rewrite=True,
+            rewrite_types=("subtitle",),
             signals=signals,
             include_video=False,
         )

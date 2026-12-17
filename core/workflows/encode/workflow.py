@@ -1620,6 +1620,7 @@ class EncodeWorkflow(QObject):
         sync_rewrite_work_dir: Path | None = None,
         signals: TaskSignals | None = None,
         include_video: bool = True,
+        rewrite_types: tuple[str, ...] = ("audio", "subtitle"),
     ) -> tuple[_ResolvedTrackAssembly, dict[tuple[Path, int, str], tuple[int, int]]]:
         track_assembly = _resolve_track_assembly_plan(
             config,
@@ -1638,7 +1639,7 @@ class EncodeWorkflow(QObject):
         timestamp_offsets: dict[Path, float] = {}
         conversions = subtitle_conversion_lookup(config)
         if (allow_sync_rewrite and not self._sync_rewrite_enabled
-                and any(key not in conversions for key in calibration_lookup)):
+                and any(key[0] in rewrite_types and key not in conversions for key in calibration_lookup)):
             raise EncodeError(
                 "Synchronisation multi-segments : la réécriture sync réelle est requise "
                 "(activer sync.rewrite_enabled) ; le décalage du 1er segment seul décalerait tout le fichier."
@@ -1654,7 +1655,7 @@ class EncodeWorkflow(QObject):
             work_dir = sync_rewrite_work_dir or config.work_dir or config.source.parent
             for map_key, input_path, input_stream_index in track_assembly.track_mappings:
                 source_path, source_stream_index, track_type = map_key
-                if track_type not in {"audio", "subtitle"}:
+                if track_type not in {"audio", "subtitle"} or track_type not in rewrite_types:
                     continue
                 offset_ms = _track_offset_ms_plan(
                     offset_lookup,
