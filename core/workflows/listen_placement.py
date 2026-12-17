@@ -324,6 +324,14 @@ class ListenResolver:
         return ListenVideo(path, stream, placement, self._origin_s(payload, [stream]), seek_origin_s, width, height,
                            sar, hdr)
 
+    def video_frame_s(self, video: Any, raw_s: float, *, cancel_cb: Callable[[], bool] | None = None) -> float | None:
+        """Image de ``video`` affichée à l'horodatage brut ``raw_s`` (:func:`core.workflows.listen_video.displayed_frame_s`),
+        mémorisée."""
+        from core.workflows.listen_video import displayed_frame_s
+
+        return self._cached(("frame", *self._stamp(video.path), video.stream, round(raw_s, 6)), lambda: displayed_frame_s(
+            video.path, video.stream, raw_s, self.ffprobe, cancel_cb=cancel_cb))
+
     def _physical(self, config: RemuxConfig, mapped_tracks: Sequence[MappedTrack], index: int,
                   native: bool) -> tuple[SyncCalibration | None, int, bool]:
         """Préparation physique : (recalage appliqué, décalage conteneur sinon, coupe de paquets) ; ses refus."""

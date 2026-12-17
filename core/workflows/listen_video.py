@@ -77,13 +77,14 @@ def probe_video_geometry(path: Path, stream: int, ffprobe: str, *,
         entry.get("color_transfer"))
 
 
-def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, duration_ms: float,
-                          output: Path | str, *, audio: Path | str | None = None,
-                          tonemap: str = "") -> list[str] | None:
-    """Extrait vidéo de la sortie à partir de ``start_ms`` (axe de sortie), ``duration_ms`` de long : recherche
-    d'entrée, taille réduite en pixels carrés, cadence d'origine (VFR conservée), aucune image avant le départ de la
-    vidéo (décalage d'entrée), x264 ultrafast ; ``audio`` (WAV de l'écoute, même départ) muxé en copie. ``None`` : aucune image de la
-    vidéo dans la fenêtre."""
+#: Recherche de l'image affichée au départ de l'extrait : au plus tant avant lui (s) ; entrée prise juste avant elle.
+_HOLD_SEARCH_S = 10.0
+_ENTRY_SLACK_S = 0.001
+
+
+def excerpt_start(video: ListenVideo, start_ms: float, duration_ms: float) -> tuple[float, float] | None:
+    """Départ de la vidéo dans la fenêtre : (horodatage brut de l'image demandée, s ; retard de ce départ sur
+    l'extrait, ms). ``None`` : aucune image de la vidéo dans la fenêtre."""
     calibration = video.placement.calibration
     piece = next(((max(start_ms, low), index) for low, high, index in calibration.output_ranges()
                   if high > start_ms and low < start_ms + duration_ms), None)
@@ -92,12 +93,53 @@ def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, dura
     out_start, index = piece
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
     source_ms = (out_start - calibration.segments[index].shift_ms) / ratio  # axe de lecture de la vidéo
-    lead_ms = out_start - start_ms
-    seek_s = video.axis_s + source_ms / 1000 - video.seek_origin_s  # horodatage brut → origine des recherches
+    return video.axis_s + source_ms / 1000, out_start - start_ms
+
+
+def displayed_frame_s(path: Path, stream: int, raw_s: float, ffprobe: str, *,
+                      cancel_cb: Callable[[], bool] | None = None) -> float | None:
+    """Horodatage brut de l'image affichée à ``raw_s`` : dernière image présentée au plus tard à cet instant (dans
+    les :data:`_HOLD_SEARCH_S` qui précèdent) ; ``None`` : aucune."""
+    def check_cancelled() -> None:
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelledError()
+
+    command = [ffprobe, "-v", "error", "-select_streams", str(stream), "-show_entries", "packet=pts_time",
+               "-read_intervals", f"{max(0.0, raw_s - _HOLD_SEARCH_S):.6f}%{raw_s + _ENTRY_SLACK_S:.6f}", "-of",
+               "json", *ffprobe_input_args(path)]
+    try:
+        result = run_cancellable_capture(command, cancel_cb=cancel_cb, check_cancelled=check_cancelled, check=True,
+                                         timeout=60, **subprocess_text_kwargs())
+        packets = json.loads(result.stdout).get("packets") or []
+        times = [float(packet["pts_time"]) for packet in packets
+                 if isinstance(packet, dict) and packet.get("pts_time") not in (None, "", "N/A")]
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+        raise RemuxError(f"Vidéo illisible : {Path(path).name}") from exc
+    return max((time for time in times if time <= raw_s + 1e-6), default=None)
+
+
+def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, duration_ms: float,
+                          output: Path | str, *, audio: Path | str | None = None, tonemap: str = "",
+                          frame_s: float | None = None) -> list[str] | None:
+    """Extrait vidéo de la sortie à partir de ``start_ms`` (axe de sortie), ``duration_ms`` de long : recherche
+    d'entrée, taille réduite en pixels carrés, cadence d'origine (VFR conservée), aucune image avant le départ de la
+    vidéo (décalage d'entrée), x264 ultrafast ; ``audio`` (WAV de l'écoute, même départ) muxé en copie. ``frame_s`` :
+    image affichée au départ (:func:`displayed_frame_s`), gardée à zéro au lieu d'être écartée par la recherche (image
+    longue d'une vidéo VFR). ``None`` : aucune image de la vidéo dans la fenêtre."""
+    placed = excerpt_start(video, start_ms, duration_ms)
+    if placed is None:
+        return None
+    raw_s, lead_ms = placed
+    entry_s, hold_s = raw_s, 0.0
+    if frame_s is not None and lead_ms <= 0 and raw_s - _HOLD_SEARCH_S <= frame_s < raw_s:
+        entry_s = frame_s - _ENTRY_SLACK_S  # image affichée décodée, puis ramenée à zéro
+        hold_s = raw_s - entry_s
+    seek_s = entry_s - video.seek_origin_s  # horodatage brut → origine des recherches
     if seek_s < 0:
-        lead_ms, seek_s = lead_ms - seek_s * 1000, 0.0
+        lead_ms, seek_s, hold_s = lead_ms - (raw_s - video.seek_origin_s) * 1000, 0.0, 0.0
     width, height = video.excerpt_size()
-    filters = [item for item in (tonemap, f"scale={width}:{height}", "setsar=1", "format=yuv420p") if item]
+    hold = f"setpts='max(0,PTS-{hold_s:.6f}/TB)'" if hold_s > 0 else ""
+    filters = [item for item in (hold, tonemap, f"scale={width}:{height}", "setsar=1", "format=yuv420p") if item]
     command = [ffmpeg, "-nostdin", "-v", "error", "-y"]
     if lead_ms > 0:
         # Vidéo qui commence plus tard dans la sortie : première image à son instant exact (aucun arrondi aux images),
@@ -131,5 +173,5 @@ def overlay_rect(box: tuple[float, float, float, float], plane: tuple[int, int],
     return shown[0] + box[0] * scale_x, shown[1] + box[1] * scale_y, box[2] * scale_x, box[3] * scale_y
 
 
-__all__ = ["EXCERPT_MAX_WIDTH", "ListenVideo", "fitted", "overlay_rect", "probe_video_geometry",
-           "video_excerpt_command"]
+__all__ = ["EXCERPT_MAX_WIDTH", "ListenVideo", "displayed_frame_s", "excerpt_start", "fitted", "overlay_rect",
+           "probe_video_geometry", "video_excerpt_command"]

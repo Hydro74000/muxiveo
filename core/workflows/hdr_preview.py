@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import subprocess
 import threading
+from collections.abc import Callable
 
-from core.subprocess_utils import subprocess_text_kwargs
+from core.runner import TaskCancelledError
+from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwargs
 
 _READY: dict[str, bool] = {}
 _LOCK = threading.Lock()
@@ -36,42 +38,51 @@ def zscale_tonemap_filter(kind: str) -> str:
             f"{tonemap},zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
 
 
-def has_libplacebo(ffmpeg: str) -> bool:
+def _run(command: list[str], timeout: float, cancel_cb: Callable[[], bool] | None) -> subprocess.CompletedProcess:
+    """Sonde annulable (``TaskCancelledError`` : jamais prise pour une indisponibilité)."""
+    def check_cancelled() -> None:
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelledError()
+
+    return run_cancellable_capture(command, cancel_cb=cancel_cb, check_cancelled=check_cancelled, check=False,
+                                   timeout=timeout, **subprocess_text_kwargs())
+
+
+def has_libplacebo(ffmpeg: str, *, cancel_cb: Callable[[], bool] | None = None) -> bool:
     """Filtre libplacebo compilé dans ``ffmpeg``."""
     try:
-        result = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True, check=False, timeout=10,
-                                **subprocess_text_kwargs())
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        result = _run([ffmpeg, "-hide_banner", "-filters"], 10, cancel_cb)
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
         return False
     return "libplacebo" in (result.stdout or "")
 
 
-def libplacebo_ready(ffmpeg: str) -> bool:
-    """Filtre libplacebo présent et fonctionnel (une image, Vulkan créé par le filtre) ; mémorisé par binaire."""
+def libplacebo_ready(ffmpeg: str, *, cancel_cb: Callable[[], bool] | None = None) -> bool:
+    """Filtre libplacebo présent et fonctionnel (une image, Vulkan créé par le filtre) ; mémorisé par binaire, jamais
+    après une annulation."""
     with _LOCK:
         if ffmpeg in _READY:
             return _READY[ffmpeg]
-    ready = has_libplacebo(ffmpeg)
+    ready = has_libplacebo(ffmpeg, cancel_cb=cancel_cb)
     if ready:
         try:
-            result = subprocess.run(
-                [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
-                 "color=c=black:s=64x64,format=yuv420p10le", "-frames:v", "1", "-vf",
-                 "libplacebo=format=yuv420p10le", "-f", "null", "-"],
-                capture_output=True, check=False, timeout=60, **subprocess_text_kwargs())
+            result = _run([ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                           "color=c=black:s=64x64,format=yuv420p10le", "-frames:v", "1", "-vf",
+                           "libplacebo=format=yuv420p10le", "-f", "null", "-"], 60, cancel_cb)
             ready = result.returncode == 0
-        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        except (FileNotFoundError, OSError, subprocess.SubprocessError):
             ready = False
     with _LOCK:
         _READY[ffmpeg] = ready
     return ready
 
 
-def tonemap_filter(ffmpeg: str, kind: str) -> str:
+def tonemap_filter(ffmpeg: str, kind: str, *, cancel_cb: Callable[[], bool] | None = None) -> str:
     """Tone mapping d'un aperçu : libplacebo s'il fonctionne, sinon zscale ; vide pour une vidéo SDR."""
     if not kind:
         return ""
-    return libplacebo_tonemap_filter(kind) if libplacebo_ready(ffmpeg) else zscale_tonemap_filter(kind)
+    return (libplacebo_tonemap_filter(kind) if libplacebo_ready(ffmpeg, cancel_cb=cancel_cb)
+            else zscale_tonemap_filter(kind))
 
 
 __all__ = ["has_libplacebo", "hdr_kind", "libplacebo_ready", "libplacebo_tonemap_filter", "tonemap_filter",

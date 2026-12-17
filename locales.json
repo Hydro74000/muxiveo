@@ -13030,5 +13030,9 @@
   "Préparation de l'extrait vidéo…": {
     "fra": "Préparation de l'extrait vidéo…",
     "eng": "Preparing the video excerpt…"
+  },
+  "Vidéo illisible par le lecteur : {err}": {
+    "fra": "Vidéo illisible par le lecteur : {err}",
+    "eng": "Video unreadable by the player: {err}"
   }
 }

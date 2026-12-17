@@ -49,6 +49,14 @@ def _luma(path: Path, at_s: float, *, absolute: bool = False) -> float:
     return float(np.frombuffer(frame, np.uint8).mean())
 
 
+def _frame_luma(path: Path, number: int) -> float:
+    """Luminance moyenne de l'image de rang ``number`` (sans recherche)."""
+    frame = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf", f"select='eq(n,{number})'",
+                            "-fps_mode", "passthrough", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                           check=True, capture_output=True, timeout=60).stdout
+    return float(np.frombuffer(frame, np.uint8).mean())
+
+
 @pytest.mark.parametrize(("shift_ms", "start_s"), [(0, 0.0), (2000, 0.0), (0, 1.5)])
 def test_excerpt_shows_the_picture_the_output_places_at_each_moment(tmp_path, shift_ms, start_s) -> None:
     source = _source(tmp_path / "film.mkv", start_s=start_s)
@@ -137,6 +145,115 @@ def test_listen_band_renders_a_video_excerpt_with_its_audio_for_image_subtitles(
         assert [item["codec_type"] for item in probe["streams"]] == ["video", "audio"]
         assert probe["streams"][0]["codec_name"] == "h264" and abs(float(probe["format"]["duration"]) - 15) < 0.3
         assert abs(_luma(path, 0.5) - _luma(source, 2.5)) <= 1.5  # sortie à 2,5 s : image de 2,5 s de la vidéo
+    finally:
+        band.close_session()
+        band.executor.shutdown(wait=True)
+        host.deleteLater()
+
+
+def test_vfr_excerpt_starting_inside_a_long_picture_shows_it_from_zero(tmp_path) -> None:
+    """VFR : images 0–9 toutes les 0,2 s, puis l'image 9 (1,8 s) reste affichée jusqu'à 4 s. Extrait depuis 3 s : elle
+    est montrée dès zéro (jamais du noir), la suivante à 1 s, aux instants de la vidéo."""
+    source = tmp_path / "vfr.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i",
+                    "color=c=black:s=64x36:r=5:d=8,geq=lum='60+4*mod(N,40)':cb=128:cr=128,"
+                    "setpts='(N*0.2+if(gte(N,10),2.0,0))/TB'", "-fps_mode", "passthrough", "-c:v", "ffv1",
+                    str(source)], check=True, timeout=120)
+    video = ListenResolver("ffmpeg", "ffprobe").video(_plan(source))
+    resolver = ListenResolver("ffmpeg", "ffprobe")
+    frame_s = resolver.video_frame_s(video, 3.0)
+    assert frame_s == pytest.approx(1.8, abs=1e-3)
+    output = tmp_path / "excerpt.mkv"
+    command = video_excerpt_command("ffmpeg", video, 3000, 3000, output, frame_s=frame_s)
+    assert command is not None
+    subprocess.run(command, check=True, timeout=120)
+    times = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time",
+                            "-of", "csv=p=0", str(output)], check=True, capture_output=True, text=True,
+                           timeout=60).stdout.replace(",", " ").split()
+    assert [round(float(value), 3) for value in times[:3]] == [0.0, 1.0, 1.2]  # image 9 tenue dès zéro, puis 10, 11
+    # Images désignées par leur rang : une recherche perdrait elle aussi l'image tenue.
+    assert abs(_frame_luma(output, 0) - _frame_luma(source, 9)) <= 1.5
+    assert abs(_frame_luma(output, 1) - _frame_luma(source, 10)) <= 1.5
+    assert abs(_frame_luma(source, 9) - _frame_luma(source, 10)) > 3  # images distinctes
+
+
+def test_listen_band_overlays_the_pgs_state_of_the_playing_position(tmp_path, qt_app, monkeypatch) -> None:
+    """Bandeau d'écoute, cible PGS réelle : images chargées, état incrusté choisi par la position de lecture et dessiné
+    à sa place sur l'image."""
+    import time
+
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QWidget
+
+    from core.subtitles.sources import read_bitmap_track
+    from core.workflows.listen_video import overlay_rect
+    from core.workflows.subtitle_sync_scan import bitmap_cue_track
+    from tests.test_subtitles_pgs import clear, show, sup
+    from ui.panels.remux_panel.widgets import sync_listen as listen_module
+    from ui.widgets.subtitle_images import SubtitleImages
+
+    class Player(QObject):
+        position_changed = Signal(float)
+        finished = Signal()
+        failed = Signal(str)
+        approximate = False
+
+        def __init__(self, parent, _ffmpeg) -> None:
+            super().__init__(parent)
+            self.played: list[Path] = []
+
+        def play(self, path: Path, video_sink=None) -> None:
+            self.played.append(path)
+
+        def stop(self) -> None:
+            pass
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(listen_module, "ExcerptPlayer", Player)
+    base = _source(tmp_path / "base.mkv")
+    sup_path = tmp_path / "vf.sup"
+    sup_path.write_bytes(sup((2.5, show([[1] * 30] * 6, x=10, y=24, plane=(64, 36))), (3.5, clear(plane=(64, 36))),
+                             (5.0, show([[1] * 20] * 4, x=30, y=2, plane=(64, 36))), (6.0, clear(plane=(64, 36)))))
+    source = tmp_path / "film.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(base), "-copyts", "-i", str(sup_path), "-map", "0",
+                    "-map", "1:s", "-c", "copy", str(source)], check=True, timeout=120)
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
+    pgs = next(track for track in tracks if track.track_type == "subtitle")
+    config = RemuxConfig([SourceInput(source, 0, tracks)], tmp_path / "out.mkv",
+                         [(0, track.mkv_tid, track.entry_id) for track in tracks], mux_backend="native")
+    plan = ListenPlan(config, target=(0, pgs.entry_id))
+    bitmap = read_bitmap_track(source, int(pgs.mkv_tid))
+    images = SubtitleImages()
+    images.add_track(bitmap)
+    host = QWidget()
+    band = listen_module.SyncListen(host, ffmpeg="ffmpeg", ffprobe="ffprobe", work_dir=tmp_path, plan=lambda: plan,
+                                    start_ms=lambda: 2000.0)
+    try:
+        band.set_images(images)
+        band.set_image_tracks(True, reference=False)
+        band.refresh()
+        band.set_cues([], bitmap_cue_track(source, bitmap).cues)
+        band.duration_combo.setCurrentIndex(0)
+        band.start()
+        end = time.monotonic() + 120
+        while not band.player.played and time.monotonic() < end:
+            qt_app.processEvents()
+            time.sleep(0.01)
+        assert band.player.played[-1].suffix == ".mkv"
+        screen = band.cue_screen
+        screen.resize(320, screen.height())
+        first, second = (state.key for state in bitmap.track.states if state.key)
+        for elapsed, wanted in ((200.0, []), (900.0, [first]), (2000.0, []), (3500.0, [second])):
+            band.player.position_changed.emit(elapsed)
+            assert [cue.image for cue in screen._cues[1]] == wanted, elapsed
+        band.player.position_changed.emit(900.0)
+        shown = screen.picture_rect()
+        rect = overlay_rect((10, 24, 30, 6), (64, 36), (shown.x(), shown.y(), shown.width(), shown.height()))
+        picture = screen.grab().toImage()
+        x, y = round(rect[0] + rect[2] / 2), round(rect[1] + rect[3] / 2)
+        assert picture.pixelColor(x, y).lightness() > 200  # état incrusté à sa place
     finally:
         band.close_session()
         band.executor.shutdown(wait=True)

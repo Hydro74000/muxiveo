@@ -118,7 +118,8 @@ class SubtitleImages:
         if not hit:
             def build(image: Any) -> QImage | None:
                 self._positions[key] = (int(image.x), int(image.y))
-                return self._qimage(image.rgba)
+                with self._budget.reserve(image.rgba.nbytes):  # copie Qt rendue, coexistant avec le rendu
+                    return self._qimage(image.rgba)
 
             cached = self._remember(cache_key, self._render(key, build))
         if cached is None:

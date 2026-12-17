@@ -863,7 +863,8 @@ def test_image_subtitles_play_a_video_excerpt_with_the_listening_audio(qt_app, s
     video = ListenVideo(Path("/films/master.mkv"), 0, ListenPlacement(SyncCalibration.linear(0)), 0.0, 0.0, 1920,
                         1080, Fraction(1), "pq")
     monkeypatch.setattr(ListenResolver, "video", lambda self, plan, cancel_cb=None: video)
-    monkeypatch.setattr(listen_module, "tonemap_filter", lambda _ffmpeg, kind: f"tonemap-{kind}")
+    monkeypatch.setattr(ListenResolver, "video_frame_s", lambda self, video, raw_s, cancel_cb=None: None)
+    monkeypatch.setattr(listen_module, "tonemap_filter", lambda _ffmpeg, kind, **_kwargs: f"tonemap-{kind}")
     panel.listen.set_cues(*_image_cues())
     assert panel.listen.cue_screen.video_mode and not panel.listen.side_combo.isHidden()
     panel.listen.start()
@@ -893,3 +894,33 @@ def test_unavailable_video_keeps_the_audio_and_a_black_picture(qt_app, session, 
     assert panel.listen.player.played[-1].suffix == ".wav" and panel.listen.player.sinks[-1] is None
     message = translate_text("Vidéo indisponible : {err}", err="flux illisible")
     assert message in panel.texts[-1] and panel.listen.cue_screen._message == message
+
+
+def test_a_video_excerpt_refused_by_the_player_falls_back_on_the_audio(qt_app, session, bench, monkeypatch) -> None:
+    from fractions import Fraction
+
+    from core.workflows.listen_video import ListenVideo
+
+    panel = bench()
+    video = ListenVideo(Path("/films/master.mkv"), 0, ListenPlacement(SyncCalibration.linear(0)), 0.0, 0.0, 1920,
+                        1080, Fraction(1), "")
+    monkeypatch.setattr(ListenResolver, "video", lambda self, plan, cancel_cb=None: video)
+    monkeypatch.setattr(ListenResolver, "video_frame_s", lambda self, video, raw_s, cancel_cb=None: None)
+    panel.listen.set_cues(*_image_cues())
+    panel.listen.start()
+    _wait(qt_app, lambda: panel.playing and panel.listen.player.played[-1].suffix == ".mkv")
+    panel.listen.player.failed.emit("format non pris en charge")
+    assert panel.listen.active and panel.listen.player.played[-1].suffix == ".wav"
+    assert panel.listen.player.sinks[-1] is None and not panel.failures
+    message = translate_text("Vidéo illisible par le lecteur : {err}", err="format non pris en charge")
+    assert message in panel.texts[-1] and panel.listen.cue_screen._message == message
+    panel.listen.player.failed.emit("sortie audio absente")  # échec de l'audio : écoute arrêtée
+    assert not panel.listen.active and panel.failures == ["sortie audio absente"]
+
+
+def test_image_tracks_switch_the_screen_to_video_before_their_images_are_read(qt_app, session, bench) -> None:
+    panel = bench()
+    panel.listen.set_image_tracks(True, reference=False)
+    assert panel.listen.cue_screen.video_mode and panel.listen.side_combo.isHidden()
+    panel.listen.set_image_tracks(True, reference=True)
+    assert not panel.listen.side_combo.isHidden()

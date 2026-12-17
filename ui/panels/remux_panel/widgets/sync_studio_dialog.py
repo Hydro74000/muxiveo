@@ -973,6 +973,11 @@ class SyncStudioDialog(QDialog):
         )
         self.listen.setVisible(self._listen_plan is not None)
         self.listen.set_images(self._images)  # sous-titres image : incrustés sur l'extrait vidéo
+        from core.workflows.sync_ownership import subtitle_kind
+
+        self.listen.set_image_tracks(any(
+            entry is not None and entry.is_subtitle and subtitle_kind(entry.orig_codec or entry.codec) == "image"
+            for entry in (self.target_entry, self.reference_entry)), reference=self.reference_entry is not None)
         self.listen.status_changed.connect(self._on_listen_status)
         self.listen.screen_shown.connect(lambda shown: self.hint_lbl.setVisible(not shown))  # même place : l'astuce cède
         self.listen.playhead_changed.connect(self._on_playhead)

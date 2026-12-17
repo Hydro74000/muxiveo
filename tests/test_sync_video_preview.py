@@ -78,9 +78,9 @@ def test_excerpt_tone_maps_and_reports_a_window_without_picture() -> None:
 def test_hdr_preview_prefers_a_working_libplacebo(monkeypatch) -> None:
     assert hdr_preview.hdr_kind("smpte2084,") == "pq" and hdr_preview.hdr_kind("arib-std-b67") == "hlg"
     assert hdr_preview.hdr_kind("bt709") == "" and hdr_preview.tonemap_filter("ffmpeg", "") == ""
-    monkeypatch.setattr(hdr_preview, "libplacebo_ready", lambda _ffmpeg: True)
+    monkeypatch.setattr(hdr_preview, "libplacebo_ready", lambda _ffmpeg, **_kwargs: True)
     assert hdr_preview.tonemap_filter("ffmpeg", "pq").startswith("libplacebo=tonemapping=auto")
-    monkeypatch.setattr(hdr_preview, "libplacebo_ready", lambda _ffmpeg: False)
+    monkeypatch.setattr(hdr_preview, "libplacebo_ready", lambda _ffmpeg, **_kwargs: False)
     assert hdr_preview.tonemap_filter("ffmpeg", "hlg").startswith("zscale=tin=arib-std-b67")
 
 
@@ -185,3 +185,28 @@ def _image_cue(key: str):
     from core.subtitles.cues import SubtitleCue
 
     return SubtitleCue(0, 1000, "", cue_id=("s", 0), image=key)
+
+
+def test_excerpt_keeps_the_picture_displayed_at_its_start() -> None:
+    """Image longue (VFR) affichée à l'instant du départ : entrée juste avant elle, ramenée à zéro, la suite à ses
+    instants ; ignorée quand la vidéo commence plus tard dans l'extrait."""
+    video = _video(2000)  # départ : brut 4,5 s
+    command = video_excerpt_command("ffmpeg", video, 5000, 10_000, "/w/x.mkv", frame_s=3.7)
+    assert command is not None
+    assert float(_option(command, "-ss")) == pytest.approx(3.7 - 0.001 - 1.0)
+    assert _option(command, "-vf").startswith("setpts='max(0,PTS-0.801000/TB)',scale=")
+    late = video_excerpt_command("ffmpeg", _video(1200), 0, 10_000, "/w/x.mkv", frame_s=1.0)
+    assert late is not None and "setpts" not in _option(late, "-vf")
+    far = video_excerpt_command("ffmpeg", video, 5000, 10_000, "/w/x.mkv", frame_s=4.5 - 11)
+    assert far is not None and "setpts" not in _option(far, "-vf")  # au-delà de la recherche : ignorée
+
+
+def test_cancelled_libplacebo_probe_is_never_remembered() -> None:
+    from core.runner import TaskCancelledError
+
+    binary = "ffmpeg-absent-pour-le-test"
+    hdr_preview._READY.pop(binary, None)
+    with pytest.raises(TaskCancelledError):
+        hdr_preview.libplacebo_ready(binary, cancel_cb=lambda: True)
+    assert binary not in hdr_preview._READY
+    assert hdr_preview.libplacebo_ready(binary) is False and hdr_preview._READY.pop(binary) is False
