@@ -50,6 +50,11 @@ ORPHAN_MEASURE_WARNING = "Piste de référence retirée pendant l'analyse : rés
 _EMPTY: Mapping[str, Any] = MappingProxyType({})
 
 
+def _empty() -> Mapping[str, Any]:
+    """Défaut d'un champ de correspondance figée (un défaut partagé non hachable est refusé avant Python 3.12)."""
+    return MappingProxyType({})
+
+
 def track_sync_active(entry: TrackEntry) -> bool:
     """Synchro appliquée à une piste : décalage de départ, ou coupures / cadence même sans décalage."""
     return int(entry.time_shift_ms or 0) != 0 or effective_calibration(
@@ -121,32 +126,32 @@ class SyncPanelState:
 
     tracks: tuple[TrackEntry, ...] = ()
     sources: tuple[str, ...] = ()
-    source_labels: Mapping[str, str] = _EMPTY
+    source_labels: Mapping[str, str] = field(default_factory=_empty)
     #: Nom de fichier de chaque source (journal du studio).
-    source_names: Mapping[str, str] = _EMPTY
+    source_names: Mapping[str, str] = field(default_factory=_empty)
     #: ``sync_calibrations`` des options (clé : index de source).
-    calibrations: Mapping[str, Any] = _EMPTY
-    source_offsets_ms: Mapping[str, int] = _EMPTY
+    calibrations: Mapping[str, Any] = field(default_factory=_empty)
+    source_offsets_ms: Mapping[str, int] = field(default_factory=_empty)
     sync_mode: str = ""
     #: Valeur brute de ``sync_subtitles`` (``mirror`` par défaut).
     sync_subtitles: Any = "mirror"
-    links: Mapping[str, SyncLink] = _EMPTY
-    track_links: Mapping[str, SyncLink] = _EMPTY
+    links: Mapping[str, SyncLink] = field(default_factory=_empty)
+    track_links: Mapping[str, SyncLink] = field(default_factory=_empty)
     own_ids: Set[str] = frozenset()
     auto_ids: Set[str] = frozenset()
     policy_offset_ids: Set[str] = frozenset()
     subtitle_sources: Set[str] = frozenset()
     chapter_cancelled_ids: Set[str] = frozenset()
     cadence_declined_ids: Set[str] = frozenset()
-    source_reference_ids: Mapping[str, str] = _EMPTY
-    last_reference_ids: Mapping[str, str] = _EMPTY
-    removed_reference_tracks: Mapping[str, TrackEntry] = _EMPTY
+    source_reference_ids: Mapping[str, str] = field(default_factory=_empty)
+    last_reference_ids: Mapping[str, str] = field(default_factory=_empty)
+    removed_reference_tracks: Mapping[str, TrackEntry] = field(default_factory=_empty)
     #: Référence retirée (variante) → pistes équivalentes, pour une mesure faite face à elle.
-    removed_reference_equivalents: Mapping[str, Sequence[str]] = _EMPTY
+    removed_reference_equivalents: Mapping[str, Sequence[str]] = field(default_factory=_empty)
     #: Miroirs physiques déjà suivis par les synchros liées (``SyncView.mirror_offsets`` du dernier suivi).
-    followed_mirrors: Mapping[str, int | None] = _EMPTY
+    followed_mirrors: Mapping[str, int | None] = field(default_factory=_empty)
     #: Dernière synchro audio mesurée : piste → (référence, validée par la vérification rapide).
-    audio_results: Mapping[str, tuple[str, bool]] = _EMPTY
+    audio_results: Mapping[str, tuple[str, bool]] = field(default_factory=_empty)
     #: Portées (source, ou ``track:<piste>``) dont la méthode de conversion est en cours d'analyse.
     cadence_scopes: Set[str] = frozenset()
 
