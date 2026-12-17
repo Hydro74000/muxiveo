@@ -156,6 +156,8 @@ def conversion_unavailable(language: str, translate: Callable[..., str] = _plain
                 else translate("extension OCR non installée (page Extensions)"))
     try:
         routes = json.loads((found.path / "routes.json").read_text(encoding="utf-8"))["languages"]
+        if not isinstance(routes, dict):
+            raise TypeError("languages")
     except (OSError, ValueError, KeyError, TypeError):
         return translate("routes de l'extension OCR illisibles")
     key = language_key(language)

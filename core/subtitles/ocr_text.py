@@ -9,7 +9,9 @@ from pathlib import Path
 
 from core.matroska.content_encoding import entry_without
 from core.matroska.ebml import string_element
-from core.matroska.ids import CODEC_ID_ID, CODEC_PRIVATE_ID, CONTENT_ENCODINGS_ID, DEFAULT_DURATION_ID
+from core.matroska.ids import (
+    CODEC_ID_ID, CODEC_PRIVATE_ID, CONTENT_ENCODINGS_ID, DEFAULT_DURATION_ID, LANGUAGE_BCP47_ID, LANGUAGE_ID,
+)
 from core.matroska.mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaMuxTrack
 from core.matroska.reader import MatroskaBlock, MatroskaTrack
 from core.ocr.engine import OcrSession, OcrUnavailable
@@ -98,11 +100,13 @@ def ocr_track_text(bitmap: BitmapTrack, session: OcrSession, language: str, *,
 
 def projected(text: OcrTrackText, calibration) -> list[tuple[int, int, OcrCue]]:
     """Répliques placées en sortie (ms entières) : morceaux de ``calibration.source_intervals``, règle de la
-    réécriture texte (coupes, silences, cadence, départ négatif rogné) ; ``None`` : identité."""
+    réécriture texte (coupes, silences, cadence, départ négatif rogné) ; ``None`` : identité (rognée à zéro aussi)."""
+    from core.workflows.sync_calibration import SyncCalibration
+
+    calibration = calibration or SyncCalibration.linear(0.0)
     out: list[tuple[int, int, OcrCue]] = []
     for cue in text.cues:
-        pieces = ([(cue.start_ms, cue.end_ms, cue.start_ms)] if calibration is None
-                  else calibration.source_intervals(cue.start_ms, cue.end_ms))
+        pieces = calibration.source_intervals(cue.start_ms, cue.end_ms)
         for start, end, _source in pieces:
             a, b = int(round(start)), int(round(end))
             if b > a:
@@ -129,13 +133,18 @@ def doubt_warning(text: OcrTrackText) -> str | None:
     return f"OCR : {len(doubtful)} réplique(s) douteuse(s) à relire ({shown})."
 
 
-def text_track_entry(track: MatroskaTrack) -> MatroskaTrack:
+def text_track_entry(track: MatroskaTrack, language: str = "") -> MatroskaTrack:
     """TrackEntry de la piste convertie : celle de la source (langue, nom, drapeaux) en ``S_TEXT/UTF8``, sans
-    CodecPrivate, ContentEncodings ni DefaultDuration."""
-    entry = entry_without(track.raw_entry, frozenset({CODEC_ID_ID, CODEC_PRIVATE_ID, CONTENT_ENCODINGS_ID,
-                                                      DEFAULT_DURATION_ID}))
-    return replace(track, codec_id=TEXT_CODEC_ID, codec_private=b"", default_duration_ns=0,
-                   raw_entry=entry + string_element(CODEC_ID_ID, TEXT_CODEC_ID))
+    CodecPrivate, ContentEncodings ni DefaultDuration ; ``language`` (ISO 639-2) : langue posée à la place de la
+    sienne (source sans langue : ``.sup``, lecture unique d'une playlist)."""
+    removed = {CODEC_ID_ID, CODEC_PRIVATE_ID, CONTENT_ENCODINGS_ID, DEFAULT_DURATION_ID}
+    if language:
+        removed |= {LANGUAGE_ID, LANGUAGE_BCP47_ID}
+    entry = entry_without(track.raw_entry, frozenset(removed)) + string_element(CODEC_ID_ID, TEXT_CODEC_ID)
+    if language:
+        entry += string_element(LANGUAGE_ID, language)
+        track = replace(track, language=language, language_bcp47="")
+    return replace(track, codec_id=TEXT_CODEC_ID, codec_private=b"", default_duration_ns=0, raw_entry=entry)
 
 
 def write_ocr_text(source: Path, stream: int | str | None, calibration, destination: Path, *, session: OcrSession,
@@ -169,7 +178,9 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
         if destination.suffix.lower() == ".srt" if srt is None else srt:
             destination.write_text(srt_content(placed), encoding="utf-8", newline="\n")
             return TextArtifact(destination, text, text.warnings)
-        _write_matroska(Path(source), bitmap, placed, destination, cancel_event, source_track)
+        # Langue de la piste demandée posée sur une source qui n'en porte pas (.sup, .sup de la lecture unique).
+        override = "" if bitmap.reader == "matroska" or not language or language == "und" else language
+        _write_matroska(Path(source), bitmap, placed, destination, cancel_event, source_track, override)
         return TextArtifact(destination, text, text.warnings)
     finally:
         if bitmap.key is not None:
@@ -177,10 +188,10 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
 
 
 def _write_matroska(source: Path, bitmap: BitmapTrack, placed: list[tuple[int, int, OcrCue]], destination: Path,
-                    cancel_event: threading.Event | None, source_track: Callable) -> None:
+                    cancel_event: threading.Event | None, source_track: Callable, language: str) -> None:
     from core.matroska.writer import MatroskaWriteCancelled, MatroskaWriter
 
-    track = text_track_entry(source_track(source, bitmap))
+    track = text_track_entry(source_track(source, bitmap), language)
 
     def packets():
         for rank, (start, end, cue) in enumerate(placed):

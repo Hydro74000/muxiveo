@@ -56,6 +56,7 @@ class ExtractionPlan:
     attached_pic: bool = False  # image de couverture portée par un flux (MP4)
     physical_layer_index: int | None = None  # couche déjà séparée dans le Blu-ray
     ocr: bool = False  # piste image convertie en texte (SRT) par OCR
+    language: str = ""  # langue de la piste conversion (modifiée dans le tableau) ; vide : celle de la source
     #: Flux vidéo d'une piste Dolby Vision Blu-ray à deux flux : BL et EL réunies en P7 avant écriture.
     bluray_layers: BluRayDolbyVision | None = None
     #: Piste d'une playlist P7 lue par la lecture unique (LPCM converti en FLAC, D8).
@@ -111,8 +112,9 @@ OCR_CONTAINER_PLAN = ExtractPlan("ocr", ".mks", "SRT (OCR, Matroska)", "Matroska
 
 
 def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
-               container: bool = False, convert: str | None = None) -> ExtractionPlan:
-    """Plan d'extraction d'une piste ou d'une de ses couches HDR ; ``convert="srt"`` : piste image en texte (OCR)."""
+               container: bool = False, convert: str | None = None, language: str = "") -> ExtractionPlan:
+    """Plan d'extraction d'une piste ou d'une de ses couches HDR ; ``convert="srt"`` : piste image en texte (OCR),
+    ``language`` : langue retenue pour elle (modifiée dans le tableau), sinon celle de la source."""
     if layer not in LAYERS:
         raise JobError(f"Extraction : couche inconnue {layer!r} ({', '.join(LAYERS)}).", EXIT_ARGS)
     kind, track = resolve_track(info, selector)
@@ -128,10 +130,10 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
             raise JobError("Extraction : conversion en SRT réservée aux sous-titres image (PGS, VobSub).",
                            EXIT_VALIDATION)
         plan = OCR_CONTAINER_PLAN if container else OCR_PLAN
-        language = str(getattr(track, "language", "") or "und")
+        language = language or str(getattr(track, "language", "") or "und")
         return ExtractionPlan(kind, index, layer, plan,
                               TrackExtractor.default_output_name(info.path.stem, language, index, plan.extension),
-                              plan.format_label, ocr=True)
+                              plan.format_label, ocr=True, language=language)
     found = getattr(info, "bluray_dolby_vision", None)
     if kind == "video" and found is not None and index == found.enhancement_index and layer == "stream":
         # Flux physique de l'EL (``--all``, sélection explicite) : couche EL tirée de la lecture unique, index et
@@ -219,6 +221,8 @@ def plan_all(info: FileInfo, *, container: bool = False, attachments: bool = Tru
     ``convert`` : pistes image converties en texte, les autres extraites telles quelles."""
     from core.workflows.sync_ownership import subtitle_kind
 
+    if convert is not None and convert not in SUBTITLE_CONVERSIONS:
+        raise JobError(f"Extraction : conversion inconnue {convert!r} ({', '.join(SUBTITLE_CONVERSIONS)}).", EXIT_ARGS)
     plans: list[ExtractionPlan] = []
     for kind, track in _tracks(info):
         image = kind == "subtitle" and subtitle_kind(str(getattr(track, "codec", "") or "")) == "image"
@@ -422,6 +426,13 @@ def start_extraction(info: FileInfo, targets: Sequence[tuple[ExtractionPlan, Pat
 
             session = OcrSession(ocr_factory or installed_engine_factory())
         try:
+            _task(session)
+        finally:
+            if session is not None:
+                session.close()
+
+    def _task(session: Any) -> None:
+        try:
             run = task_runner(signals)
             from core.bluray import disc_write_conflict
 
@@ -445,8 +456,6 @@ def start_extraction(info: FileInfo, targets: Sequence[tuple[ExtractionPlan, Pat
             finally:
                 if source is not None:
                     source.close()
-                if session is not None:
-                    session.close()
             signals.finished.emit("\n".join(done))
         except TaskCancelledError:
             signals.cancelled.emit()
@@ -784,17 +793,22 @@ def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tool
     path: Path = Path(info.path)
     stream: int | None = plan.stream_index
     exact: Path | None = None
-    if source is not None and plan.stream_index in source.prepared.pgs_references:
-        from core.bluray_p7.subtitles import write_sup
-
-        prepared = source.prepared
-        exact = candidate.with_name(candidate.name + ".sup")
-        write_sup(prepared.pgs_references[plan.stream_index], exact, in_90k=prepared.in_90k,
-                  out_90k=prepared.out_90k, origin_90k=prepared.origin_90k, cancelled=cancelled)
-        path, stream = exact, None
     try:
+        if source is not None and plan.stream_index in source.prepared.pgs_references:
+            from core.bluray_p7.pgs import PgsDecodeError
+            from core.bluray_p7.subtitles import write_sup
+
+            prepared = source.prepared
+            exact = candidate.with_name(candidate.name + ".sup")
+            try:
+                write_sup(prepared.pgs_references[plan.stream_index], exact, in_90k=prepared.in_90k,
+                          out_90k=prepared.out_90k, origin_90k=prepared.origin_90k, cancelled=cancelled)
+            except PgsDecodeError as exc:
+                raise JobError(f"Extraction PGS : {exc}", EXIT_WORKFLOW) from exc
+            path, stream = exact, None
         artifact = write_ocr_text(path, stream, None, candidate, session=ocr,
-                                  language=str(getattr(track, "language", "") or "und"), ffmpeg=tools.ffmpeg,
+                                  language=plan.language or str(getattr(track, "language", "") or "und"),
+                                  ffmpeg=tools.ffmpeg,
                                   ffprobe=tools.ffprobe,
                                   observation_end_ms=(info.duration_s or 0) * 1000 or None,
                                   cancel_event=CallbackEvent(cancelled) if cancelled is not None else None,

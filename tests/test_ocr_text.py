@@ -100,3 +100,88 @@ def test_conversion_refused_without_ocr(tmp_path: Path) -> None:
     with pytest.raises(OcrUnavailable, match="sans modèle"):
         write_ocr_text(_sup(tmp_path), None, None, tmp_path / "sortie.srt", session=_session(), language="srp")
     assert not (tmp_path / "sortie.srt").exists()
+
+
+# ── Relecture n° 1 (Gemini) : cas complémentaires ──────────────────────────────────────────────────────────────────
+def test_lines_are_joined_top_to_bottom_and_an_open_final_state_gets_a_finite_end(tmp_path: Path) -> None:
+    path = tmp_path / "ouvert.sup"
+    rows = [[1] * 40] * 12 + [[0] * 40] * 10 + [[1] * 20 + [0] * 20] * 12  # 40 px en haut, 20 px en bas
+    path.write_bytes(sup((0.0, clear()), (2.0, show(rows))))  # aucun effacement final
+    bitmap = load_bitmap_track(path)
+    (cue,) = ocr_track_text(bitmap, _session(), "fre").cues
+    assert cue.lines == ("Où étiez-vous ?", "Bonjour.") and cue.end_ms == 2000 + 5000  # début + 5 s
+    (bounded,) = ocr_track_text(bitmap, _session(), "fre", observation_end_ms=4000).cues
+    assert bounded.end_ms == 4000
+
+
+def test_vobsub_states_are_converted_too() -> None:
+    from core.subtitles.sources import BitmapTrack
+    from core.subtitles.vobsub import track_from_blocks
+    from tests.test_subtitles_vobsub import PRIVATE, shown
+
+    track = track_from_blocks([(1_000_000_000, None, shown(90, rows=[[1] * 20] * 12)),
+                               (4_000_000_000, None, shown(90, rows=[[1] * 40] * 12, x=200))], PRIVATE)
+    text = ocr_track_text(BitmapTrack(track, 0, "ffmpeg", "dvd_subtitle", 0, "fre"), _session(), "fre")
+    assert [cue.lines for cue in text.cues] == [("Bonjour.",), ("Où étiez-vous ?",)]
+
+
+def test_negative_start_is_clipped_without_calibration() -> None:
+    from core.subtitles.ocr_text import OcrCue, OcrTrackText
+
+    text = OcrTrackText((OcrCue(-500.0, 700.0, ("Avant.",), False, 0.9, "k"),), (), ())
+    assert [(a, b) for a, b, _cue in projected(text, None)] == [(0, 700)]
+
+
+def test_cancellation_writes_nothing(tmp_path: Path) -> None:
+    import threading
+
+    from core.subtitles.cues import SubtitleSyncError
+
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(SubtitleSyncError):
+        write_ocr_text(_sup(tmp_path), None, None, tmp_path / "annule.srt", session=_session(), language="fre",
+                       cancel_event=cancel)
+    assert not (tmp_path / "annule.srt").exists()
+
+
+def test_second_reading_comes_from_the_ocr_cache(tmp_path: Path) -> None:
+    engine = SimulatedOcrEngine(read=_reader)
+    bitmap = load_bitmap_track(_sup(tmp_path))
+    first = ocr_track_text(bitmap, OcrSession(lambda: engine), "fre")
+    calls = list(engine.batches)
+    second = ocr_track_text(bitmap, OcrSession(lambda: engine), "fre")
+    assert engine.batches == calls and second.cues == first.cues
+
+
+def test_text_track_entry_keeps_name_and_flags_without_image_elements(tmp_path: Path) -> None:
+    from core.matroska.content_encoding import track_encodings
+    from core.matroska.ebml import binary_element, element, string_element, uint_element
+    from core.matroska.ids import (
+        CODEC_ID_ID, CODEC_PRIVATE_ID, CONTENT_COMPRESSION_ID, CONTENT_ENCODING_ID, CONTENT_ENCODINGS_ID,
+        DEFAULT_DURATION_ID, FLAG_DEFAULT_ID, FLAG_FORCED_ID, LANGUAGE_ID, NAME_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID,
+        TRACK_UID_ID,
+    )
+    from core.matroska.reader import MatroskaTrack
+    from core.subtitles.ocr_text import OcrCue, _write_matroska
+
+    raw = (uint_element(TRACK_NUMBER_ID, 1) + uint_element(TRACK_UID_ID, 7) + uint_element(TRACK_TYPE_ID, 0x11)
+           + string_element(CODEC_ID_ID, "S_HDMV/PGS") + binary_element(CODEC_PRIVATE_ID, b"\x01\x02")
+           + string_element(LANGUAGE_ID, "fre") + string_element(NAME_ID, "Forcés") + uint_element(FLAG_FORCED_ID, 1)
+           + uint_element(FLAG_DEFAULT_ID, 0) + uint_element(DEFAULT_DURATION_ID, 41_708_333)
+           + element(CONTENT_ENCODINGS_ID, element(CONTENT_ENCODING_ID, element(CONTENT_COMPRESSION_ID, b""))))
+    source = MatroskaTrack(1, 7, 0x11, "S_HDMV/PGS", b"\x01\x02", "", "fre", "Forcés", raw,
+                           default_duration_ns=41_708_333, flag_forced=True, flag_default=False)
+    out = tmp_path / "texte.mks"
+    _write_matroska(tmp_path / "source.mkv", None, [(1000, 2000, OcrCue(1000, 2000, ("Oui.",), False, 1.0, "k"))],
+                    out, None, lambda _source, _bitmap: source, "")
+    (track,) = MatroskaReader(out).tracks()
+    assert (track.codec_id, track.codec_private, track.default_duration_ns) == (TEXT_CODEC_ID, b"", 0)
+    assert (track.language, track.name, track.flag_forced, track.flag_default) == ("fre", "Forcés", True, False)
+    assert not track_encodings(track)
+
+
+def test_language_is_set_on_a_source_without_one(tmp_path: Path) -> None:
+    artifact = write_ocr_text(_sup(tmp_path), None, None, tmp_path / "langue.mks", session=_session(),
+                              language="fre")
+    assert MatroskaReader(artifact.path).tracks()[0].language == "fre"

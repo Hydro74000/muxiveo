@@ -12,7 +12,7 @@ import pytest
 from core import plugins
 from core.inspector import FileInfo, HDRType, SubtitleTrack
 from core.jobs import extract as ex
-from core.jobs.constants import EXIT_VALIDATION
+from core.jobs.constants import EXIT_VALIDATION, EXIT_WORKFLOW
 from core.jobs.errors import JobError
 from core.ocr.engine import OcrUnavailable, SimulatedOcrEngine
 from core.ocr.native import conversion_unavailable
@@ -141,7 +141,7 @@ def test_panel_offers_ocr_extraction_for_image_tracks(qt_app, tmp_path: Path, mo
     from types import MethodType
 
     fake._start_extraction = MethodType(RemuxPanel._start_extraction, fake)
-    RemuxPanel._on_extract_track(fake, SimpleNamespace(file_id="src", mkv_tid=0), "ocr")
+    RemuxPanel._on_extract_track(fake, SimpleNamespace(file_id="src", mkv_tid=0, language="fre"), "ocr")
     assert filters == ["SubRip (*.srt)", "Matroska (*.mks)"]
     ((plan, output),) = started[0]
     assert plan.ocr and output == tmp_path / "o.srt"
@@ -152,3 +152,99 @@ def test_panel_offers_ocr_extraction_for_image_tracks(qt_app, tmp_path: Path, mo
         "extension OCR non installée (page Extensions)")
     text = SimpleNamespace(orig_codec="subrip", codec="subrip", language="fre")
     assert RemuxPanel._ocr_conversion_for(SimpleNamespace(), text) is None
+
+
+# ── Relecture n° 1 (Gemini) : cas complémentaires ──────────────────────────────────────────────────────────────────
+def test_sessions_are_closed_and_refusals_are_explicit(tmp_path: Path, monkeypatch) -> None:
+    from core.ocr.engine import OcrLine
+
+    source = _sup(tmp_path)
+    monkeypatch.setattr(extract_ops.FileInspector, "inspect", lambda self, path: _info(source))
+    engines: list[SimulatedOcrEngine] = []
+
+    def factory(read=_reader, **options):
+        def make() -> SimulatedOcrEngine:
+            engines.append(SimulatedOcrEngine(read=read, **options))
+            return engines[-1]
+        return make
+
+    request = {"source": str(source), "items": [{"track": "s:0", "output": str(tmp_path / "o.srt")}],
+               "subtitle_convert": "srt"}
+    call(CATALOG, "media.extract", request, _ctx(factory()))
+    with pytest.raises(JobError, match="sans modèle"):
+        call(CATALOG, "media.extract", {**request, "force": True}, _ctx(factory(models={"eng": "sim"})))
+    with pytest.raises(JobError, match="aucun texte reconnu") as caught:
+        call(CATALOG, "media.extract", {**request, "items": [{"track": "s:0", "output": str(tmp_path / "v.srt")}]},
+             _ctx(factory(read=lambda _line: OcrLine("", 0.0), name="vide")))  # autre moteur : hors du cache
+    assert caught.value.exit_code == EXIT_WORKFLOW and not (tmp_path / "v.srt").exists()  # rien publié
+    assert engines and all(engine.closed for engine in engines)
+    assert not list(tmp_path.glob("*.partial*"))
+
+
+def test_text_track_and_attachment_cannot_be_converted(tmp_path: Path, monkeypatch) -> None:
+    from core.service import ApiError
+
+    info = FileInfo(path=tmp_path / "f.mkv", format="matroska", duration_s=1.0, size_bytes=1, bit_rate=1,
+                    video_tracks=[], audio_tracks=[], attachments=[], hdr_type=HDRType.NONE,
+                    subtitle_tracks=[SubtitleTrack(0, "subrip", "fre", None)])
+    monkeypatch.setattr(extract_ops.FileInspector, "inspect", lambda self, path: info)
+    with pytest.raises(JobError) as caught:
+        call(CATALOG, "media.extract", {"source": str(info.path), "items": [{"track": "s:0"}],
+                                        "subtitle_convert": "srt", "dry_run": True},
+             _ctx(lambda: SimulatedOcrEngine(read=_reader)))
+    assert caught.value.exit_code == EXIT_VALIDATION
+    with pytest.raises(ApiError, match="réservé aux sous-titres image"):
+        call(CATALOG, "media.extract", {"source": str(info.path), "items": [{"attachment": "0"}],
+                                        "subtitle_convert": "srt", "dry_run": True},
+             _ctx(lambda: SimulatedOcrEngine(read=_reader)))
+    with pytest.raises(JobError, match="conversion inconnue"):
+        ex.plan_all(info, convert="vtt")
+
+
+def test_bluray_pass_sup_is_used_then_removed(tmp_path: Path, monkeypatch) -> None:
+    from core.bluray_p7 import subtitles as p7_subtitles
+    from core.bluray_p7.pgs import PgsDecodeError
+
+    sup_bytes = _sup(tmp_path).read_bytes()
+    info = _info(tmp_path / "playlist.mpls")
+    prepared = SimpleNamespace(pgs_references={0: object()}, in_90k=0, out_90k=0, origin_90k=0)
+    seen: list[Path] = []
+
+    def write_sup(_reference, path, **_kwargs):
+        seen.append(Path(path))
+        Path(path).write_bytes(sup_bytes)
+
+    monkeypatch.setattr(p7_subtitles, "write_sup", write_sup)
+    output = tmp_path / "p7.srt"
+    ex.extract(info, ex.plan_track(info, "s:0", convert="srt"), output, tools=ex.ExtractTools("ffmpeg"),
+               run=lambda *_a: None, ocr=_session(), source=SimpleNamespace(prepared=prepared))
+    assert output.read_text(encoding="utf-8") == _expected(_sup(tmp_path))
+    assert seen and not seen[0].exists()
+
+    def broken(_reference, path, **_kwargs):
+        Path(path).write_bytes(b"PG")
+        raise PgsDecodeError("segment tronqué")
+
+    monkeypatch.setattr(p7_subtitles, "write_sup", broken)
+    with pytest.raises(JobError, match="Extraction PGS") as caught:
+        ex.extract(info, ex.plan_track(info, "s:0", convert="srt"), tmp_path / "p7b.srt",
+                   tools=ex.ExtractTools("ffmpeg"), run=lambda *_a: None, ocr=_session(),
+                   source=SimpleNamespace(prepared=prepared))
+    assert caught.value.exit_code == EXIT_WORKFLOW and not list(tmp_path.glob("p7b*"))
+
+
+def test_cancelled_extraction_leaves_nothing(tmp_path: Path) -> None:
+    from core.runner import TaskCancelledError
+
+    source = _sup(tmp_path)
+    info = _info(source)
+    with pytest.raises(TaskCancelledError):
+        ex.extract(info, ex.plan_track(info, "s:0", convert="srt"), tmp_path / "c.srt",
+                   tools=ex.ExtractTools("ffmpeg"), run=lambda *_a: None, ocr=_session(), cancelled=lambda: True)
+    assert not list(tmp_path.glob("c.srt*"))
+
+
+def test_language_edited_in_the_table_is_used(tmp_path: Path) -> None:
+    info = _info(tmp_path / "piste.sup", language="und")
+    plan = ex.plan_track(info, "s:0", convert="srt", language="fre")
+    assert plan.language == "fre" and plan.default_name == "piste.fre.t0.srt"

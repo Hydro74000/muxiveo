@@ -20,7 +20,6 @@ from core.jobs.extract import (
     needs_single_pass,
     plan_track,
     prepare_bluray_extraction,
-    resolve_track,
     required_tools,
     skip_reasons,
     tool_runner,
@@ -95,6 +94,9 @@ def _plans(request: ExtractRequest, info: Any) -> list[tuple[ExtractionPlan, Pat
         if item.attachment is not None:
             if item.layer != "stream":
                 raise ApiError(ErrorCode.INVALID_REQUEST, f"items[{position}] : `layer` réservé aux pistes.")
+            if request.subtitle_convert is not None:
+                raise ApiError(ErrorCode.INVALID_REQUEST,
+                               f"items[{position}] : `subtitle_convert` réservé aux sous-titres image.")
             plans.append((plan_attachment(info, item.attachment), item.output))
         else:
             if item.track is None:
@@ -117,12 +119,15 @@ def _ocr_session(info: Any, plans: list[ExtractionPlan], ctx: ExecutionContext) 
         engine = session.engine()
         for plan in plans:
             if plan.ocr:
-                language = language_key(str(getattr(resolve_track(info, plan.stream_index)[1], "language", "") or ""))
+                language = language_key(plan.language)
                 if not language or engine.model(language) is None:
                     raise OcrUnavailable(f"langue « {language or 'und'} » sans modèle OCR (piste {plan.stream_index})")
     except OcrUnavailable as exc:
         session.close()
         raise JobError(f"Conversion OCR impossible : {exc.reason}.", EXIT_VALIDATION) from exc
+    except BaseException:
+        session.close()
+        raise
     return session
 
 
