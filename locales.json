@@ -13034,5 +13034,21 @@
   "Vidéo illisible par le lecteur : {err}": {
     "fra": "Vidéo illisible par le lecteur : {err}",
     "eng": "Video unreadable by the player: {err}"
+  },
+  "PGS / VobSub : texte reconnu par l'extension OCR (sinon texte null).": {
+    "fra": "PGS / VobSub : texte reconnu par l'extension OCR (sinon texte null).",
+    "eng": "PGS / VobSub: text recognized by the OCR extension (otherwise null text)."
+  },
+  "Sous-titres image appariés par empreinte, sans le texte de l'extension OCR.": {
+    "fra": "Sous-titres image appariés par empreinte, sans le texte de l'extension OCR.",
+    "eng": "Image subtitles matched by fingerprint, without the text of the OCR extension."
+  },
+  "(OCR)": {
+    "fra": "(OCR)",
+    "eng": "(OCR)"
+  },
+  "OCR des sous-titres image (extension mvo-ocr)": {
+    "fra": "OCR des sous-titres image (extension mvo-ocr)",
+    "eng": "OCR of image subtitles (mvo-ocr extension)"
   }
 }

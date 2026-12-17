@@ -114,6 +114,9 @@ class SyncScanRequest(Model):
     cadence_auto: bool | None = field(default=None, description="Conversion de cadence ; défaut : réglage [sync].")
     cadence_method: Literal["auto", "atempo", "asetrate"] | None = None
     output_json: Path | None = field(default=None, description="Écrire aussi la calibration dans ce fichier.")
+    ocr: Literal["auto", "off"] = field(
+        default="auto", description="Sous-titres image : texte reconnu par l'extension OCR (auto ; inactif sans elle ou "
+                                    "si [plugins] ocr_enabled est faux, signalé), sinon empreintes (off).")
 
 
 @dataclass(frozen=True)
@@ -128,9 +131,10 @@ class SyncReviewZone(Model):
 class SubtitleMatchResult(Model):
     """Appariement des répliques d'une mesure sous-titre ↔ sous-titre."""
 
-    method: Literal["text", "layout", "image", "correlation"] = field(
-        description="text : texte des répliques ; layout : indices neutres (langues différentes, image ↔ texte) ; "
-                    "image : empreintes (image ↔ image) ; correlation : corrélation de l'activité (repli).")
+    method: Literal["text", "ocr", "layout", "image", "correlation"] = field(
+        description="text : texte des répliques ; ocr : texte reconnu d'une piste image ; layout : indices neutres "
+                    "(langues différentes, image ↔ texte) ; image : empreintes (image ↔ image) ; correlation : "
+                    "corrélation de l'activité (repli).")
     pairs: int = field(description="Couples de répliques retenus.", minimum=0)
     median_delta_ms: float | None = field(description="Écart médian des débuts sous la calibration (null sans couple).")
     review_zones: tuple[SyncReviewZone, ...] = field(description="Jonctions sans position sûre, à relire.")
@@ -359,9 +363,13 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
             cadence = video_cadence_options(_video_fps(ctx, request.ref, log, probe_cache),
                                             _video_fps(ctx, request.target, log, probe_cache),
                                             auto=bool(cadence_auto))
+        from core.ocr.engine import installed_engine_factory, ocr_session
+
+        session = ocr_session(request.ocr, enabled=bool(getattr(ctx.config, "ocr_enabled", True)),
+                              factory=ctx.port("ocr_engine", installed_engine_factory()))
         try:
             measurement = _cancellable_analysis(ctx, lambda: SubtitleSyncScanner(
-                ffmpeg, ffprobe, cancel_event=ctx.cancel.event).measure(
+                ffmpeg, ffprobe, cancel_event=ctx.cancel.event, ocr=session).measure(
                 request.ref, stream_ref, request.target, stream_target, is_ref_sub=is_ref_sub,
                 detect_cuts=request.detect_cuts if is_ref_sub else False, cadence=cadence,
                 accept_review=coherent_sync_accepted(request), log=lambda message: log("info", message),
@@ -374,6 +382,9 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
             if isinstance(exc, MissingStreamError):  # absence établie à la lecture : même code qu'au contrôle
                 raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
             raise
+        finally:
+            if session is not None:
+                session.close()
         for message, fields in measurement_warnings(measurement):
             log("warning", message, **fields)
         result = with_cadence_method(measurement.calibration, cadence_method)

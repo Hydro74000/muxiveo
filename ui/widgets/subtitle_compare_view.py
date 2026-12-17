@@ -522,8 +522,12 @@ class SubtitleCompareView(QWidget):
         reference = found.lane == "reference"
         title = self.reference_label if reference else self.target_label
         piece = found.piece
-        text = (translate_text("Texte indisponible (OCR non installé)") if found.cue.image is not None
-                else found.cue.text)
+        if found.cue.image is None:
+            text = found.cue.text
+        elif found.cue.text:
+            text = f"{found.cue.text} {translate_text('(OCR)')}"
+        else:
+            text = translate_text("Texte indisponible (OCR non installé)")
         lines = [f"{title}  {format_time_tick(piece.out_start_ms, True)} → "
                  f"{format_time_tick(piece.out_end_ms, True)}", text]
         state = self.cue_state(found.lane, found.cue.cue_id)

@@ -107,9 +107,23 @@ def _missing() -> OcrEngine:
     raise OcrUnavailable(NOT_INSTALLED)
 
 
+def installed_engine_factory() -> EngineFactory:
+    """Fabrique du moteur de l'extension OCR installée ; aucune : indisponible (« OCR non installé »)."""
+    return _missing
+
+
+def ocr_session(mode: str, *, enabled: bool = True, factory: EngineFactory | None = None) -> OcrSession | None:
+    """Session d'une opération : ``off`` → aucune (images par empreinte) ; ``auto`` → session, inactive si le réglage
+    ``[plugins] ocr_enabled`` est faux (signalé à la lecture des images)."""
+    if mode == "off":
+        return None
+    return OcrSession(factory or installed_engine_factory(), enabled=enabled)
+
+
 class OcrSession:
     """Moteur chargé une fois à la première demande, partagé par les lectures d'une session (studio, job), libéré
-    par :meth:`close`. ``enabled`` faux : OCR désactivé (réglage ou option ``off``)."""
+    par :meth:`close`. ``enabled`` faux : OCR désactivé (réglage ou option ``off``). ``use`` : verrou des appels au
+    moteur (jamais deux reconnaissances en même temps)."""
 
     def __init__(self, factory: EngineFactory | None = None, *, enabled: bool = True) -> None:
         self._factory = factory or _missing
@@ -117,6 +131,7 @@ class OcrSession:
         self._engine: OcrEngine | None = None
         self._reason = ""
         self._lock = threading.Lock()
+        self.use = threading.Lock()
 
     def engine(self) -> OcrEngine:
         """Moteur de la session ; :class:`OcrUnavailable` (motif mémorisé) s'il ne peut être chargé."""
@@ -135,7 +150,7 @@ class OcrSession:
             return self._engine
 
     def close(self) -> None:
-        with self._lock:
+        with self.use, self._lock:  # après la reconnaissance en cours
             engine, self._engine = self._engine, None
         if engine is not None:
             engine.close()
@@ -148,4 +163,5 @@ class OcrSession:
 
 
 __all__ = ["MAX_BATCH", "MAX_WIDTH", "NOT_INSTALLED", "EngineFactory", "OcrEngine", "OcrError", "OcrInputError",
-           "OcrLine", "OcrSession", "OcrUnavailable", "SimulatedOcrEngine", "check_batch"]
+           "OcrLine", "OcrSession", "OcrUnavailable", "SimulatedOcrEngine", "check_batch", "installed_engine_factory",
+           "ocr_session"]

@@ -188,6 +188,7 @@ class SyncStudioDialog(QDialog):
         rewrite_disabled: bool = False,
         listen_plan: Callable[[SyncStudioDialog], ListenPlan | None] | None = None,
         listen_memory: ListenMemory | None = None,
+        ocr_enabled: bool = True,
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
@@ -340,6 +341,10 @@ class SyncStudioDialog(QDialog):
 
         self._images = SubtitleImages()
         self._pinned_tracks: list = []
+        from core.ocr.engine import OcrSession, installed_engine_factory
+
+        # Texte des pistes image (extension OCR) : moteur chargé une fois, libéré à la fermeture.
+        self._ocr = OcrSession(installed_engine_factory(), enabled=ocr_enabled)
 
         self._temp_dir = tempfile.TemporaryDirectory(prefix="mediarecode_sync_studio_")
         self._listen_message = ""  # état affiché par l'écoute (effacé avec elle, jamais celui d'une mesure)
@@ -1665,7 +1670,8 @@ class SyncStudioDialog(QDialog):
         if not self._closing:
             self._load_segment_audio_async(self._current_segment_index, self._current_start_s, self._current_cut_ms)
 
-    def _read_role_cues(self, scanner, path, stream, count, warnings: list[str]) -> tuple[list, object]:
+    def _read_role_cues(self, scanner, path, stream, count, warnings: list[str],
+                        language: str | None = None) -> tuple[list, object]:
         """Répliques d'un rôle (fil de travail) : texte, sinon états d'écran d'une piste PGS / VobSub, lue épinglée
         (rendue à la fermeture du studio)."""
         from core.subtitles.cues import ImageTrackError
@@ -1678,6 +1684,8 @@ class SyncStudioDialog(QDialog):
             if exc.codec and exc.codec not in BITMAP_SUBTITLE_CODECS:
                 raise
         track, bitmap = scanner.bitmap_cues(path, stream, self._cue_cache, pin=True)
+        if scanner.ocr is not None:
+            track = scanner.with_ocr(track, bitmap, language or bitmap.language)
         warnings.extend(track.warnings)
         return list(track.cues), bitmap
 
@@ -1690,7 +1698,7 @@ class SyncStudioDialog(QDialog):
             return
         from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
         sub_scanner = SubtitleSyncScanner(
-            self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event,
+            self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event, ocr=self._ocr,
         )
         from core.workflows.subtitle_sync_scan import SubtitleSyncError
         new_ref_cues: list = []
@@ -1704,7 +1712,7 @@ class SyncStudioDialog(QDialog):
                 ref_warnings: list[str] = []
                 new_ref_cues, ref_bitmap = self._read_role_cues(
                     sub_scanner, self.reference_source_path, self.reference_stream_index, self._cue_counts["ref"],
-                    ref_warnings)
+                    ref_warnings, getattr(self.reference_entry, "language", None))
                 ref_messages.extend(translate_text("Répliques de la référence : {warning}",
                                                    warning=translate_text(item)) for item in ref_warnings)
             except SubtitleSyncError as exc:
@@ -1722,7 +1730,7 @@ class SyncStudioDialog(QDialog):
                 tgt_warnings: list[str] = []
                 new_tgt_cues, tgt_bitmap = self._read_role_cues(
                     sub_scanner, self.target_source_path, self.target_stream_index, self._cue_counts["tgt"],
-                    tgt_warnings)
+                    tgt_warnings, getattr(self.target_entry, "language", None))
                 tgt_messages.extend(translate_text("Répliques de la cible : {warning}",
                                                    warning=translate_text(item)) for item in tgt_warnings)
             except SubtitleSyncError as exc:
@@ -1871,7 +1879,7 @@ class SyncStudioDialog(QDialog):
                 from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
 
                 comparison = SubtitleSyncScanner(
-                    self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event,
+                    self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event, ocr=self._ocr,
                 ).compare(
                     reference_path, reference_stream, self.target_source_path, self.target_stream_index, calibration,
                     reference_calibration=self._reference_projection, reference=reference_info, target=target_info,
@@ -2056,7 +2064,8 @@ class SyncStudioDialog(QDialog):
                 for source in (self.reference_source_path or self.target_source_path, self.target_source_path):
                     analysis_title(source)
                     require_bluray_opens(self.ffprobe_bin, source, cancel_event=self._cancel_event)
-                scanner = SubtitleSyncScanner(self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event)
+                scanner = SubtitleSyncScanner(self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event,
+                                              ocr=self._ocr)
                 is_ref_sub = self.reference_entry is not None and self.reference_entry.is_subtitle
                 ref_src = self.reference_source_path or self.target_source_path
                 ref_idx = self.reference_stream_index if self.reference_stream_index is not None else 0
@@ -2357,6 +2366,7 @@ class SyncStudioDialog(QDialog):
                 self.cues.stop()
             self._release_tracks(self._pinned_tracks)
             self._pinned_tracks = []
+            self._ocr.close()
             self._shutdown = Shutdown(executors=(self._executor, self.listen.executor))
         return self._shutdown
 

@@ -19,6 +19,8 @@ _EXTRA_FIELDS = (
      "label": "Accélération TensorRT (extension mvo-rife-trt)"},
     {"section": "plugins", "key": "auto_update", "attr": "plugins_auto_update", "kind": "bool",
      "label": "Mise à jour automatique des extensions"},
+    {"section": "plugins", "key": "ocr_enabled", "attr": "ocr_enabled", "kind": "bool",
+     "label": "OCR des sous-titres image (extension mvo-ocr)"},
 )
 
 

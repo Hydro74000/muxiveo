@@ -34,6 +34,8 @@ def add_subtitle_parsers(sub: Any) -> None:
     cues.add_argument("--images", metavar="DOSSIER", default=None,
                       help="PGS / VobSub : écrire l'image de chaque état d'écran en PNG (RGBA) dans ce dossier.")
     cues.add_argument("--force", action="store_true", help="Avec --images : remplacer des PNG déjà présents.")
+    cues.add_argument("--ocr", action="store_true",
+                      help="PGS / VobSub : texte reconnu par l'extension OCR (sinon texte null).")
     _add_runtime_options(cues)
     cues.set_defaults(func=cmd_subtitle_cues)
 
@@ -62,6 +64,8 @@ def add_subtitle_parsers(sub: Any) -> None:
                          help="Méthode audio posée sur une cadence mesurée ; défaut : réglage [sync].")
     compare.add_argument("--reference-language", help="Langue de la référence (défaut : celle de la piste).")
     compare.add_argument("--target-language", help="Langue de la cible (défaut : celle de la piste).")
+    compare.add_argument("--no-ocr", action="store_true",
+                         help="Sous-titres image appariés par empreinte, sans le texte de l'extension OCR.")
     _add_runtime_options(compare)
     compare.set_defaults(func=cmd_sync_subtitle_compare)
 
@@ -78,6 +82,8 @@ def build_cues_request(args: argparse.Namespace) -> dict[str, Any]:
     request: dict[str, Any] = {"input": args.input}
     if args.stream is not None:
         request["stream"] = str(args.stream)
+    if getattr(args, "ocr", False):
+        request["ocr"] = "auto"
     return request
 
 
@@ -93,11 +99,14 @@ def build_compare_request(args: argparse.Namespace) -> dict[str, Any]:
     for key in ("calibration", "reference_calibration"):
         if getattr(args, key, None) is not None:
             request[key] = {"file": getattr(args, key)}
+    if getattr(args, "no_ocr", False):
+        request["ocr"] = "off"
     return request
 
 
 def build_export_request(args: argparse.Namespace) -> dict[str, Any]:
     request = build_cues_request(args)
+    request.pop("ocr", None)  # images seules
     request.update({"output_dir": args.images, "force": bool(args.force)})
     return request
 

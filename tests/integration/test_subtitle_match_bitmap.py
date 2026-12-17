@@ -405,3 +405,106 @@ def test_ocr_text_of_a_pgs_track_is_matched_against_an_srt(tmp_path) -> None:
         fallback = SubtitleSyncScanner(ocr=missing).measure(reference, None, target, None)
     assert fallback.method == "layout"
     assert any("OCR inactif (OCR non installé)" in warning for warning in fallback.warnings)
+
+
+def _call_with_events(operation: str, request: dict, *, ports: dict | None = None, ocr_enabled: bool = True):
+    from types import SimpleNamespace
+
+    from core.service import ExecutionContext, ListSink
+    from core.service.catalog import CATALOG
+    from core.service.operations import call
+
+    sink = ListSink()
+    config = SimpleNamespace(tool_ffprobe="ffprobe", tool_ffmpeg="ffmpeg", tool_mediainfo="mediainfo",
+                             sync_cadence_auto_apply=True, sync_cadence_audio_method="auto", ocr_enabled=ocr_enabled)
+    return call(CATALOG, operation, request, ExecutionContext.create(config, sink, ports=ports or {})), sink
+
+
+def test_ocr_option_of_the_public_operations(tmp_path) -> None:
+    """``ocr`` des opérations : moteur du port ``ocr_engine`` → méthode ``ocr`` et textes reconnus ; ``off``, aucune
+    extension ou réglage désactivé → empreintes / mise en page, motif signalé."""
+    from core.subtitles import ocr as ocr_mod
+
+    ocr_mod.clear_cache()
+    film = _film(50, seed=19)
+    target = _mkv(tmp_path / "tgt.mkv", film)
+    reference = _srt(tmp_path / "ref.srt", film, shift_s=-0.4)
+    engine = _perfect_engine(target, film)
+    request = {"ref": str(reference), "target": str(target)}
+    read, _sink = _call_with_events("sync.subtitle_compare", request, ports={"ocr_engine": lambda: engine})
+    assert read.method == "ocr" and [s["shift_ms"] for s in read.calibration["segments"]] == [-400.0]
+    assert engine.closed  # moteur libéré en fin d'opération
+    off, _sink = _call_with_events("sync.subtitle_compare", {**request, "ocr": "off"},
+                                   ports={"ocr_engine": lambda: engine})
+    assert off.method == "layout"
+    absent, sink = _call_with_events("sync.subtitle_compare", request)
+    assert absent.method == "layout"
+    assert any("OCR inactif (OCR non installé)" in str(event) for event in sink.events), sink.events
+    disabled, sink = _call_with_events("sync.subtitle_compare", request, ocr_enabled=False,
+                                       ports={"ocr_engine": lambda: engine})
+    assert disabled.method == "layout" and any("OCR désactivé" in str(event) for event in sink.events)
+    cues, _sink = _call_with_events("subtitle.cues", {"input": str(target), "stream": "0:1", "ocr": "auto"},
+                                    ports={"ocr_engine": lambda: _perfect_engine(target, film)})
+    assert [cue.text for cue in cues.cues] == ["\n".join(lines) for _start, _stop, lines in film]
+    plain, _sink = _call_with_events("subtitle.cues", {"input": str(target), "stream": "0:1"})
+    assert all(cue.text is None for cue in plain.cues)  # défaut : off
+    scanned, _sink = _call_with_events("sync.scan", {**request, "type": "subtitle"},
+                                       ports={"ocr_engine": lambda: _perfect_engine(target, film),
+                                              "video_fps": lambda _path: None})
+    assert scanned.subtitle_match is not None and scanned.subtitle_match.method == "ocr"
+
+
+def test_cli_ocr_flags_reach_the_requests() -> None:
+    from cli.parser import build_parser
+    from cli.subtitles import build_compare_request, build_cues_request, build_export_request
+
+    parser = build_parser()
+    assert build_cues_request(parser.parse_args(["subtitle-cues", "-i", "a.sup", "--ocr"]))["ocr"] == "auto"
+    assert "ocr" not in build_cues_request(parser.parse_args(["subtitle-cues", "-i", "a.sup"]))
+    assert "ocr" not in build_export_request(parser.parse_args(["subtitle-cues", "-i", "a.sup", "--ocr", "--images",
+                                                                "out"]))
+    compare = parser.parse_args(["sync-subtitle-compare", "--ref", "a.srt", "--target", "b.sup", "--no-ocr"])
+    assert build_compare_request(compare)["ocr"] == "off"
+    assert parser.parse_args(["sync-scan", "--ref", "a.mkv", "--target", "b.sup", "--no-ocr"]).no_ocr
+
+
+def test_studio_shows_the_ocr_text_of_a_pgs_target_and_releases_the_engine(tmp_path, qt_app, monkeypatch) -> None:
+    import time
+
+    from core.i18n import translate_text
+    from core.ocr import engine as engine_mod
+    from core.subtitles import ocr as ocr_mod
+    from core.workflows.remux_models import TrackEntry
+    from core.workflows.sync_calibration import SyncCalibration
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+
+    ocr_mod.clear_cache()
+    film = _film(40, seed=20)
+    target = _mkv(tmp_path / "tgt.mkv", film)
+    reference = _srt(tmp_path / "ref.srt", film)
+    engine = _perfect_engine(target, film)
+    monkeypatch.setattr(engine_mod, "installed_engine_factory", lambda: (lambda: engine))
+    pgs = TrackEntry(1, "subtitle", "PGS", "", "fra", "", file_id="tgt", orig_codec="hdmv_pgs_subtitle")
+    srt = TrackEntry(0, "subtitle", "SRT", "", "fra", "", file_id="ref", orig_codec="subrip")
+    dialog = SyncStudioDialog(pgs, target, 1, srt, reference, 0, calibration=SyncCalibration.linear(0))
+
+    def wait(predicate) -> None:
+        end = time.monotonic() + 30
+        while not predicate() and time.monotonic() < end:
+            qt_app.processEvents()
+            time.sleep(0.005)
+        assert predicate()
+
+    try:
+        wait(lambda: dialog._paired and dialog.cues.pairs_panel.rematch_btn.isEnabled() and bool(dialog.cues.pairs))
+        cues = dialog.cues.view.cues("target")
+        assert [cue.text for cue in cues] == ["\n".join(lines) for _start, _stop, lines in film]
+        assert all(cue.image for cue in cues) and len(dialog.cues.pairs) >= 0.95 * len(film)
+        dialog.cues.pairs_panel.select_pair(dialog.cues.pairs[0])
+        dialog.cues._show_row(dialog.cues.pairs_panel.current_row())
+        shown = dialog.cues.text_panel.labels["target"][1].text()
+        assert translate_text("(OCR)") in shown and film[0][2][0].split()[0] in shown
+    finally:
+        dialog.close()
+        wait(lambda: dialog._shutdown.done.is_set())
+    assert engine.closed

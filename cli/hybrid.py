@@ -47,6 +47,8 @@ def cmd_sync_scan(args, config, logger):
         "cadence_auto": getattr(args, "cadence_auto", None),
         "cadence_method": getattr(args, "cadence_method", None) or None,
     }
+    if getattr(args, "no_ocr", False):
+        payload["ocr"] = "off"
     # Sélecteur absent ≠ explicite : omis, le service choisit selon le type.
     for key in ("stream_ref", "stream_target"):
         if getattr(args, key, None) is not None:

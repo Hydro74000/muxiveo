@@ -160,8 +160,8 @@ def summarize(rows: Sequence[PairRow], frame_ms: float, *, elsewhere: int = 0) -
 
 
 def cue_text(cues: Sequence[SubtitleCue], separator: str = " / ") -> str:
-    """Texte visible d'une réplique ou d'un groupe (réplique image : « Image »)."""
-    return separator.join(translate_text("Image") if cue.image is not None
+    """Texte visible d'une réplique ou d'un groupe (réplique image sans texte reconnu : « Image »)."""
+    return separator.join(translate_text("Image") if cue.image is not None and not cue.text
                           else separator.join(cue.lines) if cue.lines else cue.text.replace("\n", separator)
                           for cue in cues)
 
@@ -568,7 +568,9 @@ class SubtitleTextPanel(QWidget):
                 if framed is not None:
                     picture.setPixmap(QPixmap.fromImage(framed))
                     picture.show()
-                shown = escape(translate_text("Texte indisponible (OCR non installé)"))
+                read = "\n".join(cue.text for cue in cues if cue.text)
+                shown = (escape(read).replace("\n", "<br>") + " <i>" + escape(translate_text("(OCR)")) + "</i>"
+                         if read else escape(translate_text("Texte indisponible (OCR non installé)")))
             moment = (f"{format_time_tick(span[0], True)} → {format_time_tick(span[1], True)}" if span is not None
                       else translate_text("non jouée"))
             title.setText(f"{name}  {moment}")

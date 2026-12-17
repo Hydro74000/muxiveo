@@ -555,12 +555,12 @@ class SubtitleSyncScanner:
             track = bitmap_cue_track(Path(path), bitmap, payload)
             if self.ocr is not None:
                 language = (languages[number] if languages is not None and number < len(languages) else None)
-                track = self._with_ocr(track, bitmap, language or bitmap.language)
+                track = self.with_ocr(track, bitmap, language or bitmap.language)
             tracks.append(track)
             signatures.update(bitmap_signatures(bitmap, cancel_event=event))
         return tracks, signatures
 
-    def _with_ocr(self, track: SubtitleCueTrack, bitmap: BitmapTrack, language: str) -> SubtitleCueTrack:
+    def with_ocr(self, track: SubtitleCueTrack, bitmap: BitmapTrack, language: str) -> SubtitleCueTrack:
         """Répliques image complétées du texte reconnu ; moteur absent, langue sans modèle ou échec : images seules et
         avertissement (appariement par empreinte)."""
         from core.ocr.engine import OcrError, OcrUnavailable
@@ -568,7 +568,8 @@ class SubtitleSyncScanner:
 
         assert self.ocr is not None
         try:
-            texts = recognize_states(bitmap, self.ocr.engine(), language, cancel=self._cancelled)
+            with self.ocr.use:  # un seul appel au moteur à la fois (studio : lecture et appariement concurrents)
+                texts = recognize_states(bitmap, self.ocr.engine(), language, cancel=self._cancelled)
         except OcrUnavailable as exc:
             return replace(track, warnings=(*track.warnings, f"OCR inactif ({exc.reason}) : appariement par image."))
         except OcrError as exc:

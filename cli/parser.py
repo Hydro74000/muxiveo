@@ -375,6 +375,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--stream-target", default=None)
     scan.add_argument("--type", choices=("auto", "audio", "subtitle"), default="auto", help="Type d'analyse : auto (détection par extension/flux), audio ou subtitle.")
     scan.add_argument("--output-json")
+    scan.add_argument("--no-ocr", action="store_true",
+                      help="Sous-titres image appariés par empreinte, sans le texte de l'extension OCR.")
     scan.set_defaults(func=cmd_sync_scan)
     subs = sub.add_parser("shift-subs", help="Recaler des sous-titres texte ou image.")
     _add_base_options(subs)

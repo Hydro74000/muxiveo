@@ -9,6 +9,8 @@ répliques désignées par leur rang dans la piste (``id``), commun aux deux op�
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -26,6 +28,20 @@ _ERRORS = (ErrorCode.INVALID_REQUEST, ErrorCode.VALIDATION, ErrorCode.TOOL_MISSI
            ErrorCode.CANCELLED)
 
 
+@contextmanager
+def _session(mode: str, ctx: ExecutionContext) -> Iterator[Any]:
+    """Session OCR d'une opération (``off`` : aucune), fermée à la sortie ; moteur du port ``ocr_engine``."""
+    from core.ocr.engine import installed_engine_factory, ocr_session
+
+    session = ocr_session(mode, enabled=bool(getattr(ctx.config, "ocr_enabled", True)),
+                          factory=ctx.port("ocr_engine", installed_engine_factory()))
+    try:
+        yield session
+    finally:
+        if session is not None:
+            session.close()
+
+
 # ── subtitle.cues ───────────────────────────────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class SubtitleCuesRequest(Model):
@@ -35,6 +51,9 @@ class SubtitleCuesRequest(Model):
     stream: str | None = field(
         default=None, description="Flux (spécificateur FFmpeg, « 0:s:1 », « 0:5 ») ; omis : premier sous-titre texte, "
                                   "sinon premier PGS / VobSub.")
+    ocr: Literal["auto", "off"] = field(
+        default="off", description="Piste image : texte reconnu par l'extension OCR (auto ; inactif sans elle, "
+                                   "signalé), sinon texte null (off).")
 
 
 @dataclass(frozen=True)
@@ -44,8 +63,8 @@ class SubtitleCueItem(Model):
     id: int = field(description="Rang de la réplique dans la piste (identifiant des couples).", minimum=0)
     start_ms: float = field(description="Début (ms).")
     end_ms: float = field(description="Fin (ms ; état d'écran resté ouvert : fin d'observation finie).")
-    text: str | None = field(description="Lignes visibles séparées par « \\n » (balises retirées) ; null : image sans "
-                                         "texte reconnu (PGS, VobSub).")
+    text: str | None = field(description="Lignes visibles séparées par « \\n » (balises retirées) ; image : texte "
+                                         "reconnu par OCR, null sans OCR ou non reconnu.")
     lines: tuple[str, ...] = field(description="Lignes visibles (image : aucune).")
     position: Literal["bottom", "top", "free"] = field(description="Position à l'écran.")
     italic: bool = field(description="Toutes les lignes visibles en italique (image : faux).")
@@ -124,7 +143,7 @@ def _image_item(cue: Any, index: int, signatures: Any, plane: tuple[int, int] | 
     if signature is not None and plane is not None:
         box = (round(signature.box[0] * plane[0]), round(signature.box[1] * plane[1]), *signature.pixels)
     return SubtitleCueItem(id=_rank(cue.cue_id, index), start_ms=round(float(cue.start_ms), 3),
-                           end_ms=round(float(cue.end_ms), 3), text=None, lines=(),
+                           end_ms=round(float(cue.end_ms), 3), text=cue.text or None, lines=tuple(cue.lines),
                            position=cue.position if cue.position in ("bottom", "top", "free") else "bottom",
                            italic=False, forced=bool(cue.forced), image_id=cue.image or None,
                            line_count=len(signature.lines) if signature is not None else None, box=box)
@@ -156,8 +175,9 @@ def subtitle_cues(request: SubtitleCuesRequest, ctx: ExecutionContext) -> Subtit
         except ImageTrackError as exc:
             if exc.codec and exc.codec not in BITMAP_SUBTITLE_CODECS:
                 raise
-        scanner = SubtitleSyncScanner(ctx.tool("ffmpeg"), ffprobe, cancel_event=ctx.cancel.event)
-        tracks, signatures = scanner.bitmap_tracks([(request.input, stream)], cache)
+        with _session(request.ocr, ctx) as session:
+            scanner = SubtitleSyncScanner(ctx.tool("ffmpeg"), ffprobe, cancel_event=ctx.cancel.event, ocr=session)
+            tracks, signatures = scanner.bitmap_tracks([(request.input, stream)], cache)
         return tracks[0]
 
     try:
@@ -219,6 +239,9 @@ class SubtitleCompareRequest(Model):
     reference_language: str | None = field(default=None,
                                            description="Langue de la référence (défaut : celle de la piste).")
     target_language: str | None = field(default=None, description="Langue de la cible (défaut : celle de la piste).")
+    ocr: Literal["auto", "off"] = field(
+        default="auto", description="Pistes image : texte reconnu par l'extension OCR (auto ; inactif sans elle ou si "
+                                    "[plugins] ocr_enabled est faux, signalé), sinon empreintes (off).")
 
 
 @dataclass(frozen=True)
@@ -241,10 +264,10 @@ class SubtitleCompareResult(Model):
         description="free : mesure libre ; calibrated : couples sous les calibrations données.")
     stream_ref: str = field(description="Sous-titre de référence lu.")
     stream_target: str = field(description="Sous-titre cible lu.")
-    method: Literal["text", "layout", "image", "correlation"] = field(
-        description="text : texte des répliques ; layout : indices neutres (langues différentes, image ↔ texte) ; "
-                    "image : empreintes (image ↔ image) ; correlation : corrélation de l'activité (repli de la mesure "
-                    "libre, sans couple).")
+    method: Literal["text", "ocr", "layout", "image", "correlation"] = field(
+        description="text : texte des répliques ; ocr : texte reconnu d'une piste image ; layout : indices neutres "
+                    "(langues différentes, image ↔ texte) ; image : empreintes (image ↔ image) ; correlation : "
+                    "corrélation de l'activité (repli de la mesure libre, sans couple).")
     calibration: dict[str, Any] = field(
         description="Calibration mesurée (free) ou donnée (calibrated), contrat `sync-calibration`.")
     pairs: tuple[CuePairItem, ...] = field(description="Couples, dans l'ordre de la référence.")
@@ -343,11 +366,7 @@ def _compare_streams(request: SubtitleCompareRequest, ctx: ExecutionContext, cac
                    "calibrations données (Synchro Studio).",
            long_running=True, progress=True, errors=_ERRORS)
 def sync_subtitle_compare(request: SubtitleCompareRequest, ctx: ExecutionContext) -> SubtitleCompareResult:
-    from core.subtitles.cues import SubtitleSyncError
-    from core.subtitles.match import median_delta_ms
-    from core.workflows.subtitle_sync_scan import (
-        SubtitleSyncScanner, SubtitleTrackInfo, measurement_warnings, with_cadence_method,
-    )
+    from core.workflows.subtitle_sync_scan import SubtitleSyncScanner, SubtitleTrackInfo
 
     if request.reference_calibration is not None and request.calibration is None:
         raise ApiError(ErrorCode.INVALID_REQUEST, "reference_calibration : seulement avec calibration.")
@@ -359,10 +378,23 @@ def sync_subtitle_compare(request: SubtitleCompareRequest, ctx: ExecutionContext
         raise ApiError(ErrorCode.INVALID_REQUEST, "cadence : mesure libre seulement (la calibration porte la sienne).")
     cache = PreparationCache()
     log = ctx.events.log
-    scanner = SubtitleSyncScanner(ctx.tool("ffmpeg"), ctx.tool("ffprobe"), cancel_event=ctx.cancel.event)
     reference = SubtitleTrackInfo(language=request.reference_language)
     target = SubtitleTrackInfo(language=request.target_language)
     ctx.events.progress(pct=0.0, stage="lecture")
+    with _session(request.ocr, ctx) as session:
+        scanner = SubtitleSyncScanner(ctx.tool("ffmpeg"), ctx.tool("ffprobe"), cancel_event=ctx.cancel.event,
+                                      ocr=session)
+        return _compare(request, ctx, cache, scanner, calibration, reference_calibration, reference, target, log)
+
+
+def _compare(request: SubtitleCompareRequest, ctx: ExecutionContext, cache: PreparationCache, scanner: Any,
+             calibration: Any, reference_calibration: Any, reference: Any, target: Any, log: Any
+             ) -> SubtitleCompareResult:
+    """Comparaison avec un scanner prêt (session OCR comprise) : mesure libre ou couples sous calibration."""
+    from core.subtitles.cues import SubtitleSyncError
+    from core.subtitles.match import median_delta_ms
+    from core.workflows.subtitle_sync_scan import measurement_warnings, with_cadence_method
+
     try:
         stream_ref, stream_target = _cancellable_analysis(ctx, lambda: _compare_streams(request, ctx, cache))
         if calibration is not None:

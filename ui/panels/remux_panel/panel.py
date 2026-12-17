@@ -2776,6 +2776,7 @@ class RemuxPanel(QWidget):
             listen_plan=((lambda dialog: listen_plan(self, action(dialog), entry, reference_entry))
                          if action is not None else None),
             listen_memory=self._listen_memory,
+            ocr_enabled=bool(getattr(self._config, "ocr_enabled", True)),
         )
 
     def _log_sync_reviewed(self, ranges_ms) -> None:

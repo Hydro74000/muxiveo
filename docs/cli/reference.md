@@ -1085,7 +1085,7 @@ muxiveo --cli sync-scan [-h] [--sync-mode {physical,container}] [--sync-subtitle
                         [--output-template OUTPUT_TEMPLATE] [--output-all] [--log-format {text,jsonl,events}]
                         [--verbose] --ref REF --target TARGET [--stream-ref STREAM_REF]
                         [--stream-target STREAM_TARGET] [--type {auto,audio,subtitle}]
-                        [--output-json OUTPUT_JSON]
+                        [--output-json OUTPUT_JSON] [--no-ocr]
 ```
 
 | Option | Effet |
@@ -1125,6 +1125,7 @@ muxiveo --cli sync-scan [-h] [--sync-mode {physical,container}] [--sync-subtitle
 | `--stream-target` | Flux à caler (spécificateur FFmpeg) ; omis : 0:a:0 (type audio) ; type auto : comme --stream-ref ; type subtitle : premier sous-titre texte, sinon premier PGS / VobSub. |
 | `--type` | Type d'analyse : auto (détection par extension/flux), audio ou subtitle. (défaut : `auto`) — `auto`, `audio`, `subtitle` |
 | `--output-json` | Calibration écrite dans ce fichier JSON. |
+| `--no-ocr` | Sous-titres image appariés par empreinte, sans le texte de l'extension OCR. |
 
 **Exemples**
 
@@ -1322,8 +1323,9 @@ muxiveo --cli sync-waveform -i film.mkv --stream 0:a:0 --start 1:00:00 --duratio
 Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null), images en PNG avec --images ; JSON.
 
 ```text
-muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--images DOSSIER] [--force] [--ffmpeg FFMPEG]
-                            [--ffprobe FFPROBE] [--log-format {text,jsonl,events}] [--verbose]
+muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--images DOSSIER] [--force] [--ocr]
+                            [--ffmpeg FFMPEG] [--ffprobe FFPROBE] [--log-format {text,jsonl,events}]
+                            [--verbose]
 ```
 
 | Option | Effet |
@@ -1332,6 +1334,7 @@ muxiveo --cli subtitle-cues [-h] -i FICHIER [--stream STREAM] [--images DOSSIER]
 | `--stream` | Flux : spécificateur FFmpeg (« 0:s:1 ») ; omis : premier sous-titre texte, sinon premier PGS / VobSub (avec --images : premier PGS / VobSub). |
 | `--images` | PGS / VobSub : écrire l'image de chaque état d'écran en PNG (RGBA) dans ce dossier. |
 | `--force` | Avec --images : remplacer des PNG déjà présents. |
+| `--ocr` | PGS / VobSub : texte reconnu par l'extension OCR (sinon texte null). |
 | `--ffmpeg` | Chemin ffmpeg override. |
 | `--ffprobe` | Chemin ffprobe override. |
 | `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |
@@ -1357,8 +1360,8 @@ muxiveo --cli sync-subtitle-compare [-h] --ref REF --target TARGET [--stream-ref
                                     [--cadence {video,candidate,off,explicit}] [--cadence-fps REF CIBLE]
                                     [--cadence-method {auto,atempo,asetrate}]
                                     [--reference-language REFERENCE_LANGUAGE]
-                                    [--target-language TARGET_LANGUAGE] [--ffmpeg FFMPEG] [--ffprobe FFPROBE]
-                                    [--log-format {text,jsonl,events}] [--verbose]
+                                    [--target-language TARGET_LANGUAGE] [--no-ocr] [--ffmpeg FFMPEG]
+                                    [--ffprobe FFPROBE] [--log-format {text,jsonl,events}] [--verbose]
 ```
 
 | Option | Effet |
@@ -1375,6 +1378,7 @@ muxiveo --cli sync-subtitle-compare [-h] --ref REF --target TARGET [--stream-ref
 | `--cadence-method` | Méthode audio posée sur une cadence mesurée ; défaut : réglage [sync]. — `auto`, `atempo`, `asetrate` |
 | `--reference-language` | Langue de la référence (défaut : celle de la piste). |
 | `--target-language` | Langue de la cible (défaut : celle de la piste). |
+| `--no-ocr` | Sous-titres image appariés par empreinte, sans le texte de l'extension OCR. |
 | `--ffmpeg` | Chemin ffmpeg override. |
 | `--ffprobe` | Chemin ffprobe override. |
 | `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |

@@ -2628,6 +2628,7 @@ class HybridStudio(QWidget):
             rewrite_disabled=config.sync_mode != "physical" and not self.config.sync_rewrite_enabled,
             listen_plan=listen_plan,
             listen_memory=self._listen_memory,
+            ocr_enabled=bool(getattr(self.config, "ocr_enabled", True)),
         )
         editor.studio_result.connect(
             lambda result: self._apply_studio_result(row, source_index, track, config, result, offset))
