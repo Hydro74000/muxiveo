@@ -31,6 +31,7 @@ class SubtitleImages:
         self._cache: OrderedDict[tuple[str, str, int], QImage | None] = OrderedDict()
         self._cache_limit = cache_bytes
         self._cached = 0
+        self._positions: dict[str, tuple[int, int]] = {}
 
     def add_track(self, track: Any) -> None:
         """États d'une piste lue (``BitmapTrack``) : un par clé d'image."""
@@ -105,6 +106,25 @@ class SubtitleImages:
                                      Qt.TransformationMode.SmoothTransformation)
 
         return self._remember(cache_key, self._render(key, build))
+
+    def overlay(self, key: str | None) -> tuple[QImage, int, int, tuple[int, int]] | None:
+        """Image de l'état à sa résolution, sa position (x, y) et son plan, pour l'incruster sur la vidéo ; ``None`` :
+        inconnue, vide ou refusée par le budget."""
+        if not self.knows(key):
+            return None
+        assert key is not None
+        cache_key = (key, "overlay", 0)
+        hit, cached = self._lookup(cache_key)
+        if not hit:
+            def build(image: Any) -> QImage | None:
+                self._positions[key] = (int(image.x), int(image.y))
+                return self._qimage(image.rgba)
+
+            cached = self._remember(cache_key, self._render(key, build))
+        if cached is None:
+            return None
+        x, y = self._positions.get(key, (0, 0))
+        return cached, x, y, tuple(self._states[key][1].plane)
 
     def framed(self, key: str | None, width: int) -> QImage | None:
         """Plan réduit à ``width`` pixels de large (et au plus autant de haut, :data:`MAX_IMAGE_PX` au plus), fond

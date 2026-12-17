@@ -81,3 +81,63 @@ def test_excerpt_before_a_delayed_video_starts_black_then_shows_its_first_pictur
                                       check=True, capture_output=True, text=True, timeout=60).stdout)["packets"]
     assert abs(float(first[0]["pts_time"]) - 1.5) < 1e-3  # rien avant le départ de la vidéo dans la sortie
     assert abs(_luma(output, 1.8, absolute=True) - _luma(source, 0.3)) <= 1.5 and _luma(source, 0.3) > 40
+
+
+def test_listen_band_renders_a_video_excerpt_with_its_audio_for_image_subtitles(tmp_path, qt_app, monkeypatch) -> None:
+    """Bandeau d'écoute, sous-titres image : extraits audio puis vidéo réellement rendus (lecteur simulé), extrait
+    vidéo = image réduite + audio de l'écoute, durée demandée."""
+    import time
+
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QWidget
+
+    from core.subtitles.cues import SubtitleCue
+    from ui.panels.remux_panel.widgets import sync_listen as listen_module
+
+    class Player(QObject):
+        position_changed = Signal(float)
+        finished = Signal()
+        failed = Signal(str)
+        approximate = False
+
+        def __init__(self, parent, _ffmpeg) -> None:
+            super().__init__(parent)
+            self.played: list[tuple[Path, object]] = []
+
+        def play(self, path: Path, video_sink=None) -> None:
+            self.played.append((path, video_sink))
+
+        def stop(self) -> None:
+            pass
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(listen_module, "ExcerptPlayer", Player)
+    source = _source(tmp_path / "film.mkv")
+    plan = _plan(source)
+    audio = next(track for track in plan.config.sources[0].tracks if track.track_type == "audio")
+    host = QWidget()
+    band = listen_module.SyncListen(host, ffmpeg="ffmpeg", ffprobe="ffprobe", work_dir=tmp_path, plan=lambda: plan,
+                                    start_ms=lambda: 2000.0)
+    try:
+        band.refresh()
+        band.set_cues([], [SubtitleCue(2500, 3500, "", cue_id=("t", 0), image="k")])
+        band.duration_combo.setCurrentIndex(0)  # 15 s
+        band.start()
+        end = time.monotonic() + 120
+        while not band.player.played and time.monotonic() < end:
+            qt_app.processEvents()
+            time.sleep(0.01)
+        path, sink = band.player.played[-1]
+        assert path.suffix == ".mkv" and sink is not None and band.track_combo.currentData()[1] == audio.entry_id
+        probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                           "format=duration:stream=codec_type,codec_name", "-of", "json", str(path)],
+                                          check=True, capture_output=True, text=True, timeout=60).stdout)
+        assert [item["codec_type"] for item in probe["streams"]] == ["video", "audio"]
+        assert probe["streams"][0]["codec_name"] == "h264" and abs(float(probe["format"]["duration"]) - 15) < 0.3
+        assert abs(_luma(path, 0.5) - _luma(source, 2.5)) <= 1.5  # sortie à 2,5 s : image de 2,5 s de la vidéo
+    finally:
+        band.close_session()
+        band.executor.shutdown(wait=True)
+        host.deleteLater()

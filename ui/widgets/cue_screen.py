@@ -1,24 +1,31 @@
-"""Écran des répliques pendant une écoute : référence au-dessus de la cible, comme la sortie les affichera."""
+"""Écran des répliques pendant une écoute : référence au-dessus de la cible, comme la sortie les affichera. Sous-titres
+image : image de la vidéo de sortie (≤ 200 px de haut) avec les images des sous-titres incrustées à leur place."""
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
-from PySide6.QtCore import QRect, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtCore import QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from core.i18n import translate_text
 from core.subtitles.cues import SubtitleCue
+from core.workflows.listen_video import fitted, overlay_rect
 from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
 from ui.widgets.subtitle_pairs_view import cue_text
 
-#: Hauteur (px, avant mise à l'échelle) : une ligne par piste.
+#: Hauteur (px, avant mise à l'échelle) : une ligne par piste ; écran vidéo des sous-titres image.
 HEIGHT_PX = 52
+VIDEO_HEIGHT_PX = 200
+#: Côtés affichés en mode vidéo.
+SIDES = ("both", "target", "reference")
 
 
 class CueScreen(QWidget):
     """Deux lignes : répliques de la référence et de la cible affichées à un instant de la sortie. Italiques rendues ;
-    réplique placée en haut de l'image : « ▲ »."""
+    réplique placée en haut de l'image : « ▲ ». Mode vidéo (:meth:`set_video_mode`) : image courante de l'extrait
+    (noire sans vidéo ou avant son départ), images des sous-titres incrustées, texte d'une piste texte en légende."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -26,9 +33,38 @@ class CueScreen(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._cues: tuple[tuple[SubtitleCue, ...], tuple[SubtitleCue, ...]] = ((), ())
         self.has_reference = True
+        #: Images des sous-titres (``ui.widgets.subtitle_images.SubtitleImages``).
+        self.images: Any = None
+        self.video_mode = False
+        self.side = "both"
+        self._frame: QImage | None = None
+        self._display: tuple[int, int] | None = None
+        self._message = ""
 
     def sizeHint(self) -> QSize:
-        return QSize(_scale(400), _scale(HEIGHT_PX))
+        return QSize(_scale(400), self.height())
+
+    def set_video_mode(self, enabled: bool) -> None:
+        """Écran vidéo (sous-titres image) ou lignes de texte ; image courante effacée."""
+        self.video_mode = enabled
+        self._frame = None
+        self.setFixedHeight(_scale(VIDEO_HEIGHT_PX if enabled else HEIGHT_PX))
+        self.update()
+
+    def set_video(self, display: tuple[int, int] | None, message: str = "") -> None:
+        """Taille affichée de la vidéo de l'extrait (``None`` : aucune, image noire au format du plan) et message
+        (vidéo indisponible…)."""
+        self._display, self._message, self._frame = display, message, None
+        self.update()
+
+    def set_frame(self, image: QImage | None) -> None:
+        """Image courante de l'extrait (``None`` ou vide : noire)."""
+        self._frame = image if image is not None and not image.isNull() else None
+        self.update()
+
+    def set_side(self, side: str) -> None:
+        self.side = side if side in SIDES else "both"
+        self.update()
 
     def show_cues(self, reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue]) -> None:
         cues = (tuple(reference), tuple(target))
@@ -41,8 +77,68 @@ class CueScreen(QWidget):
         """Textes affichés (référence, cible)."""
         return cue_text(self._cues[0]), cue_text(self._cues[1])
 
+    def shown_sides(self) -> list[tuple[SubtitleCue, ...]]:
+        """Répliques montrées en mode vidéo (côté choisi ; sans référence : la cible)."""
+        reference, target = self._cues
+        if not self.has_reference or self.side == "target":
+            return [target]
+        return [reference] if self.side == "reference" else [reference, target]
+
+    def picture_rect(self) -> QRectF:
+        """Image affichée (vidéo ajustée sans déformation, sinon plan des sous-titres)."""
+        frame = self._display or self._plane() or (16, 9)
+        x, y, width, height = fitted(frame, (self.width(), self.height()))
+        return QRectF(x, y, width, height)
+
+    def _plane(self) -> tuple[int, int] | None:
+        for cues in self._cues:
+            for cue in cues:
+                found = self.images.overlay(cue.image) if self.images is not None and cue.image else None
+                if found is not None:
+                    return found[3]
+        return None
+
     def paintEvent(self, _event: object) -> None:
         painter = QPainter(self)
+        if self.video_mode:
+            self._paint_video(painter)
+        else:
+            self._paint_text(painter)
+        painter.end()
+
+    def _paint_video(self, painter: QPainter) -> None:
+        painter.fillRect(self.rect(), QColor(_C.VIDEO_BG))
+        picture = self.picture_rect()
+        if self._frame is not None:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawImage(picture, self._frame)
+        captions = []
+        for cues in self.shown_sides():
+            for cue in cues:
+                found = self.images.overlay(cue.image) if self.images is not None and cue.image else None
+                if found is not None:
+                    image, x, y, plane = found
+                    left, top, width, height = overlay_rect((x, y, image.width(), image.height()), plane,
+                                                            (picture.x(), picture.y(), picture.width(), picture.height()))
+                    painter.drawImage(QRectF(left, top, width, height), image)
+                elif cue.image is None:
+                    captions.append(cue)
+        font = QFont(self.font())
+        if captions:  # piste texte face à une piste image : légende au bas de l'image
+            font.setPixelSize(_font_px(13))
+            painter.setFont(font)
+            painter.setPen(QColor(_C.VIDEO_TEXT))
+            room = picture.toRect().adjusted(_scale(8), 0, -_scale(8), -_scale(6))
+            painter.drawText(room, int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom
+                                       | Qt.TextFlag.TextWordWrap), "\n".join(cue_text([cue], "\n") for cue in captions))
+        if self._message:
+            font.setPixelSize(_font_px(10))
+            painter.setFont(font)
+            painter.setPen(QColor(_C.WARN))
+            painter.drawText(self.rect().adjusted(_scale(6), _scale(4), -_scale(6), 0),
+                             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop), self._message)
+
+    def _paint_text(self, painter: QPainter) -> None:
         painter.fillRect(self.rect(), QColor(_C.BG_DEEP))
         rows = [(translate_text("Cible"), self._cues[1], _C.ACCENT)]
         if self.has_reference:
@@ -66,4 +162,3 @@ class CueScreen(QWidget):
             text = ("▲ " if all(cue.position == "top" for cue in cues) else "") + cue_text(cues)
             painter.drawText(room, Qt.AlignmentFlag.AlignCenter,
                              painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, room.width()))
-        painter.end()

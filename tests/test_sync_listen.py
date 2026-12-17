@@ -238,10 +238,12 @@ class _Player(QObject):
     def __init__(self, parent, _ffmpeg) -> None:
         super().__init__(parent)
         self.played: list[Path] = []
+        self.sinks: list[object] = []
         self.playing = self.released = False
 
-    def play(self, path: Path) -> None:
+    def play(self, path: Path, video_sink=None) -> None:
         self.played.append(path)
+        self.sinks.append(video_sink)
         self.playing = True
 
     def stop(self) -> None:
@@ -844,3 +846,50 @@ def test_hybrid_listen_button_toggles_the_shared_player(qt_app, session, hybrid)
     panel.listen()
     _wait(qt_app, lambda: not editor.listen.active)
     assert warnings == ["Invalid data"]
+
+
+# ── Sous-titres image : extrait vidéo ───────────────────────────────────────────────────────────────────────────
+def _image_cues() -> tuple[list[SubtitleCue], list[SubtitleCue]]:
+    return ([SubtitleCue(20_500, 22_000, "", cue_id=("r", 0), image="a")],
+            [SubtitleCue(20_600, 22_100, "", cue_id=("t", 0), image="b")])
+
+
+def test_image_subtitles_play_a_video_excerpt_with_the_listening_audio(qt_app, session, bench, monkeypatch) -> None:
+    from fractions import Fraction
+
+    from core.workflows.listen_video import ListenVideo
+
+    panel = bench()
+    video = ListenVideo(Path("/films/master.mkv"), 0, ListenPlacement(SyncCalibration.linear(0)), 0.0, 0.0, 1920,
+                        1080, Fraction(1), "pq")
+    monkeypatch.setattr(ListenResolver, "video", lambda self, plan, cancel_cb=None: video)
+    monkeypatch.setattr(listen_module, "tonemap_filter", lambda _ffmpeg, kind: f"tonemap-{kind}")
+    panel.listen.set_cues(*_image_cues())
+    assert panel.listen.cue_screen.video_mode and not panel.listen.side_combo.isHidden()
+    panel.listen.start()
+    _wait(qt_app, lambda: panel.playing)
+    wav, mkv = session.rendered
+    assert wav[-1].endswith(".wav") and mkv[-1].endswith(".mkv") and wav[-1] in mkv
+    assert "libx264" in mkv and any(item.startswith("tonemap-pq") for item in mkv)
+    assert panel.listen.player.played[-1].suffix == ".mkv" and panel.listen.player.sinks[-1] is not None
+    panel.listen.player.position_changed.emit(800.0)
+    assert [cue.image for cue in panel.listen.cue_screen._cues[1]] == ["b"]  # état choisi par la position de lecture
+    panel.listen.stop()
+    panel.listen.start()  # même fenêtre : extraits audio et vidéo rendus une fois
+    _wait(qt_app, lambda: panel.playing)
+    assert len(session.rendered) == 2
+
+
+def test_unavailable_video_keeps_the_audio_and_a_black_picture(qt_app, session, bench, monkeypatch) -> None:
+    panel = bench()
+
+    def unreadable(self, plan, cancel_cb=None):
+        raise RemuxError("flux illisible")
+
+    monkeypatch.setattr(ListenResolver, "video", unreadable)
+    panel.listen.set_cues(*_image_cues())
+    panel.listen.start()
+    _wait(qt_app, lambda: panel.playing)
+    assert panel.listen.player.played[-1].suffix == ".wav" and panel.listen.player.sinks[-1] is None
+    message = translate_text("Vidéo indisponible : {err}", err="flux illisible")
+    assert message in panel.texts[-1] and panel.listen.cue_screen._message == message

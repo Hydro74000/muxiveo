@@ -13010,5 +13010,25 @@
   "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null), images en PNG avec --images ; JSON.": {
     "fra": "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image, texte null), images en PNG avec --images ; JSON.",
     "eng": "Cues of a subtitle track (source axis, ms): text, lines, position, forced; PGS / VobSub: screen states (key, lines, image box, null text), images as PNG with --images; JSON."
+  },
+  "Les deux": {
+    "fra": "Les deux",
+    "eng": "Both"
+  },
+  "Réf.": {
+    "fra": "Réf.",
+    "eng": "Ref."
+  },
+  "Sous-titres incrustés sur l'image": {
+    "fra": "Sous-titres incrustés sur l'image",
+    "eng": "Subtitles overlaid on the picture"
+  },
+  "Vidéo indisponible : {err}": {
+    "fra": "Vidéo indisponible : {err}",
+    "eng": "Video unavailable: {err}"
+  },
+  "Préparation de l'extrait vidéo…": {
+    "fra": "Préparation de l'extrait vidéo…",
+    "eng": "Preparing the video excerpt…"
   }
 }

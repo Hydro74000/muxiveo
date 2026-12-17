@@ -972,6 +972,7 @@ class SyncStudioDialog(QDialog):
             plan=self._read_listen_plan, start_ms=self._listen_start_ms, memory=self._listen_memory,
         )
         self.listen.setVisible(self._listen_plan is not None)
+        self.listen.set_images(self._images)  # sous-titres image : incrustés sur l'extrait vidéo
         self.listen.status_changed.connect(self._on_listen_status)
         self.listen.screen_shown.connect(lambda shown: self.hint_lbl.setVisible(not shown))  # même place : l'astuce cède
         self.listen.playhead_changed.connect(self._on_playhead)

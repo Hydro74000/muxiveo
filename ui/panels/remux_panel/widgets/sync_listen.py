@@ -2,7 +2,8 @@
 
 Le plan (:class:`core.workflows.listen_placement.ListenPlan`) est demandé au panneau à chaque écoute et à chaque
 changement de la synchro affichée. Un changement qui déplace le son entendu, ou la référence dont dépend son départ,
-arrête l'écoute ; la cible seule déplacée, l'écran des répliques suit sans nouveau rendu.
+arrête l'écoute ; la cible seule déplacée, l'écran des répliques suit sans nouveau rendu. Sous-titres image : extrait
+vidéo de la sortie (:mod:`core.workflows.listen_video`), images incrustées à la position de lecture.
 """
 from __future__ import annotations
 
@@ -14,12 +15,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QSizePolicy, QWidget
 
 from core.i18n import translate_text
 from core.runner import TaskCancelledError
 from core.subtitles.cues import SubtitleCue
+from core.workflows.hdr_preview import tonemap_filter
 from core.workflows.listen_placement import ListenPlan, ListenResolver, TrackKey
 from core.workflows.listen_session import (
     LISTEN_DURATIONS_S,
@@ -33,6 +35,8 @@ from core.workflows.listen_session import (
     render_excerpt,
     sound_moved,
 )
+from core.workflows.listen_video import video_excerpt_command
+from core.workflows.remux_models import RemuxError
 from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
 from ui.media_player import ExcerptPlayer
 from ui.panels.remux_panel.models import ListenMemory
@@ -56,6 +60,9 @@ class _Run:
     prepared: Listening | None = None
     listening: Listening | None = None
     status: str = ""
+    #: Sous-titres image : taille affichée de la vidéo de l'extrait (``None`` : aucune) et motif d'une vidéo absente.
+    display: tuple[int, int] | None = None
+    video_message: str = ""
 
 
 class SyncListen(QWidget):
@@ -72,6 +79,7 @@ class SyncListen(QWidget):
     _rendered = Signal(object, object, str)
     _errored = Signal(object, str)
     _replaced = Signal(object, object)
+    _noted = Signal(object, str)
 
     def __init__(self, parent: QWidget, *, ffmpeg: str, ffprobe: str, work_dir: Path,
                  plan: Callable[[], ListenPlan | None], start_ms: Callable[[], float],
@@ -89,6 +97,8 @@ class SyncListen(QWidget):
         self._run: _Run | None = None
         self._cues: tuple[Sequence[SubtitleCue], Sequence[SubtitleCue]] = ((), ())
         self._shown: tuple[list, list] = ([], [])
+        self._video_mode = False
+        self._sink: QObject | None = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sync-listen")
         self.player = ExcerptPlayer(self, ffmpeg)
         self.cue_screen = CueScreen(parent)
@@ -116,6 +126,15 @@ class SyncListen(QWidget):
         self.duration_combo.setToolTip(translate_text("Durée de l'écoute"))
         self.duration_combo.activated.connect(self._on_duration_chosen)
         row.addWidget(self.duration_combo)
+        self.side_combo = QComboBox()
+        self.side_combo.setStyleSheet(_combo_style())
+        for text, side in ((translate_text("Les deux"), "both"), (translate_text("Cible"), "target"),
+                           (translate_text("Réf."), "reference")):
+            self.side_combo.addItem(text, side)
+        self.side_combo.setToolTip(translate_text("Sous-titres incrustés sur l'image"))
+        self.side_combo.activated.connect(lambda _index: self.cue_screen.set_side(self.side_combo.currentData()))
+        self.side_combo.hide()
+        row.addWidget(self.side_combo)
         self.button = _secondary_button(translate_text("Écouter"), min_width=90, padding_h=12)
         self.button.setIcon(_play_icon())
         self.button.setEnabled(False)
@@ -129,6 +148,7 @@ class SyncListen(QWidget):
         self._rendered.connect(self._on_rendered)
         self._errored.connect(self._on_errored)
         self._replaced.connect(self._on_replaced)
+        self._noted.connect(self._on_noted)
         self.player.position_changed.connect(self._on_position)
         self.player.finished.connect(lambda: self.stop())
         self.player.failed.connect(self._on_player_failed)
@@ -144,11 +164,21 @@ class SyncListen(QWidget):
         self._plan_timer.start()
 
     def set_cues(self, reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue]) -> None:
-        """Répliques lues des deux pistes du studio (vide : piste sans texte)."""
+        """Répliques lues des deux pistes du studio (vide : piste sans texte) ; une piste image fait passer l'écran en
+        mode vidéo."""
         self._cues = (tuple(reference), tuple(target))
         self.cue_screen.has_reference = bool(self._cues[0])
+        video = any(cue.image is not None for cues in self._cues for cue in cues)
+        if video != self._video_mode:
+            self._video_mode = video
+            self.cue_screen.set_video_mode(video)
+        self.side_combo.setVisible(video and bool(self._cues[0]))
         if self._run is not None and self._run.listening is not None:
             self._place_cues(self._run.listening)
+
+    def set_images(self, images: object) -> None:
+        """Images des sous-titres PGS / VobSub du studio (incrustation)."""
+        self.cue_screen.images = images
 
     def refresh(self) -> None:
         """Plan relu : pistes proposées à jour ; écoute arrêtée si le son se déplace, répliques replacées sinon."""
@@ -218,6 +248,7 @@ class SyncListen(QWidget):
             return
         run.cancel.set()
         self.player.stop()
+        self.cue_screen.set_frame(None)
         self._show_screen(False)
         self._show_button(stop=False)
         self.playhead_changed.emit(None)
@@ -264,7 +295,44 @@ class SyncListen(QWidget):
             while len(self._excerpts) > _KEPT_EXCERPTS:
                 self._excerpts.popitem(last=False)[1].unlink(missing_ok=True)
         self._excerpts.move_to_end(key)
+        if self._video_mode:
+            path = self._render_video(run, plan, listening, path)
         self._rendered.emit(run, listening, str(path))
+
+    def _render_video(self, run: _Run, plan: ListenPlan, listening: Listening, audio: Path) -> Path:
+        """Extrait vidéo de la sortie avec l'audio de l'écoute (rendu une fois par fenêtre) ; vidéo absente ou en
+        échec : l'audio seul, image noire et motif."""
+        try:
+            video = self._resolver.video(plan, cancel_cb=run.cancel.is_set)
+        except RemuxError as exc:
+            run.video_message = translate_text("Vidéo indisponible : {err}", err=str(exc))
+            return audio
+        if video is None:
+            return audio
+        run.display = video.display_size
+        command = video_excerpt_command(self._ffmpeg, video, listening.start_ms, listening.duration_ms, "",
+                                        audio=audio, tonemap=tonemap_filter(self._ffmpeg, video.hdr))
+        if command is None:
+            return audio
+        key = tuple(command)
+        path = self._excerpts.get(key)
+        if path is None:
+            self._noted.emit(run, translate_text("Préparation de l'extrait vidéo…"))
+            path = self._work_dir / f"{uuid.uuid4().hex}.mkv"
+            try:
+                render_excerpt([*command[:-1], str(path)], cancel_event=run.cancel)
+            except RemuxError as exc:
+                path.unlink(missing_ok=True)
+                run.display, run.video_message = None, translate_text("Vidéo indisponible : {err}", err=str(exc))
+                return audio
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+            self._excerpts[key] = path
+            while len(self._excerpts) > _KEPT_EXCERPTS:
+                self._excerpts.popitem(last=False)[1].unlink(missing_ok=True)
+        self._excerpts.move_to_end(key)
+        return path
 
     def _replace(self, run: _Run, plan: ListenPlan) -> None:
         if run.prepared is not None:
@@ -277,10 +345,14 @@ class SyncListen(QWidget):
             return
         run.listening = listening
         self._place_cues(listening)
-        self.player.play(Path(path))
+        if self._video_mode:
+            self.cue_screen.set_video(run.display, run.video_message)
+            self.player.play(Path(path), video_sink=self._video_sink() if path.endswith(".mkv") else None)
+        else:
+            self.player.play(Path(path))
         if run is not self._run:  # lecture refusée aussitôt
             return
-        run.status = self._status_text(listening)
+        run.status = " • ".join(item for item in (self._status_text(listening), run.video_message) if item)
         self.status_changed.emit(run.status)
         self._on_position(0.0)
 
@@ -308,6 +380,26 @@ class SyncListen(QWidget):
             notes.append(translate_text("instant approximatif (lecture externe)"))
         text = " • ".join(notes)
         return text[:1].upper() + text[1:]
+
+    def _on_noted(self, run: _Run, message: str) -> None:
+        if run is self._run and run.listening is None:
+            self.status_changed.emit(message)
+
+    def _video_sink(self) -> QObject | None:
+        """Récepteur des images de l'extrait (Qt Multimedia) ; ``None`` sans lui (son seul, image noire)."""
+        if self._sink is None:
+            try:
+                from PySide6.QtMultimedia import QVideoSink
+            except ImportError:
+                return None
+            sink = QVideoSink(self)
+            sink.videoFrameChanged.connect(self._on_frame)
+            self._sink = sink
+        return self._sink
+
+    def _on_frame(self, frame: object) -> None:
+        if self._run is not None:
+            self.cue_screen.set_frame(frame.toImage())  # type: ignore[attr-defined]
 
     def _on_errored(self, run: _Run, message: str) -> None:
         if run is self._run:

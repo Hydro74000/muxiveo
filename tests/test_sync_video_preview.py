@@ -109,3 +109,79 @@ def test_first_video_follows_the_output_order() -> None:
     assert ListenPlan(RemuxConfig(sources, Path("o.mkv"), [(1, 0), (0, 0), (0, 1)])).first_video() == (
         1, donor[0].entry_id)
     assert ListenPlan(RemuxConfig(sources, Path("o.mkv"), [(0, 1)])).first_video() is None
+
+
+# ── Écran vidéo ─────────────────────────────────────────────────────────────────────────────────────────────────
+def _images():
+    """Images d'une piste PGS 1080p en mémoire : une ligne blanche en bas, une en haut."""
+    from core.subtitles.pgs import track_from_segments
+    from core.subtitles.sources import BitmapTrack
+    from tests.test_subtitles_pgs import clear, show, stamped
+    from ui.widgets.subtitle_images import SubtitleImages
+
+    glyph = [[1] * 200] * 40
+    track = track_from_segments(stamped((1.0, show(glyph, x=400, y=900)), (2.0, clear()),
+                                        (3.0, show(glyph, x=1200, y=100)), (4.0, clear())))
+    images = SubtitleImages()
+    images.add_track(BitmapTrack(track, 0, "sup", "hdmv_pgs_subtitle", 0))
+    return images, [state.key for state in track.states if state.key]
+
+
+def _bright(picture, rect) -> bool:
+    x0, y0, width, height = (round(value) for value in rect)
+    return any(picture.pixelColor(x, y).lightness() > 200 for x in range(x0 + 2, x0 + width - 2, 3)
+               for y in range(y0 + 1, y0 + height - 1, 2))
+
+
+def test_video_screen_draws_each_image_where_the_output_shows_it(qt_app) -> None:
+    from ui.widgets.cue_screen import CueScreen
+
+    images, (bottom, top) = _images()
+    screen = CueScreen()
+    screen.images = images
+    screen.set_video_mode(True)
+    screen.resize(400, screen.height())
+    screen.set_video((3840, 2160))  # vidéo UHD : plan PGS 1080p ×2
+    reference = [_image_cue(top)]
+    target = [_image_cue(bottom)]
+    screen.show_cues(reference, target)
+    shown = screen.picture_rect()
+    assert (shown.width(), shown.height()) == pytest.approx((355.56, 200.0), abs=0.01)
+    box = (shown.x(), shown.y(), shown.width(), shown.height())
+    low, high = overlay_rect((400, 900, 200, 40), (1920, 1080), box), overlay_rect((1200, 100, 200, 40),
+                                                                                   (1920, 1080), box)
+    picture = screen.grab().toImage()
+    assert _bright(picture, low) and _bright(picture, high)
+    assert not _bright(picture, (0, 0, shown.x(), 200))  # bandes : rien
+    screen.set_side("target")
+    picture = screen.grab().toImage()
+    assert _bright(picture, low) and not _bright(picture, high)
+
+
+def test_video_screen_captions_a_text_track_and_stays_black_without_video(qt_app) -> None:
+    from core.subtitles.cues import SubtitleCue
+    from ui.widgets.cue_screen import CueScreen
+
+    images, (bottom, _top) = _images()
+    screen = CueScreen()
+    screen.images = images
+    screen.set_video_mode(True)
+    screen.resize(400, screen.height())
+    screen.set_video(None, "Vidéo indisponible : test")  # aucune vidéo : plan des sous-titres, noir
+    screen.show_cues([SubtitleCue(0, 1000, "Bonjour", cue_id=("r", 0), plain="Bonjour", lines=("Bonjour",))],
+                     [_image_cue(bottom)])
+    shown = screen.picture_rect()
+    assert shown.width() / shown.height() == pytest.approx(16 / 9, abs=0.01)
+    picture = screen.grab().toImage()
+    box = (shown.x(), shown.y(), shown.width(), shown.height())
+    assert _bright(picture, overlay_rect((400, 900, 200, 40), (1920, 1080), box))
+    assert picture.pixelColor(round(shown.x()) + 3, round(shown.y() + shown.height() / 2)).lightness() < 20
+    assert screen.texts == ("Bonjour", "Image") and screen.video_mode
+    screen.set_video_mode(False)
+    assert screen.height() < 100  # lignes de texte
+
+
+def _image_cue(key: str):
+    from core.subtitles.cues import SubtitleCue
+
+    return SubtitleCue(0, 1000, "", cue_id=("s", 0), image=key)

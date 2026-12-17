@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import IO, TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, cast
 
 from PySide6.QtCore import QElapsedTimer, QLoggingCategory, QObject, QTimer, QUrl, Signal
 
@@ -72,7 +72,8 @@ class ExcerptPlayer(QObject):
         """Lecture externe en cours : instant estimé."""
         return self._process is not None
 
-    def play(self, path: Path) -> None:
+    def play(self, path: Path, video_sink: QObject | None = None) -> None:
+        """Lit ``path`` ; ``video_sink`` (``QVideoSink``) reçoit les images d'un extrait vidéo (ffplay : son seul)."""
         self.stop()
         try:
             if self._player is None:
@@ -85,6 +86,7 @@ class ExcerptPlayer(QObject):
         if not self._player.isAvailable():  # Qt Multimedia livré sans moteur de lecture
             self._play_outside(path)
             return
+        self._player.setVideoOutput(cast(QObject, video_sink))  # None : aucune sortie vidéo
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         self._player.play()
         self._timer.start()
