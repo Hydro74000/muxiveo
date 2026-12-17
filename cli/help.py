@@ -135,9 +135,11 @@ COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "batch": ("Appliquer un gabarit (ou un profil) à un lot de jobs ou de fichiers ; collisions refusées avant "
               "le premier job.", ("batch --template gabarit.json --input-dir /films --output-dir /sorties",
                                   "batch --template gabarit.json --batch jobs.json --continue-on-error --summary bilan.json")),
-    "extract": ("Extraire des pistes, couches Dolby Vision (EL, BL, RPU), HDR10+ ou pièces jointes.",
+    "extract": ("Extraire des pistes, couches Dolby Vision (EL, BL, RPU), HDR10+ ou pièces jointes ; sous-titres "
+                "image en SRT par OCR.",
                 ("extract -i film.mkv --track a:0 --output-dir pistes/",
-                 "extract -i film.mkv --track v:0 --layer el -o film.el.hevc")),
+                 "extract -i film.mkv --track v:0 --layer el -o film.el.hevc",
+                 "extract -i film.mkv --track s:0 --subtitle-convert srt -o film.fre.srt")),
     "bluray-titles": ("Lister les titres (playlists) d'un Blu-ray, du plus long au plus court.",
                       ("bluray-titles /disques/FILM --min-duration 600",)),
     "encode-preset": ("Presets d'encodage enregistrés (communs avec l'interface).",

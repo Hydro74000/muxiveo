@@ -43,6 +43,7 @@ Opérations publiées : toutes les commandes existantes du CLI, plus l'encodage 
 | Extraire une piste (sous-titre, audio, vidéo ; flux élémentaire ou Matroska) | `extract --track` | `media.extract` | ✅ |
 | Extraire une couche Dolby Vision (EL FEL/MEL, BL d'un profil 7), le RPU ou le HDR10+ | `extract --track v:0 --layer el\|bl\|rpu\|hdr10plus` | `media.extract` | ✅ |
 | Extraire une pièce jointe (clic droit dans Pièces jointes) | `extract --attachment N\|NOM` | `media.extract` | ✅ |
+| Extraire une piste image (PGS, VobSub) en SRT par OCR (clic droit : « Extraire en SRT (OCR)… », grisé sans extension ou sans modèle pour la langue) | `extract --track s:N --subtitle-convert srt` | `media.extract` (`subtitle_convert`) | ✅ |
 | Tout extraire d'une source | `extract --all` | `media.extract` (`all`) | ✅ CLI seul |
 | Inspecter le HDR d'une piste | `inspect --hdr` | `hdr.inspect` | ✅ |
 | Synchronisation automatique / approfondie d'une source | `--auto-sync` (source 1), `--auto-sync-all`, `sources[i].sync.mode quick\|deep` | `media.run` | ✅ |

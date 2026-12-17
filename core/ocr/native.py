@@ -6,7 +6,7 @@ import ctypes
 import json
 import threading
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -138,4 +138,27 @@ class NativeOcrEngine:
         self._native.close()
 
 
-__all__ = ["NativeOcrEngine"]
+def _plain(text: str, **values: object) -> str:
+    return text.format(**values)
+
+
+def conversion_unavailable(language: str, translate: Callable[..., str] = _plain) -> str:
+    """Raison pour laquelle une piste image de cette langue ne peut pas être convertie en texte (« » si elle le peut),
+    d'après les routes de l'extension installée, sans charger sa bibliothèque ; ``translate`` : gabarit et valeurs
+    (interface : ``translate_text``)."""
+    from core.lang_tags import language_key
+
+    found = plugins.installed_plugin(plugins.OCR)
+    if found is None:
+        return translate("extension OCR non installée (page Extensions)")
+    try:
+        routes = json.loads((found.path / "routes.json").read_text(encoding="utf-8"))["languages"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return translate("routes de l'extension OCR illisibles")
+    key = language_key(language)
+    if not key or key not in routes:
+        return translate("langue « {language} » sans modèle OCR", language=key or "und")
+    return ""
+
+
+__all__ = ["NativeOcrEngine", "conversion_unavailable"]

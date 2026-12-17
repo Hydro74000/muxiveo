@@ -120,6 +120,15 @@ def srt_content(placed: list[tuple[int, int, OcrCue]]) -> str:
     return "\n".join(blocks)
 
 
+def doubt_warning(text: OcrTrackText) -> str | None:
+    """Avertissement des répliques douteuses (caractère sous :data:`DOUBT_CHAR_CONFIDENCE`), horodatées."""
+    doubtful = text.doubtful
+    if not doubtful:
+        return None
+    shown = ", ".join(_clock(cue.start_ms) for cue in doubtful[:10]) + (" …" if len(doubtful) > 10 else "")
+    return f"OCR : {len(doubtful)} réplique(s) douteuse(s) à relire ({shown})."
+
+
 def text_track_entry(track: MatroskaTrack) -> MatroskaTrack:
     """TrackEntry de la piste convertie : celle de la source (langue, nom, drapeaux) en ``S_TEXT/UTF8``, sans
     CodecPrivate, ContentEncodings ni DefaultDuration."""
@@ -132,9 +141,10 @@ def text_track_entry(track: MatroskaTrack) -> MatroskaTrack:
 def write_ocr_text(source: Path, stream: int | str | None, calibration, destination: Path, *, session: OcrSession,
                    language: str, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                    observation_end_ms: float | None = None, cancel_event: threading.Event | None = None,
-                   keep_origin: bool = False) -> TextArtifact:
+                   keep_origin: bool = False, srt: bool | None = None) -> TextArtifact:
     """Piste image de ``source`` reconnue par OCR et écrite dans ``destination`` : Matroska ``S_TEXT/UTF8`` placé
-    comme l'artefact image recalé (axe source de la piste → sortie par ``calibration``), ou ``.srt``. ``keep_origin``
+    comme l'artefact image recalé (axe source de la piste → sortie par ``calibration``), ou SRT (``srt``, défaut :
+    extension ``.srt``). ``keep_origin``
     : origine de lecture rendue (fichier autonome, comme :func:`core.subtitles.bitmap_artifact.write_retimed_bitmap`).
     OCR indisponible : :class:`OcrUnavailable` ; annulation : ``SubtitleSyncError``."""
     from core.workflows.sync_calibration import SyncCalibration
@@ -156,7 +166,7 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
             return TextArtifact(None, text, text.warnings)
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.suffix.lower() == ".srt":
+        if destination.suffix.lower() == ".srt" if srt is None else srt:
             destination.write_text(srt_content(placed), encoding="utf-8", newline="\n")
             return TextArtifact(destination, text, text.warnings)
         _write_matroska(Path(source), bitmap, placed, destination, cancel_event, source_track)
@@ -191,4 +201,5 @@ def _write_matroska(source: Path, bitmap: BitmapTrack, placed: list[tuple[int, i
 
 
 __all__ = ["DOUBT_CHAR_CONFIDENCE", "ITALICS_WARNING", "OcrCue", "OcrTrackText", "OcrUnavailable", "TEXT_CODEC_ID",
+           "doubt_warning",
            "TextArtifact", "ocr_track_text", "projected", "srt_content", "text_track_entry", "write_ocr_text"]

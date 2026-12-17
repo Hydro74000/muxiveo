@@ -27,7 +27,8 @@ def add_extract_parser(sub: Any) -> None:
                "  extract -i film.mkv --track a:0 --output-dir pistes/\n"
                "  extract -i film.mkv --track v:0 --layer el -o film.el.hevc\n"
                "  extract -i film.mkv --track v:0 --layer rpu --track v:0 --layer hdr10plus\n"
-               "  extract -i film.mkv --all --output-dir film/",
+               "  extract -i film.mkv --all --output-dir film/\n"
+               "  extract -i film.mkv --track s:0 --subtitle-convert srt -o film.fre.srt",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("-i", "--input", required=True, metavar="FICHIER", help="Fichier source.")
@@ -45,6 +46,9 @@ def add_extract_parser(sub: Any) -> None:
     parser.add_argument("--output-dir", metavar="DOSSIER", help="Dossier des sorties (défaut : celui de la source).")
     parser.add_argument("--format", dest="extract_format", choices=("raw", "mkv"), default="raw",
                         help="raw : flux élémentaire (défaut) ; mkv : piste dans un conteneur Matroska.")
+    parser.add_argument("--subtitle-convert", choices=("srt",),
+                        help="Sous-titres image (PGS, VobSub) convertis en SRT par OCR (extension mvo-ocr) ; "
+                             "avec --format mkv : piste texte en Matroska.")
     parser.add_argument("--force", action="store_true", help="Remplacer les sorties existantes.")
     parser.add_argument("--dry-run", action="store_true", help="Lister les sorties prévues sans rien extraire.")
     parser.add_argument("--json", dest="json_output", action="store_true", help="Résultat JSON sur stdout.")
@@ -96,6 +100,8 @@ def build_request(args: argparse.Namespace) -> dict[str, Any]:
         request["items"] = items
     if args.output_dir:
         request["output_dir"] = args.output_dir
+    if getattr(args, "subtitle_convert", None):
+        request["subtitle_convert"] = args.subtitle_convert
     return request
 
 

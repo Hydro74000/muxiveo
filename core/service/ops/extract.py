@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from core.inspector import FileInspector
-from core.jobs.constants import EXIT_ARGS
+from core.jobs.constants import EXIT_ARGS, EXIT_VALIDATION
 from core.jobs.errors import JobError
 from core.jobs.extract import (
     ExtractionPlan,
@@ -20,6 +20,7 @@ from core.jobs.extract import (
     needs_single_pass,
     plan_track,
     prepare_bluray_extraction,
+    resolve_track,
     required_tools,
     skip_reasons,
     tool_runner,
@@ -55,6 +56,9 @@ class ExtractRequest(Model):
                                                        "élémentaire.")
     force: bool = field(default=False, description="Remplacer les sorties existantes.")
     dry_run: bool = field(default=False, description="Lister les sorties prévues sans rien extraire.")
+    subtitle_convert: Literal["srt"] | None = field(
+        default=None, description="Sous-titres image (PGS, VobSub) convertis en SRT par OCR (extension mvo-ocr) ; "
+                                  "piste désignée non image : refus.")
 
 
 @dataclass(frozen=True)
@@ -82,7 +86,8 @@ def _plans(request: ExtractRequest, info: Any) -> list[tuple[ExtractionPlan, Pat
     if request.all == bool(request.items):
         raise ApiError(ErrorCode.INVALID_REQUEST, "Extraction : indiquer `items` ou `all`, pas les deux.")
     if request.all:
-        return [(plan, None) for plan in plan_all(info, container=request.container)]
+        return [(plan, None) for plan in plan_all(info, container=request.container,
+                                                  convert=request.subtitle_convert)]
     plans: list[tuple[ExtractionPlan, Path | None]] = []
     for position, item in enumerate(request.items):
         if (item.track is None) == (item.attachment is None):
@@ -94,8 +99,31 @@ def _plans(request: ExtractRequest, info: Any) -> list[tuple[ExtractionPlan, Pat
         else:
             if item.track is None:
                 raise ApiError(ErrorCode.INVALID_REQUEST, f"items[{position}] : `track` ou `attachment` attendu.")
-            plans.append((plan_track(info, item.track, layer=item.layer, container=request.container), item.output))
+            plans.append((plan_track(info, item.track, layer=item.layer, container=request.container,
+                                     convert=request.subtitle_convert), item.output))
     return plans
+
+
+def _ocr_session(info: Any, plans: list[ExtractionPlan], ctx: ExecutionContext) -> Any:
+    """Session OCR d'une demande qui convertit des pistes image (sinon ``None``) : moteur et modèle de chaque langue
+    vérifiés avant toute extraction (refus explicite, jamais une copie à la place)."""
+    if not any(plan.ocr for plan in plans):
+        return None
+    from core.lang_tags import language_key
+    from core.ocr.engine import OcrSession, OcrUnavailable, installed_engine_factory
+
+    session = OcrSession(ctx.port("ocr_engine", installed_engine_factory()))
+    try:
+        engine = session.engine()
+        for plan in plans:
+            if plan.ocr:
+                language = language_key(str(getattr(resolve_track(info, plan.stream_index)[1], "language", "") or ""))
+                if not language or engine.model(language) is None:
+                    raise OcrUnavailable(f"langue « {language or 'und'} » sans modèle OCR (piste {plan.stream_index})")
+    except OcrUnavailable as exc:
+        session.close()
+        raise JobError(f"Conversion OCR impossible : {exc.reason}.", EXIT_VALIDATION) from exc
+    return session
 
 
 @operation(
@@ -127,8 +155,20 @@ def media_extract(request: ExtractRequest, ctx: ExecutionContext) -> ExtractResu
         if conflict:
             raise JobError(conflict, EXIT_ARGS)
     results = [{**plan.describe(), "path": str(target)} for plan, target in targets]
+    session = _ocr_session(info, [plan for plan, _target in targets], ctx)
     if request.dry_run:
+        if session is not None:
+            session.close()
         return ExtractResult(outputs=tuple(results), dry_run=True)
+    try:
+        return _run(request, ctx, info, targets, results, output_dir, session)
+    finally:
+        if session is not None:
+            session.close()
+
+
+def _run(request: ExtractRequest, ctx: ExecutionContext, info: Any, targets: list[tuple[ExtractionPlan, Path]],
+         results: list[dict[str, Any]], output_dir: Path, session: Any) -> ExtractResult:
     tools = ExtractTools(ffmpeg=ctx.tool("ffmpeg"), dovi_tool=ctx.tool("dovi_tool"),
                          hdr10plus_tool=ctx.tool("hdr10plus"), ffprobe=ctx.tool("ffprobe"))
     required_tools([plan for plan, _target in targets], tools)
@@ -150,9 +190,13 @@ def media_extract(request: ExtractRequest, ctx: ExecutionContext) -> ExtractResu
             def stage_pct(pct: int, done: int = position) -> None:
                 ctx.events.progress(pct=(done + pct / 100.0) * 100.0 / total)
 
+            code = "ocr" if plan.ocr else "bluray_p7"
+
+            def warn(message: str, code: str = code) -> None:
+                ctx.events.warning(message, code=code)
+
             extract(info, plan, target, tools=tools, run=tool_runner(ctx.cancel, stage_pct), force=request.force,
-                    work_root=work_root, cancelled=ctx.cancel.event.is_set, source=source,
-                    warn=lambda message: ctx.events.warning(message, code="bluray_p7"))
+                    work_root=work_root, cancelled=ctx.cancel.event.is_set, source=source, warn=warn, ocr=session)
             ctx.events.artifact("output", str(target))
     finally:
         if source is not None:

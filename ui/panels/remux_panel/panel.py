@@ -584,6 +584,7 @@ class RemuxPanel(QWidget):
         self._track_table.check_all_requested.connect(self._set_all_tracks)
         self._track_table.extract_requested.connect(self._on_extract_track)
         self._track_table.set_extract_layers_provider(self._extract_layers_for)
+        self._track_table.set_ocr_conversion_provider(self._ocr_conversion_for)
         self._track_table.audio_sync_requested.connect(self._on_audio_sync_requested)
         self._track_table.audio_deep_sync_requested.connect(self._on_audio_deep_sync_requested)
         self._track_table.subtitle_sync_requested.connect(self._on_subtitle_sync_requested)
@@ -3454,6 +3455,15 @@ class RemuxPanel(QWidget):
             layers.append((layer, f"{label} ({el_type})…" if layer == "el" and el_type else f"{label}…"))
         return layers
 
+    def _ocr_conversion_for(self, entry: TrackEntry) -> str | None:
+        """« Extraire en SRT (OCR)… » : ``None`` hors piste image, sinon raison de l'impossibilité (« » : possible)."""
+        from core.ocr.native import conversion_unavailable
+        from core.workflows.sync_ownership import subtitle_kind
+
+        if subtitle_kind(entry.orig_codec or entry.codec) != "image":
+            return None
+        return conversion_unavailable(entry.language, translate_text)
+
     def _on_extract_track(self, entry: TrackEntry, layer: str = "stream") -> None:
         if not self._can_start_auxiliary_operation():
             return
@@ -3461,15 +3471,18 @@ class RemuxPanel(QWidget):
         if source is None or source.info is None:
             self.log_message.emit("WARN", translate_text("Source introuvable pour cette piste."))
             return
+        ocr = layer == "ocr"
         try:
-            plan = plan_track(source.info, entry.mkv_tid, layer=layer)
+            plan = (plan_track(source.info, entry.mkv_tid, convert="srt") if ocr
+                    else plan_track(source.info, entry.mkv_tid, layer=layer))
         except JobError as exc:
             QMessageBox.warning(self, translate_text("Extraction impossible"), translate_text(exc.message))
             return
         container = None
-        if layer == "stream" and plan.plan is not None and plan.plan.extension not in (".mkv", ".mka", ".mks"):
+        if (layer in ("stream", "ocr") and plan.plan is not None
+                and plan.plan.extension not in (".mkv", ".mka", ".mks")):
             try:  # alternative Matroska seulement si elle reçoit la piste telle quelle (PCM flottant gros-boutiste : non)
-                container = plan_track(source.info, entry.mkv_tid, container=True)
+                container = plan_track(source.info, entry.mkv_tid, container=True, convert="srt" if ocr else None)
             except JobError:
                 container = None
         suffix = Path(plan.default_name).suffix

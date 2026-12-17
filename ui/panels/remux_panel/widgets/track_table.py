@@ -256,7 +256,7 @@ class _CheckAllHeader(QHeaderView):
 class _TrackTable(QTableWidget):
     order_changed = Signal()
     check_all_requested = Signal(bool)  # case « tout cocher » de l'en-tête
-    extract_requested = Signal(object, str)  # TrackEntry, couche (stream | el | bl | rpu | hdr10plus)
+    extract_requested = Signal(object, str)  # TrackEntry, couche (stream | el | bl | rpu | hdr10plus | ocr)
     audio_sync_requested = Signal(object)  # TrackEntry
     audio_deep_sync_requested = Signal(object)  # TrackEntry — analyse continue forcée
     subtitle_sync_requested = Signal(object)  # TrackEntry
@@ -319,6 +319,8 @@ class _TrackTable(QTableWidget):
         self._linked_sync_entry_ids: set[str] = set()
         # Couches extractibles d'une piste vidéo [(couche, libellé)], fournies par le panneau.
         self._extract_layers: Callable[[TrackEntry], list[tuple[str, str]]] = lambda _entry: []
+        # Conversion OCR d'une piste image : ``None`` (piste non image), « » (possible) ou raison de l'impossibilité.
+        self._ocr_conversion: Callable[[TrackEntry], str | None] = lambda _entry: None
         self._auto_sync_cancelable_entry_ids: set[str] = set()
         self._sync_rewrite_enabled = False
         self._sync_rewrite_advanced_audio_enabled = False
@@ -1160,6 +1162,10 @@ class _TrackTable(QTableWidget):
             self.blockSignals(False)
 
 
+    def set_ocr_conversion_provider(self, provider: Callable[[TrackEntry], str | None]) -> None:
+        """Disponibilité de « Extraire en SRT (OCR)… » pour une piste."""
+        self._ocr_conversion = provider
+
     def set_extract_layers_provider(self, provider: Callable[[TrackEntry], list[tuple[str, str]]]) -> None:
         """Couches proposées dans « Extraire » d'une piste vidéo (RPU, HDR10+, EL / BL d'un profil 7)."""
         self._extract_layers = provider
@@ -1292,6 +1298,14 @@ class _TrackTable(QTableWidget):
         elif entry.track_type == "subtitle":
             menu = QMenu(self)
             action_extract = menu.addAction(translate_text("Extraire…"))
+            action_ocr = None
+            ocr_reason = self._ocr_conversion(entry)
+            if ocr_reason is not None:
+                action_ocr = menu.addAction(translate_text("Extraire en SRT (OCR)…"))
+                action_ocr.setEnabled(not ocr_reason)
+                if ocr_reason:
+                    menu.setToolTipsVisible(True)
+                    action_ocr.setToolTip(ocr_reason)
             action_studio = None
             action_sync = None
             action_cancel = None
@@ -1308,6 +1322,8 @@ class _TrackTable(QTableWidget):
             chosen = menu.exec(self.viewport().mapToGlobal(pos))
             if chosen is action_extract:
                 self.extract_requested.emit(entry, "stream")
+            elif action_ocr is not None and chosen is action_ocr:
+                self.extract_requested.emit(entry, "ocr")
             elif action_studio is not None and chosen is action_studio:
                 self._open_sync_studio(entry)
             elif action_cancel is not None and chosen is action_cancel:

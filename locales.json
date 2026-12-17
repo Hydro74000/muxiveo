@@ -13078,5 +13078,33 @@
   "MIT (extension), Apache-2.0 (modèles PP-OCR, Tesseract), BSD (ncnn, Leptonica)": {
     "fra": "MIT (extension), Apache-2.0 (modèles PP-OCR, Tesseract), BSD (ncnn, Leptonica)",
     "eng": "MIT (extension), Apache-2.0 (PP-OCR models, Tesseract), BSD (ncnn, Leptonica)"
+  },
+  "Sous-titres image (PGS, VobSub) convertis en SRT par OCR (extension mvo-ocr) ; avec --format mkv : piste texte en Matroska.": {
+    "fra": "Sous-titres image (PGS, VobSub) convertis en SRT par OCR (extension mvo-ocr) ; avec --format mkv : piste texte en Matroska.",
+    "eng": "Image subtitles (PGS, VobSub) converted to SRT through OCR (mvo-ocr extension); with --format mkv: text track in Matroska."
+  },
+  "Extraire en SRT (OCR)…": {
+    "fra": "Extraire en SRT (OCR)…",
+    "eng": "Extract as SRT (OCR)…"
+  },
+  "extension OCR non installée (page Extensions)": {
+    "fra": "extension OCR non installée (page Extensions)",
+    "eng": "OCR extension not installed (Extensions page)"
+  },
+  "routes de l'extension OCR illisibles": {
+    "fra": "routes de l'extension OCR illisibles",
+    "eng": "unreadable routes in the OCR extension"
+  },
+  "langue « {language} » sans modèle OCR": {
+    "fra": "langue « {language} » sans modèle OCR",
+    "eng": "no OCR model for language “{language}”"
+  },
+  "SRT (OCR)": {
+    "fra": "SRT (OCR)",
+    "eng": "SRT (OCR)"
+  },
+  "SRT (OCR, Matroska)": {
+    "fra": "SRT (OCR, Matroska)",
+    "eng": "SRT (OCR, Matroska)"
   }
 }
