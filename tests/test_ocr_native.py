@@ -189,7 +189,7 @@ def test_incomplete_pointer_and_cli_listing_give_the_reason(monkeypatch, capsys)
     base = plugins.plugins_root() / plugins.OCR_PLUGIN_ID
     (base / "0.1.0").mkdir(parents=True)
     (base / "current.json").write_text(json.dumps({"dir": "0.1.0"}), encoding="utf-8")
-    assert "illisible" in plugins.installed_problem(plugins.OCR)
+    assert plugins.installed_problem(plugins.OCR).startswith("pointeur de version illisible")
     (base / "0.1.0" / "manifest.json").write_text(json.dumps({"name": "mvo-ocr", "abi": 2}), encoding="utf-8")
     (base / "current.json").write_text(json.dumps({"version": "0.1.0", "dir": "0.1.0"}), encoding="utf-8")
     _print_status(plugin_status(plugins.OCR, object(), None))
