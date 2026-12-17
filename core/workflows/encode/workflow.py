@@ -3017,54 +3017,26 @@ class EncodeWorkflow(QObject):
 
     @staticmethod
     def _preview_image_zscale_tonemap_filter(hdr_kind: str) -> str:
-        """Fallback HDR→SDR via zscale+tonemap (CPU). Hints d'entrée explicites."""
-        kind = (hdr_kind or "").strip().lower()
-        if kind not in {"pq", "hlg"}:
-            return ""
-        if kind == "pq":
-            tin = "smpte2084"
-            tonemap = "tonemap=tonemap=hable:desat=2:peak=1000"
-        else:
-            tin = "arib-std-b67"
-            tonemap = "tonemap=tonemap=mobius:desat=2"
-        return (
-            f"zscale=tin={tin}:min=bt2020nc:pin=bt2020:t=linear:npl=100,"
-            "format=gbrpf32le,"
-            "zscale=p=bt709,"
-            f"{tonemap},"
-            "zscale=t=bt709:m=bt709:r=tv,"
-            "format=yuv420p"
-        )
+        """Repli HDR → SDR via zscale + tonemap (CPU) : :func:`core.workflows.hdr_preview.zscale_tonemap_filter`."""
+        from core.workflows.hdr_preview import zscale_tonemap_filter
+
+        return zscale_tonemap_filter(hdr_kind)
 
     @staticmethod
     def _preview_image_libplacebo_filter(hdr_kind: str) -> str:
-        """Filtre HDR→SDR via libplacebo (GPU, qualité supérieure)."""
-        kind = (hdr_kind or "").strip().lower()
-        if kind not in {"pq", "hlg"}:
-            return ""
-        return (
-            "libplacebo=tonemapping=auto:"
-            "colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:"
-            "format=yuv420p"
-        )
+        """Filtre HDR → SDR via libplacebo : :func:`core.workflows.hdr_preview.libplacebo_tonemap_filter`."""
+        from core.workflows.hdr_preview import libplacebo_tonemap_filter
+
+        return libplacebo_tonemap_filter(hdr_kind)
 
     def _has_libplacebo(self) -> bool:
         cached = getattr(self, "_libplacebo_available", None)
         if cached is not None:
             return bool(cached)
-        try:
-            result = subprocess.run(
-                [self._ffmpeg, "-hide_banner", "-filters"],
-                capture_output=True,
-                check=False,
-                timeout=10,
-                **subprocess_text_kwargs(),
-            )
-            available = "libplacebo" in (result.stdout or "")
-        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-            available = False
-        self._libplacebo_available = available
-        return available
+        from core.workflows.hdr_preview import has_libplacebo
+
+        self._libplacebo_available = has_libplacebo(self._ffmpeg)
+        return self._libplacebo_available
 
     def _preview_image_tonemap_filter(self, hdr_kind: str) -> str:
         if not hdr_kind:
@@ -3545,27 +3517,10 @@ class EncodeWorkflow(QObject):
         return self._ffmpeg_libplacebo_ready()
 
     def _ffmpeg_libplacebo_ready(self) -> bool:
-        """Filtre libplacebo présent et fonctionnel (une image, Vulkan créé par le filtre)."""
-        cache: dict[str, bool] = self.__dict__.setdefault("_ffmpeg_libplacebo_ready_cache", {})
-        if self._ffmpeg in cache:
-            return cache[self._ffmpeg]
-        ready = self._has_libplacebo()
-        if ready:
-            try:
-                result = subprocess.run(
-                    [self._ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
-                     "-f", "lavfi", "-i", "color=c=black:s=64x64,format=yuv420p10le",
-                     "-frames:v", "1", "-vf", "libplacebo=format=yuv420p10le", "-f", "null", "-"],
-                    capture_output=True,
-                    check=False,
-                    timeout=60,
-                    **subprocess_text_kwargs(),
-                )
-                ready = result.returncode == 0
-            except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-                ready = False
-        cache[self._ffmpeg] = ready
-        return ready
+        """Filtre libplacebo présent et fonctionnel : :func:`core.workflows.hdr_preview.libplacebo_ready`."""
+        from core.workflows.hdr_preview import libplacebo_ready
+
+        return libplacebo_ready(self._ffmpeg)
 
     def _nvencc_p5_features_ok(self) -> bool:
         signature = _binary_signature(self._nvencc_bin)

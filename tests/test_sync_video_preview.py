@@ -1,0 +1,111 @@
+"""Aperçu vidéo des sous-titres image (lot B10) : vidéo de la sortie prévue, extrait, tone mapping, géométrie."""
+from __future__ import annotations
+
+from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from core.workflows import hdr_preview
+from core.workflows.listen_placement import ListenPlacement, ListenPlan
+from core.workflows.listen_video import ListenVideo, fitted, overlay_rect, probe_video_geometry, video_excerpt_command
+from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+from core.workflows.sync_calibration import SyncCalibration
+
+
+def _video(shift_ms: float = 0.0, **kwargs) -> ListenVideo:
+    options = dict(width=3840, height=2160, sar=Fraction(1), hdr="")
+    options.update(kwargs)
+    return ListenVideo(Path("/m/film.mkv"), 0, ListenPlacement(SyncCalibration.linear(shift_ms)), axis_s=1.5,
+                       seek_origin_s=1.0, **options)
+
+
+def _option(command: list[str], name: str) -> str:
+    return command[command.index(name) + 1]
+
+
+# ── Taille, géométrie ───────────────────────────────────────────────────────────────────────────────────────────
+def test_excerpt_size_uses_square_pixels_and_even_dimensions() -> None:
+    assert _video().excerpt_size() == (960, 540)
+    anamorphic = _video(width=720, height=576, sar=Fraction(64, 45))  # PAL 16:9 → 1024 × 576 affichés
+    assert anamorphic.display_size == (1024, 576) and anamorphic.excerpt_size() == (960, 540)
+    assert _video(width=640, height=360).excerpt_size() == (640, 360)  # jamais agrandi
+
+
+def test_overlay_follows_the_plane_onto_the_fitted_picture() -> None:
+    shown = fitted((960, 540), (400, 300))  # bandes en haut et en bas
+    assert shown == pytest.approx((0.0, 37.5, 400.0, 225.0))
+    # PGS 1080p sur une vidéo UHD : le plan couvre toute l'image (×2 côté vidéo, réduit à l'affichage).
+    assert overlay_rect((480, 900, 960, 120), (1920, 1080), shown) == pytest.approx((100.0, 225.0, 200.0, 25.0))
+    # VobSub en pixels de stockage d'une vidéo anamorphosée : même règle, largeur affichée étirée.
+    pal = fitted((1024, 576), (512, 288))
+    assert overlay_rect((360, 288, 72, 36), (720, 576), pal) == pytest.approx((256.0, 144.0, 51.2, 18.0))
+
+
+# ── Extrait ─────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_excerpt_seeks_the_source_time_of_the_output_start() -> None:
+    """Vidéo placée à +2 s dans la sortie : l'instant 5 s de la sortie est 3 s de l'axe de lecture (brut 4,5 s, soit
+    3,5 s après le départ du format)."""
+    command = video_excerpt_command("ffmpeg", _video(2000), 5000, 15000, Path("/w/x.mkv"), audio=Path("/w/a.wav"))
+    assert command is not None
+    assert float(_option(command, "-ss")) == pytest.approx(3.5) and command.index("-ss") < command.index("-i")
+    assert _option(command, "-map") == "0:0" and command[command.index("1:a:0") - 1] == "-map"
+    assert _option(command, "-c:a") == "copy" and _option(command, "-fps_mode") == "passthrough"
+    assert _option(command, "-vf") == "scale=960:540,setsar=1,format=yuv420p" and "-itsoffset" not in command
+    assert float(_option(command, "-t")) == pytest.approx(15.0) and command[-1] == "/w/x.mkv"
+
+
+def test_excerpt_before_the_video_starts_has_no_picture_until_it_starts() -> None:
+    """Sortie à 0, vidéo qui y commence à 1,2 s : première image décalée à son instant exact (rien avant)."""
+    command = video_excerpt_command("ffmpeg", _video(1200), 0, 10000, "/w/x.mkv")
+    assert command is not None and float(_option(command, "-ss")) == pytest.approx(0.5)
+    video = _video(1200)
+    early = video_excerpt_command("ffmpeg", ListenVideo(video.path, 0, video.placement, 1.0, 1.0, 1920, 1080), 0,
+                                  10000, "/w/x.mkv")
+    assert early is not None and float(_option(early, "-ss")) == 0.0
+    assert float(_option(early, "-itsoffset")) == pytest.approx(1.2) and early.index("-itsoffset") < early.index("-i")
+    assert float(_option(command, "-itsoffset")) == pytest.approx(1.2) and "1:a:0" not in early  # sans audio
+
+
+def test_excerpt_tone_maps_and_reports_a_window_without_picture() -> None:
+    command = video_excerpt_command("ffmpeg", _video(), 0, 5000, "/w/x.mkv", tonemap="libplacebo=x")
+    assert command is not None and _option(command, "-vf").startswith("libplacebo=x,scale=960:540")
+    gone = ListenVideo(Path("/m/f.mkv"), 0, ListenPlacement(SyncCalibration.linear(-60_000)), 0.0, 0.0, 64, 64)
+    assert video_excerpt_command("ffmpeg", gone, -70_000, 5000, "/w/x.mkv") is None
+
+
+def test_hdr_preview_prefers_a_working_libplacebo(monkeypatch) -> None:
+    assert hdr_preview.hdr_kind("smpte2084,") == "pq" and hdr_preview.hdr_kind("arib-std-b67") == "hlg"
+    assert hdr_preview.hdr_kind("bt709") == "" and hdr_preview.tonemap_filter("ffmpeg", "") == ""
+    monkeypatch.setattr(hdr_preview, "libplacebo_ready", lambda _ffmpeg: True)
+    assert hdr_preview.tonemap_filter("ffmpeg", "pq").startswith("libplacebo=tonemapping=auto")
+    monkeypatch.setattr(hdr_preview, "libplacebo_ready", lambda _ffmpeg: False)
+    assert hdr_preview.tonemap_filter("ffmpeg", "hlg").startswith("zscale=tin=arib-std-b67")
+
+
+def test_probe_video_geometry_reads_size_sar_and_transfer(monkeypatch) -> None:
+    import json
+
+    from core.workflows import listen_video
+
+    payload = {"streams": [{"index": 0, "codec_type": "audio"},
+                           {"index": 1, "codec_type": "video", "width": 720, "height": 576,
+                            "sample_aspect_ratio": "64:45", "color_transfer": "smpte2084"}]}
+    monkeypatch.setattr(listen_video, "run_cancellable_capture",
+                        lambda *_a, **_k: SimpleNamespace(stdout=json.dumps(payload)))
+    assert probe_video_geometry(Path("f.mkv"), 1, "ffprobe") == (720, 576, Fraction(64, 45), "pq")
+    from core.workflows.remux_models import RemuxError
+
+    with pytest.raises(RemuxError):
+        probe_video_geometry(Path("f.mkv"), 0, "ffprobe")
+
+
+def test_first_video_follows_the_output_order() -> None:
+    master = [TrackEntry(0, "video", "HEVC", "", "", "", file_id="m"), TrackEntry(1, "audio", "AC3", "", "", "",
+                                                                                  file_id="m")]
+    donor = [TrackEntry(0, "video", "H264", "", "", "", file_id="d")]
+    sources = [SourceInput(Path("m.mkv"), 0, master), SourceInput(Path("d.mkv"), 1, donor)]
+    assert ListenPlan(RemuxConfig(sources, Path("o.mkv"), [(1, 0), (0, 0), (0, 1)])).first_video() == (
+        1, donor[0].entry_id)
+    assert ListenPlan(RemuxConfig(sources, Path("o.mkv"), [(0, 1)])).first_video() is None

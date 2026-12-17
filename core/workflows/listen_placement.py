@@ -91,6 +91,18 @@ class ListenPlan:
         except RemuxError:
             return None
 
+    def first_video(self) -> TrackKey | None:
+        """Première vidéo de la sortie (ordre de sortie), ``None`` sans vidéo."""
+        for source, index, entry_id in map(track_order_parts, position_config(self.config).track_order):
+            for item in self.config.sources:
+                if item.file_index != source:
+                    continue
+                for track in item.tracks:
+                    if track.track_type == "video" and (track.entry_id == entry_id if entry_id
+                                                        else int(track.mkv_tid) == index):
+                        return source, track.entry_id
+        return None
+
     def with_track(self, key: TrackKey) -> RemuxConfig:
         """Configuration dont la sortie contient la piste (ajoutée à la fin si elle n'est pas conservée)."""
         config = position_config(self.config)
@@ -271,6 +283,30 @@ class ListenResolver:
                                                                   cancel_cb),
                                    cancel_cb=cancel_cb)
         return ListenPlacement(calibration, axis_ms, audio, 0)
+
+    def video(self, plan: ListenPlan, *, cancel_cb: Callable[[], bool] | None = None) -> Any:
+        """Première vidéo de la sortie prévue (:class:`core.workflows.listen_video.ListenVideo`), placée comme le muxage
+        la placera ; ``None`` sans vidéo."""
+        from core.workflows.listen_video import ListenVideo, probe_video_geometry
+        from core.workflows.remux_bluray_dovi import readable_projection
+
+        key = plan.first_video()
+        if key is None:
+            return None
+        placement = self.place(plan, key, cancel_cb=cancel_cb)
+        mapped = next(item for item in resolve_mapped_tracks(readable_projection(plan.with_track(key)))
+                      if (item.source_file_index, item.track.entry_id) == key)
+        path, stream = Path(mapped.source_path), int(mapped.stream_index)
+        payload = self._payload(path, cancel_cb)
+        width, height, sar, hdr = self._cached(("video", *self._stamp(path), stream), lambda: probe_video_geometry(
+            path, stream, self.ffprobe, cancel_cb=cancel_cb))
+        fmt = payload.get("format")
+        try:
+            seek_origin_s = float(fmt.get("start_time") or 0.0) if isinstance(fmt, dict) else 0.0
+        except (TypeError, ValueError):
+            seek_origin_s = 0.0
+        return ListenVideo(path, stream, placement, self._origin_s(payload, [stream]), seek_origin_s, width, height,
+                           sar, hdr)
 
     def _physical(self, config: RemuxConfig, mapped_tracks: Sequence[MappedTrack], index: int,
                   native: bool) -> tuple[SyncCalibration | None, int, bool]:
