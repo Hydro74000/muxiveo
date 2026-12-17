@@ -113,9 +113,10 @@ def test_subtitle_measurement_moves_text_subtitles_only_and_protects_bitmaps():
     for track in (srt, ass):
         assert track.sync_own == "user" and track.sync_calibration == CUTS.for_track("subtitle").to_dict()
         assert track.time_shift_ms == 400
-    # Image : coupes non recalables → position conservée (héritée de la source), protégée, avertissement.
+    # Image non éligible : coupes non recalables → position conservée (héritée de la source, constante : décalage
+    # conteneur forcé), protégée, avertissement.
     assert pgs.sync_own == "protected" and SyncCalibration.from_dict(pgs.sync_calibration) == SyncCalibration.linear(250)
-    assert pgs.sync_rewrite_mode == "" and len(warnings) == 1 and "#2" in warnings[0] and "donor.mkv" in warnings[0]
+    assert pgs.sync_rewrite_mode == "offset" and len(warnings) == 1 and "#2" in warnings[0] and "donor.mkv" in warnings[0]
 
 
 def test_constant_subtitle_measurement_forces_bitmap_container_offset_and_lifts_protection():
@@ -435,20 +436,33 @@ def test_automatic_subtitle_choice_prefers_text_and_measures_an_explicit_pgs(tmp
 
 
 def test_phase_a_job_reimported_recalibrates_a_protected_pgs_and_keeps_a_user_one(tmp_path):
-    """Job de la phase A réimporté : PGS ``protected`` recalé par la nouvelle mesure (synchro propre ``user``), PGS
-    ``user`` à 0 ms inchangé."""
-    tracks = _donor()
-    protected = TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle",
-                           time_shift_ms=300, sync_own="protected",
-                           sync_calibration=SyncCalibration.linear(300).to_dict())
-    user = TrackEntry(4, "subtitle", "PGS", "", "fra", "Image 2", file_id="src1", orig_codec="hdmv_pgs_subtitle",
-                      sync_own="user", sync_calibration=SyncCalibration.linear(0).to_dict())
-    tracks[2:3] = [protected]
-    tracks.append(user)
-    sources = _sources(tmp_path, tracks)
-    apply_measured_sync(MeasuredSync(CUTS, "subtitle", tracks[1]), sync_mode="container", sources=sources,
-                        sync_subtitles="mirror")
+    """Job exact de la phase A (PGS ``protected`` à +300 ms en décalage forcé, PGS ``user`` à 0 ms), exporté puis
+    relu par le lecteur des pistes du job : le PGS protégé est recalé par la nouvelle mesure (synchro propre
+    ``user``), le PGS ``user`` reste à 0 ms."""
+    def pgs_tracks() -> list[TrackEntry]:
+        return [TrackEntry(2, "subtitle", "PGS", "", "fra", "Image", file_id="src1", orig_codec="hdmv_pgs_subtitle"),
+                TrackEntry(4, "subtitle", "PGS", "", "fra", "Image 2", file_id="src1",
+                           orig_codec="hdmv_pgs_subtitle")]
+
+    old = [*_donor()[:2], *pgs_tracks()]
+    old[2].sync_own, old[2].time_shift_ms, old[2].sync_rewrite_mode = "protected", 300, "offset"
+    old[2].sync_calibration = SyncCalibration.linear(300).to_dict()
+    old[3].sync_own, old[3].sync_calibration = "user", SyncCalibration.linear(0).to_dict()
+    config = RemuxConfig(_sources(tmp_path, old), tmp_path / "out.mkv", [(1, 0), (1, 1), (1, 2), (1, 4)],
+                         sync_mode="container", sync_subtitles="mirror")
+    job = remux_config_to_exact_job(config, identity_selectors=True)
+    validate_job_contract(job, require_version=False)
+    fresh = [*_donor()[:2], *pgs_tracks()]
+    for track in fresh[2:]:
+        payload = next(item for item in job["tracks"]
+                       if item["selector"] == {"source": 1, "type": "subtitle", "id": track.mkv_tid})
+        apply_track_spec(track, payload)
+    protected, user = fresh[2:]
+    assert protected.sync_own == "protected" and user.sync_own == "user"
+    apply_measured_sync(MeasuredSync(CUTS, "subtitle", fresh[1]), sync_mode="container",
+                        sources=_sources(tmp_path, fresh), sync_subtitles="mirror")
     assert protected.sync_own == "user" and SyncCalibration.from_dict(protected.sync_calibration) == CUTS
+    assert protected.sync_rewrite_mode == ""  # décalage forcé de la protection levé avec elle
     assert user.sync_own == "user" and SyncCalibration.from_dict(user.sync_calibration) == SyncCalibration.linear(0)
 
 
@@ -613,6 +627,28 @@ def test_hybrid_pair_without_profile_builds_without_measuring(tmp_path, monkeypa
 
 
 # ── Relecture 3 ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_protected_dvb_at_its_mirror_position_stays_preparable(tmp_path):
+    """Physique, miroir, audio du donneur à +300 ms, calibration de source explicite à 0 : une mesure SRT à coupes
+    protège le DVB à +300 ms (position du miroir) en décalage conteneur forcé ; la préparation physique ne tente plus
+    de le réécrire."""
+    from core.workflows.physical_sync import preparation_commands
+
+    tracks = _donor(mirror_shift=300)
+    sources = _sources(tmp_path, tracks)
+    order = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2)]
+    calibrations = {"1": SyncCalibration.linear(0).to_dict()}
+    _mode, calibrations = apply_measured_sync(
+        MeasuredSync(CUTS, "subtitle", tracks[1]), sync_mode="physical", sources=sources, sync_subtitles="mirror",
+        sync_calibrations=calibrations, track_order=lambda: order)
+    dvb = tracks[2]
+    assert dvb.sync_own == "protected" and dvb.sync_rewrite_mode == "offset"
+    assert SyncCalibration.from_dict(dvb.sync_calibration) == SyncCalibration.linear(300) and dvb.time_shift_ms == 300
+    config = RemuxConfig(sources, tmp_path / "out.mkv", order, sync_mode="physical", sync_subtitles="mirror",
+                         sync_calibrations=calibrations)
+    prepared = [mapped.track for mapped, *_rest in preparation_commands(config, tmp_path, "ffmpeg")]
+    assert dvb not in prepared and tracks[1] in prepared
 
 
 @pytest.mark.parametrize(("case", "expected"), [("forced_offset", 0), ("audio_unmapped", 0)])

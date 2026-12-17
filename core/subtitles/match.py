@@ -74,6 +74,8 @@ _IMAGE_DUPLICATE = 0.92
 _IMAGE_RICH = 3.0
 _IMAGE_POSITION_FACTOR = 0.7
 _IMAGE_CHUNK = 256
+#: Écart admis entre la corrélation des vignettes en flottants 32 bits et celle de la ressemblance (64 bits).
+_IMAGE_BOUND_SLACK = 1e-4
 
 LOW_MARGIN_WARNING = "Ancrage peu marqué : plusieurs écarts possibles, confiance réduite."
 CADENCE_CONFLICT_WARNING = ("Les répliques suggèrent une autre conversion de cadence que celle des vidéos : "
@@ -564,8 +566,8 @@ def _image_uniqueness(items: list[_Item], cancel: _Cancel) -> None:
     starts = [item.start for item in items]
     for position, item in enumerate(items):
         cancel.tick()
-        if not item.identity or counts[item.identity] > 1 or not _rich(item.signature):
-            continue
+        if not item.identity or counts[item.identity] > 1 or not _rich(item.signature) or not vectors[position].any():
+            continue  # vignette uniforme : sa corrélation (nulle) ne borne pas sa ressemblance
         low = bisect.bisect_left(starts, item.start - UNIQUE_WINDOW_MS)
         high = bisect.bisect_right(starts, item.start + UNIQUE_WINDOW_MS)
         near = vectors[low:high] @ vectors[position]
@@ -589,8 +591,10 @@ def _image_score(ref: _Item, tgt: _Item) -> float:
 def _image_anchor_pairs(reference: list[_Item], target: list[_Item],
                         cancel: _Cancel) -> list[tuple[int, int, float]]:
     """Couples (réf., cible, score) d'images uniques identiques ou presque, sans contrainte de temps : même clé, ou
-    meilleure empreinte ≥ :data:`_IMAGE_ANCHOR_SCORE` avec une marge sur la suivante (corrélations calculées par
-    tranches de :data:`_IMAGE_CHUNK` lignes, mémoire bornée)."""
+    meilleure ressemblance ≥ :data:`_IMAGE_ANCHOR_SCORE` avec une marge sur la suivante. Les deux meilleures
+    ressemblances qui décident sont exactes : candidats examinés par corrélation décroissante (majorant de la
+    ressemblance) tant qu'un suivant peut changer la décision ; corrélations par tranches de :data:`_IMAGE_CHUNK`
+    lignes."""
     ref_positions = [position for position, item in enumerate(reference) if item.unique]
     tgt_positions = [position for position, item in enumerate(target) if item.unique]
     if not ref_positions or not tgt_positions:
@@ -598,25 +602,34 @@ def _image_anchor_pairs(reference: list[_Item], target: list[_Item],
     exact = {target[position].identity: position for position in tgt_positions}
     ref_vectors = _image_vectors([reference[position] for position in ref_positions])
     tgt_vectors = _image_vectors([target[position] for position in tgt_positions])
-    keep = min(4, len(tgt_positions))
     pairs: list[tuple[int, int, float]] = []
     for low in range(0, len(ref_positions), _IMAGE_CHUNK):
         cancel.check()
         block = ref_vectors[low:low + _IMAGE_CHUNK] @ tgt_vectors.T
-        best = np.argpartition(-block, keep - 1, axis=1)[:, :keep]
-        for row, candidates in enumerate(best):
+        order = np.argsort(-block, axis=1, kind="stable")
+        for row in range(block.shape[0]):
             cancel.tick()
             i = ref_positions[low + row]
             same = exact.get(reference[i].identity)
             if same is not None:
                 pairs.append((i, same, 1.0))
                 continue
-            scored = sorted(((_image_score(reference[i], target[tgt_positions[column]]), tgt_positions[column])
-                             for column in candidates.tolist()), reverse=True)
-            score, j = scored[0]
-            second = scored[1][0] if len(scored) > 1 else 0.0
-            if score >= _IMAGE_ANCHOR_SCORE and score - second >= _IMAGE_ANCHOR_MARGIN:
-                pairs.append((i, j, score))
+            best = second = 0.0
+            chosen = -1
+            for column in order[row].tolist():
+                bound = float(block[row, column]) + _IMAGE_BOUND_SLACK
+                # Suite décroissante : aucune image restante ne peut devenir une ancre ni réduire la marge de la
+                # meilleure (une fois faux, toujours faux).
+                if not ((bound >= _IMAGE_ANCHOR_SCORE and bound > best)
+                        or (best >= _IMAGE_ANCHOR_SCORE and bound > best - _IMAGE_ANCHOR_MARGIN and bound > second)):
+                    break
+                score = _image_score(reference[i], target[tgt_positions[column]])
+                if score > best:
+                    best, second, chosen = score, best, tgt_positions[column]
+                elif score > second:
+                    second = score
+            if chosen >= 0 and best >= _IMAGE_ANCHOR_SCORE and best - second >= _IMAGE_ANCHOR_MARGIN:
+                pairs.append((i, chosen, best))
     return pairs
 
 

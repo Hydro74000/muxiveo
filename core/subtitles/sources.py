@@ -110,16 +110,14 @@ def _route(path: Path, entry: dict, payload: dict, cancel_event: threading.Event
     return "matroska" if _native(path, payload, int(entry["index"]), cancel_event) else "ffmpeg"
 
 
-def _resolve(path: Path, payload: dict, stream: int | str | None, ffprobe: str,
-             cancel_event: threading.Event | None, cache: PreparationCache | None) -> dict:
-    """Entrée de sonde du flux désigné (mêmes sélecteurs que la lecture des répliques) ; omis : premier sous-titre
-    image du fichier."""
-    if stream is None:
-        found = next((item for item in _payload_streams(payload)
-                      if str(item.get("codec_name") or "").lower() in BITMAP_CODECS), None)
-        if found is None:
-            raise SubtitleSyncError(f"{path.name} : aucun sous-titre image (PGS, VobSub).")
-        return found
+class ImageStreamError(SubtitleSyncError):
+    """Fichier sans sous-titre image, ou flux désigné qui n'est ni PGS ni VobSub : requête à corriger."""
+
+
+def stream_entry(path: Path, payload: dict, stream: int | str, ffprobe: str,
+                 cancel_event: threading.Event | None, cache: PreparationCache | None) -> dict | None:
+    """Entrée de sonde du flux désigné (mêmes sélecteurs que la lecture des répliques : simples par la sonde, les
+    autres par FFprobe) ; ``None`` : aucun flux unique."""
     spec = stream.rstrip("?") if isinstance(stream, str) else stream
     index = resolve_subtitle_stream(payload, spec)
     if index is None and isinstance(spec, str):
@@ -128,12 +126,26 @@ def _resolve(path: Path, payload: dict, stream: int | str | None, ffprobe: str,
         except _NativeUnavailable:
             entries = []
         index = int(entries[0]["index"]) if len(entries) == 1 else None
-    entry = next((item for item in _payload_streams(payload) if str(item.get("index")) == str(index)), None)
-    if index is None or entry is None:
+    return next((item for item in _payload_streams(payload) if str(item.get("index")) == str(index)), None) \
+        if index is not None else None
+
+
+def _resolve(path: Path, payload: dict, stream: int | str | None, ffprobe: str,
+             cancel_event: threading.Event | None, cache: PreparationCache | None) -> dict:
+    """Entrée de sonde du flux désigné ; omis : premier sous-titre image du fichier."""
+    if stream is None:
+        found = next((item for item in _payload_streams(payload)
+                      if str(item.get("codec_name") or "").lower() in BITMAP_CODECS), None)
+        if found is None:
+            raise ImageStreamError(f"{path.name} : aucun sous-titre image (PGS, VobSub).")
+        return found
+    entry = stream_entry(path, payload, stream, ffprobe, cancel_event, cache)
+    if entry is None:
         raise missing_stream(stream, path)
     codec = str(entry.get("codec_name") or "").lower()
     if codec not in BITMAP_CODECS:
-        raise SubtitleSyncError(f"Flux {index} de {path.name} : ni PGS ni VobSub ({codec or 'codec inconnu'}).")
+        raise ImageStreamError(f"Flux {entry.get('index')} de {path.name} : ni PGS ni VobSub "
+                               f"({codec or 'codec inconnu'}).")
     return entry
 
 
@@ -428,6 +440,6 @@ def bitmap_signatures(track: BitmapTrack, *, store: SubtitleTrackStore | None = 
     return (store or shared_store()).get(request, cancel_event=cancel_event)
 
 
-__all__ = ["BITMAP_CODECS", "BITMAP_READER_VERSION", "BitmapTrack", "SIGNATURES_VERSION", "SIGNATURE_BYTES",
-           "bitmap_request", "bitmap_signatures", "load_bitmap_pair", "load_bitmap_track", "read_bitmap_track",
-           "source_files", "source_key"]
+__all__ = ["BITMAP_CODECS", "BITMAP_READER_VERSION", "BitmapTrack", "ImageStreamError", "SIGNATURES_VERSION",
+           "SIGNATURE_BYTES", "bitmap_request", "bitmap_signatures", "load_bitmap_pair", "load_bitmap_track",
+           "read_bitmap_track", "source_files", "source_key", "stream_entry"]

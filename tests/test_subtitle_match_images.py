@@ -247,3 +247,41 @@ def test_sparse_image_track_over_a_very_long_duration_stays_bounded() -> None:
     target = _as_text(spread, texts, lambda c: (c.start_ms + 300, c.end_ms + 300))
     measurement = measure_subtitle_sync(spread, target, signatures=signatures)
     assert COARSE_ACTIVITY_WARNING in measurement.warnings
+
+
+def test_anchor_margin_is_judged_on_final_scores_beyond_the_raw_preselection() -> None:
+    """Trois images très corrélées mais pénalisées (lignes, position) devant la vraie concurrente : la marge se juge
+    sur les deux meilleures ressemblances définitives, jamais sur une présélection brute."""
+    from core.subtitles import match as match_mod
+
+    rng = np.random.default_rng(21)
+    base = _thumb(rng, 1)
+    signature = _signature(base, ("un deux trois quatre",))
+    reference = [SubtitleCue(1000, 2000, "", cue_id=("r", 0), image="ref")]
+    target, signatures = [], {"ref": signature}
+    for index in range(3):  # corrélation brute ≈ 1, ressemblance divisée par les pénalités
+        key = f"penalized{index}"
+        signatures[key] = ImageSignature(signature.box, ((0.0, 0.4), (0.6, 1.0)), (0.4, 0.4), "top",
+                                         np.clip(base + rng.normal(0, 0.002, base.shape), 0, 1).astype(np.float32),
+                                         signature.pixels)
+        target.append(SubtitleCue(10_000 * (index + 1), 10_000 * (index + 1) + 1000, "", cue_id=("t", index),
+                                  image=key))
+    for index, noise in ((3, 0.03), (4, 0.035)):  # deux concurrentes proches : marge réelle < 0,05
+        key = f"close{index}"
+        signatures[key] = ImageSignature(signature.box, signature.lines, signature.ink, signature.position,
+                                         np.clip(base + rng.normal(0, noise, base.shape), 0, 1).astype(np.float32),
+                                         signature.pixels)
+        target.append(SubtitleCue(10_000 * (index + 1), 10_000 * (index + 1) + 1000, "", cue_id=("t", index),
+                                  image=key))
+    guard = match_mod._Cancel(None)
+    ref_items, tgt_items = match_mod._items(reference, guard, signatures), match_mod._items(target, guard, signatures)
+    for item in (*ref_items, *tgt_items):
+        item.unique = True
+    scores = sorted((match_mod._image_score(ref_items[0], item) for item in tgt_items), reverse=True)
+    assert scores[0] >= 0.9 and scores[0] - scores[1] < 0.05  # cas construit
+    assert match_mod._image_anchor_pairs(ref_items, tgt_items, guard) == []
+    signatures["close4"] = ImageSignature(signature.box, (), (), "top", base, (1, 100))  # concurrente écartée
+    tgt_items = match_mod._items(target, guard, signatures)
+    for item in tgt_items:
+        item.unique = True
+    assert [(i, j) for i, j, _score in match_mod._image_anchor_pairs(ref_items, tgt_items, guard)] == [(0, 3)]

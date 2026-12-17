@@ -8,6 +8,7 @@ répliques désignées par leur rang dans la piste (``id``), commun aux deux op�
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -97,6 +98,7 @@ def _subtitle_errors(exc: Exception, ctx: ExecutionContext) -> Exception:
     tel quel."""
     from core.subtitles.cues import IMAGE_SUBTITLES_UNSUPPORTED, MissingStreamError
     from core.subtitles.match import CalibrationUnusableError
+    from core.subtitles.sources import ImageStreamError
     from core.subtitles.store import StoreRefused
     from core.workflows.subtitle_sync_scan import NoEligibleStreamError, StreamSelectionError
     from core.workflows.sync_ownership import NOT_ELIGIBLE_SENTENCE
@@ -109,7 +111,8 @@ def _subtitle_errors(exc: Exception, ctx: ExecutionContext) -> Exception:
         return ApiError(ErrorCode.TOOL_MISSING, f"Outil introuvable : {tool} ({exc.filename}).") if tool else exc
     if str(exc) == IMAGE_SUBTITLES_UNSUPPORTED:
         return ApiError(ErrorCode.VALIDATION, NOT_ELIGIBLE_SENTENCE)
-    if isinstance(exc, (MissingStreamError, StreamSelectionError, NoEligibleStreamError, StoreRefused)):
+    if isinstance(exc, (MissingStreamError, StreamSelectionError, NoEligibleStreamError, StoreRefused,
+                        ImageStreamError)):
         return _validation(exc)
     return exc
 
@@ -474,7 +477,7 @@ def subtitle_export_images(request: SubtitleExportImagesRequest, ctx: ExecutionC
         raise ApiError(ErrorCode.VALIDATION, f"Dossier {folder} inutilisable : {exc}") from exc
     names = [_image_name(_rank(cue.cue_id, position)) for position, (cue, _state) in enumerate(shown)]
     if not request.force:
-        taken = [name for name in names if (folder / name).exists()]
+        taken = [name for name in names if os.path.lexists(folder / name)]  # lien pendant compris
         if taken:
             raise ApiError(ErrorCode.OUTPUT_EXISTS, f"{len(taken)} PNG déjà présent(s) dans {folder} (premier : "
                                                     f"{taken[0]}) ; rien n'est écrit sans « force ».")

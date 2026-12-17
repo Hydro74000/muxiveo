@@ -148,8 +148,8 @@ def test_acoustic_branch_is_unpaired_and_reads_bitmap_states(monkeypatch, tmp_pa
     # Piste image : intervalles de ses états d'écran (aucune lecture historique FFmpeg).
     states = (SubtitleCue(1000.0, 2000.0, "", cue_id=("p", 0), image="a"),
               SubtitleCue(3000.0, 4500.0, "", cue_id=("p", 1), image="b"))
-    monkeypatch.setattr(SubtitleSyncScanner, "bitmap_tracks", lambda self, sides, cache=None: (
-        [SubtitleCueTrack("bitmap", "hdmv_pgs_subtitle", "fre", (1920, 1080), states)], {}))
+    monkeypatch.setattr(SubtitleSyncScanner, "bitmap_cues", lambda self, path, stream, cache=None, pin=False: (
+        SubtitleCueTrack("bitmap", "hdmv_pgs_subtitle", "fre", (1920, 1080), states), None))
     monkeypatch.setattr(SubtitleSyncScanner, "historic_cues", lambda *_a, **_k: pytest.fail("lecture historique"))
     measurement = _scanner().measure(tmp_path / "ref.mkv", "0:a:0", tmp_path / "t.mkv", 2, is_ref_sub=False,
                                      target=SubtitleTrackInfo(codec="hdmv_pgs_subtitle"))

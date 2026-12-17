@@ -69,8 +69,8 @@ def _mkv(path: Path, film, **kwargs) -> Path:
     seul est lu, comme par FFmpeg, depuis son premier PTS)."""
     sup_path = _sup(path.with_suffix(".sup"), film, **kwargs)
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=5:d=1", "-copyts", "-i",
-                    str(sup_path), "-map", "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "copy", str(path)],
-                   check=True, timeout=120)
+                    str(sup_path), "-map", "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "copy",
+                    "-metadata:s:s:0", "language=fra", str(path)], check=True, timeout=120)
     return path
 
 
@@ -119,13 +119,18 @@ def test_standalone_sup_is_measured_on_its_own_axis(tmp_path) -> None:
 
 
 def test_short_sup_without_final_clear_falls_back_on_its_state_activity(tmp_path) -> None:
-    """Trop peu d'images pour l'appariement : corrélation de l'activité des états (dernier état ouvert : fin finie)."""
+    """Trop peu d'images pour l'appariement : corrélation de l'activité des états ; ``.sup`` autonome sans effacement
+    final (dernier état ouvert : fin finie), sur son axe (depuis son premier PTS, règle B4)."""
+    from core.subtitles.sources import read_bitmap_track
+
     film = _film(9, seed=5)
     reference = _mkv(tmp_path / "ref.mkv", film, final_clear=False)
-    target = _mkv(tmp_path / "tgt.mkv", film, shift_s=0.6, x=260, final_clear=False)
+    target = _sup(tmp_path / "tgt.sup", film, shift_s=0.6, x=260, final_clear=False)
+    assert read_bitmap_track(target).track.states[-1].end_ns is None  # dernier état resté ouvert
     measurement = SubtitleSyncScanner().measure(reference, None, target, None)
     assert measurement.method == "correlation"
-    assert abs(measurement.calibration.segments[0].shift_ms + 600) <= 20
+    # Cible sur son axe : réplique i à t_i − t_0 ; référence (MKV) à t_i → écart = t_0.
+    assert abs(measurement.calibration.segments[0].shift_ms - film[0][0] * 1000) <= 20
 
 
 # ── Contrats publics : subtitle.cues, sync.subtitle_compare, sync-scan ────────────────────────────────────────────
@@ -219,13 +224,16 @@ def test_sync_scan_auto_detects_image_subtitles_without_audio(tmp_path, kind) ->
         target = _pgs_without_audio(tmp_path / "tgt.mkv", film, shift_s=1.0, x=230)
     result = _service("sync.scan", {"ref": str(reference), "target": str(target)},
                       ports={"video_fps": lambda _path: None})
+    from tests._json_schema import result_errors
+
+    assert result_errors("sync.scan", result) == []  # méthode « image » publiée par le schéma
     assert result.subtitle_match is not None and result.subtitle_match.method in ("image", "correlation")
     shift = result.calibration["segments"][0]["shift_ms"]
     # .sup autonome : axe depuis son premier PTS (6 s) ; .idx et MKV : temps du fichier.
     assert abs(shift - (5000.0 if kind == "sup" else -1000.0)) <= 20, shift
 
 
-def test_sync_scan_explicit_incompatible_selector_is_diagnosed(tmp_path, capsys) -> None:
+def test_sync_scan_explicit_incompatible_selector_is_diagnosed(tmp_path, capsys, qt_app) -> None:
     from core.service.errors import ApiError, ErrorCode
 
     film = _film(12, seed=10)
@@ -242,8 +250,10 @@ def test_sync_scan_explicit_incompatible_selector_is_diagnosed(tmp_path, capsys)
     assert "Aucun flux ne correspond à « 0:a:0 » dans tgt.sup" in capsys.readouterr().err
 
 
-def test_audio_master_against_a_pgs_only_target_uses_its_screen_states(tmp_path, monkeypatch) -> None:
-    """Master audio seul, donneur PGS seul (type auto) : branche acoustique sur les intervalles des états d'écran."""
+@pytest.mark.parametrize("selector", [None, "0:s:m:language:fra"])
+def test_audio_master_against_a_pgs_only_target_uses_its_screen_states(tmp_path, monkeypatch, selector) -> None:
+    """Master audio seul, donneur PGS seul (type auto, sélecteur omis ou désignant la piste par sa langue) : branche
+    acoustique sur les intervalles des états d'écran."""
     from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
     from core.workflows.sync_calibration import SyncCalibration
 
@@ -259,8 +269,11 @@ def test_audio_master_against_a_pgs_only_target_uses_its_screen_states(tmp_path,
         return SyncCalibration.linear(-250), 0.7
 
     monkeypatch.setattr(SubtitleSyncScanner, "acoustic_calibration", acoustic)
-    result = _service("sync.scan", {"ref": str(reference), "target": str(target)},
-                      ports={"video_fps": lambda _path: None})
+    request = {"ref": str(reference), "target": str(target)}
+    if selector is not None:
+        request["stream_target"] = selector
+    monkeypatch.setattr(SubtitleSyncScanner, "historic_cues", lambda *_a, **_k: pytest.fail("lecture texte"))
+    result = _service("sync.scan", request, ports={"video_fps": lambda _path: None})
     assert result.calibration["segments"][0]["shift_ms"] == -250.0
     assert seen[0][0] == "0:a:0" and len(seen[0][1]) == len(film)
     assert all(abs(start - round(film_start * 1000)) <= 1 for (start, _end), (film_start, _stop, _lines)
@@ -324,3 +337,31 @@ def test_images_of_a_real_sup_are_exported_by_the_cli(tmp_path, capsys) -> None:
         data = Path(item["file"]).read_bytes()
         assert data[:8] == b"\x89PNG\r\n\x1a\n" and data[25] == 6  # RGBA
         assert (item["x"], item["y"]) == (200, 880)
+
+
+def test_export_images_of_a_text_track_is_a_validation_error(tmp_path) -> None:
+    from core.service.errors import ApiError, ErrorCode
+
+    film = _film(5, seed=16)
+    srt = _srt(tmp_path / "vf.srt", film)
+    media = tmp_path / "film.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=5:d=1", "-i", str(srt), "-map",
+                    "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "srt", str(media)], check=True, timeout=120)
+    for request in ({"input": str(srt)}, {"input": str(media)}, {"input": str(media), "stream": "0:1"}):
+        with pytest.raises(ApiError) as caught:
+            _service("subtitle.export_images", {**request, "output_dir": str(tmp_path / "png")})
+        assert caught.value.code is ErrorCode.VALIDATION, (request, caught.value)
+
+
+def test_sync_scan_auto_without_audio_nor_eligible_subtitle_is_a_validation_error(tmp_path) -> None:
+    from core.service.errors import ApiError, ErrorCode
+
+    film = _film(5, seed=17)
+    reference = _mkv(tmp_path / "ref.mkv", film)
+    video_only = tmp_path / "video.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=5:d=1", "-c:v", "ffv1",
+                    str(video_only)], check=True, timeout=120)
+    with pytest.raises(ApiError) as caught:
+        _service("sync.scan", {"ref": str(reference), "target": str(video_only)},
+                 ports={"video_fps": lambda _path: None})
+    assert caught.value.code is ErrorCode.VALIDATION and "video.mkv" in str(caught.value)

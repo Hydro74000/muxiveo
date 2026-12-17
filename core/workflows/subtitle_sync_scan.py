@@ -405,7 +405,7 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
 def auto_sync_stream(ffprobe: str, path: Path, *, cancel_event=None, cache: PreparationCache | None = None) -> str:
     """Flux d'une analyse ``auto`` au sélecteur omis : fichier de sous-titres autonome (``.sup``, ``.idx``) → son
     premier sous-titre ; média avec audio (ou sonde impossible) → ``0:a:0`` (historique) ; sans audio → premier
-    sous-titre éligible (texte avant image)."""
+    sous-titre éligible (texte avant image), sinon :class:`NoEligibleStreamError`."""
     suffix = Path(path).suffix.lower()
     if suffix in IMAGE_FILE_SUFFIXES:
         return "0:s:0"
@@ -420,7 +420,10 @@ def auto_sync_stream(ffprobe: str, path: Path, *, cancel_event=None, cache: Prep
     if any(item.get("codec_type") == "audio" for item in items):
         return "0:a:0"
     found = next(iter(_eligible_in_order(items)), None)
-    return f"0:{found['index']}" if found is not None else "0:a:0"
+    if found is None:
+        raise NoEligibleStreamError(f"Aucune piste audio ni sous-titre éligible (texte, PGS, VobSub) dans "
+                                    f"{Path(path).name}.")
+    return f"0:{found['index']}"
 
 
 def with_cadence_method(calibration: SyncCalibration, method: str | None) -> SyncCalibration:
@@ -567,8 +570,10 @@ class SubtitleSyncScanner:
 
     def is_bitmap(self, path: Path, stream: int | str | None, info: SubtitleTrackInfo | None,
                   cache: PreparationCache | None = None) -> bool:
-        """Piste PGS / VobSub : codec de l'inspection, suffixe du fichier, sinon sonde (sélecteur simple)."""
-        from core.subtitles.cues import _payload_streams, cached_subtitle_payload, resolve_subtitle_stream
+        """Piste PGS / VobSub : codec de l'inspection, suffixe du fichier, sinon sonde (tout sélecteur : mêmes règles
+        que la lecture des répliques ; omis : premier sous-titre)."""
+        from core.subtitles.cues import _payload_streams, cached_subtitle_payload
+        from core.subtitles.sources import stream_entry
 
         codec = ((info.codec if info is not None else None) or "").lower()
         if codec:
@@ -576,13 +581,18 @@ class SubtitleSyncScanner:
         suffix = Path(path).suffix.lower()
         if suffix in IMAGE_FILE_SUFFIXES or suffix in TEXT_FILE_SUFFIXES:
             return suffix in IMAGE_FILE_SUFFIXES
+        event = self._event()
         try:
-            payload = cached_subtitle_payload(Path(path), self.ffprobe, self._event(), cache)
+            payload = cached_subtitle_payload(Path(path), self.ffprobe, event, cache)
         except SubtitleSyncError:
+            if event is not None and event.is_set():
+                raise
             return False
-        index = resolve_subtitle_stream(payload, stream)
-        entry = next((item for item in _payload_streams(payload) if str(item.get("index")) == str(index)), {})
-        return str(entry.get("codec_name") or "").lower() in BITMAP_SUBTITLE_CODECS
+        if stream is None:
+            entry = next((item for item in _payload_streams(payload) if item.get("codec_type") == "subtitle"), None)
+        else:
+            entry = stream_entry(Path(path), payload, stream, self.ffprobe, event, cache)
+        return str((entry or {}).get("codec_name") or "").lower() in BITMAP_SUBTITLE_CODECS
 
     def _run(self, command: list[str], *, timeout: float = 60.0, **kwargs) -> subprocess.CompletedProcess:
         return run_interruptible(command, timeout=timeout, error=SubtitleSyncError,
@@ -981,7 +991,7 @@ class SubtitleSyncScanner:
             # Conversion imposée (case du Synchro Studio cochée) : répliques comparées sur ses temps, comme l'ancien
             # ``scan(target_time_scale=…)`` ; aucun rapport n'est déduit d'une corrélation acoustique.
             explicit = cadence.explicit if cadence is not None and not cadence.refused else None
-            target_cues = (list(self.bitmap_tracks([(target_source, target_stream_index)], cache)[0][0].cues)
+            target_cues = (list(self.bitmap_cues(target_source, target_stream_index, cache)[0].cues)
                            if bitmap else self.historic_cues(target_source, target_stream_index))
             if explicit is not None and explicit.time_stretch_ratio != 1.0:
                 scale = float(explicit.time_stretch_ratio)

@@ -128,9 +128,9 @@ class SyncReviewZone(Model):
 class SubtitleMatchResult(Model):
     """Appariement des répliques d'une mesure sous-titre ↔ sous-titre."""
 
-    method: Literal["text", "layout", "correlation"] = field(
-        description="text : texte des répliques ; layout : indices neutres (langues différentes) ; correlation : "
-                    "corrélation historique (repli).")
+    method: Literal["text", "layout", "image", "correlation"] = field(
+        description="text : texte des répliques ; layout : indices neutres (langues différentes, image ↔ texte) ; "
+                    "image : empreintes (image ↔ image) ; correlation : corrélation de l'activité (repli).")
     pairs: int = field(description="Couples de répliques retenus.", minimum=0)
     median_delta_ms: float | None = field(description="Écart médian des débuts sous la calibration (null sans couple).")
     review_zones: tuple[SyncReviewZone, ...] = field(description="Jonctions sans position sûre, à relire.")
@@ -286,10 +286,16 @@ def sync_scan(request: SyncScanRequest, ctx: ExecutionContext) -> SyncScanResult
 
         # Sélecteur omis : résolu par fichier (sous-titres autonomes → sous-titre ; média avec audio → « 0:a:0 »,
         # historique ; sans audio → premier sous-titre éligible), jamais « audio » conclu sur un défaut.
-        if stream_target is None:
-            stream_target = auto_sync_stream(ffprobe, request.target, cancel_event=ctx.cancel.event, cache=probe_cache)
-        if stream_ref is None:
-            stream_ref = auto_sync_stream(ffprobe, request.ref, cancel_event=ctx.cancel.event, cache=probe_cache)
+        from core.workflows.subtitle_sync_scan import NoEligibleStreamError
+
+        try:
+            if stream_target is None:
+                stream_target = auto_sync_stream(ffprobe, request.target, cancel_event=ctx.cancel.event,
+                                                 cache=probe_cache)
+            if stream_ref is None:
+                stream_ref = auto_sync_stream(ffprobe, request.ref, cancel_event=ctx.cancel.event, cache=probe_cache)
+        except NoEligibleStreamError as exc:
+            raise ApiError(ErrorCode.VALIDATION, str(exc)) from exc
         # Sélecteurs donnés établis par la sonde (sinon refus ou arrêt) ; défaut « 0:a:0 » : historique, la mesure
         # tranche ; même fichier : flux effectifs établis et distincts. Type d'un flux établi : celui de la sonde,
         # sinon détection.

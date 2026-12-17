@@ -164,6 +164,8 @@ def apply_subtitle_measurement(
         if getattr(track, "sync_own", "") == SYNC_OWN_USER and not measured.replaces_user_sync(track):
             continue
         if subtitle_sync_eligible(track):
+            if getattr(track, "sync_own", "") == SYNC_OWN_PROTECTED and sync_rewrite_forced_offset(track):
+                track.sync_rewrite_mode = ""  # décalage forcé posé par la protection (jobs de la phase A) : levé avec elle
             own_track_payload(track, calibration)
             moved.append(track)
         elif constant:
@@ -172,6 +174,10 @@ def apply_subtitle_measurement(
             moved.append(track)
         else:
             own_track_payload(track, kept[id(track)], SYNC_OWN_PROTECTED)
+            if not kept[id(track)].changes_timeline:
+                # Position constante : décalage conteneur forcé, jamais de préparation physique (impossible pour
+                # cette image), comme la politique du panneau Conteneur.
+                track.sync_rewrite_mode = SYNC_REWRITE_MODE_OFFSET
             warn(PROTECTED_WARNING.format(track=getattr(track, "mkv_tid", "?"), source=source_name))
     return moved
 

@@ -149,6 +149,26 @@ def test_images_render_thumbnails_and_frames_once(qt_app):
     assert images.thumbnail("inconnue", 24) is None and images.framed(None, 192) is None
 
 
+def test_images_of_an_extreme_plane_stay_bounded_and_oversized_ones_are_not_cached(qt_app):
+    """Plan admissible mais extrême (2 × 1024) : image cadrée bornée en largeur et en hauteur ; une image plus
+    grande que le cache est rendue sans être gardée."""
+    from core.subtitles.pgs import track_from_segments
+    from core.subtitles.sources import BitmapTrack
+    from tests.test_subtitles_pgs import clear, show, stamped
+    from ui.widgets.subtitle_images import MAX_IMAGE_PX, SubtitleImages
+
+    track = track_from_segments(stamped((1.0, show([[1, 1]] * 600, x=0, y=100, plane=(2, 1024))),
+                                        (2.0, clear(plane=(2, 1024)))))
+    images = SubtitleImages(cache_bytes=1024)
+    images.add_track(BitmapTrack(track, 0, "sup", "hdmv_pgs_subtitle", 0))
+    key = next(state.key for state in track.states if state.key)
+    framed = images.framed(key, 360)
+    assert framed is not None and framed.height() <= 360 and framed.width() >= 1
+    thumb = images.thumbnail(key, 10_000)
+    assert thumb is not None and thumb.height() <= MAX_IMAGE_PX and thumb.width() <= MAX_IMAGE_PX
+    assert images.framed(key, 360) is not framed and images._cached == 0  # trop grandes pour ce cache
+
+
 def test_compare_view_draws_image_thumbnails_and_says_text_is_unavailable(qt_app):
     from PySide6.QtCore import QPoint
 
