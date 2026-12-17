@@ -377,16 +377,19 @@ def test_seeking_into_the_final_mkv_finds_and_renders_the_recalibrated_image(tmp
     assert max(reference) == 255
     for seek_s, then_s in ((11.6, 1.0), (11.6, 2.6)):  # 12,6 s et 14,2 s
         assert frame(output, seek_s, then_s) == reference, (seek_s, then_s)
-    for seek_s, then_s in ((11.0, 0.6), (15.0, 0.6)):  # 11,6 s et 15,6 s : rien
+    # Rien à 11,6 s (recherche avant l'instant d'origine 9 s) ni à 15,6 s (lecture continue après l'affichage).
+    for seek_s, then_s in ((8.6, 3.0), (11.6, 4.0)):
         assert max(frame(output, seek_s, then_s)) == 0, (seek_s, then_s)
 
 
 def _loudness(path: Path, windows) -> list[float]:
-    """Niveau efficace de la première piste audio de ``path`` dans chaque fenêtre (s)."""
+    """Niveau efficace de la première piste audio de ``path`` dans chaque fenêtre (s), aux horodatages du fichier
+    (``-copyts``, silence complété depuis 0)."""
     import numpy as np
 
-    pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", "8000",
-                          "-f", "f32le", "-"], check=True, capture_output=True, timeout=120).stdout
+    pcm = subprocess.run(["ffmpeg", "-v", "error", "-copyts", "-i", str(path), "-map", "0:a:0",
+                          "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "8000", "-f", "f32le", "-"],
+                         check=True, capture_output=True, timeout=120).stdout
     samples = np.frombuffer(pcm, np.float32)
     return [float(np.sqrt(np.mean(samples[int(a * 8000):int(b * 8000)] ** 2))) for a, b in windows]
 
@@ -416,3 +419,7 @@ def test_a_rewritten_audio_and_a_late_bitmap_of_one_input_keep_their_own_times(t
     # Audio : [0 ; 2 s) gardé, silence de 3 s inséré, [2 s ; 4 s) repris à 5 s.
     before, gap, after = _loudness(output, ((0.5, 1.5), (2.5, 4.5), (5.5, 6.5)))
     assert before > 0.05 and after > 0.05 and gap < 0.005, (before, gap, after)  # sinus lavfi : 0,088
+    first = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-read_intervals", "%+#1",
+                            "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(output)],
+                           check=True, capture_output=True, text=True, timeout=60).stdout.replace(",", " ").split()
+    assert first and abs(float(first[0])) <= 0.05, first  # premier paquet audio du MKV final à zéro (AC-3 : 32 ms)
