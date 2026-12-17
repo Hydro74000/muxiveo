@@ -258,8 +258,8 @@ class SubtitleSyncMeasurement:
     #: ``none``, ``explicit``, ``video`` ou ``inferred``.
     cadence_provenance: str
     confidence: float
-    #: ``text``, ``layout`` (langues différentes, image ↔ texte), ``image`` (image ↔ image), ``correlation`` (repli)
-    #: ou ``acoustic`` (référence audio, cible sous-titre).
+    #: ``text``, ``ocr`` (texte reconnu d'une piste image), ``layout`` (langues différentes, image ↔ texte), ``image``
+    #: (image ↔ image), ``correlation`` (repli) ou ``acoustic`` (référence audio, cible sous-titre).
     method: str
     correlation_confidence: float | None = None
     warnings: tuple[str, ...] = ()
@@ -321,15 +321,15 @@ def _items(cues: Sequence[SubtitleCue], cancel: _Cancel, signatures: ImageSignat
         cancel.tick()
         gap = cue.start_ms - previous_end if previous_end is not None else 10_000.0
         previous_end = cue.end_ms
-        if cue.image is not None:
-            signature = signatures.get(cue.image) if signatures is not None else None
+        if _image_only(cue):
+            signature = signatures.get(cue.image) if signatures is not None and cue.image else None
             items.append(_Item(index, cue, cue.start_ms, cue.end_ms, "", frozenset(), _layout(cue), max(0.0, gap),
                                signature=signature, identity=f"\0{cue.image}" if cue.image else ""))
             continue
         norm = normalize_text(cue.plain or cue.text)
         items.append(_Item(index, cue, cue.start_ms, cue.end_ms, norm, _trigrams(norm), _layout(cue), max(0.0, gap),
                            masks=_char_masks(norm), identity=norm))
-    if items and all(item.cue.image is not None for item in items):
+    if items and all(_image_only(item.cue) for item in items):
         _image_uniqueness(items, cancel)
         return items
     by_text: dict[str, list[float]] = defaultdict(list)
@@ -528,10 +528,20 @@ def _text_anchor_pairs(reference: list[_Item], target: list[_Item], cancel: _Can
 
 
 # ── Images ──────────────────────────────────────────────────────────────────────────────────────────────────────
+def _image_only(cue: SubtitleCue) -> bool:
+    """Réplique image sans texte (sans OCR, ou image non reconnue)."""
+    return cue.image is not None and not cue.text
+
+
 def _pairing_mode(reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue]) -> str:
-    """``text`` (deux pistes texte), ``image`` (deux pistes image) ou ``mixed`` (image ↔ texte)."""
-    images = [all(cue.image is not None for cue in cues) for cues in (reference, target)]
+    """``text`` (deux pistes texte, texte OCR compris), ``image`` (deux pistes image sans texte) ou ``mixed``."""
+    images = [all(_image_only(cue) for cue in cues) for cues in (reference, target)]
     return "image" if all(images) else "mixed" if any(images) else "text"
+
+
+def _read_by_ocr(*tracks: Sequence[SubtitleCue]) -> bool:
+    """Texte d'au moins une piste reconnu par OCR (réplique image qui porte un texte)."""
+    return any(cue.image is not None and cue.text for cues in tracks for cue in cues)
 
 
 def _image_vectors(items: Sequence[_Item]) -> np.ndarray:
@@ -642,7 +652,7 @@ def _amount(item: _Item) -> float | None:
     """Quantité de texte d'une réplique, comparable entre image et texte après normalisation par la piste : image =
     largeur encrée de ses lignes en hauteurs de ligne (part couverte × largeur / hauteur) ; texte = caractères
     visibles. ``None`` : inconnue (image sans empreinte, texte vide)."""
-    if item.cue.image is not None:
+    if _image_only(item.cue):
         signature = item.signature
         if signature is None or not signature.lines:
             return None
@@ -663,7 +673,7 @@ def _normalized_amounts(items: Sequence[_Item]) -> list[float | None]:
 
 
 def _lines_of(item: _Item) -> int | None:
-    if item.cue.image is not None:
+    if _image_only(item.cue):
         return len(item.signature.lines) if item.signature is not None and item.signature.lines else None
     return item.layout.lines
 
@@ -1972,13 +1982,18 @@ def measure_subtitle_sync(
         cadence=cadence_mismatch,
         cadence_provenance=provenance,
         confidence=confidence,
-        method=_method(mode, same),
+        method=_method(mode, same, _read_by_ocr(reference, target)),
         warnings=tuple(dict.fromkeys(warnings)),
     )
 
 
-def _method(mode: str, same: bool) -> str:
-    return "image" if mode == "image" else "text" if same else "layout"
+def _method(mode: str, same: bool, ocr: bool = False) -> str:
+    """``image``, ``ocr`` (texte reconnu d'une piste image, même langue), ``text`` ou ``layout``."""
+    if mode == "image":
+        return "image"
+    if same:
+        return "ocr" if ocr else "text"
+    return "layout"
 
 
 def _placed_span(calibration: SyncCalibration, cues: Sequence[SubtitleCue]) -> tuple[float, float] | None:
@@ -2017,7 +2032,7 @@ class SubtitleComparison:
     unmatched_target: tuple[CueId, ...]
     removed_reference: tuple[CueId, ...]
     removed_target: tuple[CueId, ...]
-    #: ``text`` (même langue), ``layout`` (indices neutres) ou ``image`` (empreintes).
+    #: ``text`` (même langue), ``ocr`` (texte reconnu d'une image), ``layout`` (indices neutres) ou ``image``.
     method: str
     warnings: tuple[str, ...] = ()
 
@@ -2115,7 +2130,7 @@ def compare_under_calibration(
     same = mode == "text" and same_language(reference, target, reference_language, target_language)
     ref_placed, ref_removed = _placed(reference, reference_calibration, guard)
     tgt_placed, tgt_removed = _placed(target, calibration, guard)
-    method = _method(mode, same)
+    method = _method(mode, same, _read_by_ocr(reference, target))
     guard.check()
     if not ref_placed or not tgt_placed:
         return SubtitleComparison((), tuple(cue.cue_id for cue in ref_placed if cue.cue_id is not None),

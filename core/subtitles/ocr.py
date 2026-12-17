@@ -1,0 +1,175 @@
+"""OCR des sous-titres image : lignes de chaque état d'écran (fond noir, hauteur du moteur, marge droite) reconnues
+par lots, texte et confiance gardés par image (moteur, modèle, prétraitement, clé d'image)."""
+from __future__ import annotations
+
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from typing import Any
+
+import numpy as np
+
+from core.ocr.engine import MAX_BATCH, MAX_WIDTH, OcrEngine, OcrUnavailable
+
+from . import pgs, vobsub
+from .budget import BudgetExceeded, DecodeBudget
+from .cues import CANCELLED_MESSAGE, SubtitleCue, SubtitleSyncError
+from .signature import _lines
+
+#: Version du prétraitement (clé du cache) ; seuil d'opacité de l'encre ; marge verticale d'une ligne (part de sa
+#: hauteur) ; textes gardés en mémoire.
+PREPROCESS_VERSION = 1
+_OPAQUE = 128
+_VERTICAL_PAD = 0.15
+_CACHE_LIMIT = 50_000
+_CACHE: OrderedDict[tuple[Any, ...], OcrText] = OrderedDict()
+_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class OcrText:
+    """Texte reconnu d'une image : lignes, confiance (la plus faible des lignes)."""
+
+    lines: tuple[str, ...]
+    confidence: float
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+def _resized(gray: np.ndarray, height: int) -> np.ndarray:
+    """Image redimensionnée à ``height`` lignes, proportions gardées (interpolation bilinéaire)."""
+    rows, columns = gray.shape
+    width = max(1, round(columns * height / rows))
+    y = np.clip((np.arange(height) + 0.5) * rows / height - 0.5, 0, rows - 1)
+    x = np.clip((np.arange(width) + 0.5) * columns / width - 0.5, 0, columns - 1)
+    y0, x0 = np.floor(y).astype(int), np.floor(x).astype(int)
+    y1, x1 = np.minimum(y0 + 1, rows - 1), np.minimum(x0 + 1, columns - 1)
+    wy, wx = (y - y0)[:, None], (x - x0)[None, :]
+    source = gray.astype(np.float32)
+    top = source[y0][:, x0] * (1 - wx) + source[y0][:, x1] * wx
+    bottom = source[y1][:, x0] * (1 - wx) + source[y1][:, x1] * wx
+    return np.clip(np.rint(top * (1 - wy) + bottom * wy), 0, 255).astype(np.uint8)
+
+
+def state_lines(rgba: np.ndarray, engine: OcrEngine) -> list[np.ndarray]:
+    """Lignes d'une image RGBA prêtes pour le moteur : composées sur fond noir, en niveaux de gris, recadrées sur
+    leur encre (marge verticale), à la hauteur du moteur, marge droite et largeur minimale ajoutées (noir), largeur
+    bornée."""
+    alpha = rgba[..., 3].astype(np.float32) / 255
+    gray = (rgba[..., 0] * 0.299 + rgba[..., 1] * 0.587 + rgba[..., 2] * 0.114) * alpha
+    mask = rgba[..., 3] >= _OPAQUE
+    lines = []
+    for top, bottom in _lines(mask.sum(axis=1)):
+        columns = np.flatnonzero(mask[top:bottom].any(axis=0))
+        if not columns.size:
+            continue
+        pad = max(1, round((bottom - top) * _VERTICAL_PAD))
+        low, high = max(0, top - pad), min(gray.shape[0], bottom + pad)
+        line = _resized(gray[low:high, columns[0]:columns[-1] + 1], engine.line_height)
+        width = min(MAX_WIDTH, max(engine.min_width, line.shape[1] + engine.right_margin))
+        framed = np.zeros((engine.line_height, width), dtype=np.uint8)
+        framed[:, :min(line.shape[1], width)] = line[:, :width]
+        lines.append(framed)
+    return lines
+
+
+def _cache_key(engine: OcrEngine, model: str, key: str) -> tuple[Any, ...]:
+    return (engine.name, model, PREPROCESS_VERSION, engine.line_height, engine.min_width, engine.right_margin, key)
+
+
+def recognize_states(track: Any, engine: OcrEngine, language: str, *, cancel: Callable[[], bool] | None = None,
+                     budget: DecodeBudget | None = None) -> dict[str, OcrText]:
+    """Texte de chaque image d'une piste lue (``BitmapTrack``) : clé d'image → texte. Langue sans modèle (``und``
+    comprise, règle du banc B5) : :class:`OcrUnavailable`. Images déjà reconnues reprises du cache ; rendu refusé par le
+    budget : image laissée sans texte."""
+    from core.lang_tags import language_key
+
+    language = language_key(language)
+    model = engine.model(language) if language else None
+    if model is None:
+        raise OcrUnavailable(f"langue « {language or 'und'} » sans modèle OCR")
+    module = pgs if isinstance(track.track, pgs.PgsTrack) else vobsub
+    budget = budget or DecodeBudget()
+    found: dict[str, OcrText] = {}
+    pending: list[tuple[str, list[np.ndarray]]] = []
+    seen: set[str] = set()
+    for state in track.track.states:
+        if cancel is not None and cancel():
+            raise SubtitleSyncError(CANCELLED_MESSAGE)
+        key = state.key
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        with _LOCK:
+            cached = _CACHE.get(_cache_key(engine, model, key))
+        if cached is not None:
+            found[key] = cached
+            continue
+        try:
+            with module.rendered(state, budget=budget) as image:
+                lines = state_lines(image.rgba, engine) if image.rgba is not None and not image.warnings else []
+        except BudgetExceeded:
+            lines = []
+        if lines:
+            pending.append((key, lines))
+    _recognize(pending, engine, model, language, found, cancel)
+    return found
+
+
+def _recognize(pending: list[tuple[str, list[np.ndarray]]], engine: OcrEngine, model: str, language: str,
+               found: dict[str, OcrText], cancel: Callable[[], bool] | None) -> None:
+    """Lignes reconnues par lots d'au plus :data:`MAX_BATCH`, rendues à leur image."""
+    batch: list[np.ndarray] = []
+    owners: list[str] = []
+    results: dict[str, list[tuple[str, float]]] = {}
+
+    def flush() -> None:
+        if not batch:
+            return
+        if cancel is not None and cancel():
+            raise SubtitleSyncError(CANCELLED_MESSAGE)
+        for owner, line in zip(owners, engine.recognize(batch, language)):
+            results.setdefault(owner, []).append((line.text.strip(), float(line.confidence)))
+        batch.clear()
+        owners.clear()
+
+    for key, lines in pending:
+        for line in lines:
+            if len(batch) == MAX_BATCH:
+                flush()
+            batch.append(line)
+            owners.append(key)
+    flush()
+    for key, _lines_of_key in pending:
+        read = [(text, confidence) for text, confidence in results.get(key, []) if text]
+        text = OcrText(tuple(text for text, _confidence in read),
+                       min((confidence for _text, confidence in read), default=0.0))
+        found[key] = text
+        with _LOCK:
+            _CACHE[_cache_key(engine, model, key)] = text
+            while len(_CACHE) > _CACHE_LIMIT:
+                _CACHE.popitem(last=False)
+
+
+def with_ocr_text(cues: Sequence[SubtitleCue], texts: dict[str, OcrText]) -> list[SubtitleCue]:
+    """Répliques image complétées du texte reconnu (clé d'image gardée : vignettes, export) ; image sans texte
+    reconnu : inchangée (appariée par image)."""
+    out = []
+    for cue in cues:
+        found = texts.get(cue.image) if cue.image else None
+        if found is None or not found.lines:
+            out.append(cue)
+            continue
+        out.append(replace(cue, text=found.text, plain=" ".join(found.lines), lines=found.lines))
+    return out
+
+
+def clear_cache() -> None:
+    with _LOCK:
+        _CACHE.clear()
+
+
+__all__ = ["OcrText", "PREPROCESS_VERSION", "clear_cache", "recognize_states", "state_lines", "with_ocr_text"]

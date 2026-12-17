@@ -38,6 +38,7 @@ if TYPE_CHECKING:
         SubtitleComparison,
         SubtitleSyncMeasurement,
     )
+    from core.ocr.engine import OcrSession
     from core.subtitles.sources import BitmapTrack
     from core.workflows.preparation_cache import PreparationCache
 
@@ -513,10 +514,13 @@ class SubtitleSyncScanner:
         ffprobe: str = "ffprobe",
         *,
         cancel_event=None,
+        ocr: OcrSession | None = None,
     ) -> None:
+        """``ocr`` : session OCR (texte des pistes image) ; ``None`` : appariement des images par empreinte."""
         self.ffmpeg = str(ffmpeg)
         self.ffprobe = str(ffprobe)
         self.cancel_event = cancel_event
+        self.ocr = ocr
 
     def _event(self) -> threading.Event | None:
         """Annulation sous la forme attendue par les lecteurs d'images (événement, rappel consulté)."""
@@ -529,8 +533,11 @@ class SubtitleSyncScanner:
         return CallbackEvent(self.cancel_event.is_set)
 
     def bitmap_tracks(self, sides: list[tuple[Path, int | str | None]], cache: PreparationCache | None = None,
+                      languages: list[str | None] | None = None,
                       ) -> tuple[list[SubtitleCueTrack], ImageSignatures]:
-        """Pistes image (PGS, VobSub) lues par le magasin, admises ensemble, et empreintes de leurs images."""
+        """Pistes image (PGS, VobSub) lues par le magasin, admises ensemble, et empreintes de leurs images ; session OCR
+        présente : texte reconnu ajouté aux répliques (``languages`` : langue de chaque piste, sinon celle du
+        fichier)."""
         from core.subtitles.cues import cached_subtitle_payload
         from core.subtitles.sources import bitmap_signatures, load_bitmap_pair, load_bitmap_track
 
@@ -543,11 +550,33 @@ class SubtitleSyncScanner:
                                         cache=cache) for path, stream in sides]
         tracks: list[SubtitleCueTrack] = []
         signatures: dict = {}
-        for (path, _stream), bitmap in zip(sides, loaded):
+        for number, ((path, _stream), bitmap) in enumerate(zip(sides, loaded)):
             payload = cached_subtitle_payload(Path(path), self.ffprobe, event, cache)
-            tracks.append(bitmap_cue_track(Path(path), bitmap, payload))
+            track = bitmap_cue_track(Path(path), bitmap, payload)
+            if self.ocr is not None:
+                language = (languages[number] if languages is not None and number < len(languages) else None)
+                track = self._with_ocr(track, bitmap, language or bitmap.language)
+            tracks.append(track)
             signatures.update(bitmap_signatures(bitmap, cancel_event=event))
         return tracks, signatures
+
+    def _with_ocr(self, track: SubtitleCueTrack, bitmap: BitmapTrack, language: str) -> SubtitleCueTrack:
+        """Répliques image complétées du texte reconnu ; moteur absent, langue sans modèle ou échec : images seules et
+        avertissement (appariement par empreinte)."""
+        from core.ocr.engine import OcrError, OcrUnavailable
+        from core.subtitles.ocr import recognize_states, with_ocr_text
+
+        assert self.ocr is not None
+        try:
+            texts = recognize_states(bitmap, self.ocr.engine(), language, cancel=self._cancelled)
+        except OcrUnavailable as exc:
+            return replace(track, warnings=(*track.warnings, f"OCR inactif ({exc.reason}) : appariement par image."))
+        except OcrError as exc:
+            return replace(track, warnings=(*track.warnings, f"OCR en échec ({exc}) : appariement par image."))
+        return replace(track, cues=tuple(with_ocr_text(track.cues, texts)))
+
+    def _cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
 
     def bitmap_cues(self, path: Path, stream: int | str | None, cache: PreparationCache | None = None, *,
                     pin: bool = False) -> tuple[SubtitleCueTrack, BitmapTrack]:
@@ -1065,7 +1094,9 @@ class SubtitleSyncScanner:
                 log(f"{len(texts[owner].cues)} répliques lues pour {owner}.")
         signatures: ImageSignatures = {}
         if images:
-            tracks, signatures = self.bitmap_tracks([(path, stream) for _owner, path, stream in images], cache)
+            languages = {"la cible": target.language, "la référence": reference.language}
+            tracks, signatures = self.bitmap_tracks([(path, stream) for _owner, path, stream in images], cache,
+                                                    [languages[owner] for owner, _path, _stream in images])
             for (owner, _path, _stream), track in zip(images, tracks):
                 texts[owner] = track
                 log(f"{len(track.cues)} images lues pour {owner}.")

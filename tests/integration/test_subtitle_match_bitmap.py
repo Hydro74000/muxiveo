@@ -365,3 +365,43 @@ def test_sync_scan_auto_without_audio_nor_eligible_subtitle_is_a_validation_erro
         _service("sync.scan", {"ref": str(reference), "target": str(video_only)},
                  ports={"video_fps": lambda _path: None})
     assert caught.value.code is ErrorCode.VALIDATION and "video.mkv" in str(caught.value)
+
+
+def _perfect_engine(path: Path, film):
+    """Moteur simulé qui « lit » chaque ligne rendue d'une piste réelle (empreinte de la ligne → texte vrai)."""
+    import hashlib
+
+    from core.ocr.engine import OcrLine, SimulatedOcrEngine
+    from core.subtitles import pgs
+    from core.subtitles.ocr import state_lines
+    from core.subtitles.sources import read_bitmap_track
+
+    engine = SimulatedOcrEngine()
+    truth: dict[str, str] = {}
+    states = [state for state in read_bitmap_track(path).track.states if state.key]
+    for state, (_start, _stop, lines) in zip(states, film):
+        with pgs.rendered(state) as image:
+            for line, text in zip(state_lines(image.rgba, engine), lines):
+                truth[hashlib.sha1(line.tobytes()).hexdigest()] = text
+    engine.read = lambda line: OcrLine(truth.get(hashlib.sha1(line.tobytes()).hexdigest(), ""), 0.95)
+    return engine
+
+
+def test_ocr_text_of_a_pgs_track_is_matched_against_an_srt(tmp_path) -> None:
+    from core.ocr.engine import OcrSession
+    from core.subtitles import ocr as ocr_mod
+
+    ocr_mod.clear_cache()
+    film = _film(60, seed=18)
+    target = _mkv(tmp_path / "tgt.mkv", film)
+    reference = _srt(tmp_path / "ref.srt", film, shift_s=0.7)
+    engine = _perfect_engine(target, film)
+    with OcrSession(lambda: engine) as session:
+        measurement = SubtitleSyncScanner(ocr=session).measure(reference, None, target, None)
+    assert measurement.method == "ocr" and engine.closed
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [700.0]
+    assert len(measurement.pairs) >= 0.95 * len(film) and {pair.kind for pair in measurement.pairs} <= {"text", "group"}
+    with OcrSession() as missing:  # aucune extension : appariement par la mise en page, signalé
+        fallback = SubtitleSyncScanner(ocr=missing).measure(reference, None, target, None)
+    assert fallback.method == "layout"
+    assert any("OCR inactif (OCR non installé)" in warning for warning in fallback.warnings)
