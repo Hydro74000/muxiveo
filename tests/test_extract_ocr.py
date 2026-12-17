@@ -248,3 +248,67 @@ def test_language_edited_in_the_table_is_used(tmp_path: Path) -> None:
     info = _info(tmp_path / "piste.sup", language="und")
     plan = ex.plan_track(info, "s:0", convert="srt", language="fre")
     assert plan.language == "fre" and plan.default_name == "piste.fre.t0.srt"
+
+
+def test_track_menu_toggles_the_output_conversion(qt_app, monkeypatch) -> None:
+    import ui.panels.remux_panel.widgets.track_table as track_table_module
+    from core.workflows.remux_models import TrackEntry
+    from ui.panels.remux_panel.widgets.track_table import _TrackTable
+
+    class FakeAction:
+        def __init__(self, label: str) -> None:
+            self.label, self.checked, self.enabled, self.tooltip = label, False, True, ""
+
+        def setCheckable(self, _value: bool) -> None:  # noqa: N802 (API Qt)
+            pass
+
+        def setChecked(self, value: bool) -> None:  # noqa: N802
+            self.checked = value
+
+        def isChecked(self) -> bool:  # noqa: N802
+            return self.checked
+
+        def setEnabled(self, value: bool) -> None:  # noqa: N802
+            self.enabled = value
+
+        def setToolTip(self, text: str) -> None:  # noqa: N802
+            self.tooltip = text
+
+    menus: list[list[FakeAction]] = []
+    wanted = ["Convertir en SRT par OCR à la sortie"]
+
+    class FakeMenu:
+        def __init__(self, *_args) -> None:
+            self.actions: list[FakeAction] = []
+            menus.append(self.actions)
+
+        def addAction(self, label):  # noqa: N802
+            self.actions.append(FakeAction(label))
+            return self.actions[-1]
+
+        def setToolTipsVisible(self, _value: bool) -> None:  # noqa: N802
+            pass
+
+        def exec(self, *_args):
+            from core.i18n import translate_text
+
+            action = next(item for item in self.actions if item.label == translate_text(wanted[0]))
+            action.checked = not action.checked  # Qt bascule l'action cochable avant de la rendre
+            return action
+
+    monkeypatch.setattr(track_table_module, "QMenu", FakeMenu)
+    table = _TrackTable()
+    entry = TrackEntry(mkv_tid=3, track_type="subtitle", codec="hdmv_pgs_subtitle", display_info="",
+                       language="fre", title="", orig_codec="hdmv_pgs_subtitle")
+    table.append_tracks("#5588ff", [entry])
+    table.set_ocr_conversion_provider(lambda _entry: "")
+    changed: list[bool] = []
+    table.order_changed.connect(lambda: changed.append(True))
+    point = table.visualRect(table.model().index(0, 0)).center()
+    table._on_context_menu(point)
+    assert entry.subtitle_convert == "srt" and changed
+    assert table.item(0, table.COL_CODEC).toolTip()  # picto « converti en SRT par OCR »
+    table.set_ocr_conversion_provider(lambda _entry: "extension OCR non installée (page Extensions)")
+    table._on_context_menu(point)  # décochable même sans extension
+    assert entry.subtitle_convert == "" and not table.item(0, table.COL_CODEC).toolTip()
+    table.close()

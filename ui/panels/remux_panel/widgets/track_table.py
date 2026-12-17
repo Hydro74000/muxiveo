@@ -6,7 +6,7 @@ import copy
 from collections.abc import Callable
 
 from PySide6.QtCore import QRect, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPalette
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -621,8 +621,12 @@ class _TrackTable(QTableWidget):
 
     @staticmethod
     def _apply_subtitle_conversion_hint(item: QTableWidgetItem, entry: TrackEntry) -> None:
-        """Picto + infobulle si le sous-titre sera converti pour Matroska (ex. MOV_TEXT → SRT)."""
+        """Picto + infobulle si le sous-titre sera converti pour Matroska (ex. MOV_TEXT → SRT) ou en SRT par OCR."""
         if entry.track_type != "subtitle" or entry.embedded_caption_parent_id:
+            return
+        if entry.subtitle_convert:
+            item.setIcon(_convert_icon(_C.ACCENT, 13))
+            item.setToolTip(translate_text("Converti en SRT par OCR à la sortie (extension mvo-ocr)"))
             return
         try:
             target, _warning = plan_subtitle_codec(entry.orig_codec or entry.codec)
@@ -1141,6 +1145,11 @@ class _TrackTable(QTableWidget):
                     continue
                 self._refresh_info_cell(row, entry)
                 self._set_action_cell(row, entry)
+                codec_item = self.item(row, self.COL_CODEC)
+                if codec_item is not None:  # picto de conversion (OCR choisie ou retirée)
+                    codec_item.setIcon(QIcon())
+                    codec_item.setToolTip("")
+                    self._apply_subtitle_conversion_hint(codec_item, entry)
                 return True
         finally:
             self.blockSignals(False)
@@ -1299,13 +1308,19 @@ class _TrackTable(QTableWidget):
             menu = QMenu(self)
             action_extract = menu.addAction(translate_text("Extraire…"))
             action_ocr = None
+            action_convert = None
             ocr_reason = self._ocr_conversion(entry)
             if ocr_reason is not None:
                 action_ocr = menu.addAction(translate_text("Extraire en SRT (OCR)…"))
                 action_ocr.setEnabled(not ocr_reason)
+                action_convert = menu.addAction(translate_text("Convertir en SRT par OCR à la sortie"))
+                action_convert.setCheckable(True)
+                action_convert.setChecked(bool(entry.subtitle_convert))
+                action_convert.setEnabled(not ocr_reason or bool(entry.subtitle_convert))  # décochable toujours
                 if ocr_reason:
                     menu.setToolTipsVisible(True)
                     action_ocr.setToolTip(ocr_reason)
+                    action_convert.setToolTip(ocr_reason)
             action_studio = None
             action_sync = None
             action_cancel = None
@@ -1324,6 +1339,10 @@ class _TrackTable(QTableWidget):
                 self.extract_requested.emit(entry, "stream")
             elif action_ocr is not None and chosen is action_ocr:
                 self.extract_requested.emit(entry, "ocr")
+            elif action_convert is not None and chosen is action_convert:
+                entry.subtitle_convert = "srt" if action_convert.isChecked() else ""
+                self.refresh_entry_info(entry.entry_id)
+                self.order_changed.emit()
             elif action_studio is not None and chosen is action_studio:
                 self._open_sync_studio(entry)
             elif action_cancel is not None and chosen is action_cancel:

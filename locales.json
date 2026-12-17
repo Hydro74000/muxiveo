@@ -13114,5 +13114,13 @@
   "Version installée refusée : {reason}.": {
     "fra": "Version installée refusée : {reason}.",
     "eng": "Installed version refused: {reason}."
+  },
+  "Convertir en SRT par OCR à la sortie": {
+    "fra": "Convertir en SRT par OCR à la sortie",
+    "eng": "Convert to SRT through OCR in the output"
+  },
+  "Converti en SRT par OCR à la sortie (extension mvo-ocr)": {
+    "fra": "Converti en SRT par OCR à la sortie (extension mvo-ocr)",
+    "eng": "Converted to SRT through OCR in the output (mvo-ocr extension)"
   }
 }
