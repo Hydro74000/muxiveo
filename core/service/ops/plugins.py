@@ -46,6 +46,9 @@ def plugin_status(spec: plugins.PluginSpec, config: Any, feed: list[dict] | None
         "compatible": spec.supports(platform),
         "status": "" if spec.supports(platform) else "plate-forme non prise en charge",
     }
+    problem = "" if installed is not None else plugins.installed_problem(spec)
+    if problem:  # version installée mais refusée : motif rendu, jamais « non installée » seul
+        status["status"] = f"version installée refusée : {problem}"
     if spec is plugins.TRT:
         rife = getattr(config, "tool_muxiveo_rife", None) or ""
         trt = detect_gpu_acceleration(rife, trt_plugin=str(installed.path) if installed else "").trt

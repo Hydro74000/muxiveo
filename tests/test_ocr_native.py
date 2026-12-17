@@ -160,3 +160,22 @@ def test_ocr_extension_is_declared_with_its_interface() -> None:
     assert plugins.OCR.check({"abi": 1}) is None and plugins.OCR.check({"abi": 2})
     assert plugins.OCR.supports("linux-x86_64") and plugins.OCR.supports("windows-x86_64")
     assert plugins.OCR.supports("macos-arm64") and not plugins.OCR.pinned_release
+
+
+def test_refused_installed_version_keeps_its_reason(monkeypatch) -> None:
+    from core.ocr.native import conversion_unavailable
+    from core.service.ops.plugins import plugin_status
+
+    monkeypatch.setattr(plugins, "platform_tag", lambda *_a, **_k: "linux-x86_64")
+    base = plugins.plugins_root() / plugins.OCR_PLUGIN_ID
+    version = base / "0.2.0"
+    version.mkdir(parents=True)
+    (version / "manifest.json").write_text(json.dumps({"name": "mvo-ocr", "abi": 2}), encoding="utf-8")
+    (base / "current.json").write_text(json.dumps({"version": "0.2.0", "dir": "0.2.0"}), encoding="utf-8")
+    assert plugins.installed_plugin(plugins.OCR) is None
+    assert plugins.installed_problem(plugins.OCR) == "Interface OCR incompatible"
+    with pytest.raises(OcrUnavailable, match="inutilisable : Interface OCR incompatible"):
+        NativeOcrEngine.installed()
+    assert conversion_unavailable("fre") == "extension OCR inutilisable : Interface OCR incompatible"
+    status = plugin_status(plugins.OCR, object(), None)
+    assert status["installed_version"] is None and "Interface OCR incompatible" in status["status"]

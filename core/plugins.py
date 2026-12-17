@@ -252,6 +252,29 @@ def installed_plugin(spec: PluginSpec, root: Path | None = None, platform: str |
     return InstalledPlugin(version, path, manifest)
 
 
+def installed_problem(spec: PluginSpec, root: Path | None = None, platform: str | None = None) -> str:
+    """Motif du refus d'une version installée inutilisable (interface incompatible, fichiers manquants…), « » si
+    aucune version n'est installée ou si elle est utilisable : :func:`installed_plugin` la refuse sans le dire."""
+    platform = platform or platform_tag()
+    base = _plugin_dir(spec, root)
+    try:
+        pointer = json.loads((base / _POINTER).read_text(encoding="utf-8"))
+        path = base / str(pointer["dir"])
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return f"pointeur de version illisible ({exc})"
+    if platform is None:
+        return "plate-forme non prise en charge"
+    if path.parent != base or not path.is_dir():
+        return "version installée introuvable"
+    try:
+        _validate(spec, path, platform)
+    except PluginError as exc:
+        return str(exc)
+    return ""
+
+
 def main_file(spec: PluginSpec, plugin: InstalledPlugin, platform: str | None = None) -> Path:
     """Exécutable ou bibliothèque principale d'une extension installée."""
     platform = platform or platform_tag() or ""
@@ -741,6 +764,7 @@ __all__ = [
     "fetch_feed",
     "install",
     "installed_plugin",
+    "installed_problem",
     "lease_for",
     "leases_for",
     "main_file",

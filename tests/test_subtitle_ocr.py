@@ -85,6 +85,15 @@ def test_lines_are_cut_on_black_at_the_engine_height_with_margins_on_four_sides(
     assert second.max() > 180  # jaune sur noir : clair
 
 
+def test_margin_never_takes_ink_from_the_neighbouring_line() -> None:
+    rgba = np.zeros((90, 80, 4), dtype=np.uint8)
+    rgba[2:42, 10:70] = (255, 255, 255, 255)  # deux lignes de 40 px séparées de 3 px (marge de 6 px)
+    rgba[45:85, 10:70] = (255, 255, 255, 255)
+    first, second = state_lines(rgba, SimulatedOcrEngine(min_width=1, right_margin=0))
+    assert 47 - np.flatnonzero(first.max(axis=1) > 128)[-1] >= 3  # bas de la première ligne : noir, pas la suivante
+    assert np.flatnonzero(second.max(axis=1) > 128)[0] >= 3
+
+
 def test_line_touching_the_image_edge_gets_its_margin_in_black() -> None:
     rgba = np.zeros((12, 80, 4), dtype=np.uint8)
     rgba[0:12, 0:60] = (255, 255, 255, 255)  # encre jusqu'aux bords haut, bas et gauche de l'image

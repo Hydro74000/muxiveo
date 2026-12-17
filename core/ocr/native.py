@@ -97,7 +97,8 @@ class NativeOcrEngine:
         """Moteur de l'extension installée ; :class:`OcrUnavailable` (« OCR non installé ») sans elle."""
         found = plugins.installed_plugin(plugins.OCR)
         if found is None:
-            raise OcrUnavailable(NOT_INSTALLED)
+            problem = plugins.installed_problem(plugins.OCR)
+            raise OcrUnavailable(f"extension OCR inutilisable : {problem}" if problem else NOT_INSTALLED)
         return cls(plugins.main_file(plugins.OCR, found), found.path)
 
     @property
@@ -150,7 +151,9 @@ def conversion_unavailable(language: str, translate: Callable[..., str] = _plain
 
     found = plugins.installed_plugin(plugins.OCR)
     if found is None:
-        return translate("extension OCR non installée (page Extensions)")
+        problem = plugins.installed_problem(plugins.OCR)
+        return (translate("extension OCR inutilisable : {reason}", reason=problem) if problem
+                else translate("extension OCR non installée (page Extensions)"))
     try:
         routes = json.loads((found.path / "routes.json").read_text(encoding="utf-8"))["languages"]
     except (OSError, ValueError, KeyError, TypeError):

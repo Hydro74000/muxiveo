@@ -18,9 +18,9 @@ from .cues import CANCELLED_MESSAGE, SubtitleCue, SubtitleSyncError
 from .signature import _lines
 
 #: Version du prétraitement (clé du cache) ; seuil d'opacité de l'encre ; marge noire autour d'une ligne, sur les quatre
-#: côtés (part de sa hauteur : CER 0,298 → 0,260 % sur le corpus réel du banc B5, sans marge horizontale avant) ; textes
-#: gardés en mémoire.
-PREPROCESS_VERSION = 2
+#: côtés, sans l'encre des lignes voisines (part de sa hauteur : CER 0,298 → 0,260 % sur le corpus réel du banc B5, sans
+#: marge horizontale avant) ; textes gardés en mémoire.
+PREPROCESS_VERSION = 3
 _OPAQUE = 128
 _MARGIN = 0.15
 _CACHE_LIMIT = 50_000
@@ -65,13 +65,17 @@ def state_lines(rgba: np.ndarray, engine: OcrEngine) -> list[np.ndarray]:
     gray = (rgba[..., 0] * 0.299 + rgba[..., 1] * 0.587 + rgba[..., 2] * 0.114) * alpha
     mask = rgba[..., 3] >= _OPAQUE
     lines = []
-    for top, bottom in _lines(mask.sum(axis=1)):
+    bands = list(_lines(mask.sum(axis=1)))
+    for rank, (top, bottom) in enumerate(bands):
         columns = np.flatnonzero(mask[top:bottom].any(axis=0))
         if not columns.size:
             continue
         pad = max(1, round((bottom - top) * _MARGIN))
         crop = np.zeros((bottom - top + 2 * pad, columns[-1] - columns[0] + 1 + 2 * pad), dtype=np.float32)
-        low, high = max(0, top - pad), min(gray.shape[0], bottom + pad)
+        # Marge recopiée jusqu'à l'encre des lignes voisines seulement (le reste reste noir).
+        previous = bands[rank - 1][1] if rank else 0
+        following = bands[rank + 1][0] if rank + 1 < len(bands) else gray.shape[0]
+        low, high = max(0, previous, top - pad), min(gray.shape[0], following, bottom + pad)
         left, right = max(0, columns[0] - pad), min(gray.shape[1], columns[-1] + 1 + pad)
         crop[low - (top - pad):high - (top - pad), left - (columns[0] - pad):right - (columns[0] - pad)] = \
             gray[low:high, left:right]

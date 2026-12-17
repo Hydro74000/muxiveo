@@ -370,8 +370,10 @@ class ExtensionsPanel(QWidget):
         installed = getattr(state, "installed", None)
         card = self._ocr_card
         self._place(card, compatible=compatible or installed is not None)
+        problem = "" if installed is not None else plugins.installed_problem(plugins.OCR)
         card.status.setText(_busy_status(state) or (
             _installed_status(installed) if installed is not None else
+            translate_text("Version installée refusée : {reason}.", reason=problem) if problem else
             translate_text("Non installée : les sous-titres image sont appariés par l'image.")
         ))
         published = bool(getattr(state, "target", ""))

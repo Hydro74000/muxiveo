@@ -13106,5 +13106,13 @@
   "SRT (OCR, Matroska)": {
     "fra": "SRT (OCR, Matroska)",
     "eng": "SRT (OCR, Matroska)"
+  },
+  "extension OCR inutilisable : {reason}": {
+    "fra": "extension OCR inutilisable : {reason}",
+    "eng": "OCR extension unusable: {reason}"
+  },
+  "Version installée refusée : {reason}.": {
+    "fra": "Version installée refusée : {reason}.",
+    "eng": "Installed version refused: {reason}."
   }
 }
