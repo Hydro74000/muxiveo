@@ -155,12 +155,12 @@ def plan_sync_rewrites(
 def require_conversions_done(config: RemuxConfig) -> None:
     """Après les préparations : aucune piste sélectionnée encore à convertir par OCR (sinon l'image serait copiée à
     la place du texte demandé) ; ``RemuxError``."""
-    selected = {(int(item[0]), str(item[2])) for item in config.track_order if len(item) > 2}
-    for source in config.sources:
-        for track in source.tracks:
-            if converted(track) and (not selected or (source.file_index, track.entry_id) in selected):
-                raise RemuxError(f"Conversion OCR non réalisée pour le sous-titre image #{track.mkv_tid} : "
-                                 "jamais copié en image.")
+    from core.workflows.remux_mapping import resolve_mapped_tracks
+
+    for mapped in resolve_mapped_tracks(config):  # pistes réellement en sortie, quelle que soit la forme de l'ordre
+        if converted(mapped.track):
+            raise RemuxError(f"Conversion OCR non réalisée pour le sous-titre image #{mapped.stream_index} : "
+                             "jamais copié en image.")
 
 
 def audio_rewrite_preserve_source(track) -> bool:

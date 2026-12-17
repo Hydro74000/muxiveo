@@ -1095,6 +1095,7 @@ class EncodeWorkflow(QObject):
                 append_stream_maps_and_attachments=self._append_stream_maps_and_attachments,
                 append_strict_interleave_mux_flags=self._append_strict_interleave_mux_flags,
                 append_container_metadata_args=self._append_container_metadata_args,
+                resolve_track_assembly_and_offset_remap=self._resolve_track_assembly_and_offset_remap,
             )
         ).build(
             config,
@@ -5880,6 +5881,7 @@ class EncodeWorkflow(QObject):
                 video_map_key=self._video_map_key,
                 append_offset_aux_inputs=self._append_offset_aux_inputs,
                 build_offset_specs=lambda config, **kwargs: _build_offset_specs_plan(config, **kwargs),
+                resolve_track_assembly_and_offset_remap=self._resolve_track_assembly_and_offset_remap,
                 video_map_arg=_video_map_arg_plan,
                 append_stream_maps_and_attachments=self._append_stream_maps_and_attachments,
                 append_strict_interleave_mux_flags=self._append_strict_interleave_mux_flags,

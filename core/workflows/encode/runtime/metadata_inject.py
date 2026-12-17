@@ -8,7 +8,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from core.bluray import append_ffmpeg_input_args
 from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwargs
@@ -18,7 +18,7 @@ from core.runner import TaskCancelledError, TaskSignals
 from core.workflows.encode.domain import should_reinject_static_hdr_metadata
 from core.workflows.encode.domain.codecs import uses_two_pass_video
 from core.workflows.encode.models import EncodeConfig, EncodeError
-from core.workflows.encode.planning.track_assembly import build_track_input_paths, resolve_track_assembly
+from core.workflows.encode.planning.track_assembly import build_track_input_paths
 from core.workflows.encode.planning.plan_models import EncodePlan
 from core.workflows.encode.planning.subtitle_inputs import plan_isolated_subtitle_inputs
 from core.workflows.encode.planning.offsets import track_offset_ms
@@ -135,6 +135,8 @@ class MetadataInjectRunnerCallbacks:
     video_map_key: Callable[[EncodeConfig], tuple[Path, int, str]]
     append_offset_aux_inputs: Callable[..., tuple[int, dict[tuple[Path, int, str], tuple[int, int]]]]
     build_offset_specs: Callable[..., object]
+    #: Assemblage des pistes avec la réécriture de synchro et les conversions OCR (mécanisme commun des routes FFmpeg).
+    resolve_track_assembly_and_offset_remap: Callable[..., tuple[Any, dict[tuple[Path, int, str], tuple[int, int]]]]
     video_map_arg: Callable[..., str]
     append_stream_maps_and_attachments: Callable[..., None]
     append_strict_interleave_mux_flags: Callable[[list[str]], None]
@@ -1036,33 +1038,28 @@ class MetadataInjectRunner:
                 resolved_subtitle_tracks = list(encode_plan.resolved_subtitle_tracks)
                 video_key = cb.video_map_key(config)
                 video_default_map = (0, 0)
-                track_assembly = resolve_track_assembly(
-                    config,
-                    encode_plan,
+                # FFmpeg ramène chaque entrée à zéro : le départ voulu de la vidéo
+                # remplace son décalage configuré (entrée auxiliaire -itsoffset).
+                offset_lookup = dict(encode_plan.offset_lookup)
+                offset_lookup[("video", Path(video_source), int(video_stream))] = intended_video_ms
+                # Réécriture de synchro et conversions OCR comme les autres routes FFmpeg (jamais un décalage seul).
+                track_assembly, offset_remap = cb.resolve_track_assembly_and_offset_remap(
+                    cmd=recon_cmd,
+                    config=config,
+                    plan=dataclasses.replace(encode_plan, offset_lookup=offset_lookup),
                     source_idx=recon_source_idx,
                     track_input_paths=build_track_input_paths(
                         leading_inputs=[current_video_input],
                         all_sources=all_sources,
                     ) + subtitle_inputs.paths,
+                    start_input_index=next_input_index,
                     sync_remap=sync_remap,
                     video_default_map=video_default_map,
                     video_fallback_input=current_video_input,
+                    allow_sync_rewrite=True,
+                    sync_rewrite_work_dir=tmp,
+                    signals=signals,
                 )
-
-                # FFmpeg ramène chaque entrée à zéro : le départ voulu de la vidéo
-                # remplace son décalage configuré (entrée auxiliaire -itsoffset).
-                offset_lookup = dict(encode_plan.offset_lookup)
-                offset_lookup[("video", Path(video_source), int(video_stream))] = intended_video_ms
-                next_input_index, offset_remap = cb.append_offset_aux_inputs(
-                    recon_cmd,
-                    cb.build_offset_specs(
-                        config,
-                        track_mappings=list(track_assembly.track_mappings),
-                        offset_lookup=offset_lookup,
-                    ),
-                    start_input_index=next_input_index,
-                )
-                _ = next_input_index
 
                 recon_cmd.extend([
                     "-map",

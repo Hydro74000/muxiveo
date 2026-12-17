@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from core.bluray import append_ffmpeg_input_args, is_bluray_playlist
 from core.i18n import translate_text
@@ -42,12 +42,10 @@ from core.subprocess_utils import (
 )
 from core.workflows.encode.models import EncodeConfig, EncodeError, VideoEncodeSettings
 from core.workflows.encode.planning.offsets import track_offset_ms as _track_offset_ms_plan
-from core.workflows.encode.planning.offsets import build_offset_specs as _build_offset_specs_plan
 from core.workflows.encode.planning.plan_models import EncodePlan, MaterializedContainerMetadataPlan
 from core.workflows.encode.planning.subtitle_inputs import plan_isolated_subtitle_inputs
 from core.workflows.encode.planning.track_assembly import (
     build_track_input_paths as _build_track_input_paths_plan,
-    resolve_track_assembly as _resolve_track_assembly_plan,
 )
 from core.workflows.encode.domain.codecs import (
     is_option_token as _is_option_token,
@@ -433,6 +431,8 @@ class NvenccRuntimeRemuxBuilderCallbacks:
     append_stream_maps_and_attachments: Callable[..., None]
     append_strict_interleave_mux_flags: Callable[[list[str]], None]
     append_container_metadata_args: Callable[..., None]
+    #: Assemblage des pistes avec la réécriture de synchro et les conversions OCR (mécanisme commun des routes FFmpeg).
+    resolve_track_assembly_and_offset_remap: Callable[..., tuple[Any, dict[tuple[Path, int, str], tuple[int, int]]]]
 
 
 class NvenccRuntimeRemuxBuilder:
@@ -486,24 +486,19 @@ class NvenccRuntimeRemuxBuilder:
             leading_inputs=(encoded_video,),
             all_sources=all_sources,
         ) + subtitle_inputs.paths
-        track_assembly = _resolve_track_assembly_plan(
-            config,
-            plan,
+        # Réécriture de synchro et conversions OCR comme les autres routes FFmpeg (jamais un décalage seul).
+        track_assembly, offset_remap = cb.resolve_track_assembly_and_offset_remap(
+            cmd=cmd,
+            config=config,
+            plan=plan,
             source_idx=source_idx_shifted,
             track_input_paths=track_input_paths,
+            start_input_index=metadata_inputs.next_input_index,
             sync_remap=sync_remap,
+            allow_sync_rewrite=True,
+            signals=signals,
             include_video=False,
         )
-        _next_input_index, offset_remap = cb.append_offset_aux_inputs(
-            cmd,
-            _build_offset_specs_plan(
-                config,
-                track_mappings=list(track_assembly.track_mappings),
-                offset_lookup=dict(plan.offset_lookup),
-            ),
-            start_input_index=metadata_inputs.next_input_index,
-        )
-        _ = _next_input_index
 
         cmd.extend(["-map", "0:v:0"])
         cmd.extend(["-c:v", "copy"])

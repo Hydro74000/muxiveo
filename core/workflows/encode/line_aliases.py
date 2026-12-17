@@ -43,14 +43,21 @@ def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Pat
     sous-titres la suit. Délais : celui qui désigne la ligne (identifiant) prime ; un délai sans ligne désignée vaut
     pour les lignes du flux qui n'en ont pas de propre."""
     seen: dict[tuple[Path, int], int] = {}
+    first: dict[tuple[str, Path, int], str | None] = {}
     moved: dict[tuple[str, int], Path] = {}
-    for kind, rank, path, index, _entry in _lines(config):
+    for kind, rank, path, index, entry in _lines(config):
         count = seen.get((path, index), 0)
         seen[(path, index)] = count + 1
+        first.setdefault((kind, path, index), entry)
         if count:
             target = alias(path, count)
             if target is not None:  # alias impossible : lignes fusionnées comme avant (avertissement émis)
                 moved[(kind, rank)] = target
+            elif kind == "subtitle" and (config.subtitle_conversions.get(entry or "")
+                                         != config.subtitle_conversions.get(first[(kind, path, index)] or "")):
+                # Fusion impossible : une occurrence serait copiée en image et l'autre convertie en texte (OCR).
+                raise EncodeError(f"Deux lignes lisent la même piste image #{index} de {path.name} avec des "
+                                  "conversions OCR différentes, et elles ne peuvent pas être séparées.")
     # Sans doublon aussi : un délai propre à la ligne prime sur un délai générique du même flux.
     by_entry = {entry: (kind, rank) for kind, rank, _path, _index, entry in _lines(config) if entry}
     keys = {(kind, rank): (path, index) for kind, rank, path, index, _entry in _lines(config)}
