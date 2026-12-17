@@ -1189,8 +1189,8 @@ def _known_language(*candidates: str | None) -> str | None:
 def measurement_summary(measurement: SubtitleSyncMeasurement) -> str:
     """Résumé d'une mesure (méthode, décalage, couples, jonctions, cadence, confiance mesurée)."""
     calibration = measurement.calibration
-    method = {"text": "texte", "layout": "mise en page", "correlation": "corrélation", "acoustic": "acoustique"}.get(
-        measurement.method, measurement.method)
+    method = {"text": "texte", "ocr": "texte reconnu", "layout": "mise en page", "image": "image",
+              "correlation": "corrélation", "acoustic": "acoustique"}.get(measurement.method, measurement.method)
     parts = [f"Appariement ({method}) : {calibration.segments[0].shift_ms:+.1f} ms"]
     if measurement.pairs:
         parts.append(f"{len(measurement.pairs)} couples")
