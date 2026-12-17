@@ -285,3 +285,41 @@ def test_anchor_margin_is_judged_on_final_scores_beyond_the_raw_preselection() -
     for item in tgt_items:
         item.unique = True
     assert [(i, j) for i, j, _score in match_mod._image_anchor_pairs(ref_items, tgt_items, guard)] == [(0, 3)]
+
+
+def test_anchor_search_stops_once_no_candidate_can_change_the_decision(monkeypatch) -> None:
+    """Cinquante images quasi identiques (corrélations ≈ 0,99) : deux ressemblances suffisent à rendre la marge
+    impossible, l'examen s'arrête là (coût borné) ; aucune ancre."""
+    from core.subtitles import match as match_mod
+
+    rng = np.random.default_rng(33)
+    base = _thumb(rng, 1)
+    signature = _signature(base, ("un deux trois quatre",))
+    signatures = {"ref": signature}
+    target = []
+    for index in range(50):
+        key = f"twin{index}"
+        signatures[key] = ImageSignature(signature.box, signature.lines, signature.ink, signature.position,
+                                         np.clip(base + rng.normal(0, 0.002, base.shape), 0, 1).astype(np.float32),
+                                         signature.pixels)
+        target.append(SubtitleCue(70_000 * (index + 1), 70_000 * (index + 1) + 1000, "", cue_id=("t", index),
+                                  image=key))
+    reference = [SubtitleCue(1000, 2000, "", cue_id=("r", 0), image="ref")]
+    guard = match_mod._Cancel(None)
+    ref_items, tgt_items = match_mod._items(reference, guard, signatures), match_mod._items(target, guard, signatures)
+    assert ref_items[0].unique and all(item.unique for item in tgt_items)
+    calls = []
+    real = match_mod._image_score
+    monkeypatch.setattr(match_mod, "_image_score", lambda a, b: calls.append(1) or real(a, b))
+    assert match_mod._image_anchor_pairs(ref_items, tgt_items, guard) == [] and len(calls) == 2
+
+
+def test_uniform_thumbnails_are_never_anchors() -> None:
+    """Vignette uniforme fractionnaire (0,3 partout) : jamais une ancre, quel que soit le résidu d'arrondi."""
+    from core.subtitles import match as match_mod
+
+    uniform = np.full((16, 128), 0.3, dtype=np.float32)
+    signatures = {"u": _signature(uniform, ("un deux trois quatre cinq",))}
+    cues = [SubtitleCue(1000, 2000, "", cue_id=("r", 0), image="u")]
+    items = match_mod._items(cues, match_mod._Cancel(None), signatures)
+    assert not items[0].unique and not match_mod._image_vectors(items).any()

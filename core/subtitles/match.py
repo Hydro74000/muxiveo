@@ -539,8 +539,8 @@ def _image_vectors(items: Sequence[_Item]) -> np.ndarray:
     scalaire de deux lignes est leur corrélation."""
     vectors = np.zeros((len(items), THUMB_ROWS * THUMB_COLUMNS), dtype=np.float32)
     for row, item in enumerate(items):
-        if item.signature is None:
-            continue
+        if item.signature is None or np.ptp(item.signature.thumb) == 0:
+            continue  # vignette uniforme : jugée avant normalisation (résidu d'arrondi jamais normé)
         values = item.signature.thumb.ravel().astype(np.float32)
         values = values - values.mean()
         norm = float(np.linalg.norm(values))
@@ -567,7 +567,7 @@ def _image_uniqueness(items: list[_Item], cancel: _Cancel) -> None:
     for position, item in enumerate(items):
         cancel.tick()
         if not item.identity or counts[item.identity] > 1 or not _rich(item.signature) or not vectors[position].any():
-            continue  # vignette uniforme : sa corrélation (nulle) ne borne pas sa ressemblance
+            continue  # vignette uniforme (vecteur nul) : sa corrélation ne borne pas sa ressemblance
         low = bisect.bisect_left(starts, item.start - UNIQUE_WINDOW_MS)
         high = bisect.bisect_right(starts, item.start + UNIQUE_WINDOW_MS)
         near = vectors[low:high] @ vectors[position]
@@ -606,7 +606,8 @@ def _image_anchor_pairs(reference: list[_Item], target: list[_Item],
     for low in range(0, len(ref_positions), _IMAGE_CHUNK):
         cancel.check()
         block = ref_vectors[low:low + _IMAGE_CHUNK] @ tgt_vectors.T
-        order = np.argsort(-block, axis=1, kind="stable")
+        # Seules les images dont la corrélation (majorant de la ressemblance) atteint T − marge peuvent décider.
+        floor = _IMAGE_ANCHOR_SCORE - _IMAGE_ANCHOR_MARGIN - _IMAGE_BOUND_SLACK
         for row in range(block.shape[0]):
             cancel.tick()
             i = ref_positions[low + row]
@@ -614,14 +615,18 @@ def _image_anchor_pairs(reference: list[_Item], target: list[_Item],
             if same is not None:
                 pairs.append((i, same, 1.0))
                 continue
+            columns = np.flatnonzero(block[row] >= floor)
+            columns = columns[np.argsort(-block[row, columns], kind="stable")]
             best = second = 0.0
             chosen = -1
-            for column in order[row].tolist():
+            for column in columns.tolist():
+                cancel.tick()
                 bound = float(block[row, column]) + _IMAGE_BOUND_SLACK
-                # Suite décroissante : aucune image restante ne peut devenir une ancre ni réduire la marge de la
-                # meilleure (une fois faux, toujours faux).
-                if not ((bound >= _IMAGE_ANCHOR_SCORE and bound > best)
-                        or (best >= _IMAGE_ANCHOR_SCORE and bound > best - _IMAGE_ANCHOR_MARGIN and bound > second)):
+                # Suite décroissante : arrêt dès qu'aucune image restante ne peut changer la décision (ancre retenue
+                # que l'une réduirait sous la marge, ou ancre possible que l'une ferait naître).
+                accepted = best >= _IMAGE_ANCHOR_SCORE and best - second >= _IMAGE_ANCHOR_MARGIN
+                if not (bound > best - _IMAGE_ANCHOR_MARGIN if accepted
+                        else bound >= max(_IMAGE_ANCHOR_SCORE, best + _IMAGE_ANCHOR_MARGIN)):
                     break
                 score = _image_score(reference[i], target[tgt_positions[column]])
                 if score > best:

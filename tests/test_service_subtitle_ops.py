@@ -538,6 +538,20 @@ def test_export_images_refuses_existing_pngs_before_writing_unless_forced(pgs_so
     assert len(result.images) == 2 and (out / "00001.png").read_bytes()[:4] == b"\x89PNG"
 
 
+def test_export_images_refuses_a_dangling_link_before_writing(pgs_source, tmp_path):
+    """PNG déjà présent sous la forme d'un lien pendant : refus avant toute écriture, lien conservé."""
+    import os
+
+    source, _bitmap = pgs_source
+    out = tmp_path / "out"
+    out.mkdir()
+    os.symlink(tmp_path / "absent.png", out / "00001.png")
+    with pytest.raises(ApiError) as caught:
+        _call("subtitle.export_images", {"input": str(source), "output_dir": str(out)})
+    assert caught.value.code is ErrorCode.OUTPUT_EXISTS
+    assert (out / "00001.png").is_symlink() and not (out / "00000.png").exists()
+
+
 def test_export_images_never_replaces_a_png_created_after_the_check(pgs_source, tmp_path, monkeypatch):
     """Destination apparue entre le contrôle et la publication (autre écrivain) : conservée, ``output_exists``."""
     import core.png as png_mod

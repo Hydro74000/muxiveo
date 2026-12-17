@@ -53,9 +53,10 @@ class SubtitleImages:
             return None
 
     def _qimage(self, rgba: np.ndarray) -> QImage:
-        """Copie Qt d'une image RGBA ; tampons de la conversion réservés sur le budget."""
+        """Copie Qt d'une image RGBA ; tampon contigu de la conversion réservé pendant la copie (la copie rendue est
+        réservée par l'appelant tant qu'elle vit)."""
         height, width = rgba.shape[:2]
-        with self._budget.reserve(2 * 4 * width * height):
+        with self._budget.reserve(4 * width * height):
             data = np.ascontiguousarray(rgba)
             return QImage(data.data, width, height, 4 * width, QImage.Format.Format_RGBA8888).copy()
 
@@ -95,8 +96,13 @@ class SubtitleImages:
             if not rows.size:
                 return None
             cropped = rgba[rows[0]:rows[-1] + 1, columns[0]:columns[-1] + 1]
-            return self._qimage(cropped).scaled(MAX_IMAGE_PX, height, Qt.AspectRatioMode.KeepAspectRatio,
-                                                Qt.TransformationMode.SmoothTransformation)
+            scale = min(MAX_IMAGE_PX / cropped.shape[1], height / cropped.shape[0])
+            size = (max(1, round(cropped.shape[1] * scale)), max(1, round(cropped.shape[0] * scale)))
+            # Copie Qt et image réduite réservées tant qu'elles coexistent.
+            with self._budget.reserve(4 * size[0] * size[1] + cropped.nbytes):
+                source = self._qimage(cropped)
+                return source.scaled(size[0], size[1], Qt.AspectRatioMode.IgnoreAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation)
 
         return self._remember(cache_key, self._render(key, build))
 
@@ -116,17 +122,19 @@ class SubtitleImages:
             plane = self._states[key][1].plane
             scale = min(width / max(1, plane[0]), width / max(1, plane[1]))
             size = (max(1, round(plane[0] * scale)), max(1, round(plane[1] * scale)))
-            with self._budget.reserve(4 * size[0] * size[1]):
+            # Cadre et copie Qt de l'image réservés jusqu'au retour : ils coexistent.
+            with self._budget.reserve(4 * size[0] * size[1] + image.rgba.nbytes):
                 framed = QImage(size[0], size[1], QImage.Format.Format_RGB32)
-            framed.fill(QColor(_C.SUBTITLE_IMAGE_BG))
-            painter = QPainter(framed)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            rgba = image.rgba
-            target = QRect(round(image.x * scale), round(image.y * scale), max(1, round(rgba.shape[1] * scale)),
-                           max(1, round(rgba.shape[0] * scale)))
-            painter.drawImage(target, self._qimage(rgba))
-            painter.end()
-            return framed
+                framed.fill(QColor(_C.SUBTITLE_IMAGE_BG))
+                rgba = image.rgba
+                source = self._qimage(rgba)
+                painter = QPainter(framed)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawImage(QRect(round(image.x * scale), round(image.y * scale),
+                                        max(1, round(rgba.shape[1] * scale)), max(1, round(rgba.shape[0] * scale))),
+                                  source)
+                painter.end()
+                return framed
 
         return self._remember(cache_key, self._render(key, build))
 

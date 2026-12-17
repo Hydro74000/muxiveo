@@ -169,6 +169,24 @@ def test_images_of_an_extreme_plane_stay_bounded_and_oversized_ones_are_not_cach
     assert images.framed(key, 360) is not framed and images._cached == 0  # trop grandes pour ce cache
 
 
+def test_images_beyond_the_render_budget_are_refused_without_allocation(qt_app):
+    """Budget de 1 Mio : un petit plan carré agrandi à 2 048 px (cadre de 16 Mio) ou une vignette de 2 048 px de
+    haut sont refusés (aucun tampon hors budget) ; à taille raisonnable, rendus."""
+    from core.subtitles.pgs import track_from_segments
+    from core.subtitles.sources import BitmapTrack
+    from tests.test_subtitles_pgs import clear, show, stamped
+    from ui.widgets.subtitle_images import SubtitleImages
+
+    track = track_from_segments(stamped((1.0, show([[1, 1, 1, 1]] * 4, x=10, y=10, plane=(64, 64))),
+                                        (2.0, clear(plane=(64, 64)))))
+    images = SubtitleImages(budget_bytes=1024 * 1024)
+    images.add_track(BitmapTrack(track, 0, "sup", "hdmv_pgs_subtitle", 0))
+    key = next(state.key for state in track.states if state.key)
+    assert images.framed(key, 2048) is None and images.thumbnail(key, 2048) is None
+    assert images.framed(key, 256) is not None and images.thumbnail(key, 64) is not None
+    assert images._budget.used == 0  # réservations toutes rendues
+
+
 def test_compare_view_draws_image_thumbnails_and_says_text_is_unavailable(qt_app):
     from PySide6.QtCore import QPoint
 
