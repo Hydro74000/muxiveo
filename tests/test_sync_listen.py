@@ -924,3 +924,30 @@ def test_image_tracks_switch_the_screen_to_video_before_their_images_are_read(qt
     assert panel.listen.cue_screen.video_mode and panel.listen.side_combo.isHidden()
     panel.listen.set_image_tracks(True, reference=True)
     assert not panel.listen.side_combo.isHidden()
+
+
+def test_an_audio_refused_at_once_after_the_fallback_keeps_its_own_failure(qt_app, session, bench, monkeypatch) -> None:
+    from fractions import Fraction
+
+    from core.workflows.listen_video import ListenVideo
+
+    panel = bench()
+    video = ListenVideo(Path("/films/master.mkv"), 0, ListenPlacement(SyncCalibration.linear(0)), 0.0, 0.0, 1920,
+                        1080, Fraction(1), "")
+    monkeypatch.setattr(ListenResolver, "video", lambda self, plan, cancel_cb=None: video)
+    monkeypatch.setattr(ListenResolver, "video_frame_s", lambda self, video, raw_s, cancel_cb=None: None)
+    panel.listen.set_cues(*_image_cues())
+    panel.listen.start()
+    _wait(qt_app, lambda: panel.playing and panel.listen.player.played[-1].suffix == ".mkv")
+    player = panel.listen.player
+    real_play = player.play
+
+    def play(path, video_sink=None):
+        real_play(path, video_sink)
+        if Path(path).suffix == ".wav":
+            player.failed.emit("sortie audio absente")  # échec synchrone de l'audio de repli
+
+    player.play = play
+    player.failed.emit("format non pris en charge")
+    assert not panel.listen.active and panel.failures == ["sortie audio absente"]
+    assert panel.texts[-1] == translate_text("Erreur lors de la pré-écoute : {err}", err="sortie audio absente")

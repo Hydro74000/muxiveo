@@ -210,3 +210,12 @@ def test_cancelled_libplacebo_probe_is_never_remembered() -> None:
         hdr_preview.libplacebo_ready(binary, cancel_cb=lambda: True)
     assert binary not in hdr_preview._READY
     assert hdr_preview.libplacebo_ready(binary) is False and hdr_preview._READY.pop(binary) is False
+
+
+def test_held_first_picture_at_the_origin_keeps_the_following_times() -> None:
+    """Première image à l'origine, tenue jusqu'à 4 s, extrait depuis 3 s : entrée à l'origine (recherche ramenée à
+    zéro), tenue recalculée depuis elle (3 s), aucun départ retardé."""
+    video = ListenVideo(Path("/m/f.mkv"), 0, ListenPlacement(SyncCalibration.linear(0)), 0.0, 0.0, 64, 36)
+    command = video_excerpt_command("ffmpeg", video, 3000, 3000, "/w/x.mkv", frame_s=0.0)
+    assert command is not None and float(_option(command, "-ss")) == 0.0 and "-itsoffset" not in command
+    assert _option(command, "-vf").startswith("setpts='max(0,PTS-3.000000/TB)'")

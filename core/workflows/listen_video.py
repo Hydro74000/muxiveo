@@ -77,8 +77,10 @@ def probe_video_geometry(path: Path, stream: int, ffprobe: str, *,
         entry.get("color_transfer"))
 
 
-#: Recherche de l'image affichée au départ de l'extrait : au plus tant avant lui (s) ; entrée prise juste avant elle.
+#: Recherche de l'image affichée au départ de l'extrait : au plus tant avant lui (s), lecture prolongée au-delà pour
+#: les images réordonnées (images B) ; entrée prise juste avant elle.
 _HOLD_SEARCH_S = 10.0
+_REORDER_S = 2.0
 _ENTRY_SLACK_S = 0.001
 
 
@@ -99,13 +101,15 @@ def excerpt_start(video: ListenVideo, start_ms: float, duration_ms: float) -> tu
 def displayed_frame_s(path: Path, stream: int, raw_s: float, ffprobe: str, *,
                       cancel_cb: Callable[[], bool] | None = None) -> float | None:
     """Horodatage brut de l'image affichée à ``raw_s`` : dernière image présentée au plus tard à cet instant (dans
-    les :data:`_HOLD_SEARCH_S` qui précèdent) ; ``None`` : aucune."""
+    les :data:`_HOLD_SEARCH_S` qui précèdent ; paquets lus jusqu'à :data:`_REORDER_S` après lui, FFprobe s'arrêtant au
+    premier paquet présenté au-delà de la borne, avant les images B qui le suivent dans l'ordre de décodage) ;
+    ``None`` : aucune."""
     def check_cancelled() -> None:
         if cancel_cb is not None and cancel_cb():
             raise TaskCancelledError()
 
     command = [ffprobe, "-v", "error", "-select_streams", str(stream), "-show_entries", "packet=pts_time",
-               "-read_intervals", f"{max(0.0, raw_s - _HOLD_SEARCH_S):.6f}%{raw_s + _ENTRY_SLACK_S:.6f}", "-of",
+               "-read_intervals", f"{max(0.0, raw_s - _HOLD_SEARCH_S):.6f}%{raw_s + _REORDER_S:.6f}", "-of",
                "json", *ffprobe_input_args(path)]
     try:
         result = run_cancellable_capture(command, cancel_cb=cancel_cb, check_cancelled=check_cancelled, check=True,
@@ -136,7 +140,11 @@ def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, dura
         hold_s = raw_s - entry_s
     seek_s = entry_s - video.seek_origin_s  # horodatage brut → origine des recherches
     if seek_s < 0:
-        lead_ms, seek_s, hold_s = lead_ms - (raw_s - video.seek_origin_s) * 1000, 0.0, 0.0
+        if raw_s < video.seek_origin_s:  # instant demandé avant l'origine : départ retardé d'autant
+            lead_ms, hold_s = lead_ms + (video.seek_origin_s - raw_s) * 1000, 0.0
+        else:  # image tenue depuis l'origine : entrée à l'origine, tenue recalculée depuis elle
+            hold_s = raw_s - video.seek_origin_s
+        seek_s = 0.0
     width, height = video.excerpt_size()
     hold = f"setpts='max(0,PTS-{hold_s:.6f}/TB)'" if hold_s > 0 else ""
     filters = [item for item in (hold, tonemap, f"scale={width}:{height}", "setsar=1", "format=yuv420p") if item]

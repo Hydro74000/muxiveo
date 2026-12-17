@@ -438,6 +438,8 @@ class SyncListen(QWidget):
             self.cue_screen.set_frame(None)
             self.cue_screen.set_video(run.display, run.video_message)
             self.player.play(Path(run.audio_path))
+            if run is not self._run:  # audio refusé aussitôt : échec déjà publié
+                return
             listening = run.listening
             run.status = " • ".join(item for item in (self._status_text(listening) if listening else "",
                                                       run.video_message) if item)

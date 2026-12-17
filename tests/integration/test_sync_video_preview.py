@@ -151,18 +151,21 @@ def test_listen_band_renders_a_video_excerpt_with_its_audio_for_image_subtitles(
         host.deleteLater()
 
 
-def test_vfr_excerpt_starting_inside_a_long_picture_shows_it_from_zero(tmp_path) -> None:
-    """VFR : images 0–9 toutes les 0,2 s, puis l'image 9 (1,8 s) reste affichée jusqu'à 4 s. Extrait depuis 3 s : elle
-    est montrée dès zéro (jamais du noir), la suivante à 1 s, aux instants de la vidéo."""
+@pytest.mark.parametrize("held", [9, 0], ids=["image 9", "première image"])
+def test_vfr_excerpt_starting_inside_a_long_picture_shows_it_from_zero(tmp_path, held) -> None:
+    """VFR : images toutes les 0,2 s, sauf l'image ``held`` tenue jusqu'à 4 s (l'image 9 à 1,8 s, ou la première à
+    l'origine : recherche ramenée à zéro). Extrait depuis 3 s : elle est montrée dès zéro (jamais du noir), la suivante
+    à 1 s, aux instants de la vidéo."""
     source = tmp_path / "vfr.mkv"
+    gap = "2.0" if held == 9 else "3.8"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i",
                     "color=c=black:s=64x36:r=5:d=8,geq=lum='60+4*mod(N,40)':cb=128:cr=128,"
-                    "setpts='(N*0.2+if(gte(N,10),2.0,0))/TB'", "-fps_mode", "passthrough", "-c:v", "ffv1",
+                    f"setpts='(N*0.2+if(gte(N,{held + 1}),{gap},0))/TB'", "-fps_mode", "passthrough", "-c:v", "ffv1",
                     str(source)], check=True, timeout=120)
     video = ListenResolver("ffmpeg", "ffprobe").video(_plan(source))
     resolver = ListenResolver("ffmpeg", "ffprobe")
     frame_s = resolver.video_frame_s(video, 3.0)
-    assert frame_s == pytest.approx(1.8, abs=1e-3)
+    assert frame_s == pytest.approx(0.2 * held, abs=1e-3)
     output = tmp_path / "excerpt.mkv"
     command = video_excerpt_command("ffmpeg", video, 3000, 3000, output, frame_s=frame_s)
     assert command is not None
@@ -172,9 +175,24 @@ def test_vfr_excerpt_starting_inside_a_long_picture_shows_it_from_zero(tmp_path)
                            timeout=60).stdout.replace(",", " ").split()
     assert [round(float(value), 3) for value in times[:3]] == [0.0, 1.0, 1.2]  # image 9 tenue dès zéro, puis 10, 11
     # Images désignées par leur rang : une recherche perdrait elle aussi l'image tenue.
-    assert abs(_frame_luma(output, 0) - _frame_luma(source, 9)) <= 1.5
-    assert abs(_frame_luma(output, 1) - _frame_luma(source, 10)) <= 1.5
-    assert abs(_frame_luma(source, 9) - _frame_luma(source, 10)) > 3  # images distinctes
+    assert abs(_frame_luma(output, 0) - _frame_luma(source, held)) <= 1.5
+    assert abs(_frame_luma(output, 1) - _frame_luma(source, held + 1)) <= 1.5
+    assert abs(_frame_luma(source, held) - _frame_luma(source, held + 1)) > 3  # images distinctes
+
+
+def test_displayed_frame_is_found_among_reordered_b_frames(tmp_path) -> None:
+    """Images B (ordre de décodage ≠ ordre de présentation) : l'image affichée à 0,7 s est celle de 0,6 s, jamais une
+    image antérieure retenue parce que la lecture s'arrêterait au premier paquet présenté après la borne."""
+    source = tmp_path / "bframes.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i",
+                    "color=c=black:s=64x36:r=5:d=8,geq=lum='60+4*mod(N,40)':cb=128:cr=128", "-c:v", "libx264",
+                    "-bf", "3", "-g", "40", str(source)], check=True, timeout=120)
+    order = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "0", "-show_entries", "packet=pts_time",
+                            "-read_intervals", "%+#6", "-of", "csv=p=0", str(source)], check=True,
+                           capture_output=True, text=True, timeout=60).stdout.replace(",", " ").split()
+    assert [float(value) for value in order] != sorted(float(value) for value in order)  # images B réordonnées
+    video = ListenResolver("ffmpeg", "ffprobe").video(_plan(source))
+    assert ListenResolver("ffmpeg", "ffprobe").video_frame_s(video, 0.7) == pytest.approx(0.6, abs=1e-3)
 
 
 def test_listen_band_overlays_the_pgs_state_of_the_playing_position(tmp_path, qt_app, monkeypatch) -> None:
