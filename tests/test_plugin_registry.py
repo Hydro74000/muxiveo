@@ -48,7 +48,7 @@ def _entry(version: str, *, contract: int = MVO_RIFE_CONTRACT, platforms=(PLATFO
 
 
 def test_registry_lists_extensions():
-    assert list(plugins.EXTENSIONS) == ["mvo-rife", "mvo-rife-trt", "mvo-fel"]
+    assert list(plugins.EXTENSIONS) == ["mvo-rife", "mvo-rife-trt", "mvo-fel", "mvo-ocr"]
     assert plugins.RIFE.supports("macos-arm64") and not plugins.TRT.supports("macos-arm64")
     assert plugins.RIFE.tag("1.7.0") == "mvo-rife-v1.7.0"
 

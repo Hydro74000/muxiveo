@@ -1,4 +1,5 @@
-"""Commande ``plugins`` : extensions facultatives (interpolation mvo-rife, accélération NVIDIA mvo-rife-trt)."""
+"""Commande ``plugins`` : extensions facultatives (moteur mvo-rife, accélération NVIDIA mvo-rife-trt, FEL mvo-fel,
+OCR mvo-ocr)."""
 
 from __future__ import annotations
 
@@ -47,6 +48,8 @@ def _print_status(status: dict) -> None:
               f"{' — active' if status['ready'] else ''}{detail}")
     elif not status["compatible"]:
         print(f"  {status['status']}")
+    if status.get("license"):
+        print(f"  Licences : {status['license']} — notices : {status['notices']}")
     if status["update_available"]:
         print(f"  Mise à jour disponible : muxiveo --cli plugins update {status['name']}")
 

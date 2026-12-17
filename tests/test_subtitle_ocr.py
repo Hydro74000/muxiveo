@@ -69,7 +69,7 @@ def test_session_loads_once_remembers_unavailability_and_releases_the_engine() -
 
 
 # ── Prétraitement ───────────────────────────────────────────────────────────────────────────────────────────────
-def test_lines_are_cut_on_black_at_the_engine_height_with_a_right_margin() -> None:
+def test_lines_are_cut_on_black_at_the_engine_height_with_margins_on_four_sides() -> None:
     rgba = np.zeros((60, 200, 4), dtype=np.uint8)
     rgba[5:15, 10:150] = (255, 255, 255, 255)  # première ligne
     rgba[35:47, 40:90] = (255, 255, 0, 255)  # seconde ligne, jaune
@@ -79,9 +79,21 @@ def test_lines_are_cut_on_black_at_the_engine_height_with_a_right_margin() -> No
     assert first.shape[0] == second.shape[0] == 48 and first.dtype == np.uint8
     assert first.shape[1] >= 320 and second.shape[1] >= 320  # largeur minimale
     ink = np.flatnonzero(first.max(axis=0) > 128)
-    assert ink[0] == 0 and first.shape[1] - 1 - ink[-1] >= 32  # recadrée sur l'encre, marge droite noire
+    # Marge de 15 % de la hauteur (2 px sur 10, ≈ 7 px à 48 lignes) avant l'encre ; marge droite du moteur après.
+    assert 5 <= ink[0] <= 8 and first.shape[1] - 1 - ink[-1] >= 32
     assert first[0].max() < 30 and first[-1].max() < 30  # marge verticale noire
     assert second.max() > 180  # jaune sur noir : clair
+
+
+def test_line_touching_the_image_edge_gets_its_margin_in_black() -> None:
+    rgba = np.zeros((12, 80, 4), dtype=np.uint8)
+    rgba[0:12, 0:60] = (255, 255, 255, 255)  # encre jusqu'aux bords haut, bas et gauche de l'image
+    engine = SimulatedOcrEngine(min_width=1, right_margin=0)
+    (line,) = state_lines(rgba, engine)
+    ink_rows = np.flatnonzero(line.max(axis=1) > 128)
+    ink_columns = np.flatnonzero(line.max(axis=0) > 128)
+    assert ink_rows[0] >= 4 and 47 - ink_rows[-1] >= 4  # marge noire hors de l'image, en haut et en bas
+    assert ink_columns[0] >= 4 and line.shape[1] - 1 - ink_columns[-1] >= 4  # et sur les côtés
 
 
 # ── Reconnaissance d'une piste ──────────────────────────────────────────────────────────────────────────────────
@@ -107,7 +119,8 @@ def test_states_are_read_in_batches_and_remembered() -> None:
     engine = SimulatedOcrEngine(read=_reader)
     texts = recognize_states(track, engine, "fre")
     keys = [state.key for state in track.track.states if state.key]
-    assert [texts[key].lines for key in keys] == [(f"l{w}",) for w in (80, 120, 160)]  # largeur × 48 / 12
+    # Largeur × 48 / 16 : 12 lignes d'encre et 2 lignes de marge de chaque côté.
+    assert [texts[key].lines for key in keys] == [(f"l{w}",) for w in (60, 90, 120)]
     assert all(texts[key].confidence == 0.9 for key in keys) and engine.batches == [3]
     again = SimulatedOcrEngine(read=_reader)
     assert recognize_states(track, again, "fre") == texts and again.batches == []  # cache
@@ -203,7 +216,7 @@ def test_scanner_falls_back_on_images_with_a_warning_when_the_engine_fails() -> 
     assert failed.warnings == ("OCR en échec (GPU perdu) : appariement par image.",)
     with OcrSession(lambda: SimulatedOcrEngine(read=_reader)) as session:
         read = SubtitleSyncScanner(ocr=session).with_ocr(track, bitmap, "fre")
-    assert [cue.text for cue in read.cues] == ["l80", "l120"] and not read.warnings
+    assert [cue.text for cue in read.cues] == ["l60", "l90"] and not read.warnings
     with OcrSession(lambda: SimulatedOcrEngine(read=_reader)) as session:
         foreign = SubtitleSyncScanner(ocr=session).with_ocr(track, bitmap, "jpn")
     assert foreign.warnings == ("OCR inactif (langue « jpn » sans modèle OCR) : appariement par image.",)
@@ -218,7 +231,7 @@ def test_vobsub_states_are_read_too() -> None:
                                (4_000_000_000, None, shown(90, rows=[[1] * 60] * 8, x=200))], PRIVATE)
     bitmap = BitmapTrack(track, 0, "ffmpeg", "dvd_subtitle", 0, "fre")
     texts = recognize_states(bitmap, SimulatedOcrEngine(read=_reader), "fre")
-    assert sorted(text.lines for text in texts.values()) == [("l240",), ("l360",)]  # 40 et 60 px × 48 / 8
+    assert sorted(text.lines for text in texts.values()) == [("l192",), ("l288",)]  # 40 et 60 px × 48 / (8 + 2)
 
 
 def test_tooltip_marks_the_ocr_text(qt_app) -> None:

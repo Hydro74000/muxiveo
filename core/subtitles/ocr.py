@@ -1,5 +1,5 @@
-"""OCR des sous-titres image : lignes de chaque état d'écran (fond noir, hauteur du moteur, marge droite) reconnues
-par lots, texte et confiance gardés par image (moteur, modèle, prétraitement, clé d'image)."""
+"""OCR des sous-titres image : lignes de chaque état d'écran (fond noir, marge sur les quatre côtés, hauteur du moteur)
+reconnues par lots, texte et confiance gardés par image (moteur, modèle, prétraitement, clé d'image)."""
 from __future__ import annotations
 
 import threading
@@ -17,11 +17,12 @@ from .budget import BudgetExceeded, DecodeBudget
 from .cues import CANCELLED_MESSAGE, SubtitleCue, SubtitleSyncError
 from .signature import _lines
 
-#: Version du prétraitement (clé du cache) ; seuil d'opacité de l'encre ; marge verticale d'une ligne (part de sa
-#: hauteur) ; textes gardés en mémoire.
-PREPROCESS_VERSION = 1
+#: Version du prétraitement (clé du cache) ; seuil d'opacité de l'encre ; marge noire autour d'une ligne, sur les quatre
+#: côtés (part de sa hauteur : CER 0,298 → 0,260 % sur le corpus réel du banc B5, sans marge horizontale avant) ; textes
+#: gardés en mémoire.
+PREPROCESS_VERSION = 2
 _OPAQUE = 128
-_VERTICAL_PAD = 0.15
+_MARGIN = 0.15
 _CACHE_LIMIT = 50_000
 _CACHE: OrderedDict[tuple[Any, ...], OcrText] = OrderedDict()
 _LOCK = threading.Lock()
@@ -56,8 +57,8 @@ def _resized(gray: np.ndarray, height: int) -> np.ndarray:
 
 def state_lines(rgba: np.ndarray, engine: OcrEngine) -> list[np.ndarray]:
     """Lignes d'une image RGBA prêtes pour le moteur : composées sur fond noir, en niveaux de gris, recadrées sur
-    leur encre (marge verticale), à la hauteur du moteur, marge droite et largeur minimale ajoutées (noir), largeur
-    bornée."""
+    leur encre avec une marge noire sur les quatre côtés (complétée hors de l'image), à la hauteur du moteur, marge
+    droite et largeur minimale du moteur ajoutées (noir), largeur bornée."""
     alpha = rgba[..., 3].astype(np.float32) / 255
     gray = (rgba[..., 0] * 0.299 + rgba[..., 1] * 0.587 + rgba[..., 2] * 0.114) * alpha
     mask = rgba[..., 3] >= _OPAQUE
@@ -66,9 +67,13 @@ def state_lines(rgba: np.ndarray, engine: OcrEngine) -> list[np.ndarray]:
         columns = np.flatnonzero(mask[top:bottom].any(axis=0))
         if not columns.size:
             continue
-        pad = max(1, round((bottom - top) * _VERTICAL_PAD))
+        pad = max(1, round((bottom - top) * _MARGIN))
+        crop = np.zeros((bottom - top + 2 * pad, columns[-1] - columns[0] + 1 + 2 * pad), dtype=np.float32)
         low, high = max(0, top - pad), min(gray.shape[0], bottom + pad)
-        line = _resized(gray[low:high, columns[0]:columns[-1] + 1], engine.line_height)
+        left, right = max(0, columns[0] - pad), min(gray.shape[1], columns[-1] + 1 + pad)
+        crop[low - (top - pad):high - (top - pad), left - (columns[0] - pad):right - (columns[0] - pad)] = \
+            gray[low:high, left:right]
+        line = _resized(crop, engine.line_height)
         width = min(MAX_WIDTH, max(engine.min_width, line.shape[1] + engine.right_margin))
         framed = np.zeros((engine.line_height, width), dtype=np.uint8)
         framed[:, :min(line.shape[1], width)] = line[:, :width]

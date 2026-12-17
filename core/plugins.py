@@ -57,6 +57,7 @@ from core.version import (
     MVO_RIFE_TRT_VERSION,
     MVO_RIFE_VERSION,
     MVO_FEL_VERSION,
+    MVO_OCR_VERSION,
 )
 
 TRT_PLUGIN_ID = "mvo-rife-trt"
@@ -72,6 +73,17 @@ FEL_LIBRARIES = {
     "windows-x86_64": "mvo_fel.dll",
     "macos-arm64": "libmvo_fel.dylib",
 }
+OCR_PLUGIN_ID = "mvo-ocr"
+OCR_PLUGIN_ABI = 1
+OCR_LIBRARIES = {
+    "linux-x86_64": "libmvo_ocr.so",
+    "windows-x86_64": "mvo_ocr.dll",
+    "macos-arm64": "libmvo_ocr.dylib",
+}
+# Licences de mvo-ocr (aucune à accepter) : résumé affiché avant l'installation, détail dans ses notices.
+OCR_LICENSES = "MIT (extension), Apache-2.0 (modèles PP-OCR, Tesseract), BSD (ncnn, Leptonica)"
+OCR_NOTICES = "NOTICES.md"
+OCR_NOTICES_URL = f"https://github.com/{MUXIVEO_PLUGINS_REPOSITORY}/blob/main/mvo-ocr/{OCR_NOTICES}"
 RIFE_EXECUTABLES = {
     "linux-x86_64": "muxiveo-rife",
     "windows-x86_64": "muxiveo-rife.exe",
@@ -191,7 +203,10 @@ TRT = PluginSpec(TRT_PLUGIN_ID, MVO_RIFE_TRT_VERSION, TRT_LIBRARIES, _check_trt,
 FEL = PluginSpec(FEL_PLUGIN_ID, MVO_FEL_VERSION, FEL_LIBRARIES,
                  lambda manifest: None if manifest.get("abi") == FEL_PLUGIN_ABI else "Interface FEL incompatible",
                  pinned_release=False)
-EXTENSIONS: dict[str, PluginSpec] = {spec.id: spec for spec in (RIFE, TRT, FEL)}
+OCR = PluginSpec(OCR_PLUGIN_ID, MVO_OCR_VERSION, OCR_LIBRARIES,
+                 lambda manifest: None if manifest.get("abi") == OCR_PLUGIN_ABI else "Interface OCR incompatible",
+                 pinned_release=False)
+EXTENSIONS: dict[str, PluginSpec] = {spec.id: spec for spec in (RIFE, TRT, FEL, OCR)}
 
 
 def _plugin_dir(spec: PluginSpec, root: Path | None) -> Path:
@@ -708,6 +723,10 @@ __all__ = [
     "EXTENSIONS",
     "FEED_TAG",
     "InstalledPlugin",
+    "OCR",
+    "OCR_LICENSES",
+    "OCR_NOTICES_URL",
+    "OCR_PLUGIN_ID",
     "PluginCancelled",
     "PluginError",
     "PluginSpec",

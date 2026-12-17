@@ -92,6 +92,7 @@ def test_plugins_update_reports_each_extension(monkeypatch):
         "mvo-rife-trt": {"name": "mvo-rife-trt", "label": "TRT", "installed_version": None},
         "mvo-fel": {"name": "mvo-fel", "label": "FEL", "installed_version": "0.1", "update_available": True,
                     "available_version": None, "compatible": True, "status": ""},
+        "mvo-ocr": {"name": "mvo-ocr", "label": "OCR", "installed_version": None},
     }
     monkeypatch.setattr("core.service.ops.plugins.plugin_status", lambda spec, config, feed: statuses[spec.id])
     result = call(CATALOG, "plugins.update", {}, _ctx()[0])
@@ -100,6 +101,15 @@ def test_plugins_update_reports_each_extension(monkeypatch):
     assert by_name["mvo-fel"]["status"] == "failed" and by_name["mvo-fel"]["exit_code"] == 6
     assert "mvo-rife-trt" not in by_name
     assert not result_errors("plugins.update", result)
+
+
+def test_plugins_list_shows_the_ocr_licenses_and_notices(monkeypatch):
+    monkeypatch.setattr(plugins, "platform_tag", lambda *_a, **_k: "linux-x86_64")
+    result = call(CATALOG, "plugins.list", {"names": ["mvo-ocr"]}, _ctx()[0])
+    (status,) = result.extensions
+    assert status["name"] == "mvo-ocr" and status["installed_version"] is None and status["library"] is None
+    assert "Apache-2.0" in status["license"] and status["notices"] == plugins.OCR_NOTICES_URL
+    assert not result_errors("plugins.list", result)
 
 
 # --- Synchro -----------------------------------------------------------------------------

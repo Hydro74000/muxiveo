@@ -35,6 +35,8 @@ MVO_RIFE_TRT_VERSION = "1.3.0"
 MVO_RIFE_TRT_RELEASE_TAG = f"mvo-rife-trt-v{MVO_RIFE_TRT_VERSION}"
 # Plancher de mvo-fel dans le flux des extensions (version testée avec ce Muxiveo) ; pas de préinstallation.
 MVO_FEL_VERSION = "0.5.0"
+# Plancher de mvo-ocr (reconnaissance des sous-titres image) dans le flux des extensions.
+MVO_OCR_VERSION = "0.1.0"
 
 
 def mvo_rife_asset_url(platform: str) -> str:

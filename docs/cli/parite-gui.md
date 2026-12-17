@@ -120,7 +120,7 @@ Opérations publiées : toutes les commandes existantes du CLI, plus l'encodage 
 |---|---|---|---|
 | Lire / modifier un réglage, recharger `config.ini` | `config path\|show\|get\|set\|unset\|reset` (provenance affichée) | `config.*` | ✅ |
 | Thème, échelle, langue de l'interface | `config set ui.*` | `config.set` | ✅ |
-| Extensions MVO-RIFE, TensorRT, FEL : installer, mettre à jour, supprimer | `plugins install\|update\|remove` | `plugins.*` | ✅ |
+| Extensions MVO-RIFE, TensorRT, FEL, OCR : installer, mettre à jour, supprimer (OCR : licences et notices affichées) | `plugins install\|update\|remove`, `plugins list` | `plugins.*` | ✅ |
 | Réglages des extensions (TensorRT, mise à jour automatique, OCR des sous-titres image) | `config set plugins.*` | `config.set` | ✅ |
 | NVEncC : installer, mettre à jour, supprimer | `nvencc status\|install\|update\|remove` | `nvencc.*` | ✅ |
 | Installer une mise à jour de Muxiveo | `version --install --yes [--channel]` | `app.update_install` | ✅ (sans relance de l'interface) |

@@ -125,6 +125,7 @@ from ui.dialogs.update_dialog import UpdateDialog, install_unavailable_reason
 from ui.panels.extensions_panel import ExtensionsPanel
 from ui.plugin_controller import (
     FelPluginController,
+    OcrPluginController,
     NvenccController,
     PluginController,
     RifePluginController,
@@ -1753,13 +1754,15 @@ class MainWindow(QMainWindow):
         # Extensions (interpolation, accélération NVIDIA) : état partagé par tableau de bord, page Extensions et Encodage.
         self._rife_controller = RifePluginController(self._config, self)
         self._fel_controller = FelPluginController(self._config, self)
+        self._ocr_controller = OcrPluginController(self._config, self)
         self._trt_controller = TrtPluginController(self._config, self)
         self._nvencc_controller = NvenccController(self._config, self)
         # Modifications d'extensions et usages des outils : exclusion réciproque, dans le fil Qt.
         self._tool_admission = ToolAdmission(self._tools_in_use, self)
         for plugin_id, ctrl in (
             (self._rife_controller.spec.id, self._rife_controller), (self._fel_controller.spec.id, self._fel_controller),
-            (self._trt_controller.spec.id, self._trt_controller), (NvenccController.plugin_id, self._nvencc_controller),
+            (self._ocr_controller.spec.id, self._ocr_controller), (self._trt_controller.spec.id, self._trt_controller),
+            (NvenccController.plugin_id, self._nvencc_controller),
         ):
             ctrl.mutation_finished.connect(partial(self._tool_admission.release_mutation, plugin_id),
                                            Qt.ConnectionType.QueuedConnection)
@@ -2208,14 +2211,15 @@ class MainWindow(QMainWindow):
 
     def _wire_extensions(self) -> None:
         """Extensions : sonde → contrôleurs → badges, page Extensions, encodages ; flux des versions lu en tâche de fond."""
-        rife, trt, fel = self._rife_controller, self._trt_controller, self._fel_controller
+        rife, trt, fel, ocr = self._rife_controller, self._trt_controller, self._fel_controller, self._ocr_controller
         panel = self._extensions_panel
-        for ctrl in (rife, trt, fel):
+        for ctrl in (rife, trt, fel, ocr):
             ctrl.probe_requested.connect(self._dashboard.start_accel_detection)
             ctrl.log_message.connect(lambda level, message: self.log_requested.emit(level, message))
         rife.state_changed.connect(self._dashboard.set_rife_state)
         rife.state_changed.connect(panel.set_rife_state)
         fel.state_changed.connect(panel.set_fel_state)
+        ocr.state_changed.connect(panel.set_ocr_state)
         fel.state_changed.connect(lambda _: self._encode_panel._sync_dovi_profile_options())
         rife.state_changed.connect(self._encode_panel.set_rife_state)
         rife.workflow_changed.connect(self._encode_panel.refresh_rife_tool)
@@ -2232,11 +2236,12 @@ class MainWindow(QMainWindow):
         panel.remove_requested.connect(self._on_extension_remove_requested)
         panel.trt_enabled_toggled.connect(trt.set_enabled)
         panel.auto_update_toggled.connect(trt.set_auto_update)
-        for ctrl in (rife, trt, fel):
+        for ctrl in (rife, trt, fel, ocr):
             ctrl.state_changed.connect(self._refresh_extensions_update_dot, Qt.ConnectionType.QueuedConnection)
         panel.auto_update_toggled.connect(self._refresh_extensions_update_dot)
         panel.set_rife_state(rife.state())
         panel.set_fel_state(fel.state())
+        panel.set_ocr_state(ocr.state())
         panel.set_trt_state(trt.state())
         self._dashboard.set_rife_state(rife.state())
         self._refresh_extensions_update_dot()
@@ -2244,7 +2249,7 @@ class MainWindow(QMainWindow):
         self._encode_panel.trt_install_requested.connect(self._open_trt_install_dialog)
         self._encode_panel.extensions_page_requested.connect(self.show_extensions_page)
         self._apply_trt_plugin_to_encode()
-        for ctrl in (rife, trt, fel):
+        for ctrl in (rife, trt, fel, ocr):
             # Mise à jour automatique admise par la fenêtre : jamais pendant un traitement ou une autre modification.
             ctrl.set_update_gate(True)
             ctrl.auto_update_ready.connect(partial(self._defer_auto_update, ctrl), Qt.ConnectionType.QueuedConnection)
@@ -2275,7 +2280,8 @@ class MainWindow(QMainWindow):
         """Point vert sur « Extensions » : une mise à jour attend une action de l'utilisateur."""
         pending = any(
             ctrl.manual_update_pending for ctrl in (
-                self._rife_controller, self._trt_controller, self._fel_controller, self._nvencc_controller,
+                self._rife_controller, self._trt_controller, self._fel_controller, self._ocr_controller,
+                self._nvencc_controller,
             )
         )
         self._sidebar.set_page_update_available(self._PAGE_INDEX_BY_PANEL_KEY["extensions"], pending)
@@ -2283,7 +2289,8 @@ class MainWindow(QMainWindow):
     def _extension_controller(self, plugin_id: str) -> PluginController | NvenccController:
         if plugin_id == NvenccController.plugin_id:
             return self._nvencc_controller
-        return {ctrl.spec.id: ctrl for ctrl in (self._rife_controller, self._trt_controller, self._fel_controller)}[plugin_id]
+        return {ctrl.spec.id: ctrl for ctrl in (self._rife_controller, self._trt_controller, self._fel_controller,
+                                                self._ocr_controller)}[plugin_id]
 
     # ------------------------------------------------------------------
     # Extensions : modifications admises seulement quand aucun outil n'est utilisé
@@ -2349,8 +2356,22 @@ class MainWindow(QMainWindow):
     def _on_extension_install_requested(self, plugin_id: str) -> None:
         if plugin_id == self._trt_controller.spec.id:
             self._open_trt_install_dialog()
+        elif plugin_id == self._ocr_controller.spec.id:
+            self._mutate_extension(plugin_id, self._ocr_controller.install, self._confirm_ocr_licenses)
         else:
             self._mutate_extension(plugin_id, self._extension_controller(plugin_id).install)
+
+    def _confirm_ocr_licenses(self) -> bool:
+        """Licences de mvo-ocr présentées avant l'installation (aucune à accepter : simple confirmation)."""
+        from ui.panels.extensions_panel import ocr_licenses_html
+
+        box = QMessageBox(QMessageBox.Icon.Question, translate_text("Reconnaissance du texte des sous-titres image (OCR)"),
+                          translate_text("Installer l'extension OCR (≈ 100 Mo) ?"),
+                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setInformativeText(ocr_licenses_html(None))
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        return box.exec() == QMessageBox.StandardButton.Yes
 
     @staticmethod
     def _confirm_question(parent: QWidget, title: str, text: str) -> Callable[[], bool]:
@@ -2367,8 +2388,8 @@ class MainWindow(QMainWindow):
                 ),
             ))
             return
-        if plugin_id == self._fel_controller.spec.id:
-            self._mutate_extension(plugin_id, self._fel_controller.remove)
+        if plugin_id in (self._fel_controller.spec.id, self._ocr_controller.spec.id):
+            self._mutate_extension(plugin_id, self._extension_controller(plugin_id).remove)
             return
         if plugin_id == self._trt_controller.spec.id:
             self._on_trt_remove_requested()
@@ -3594,7 +3615,8 @@ class MainWindow(QMainWindow):
             if self._update_download_cancel is not None:
                 self._update_download_cancel.set()
             self._shutdown = Shutdown(tasks=(self._signals,))
-            for name in ("_rife_controller", "_trt_controller", "_fel_controller", "_nvencc_controller"):
+            for name in ("_rife_controller", "_trt_controller", "_fel_controller", "_ocr_controller",
+                         "_nvencc_controller"):
                 controller = getattr(self, name, None)
                 if controller is not None:
                     controller.shutdown()

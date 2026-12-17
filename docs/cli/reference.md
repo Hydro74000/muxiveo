@@ -2408,12 +2408,12 @@ muxiveo --cli plugins install mvo-rife
 État des extensions.
 
 ```text
-muxiveo --cli plugins list [-h] [--log-format {text,jsonl,events}] [{mvo-rife,mvo-rife-trt,mvo-fel}]
+muxiveo --cli plugins list [-h] [--log-format {text,jsonl,events}] [{mvo-rife,mvo-rife-trt,mvo-fel,mvo-ocr}]
 ```
 
 | Option | Effet |
 |---|---|
-| `name` | Extension (défaut : toutes). — `mvo-rife`, `mvo-rife-trt`, `mvo-fel` |
+| `name` | Extension (défaut : toutes). — `mvo-rife`, `mvo-rife-trt`, `mvo-fel`, `mvo-ocr` |
 | `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |
 
 **Exemples**
@@ -2428,12 +2428,12 @@ Installer une extension (TensorRT : --accept-license).
 
 ```text
 muxiveo --cli plugins install [-h] [--log-format {text,jsonl,events}] [--accept-license] [--force]
-                              {mvo-rife,mvo-rife-trt,mvo-fel}
+                              {mvo-rife,mvo-rife-trt,mvo-fel,mvo-ocr}
 ```
 
 | Option | Effet |
 |---|---|
-| `name` | Extension : mvo-rife, mvo-rife-trt, mvo-fel. — `mvo-rife`, `mvo-rife-trt`, `mvo-fel` |
+| `name` | Extension : mvo-rife, mvo-rife-trt, mvo-fel, mvo-ocr. — `mvo-rife`, `mvo-rife-trt`, `mvo-fel`, `mvo-ocr` |
 | `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |
 | `--accept-license` | Accepter la licence NVIDIA TensorRT for RTX (https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/reference/sla.html). |
 | `--force` | Installer même si la machine semble incompatible. |
@@ -2449,12 +2449,12 @@ muxiveo --cli plugins install mvo-rife-trt --accept-license
 Mettre à jour une extension, ou toutes celles installées.
 
 ```text
-muxiveo --cli plugins update [-h] [--log-format {text,jsonl,events}] [{mvo-rife,mvo-rife-trt,mvo-fel}]
+muxiveo --cli plugins update [-h] [--log-format {text,jsonl,events}] [{mvo-rife,mvo-rife-trt,mvo-fel,mvo-ocr}]
 ```
 
 | Option | Effet |
 |---|---|
-| `name` | Extension (défaut : toutes). — `mvo-rife`, `mvo-rife-trt`, `mvo-fel` |
+| `name` | Extension (défaut : toutes). — `mvo-rife`, `mvo-rife-trt`, `mvo-fel`, `mvo-ocr` |
 | `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |
 
 **Exemples**
@@ -2468,12 +2468,12 @@ muxiveo --cli plugins update
 Supprimer une extension.
 
 ```text
-muxiveo --cli plugins remove [-h] [--log-format {text,jsonl,events}] {mvo-rife,mvo-rife-trt,mvo-fel}
+muxiveo --cli plugins remove [-h] [--log-format {text,jsonl,events}] {mvo-rife,mvo-rife-trt,mvo-fel,mvo-ocr}
 ```
 
 | Option | Effet |
 |---|---|
-| `name` | Extension : mvo-rife, mvo-rife-trt, mvo-fel. — `mvo-rife`, `mvo-rife-trt`, `mvo-fel` |
+| `name` | Extension : mvo-rife, mvo-rife-trt, mvo-fel, mvo-ocr. — `mvo-rife`, `mvo-rife-trt`, `mvo-fel`, `mvo-ocr` |
 | `--log-format` | Format du journal : text (lisible), jsonl (une ligne JSON par message) ou events (événements versionnés sur stderr, réponse JSON sur stdout). (défaut : `text`) — `text`, `jsonl`, `events` |
 
 **Exemples**

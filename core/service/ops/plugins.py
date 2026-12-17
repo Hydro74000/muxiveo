@@ -1,4 +1,4 @@
-"""Opérations des extensions (moteur vidéo MVO, accélération TensorRT, reconstruction FEL).
+"""Opérations des extensions (moteur vidéo MVO, accélération TensorRT, reconstruction FEL, OCR des sous-titres).
 
 Messages et codes de sortie identiques à la commande historique ``plugins`` : chaque échec
 est publié au journal puis levé (``JobError`` marquée ``logged``, code de sortie conservé).
@@ -23,9 +23,10 @@ LABELS = {
     plugins.RIFE_PLUGIN_ID: "Moteur vidéo MVO (débruitage, interpolation)",
     plugins.TRT_PLUGIN_ID: "Accélération NVIDIA (TensorRT)",
     plugins.FEL_PLUGIN_ID: "Reconstruction Dolby Vision FEL",
+    plugins.OCR_PLUGIN_ID: "Reconnaissance du texte des sous-titres image (OCR)",
 }
 
-PluginName = Literal["mvo-rife", "mvo-rife-trt", "mvo-fel"]
+PluginName = Literal["mvo-rife", "mvo-rife-trt", "mvo-fel", "mvo-ocr"]
 
 
 def plugin_status(spec: plugins.PluginSpec, config: Any, feed: list[dict] | None) -> dict[str, Any]:
@@ -54,6 +55,11 @@ def plugin_status(spec: plugins.PluginSpec, config: Any, feed: list[dict] | None
         )
     elif spec is plugins.FEL:
         status["library"] = str(plugins.main_file(spec, installed)) if installed else None
+    elif spec is plugins.OCR:
+        status["library"] = str(plugins.main_file(spec, installed)) if installed else None
+        status["license"] = plugins.OCR_LICENSES
+        notices = installed.path / plugins.OCR_NOTICES if installed else None
+        status["notices"] = str(notices) if notices is not None and notices.is_file() else plugins.OCR_NOTICES_URL
     else:
         status["executable"] = str(plugins.main_file(spec, installed)) if installed else None
     return status
@@ -142,7 +148,9 @@ class PluginStatus(Model):
     compatible: bool = field()
     status: str = field(description="Raison d'incompatibilité ou état du GPU (TensorRT) ; vide sinon.")
     executable: str | None = field(default=None, description="mvo-rife : exécutable installé.")
-    library: str | None = field(default=None, description="mvo-fel : bibliothèque installée.")
+    library: str | None = field(default=None, description="mvo-fel, mvo-ocr : bibliothèque installée.")
+    license: str = field(default="", description="mvo-ocr : licences des composants (aucune à accepter).")
+    notices: str = field(default="", description="mvo-ocr : notices détaillées (fichier installé, sinon adresse).")
     enabled: bool = field(default=False, description="mvo-rife-trt : réglage [plugins] tensorrt_enabled.")
     ready: bool = field(default=False, description="mvo-rife-trt : extension utilisable sur ce GPU.")
     device: str = field(default="", description="mvo-rife-trt : GPU sondé.")

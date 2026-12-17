@@ -1,6 +1,6 @@
 """
 ui/plugin_controller.py — état et opérations des extensions (interpolation mvo-rife, accélération NVIDIA mvo-rife-trt,
-FEL) et de l'extension externe NVEncC (rigaya/NVEnc, ``core/nvencc_install.py``).
+FEL, OCR mvo-ocr) et de l'extension externe NVEncC (rigaya/NVEnc, ``core/nvencc_install.py``).
 
 Un contrôleur par extension, propriété de la fenêtre principale : la page Extensions, le tableau de bord et le
 panneau Encodage lisent son état. Flux des versions publiées, téléchargement, installation, préparation des
@@ -294,6 +294,21 @@ class FelPluginController(PluginController):
             return ""
         except FelError as exc:
             return str(exc)
+
+
+class OcrPluginController(FelPluginController):
+    """Reconnaissance du texte des sous-titres image (mvo-ocr) : même cycle de vie que le moteur FEL."""
+    spec = plugins.OCR
+    label = "Reconnaissance du texte des sous-titres image (OCR)"
+
+    def _verify(self, installed: plugins.InstalledPlugin) -> str:
+        from core.ocr.engine import OcrUnavailable
+        from core.ocr.native import NativeOcrEngine
+        try:
+            NativeOcrEngine(plugins.main_file(self.spec, installed), installed.path).close()
+            return ""
+        except OcrUnavailable as exc:
+            return exc.reason
 
 
 class RifePluginController(PluginController):

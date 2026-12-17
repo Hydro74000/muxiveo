@@ -3,11 +3,13 @@ ui/panels/extensions_panel.py — Page « Extensions » : installation, mise à 
 
 Extensions compatibles avec la machine en tête ; les incompatibles sont repliées avec leur raison (jamais
 masquées sans explication). Les opérations sont confiées aux contrôleurs (ui/plugin_controller.py) par signaux,
-avec l'identifiant de l'extension (``mvo-rife``, ``mvo-rife-trt``, ``mvo-fel``, ``nvencc``). NVEncC est une
+avec l'identifiant de l'extension (``mvo-rife``, ``mvo-rife-trt``, ``mvo-fel``, ``mvo-ocr``, ``nvencc``). NVEncC est une
 extension externe (rigaya/NVEnc) : paquet système, dossier utilisateur, ou intégrée au paquet AllInc.
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -39,7 +41,8 @@ from ui.panels.encode_panel.theme import (
 )
 
 # Ordre d'affichage des cartes.
-_ORDER = (plugins.RIFE_PLUGIN_ID, plugins.TRT_PLUGIN_ID, plugins.FEL_PLUGIN_ID, NvenccController.plugin_id)
+_ORDER = (plugins.RIFE_PLUGIN_ID, plugins.TRT_PLUGIN_ID, plugins.FEL_PLUGIN_ID, plugins.OCR_PLUGIN_ID,
+          NvenccController.plugin_id)
 
 
 class _ExtensionCard(QFrame):
@@ -112,6 +115,17 @@ class _ExtensionCard(QFrame):
         if last is not None:
             state, offer_install, install_enabled = last
             self.sync_buttons(state, offer_install=offer_install, install_enabled=install_enabled)
+
+
+def ocr_licenses_html(installed: object | None) -> str:
+    """Licences de mvo-ocr et lien vers ses notices (fichier installé, sinon dépôt des extensions)."""
+    from PySide6.QtCore import QUrl
+
+    notices = Path(getattr(installed, "path", "")) / plugins.OCR_NOTICES if installed is not None else None
+    url = (QUrl.fromLocalFile(str(notices)).toString() if notices is not None and notices.is_file()
+           else plugins.OCR_NOTICES_URL)
+    return translate_text("Licences : {licenses}. Détail : <a href=\"{url}\">notices</a>.",
+                          licenses=translate_text(plugins.OCR_LICENSES), url=url)
 
 
 def _busy_status(state: object) -> str:
@@ -238,13 +252,26 @@ class ExtensionsPanel(QWidget):
             "Intègre la couche FEL à l’image avant les filtres et l’encodage. "
             "Fonctionne sur CPU, avec ou sans conservation du RPU Dolby Vision.",
         )
+        self._ocr_card = _ExtensionCard(
+            plugins.OCR_PLUGIN_ID, "Reconnaissance du texte des sous-titres image (OCR)",
+            "Lit le texte des sous-titres PGS et VobSub pour les apparier à une piste texte (Synchro Studio, synchro "
+            "automatique). Fonctionne sur CPU, sans outil à installer. Sans elle, les sous-titres image sont appariés "
+            "par l'image.",
+        )
+        self._ocr_licenses = QLabel("")
+        self._ocr_licenses.setWordWrap(True)
+        self._ocr_licenses.setOpenExternalLinks(True)
+        self._ocr_licenses.setTextFormat(Qt.TextFormat.RichText)
+        self._ocr_licenses.setStyleSheet(
+            f"color:{_C.TEXT_SEC};font-size:{_font_px(11)}px;background:transparent;border:none;")
+        self._ocr_card.extras.addWidget(self._ocr_licenses)
         self._nvencc_card = _ExtensionCard(
             NvenccController.plugin_id, "NVEncC (encodeur NVIDIA) — extension externe",
             "Encodeur NVIDIA autonome NVEncC (rigaya/NVEnc) proposé par le panneau Encodage. Installé par le "
             "gestionnaire de paquets du système (apt, dnf), sinon dans votre dossier utilisateur (distribution "
             "immuable, Windows) ; déjà intégré au paquet AllInc. Requiert un GPU NVIDIA.",
         )
-        for card in (self._rife_card, self._trt_card, self._fel_card, self._nvencc_card):
+        for card in (self._rife_card, self._trt_card, self._fel_card, self._ocr_card, self._nvencc_card):
             card.install_btn.clicked.connect(lambda _=False, c=card: self.install_requested.emit(c.plugin_id))
             card.update_btn.clicked.connect(lambda _=False, c=card: self.update_requested.emit(c.plugin_id))
             card.remove_btn.clicked.connect(lambda _=False, c=card: self.remove_requested.emit(c.plugin_id))
@@ -286,7 +313,7 @@ class ExtensionsPanel(QWidget):
 
     def set_actions_blocked(self, reason: str) -> None:
         """Installer / mettre à jour / supprimer suspendus pendant un traitement ou une autre modification."""
-        for card in (self._rife_card, self._trt_card, self._fel_card, self._nvencc_card):
+        for card in (self._rife_card, self._trt_card, self._fel_card, self._ocr_card, self._nvencc_card):
             card.set_blocked(reason)
 
     def set_rife_state(self, state: object) -> None:
@@ -334,6 +361,24 @@ class ExtensionsPanel(QWidget):
         card.show_message(str(getattr(state, "message", "") or (
             "" if published else translate_text("Version publiée indisponible.")
         )))
+        card.sync_buttons(state, offer_install=compatible, install_enabled=compatible and published)
+        self._sync_sections()
+
+    def set_ocr_state(self, state: object) -> None:
+        """Carte de l'OCR des sous-titres image : état, licences et notices (aucune licence à accepter)."""
+        compatible = plugins.OCR.supports(plugins.platform_tag())
+        installed = getattr(state, "installed", None)
+        card = self._ocr_card
+        self._place(card, compatible=compatible or installed is not None)
+        card.status.setText(_busy_status(state) or (
+            _installed_status(installed) if installed is not None else
+            translate_text("Non installée : les sous-titres image sont appariés par l'image.")
+        ))
+        published = bool(getattr(state, "target", ""))
+        card.show_message(str(getattr(state, "message", "") or (
+            "" if published else translate_text("Version publiée indisponible.")
+        )))
+        self._ocr_licenses.setText(ocr_licenses_html(installed))
         card.sync_buttons(state, offer_install=compatible, install_enabled=compatible and published)
         self._sync_sections()
 

@@ -107,9 +107,16 @@ def _missing() -> OcrEngine:
     raise OcrUnavailable(NOT_INSTALLED)
 
 
+def _installed() -> OcrEngine:
+    from .native import NativeOcrEngine
+
+    return NativeOcrEngine.installed()
+
+
 def installed_engine_factory() -> EngineFactory:
-    """Fabrique du moteur de l'extension OCR installée ; aucune : indisponible (« OCR non installé »)."""
-    return _missing
+    """Fabrique du moteur de l'extension mvo-ocr installée (chargé à la première demande de la session) ; sans elle :
+    indisponible (« OCR non installé »)."""
+    return _installed
 
 
 def ocr_session(mode: str, *, enabled: bool = True, factory: EngineFactory | None = None) -> OcrSession | None:

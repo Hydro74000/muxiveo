@@ -10319,9 +10319,9 @@
     "fra": "Extension (défaut : toutes).",
     "eng": "Extension (default: all)."
   },
-  "Extension : mvo-rife, mvo-rife-trt, mvo-fel.": {
-    "fra": "Extension : mvo-rife, mvo-rife-trt, mvo-fel.",
-    "eng": "Extension: mvo-rife, mvo-rife-trt, mvo-fel."
+  "Extension : mvo-rife, mvo-rife-trt, mvo-fel, mvo-ocr.": {
+    "fra": "Extension : mvo-rife, mvo-rife-trt, mvo-fel, mvo-ocr.",
+    "eng": "Extension: mvo-rife, mvo-rife-trt, mvo-fel, mvo-ocr."
   },
   "Extensions : moteur vidéo MVO (mvo-rife), accélération TensorRT (mvo-rife-trt).": {
     "fra": "Extensions : moteur vidéo MVO (mvo-rife), accélération TensorRT (mvo-rife-trt).",
@@ -13054,5 +13054,29 @@
   "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image ; texte reconnu avec --ocr, sinon null), images en PNG avec --images ; JSON.": {
     "fra": "Répliques d'une piste de sous-titres (axe source, ms) : texte, lignes, position, forcé ; PGS / VobSub : états d'écran (clé, lignes, boîte de l'image ; texte reconnu avec --ocr, sinon null), images en PNG avec --images ; JSON.",
     "eng": "Cues of a subtitle track (source axis, ms): text, lines, position, forced; PGS / VobSub: screen states (key, lines, image box; text recognized with --ocr, otherwise null), images as PNG with --images; JSON."
+  },
+  "Reconnaissance du texte des sous-titres image (OCR)": {
+    "fra": "Reconnaissance du texte des sous-titres image (OCR)",
+    "eng": "Text recognition for image subtitles (OCR)"
+  },
+  "Lit le texte des sous-titres PGS et VobSub pour les apparier à une piste texte (Synchro Studio, synchro automatique). Fonctionne sur CPU, sans outil à installer. Sans elle, les sous-titres image sont appariés par l'image.": {
+    "fra": "Lit le texte des sous-titres PGS et VobSub pour les apparier à une piste texte (Synchro Studio, synchro automatique). Fonctionne sur CPU, sans outil à installer. Sans elle, les sous-titres image sont appariés par l'image.",
+    "eng": "Reads the text of PGS and VobSub subtitles to pair them with a text track (Sync Studio, automatic sync). Runs on the CPU, with nothing else to install. Without it, image subtitles are paired by their images."
+  },
+  "Non installée : les sous-titres image sont appariés par l'image.": {
+    "fra": "Non installée : les sous-titres image sont appariés par l'image.",
+    "eng": "Not installed: image subtitles are paired by their images."
+  },
+  "Licences : {licenses}. Détail : <a href=\"{url}\">notices</a>.": {
+    "fra": "Licences : {licenses}. Détail : <a href=\"{url}\">notices</a>.",
+    "eng": "Licenses: {licenses}. Details: <a href=\"{url}\">notices</a>."
+  },
+  "Installer l'extension OCR (≈ 100 Mo) ?": {
+    "fra": "Installer l'extension OCR (≈ 100 Mo) ?",
+    "eng": "Install the OCR extension (≈ 100 MB)?"
+  },
+  "MIT (extension), Apache-2.0 (modèles PP-OCR, Tesseract), BSD (ncnn, Leptonica)": {
+    "fra": "MIT (extension), Apache-2.0 (modèles PP-OCR, Tesseract), BSD (ncnn, Leptonica)",
+    "eng": "MIT (extension), Apache-2.0 (PP-OCR models, Tesseract), BSD (ncnn, Leptonica)"
   }
 }
