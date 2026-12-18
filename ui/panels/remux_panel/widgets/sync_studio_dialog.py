@@ -1694,8 +1694,12 @@ class SyncStudioDialog(QDialog):
             if exc.codec and exc.codec not in BITMAP_SUBTITLE_CODECS:
                 raise
         track, bitmap = scanner.bitmap_cues(path, stream, self._cue_cache, pin=True)
-        if scanner.ocr is not None:
-            track = scanner.with_ocr(track, bitmap, language or bitmap.language)
+        try:
+            if scanner.ocr is not None:
+                track = scanner.with_ocr(track, bitmap, language or bitmap.language)
+        except BaseException:
+            self._release_tracks((bitmap,))  # OCR annulé ou en échec : épingle rendue
+            raise
         warnings.extend(track.warnings)
         return list(track.cues), bitmap
 
@@ -1718,6 +1722,8 @@ class SyncStudioDialog(QDialog):
                     and self.reference_stream_index is not None)
         if read_ref and is_tgt_sub and not self._tgt_cues:
             self._preload_image_pair(sub_scanner)
+            if self._cancel_event.is_set():
+                return  # studio fermé pendant le préchargement : rien à lire ni à publier
         if read_ref:
             ref_messages: list[str] = []
             ref_bitmap = None

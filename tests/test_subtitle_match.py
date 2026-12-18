@@ -183,22 +183,49 @@ def test_coherent_excursion_is_kept_when_texts_are_compared() -> None:
 @pytest.mark.parametrize("verified", [True, False])
 def test_adaptive_thresholds_are_capped_so_a_one_second_cut_stays_visible(verified) -> None:
     """95 couples très bruités (±360 ms : bande et saut adaptatifs au-delà d'une seconde sans plafond) puis 15 couples
-    à +1 s : deux segments, sur 20 tirages."""
+    à +1 s : coupure trouvée sur 100 tirages (graines 27 et 72 : rupture absorbée peu à peu par la bande large) ;
+    couples prouvés : deux segments exactement (non prouvés, deux fois le bruit réel : faux segment possible au
+    début, graine 53)."""
+    for seed in range(100):
+        rng = random.Random(seed)
+        offsets = [rng.gauss(0.0, 360.0) for _ in range(95)] + [1_000.0] * 15
+        groups = _direct_segments(offsets, verified)
+        assert _median(groups[-1]) == 1_000.0 and groups[-1].count(1_000.0) == 15, seed
+        assert len(groups) == 2 or not verified, seed
+
+
+def test_a_cut_followed_by_noisier_proven_pairs_is_kept() -> None:
+    """95 couples prouvés à 0 puis 15 à +1 s bruités de ±160 ms en alternance : les couples en attente sont jugés
+    à leur propre bruit, pas aux 80 ms du segment précédent (couples non prouvés : 80 ms, voir le disque réel)."""
+    groups = _direct_segments([0.0] * 95 + [1_000.0 + (160.0 if k % 2 else -160.0) for k in range(15)], True)
+    assert len(groups) == 2 and 840.0 <= _median(groups[-1]) <= 1_160.0
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_short_excursion_is_dropped_only_without_compared_content(verified) -> None:
+    """Quatre couples à +1,5 s sur 36 s entre deux plages à 0 (repérages indépendants) : écartés sans contenu
+    comparé, gardés en segment quand le texte ou l'image a été comparé."""
+    offsets = [0.0] * 50 + [1_500.0] * 4 + [0.0] * 50
+    groups = _direct_segments(offsets, verified, spacing_ms=12_000.0)
+    assert [round(_median(group)) for group in groups] == ([0, 1_500, 0] if verified else [0])
+
+
+def _direct_segments(offsets: list[float], verified: bool, *, spacing_ms: float = 4_000.0) -> list[list[float]]:
+    """Écarts des segments de :func:`match._segments` sur des couples d'écarts donnés (cible = référence − écart)."""
     from types import SimpleNamespace
 
-    for seed in range(20):
-        rng = random.Random(seed)
-        reference, target, chain = [], [], []
-        for k in range(110):
-            start = 10_000.0 + 4_000.0 * k
-            offset = 1_000.0 if k >= 95 else rng.gauss(0.0, 360.0)
-            reference.append(SimpleNamespace(start=start, end=start + 1_500.0))
-            target.append(SimpleNamespace(start=start - offset, end=start - offset + 1_500.0))
-            chain.append(match_mod._Edge(k, k, k, k, 0.8, "layout"))
-        groups, _outliers = match_mod._segments(reference, target, chain, True, 500.0,  # type: ignore[arg-type]
-                                                verified)
-        last = sorted(reference[e.i0].start - target[e.j0].start for e in groups[-1])
-        assert len(groups) == 2 and last[len(last) // 2] == 1_000.0, seed
+    reference, target, chain = [], [], []
+    for k, offset in enumerate(offsets):
+        start = 10_000.0 + spacing_ms * k
+        reference.append(SimpleNamespace(start=start, end=start + 1_500.0))
+        target.append(SimpleNamespace(start=start - offset, end=start - offset + 1_500.0))
+        chain.append(match_mod._Edge(k, k, k, k, 0.8, "layout"))
+    groups, _outliers = match_mod._segments(reference, target, chain, True, 500.0, verified)  # type: ignore[arg-type]
+    return [[reference[edge.i0].start - target[edge.j0].start for edge in group] for group in groups]
+
+
+def _median(values: list[float]) -> float:
+    return sorted(values)[len(values) // 2]
 
 
 def test_repeated_cards_are_not_anchors() -> None:

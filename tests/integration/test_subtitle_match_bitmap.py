@@ -376,6 +376,83 @@ def test_studio_reads_two_image_roles_together(tmp_path, qt_app, monkeypatch) ->
     assert not any(pins for key, (_size, pins) in shared_store().cached().items() if key in pinned)
 
 
+@pytest.mark.parametrize("scenario", ["refused", "unreadable", "closed", "ocr_cancelled"])
+def test_studio_image_roles_after_a_failed_or_cancelled_reading(tmp_path, qt_app, monkeypatch, scenario) -> None:
+    """Préchargement refusé ou illisible : chaque rôle lu seul (et son erreur dite) ; studio fermé pendant le
+    préchargement : aucune lecture ensuite ; OCR annulé : épingles rendues tout de suite. Aucune épingle restante."""
+    import threading
+    import time
+
+    from core.subtitles import sources
+    from core.subtitles.store import shared_store
+    from core.workflows.remux_models import TrackEntry
+    from core.workflows.subtitle_sync_scan import SubtitleSyncError, SubtitleSyncScanner
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+
+    def pinned() -> set:
+        return {key for key, (_size, pins) in shared_store().cached().items() if pins}
+
+    def wait(predicate, timeout_s: float = 30.0) -> None:
+        end = time.monotonic() + timeout_s
+        while not predicate() and time.monotonic() < end:
+            qt_app.processEvents()
+            time.sleep(0.005)
+        assert predicate()
+
+    before = pinned()
+    film = _film(20, seed=23)
+    reference = _sup(tmp_path / "ref.sup", film, x=260)
+    target = tmp_path / "tgt.sup"
+    if scenario == "unreadable":
+        target.write_bytes(b"PG" + bytes(range(256)) * 4)
+    else:
+        _sup(target, film)
+    started = threading.Event()
+    role_reads: list[Path] = []
+    extract = SubtitleSyncScanner.extract_cues
+    monkeypatch.setattr(SubtitleSyncScanner, "extract_cues",
+                        lambda self, path, *args, **kwargs: role_reads.append(Path(path)) or extract(self, path, *args,
+                                                                                                    **kwargs))
+    if scenario == "refused":
+        def refuse(*_args, **_kwargs):
+            raise SubtitleSyncError("Mémoire des sous-titres insuffisante pour les deux pistes.")
+        monkeypatch.setattr(sources, "load_bitmap_pair", refuse)
+    elif scenario == "closed":
+        def blocked(*_args, cancel_event=None, **_kwargs):
+            started.set()
+            cancel_event.wait(30.0)
+            raise SubtitleSyncError(sources.CANCELLED_MESSAGE)
+        monkeypatch.setattr(sources, "load_bitmap_pair", blocked)
+    elif scenario == "ocr_cancelled":
+        def cancelled(*_args, **_kwargs):
+            raise SubtitleSyncError(sources.CANCELLED_MESSAGE)
+        monkeypatch.setattr(SubtitleSyncScanner, "with_ocr", cancelled)
+    statuses: list[dict] = []
+    tgt = TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="tgt", orig_codec="hdmv_pgs_subtitle")
+    ref = TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="ref", orig_codec="hdmv_pgs_subtitle")
+    dialog = SyncStudioDialog(tgt, target, 0, ref, reference, 0)
+    dialog._cue_role_status.connect(statuses.append)
+    try:
+        if scenario == "closed":
+            wait(started.is_set)
+        else:
+            wait(lambda: bool(statuses))
+            ((_ref_text, ref_cues, _), (tgt_text, tgt_cues, _)) = (statuses[0]["ref"], statuses[0]["tgt"])
+            assert sorted(path.name for path in role_reads) == ["ref.sup", "tgt.sup"]  # chaque rôle lu seul
+            if scenario == "refused":
+                assert ref_cues and tgt_cues and len(pinned() - before) == 2
+            elif scenario == "unreadable":
+                assert ref_cues and not tgt_cues and tgt_text and len(pinned() - before) == 1
+            else:
+                assert not ref_cues and not tgt_cues and not pinned() - before  # épingles rendues sans attendre
+    finally:
+        dialog.close()
+        wait(lambda: dialog._shutdown.done.is_set())
+    if scenario == "closed":
+        assert role_reads == [] and statuses == []
+    assert not pinned() - before
+
+
 def test_images_of_a_real_sup_are_exported_by_the_cli(tmp_path, capsys) -> None:
     film = _film(6, seed=15)
     path = _sup(tmp_path / "vf.sup", film)
