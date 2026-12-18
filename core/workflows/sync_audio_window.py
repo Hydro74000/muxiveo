@@ -9,12 +9,10 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
-
 from core.bluray import ffmpeg_input_args
 from core.workflows.cadence import filter_time_stretch_exact
 from core.workflows.common.audio_timestamps import input_timestamp_offset_args
-from core.workflows.physical_sync import SYNC_AUDIO_ORIGIN_FILTER, cadence_chain, played_pieces
+from core.workflows.physical_sync import SYNC_AUDIO_ORIGIN_FILTER, cadence_chain, gap_samples, played_pieces
 from core.workflows.sync_calibration import SyncCalibration
 
 #: Marge (s) lue avant le premier échantillon utile : convergence du rééchantillonneur et de la conversion de cadence.
@@ -71,17 +69,12 @@ def _samples(seconds: float, rate: int) -> int:
     return (micros * rate * 2 + 1_000_000) // 2_000_000
 
 
-def _delay_samples(milliseconds: float, rate: int) -> int:
-    """Silence d'``adelay`` en échantillons : calculé par FFmpeg en simple précision, tronqué."""
-    return int(np.float32(np.float32(float(f"{milliseconds:.6f}")) * np.float32(rate)) / np.float32(1000))
-
-
 def sample_plan(calibration: SyncCalibration, crossfade_ms: float, sample_rate: int) -> list[SamplePiece]:
     """Segments joués par le rendu complet (:func:`audio_filter`), à l'échantillon."""
     pieces: list[SamplePiece] = []
     position = 0
     for played in played_pieces(calibration, crossfade_ms):
-        position += _delay_samples(played.gap_ms, sample_rate) if played.gap_ms else 0
+        position += gap_samples(played.gap_ms, sample_rate) if played.gap_ms else 0
         start = _samples(played.start_ms / 1000, sample_rate)
         length = None if played.stop_ms is None else max(0, _samples(played.stop_ms / 1000, sample_rate) - start)
         pieces.append(SamplePiece(

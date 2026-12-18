@@ -54,6 +54,13 @@ def cadence_chain(calibration: SyncCalibration, sample_rate: int | None = None) 
 _MIN_PIECE_MS = 1.0 - 1e-6  # une milliseconde juste est jouée, à l'arrondi flottant près
 
 
+def gap_samples(milliseconds: float, rate: int) -> int:
+    """Silence ajouté en échantillons (microsecondes, puis arrondi au plus proche) : écrit tel quel à ``adelay``,
+    le résultat ne dépend pas de l'arrondi propre à chaque version de FFmpeg."""
+    micros = round(float(f"{milliseconds / 1000:.6f}") * 1_000_000)
+    return (micros * rate * 2 + 1_000_000) // 2_000_000
+
+
 @dataclass(frozen=True)
 class PlayedPiece:
     """Segment joué par :func:`audio_filter` : bornes dans la piste convertie (ms, ``stop_ms`` ``None`` : jusqu'à la
@@ -96,7 +103,8 @@ def played_pieces(calibration: SyncCalibration, crossfade_ms: float = 80) -> lis
 def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int | None = None) -> str:
     """Fondus de bord sans chevauchement : la durée et les ancrages restent exacts.
 
-    ``sample_rate`` : débit réel de la piste, requis par la conversion de cadence ``asetrate``.
+    ``sample_rate`` : débit réel de la piste, requis par la conversion de cadence ``asetrate`` ; connu, les silences
+    ajoutés sont écrits en échantillons (sinon en millisecondes : aperçu, validation).
     """
     pieces = played_pieces(calibration, crossfade_ms)
     parts, labels = [], []
@@ -122,7 +130,8 @@ def audio_filter(calibration: SyncCalibration, crossfade_ms=80, sample_rate: int
         if piece.fade_out_s is not None:
             chain += f",afade=t=out:st={piece.fade_out_s:.6f}:d={piece.fade_s:.6f}"
         if piece.gap_ms:
-            chain += f",adelay={piece.gap_ms:.6f}:all=1"
+            delay = f"{gap_samples(piece.gap_ms, sample_rate)}S" if sample_rate else f"{piece.gap_ms:.6f}"
+            chain += f",adelay={delay}:all=1"
         label = f"seg{piece.index}"
         parts.append(chain + f"[{label}]")
         labels.append(f"[{label}]")

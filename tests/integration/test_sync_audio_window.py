@@ -138,7 +138,7 @@ def long(request, tmp_path_factory) -> WindowTrack:
     (30.28, 5), (30.31, 5), (25.31, 5), (22.28, 8),  # début et fin dans les deux fondus de la jonction
     (60, 12), (62, 8),  # silence ajouté entier, départ dedans
     (5, 100),  # toutes les jonctions proches, lues par une seule entrée
-    (214.2, 8),  # bout du long silence, calculé par adelay en simple précision
+    (214.2, 8),  # bout du long silence (adelay en échantillons, quelle que soit la version de FFmpeg)
     (245, 8), (400, 8),  # fin de la piste dans la fenêtre ; bien après
 ])
 def test_window_sounds_like_the_full_render(short: WindowTrack, start_s: float, duration_s: float) -> None:
