@@ -259,7 +259,7 @@ class TestRemuxWorkflowBuildCommand:
         cmd = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").build_command(cfg)
         assert "-ss" not in cmd
         position = cmd.index("-itsoffset")
-        assert cmd[position + 1:position + 4] == ["-0.080", "-i", str(src)]
+        assert cmd[position + 1:position + 3] == ["-0.080", "-i"] and Path(cmd[position + 3]) == src
         assert "1:2" in [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
         assert cmd[cmd.index("-bsf:s:0") + 1] == TEXT_SUBTITLE_BEFORE_ZERO_BSF
 
