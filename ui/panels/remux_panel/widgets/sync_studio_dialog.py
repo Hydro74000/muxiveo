@@ -1714,8 +1714,11 @@ class SyncStudioDialog(QDialog):
         new_ref_cues: list = []
         new_tgt_cues: list = []
         role_messages: dict[str, tuple[str, list, object]] = {}
-        if (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
-                and self.reference_stream_index is not None):
+        read_ref = (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
+                    and self.reference_stream_index is not None)
+        if read_ref and is_tgt_sub and not self._tgt_cues:
+            self._preload_image_pair(sub_scanner)
+        if read_ref:
             ref_messages: list[str] = []
             ref_bitmap = None
             try:
@@ -1758,6 +1761,22 @@ class SyncStudioDialog(QDialog):
             self._cue_role_status.emit(role_messages)
         else:
             self._release_tracks(item[2] for item in role_messages.values())
+
+    def _preload_image_pair(self, scanner) -> None:
+        """Référence et cible image à lire : lues ensemble (une passe de disque, ≈ 40 s pour un Blu-ray entier, au lieu
+        de deux), puis retrouvées dans le magasin par la lecture épinglée de chaque rôle."""
+        assert self.reference_source_path is not None and self.reference_stream_index is not None
+        sides = ((self.reference_source_path, self.reference_stream_index, self.reference_entry, "ref"),
+                 (self.target_source_path, self.target_stream_index, self.target_entry, "tgt"))
+        from core.workflows.subtitle_sync_scan import SubtitleSyncError
+
+        try:
+            images = all(scanner.is_bitmap(path, stream, self._subtitle_info(entry, role), self._cue_cache)
+                         for path, stream, entry, role in sides)
+        except SubtitleSyncError:
+            return  # annulé : la lecture de chaque rôle le dira
+        if images:
+            scanner.preload_bitmap_pair(sides[0][:2], sides[1][:2], self._cue_cache)
 
     @staticmethod
     def _release_tracks(tracks) -> None:

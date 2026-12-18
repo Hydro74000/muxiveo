@@ -579,6 +579,20 @@ class SubtitleSyncScanner:
     def _cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
 
+    def preload_bitmap_pair(self, reference: tuple[Path, int | str | None], target: tuple[Path, int | str | None],
+                            cache: PreparationCache | None = None) -> bool:
+        """Deux pistes image lues ensemble (lectures simultanées : une passe de disque au lieu de deux sur un même
+        fichier) et gardées par le magasin, où leur lecture épinglée les retrouve. Faux si elles ne peuvent être lues
+        ensemble (refus du magasin, piste illisible) : chacune sera lue seule et dira son erreur."""
+        from core.subtitles.sources import load_bitmap_pair
+
+        try:
+            load_bitmap_pair((Path(reference[0]), reference[1]), (Path(target[0]), target[1]),
+                             cancel_event=self._event(), ffmpeg=self.ffmpeg, ffprobe=self.ffprobe, cache=cache)
+        except SubtitleSyncError:
+            return False
+        return True
+
     def bitmap_cues(self, path: Path, stream: int | str | None, cache: PreparationCache | None = None, *,
                     pin: bool = False) -> tuple[SubtitleCueTrack, BitmapTrack]:
         """États d'écran d'une piste image et la piste lue (``pin`` : épinglée dans le magasin, à rendre par

@@ -332,6 +332,50 @@ def test_studio_pairs_pgs_with_srt_like_the_service_and_releases_its_pins(tmp_pa
     assert not any(pins for key, (_size, pins) in shared_store().cached().items() if key in pinned)
 
 
+def test_studio_reads_two_image_roles_together(tmp_path, qt_app, monkeypatch) -> None:
+    """Référence et cible PGS : lues ensemble (une passe de disque au lieu de deux), chacune une seule fois, puis
+    épinglées par le studio et rendues à la fermeture."""
+    import time
+
+    from core.subtitles import sources
+    from core.subtitles.store import shared_store
+    from core.workflows.remux_models import TrackEntry
+    from core.workflows.sync_calibration import SyncCalibration
+    from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
+
+    pairs, reads = [], []
+    load_pair, read = sources.load_bitmap_pair, sources._read
+    monkeypatch.setattr(sources, "load_bitmap_pair", lambda *args, **kwargs: pairs.append(args) or load_pair(*args,
+                                                                                                           **kwargs))
+    monkeypatch.setattr(sources, "_read", lambda path, *args, **kwargs: reads.append(path) or read(path, *args,
+                                                                                                    **kwargs))
+
+    def wait(predicate, timeout_s: float = 30.0) -> None:
+        end = time.monotonic() + timeout_s
+        while not predicate() and time.monotonic() < end:
+            qt_app.processEvents()
+            time.sleep(0.005)
+        assert predicate()
+
+    film = _film(40, seed=21)
+    target = _mkv(tmp_path / "tgt.mkv", film)
+    reference = _sup(tmp_path / "ref.sup", film, shift_s=0.5, x=260)
+    pgs = TrackEntry(1, "subtitle", "PGS", "", "fra", "", file_id="tgt", orig_codec="hdmv_pgs_subtitle")
+    ref = TrackEntry(0, "subtitle", "PGS", "", "fra", "", file_id="ref", orig_codec="hdmv_pgs_subtitle")
+    dialog = SyncStudioDialog(pgs, target, 1, ref, reference, 0, calibration=SyncCalibration.linear(500))
+    try:
+        wait(lambda: bool(dialog.cues.view.cues("target")) and bool(dialog.cues.view.cues("reference")))
+        wait(lambda: dialog._paired and dialog.cues.pairs_panel.rematch_btn.isEnabled())
+        assert (Path(pairs[0][0][0]), Path(pairs[0][1][0])) == (reference, target)  # préchargement, avant les rôles
+        assert sorted(Path(path).name for path in reads) == ["ref.sup", "tgt.mkv"]  # aucune relecture
+        pinned = [key for key, (_size, pins) in shared_store().cached().items() if pins]
+        assert len(pinned) == 2
+    finally:
+        dialog.close()
+        wait(lambda: dialog._shutdown.done.is_set())
+    assert not any(pins for key, (_size, pins) in shared_store().cached().items() if key in pinned)
+
+
 def test_images_of_a_real_sup_are_exported_by_the_cli(tmp_path, capsys) -> None:
     film = _film(6, seed=15)
     path = _sup(tmp_path / "vf.sup", film)
