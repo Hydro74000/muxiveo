@@ -67,6 +67,9 @@ _GROUP_MAX_SPAN_ERROR_MS = 1_500.0
 #: varient sans coupure de plusieurs centaines de ms : Blu-ray réel, médianes par 5 min de −84 à +334 ms), plafond
 #: 800 ms (une coupure d'une seconde reste vue).
 _JUMP_FLOOR_MS = 80.0
+#: Réintégration d'un couple écarté par la bande glissante (:func:`_segments`) : deux images à 23,976 i/s (83,4 ms) et
+#: marge. Repérés à ±1 image, la médiane des 15 derniers écarts tombe souvent sur un extrême (MAD nul).
+_READMIT_FLOOR_MS = 90.0
 _INDEPENDENT_JUMP_MS = 500.0
 _MAX_JUMP_MS = 800.0
 _MIN_TEXT_SCORE = 0.5
@@ -1210,7 +1213,8 @@ def _split_steps(values: np.ndarray, floor: float) -> list[int]:
 
 def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], detect_cuts: bool,
               min_jump: float = _JUMP_FLOOR_MS, verified: bool = True) -> tuple[list[list[_Edge]], list[_Edge]]:
-    """Segments d'écart constant (≥ 5 couples ou 30 s) et couples écartés comme aberrants. Bande d'un segment
+    """Segments d'écart constant (≥ 5 couples ou 30 s) et couples écartés par la bande glissante (à réintégrer par
+    :func:`_readmit`, les autres écartés restent perdus). Bande d'un segment
     min(800 ms, max(80 ms, 4 × MAD des 15 derniers couples)) ; saut = min(800 ms, max(``min_jump``, 4 × bruit))
     (bruit : :func:`_spotting_noise`, couples prouvés : au moins :func:`_chain_noise`) : ruptures absorbées par la
     bande retrouvées (:func:`_split_steps`), deux segments
@@ -1224,10 +1228,10 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
         mad = float(np.median(np.abs(offsets - median)))
         limit = max(250.0, 6 * mad)
         kept = [edge for edge, value in zip(chain, offsets) if abs(value - median) <= limit]
-        return [kept or chain], [edge for edge in chain if edge not in kept]
+        return [kept or chain], []
     segments: list[list[_Edge]] = [[]]
     pending: list[_Edge] = []
-    outliers: list[_Edge] = []
+    dropped: list[_Edge] = []
 
     def band_of(group: list[_Edge]) -> tuple[float, float]:
         values = np.array([_pair_offset(reference, target, edge) for edge in group[-15:]])
@@ -1249,7 +1253,7 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
             continue
         center, tol = band_of(current)
         if abs(value - center) <= tol:
-            outliers.extend(pending)
+            dropped.extend(pending)
             pending = []
             current.append(edge)
             continue
@@ -1257,7 +1261,7 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
         pending_median = float(np.median([_pair_offset(reference, target, item) for item in pending]))
         while pending and abs(_pair_offset(reference, target, pending[0]) - pending_median) > spread(pending_median,
                                                                                                         center):
-            outliers.append(pending.pop(0))
+            dropped.append(pending.pop(0))
             if pending:
                 pending_median = float(np.median([_pair_offset(reference, target, item) for item in pending]))
         if pending:
@@ -1265,7 +1269,7 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
             if len(pending) >= SEGMENT_MIN_PAIRS or span >= SEGMENT_MIN_MS:
                 segments.append(pending)
                 pending = []
-    outliers.extend(pending)
+    dropped.extend(pending)
 
     def group_span(group: list[_Edge]) -> float:
         return reference[group[-1].i1].end - reference[group[0].i0].start
@@ -1277,7 +1281,6 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
              if group and (len(group) >= SEGMENT_MIN_PAIRS or group_span(group) >= SEGMENT_MIN_MS)]
     if not valid:
         valid = [max(segments, key=len)] if any(segments) else []
-    outliers.extend(edge for group in segments if group not in valid for edge in group)
     noise = _spotting_noise([np.array([_pair_offset(reference, target, edge) for edge in group]) for group in valid])
     if verified and valid:  # bande étroite : couples bruités écartés, bruit des seuls segments sous-estimé
         noise = max(noise, _chain_noise(reference, target, chain, valid))
@@ -1292,7 +1295,7 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
     while not verified and floor > _JUMP_FLOOR_MS and k < len(valid) - 1:
         if (len(valid[k]) < SEGMENT_MIN_PAIRS
                 and abs(group_median(valid[k - 1]) - group_median(valid[k + 1])) <= floor):
-            outliers.extend(valid.pop(k))
+            valid.pop(k)
             k = max(1, k - 1)
         else:
             k += 1
@@ -1302,7 +1305,38 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
         while len(merged) > 1 and abs(group_median(merged[-2]) - group_median(merged[-1])) <= floor:
             last = merged.pop()
             merged[-1] = merged[-1] + last
-    return merged, outliers
+    return merged, dropped
+
+
+def _readmit(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]],
+             dropped: list[_Edge]) -> list[list[_Edge]]:
+    """Segments complétés des couples écartés par la bande glissante (vue des 15 derniers seulement : repérés à
+    ±1 image, leur médiane tombe souvent sur un extrême) : dans un segment, ou avant le premier / après le dernier,
+    jamais entre deux ; réintégré s'il tombe dans la bande des 15 couples retenus avant **et** de ceux d'après
+    (médiane, max(:data:`_READMIT_FLOOR_MS`, 4 × MAD), 800 ms au plus). Couples publiés et comptés (confiance, repli)
+    seulement : décalages, jonctions et réancrage restent ceux des segments d'origine."""
+    def key(edge: _Edge) -> tuple[int, int]:
+        return edge.i0, edge.j0
+
+    def fits(value: float, side: list[_Edge]) -> bool:
+        values = np.array([_pair_offset(reference, target, edge) for edge in side])
+        median = float(np.median(values))
+        band = min(_MAX_JUMP_MS, max(_READMIT_FLOOR_MS, 4 * float(np.median(np.abs(values - median)))))
+        return abs(value - median) <= band
+
+    starts = [key(group[0]) for group in groups]
+    added: list[list[_Edge]] = [[] for _group in groups]
+    for edge in dropped:
+        number = max(0, bisect.bisect_right(starts, key(edge)) - 1)
+        group = groups[number]
+        if key(group[-1]) < key(edge) and number < len(groups) - 1:
+            continue  # entre deux segments
+        at = bisect.bisect_left(group, key(edge), key=key)
+        sides = [side for side in (group[max(0, at - 15):at], group[at:at + 15]) if side]
+        value = _pair_offset(reference, target, edge)
+        if all(fits(value, side) for side in sides):
+            added[number].append(edge)
+    return [sorted(group + extra, key=key) if extra else group for group, extra in zip(groups, added)]
 
 
 @dataclass(frozen=True)
@@ -1995,7 +2029,7 @@ def measure_subtitle_sync(
     near = [anchor for anchor in chosen.anchors if abs(anchor.offset - global_offset) <= REANCHOR_BAND_MS]
     min_jump = _INDEPENDENT_JUMP_MS if _other_languages(reference_language, target_language) else _JUMP_FLOOR_MS
     verified = same or mode == "image"  # contenu comparé (texte, OCR, empreintes) : chaque couple est prouvé
-    groups, _outliers = _segments(ref_items, tgt_items, chain, detect_cuts, min_jump, verified)
+    groups, dropped = _segments(ref_items, tgt_items, chain, detect_cuts, min_jump, verified)
     zones: dict[int, float] = {}
     # Chaque passe gagne au moins une réplique de référence : nombre de passes borné par la piste.
     for _pass in range(len(ref_items)):
@@ -2008,7 +2042,7 @@ def measure_subtitle_sync(
         zones.update(_zone_offsets(ref_items, tgt_items, runs, kept, global_offset))
         retry = _best_chain(aligner.edges(_local_offsets(ref_items, near, global_offset, zones)), len(tgt_items),
                             guard)
-        new_groups, _outliers = _segments(ref_items, tgt_items, retry, detect_cuts, min_jump, verified)
+        new_groups, new_dropped = _segments(ref_items, tgt_items, retry, detect_cuts, min_jump, verified)
         before = {(edge.i0, edge.j0) for edge in kept}
         gained = [edge for group in new_groups for edge in group if (edge.i0, edge.j0) not in before]
         gained_span = (max(ref_items[edge.i1].end for edge in gained) - min(ref_items[edge.i0].start for edge in gained)
@@ -2016,9 +2050,11 @@ def measure_subtitle_sync(
         if sum(len(group) for group in new_groups) <= len(kept) or (
                 len(gained) < SEGMENT_MIN_PAIRS and gained_span < SEGMENT_MIN_MS):
             break  # passe sans gain réel (ni un segment de couples, ni 30 s de couples nouveaux)
-        groups = new_groups
+        groups, dropped = new_groups, new_dropped
 
-    # 4. Segments, calibration et jonctions.
+    # 4. Segments, calibration et jonctions (d'après les segments d'origine).
+    shifts = [round(float(np.median([_pair_offset(ref_items, tgt_items, edge) for edge in group])), 1)
+              for group in groups]
     kept = [edge for group in groups for edge in group]
     matched_ref = {position for edge in kept for position in range(edge.i0, edge.i1 + 1)}
     matched_tgt = {position for edge in kept for position in range(edge.j0, edge.j1 + 1)}
@@ -2029,10 +2065,7 @@ def measure_subtitle_sync(
 
     review: list[ReviewJunction] = []
     segments: list[SyncSegment] = []
-    shifts: list[float] = []
-    for index, group in enumerate(groups):
-        shift = round(float(np.median([_pair_offset(ref_items, tgt_items, edge) for edge in group])), 1)
-        shifts.append(shift)
+    for index, (group, shift) in enumerate(zip(groups, shifts)):
         if index == 0:
             segments.append(SyncSegment(0.0, shift))
             continue
@@ -2045,6 +2078,13 @@ def measure_subtitle_sync(
                                          touch.matched_ms, touch.unmatched_ms))
     if not segments:
         segments = [SyncSegment(0.0, round(global_offset, 1))]
+
+    # Couples publiés, et comptés par la suite (confiance, repli) : segments complétés des écartés par la bande
+    # glissante, décalages et jonctions déjà placés.
+    groups = _readmit(ref_items, tgt_items, groups, dropped)
+    kept = [edge for group in groups for edge in group]
+    matched_ref = {position for edge in kept for position in range(edge.i0, edge.i1 + 1)}
+    matched_tgt = {position for edge in kept for position in range(edge.j0, edge.j1 + 1)}
 
     # Couples dont la cible n'est plus jouée du tout (retirée par une coupe) : ni publiés, ni comptés.
     placed = calibration_of(segments)

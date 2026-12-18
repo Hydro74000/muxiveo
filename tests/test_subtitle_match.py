@@ -194,6 +194,76 @@ def test_adaptive_thresholds_are_capped_so_a_one_second_cut_stays_visible(verifi
         assert len(groups) == 2 or not verified, seed
 
 
+@pytest.mark.parametrize("seed", range(10))
+def test_pairs_spotted_one_frame_apart_are_all_published(seed) -> None:
+    """Cible repérée à ±1 image (23,976 i/s) : la bande glissante (médiane des 15 derniers, souvent sur un extrême)
+    en écarte à l'image opposée ; réintégrés, tous les couples sont publiés, un seul segment à moins d'une image."""
+    frame = 1001 / 24
+    rng = random.Random(seed)
+    reference = _track(300, seed=seed)
+    jitter = {cue.cue_id: rng.choice((-1, 0, 1)) * frame for cue in reference}
+    measurement = measure_subtitle_sync(reference, _target(reference, lambda c: (c.start_ms + jitter[c.cue_id],
+                                                                                 c.end_ms + jitter[c.cue_id])))
+    assert len(measurement.pairs) == 300
+    ((segment),) = measurement.calibration.segments
+    assert abs(segment.shift_ms) <= frame + 0.1
+
+
+def test_published_pairs_never_move_the_segments() -> None:
+    """Coupe de 85 ms suivie de couples à 0 entre les couples à +85 (écartés par la bande) : publiés avec leur écart,
+    décalages et coupes calculés sans eux (0, −85, 0)."""
+    reference = _track(213, seed=5)
+    pattern = [0.0] * 100 + [85.0] * 5 + ([0.0] * 4 + [85.0]) * 2 + [0.0] * 98
+    offsets = dict(zip((cue.cue_id for cue in reference), pattern))
+    measurement = measure_subtitle_sync(reference, _target(reference, lambda c: (c.start_ms + offsets[c.cue_id],
+                                                                                 c.end_ms + offsets[c.cue_id])))
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0, -85.0, 0.0]
+    assert len(measurement.pairs) == 213
+
+
+def test_published_pairs_never_move_a_junction() -> None:
+    """Réplique 18 retardée de 85 ms (écartée par la bande, réintégrée) qui chevauche la 19, coupe de 500 ms à la 20 :
+    jonction placée sans elle (45 000 ms, comme avant la réintégration), 40 couples publiés."""
+    texts = [cue.plain for cue in _track(40, seed=5)]
+    reference = [SubtitleCue(5000.0 + 2000 * i, {18: 45315.0, 19: 45000.0}.get(i, 6500.0 + 2000 * i), text,
+                             cue_id=("r", i), plain=text, lines=(text,)) for i, text in enumerate(texts)]
+    delay = {i: 85.0 if i == 18 else (500.0 if i >= 20 else 0.0) for i in range(40)}
+    measurement = measure_subtitle_sync(reference, _target(reference, lambda c: (c.start_ms + delay[c.cue_id[1]],
+                                                                                 c.end_ms + delay[c.cue_id[1]])))
+    assert [(segment.start_ms, segment.shift_ms) for segment in measurement.calibration.segments] == [
+        (0.0, 0.0), (45_000.0, -500.0)]
+    assert len(measurement.pairs) == 40
+
+
+def test_a_dropped_pair_between_two_merged_levels_is_not_readmitted() -> None:
+    """Segment fusionné de deux niveaux (0 puis +400 ms, seuil de 500 ms entre langues) : un faux couple à +900 ms
+    entre eux n'est pas réintégré (bande des 15 couples d'avant : 0 ms)."""
+    from types import SimpleNamespace
+
+    offsets = [0.0] * 100 + [900.0] + [400.0] * 100
+    reference = [SimpleNamespace(start=10_000.0 + 4_000.0 * k, end=11_500.0 + 4_000.0 * k) for k in range(201)]
+    target = [SimpleNamespace(start=item.start - offset, end=item.end - offset)
+              for item, offset in zip(reference, offsets)]
+    edges = [match_mod._Edge(k, k, k, k, 0.8, "layout") for k in range(201)]
+    group = edges[:100] + edges[101:]
+    (published,) = match_mod._readmit(reference, target, [group], [edges[100]])  # type: ignore[arg-type]
+    assert published == group
+
+
+@pytest.mark.parametrize(("offsets", "medians", "kept"), [
+    ([0.0] * 100 + [85.0] * 100, [0.0, 85.0], 200),  # coupe de 85 ms
+    ([0.0] * 100 + [85.0] * 100 + [200.0] * 50, [0.0, 85.0, 200.0], 250),
+    ([0.0] * 100 + [95.0, 85.0] * 5, [0.0, 95.0], 110),  # suite en attente jamais vidée par la réintégration
+    ([0.0] * 100 + [85.0] * 5 + [0.0] * 100, [0.0, 85.0, 0.0], 205),  # aller-retour de cinq couples
+])
+def test_a_cut_just_above_the_jump_floor_is_kept_by_proven_pairs(offsets, medians, kept) -> None:
+    """Saut de 85 à 95 ms entre couples prouvés (seuil de 80 ms) : coupes et aller-retour gardés, la réintégration
+    des couples écartés ne touche pas à la segmentation."""
+    groups = _direct_segments(offsets, True, min_jump=80.0)
+    assert [_median(group) for group in groups] == medians
+    assert sum(len(group) for group in groups) == kept
+
+
 def test_a_cut_followed_by_noisier_proven_pairs_is_kept() -> None:
     """95 couples prouvés à 0 puis 15 à +1 s bruités de ±160 ms en alternance : les couples en attente sont jugés
     à leur propre bruit, pas aux 80 ms du segment précédent (couples non prouvés : 80 ms, voir le disque réel)."""
@@ -225,7 +295,8 @@ def test_drift_noise_and_short_excursions_of_one_language(offsets, shifts) -> No
     assert [round(segment.shift_ms) for segment in measurement.calibration.segments] == shifts
 
 
-def _direct_segments(offsets: list[float], verified: bool, *, spacing_ms: float = 4_000.0) -> list[list[float]]:
+def _direct_segments(offsets: list[float], verified: bool, *, spacing_ms: float = 4_000.0,
+                     min_jump: float = 500.0) -> list[list[float]]:
     """Écarts des segments de :func:`match._segments` sur des couples d'écarts donnés (cible = référence − écart)."""
     from types import SimpleNamespace
 
@@ -235,7 +306,7 @@ def _direct_segments(offsets: list[float], verified: bool, *, spacing_ms: float 
         reference.append(SimpleNamespace(start=start, end=start + 1_500.0))
         target.append(SimpleNamespace(start=start - offset, end=start - offset + 1_500.0))
         chain.append(match_mod._Edge(k, k, k, k, 0.8, "layout"))
-    groups, _outliers = match_mod._segments(reference, target, chain, True, 500.0, verified)  # type: ignore[arg-type]
+    groups, _dropped = match_mod._segments(reference, target, chain, True, min_jump, verified)  # type: ignore[arg-type]
     return [[reference[edge.i0].start - target[edge.j0].start for edge in group] for group in groups]
 
 
