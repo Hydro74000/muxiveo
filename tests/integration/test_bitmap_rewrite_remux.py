@@ -54,8 +54,9 @@ def _ffmpeg(*args: str) -> None:
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
 
 
-def _source(tmp_path: Path, codec: str, first_s: float) -> Path:
-    """Vidéo FFV1 + sous-titre image : une image de ``first_s`` à ``first_s`` + 2 s (instants gardés)."""
+def _source(tmp_path: Path, codec: str, first_s: float) -> tuple[Path, list[tuple[float, float, str]]]:
+    """Vidéo FFV1 + sous-titre image : une image de ``first_s`` à ``first_s`` + 2 s (PGS) ou + 176 unités SPU
+    (VobSub) ; état attendu d'après la source écrite, relu à 1 ms près."""
     subtitle = tmp_path / ("in.sup" if codec == "pgs" else "in.mks")
     if codec == "pgs":
         subtitle.write_bytes(sup((first_s, show()), (first_s + 2, clear())))
@@ -64,7 +65,11 @@ def _source(tmp_path: Path, codec: str, first_s: float) -> Path:
     source = tmp_path / f"{codec}.mkv"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(subtitle),
             "-map", "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "copy", str(source))
-    return source
+    start = first_s * 1000
+    end = start + (2000 if codec == "pgs" else _MP4_SPAN_MS)
+    ((got_start, got_end, key),) = _states(source, codec)
+    assert abs(got_start - start) <= 1 and got_end is not None and abs(got_end - end) <= 1, (got_start, got_end)
+    return source, [(start, end, key)]
 
 
 def _remux(tmp_path: Path, source: Path, backend: str, sync_mode: str = "container",
@@ -81,10 +86,9 @@ def _remux(tmp_path: Path, source: Path, backend: str, sync_mode: str = "contain
     return output
 
 
-def _states(path: Path, codec: str, *, decoded: bool = False, exact: bool = False) -> list[tuple]:
+def _states(path: Path, codec: str, *, decoded: bool = False) -> list[tuple]:
     """Images de la piste de sous-titres du MKV, relues par B2 / B3 avec la CodecPrivate écrite dans le fichier
-    (instants en ms, arrondis sauf ``exact``) ; ``decoded`` : TrackEntry sans ContentEncodings ni DefaultDuration
-    exigée."""
+    (instants exacts en ms) ; ``decoded`` : TrackEntry sans ContentEncodings ni DefaultDuration exigée."""
     from core.matroska.content_encoding import track_encodings
 
     reader = MatroskaReader(path)
@@ -99,8 +103,7 @@ def _states(path: Path, codec: str, *, decoded: bool = False, exact: bool = Fals
               for block in reader.blocks(track_numbers={track.number})]
     private = encodings.decode_private(track.codec_private) if track.codec_private else b""
     read = pgs.track_from_blocks(blocks) if codec == "pgs" else vobsub.track_from_blocks(blocks, private)
-    ms = (lambda ns: ns / 1e6) if exact else (lambda ns: round(ns / 1e6))
-    return [(ms(state.start_ns), None if state.end_ns is None else ms(state.end_ns), state.key)
+    return [(state.start_ns / 1e6, None if state.end_ns is None else state.end_ns / 1e6, state.key)
             for state in read.states]
 
 
@@ -110,8 +113,7 @@ def _states(path: Path, codec: str, *, decoded: bool = False, exact: bool = Fals
 @pytest.mark.parametrize("sync_mode", ["container", "physical"])
 def test_a_calibrated_bitmap_track_is_rewritten_at_its_projected_instants(tmp_path, codec, first_s, backend,
                                                                           sync_mode) -> None:
-    source = _source(tmp_path, codec, first_s)
-    ((start, end, key),) = _states(source, codec, exact=True)
+    source, ((start, end, key),) = _source(tmp_path, codec, first_s)
     output = _remux(tmp_path, source, backend, sync_mode)
     states = _states(output, codec, decoded=True)
     if first_s < 2:  # image coupée par le silence : [1 s, 2 s) puis [5 s, 6 s)
@@ -148,8 +150,7 @@ def test_a_calibrated_bitmap_track_is_rewritten_by_the_encode_routes(tmp_path, q
     first_s = {"silence": 1.0, "advance": 0.6, "cadence": 2.4, "late": 300.0}[case]
     calibration = {"silence": SILENCE, "advance": SyncCalibration((SyncSegment(0, -400), SyncSegment(1, -400))),
                    "cadence": CADENCE, "late": SILENCE}[case]
-    source = _source(tmp_path, codec, first_s)
-    ((start, end, key),) = _states(source, codec, exact=True)
+    source, ((start, end, key),) = _source(tmp_path, codec, first_s)
     states = _states(_encode(tmp_path, source, backend, calibration), codec, decoded=True)
     assert {item[2] for item in states} == {key}
     expected = {"silence": [(1000, 2000), (5000, 3000 + end)], "advance": [(start - 400, end - 400)],
@@ -162,8 +163,7 @@ def test_a_calibrated_bitmap_track_is_rewritten_by_the_encode_routes(tmp_path, q
 def test_a_constant_bitmap_shift_in_physical_mode_is_placed_by_every_backend(tmp_path, codec, backend) -> None:
     """Décalage constant en mode physique : assemblage natif d'un PGS (décalage d'assemblage), sinon images
     recalées (FFmpeg, qui perdait l'image chevauchant zéro, et VobSub) ; mêmes instants partout."""
-    source = _source(tmp_path, codec, 1.0)
-    ((start, end, key),) = _states(source, codec, exact=True)
+    source, ((start, end, key),) = _source(tmp_path, codec, 1.0)
     output = _remux(tmp_path, source, backend, "physical", SyncCalibration.linear(2_500))
     states = _states(output, codec)
     assert {item[2] for item in states} == {key}
@@ -178,8 +178,7 @@ def test_shift_subs_writes_the_bitmap_track_of_a_media_as_mks(tmp_path, codec) -
     from cli.parser import build_parser
     from core.config import AppConfig
 
-    source = _source(tmp_path, codec, 1.0)
-    ((_start, end, key),) = _states(source, codec, exact=True)
+    source, ((_start, end, key),) = _source(tmp_path, codec, 1.0)
     calibration = tmp_path / "calib.json"
     calibration.write_text(json.dumps(SILENCE.to_dict()))
     output = tmp_path / "shifted.mks"
@@ -191,12 +190,13 @@ def test_shift_subs_writes_the_bitmap_track_of_a_media_as_mks(tmp_path, codec) -
     _assert_times(states, [(1000, 2000), (5000, 3000 + end)], codec)
 
 
+@pytest.mark.parametrize("first_s", [2.4, 2.41])  # 2,41 s : départ projeté à 3 012,5 ms
 @pytest.mark.parametrize("codec", ["pgs", "vobsub"])
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
 @pytest.mark.parametrize("sync_mode", ["container", "physical"])
-def test_a_cadence_stretches_the_bitmap_track_on_every_remux_route(tmp_path, codec, backend, sync_mode) -> None:
-    source = _source(tmp_path, codec, 2.4)
-    ((start, end, key),) = _states(source, codec, exact=True)
+def test_a_cadence_stretches_the_bitmap_track_on_every_remux_route(tmp_path, codec, backend, sync_mode,
+                                                                   first_s) -> None:
+    source, ((start, end, key),) = _source(tmp_path, codec, first_s)
     states = _states(_remux(tmp_path, source, backend, sync_mode, CADENCE), codec, decoded=True)
     assert {item[2] for item in states} == {key}
     _assert_times(states, [(start * 1.25, end * 1.25)], codec)
@@ -369,25 +369,56 @@ def test_a_compressed_vobsub_entirely_cut_keeps_a_decoded_empty_track(tmp_path, 
     assert track.codec_private == PRIVATE  # CodecPrivate en clair
 
 
-def test_shift_subs_places_the_track_of_a_transport_stream_from_the_media_start(tmp_path) -> None:
+def _ts_source(tmp_path: Path, video_s: float, show_s: float, clear_s: float) -> Path:
+    """TS : vidéo commençant à ``video_s``, image PGS de ``show_s`` à ``clear_s`` (même horloge, décalage du muxeur
+    commun)."""
+    sup_path = tmp_path / "in.sup"
+    sup_path.write_bytes(sup((show_s, show()), (clear_s, clear())))
+    source = tmp_path / "pgs.m2ts"
+    _ffmpeg("-itsoffset", f"{video_s}", "-f", "lavfi", "-i", "color=s=64x64:r=25:d=8", "-copyts", "-i",
+            str(sup_path), "-map", "0:v", "-map", "1:s", "-c:v", "mpeg2video", "-c:s", "copy", "-f", "mpegts",
+            str(source))
+    return source
+
+
+@pytest.mark.parametrize("case", ["late", "advance"])
+def test_shift_subs_places_the_track_of_a_transport_stream_from_the_media_start(tmp_path, case) -> None:
     """Fichier autonome tiré d'un TS : instants relatifs au départ de la vidéo (ceux du .sup muxé), jamais les PTS
-    bruts du TS ni l'axe de la piste lue seule (première image ramenée à zéro)."""
+    bruts du TS ni l'axe de la piste lue seule ; image commencée 2 s avant la vidéo : coupée à zéro."""
     from cli.logging import Logger
     from cli.parser import build_parser
     from core.config import AppConfig
-    from core.subtitles.sources import read_bitmap_track
 
-    sup_path = tmp_path / "in.sup"
-    sup_path.write_bytes(sup((1.0, show()), (3.0, clear())))
-    source = tmp_path / "pgs.m2ts"
-    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-copyts", "-i", str(sup_path), "-map", "0:v", "-map",
-            "1:s", "-c:v", "mpeg2video", "-c:s", "copy", "-f", "mpegts", str(source))
-    read = read_bitmap_track(source)
-    assert read.origin_ns == 0 and read.track.states[0].start_ns < 500_000_000  # piste seule : ramenée à zéro
+    source = (_ts_source(tmp_path, 0.0, 1.0, 3.0) if case == "late" else _ts_source(tmp_path, 3.0, 1.0, 5.0))
     output = tmp_path / "shifted.mks"
     args = build_parser().parse_args(["shift-subs", "-i", str(source), "-o", str(output), "--offset-ms", "0"])
     assert args.func(args, AppConfig(), Logger(fmt="text")) == 0
-    _assert_times(_states(output, "pgs"), [(1000, 3000)], "pgs")
+    _assert_times(_states(output, "pgs"), [(1000, 3000)] if case == "late" else [(0, 2000)], "pgs")
+
+
+@pytest.mark.parametrize("container", [False, True])
+@pytest.mark.parametrize("media", ["ts", "mp4"])
+def test_ordinary_extraction_places_an_image_track_like_the_standalone_files(tmp_path, media, container) -> None:
+    """Extraction sans conversion (copie FFmpeg, ``.sup`` / ``.mks``) : mêmes instants que ``shift-subs`` et la
+    conversion OCR (départ du média), alors que FFmpeg seul ramène la piste d'un TS à zéro."""
+    from core.jobs import extract as ex
+
+    if media == "ts":
+        source, codec, expected = _ts_source(tmp_path, 0.0, 1.0, 3.0), "pgs", [(1000.0, 3000.0)]
+    else:
+        source, ((start, end, _key),) = _mp4_source(tmp_path, 1.0, 5.0)
+        codec, expected = "vobsub", [(start, end)]
+    info = FileInspector().inspect(source)
+    plan = ex.plan_track(info, str(info.subtitle_tracks[0].index), container=container)
+    assert plan.plan is not None
+    output = tmp_path / f"piste{plan.plan.extension}"
+    ex.extract(info, plan, output, tools=ex.ExtractTools("ffmpeg", ffprobe="ffprobe"),
+               run=lambda cmd, _label: subprocess.run(cmd, check=True, capture_output=True))
+    if output.suffix == ".sup":
+        times = [(state.start_ns / 1e6, state.end_ns / 1e6) for state in pgs.read_pgs(output).states]
+    else:
+        times = [(start, end) for start, end, _key in _states(output, codec)]
+    _assert_times([(*item, "") for item in times], expected, "pgs")  # copie : instants de la source
 
 
 def test_shift_subs_without_stream_takes_the_first_image_track_after_text_ones(tmp_path) -> None:

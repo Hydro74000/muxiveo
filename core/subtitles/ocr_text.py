@@ -179,7 +179,8 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
     """Piste image de ``source`` reconnue par OCR et écrite dans ``destination`` : Matroska ``S_TEXT/UTF8`` placé
     comme l'artefact image recalé (axe source de la piste → sortie par ``calibration``), ou SRT (``srt``, défaut :
     extension ``.srt``). ``keep_origin`` : fichier autonome, comme
-    :func:`core.subtitles.bitmap_artifact.write_retimed_bitmap` (instants relatifs au départ du média) ;
+    :func:`core.subtitles.bitmap_artifact.write_retimed_bitmap` (instants relatifs au départ du média ;
+    ``observation_end_ms`` sur ce même axe) ;
     ``entry_language`` : langue imposée à la piste écrite ; ``corrections`` : textes relus (:func:`ocr_track_text`).
     OCR indisponible : :class:`OcrUnavailable` ; annulation : ``SubtitleSyncError``."""
     from core.workflows.sync_calibration import SyncCalibration
@@ -193,6 +194,8 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
         if keep_origin and bitmap.standalone_origin_ns:
             base = calibration or SyncCalibration.linear(0.0)
             calibration = base.with_start_offset(base.segments[0].shift_ms + bitmap.standalone_origin_ns / 1_000_000)
+            if observation_end_ms is not None:  # fin du média → axe de la piste
+                observation_end_ms -= bitmap.standalone_origin_ns / 1_000_000
         cancel = None if cancel_event is None else cancel_event.is_set
         text = ocr_track_text(bitmap, session, language or bitmap.language, observation_end_ms=observation_end_ms,
                               cancel=cancel, corrections=corrections)

@@ -372,6 +372,25 @@ def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequenc
     return min(starts) if ffmpeg is not None and ffmpeg_origin_follows_retained_streams(ffmpeg) else start
 
 
+def standalone_subtitle_shift(payload: Mapping[str, object], stream_index: int, *,
+                              ffmpeg: str | Path | None = None) -> float:
+    """Décalage (s) de l'axe d'une piste de sous-titres lue seule par ``ffmpeg`` vers un fichier autonome : instants
+    relatifs au départ du média (pistes vidéo / audio, couvertures exclues) ; sous-titres seuls (``.sup``, ``.idx``) :
+    ceux du fichier, que FFmpeg ramènerait sinon à zéro."""
+    def media(item: object) -> bool:
+        if not isinstance(item, dict) or item.get("codec_type") not in ("video", "audio"):
+            return False
+        disposition = item.get("disposition")
+        return not (isinstance(disposition, dict) and disposition.get("attached_pic"))
+
+    streams = payload.get("streams")
+    fmt = payload.get("format")
+    start = (timestamp_seconds(fmt.get("start_time"))
+             if isinstance(fmt, dict) and any(media(item) for item in (streams if isinstance(streams, list) else []))
+             else 0.0)
+    return ffmpeg_input_origin(payload, [stream_index], ffmpeg=ffmpeg) - start
+
+
 
 def subtitle_extraction_base(payload: Mapping[str, object], stream_index: int,
                              early_cue_s: float | None = None, *, signed_text: bool = False,

@@ -126,6 +126,32 @@ def test_ffmpeg_input_origin_before_the_format_start_follows_the_ffmpeg_version(
     assert ffmpeg_input_origin(payload, [1], ffmpeg="ffmpeg-6") == 0.0
 
 
+@pytest.mark.parametrize("streams,format_name,start,ffmpeg,expected", [
+    ([("video", 0, "5.0"), ("subtitle", 0, "6.0")], "matroska,webm", "5.0", None, 0.0),  # origine du format
+    ([("video", 0, "1.4"), ("subtitle", 0, "2.4")], "mpegts", "1.4", None, 1.0),  # piste en retard sur la vidéo
+    ([("audio", 0, "601.39"), ("subtitle", 0, "606.39")], "mpegts", "601.39", None, 5.0),
+    ([("video", 0, "4.4"), ("subtitle", 0, "2.4")], "mpegts", "4.4", "ffmpeg-8", 0.0),  # en avance, lue en négatif
+    ([("video", 0, "4.4"), ("subtitle", 0, "2.4")], "mpegts", "4.4", "ffmpeg-6", -2.0),  # en avance, origine reculée
+    ([("subtitle", 0, "1.0")], "sup", "1.0", None, 1.0),  # sous-titres seuls : instants du fichier
+    ([("video", 1, "1.0"), ("subtitle", 0, "1.0")], "matroska,webm", "1.0", None, 1.0),  # couverture ≠ média
+])
+def test_standalone_subtitle_shift_is_relative_to_the_media_start(monkeypatch, streams, format_name, start, ffmpeg,
+                                                                  expected) -> None:
+    from core.tool_versions import ToolVersionReport
+    from core.workflows.common import ffmpeg_runtime
+    from core.workflows.common.audio_timestamps import standalone_subtitle_shift
+
+    versions = {"ffmpeg-8": "8.1.2", "ffmpeg-6": "6.1.1-3ubuntu5"}
+    monkeypatch.setattr(ffmpeg_runtime, "ffmpeg_version_report",
+                        lambda binary: ToolVersionReport(name="ffmpeg", path=str(binary), version=versions[binary]))
+    payload = {"format": {"start_time": start, "format_name": format_name},
+               "streams": [{"index": index, "codec_type": kind, "start_time": value,
+                            "disposition": {"attached_pic": cover}}
+                           for index, (kind, cover, value) in enumerate(streams)]}
+    subtitle = len(streams) - 1
+    assert standalone_subtitle_shift(payload, subtitle, ffmpeg=ffmpeg) == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("version,libavformat,follows", [
     ("6.1.1-3ubuntu5", None, True), ("n6.1.6", None, True), ("6.1.7", None, False), ("6.0", None, True),
     ("7.0.2", None, True), ("n7.1", None, True), ("7.1.5-1+b1", None, True), ("7.1.6", None, False),

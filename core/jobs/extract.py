@@ -342,15 +342,22 @@ def layer_commands(layer: str, tools: ExtractTools, path: Path, stream_index: in
 
 
 def stream_command(plan: ExtractionPlan, tools: ExtractTools, path: Path, output: Path,
-                   progress_args: Sequence[str] = ()) -> list[str]:
-    """Commande FFmpeg d'une piste (ou d'une couverture portée par un flux)."""
+                   progress_args: Sequence[str] = (), payload: Mapping[str, object] | None = None) -> list[str]:
+    """Commande FFmpeg d'une piste (ou d'une couverture portée par un flux). Sous-titre : instants relatifs au départ
+    du média d'après la sonde ``payload`` (:func:`standalone_subtitle_shift`), comme la conversion OCR et
+    ``shift-subs`` ; FFmpeg seul ramènerait la piste d'un TS ou d'un ``.sup`` à zéro."""
     if plan.kind == "attachment":
         return [tools.ffmpeg, "-hide_banner", "-y", *ffmpeg_input_args(path), "-map", f"0:{plan.stream_index}",
                 "-c", "copy", "-frames:v", "1", "-f", "image2", str(output)]
     if plan.plan is None:
         raise ValueError(f"Extraction de la piste {plan.stream_index} sans plan.")
+    from core.workflows.common.audio_timestamps import input_timestamp_offset_args, standalone_subtitle_shift
+
+    shift = (round(standalone_subtitle_shift(payload, plan.stream_index, ffmpeg=tools.ffmpeg), 6)
+             if plan.kind == "subtitle" and payload else 0.0)
     return TrackExtractor.build_command(tools.ffmpeg, path, plan.stream_index, plan.kind, plan.plan, output,
-                                        progress_args=progress_args, input_args=ffmpeg_input_args(path))
+                                        progress_args=progress_args,
+                                        input_args=[*input_timestamp_offset_args(shift), *ffmpeg_input_args(path)])
 
 
 def required_tools(plans: Sequence[ExtractionPlan], tools: ExtractTools) -> None:
@@ -939,7 +946,7 @@ def extract(
                         raise
                     candidate.unlink(missing_ok=True)
         else:
-            run(stream_command(plan, tools, Path(info.path), candidate, progress_args),
+            run(stream_command(plan, tools, Path(info.path), candidate, progress_args, info.ffprobe_json),
                 f"extract-{plan.kind}-{plan.stream_index}")
         empty_sup = (source is not None and plan.kind == "subtitle" and plan.plan is not None
                      and plan.plan.extension == ".sup" and plan.stream_index in source.prepared.pgs_references)

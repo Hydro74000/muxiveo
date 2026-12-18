@@ -295,7 +295,7 @@ def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, ca
           budget: DecodeBudget | None, on_kept: Callable[[int], None] | None,
           work_dir: Path | None, on_temporary: Callable[[int], None] | None = None,
           on_settle: Callable[[int], None] | None = None) -> BitmapTrack:
-    from core.workflows.common.audio_timestamps import ffmpeg_input_origin, timestamp_seconds
+    from core.workflows.common.audio_timestamps import ffmpeg_input_origin, standalone_subtitle_shift
 
     index = int(entry["index"])
     codec = str(entry.get("codec_name") or "").lower()
@@ -324,13 +324,9 @@ def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, ca
         watch.close()
     watch.check()
     reading = round(ffmpeg_input_origin(payload, [index], ffmpeg=ffmpeg) * 1_000_000_000)
-    # Fichier autonome : instants relatifs au départ du média, comme son image et son extraction FFmpeg ; fichier de
-    # sous-titres seuls (.sup, .idx) : ses propres instants (FFmpeg ramènerait la première image à zéro).
-    media = any(str(item.get("codec_type")) in ("video", "audio") for item in _payload_streams(payload))
-    fmt = payload.get("format")
-    start = timestamp_seconds(fmt.get("start_time")) if media and isinstance(fmt, dict) else 0.0
     return BitmapTrack(track, 0 if route == "ffmpeg" else reading, route, codec, index, language,
-                       standalone_origin_ns=reading - round(start * 1_000_000_000))
+                       standalone_origin_ns=round(standalone_subtitle_shift(payload, index, ffmpeg=ffmpeg)
+                                                  * 1_000_000_000))
 
 
 def read_bitmap_track(path: Path, stream: int | str | None = None, *, ffmpeg: str = "ffmpeg",
