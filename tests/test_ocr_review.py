@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from core.subtitles.ocr_review import ReviewItem, merged_corrections, review_items
 from core.subtitles.sources import load_bitmap_track
 from tests.test_ocr_text import _session, _sup
@@ -126,7 +128,7 @@ def test_track_is_released_whatever_the_order_of_closing_and_loading(qt_app, tmp
     assert reading.wait(5)
     early.reject()  # fermé pendant l'OCR : le fil de travail rend la piste
     gate.set()
-    early._executor.shutdown(wait=True)
+    early._holder.executor.shutdown(wait=True)
     assert len(unpins) == 1
     loaded = OcrReviewDialog(None, path=source, stream=None, language="fre", corrections={}, ffmpeg="ffmpeg",
                              ffprobe="ffprobe", session_factory=_session)
@@ -139,6 +141,41 @@ def test_track_is_released_whatever_the_order_of_closing_and_loading(qt_app, tmp
     _wait(qt_app, lambda: destroyed._list.count() > 0)
     from PySide6.QtCore import QCoreApplication, QEvent
 
+    resources = destroyed._holder
+    key = next(cue.image for cue in load_bitmap_track(source).cues() if cue.image)
+    assert resources.images.knows(key)
     destroyed.deleteLater()  # détruit sans fermeture
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     _wait(qt_app, lambda: len(unpins) == 3)
+    assert not resources.images.knows(key)  # images lâchées, exécuteur arrêté
+    with pytest.raises(RuntimeError):
+        resources.executor.submit(print)
+
+
+def test_panel_survives_a_dialog_destroyed_during_its_modal_loop(qt_app, monkeypatch) -> None:
+    """Panneau détruit pendant la boucle modale (dialogue détruit avec lui) : retour de ``exec`` sans erreur, piste
+    inchangée."""
+    import shiboken6
+    from PySide6.QtCore import QObject
+
+    from ui.dialogs import ocr_review_dialog
+    from ui.panels.remux_panel.panel import RemuxPanel
+
+    class Doomed(QObject):
+        DialogCode = SimpleNamespace(Accepted=1)
+
+        def __init__(self, _parent, **_kwargs) -> None:
+            super().__init__()
+
+        def exec(self) -> int:
+            shiboken6.delete(self)
+            return 1
+
+    monkeypatch.setattr(ocr_review_dialog, "OcrReviewDialog", Doomed)
+    entry = SimpleNamespace(file_id="src", mkv_tid=3, language="fre", subtitle_corrections={})
+    fake = SimpleNamespace(
+        _find_source=lambda _id: SimpleNamespace(path=Path("/films/a.mkv")),
+        _config=SimpleNamespace(tool_ffmpeg="ffmpeg", tool_ffprobe="ffprobe"),
+        log_message=SimpleNamespace(emit=lambda *_a: None), _on_track_order_changed=lambda: None)
+    RemuxPanel._on_ocr_review_requested(fake, entry)
+    assert entry.subtitle_corrections == {}

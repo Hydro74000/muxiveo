@@ -3480,6 +3480,10 @@ class RemuxPanel(QWidget):
                                  corrections=entry.subtitle_corrections, ffmpeg=self._config.tool_ffmpeg,
                                  ffprobe=self._config.tool_ffprobe)
         accepted = dialog.exec() == dialog.DialogCode.Accepted
+        from shiboken6 import isValid
+
+        if not isValid(dialog):  # détruit avec le panneau pendant la boucle modale
+            return
         corrections = dialog.corrections() if accepted else None
         dialog.deleteLater()  # images et rendus lâchés (le panneau en reste le parent sinon)
         if corrections is not None and corrections != entry.subtitle_corrections:

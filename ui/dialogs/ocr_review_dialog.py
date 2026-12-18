@@ -33,13 +33,15 @@ def _release(bitmap: Any) -> None:
 
 
 class _Holder:
-    """Piste lue par le fil de travail, rendue au magasin une seule fois : par la fermeture (ou la destruction) du
-    dialogue, ou par le fil de travail lui-même s'il finit après elle."""
+    """Ressources du dialogue libérées une seule fois, à sa fermeture comme à sa destruction : piste lue par le fil de
+    travail (rendue au magasin, par le fil lui-même s'il finit après), exécuteur, images rendues."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._bitmap: Any = None
         self.closed = threading.Event()  # aussi annulation de la lecture et de l'OCR
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-review")
+        self.images = SubtitleImages()
 
     def offer(self, bitmap: Any) -> bool:
         """Piste confiée au dialogue ; fermé entre-temps : rendue tout de suite, ``False``."""
@@ -61,6 +63,8 @@ class _Holder:
             bitmap, self._bitmap = self._bitmap, None
         if bitmap is not None:
             _release(bitmap)
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        self.images = SubtitleImages()  # rendus et états lâchés avec la piste
 
 
 def _clock(ms: float) -> str:
@@ -86,11 +90,9 @@ class OcrReviewDialog(QDialog):
         self._edited: dict[str, str] = {}
         self._items: list[ReviewItem] = []
         self._current: ReviewItem | None = None
-        self._images = SubtitleImages()
         self._holder = _Holder()
         holder = self._holder
-        self.destroyed.connect(lambda *_args: holder.close())  # détruit sans fermeture : piste rendue quand même
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-review")
+        self.destroyed.connect(lambda *_args: holder.close())  # détruit sans fermeture : tout libéré quand même
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -154,15 +156,15 @@ class OcrReviewDialog(QDialog):
 
         self._loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
         self._failed.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
-        self._executor.submit(_load, self._holder, self._loaded, self._failed, Path(path), stream, language, ffmpeg,
-                              ffprobe, session_factory)
+        self._holder.executor.submit(_load, self._holder, self._loaded, self._failed, Path(path), stream, language,
+                                     ffmpeg, ffprobe, session_factory)
 
     # ── chargement ────────────────────────────────────────────────────────────────────────────────────────────────
     def _on_loaded(self, items: list[ReviewItem]) -> None:
         bitmap = self._holder.bitmap
         if bitmap is None:  # fermé entre-temps : piste déjà rendue
             return
-        self._images.add_track(bitmap)
+        self._holder.images.add_track(bitmap)
         self._items = items
         doubtful = sum(item.doubtful for item in items)
         self._status.setText(translate_text("{count} image(s) distincte(s), {doubtful} à relire ; corrections : "
@@ -223,7 +225,7 @@ class OcrReviewDialog(QDialog):
             self._recognized.clear()
             self._editor.clear()
             return
-        image = self._images.thumbnail(item.key, _IMAGE_HEIGHT)  # recadrée sur le texte : lisible en UHD
+        image = self._holder.images.thumbnail(item.key, _IMAGE_HEIGHT)  # recadrée sur le texte : lisible en UHD
         if image is not None and image.width() > _IMAGE_WIDTH:
             image = image.scaledToWidth(_IMAGE_WIDTH, Qt.TransformationMode.SmoothTransformation)
         self._image.setPixmap(QPixmap.fromImage(image) if image is not None else QPixmap())
@@ -258,8 +260,6 @@ class OcrReviewDialog(QDialog):
 
     def done(self, result: int) -> None:
         self._holder.close()
-        self._executor.shutdown(wait=False, cancel_futures=True)
-        self._images = SubtitleImages()  # rendus et états lâchés avec la piste
         super().done(result)
 
 
