@@ -44,16 +44,16 @@ def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, de
                          cancel_event: threading.Event | None = None,
                          check: Callable[[], None] | None = None, keep_origin: bool = False) -> BitmapArtifact:
     """Piste image de ``source`` recalée par ``calibration`` (axe source de la piste → sortie) dans ``destination``
-    (Matroska, ou ``.sup`` si la destination l'est) ; ``keep_origin`` : origine de lecture de la piste ajoutée à la
-    sortie avant tout écrêtage (fichier autonome : calibration identité → mêmes instants). Refus du recalage (image
+    (Matroska, ou ``.sup`` si la destination l'est) ; ``keep_origin`` : fichier autonome, origine
+    ``BitmapTrack.standalone_origin_ns`` ajoutée avant tout écrêtage (instants relatifs au départ du média). Refus du recalage (image
     incomplète…) : exception du moteur ; annulation : ``SubtitleSyncError``."""
     store = shared_store()
     bitmap = load_bitmap_track(Path(source), stream, store=store, pin=True, cancel_event=cancel_event,
                                ffmpeg=ffmpeg, ffprobe=ffprobe)
     try:
-        if keep_origin and bitmap.reading_origin_ns:
+        if keep_origin and bitmap.standalone_origin_ns:
             calibration = calibration.with_start_offset(calibration.segments[0].shift_ms
-                                                        + bitmap.reading_origin_ns / 1_000_000)
+                                                        + bitmap.standalone_origin_ns / 1_000_000)
         return _write(Path(source), bitmap, calibration, Path(destination), check, cancel_event)
     finally:
         if bitmap.key is not None:

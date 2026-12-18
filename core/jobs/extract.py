@@ -786,7 +786,7 @@ def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tool
                   source: BlurayExtractionSource | None, cancelled: Callable[[], bool] | None,
                   warn: Callable[[str], None] | None) -> None:
     """Piste image convertie en texte (SRT ou Matroska) dans ``candidate`` : lue dans la source, ou dans le ``.sup``
-    exact de la lecture unique d'une playlist P7 ; instants du fichier (origine de lecture rendue)."""
+    exact de la lecture unique d'une playlist P7 ; instants relatifs au départ du média (``.sup`` : les siens)."""
     from core.ocr.engine import OcrError, OcrUnavailable
     from core.runner import TaskCancelledError
     from core.subtitles.cues import SubtitleSyncError

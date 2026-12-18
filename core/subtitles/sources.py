@@ -53,8 +53,8 @@ _WATCH_S = 0.1
 @dataclass(frozen=True)
 class BitmapTrack:
     """Piste image lue : états d'écran, origine à retirer (ns, 0 si FFmpeg l'a retirée), lecteur, piste ; ``key`` :
-    clé du magasin (``store.unpin(key)`` après un chargement épinglé) ; ``reading_origin_ns`` : origine de la piste
-    lue seule par FFmpeg (à rendre pour un fichier autonome, même si le producteur l'a déjà retirée)."""
+    clé du magasin (``store.unpin(key)`` après un chargement épinglé) ; ``standalone_origin_ns`` : à ajouter à l'axe
+    source pour un fichier autonome, relatif au départ du média (sous-titres seuls : instants du fichier)."""
 
     track: PgsTrack | VobSubTrack
     origin_ns: int
@@ -63,7 +63,7 @@ class BitmapTrack:
     stream_index: int
     language: str = "und"
     key: Hashable | None = None
-    reading_origin_ns: int = 0
+    standalone_origin_ns: int = 0
 
     def cues(self, *, track_key: str = "", observation_end_ms: float | None = None) -> list[SubtitleCue]:
         """États d'écran → répliques sur l'axe source (ms)."""
@@ -295,7 +295,7 @@ def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, ca
           budget: DecodeBudget | None, on_kept: Callable[[int], None] | None,
           work_dir: Path | None, on_temporary: Callable[[int], None] | None = None,
           on_settle: Callable[[int], None] | None = None) -> BitmapTrack:
-    from core.workflows.common.audio_timestamps import ffmpeg_input_origin
+    from core.workflows.common.audio_timestamps import ffmpeg_input_origin, timestamp_seconds
 
     index = int(entry["index"])
     codec = str(entry.get("codec_name") or "").lower()
@@ -324,8 +324,13 @@ def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, ca
         watch.close()
     watch.check()
     reading = round(ffmpeg_input_origin(payload, [index], ffmpeg=ffmpeg) * 1_000_000_000)
+    # Fichier autonome : instants relatifs au départ du média, comme son image et son extraction FFmpeg ; fichier de
+    # sous-titres seuls (.sup, .idx) : ses propres instants (FFmpeg ramènerait la première image à zéro).
+    media = any(str(item.get("codec_type")) in ("video", "audio") for item in _payload_streams(payload))
+    fmt = payload.get("format")
+    start = timestamp_seconds(fmt.get("start_time")) if media and isinstance(fmt, dict) else 0.0
     return BitmapTrack(track, 0 if route == "ffmpeg" else reading, route, codec, index, language,
-                       reading_origin_ns=reading)
+                       standalone_origin_ns=reading - round(start * 1_000_000_000))
 
 
 def read_bitmap_track(path: Path, stream: int | str | None = None, *, ffmpeg: str = "ffmpeg",

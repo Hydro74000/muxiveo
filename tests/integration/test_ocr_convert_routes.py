@@ -158,7 +158,7 @@ def test_vobsub_is_converted_on_the_remux_routes(tmp_path, backend) -> None:
     output = _remux(tmp_path, source, backend, "container", SILENCE, rewrite=True)
     texts = _text(output)
     assert [(start, text) for start, _duration, text in texts] == [(1000, "Bonjour."), (5000, "Bonjour.")]
-    assert texts[0][1] == 1000 and abs(texts[1][1] - 1003) <= 12  # fin à une unité SPU près
+    assert [duration for _start, duration, _text in texts] == [1000, 1002]  # 176 unités SPU : fin à 3 002,49 ms
 
 
 def _mp4_vobsub(tmp_path: Path, origin_s: float = 0.0) -> Path:
@@ -187,12 +187,13 @@ def test_vobsub_of_an_mp4_is_converted_on_the_remux_routes(tmp_path, backend, sy
     assert _text(output) == _MP4_TEXTS
 
 
+@pytest.mark.parametrize("origin_s", [0.0, 5.0])
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
-def test_vobsub_of_an_mp4_is_converted_on_the_encode_routes(tmp_path, backend) -> None:
+def test_vobsub_of_an_mp4_is_converted_on_the_encode_routes(tmp_path, backend, origin_s) -> None:
     from core.workflows.common.track_types import TrackOffset
     from core.workflows.encode import EncodeConfig, EncodeWorkflow, VideoEncodeSettings
 
-    source = _mp4_vobsub(tmp_path)
+    source = _mp4_vobsub(tmp_path, origin_s)
     config = EncodeConfig(
         source=source, output=tmp_path / f"encode_{backend}.mkv", work_dir=tmp_path / f"encode_work_{backend}",
         video=VideoEncodeSettings(codec="copy"), audio_tracks=[], copy_subtitles=False,
@@ -205,11 +206,12 @@ def test_vobsub_of_an_mp4_is_converted_on_the_encode_routes(tmp_path, backend) -
     assert _text(config.output, language=False) == _MP4_TEXTS
 
 
-def test_vobsub_of_an_mp4_is_extracted_as_srt(tmp_path) -> None:
+@pytest.mark.parametrize("origin_s", [0.0, 5.0])
+def test_vobsub_of_an_mp4_is_extracted_as_srt(tmp_path, origin_s) -> None:
     from core.jobs import extract as ex
     from tests.test_ocr_text import _session
 
-    source = _mp4_vobsub(tmp_path)
+    source = _mp4_vobsub(tmp_path, origin_s)
     info = FileInspector().inspect(source)
     output = tmp_path / "piste.srt"
     ex.extract(info, ex.plan_track(info, str(info.subtitle_tracks[0].index), convert="srt"), output,

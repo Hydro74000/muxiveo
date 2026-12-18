@@ -526,7 +526,7 @@ def _check_shift_output(request: ShiftSubtitlesRequest, text: bool) -> None:
 def _shift_bitmap_subtitles(request: ShiftSubtitlesRequest, calibration: SyncCalibration,
                             ctx: ExecutionContext) -> ShiftSubtitlesResult:
     """Piste image recalée (sortie contrôlée par :func:`_check_shift_output`) ; calibration sur l'axe source de la
-    piste, origine de lecture rendue avant tout écrêtage."""
+    piste, instants relatifs au départ du média rendus avant tout écrêtage."""
     import tempfile
 
     from core.service.documents import publish_request_file
