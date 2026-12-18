@@ -161,8 +161,8 @@ def test_vobsub_is_converted_on_the_remux_routes(tmp_path, backend) -> None:
     assert texts[0][1] == 1000 and abs(texts[1][1] - 1003) <= 12  # fin à une unité SPU près
 
 
-def _mp4_vobsub(tmp_path: Path) -> Path:
-    """VobSub « Bonjour. » de 1 s à ≈ 3 s dans un MP4 (palette YCbCr du format)."""
+def _mp4_vobsub(tmp_path: Path, origin_s: float = 0.0) -> Path:
+    """VobSub « Bonjour. » de 1 s à 3,002 s (176 unités SPU) dans un MP4 commençant à ``origin_s`` (palette YCbCr)."""
     from tests.test_subtitles_vobsub import _mkv as vobsub_mks
     from tests.test_subtitles_vobsub import shown
 
@@ -170,17 +170,21 @@ def _mp4_vobsub(tmp_path: Path) -> Path:
     vobsub_mks(subtitle, [(1000, None, shown(176, rows=[[1] * 20] * 12))])
     source = tmp_path / "vobsub.mp4"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(subtitle),
-            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy", str(source))
+            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy",
+            *(["-output_ts_offset", f"{origin_s}"] if origin_s else []), str(source))
     return source
 
 
+#: Répliques attendues après le silence de 3 s à 2 s : (début, durée) en ms, fin à 3,002 s (176 unités SPU).
+_MP4_TEXTS = [(1000, 1000, "Bonjour."), (5000, 1002, "Bonjour.")]
+
+
+@pytest.mark.parametrize("origin_s", [0.0, 5.0])
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
 @pytest.mark.parametrize("sync_mode", ["container", "physical"])
-def test_vobsub_of_an_mp4_is_converted_on_the_remux_routes(tmp_path, backend, sync_mode) -> None:
-    output = _remux(tmp_path, _mp4_vobsub(tmp_path), backend, sync_mode, SILENCE, rewrite=True)
-    texts = _text(output)
-    assert [(start, text) for start, _duration, text in texts] == [(1000, "Bonjour."), (5000, "Bonjour.")]
-    assert texts[0][1] == 1000 and abs(texts[1][1] - 1003) <= 12
+def test_vobsub_of_an_mp4_is_converted_on_the_remux_routes(tmp_path, backend, sync_mode, origin_s) -> None:
+    output = _remux(tmp_path, _mp4_vobsub(tmp_path, origin_s), backend, sync_mode, SILENCE, rewrite=True)
+    assert _text(output) == _MP4_TEXTS
 
 
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
@@ -198,8 +202,7 @@ def test_vobsub_of_an_mp4_is_converted_on_the_encode_routes(tmp_path, backend) -
     state = wait_task(EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=False, generate_nfo=False).run(config),
                       timeout=180.0)
     assert state["failed"] is None, state["failed"]
-    assert [(start, line) for start, _duration, line in _text(config.output, language=False)] == [
-        (1000, "Bonjour."), (5000, "Bonjour.")]
+    assert _text(config.output, language=False) == _MP4_TEXTS
 
 
 def test_vobsub_of_an_mp4_is_extracted_as_srt(tmp_path) -> None:

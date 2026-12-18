@@ -32,11 +32,12 @@ CADENCE = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=CadenceMismatch
 
 
 def _assert_times(states, expected, codec: str) -> None:
-    """Instants relus face aux attendus : 1 ms (PGS), une unité SPU (VobSub, arrêt arrondi au-dessous)."""
+    """Instants relus face aux attendus : départs à 1 ms ; fins à 1 ms (PGS), à une unité SPU (VobSub, arrêt arrondi
+    au-dessous)."""
     tolerance = 1 if codec == "pgs" else 12
     assert len(states) == len(expected), (states, expected)
     for (got_start, got_end, _key), (want_start, want_end) in zip(states, expected):
-        assert got_end is not None and abs(got_start - want_start) <= tolerance, (got_start, want_start)
+        assert got_end is not None and abs(got_start - want_start) <= 1, (got_start, want_start)
         assert abs(got_end - want_end) <= tolerance, (got_end, want_end)
 
 
@@ -229,26 +230,46 @@ def test_a_bitmap_track_of_a_transport_stream_is_placed_like_its_reading(tmp_pat
     _assert_times(states, expected, "pgs")
 
 
-def _mp4_source(tmp_path: Path, first_s: float) -> tuple[Path, list[tuple[int, int, str]]]:
-    """Vidéo MPEG-4 + VobSub dans un MP4 (PGS : refusé par le format) ; états relus par le producteur FFmpeg
-    (axe source, palette YCbCr du MP4 convertie)."""
+#: Fin du VobSub de :func:`_mp4_source` : 176 unités SPU de 1 024 / 90 000 s après son départ (ms).
+_MP4_SPAN_MS = 176 * 1024 / 90
+
+
+def _mp4_source(tmp_path: Path, first_s: float, origin_s: float = 0.0) -> tuple[Path, list[tuple[int, int, str]]]:
+    """Vidéo MPEG-4 + VobSub dans un MP4 (PGS : refusé par le format), conteneur commençant à ``origin_s`` ; état
+    attendu sur l'axe source (départ demandé, 176 unités SPU), lecture par le producteur FFmpeg vérifiée à part
+    (origine retirée, palette YCbCr du MP4 convertie : jaune gardé)."""
+    import json
+
     from core.subtitles.sources import read_bitmap_track
 
     subtitle = tmp_path / "in.mks"
     vobsub_mks(subtitle, [(round(first_s * 1000), None, shown(176))])
     source = tmp_path / "vobsub.mp4"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(subtitle),
-            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy", str(source))
+            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy",
+            *(["-output_ts_offset", f"{origin_s}"] if origin_s else []), str(source))
+    probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time:stream=start_time",
+                                       "-of", "json", str(source)], check=True, capture_output=True).stdout)
+    assert float(probe["format"]["start_time"]) == pytest.approx(origin_s, abs=1e-3)
+    assert float(probe["streams"][1]["start_time"]) == pytest.approx(origin_s + first_s, abs=1e-3)
     read = read_bitmap_track(source)
-    return source, [(round(state.start_ns / 1e6), round(state.end_ns / 1e6), state.key)
-                    for state in read.track.states if state.end_ns is not None]
+    ((state),) = read.track.states
+    start, end = round(first_s * 1000), round(first_s * 1000 + _MP4_SPAN_MS)
+    assert read.reader == "ffmpeg" and read.origin_ns == 0  # origine retirée par le producteur
+    assert abs(state.start_ns / 1e6 - start) <= 1 and abs(state.end_ns / 1e6 - (first_s * 1000 + _MP4_SPAN_MS)) <= 1
+    palette = read.track.params.palette or ()
+    assert any(abs((color >> 16) - 0xFE) <= 2 and abs((color >> 8 & 0xFF) - 0xFE) <= 2 and (color & 0xFF) <= 2
+               for color in palette), [f"{color:06x}" for color in palette]
+    return source, [(start, end, state.key)]
 
 
-@pytest.mark.parametrize("first_s", [1.0, 300.0])
+@pytest.mark.parametrize("first_s, origin_s", [(1.0, 0.0), (300.0, 0.0), (1.0, 5.0)])
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
 @pytest.mark.parametrize("sync_mode", ["container", "physical"])
-def test_a_vobsub_track_of_an_mp4_is_rewritten_on_every_remux_route(tmp_path, first_s, backend, sync_mode) -> None:
-    source, ((start, end, key),) = _mp4_source(tmp_path, first_s)
+def test_a_vobsub_track_of_an_mp4_is_rewritten_on_every_remux_route(tmp_path, first_s, origin_s, backend,
+                                                                     sync_mode) -> None:
+    """Origine du conteneur retirée une fois (MP4 commençant à 5 s : image à 1 s de la sortie)."""
+    source, ((start, end, key),) = _mp4_source(tmp_path, first_s, origin_s)
     states = _states(_remux(tmp_path, source, backend, sync_mode), "vobsub", decoded=True)
     expected = [(1000, 2000), (5000, 3000 + end)] if first_s < 2 else [(start + 3000, end + 3000)]
     _assert_times(states, expected, "vobsub")
@@ -256,14 +277,14 @@ def test_a_vobsub_track_of_an_mp4_is_rewritten_on_every_remux_route(tmp_path, fi
 
 
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
-@pytest.mark.parametrize("case", ["silence", "cadence", "late"])
+@pytest.mark.parametrize("case", ["silence", "cadence", "late", "origin"])
 def test_a_vobsub_track_of_an_mp4_is_rewritten_by_the_encode_routes(tmp_path, qt_app, backend, case) -> None:
-    first_s = {"silence": 1.0, "cadence": 2.4, "late": 300.0}[case]
-    source, ((start, end, key),) = _mp4_source(tmp_path, first_s)
+    first_s = {"silence": 1.0, "cadence": 2.4, "late": 300.0, "origin": 1.0}[case]
+    source, ((start, end, key),) = _mp4_source(tmp_path, first_s, 5.0 if case == "origin" else 0.0)
     calibration = CADENCE if case == "cadence" else SILENCE
     states = _states(_encode(tmp_path, source, backend, calibration), "vobsub", decoded=True)
     expected = {"silence": [(1000, 2000), (5000, 3000 + end)], "cadence": [(round(start * 1.25), round(end * 1.25))],
-                "late": [(start + 3000, end + 3000)]}[case]
+                "late": [(start + 3000, end + 3000)], "origin": [(1000, 2000), (5000, 3000 + end)]}[case]
     _assert_times(states, expected, "vobsub")
     assert {item[2] for item in states} == {key}
 
