@@ -880,3 +880,14 @@ def test_hybrid_manual_edit_follows_the_plan(qt_app, hybrid, tmp_path):
     editor.cues.refresh_positions()
     assert editor.cues.elsewhere == {} and _output(config, 1).segments[0].shift_ms == 500
     assert hybrid._sync_editor is editor
+
+
+def test_ocr_review_button_only_when_the_caller_offers_it(studio):
+    """Piste image convertie (B14, étape 4b) : « Relire la conversion OCR… » ouvre la relecture de l'appelant."""
+    film = _film(40)
+    plain = studio(film, film)
+    assert not hasattr(plain, "btn_ocr_review")
+    opened: list[bool] = []
+    offered = studio(film, film, ocr_review=lambda: opened.append(True))
+    offered.btn_ocr_review.click()
+    assert opened == [True]

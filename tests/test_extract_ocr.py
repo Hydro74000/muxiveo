@@ -309,6 +309,16 @@ def test_track_menu_toggles_the_output_conversion(qt_app, monkeypatch) -> None:
     table._on_context_menu(point)
     assert entry.subtitle_convert == "srt" and changed
     assert table.item(0, table.COL_CODEC).toolTip()  # picto « converti en SRT par OCR »
+    from core.i18n import translate_text
+
+    review = translate_text("Relire la conversion OCR…")
+    assert review not in [action.label for action in menus[0]]  # relecture : piste convertie seulement
+    reviews: list[object] = []
+    table.ocr_review_requested.connect(reviews.append)
+    wanted[0] = "Relire la conversion OCR…"
+    table._on_context_menu(point)
+    assert reviews == [entry] and entry.subtitle_convert == "srt"
+    wanted[0] = "Convertir en SRT par OCR à la sortie"
     table.set_ocr_conversion_provider(lambda _entry: "extension OCR non installée (page Extensions)")
     table._on_context_menu(point)  # décochable même sans extension
     assert entry.subtitle_convert == "" and not table.item(0, table.COL_CODEC).toolTip()

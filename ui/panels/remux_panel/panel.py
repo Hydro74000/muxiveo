@@ -584,6 +584,7 @@ class RemuxPanel(QWidget):
         self._track_table.order_changed.connect(self._on_track_order_changed)
         self._track_table.check_all_requested.connect(self._set_all_tracks)
         self._track_table.extract_requested.connect(self._on_extract_track)
+        self._track_table.ocr_review_requested.connect(self._on_ocr_review_requested)
         self._track_table.set_extract_layers_provider(self._extract_layers_for)
         self._track_table.set_ocr_conversion_provider(self._ocr_conversion_for)
         self._track_table.audio_sync_requested.connect(self._on_audio_sync_requested)
@@ -2780,6 +2781,7 @@ class RemuxPanel(QWidget):
                          if action is not None else None),
             listen_memory=self._listen_memory,
             ocr_enabled=bool(getattr(self._config, "ocr_enabled", True)),
+            ocr_review=(lambda: self._on_ocr_review_requested(entry)) if converted(entry) else None,
         )
 
     def _log_sync_reviewed(self, ranges_ms) -> None:
@@ -3465,6 +3467,27 @@ class RemuxPanel(QWidget):
         if subtitle_kind(entry.orig_codec or entry.codec) != "image":
             return None
         return conversion_unavailable(entry.language, translate_text)
+
+    def _on_ocr_review_requested(self, entry: TrackEntry) -> None:
+        """Relecture de la conversion OCR d'une piste image : corrections gardées sur la piste (session, job exact)."""
+        source = self._find_source(entry.file_id)
+        if source is None:
+            self.log_message.emit("WARN", translate_text("Source introuvable pour cette piste."))
+            return
+        from ui.dialogs.ocr_review_dialog import OcrReviewDialog
+
+        dialog = OcrReviewDialog(self, path=source.path, stream=int(entry.mkv_tid), language=entry.language,
+                                 corrections=entry.subtitle_corrections, ffmpeg=self._config.tool_ffmpeg,
+                                 ffprobe=self._config.tool_ffprobe)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        corrections = dialog.corrections()
+        if corrections != entry.subtitle_corrections:
+            entry.subtitle_corrections = corrections
+            self.log_message.emit("INFO", translate_text("Relecture OCR : {count} correction(s) gardée(s) pour la "
+                                                         "piste #{track}.", count=len(corrections),
+                                                         track=entry.mkv_tid))
+            self._on_track_order_changed()
 
     def _on_extract_track(self, entry: TrackEntry, layer: str = "stream") -> None:
         if not self._can_start_auxiliary_operation():

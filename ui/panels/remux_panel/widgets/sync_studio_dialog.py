@@ -189,6 +189,7 @@ class SyncStudioDialog(QDialog):
         listen_plan: Callable[[SyncStudioDialog], ListenPlan | None] | None = None,
         listen_memory: ListenMemory | None = None,
         ocr_enabled: bool = True,
+        ocr_review: Callable[[], None] | None = None,
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
@@ -345,6 +346,8 @@ class SyncStudioDialog(QDialog):
 
         # Texte des pistes image (extension OCR) : moteur chargé une fois, libéré à la fermeture.
         self._ocr = OcrSession(installed_engine_factory(), enabled=ocr_enabled)
+        #: Relecture de la conversion OCR de la cible (piste image convertie), ouverte par l'appelant.
+        self._ocr_review = ocr_review
 
         self._temp_dir = tempfile.TemporaryDirectory(prefix="mediarecode_sync_studio_")
         self._listen_message = ""  # état affiché par l'écoute (effacé avec elle, jamais celui d'une mesure)
@@ -940,6 +943,13 @@ class SyncStudioDialog(QDialog):
         ctrl_row.addWidget(reset_btn)
 
         ctrl_row.addStretch()
+
+        if self._ocr_review is not None:
+            self.btn_ocr_review = _secondary_button(translate_text("Relire la conversion OCR…"), padding_h=10)
+            self.btn_ocr_review.setToolTip(translate_text(
+                "Répliques à relire (caractère peu sûr, image sans texte), image et texte côte à côte."))
+            self.btn_ocr_review.clicked.connect(self._ocr_review)
+            ctrl_row.addWidget(self.btn_ocr_review)
 
         if self.target_entry.is_subtitle and self.reference_entry is not None:
             self.btn_auto_sub_sync = _secondary_button(translate_text("Synchro sous-titres"), padding_h=10)

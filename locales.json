@@ -13126,5 +13126,65 @@
   "Relecture de la conversion OCR (une piste) : objet JSON clé d'image → texte (vide : réplique supprimée).": {
     "fra": "Relecture de la conversion OCR (une piste) : objet JSON clé d'image → texte (vide : réplique supprimée).",
     "eng": "OCR conversion review (one track): JSON object image key → text (empty: cue removed)."
+  },
+  "Relecture de la conversion OCR": {
+    "fra": "Relecture de la conversion OCR",
+    "eng": "OCR conversion review"
+  },
+  "Lecture de la piste et reconnaissance du texte…": {
+    "fra": "Lecture de la piste et reconnaissance du texte…",
+    "eng": "Reading the track and recognising the text…"
+  },
+  "Seulement les répliques à relire": {
+    "fra": "Seulement les répliques à relire",
+    "eng": "Only the cues to review"
+  },
+  "Texte vide : réplique supprimée": {
+    "fra": "Texte vide : réplique supprimée",
+    "eng": "Empty text: cue removed"
+  },
+  "Texte reconnu": {
+    "fra": "Texte reconnu",
+    "eng": "Recognised text"
+  },
+  "Supprimer la réplique": {
+    "fra": "Supprimer la réplique",
+    "eng": "Remove the cue"
+  },
+  "{count} image(s) distincte(s), {doubtful} à relire ; corrections : {corrected}.": {
+    "fra": "{count} image(s) distincte(s), {doubtful} à relire ; corrections : {corrected}.",
+    "eng": "{count} distinct image(s), {doubtful} to review; corrections: {corrected}."
+  },
+  "Relecture impossible : {error}": {
+    "fra": "Relecture impossible : {error}",
+    "eng": "Review unavailable: {error}"
+  },
+  "(supprimée)": {
+    "fra": "(supprimée)",
+    "eng": "(removed)"
+  },
+  "(aucun texte)": {
+    "fra": "(aucun texte)",
+    "eng": "(no text)"
+  },
+  "Reconnu : aucun texte": {
+    "fra": "Reconnu : aucun texte",
+    "eng": "Recognised: no text"
+  },
+  "Relire la conversion OCR…": {
+    "fra": "Relire la conversion OCR…",
+    "eng": "Review the OCR conversion…"
+  },
+  "Relecture OCR : {count} correction(s) gardée(s) pour la piste #{track}.": {
+    "fra": "Relecture OCR : {count} correction(s) gardée(s) pour la piste #{track}.",
+    "eng": "OCR review: {count} correction(s) kept for track #{track}."
+  },
+  "Répliques à relire (caractère peu sûr, image sans texte), image et texte côte à côte.": {
+    "fra": "Répliques à relire (caractère peu sûr, image sans texte), image et texte côte à côte.",
+    "eng": "Cues to review (uncertain character, image without text), image and text side by side."
+  },
+  "Reconnu : {value} (confiance du caractère le plus faible : {weakest})": {
+    "fra": "Reconnu : {value} (confiance du caractère le plus faible : {weakest})",
+    "eng": "Recognised: {value} (weakest character confidence: {weakest})"
   }
 }

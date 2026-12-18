@@ -45,6 +45,7 @@ Opérations publiées : toutes les commandes existantes du CLI, plus l'encodage 
 | Extraire une pièce jointe (clic droit dans Pièces jointes) | `extract --attachment N\|NOM` | `media.extract` | ✅ |
 | Extraire une piste image (PGS, VobSub) en SRT par OCR (clic droit : « Extraire en SRT (OCR)… », grisé sans extension ou sans modèle pour la langue) | `extract --track s:N --subtitle-convert srt` | `media.extract` (`subtitle_convert`) | ✅ |
 | Convertir un sous-titre image (PGS, VobSub) en SRT par OCR à la sortie du remux ou de l'encodage (clic droit : « Convertir en SRT par OCR à la sortie », grisé sans extension ou sans modèle ; recalé comme l'image) | job JSON (`tracks[].subtitle_convert: "srt"`), `remux`, `run`, `encode` | `media.run` | ✅ |
+| Relire la conversion OCR d'une piste image (clic droit d'une piste convertie ou Synchro Studio : « Relire la conversion OCR… » ; images à relire, texte modifiable, réplique supprimable ; corrections gardées dans la session) | job JSON (`tracks[].subtitle_corrections`), `extract --ocr-corrections FICHIER.json` | `media.run`, `media.extract` (`items[].ocr_corrections`) | ✅ |
 | Tout extraire d'une source | `extract --all` | `media.extract` (`all`) | ✅ CLI seul |
 | Inspecter le HDR d'une piste | `inspect --hdr` | `hdr.inspect` | ✅ |
 | Synchronisation automatique / approfondie d'une source | `--auto-sync` (source 1), `--auto-sync-all`, `sources[i].sync.mode quick\|deep` | `media.run` | ✅ |

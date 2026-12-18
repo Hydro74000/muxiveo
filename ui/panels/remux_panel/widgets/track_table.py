@@ -257,6 +257,7 @@ class _TrackTable(QTableWidget):
     order_changed = Signal()
     check_all_requested = Signal(bool)  # case « tout cocher » de l'en-tête
     extract_requested = Signal(object, str)  # TrackEntry, couche (stream | el | bl | rpu | hdr10plus | ocr)
+    ocr_review_requested = Signal(object)  # TrackEntry — relecture de sa conversion OCR
     audio_sync_requested = Signal(object)  # TrackEntry
     audio_deep_sync_requested = Signal(object)  # TrackEntry — analyse continue forcée
     subtitle_sync_requested = Signal(object)  # TrackEntry
@@ -1309,6 +1310,7 @@ class _TrackTable(QTableWidget):
             action_extract = menu.addAction(translate_text("Extraire…"))
             action_ocr = None
             action_convert = None
+            action_review = None
             ocr_reason = self._ocr_conversion(entry)
             if ocr_reason is not None:
                 action_ocr = menu.addAction(translate_text("Extraire en SRT (OCR)…"))
@@ -1317,6 +1319,9 @@ class _TrackTable(QTableWidget):
                 action_convert.setCheckable(True)
                 action_convert.setChecked(bool(entry.subtitle_convert))
                 action_convert.setEnabled(not ocr_reason or bool(entry.subtitle_convert))  # décochable toujours
+                if entry.subtitle_convert:
+                    action_review = menu.addAction(translate_text("Relire la conversion OCR…"))
+                    action_review.setEnabled(not ocr_reason)
                 if ocr_reason:
                     menu.setToolTipsVisible(True)
                     action_ocr.setToolTip(ocr_reason)
@@ -1343,6 +1348,8 @@ class _TrackTable(QTableWidget):
                 entry.subtitle_convert = "srt" if action_convert.isChecked() else ""
                 self.refresh_entry_info(entry.entry_id)
                 self.order_changed.emit()
+            elif action_review is not None and chosen is action_review:
+                self.ocr_review_requested.emit(entry)
             elif action_studio is not None and chosen is action_studio:
                 self._open_sync_studio(entry)
             elif action_cancel is not None and chosen is action_cancel:
