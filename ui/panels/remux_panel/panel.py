@@ -3479,10 +3479,10 @@ class RemuxPanel(QWidget):
         dialog = OcrReviewDialog(self, path=source.path, stream=int(entry.mkv_tid), language=entry.language,
                                  corrections=entry.subtitle_corrections, ffmpeg=self._config.tool_ffmpeg,
                                  ffprobe=self._config.tool_ffprobe)
-        if dialog.exec() != dialog.DialogCode.Accepted:
-            return
-        corrections = dialog.corrections()
-        if corrections != entry.subtitle_corrections:
+        accepted = dialog.exec() == dialog.DialogCode.Accepted
+        corrections = dialog.corrections() if accepted else None
+        dialog.deleteLater()  # images et rendus lâchés (le panneau en reste le parent sinon)
+        if corrections is not None and corrections != entry.subtitle_corrections:
             entry.subtitle_corrections = corrections
             self.log_message.emit("INFO", translate_text("Relecture OCR : {count} correction(s) gardée(s) pour la "
                                                          "piste #{track}.", count=len(corrections),

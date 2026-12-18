@@ -21,7 +21,46 @@ from ui.design_system import colors as _C
 from ui.styles import _checkbox_style, _primary_button, _secondary_button
 from ui.widgets.subtitle_images import SubtitleImages
 
-_IMAGE_WIDTH = 560
+_IMAGE_WIDTH = 620
+_IMAGE_HEIGHT = 96
+
+
+def _release(bitmap: Any) -> None:
+    from core.subtitles.store import shared_store
+
+    if getattr(bitmap, "key", None) is not None:
+        shared_store().unpin(bitmap.key)
+
+
+class _Holder:
+    """Piste lue par le fil de travail, rendue au magasin une seule fois : par la fermeture (ou la destruction) du
+    dialogue, ou par le fil de travail lui-même s'il finit après elle."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._bitmap: Any = None
+        self.closed = threading.Event()  # aussi annulation de la lecture et de l'OCR
+
+    def offer(self, bitmap: Any) -> bool:
+        """Piste confiée au dialogue ; fermé entre-temps : rendue tout de suite, ``False``."""
+        with self._lock:
+            if not self.closed.is_set():
+                self._bitmap = bitmap
+                return True
+        _release(bitmap)
+        return False
+
+    @property
+    def bitmap(self) -> Any:
+        with self._lock:
+            return self._bitmap
+
+    def close(self) -> None:
+        with self._lock:
+            self.closed.set()
+            bitmap, self._bitmap = self._bitmap, None
+        if bitmap is not None:
+            _release(bitmap)
 
 
 def _clock(ms: float) -> str:
@@ -32,7 +71,7 @@ def _clock(ms: float) -> str:
 class OcrReviewDialog(QDialog):
     """Relecture d'une piste image convertie en texte ; :meth:`corrections` après acceptation."""
 
-    _loaded = Signal(object, object)  # éléments, piste lue
+    _loaded = Signal(object)  # éléments (piste lue : détenteur)
     _failed = Signal(str)
 
     def __init__(self, parent: QWidget | None, *, path: Path, stream: int | None, language: str,
@@ -48,8 +87,9 @@ class OcrReviewDialog(QDialog):
         self._items: list[ReviewItem] = []
         self._current: ReviewItem | None = None
         self._images = SubtitleImages()
-        self._cancel = threading.Event()
-        self._bitmap: Any = None
+        self._holder = _Holder()
+        holder = self._holder
+        self.destroyed.connect(lambda *_args: holder.close())  # détruit sans fermeture : piste rendue quand même
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-review")
 
         layout = QVBoxLayout(self)
@@ -89,6 +129,8 @@ class OcrReviewDialog(QDialog):
         self._restore.clicked.connect(self._restore_recognized)
         self._remove = _secondary_button(translate_text("Supprimer la réplique"))
         self._remove.clicked.connect(self._editor.clear)
+        for button in (self._restore, self._remove):
+            button.setAutoDefault(False)  # Entrée ne doit jamais effacer une correction
         row.addWidget(self._restore)
         row.addWidget(self._remove)
         row.addStretch()
@@ -99,9 +141,11 @@ class OcrReviewDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addStretch()
         cancel = _secondary_button(translate_text("Annuler"))
+        cancel.setAutoDefault(False)
         cancel.clicked.connect(self.reject)
         self._accept = _primary_button(translate_text("Valider"))
         self._accept.setEnabled(False)
+        self._accept.setDefault(True)
         self._accept.clicked.connect(self.accept)
         buttons.addWidget(cancel)
         buttons.addWidget(self._accept)
@@ -110,47 +154,14 @@ class OcrReviewDialog(QDialog):
 
         self._loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
         self._failed.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
-        self._executor.submit(self._load, Path(path), stream, language, ffmpeg, ffprobe, session_factory)
+        self._executor.submit(_load, self._holder, self._loaded, self._failed, Path(path), stream, language, ffmpeg,
+                              ffprobe, session_factory)
 
     # ── chargement ────────────────────────────────────────────────────────────────────────────────────────────────
-    def _load(self, path: Path, stream: int | None, language: str, ffmpeg: str, ffprobe: str,
-              session_factory: Callable[[], OcrSession] | None) -> None:
-        from core.ocr import engine as ocr_engine
-        from core.subtitles.sources import load_bitmap_track
-        from core.subtitles.store import shared_store
-
-        session = session_factory() if session_factory else ocr_engine.OcrSession(
-            ocr_engine.installed_engine_factory())
-        try:
-            bitmap = load_bitmap_track(path, stream, store=shared_store(), pin=True, cancel_event=self._cancel,
-                                       ffmpeg=ffmpeg, ffprobe=ffprobe)
-            try:
-                items = review_items(bitmap, session, language or bitmap.language, cancel=self._cancel.is_set)
-            except BaseException:
-                self._release(bitmap)
-                raise
-            if self._cancel.is_set():
-                self._release(bitmap)
-                return
-            self._loaded.emit(items, bitmap)
-        except Exception as exc:
-            if not self._cancel.is_set():
-                self._failed.emit(str(getattr(exc, "reason", "") or exc))
-        finally:
-            session.close()
-
-    @staticmethod
-    def _release(bitmap: Any) -> None:
-        from core.subtitles.store import shared_store
-
-        if getattr(bitmap, "key", None) is not None:
-            shared_store().unpin(bitmap.key)
-
-    def _on_loaded(self, items: list[ReviewItem], bitmap: Any) -> None:
-        if self._cancel.is_set():
-            self._release(bitmap)
+    def _on_loaded(self, items: list[ReviewItem]) -> None:
+        bitmap = self._holder.bitmap
+        if bitmap is None:  # fermé entre-temps : piste déjà rendue
             return
-        self._bitmap = bitmap
         self._images.add_track(bitmap)
         self._items = items
         doubtful = sum(item.doubtful for item in items)
@@ -212,7 +223,9 @@ class OcrReviewDialog(QDialog):
             self._recognized.clear()
             self._editor.clear()
             return
-        image = self._images.framed(item.key, _IMAGE_WIDTH)
+        image = self._images.thumbnail(item.key, _IMAGE_HEIGHT)  # recadrée sur le texte : lisible en UHD
+        if image is not None and image.width() > _IMAGE_WIDTH:
+            image = image.scaledToWidth(_IMAGE_WIDTH, Qt.TransformationMode.SmoothTransformation)
         self._image.setPixmap(QPixmap.fromImage(image) if image is not None else QPixmap())
         self._recognized.setText(
             translate_text("Reconnu : {value} (confiance du caractère le plus faible : {weakest})",
@@ -244,9 +257,42 @@ class OcrReviewDialog(QDialog):
         return merged_corrections(self._existing, self._items, self._edited)
 
     def done(self, result: int) -> None:
-        self._cancel.set()
+        self._holder.close()
         self._executor.shutdown(wait=False, cancel_futures=True)
-        if self._bitmap is not None:
-            self._release(self._bitmap)
-            self._bitmap = None
+        self._images = SubtitleImages()  # rendus et états lâchés avec la piste
         super().done(result)
+
+
+def _load(holder: _Holder, loaded: Any, failed: Any, path: Path, stream: int | None, language: str, ffmpeg: str,
+          ffprobe: str, session_factory: Callable[[], OcrSession] | None) -> None:
+    """Fil de travail : piste lue et épinglée, texte de chaque image ; piste confiée au détenteur (jamais par le
+    signal), signaux émis seulement si le dialogue est encore ouvert."""
+    from core.ocr import engine as ocr_engine
+    from core.subtitles.sources import load_bitmap_track
+    from core.subtitles.store import shared_store
+
+    session = session_factory() if session_factory else ocr_engine.OcrSession(ocr_engine.installed_engine_factory())
+    try:
+        bitmap = load_bitmap_track(path, stream, store=shared_store(), pin=True, cancel_event=holder.closed,
+                                   ffmpeg=ffmpeg, ffprobe=ffprobe)
+        try:
+            items = review_items(bitmap, session, language or bitmap.language, cancel=holder.closed.is_set)
+        except BaseException:
+            _release(bitmap)
+            raise
+        if holder.offer(bitmap):
+            _emit(holder, loaded, items)
+    except Exception as exc:
+        _emit(holder, failed, str(getattr(exc, "reason", "") or exc))
+    finally:
+        session.close()
+
+
+def _emit(holder: _Holder, signal: Any, value: Any) -> None:
+    """Signal vers le dialogue s'il est encore ouvert (détruit entre-temps : rien)."""
+    if holder.closed.is_set():
+        return
+    try:
+        signal.emit(value)
+    except RuntimeError:  # objet Qt détruit pendant l'émission
+        pass

@@ -80,6 +80,10 @@ def test_converted_track_menu_and_panel_keep_the_review(qt_app, monkeypatch) -> 
         def corrections(self) -> dict[str, str]:
             return {"k": "Relu."}
 
+        def deleteLater(self) -> None:  # noqa: N802 (API Qt)
+            deleted.append(True)
+
+    deleted: list[bool] = []
     monkeypatch.setattr(ocr_review_dialog, "OcrReviewDialog", Fake)
     entry = SimpleNamespace(file_id="src", mkv_tid=3, language="fre", subtitle_corrections={})
     logs: list[tuple[str, str]] = []
@@ -92,4 +96,49 @@ def test_converted_track_menu_and_panel_keep_the_review(qt_app, monkeypatch) -> 
     RemuxPanel._on_ocr_review_requested(fake, entry)
     assert entry.subtitle_corrections == {"k": "Relu."} and changed and logs[0][0] == "INFO"
     RemuxPanel._on_ocr_review_requested(fake, entry)  # inchangée : rien à rebâtir
-    assert len(changed) == 1
+    assert len(changed) == 1 and deleted == [True, True]  # dialogue détruit après chaque relecture
+
+
+def test_track_is_released_whatever_the_order_of_closing_and_loading(qt_app, tmp_path: Path, monkeypatch) -> None:
+    """Piste épinglée par le fil de travail : rendue une fois, que le dialogue soit fermé avant la fin du chargement,
+    après, ou détruit sans fermeture ; Entrée valide, jamais « Texte reconnu »."""
+    import threading
+
+    from core.subtitles import store as store_module
+    from ui.dialogs.ocr_review_dialog import OcrReviewDialog
+
+    unpins: list[object] = []
+    real = store_module.shared_store()
+    monkeypatch.setattr(real, "unpin", lambda key: unpins.append(key))
+    from core.ocr.engine import OcrSession, SimulatedOcrEngine
+    from tests.test_ocr_text import _reader
+
+    gate, reading = threading.Event(), threading.Event()
+
+    def slow_engine():
+        reading.set()  # piste lue et épinglée, OCR pas encore fait
+        gate.wait(5)
+        return SimulatedOcrEngine(read=_reader)
+
+    source = _sup(tmp_path)
+    early = OcrReviewDialog(None, path=source, stream=None, language="fre", corrections={}, ffmpeg="ffmpeg",
+                            ffprobe="ffprobe", session_factory=lambda: OcrSession(slow_engine))
+    assert reading.wait(5)
+    early.reject()  # fermé pendant l'OCR : le fil de travail rend la piste
+    gate.set()
+    early._executor.shutdown(wait=True)
+    assert len(unpins) == 1
+    loaded = OcrReviewDialog(None, path=source, stream=None, language="fre", corrections={}, ffmpeg="ffmpeg",
+                             ffprobe="ffprobe", session_factory=_session)
+    _wait(qt_app, lambda: loaded._list.count() > 0)
+    assert loaded._accept.isDefault() and not loaded._restore.autoDefault()
+    loaded.reject()
+    assert len(unpins) == 2  # une restitution par dialogue, aucune en double
+    destroyed = OcrReviewDialog(None, path=source, stream=None, language="fre", corrections={}, ffmpeg="ffmpeg",
+                                ffprobe="ffprobe", session_factory=_session)
+    _wait(qt_app, lambda: destroyed._list.count() > 0)
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    destroyed.deleteLater()  # détruit sans fermeture
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    _wait(qt_app, lambda: len(unpins) == 3)
