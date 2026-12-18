@@ -125,6 +125,7 @@ def build_remux_command(
         start_input_index=len(config.sources) + sync_count + extra_count,
         cli_path=cli_path,
     )
+    text_offset_keys = {spec.map_key for spec in offset_specs if spec.text_subtitle}
     adjusted_inputs: set[int] = set()
     for spec in offset_specs:
         index = offset_remap[spec.map_key][0]
@@ -163,7 +164,7 @@ def build_remux_command(
             cmd.extend(codec_args)
         elif (map_key := offset_map_key(mapped_track)) in offset_remap and mapped_track.track.track_type == "audio":
             cmd.extend(copied_audio_cut_args(cmd, offset_remap[map_key][0], mapped_track.out_type_index))
-        elif map_key in offset_remap and mapped_track.track.track_type == "subtitle":
+        elif map_key in text_offset_keys:
             cmd.extend(text_subtitle_before_zero_args(cmd, offset_remap[map_key][0], mapped_track.out_type_index))
 
     if needs_strict_interleave:

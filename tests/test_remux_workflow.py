@@ -263,6 +263,22 @@ class TestRemuxWorkflowBuildCommand:
         assert "1:2" in [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
         assert cmd[cmd.index("-bsf:s:0") + 1] == TEXT_SUBTITLE_BEFORE_ZERO_BSF
 
+    def test_text_filter_never_reaches_image_subtitles_under_a_negative_preroll(self, tmp_path):
+        """Pré-roll négatif composé sur des entrées décalées : PGS avancé (``-ss``) ou retardé de moins que le pré-roll
+        (``-itsoffset`` net négatif) sans filtre texte ; SRT seul filtré."""
+        src = tmp_path / "in.mkv"
+        src.touch()
+        cfg = RemuxConfig(
+            sources=[SourceInput(path=src, file_index=0, tracks=[
+                _track(0, "video"), _track(2, "subtitle", codec="PGS", time_shift_ms=-80),
+                _track(3, "subtitle", codec="SRT", time_shift_ms=-80),
+                _track(4, "subtitle", codec="PGS", time_shift_ms=5)])],
+            output=tmp_path / "out.mkv", track_order=[(0, 0), (0, 2), (0, 3), (0, 4)], keep_chapters=False,
+            input_timestamp_offsets={src: -0.007},
+        )
+        cmd = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").build_command(cfg)
+        assert [token for token in cmd if token.startswith("-bsf:s")] == ["-bsf:s:1"]
+
     def test_copied_audio_moved_earlier_starts_at_the_requested_instant(self, tmp_path):
         """Paquets d'avant l'instant cherché écartés pour la seule piste audio avancée (sinon FFmpeg les copie)."""
         src = tmp_path / "in.mkv"

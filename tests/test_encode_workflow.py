@@ -4707,6 +4707,27 @@ class TestEncodeRuntimeMultiSourceSync:
         assert f"{subtitle_input}:3" in map_values
         assert final_cmd[final_cmd.index("-bsf:s:0") + 1] == TEXT_SUBTITLE_BEFORE_ZERO_BSF
 
+    def test_text_filter_and_codecs_follow_the_mapped_subtitles(self, tmp_path):
+        """Pré-roll négatif composé : PGS avancé (``-ss``) ou retardé de moins que le pré-roll sans filtre texte, SRT
+        seul filtré ; piste absente sautée : filtres et codecs indexés sur les pistes réellement mappées."""
+        from core.workflows.encode.runtime.mux_assembly import EncodeStreamMappingCallbacks, EncodeStreamMappingService
+
+        src, missing = tmp_path / "src.mkv", tmp_path / "absent.mkv"
+        cmd = ["ffmpeg", "-i", str(src), "-ss", "0.080", "-itsoffset", "-0.007", "-i", str(src),
+               "-itsoffset", "-0.087", "-i", str(src), "-itsoffset", "-0.002", "-i", str(src)]
+        codecs: list[list[tuple[object, int]]] = []
+        EncodeStreamMappingService(EncodeStreamMappingCallbacks(
+            subtitle_codec_args=lambda tracks: codecs.append(list(tracks)) or [],
+            offset_subtitle_is_text=lambda _input, stream, _source, _stream: stream == 3,
+            describe_attachment_stream=lambda *_a: {}, default_attachment_filename=lambda *_a: "",
+        )).append(
+            cmd, _make_config(src, tmp_path / "out.mkv"), source_idx={src: 0}, subtitle_copy_input_indices=[],
+            offset_remap={(src, 2, "subtitle"): (1, 2), (src, 3, "subtitle"): (2, 3), (src, 4, "subtitle"): (3, 4)},
+            subtitle_tracks_override=[(missing, 9), (src, 2), (src, 3), (src, 4)],
+        )
+        assert [token for token in cmd if token.startswith("-bsf:s")] == ["-bsf:s:1"]
+        assert codecs == [[(src, 2), (src, 3), (src, 4)]]
+
     def test_run_multi_video_pipeline_keeps_video_offsets_stream_specific(self, tmp_path):
         src = tmp_path / "src.mkv"
         out = tmp_path / "out.mkv"

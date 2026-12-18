@@ -15,6 +15,7 @@ import pytest
 from core.subtitles.cues import SubtitleSyncError
 from core.subtitles.sources import load_bitmap_pair, read_bitmap_track, source_key
 from core.subtitles.store import SubtitleTrackStore
+from core.subtitles.vobsub import screen_states as vobsub_screen_states
 from core.subtitles.vobsub import track_from_blocks as vobsub_from_blocks
 from core.workflows.common.audio_timestamps import ffmpeg_input_origin
 from core.workflows.common.ffmpeg_runtime import ffmpeg_origin_follows_retained_streams
@@ -81,9 +82,10 @@ def test_mp4_vobsub_is_read_like_its_matroska_source(tmp_path) -> None:
     # Palette d'un MP4 stockée en YCbCr : FFmpeg master la rend à ±2 par composante (aller-retour RGB ↔ YCbCr).
     assert len(relayed) == len(exact) and all(abs((x >> shift & 255) - (y >> shift & 255)) <= 2
                                               for x, y in zip(exact, relayed) for shift in (0, 8, 16))
+    # Mêmes paquets : états recalculés avec la palette et le plan du MKV identiques à ceux du MKV.
+    common = vobsub_screen_states(streamed.track.packets, native.track.params)
+    assert [s.key for s in common] == [s.key for s in native.track.states]
     assert len(streamed.track.states) == len(native.track.states)
-    if relayed == exact:
-        assert [s.key for s in streamed.track.states] == [s.key for s in native.track.states]
     assert _raw_starts(streamed, mp4) == _raw_starts(native, mkv) == [1000.0, 4000.0]
 
 
