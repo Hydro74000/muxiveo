@@ -23,6 +23,15 @@ pytestmark = [
 _RATE = 5  # images/s : image n affichée de n/5 à (n + 1)/5 s, luminance 60 + 4 × (n mod 40)
 
 
+def _qt_multimedia() -> bool:
+    """Qt Multimedia chargeable (absent des machines de CI sans bibliothèques audio / vidéo système)."""
+    try:
+        from PySide6.QtMultimedia import QVideoSink  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def _source(path: Path, *, start_s: float = 0.0) -> Path:
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i",
                     f"color=c=black:s=64x36:r={_RATE}:d=20,geq=lum='60+4*mod(N,40)':cb=128:cr=128",
@@ -138,7 +147,8 @@ def test_listen_band_renders_a_video_excerpt_with_its_audio_for_image_subtitles(
             qt_app.processEvents()
             time.sleep(0.01)
         path, sink = band.player.played[-1]
-        assert path.suffix == ".mkv" and sink is not None and band.track_combo.currentData()[1] == audio.entry_id
+        assert path.suffix == ".mkv" and band.track_combo.currentData()[1] == audio.entry_id
+        assert (sink is not None) == _qt_multimedia()  # sans Qt Multimedia : son seul, image noire
         probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries",
                                            "format=duration:stream=codec_type,codec_name", "-of", "json", str(path)],
                                           check=True, capture_output=True, text=True, timeout=60).stdout)

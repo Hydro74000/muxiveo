@@ -77,7 +77,13 @@ def test_mp4_vobsub_is_read_like_its_matroska_source(tmp_path) -> None:
     _ffmpeg("-i", str(mkv), "-map", "0", "-c", "copy", str(mp4))
     native, streamed = read_bitmap_track(mkv), read_bitmap_track(mp4)
     assert (native.reader, streamed.reader) == ("matroska", "ffmpeg")
-    assert [s.key for s in streamed.track.states] == [s.key for s in native.track.states]
+    exact, relayed = native.track.params.palette, streamed.track.params.palette
+    # Palette d'un MP4 stockée en YCbCr : FFmpeg master la rend à ±2 par composante (aller-retour RGB ↔ YCbCr).
+    assert len(relayed) == len(exact) and all(abs((x >> shift & 255) - (y >> shift & 255)) <= 2
+                                              for x, y in zip(exact, relayed) for shift in (0, 8, 16))
+    assert len(streamed.track.states) == len(native.track.states)
+    if relayed == exact:
+        assert [s.key for s in streamed.track.states] == [s.key for s in native.track.states]
     assert _raw_starts(streamed, mp4) == _raw_starts(native, mkv) == [1000.0, 4000.0]
 
 

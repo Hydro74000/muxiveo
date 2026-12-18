@@ -247,7 +247,7 @@ def frame_metrics(reconstructed: Frame, mapped: Frame, rows: slice, *,
         "mean": sum(p["mean"] for p in parts) / size,
     }
     # Hautes lumières : percentile 99,9 % de la luma, en nits (images sans hautes lumières écartées).
-    r_hist, m_hist = sum(p["r_hist"] for p in parts), sum(p["m_hist"] for p in parts)
+    r_hist, m_hist = np.sum([p["r_hist"] for p in parts], axis=0), np.sum([p["m_hist"] for p in parts], axis=0)
     pr, pm = float(_nits(_hist_percentile(r_hist, 99.9))), float(_nits(_hist_percentile(m_hist, 99.9)))
     metrics["highlights"] = 100.0 * (pr - pm) / pm if pm >= _HIGHLIGHT_NITS else 0.0
     # Grain : bruit haute fréquence dans les aplats (faible variance locale de la couche mapped).

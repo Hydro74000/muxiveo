@@ -14,7 +14,7 @@ from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 @pytest.mark.parametrize("kind,codec,title", [
     ("audio", "EAC3", "English Atmos"),
-    ("subtitle", "HDMV_PGS_SUBTITLE", "French PGS"),
+    ("subtitle", "DVB_SUBTITLE", "French DVB"),
 ])
 def test_unsupported_calibration_is_reported_before_run(tmp_path, kind, codec, title):
     source = tmp_path / "source.mkv"
@@ -29,6 +29,18 @@ def test_unsupported_calibration_is_reported_before_run(tmp_path, kind, codec, t
     supported = TrackEntry(1, "audio", "EAC3", "", "fra", "VF")
     config.sources[0].tracks.append(supported)
     config.track_order = [(0, 1)]
+    assert not any("incompatible" in error for error in RemuxWorkflow().validate(config))
+
+
+@pytest.mark.parametrize("codec", ["HDMV_PGS_SUBTITLE", "DVD_SUBTITLE"])
+def test_bitmap_subtitle_calibration_with_cuts_is_accepted(tmp_path, codec):
+    """PGS / VobSub : coupes réécrites nativement (lot B8), jamais refusées à la validation."""
+    source = tmp_path / "source.mkv"
+    source.touch()
+    track = TrackEntry(0, "subtitle", codec, "", "fra", "Image", sync_calibration=SyncCalibration(
+        (SyncSegment(0, 0), SyncSegment(1000, 200)),
+    ).to_dict())
+    config = RemuxConfig([SourceInput(source, 0, [track])], tmp_path / "out.mkv", [(0, 0)])
     assert not any("incompatible" in error for error in RemuxWorkflow().validate(config))
 
 

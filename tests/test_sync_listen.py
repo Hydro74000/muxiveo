@@ -41,6 +41,15 @@ _SILENCE = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, 5_000)))
 _CUT = SyncCalibration((SyncSegment(0, 0), SyncSegment(60_000, -5_000)))
 
 
+def _qt_multimedia() -> bool:
+    """Qt Multimedia chargeable (absent des machines de CI sans bibliothèques audio / vidéo système)."""
+    try:
+        from PySide6.QtMultimedia import QVideoSink  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def _wait(app, predicate, timeout_s: float = 10.0) -> None:
     end = time.monotonic() + timeout_s
     while not predicate() and time.monotonic() < end:
@@ -872,7 +881,9 @@ def test_image_subtitles_play_a_video_excerpt_with_the_listening_audio(qt_app, s
     wav, mkv = session.rendered
     assert wav[-1].endswith(".wav") and mkv[-1].endswith(".mkv") and wav[-1] in mkv
     assert "libx264" in mkv and any(item.startswith("tonemap-pq") for item in mkv)
-    assert panel.listen.player.played[-1].suffix == ".mkv" and panel.listen.player.sinks[-1] is not None
+    # Sans Qt Multimedia : extrait vidéo lu par le son seul (image noire), sans récepteur d'images.
+    assert panel.listen.player.played[-1].suffix == ".mkv"
+    assert (panel.listen.player.sinks[-1] is not None) == _qt_multimedia()
     panel.listen.player.position_changed.emit(800.0)
     assert [cue.image for cue in panel.listen.cue_screen._cues[1]] == ["b"]  # état choisi par la position de lecture
     panel.listen.stop()

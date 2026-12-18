@@ -39,7 +39,8 @@ def test_small_real_cut_passes_frame_count_guard(tmp_path, monkeypatch):
         track = next(t for t in media_info.parse(str(path)).tracks if t.track_type == "Video")
         return str(track.frame_count or "")
 
-    assert mi_count(cut) == "1000"
+    # Selon la version de MediaInfo : statistique périmée recopiée par la découpe (1 000) ou compte réel (980).
+    assert mi_count(cut) in ("1000", "980")
     assert ffprobe_packet_count("ffprobe", cut) == 980
     assert ffprobe_packet_count("ffprobe", encoded) == 980
 

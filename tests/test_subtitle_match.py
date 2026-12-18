@@ -21,6 +21,7 @@ from core.subtitles.match import (
 )
 from core.workflows.cadence import manual_cadence_choices
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+from tests._budget import budget_s
 
 WORDS = ("je tu il nous vous ils maison voiture partir venir rester demain hier jamais toujours pourquoi comment "
          "capitaine docteur Paris Londres argent mission vaisseau planète soleil lune nuit jour vite lentement "
@@ -275,7 +276,7 @@ def test_budget_and_cancellation() -> None:
     measure_subtitle_sync(reference[:50], target[:50])  # imports et caches chauds
     started = time.perf_counter()
     measurement = measure_subtitle_sync(reference, target)
-    assert time.perf_counter() - started < 1.0  # budget du plan (1 500 × 1 500)
+    assert time.perf_counter() - started < budget_s(1.0)  # budget du plan (1 500 × 1 500)
     assert measurement.calibration.segments[0].shift_ms == -250.0
     calls = {"n": 0}
 
@@ -661,7 +662,7 @@ def test_dense_overlaps_stay_within_the_budget() -> None:
     measure_subtitle_sync(reference[:50], target[:50])
     started = time.perf_counter()
     measurement = measure_subtitle_sync(reference, target)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget_s(1.0)
     assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0, 1500.0]
 
 
@@ -712,7 +713,7 @@ def test_successive_junction_in_dense_overlaps_stays_within_the_budget() -> None
     started = time.perf_counter()
     segment, touch = match_mod._place_junction(segments, -25_000.0, (320_000.0, 2_000_000.0), _calibration_of,
                                                reference, target, set(range(1500)), set(range(1500)), 1.0, guard)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget_s(1.0)
     calibration = _calibration_of([*segments, segment])
     exact = junction_touch(calibration, reference, target, 2, set(range(1500)), set(range(1500)))
     assert (exact.matched_ms, exact.unmatched_ms) == pytest.approx((touch.matched_ms, touch.unmatched_ms))
@@ -789,7 +790,7 @@ def test_long_overlapping_cues_after_a_cut_stay_within_the_budget() -> None:
     started = time.perf_counter()
     segment, touch = match_mod._place_junction(segments, -35_000.0, (200_001.0, 414_000.0), _calibration_of,
                                                reference, target, set(range(1500)), set(range(1500)), 1.0, guard)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget_s(1.0)
     exact = junction_touch(_calibration_of([*segments, segment]), reference, target, 2, set(range(1500)),
                            set(range(1500)))
     assert touch.safe and exact.safe
@@ -828,7 +829,7 @@ def test_equal_losses_everywhere_are_pruned_by_an_exact_bound() -> None:
     segment, touch = match_mod._place_junction([SyncSegment(0, 0)], -1_000.0, (10_000.0, 15_000.0),
                                                _calibration_of, reference, target, set(range(1500)),
                                                set(range(1500)), 1.0, guard)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget_s(1.0)
     assert segment.start_ms == pytest.approx(12_500.0) and touch.matched_ms == pytest.approx(1_500_000.0)
 
 
@@ -895,7 +896,7 @@ def test_equal_losses_under_cadence_at_late_timestamps_stay_within_the_budget() 
     segment, touch = match_mod._place_junction([SyncSegment(0, 0)], -577.0, (offset + 10_000, offset + 15_000),
                                                _pal_calibration_of, reference, target, set(range(1500)),
                                                set(range(1500)), ratio, guard)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget_s(1.0)
     exact = junction_touch(_pal_calibration_of([SyncSegment(0, 0), segment]), reference, target, 1,
                            set(range(1500)), set(range(1500)))
     assert exact.matched_ms == pytest.approx(touch.matched_ms)
@@ -933,7 +934,7 @@ def test_equal_losses_at_a_day_long_offset_stay_within_the_budget() -> None:
     segment, touch = match_mod._place_junction([SyncSegment(0, 0)], -100.0, (offset + 10_000, offset + 15_000),
                                                _calibration_of, reference, target, set(range(1500)),
                                                set(range(1500)), 1.0, guard)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget_s(1.0)
     assert touch.matched_ms == pytest.approx(150_000.0, abs=0.01)
 
 
@@ -977,7 +978,7 @@ def test_equal_losses_on_a_cell_boundary_stay_within_the_budget() -> None:
     started = time.perf_counter()
     match_mod._place_junction([SyncSegment(0, 0)], -135.9, (10_000.0, 15_000.0), _pal_calibration_of, reference,
                               target, set(range(1500)), set(range(1500)), ratio, guard)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget_s(1.0)
 
 
 def test_loss_cell_stays_at_one_microsecond_with_a_distant_cue() -> None:
@@ -998,7 +999,7 @@ def test_one_cue_trimmed_under_the_threshold_keeps_the_exact_model_and_the_budge
     started = time.perf_counter()
     segment, touch = match_mod._place_junction(segments, 600.0, (10_000.0, 15_000.0), _calibration_of, reference,
                                                target, {0}, set(), 1.0, guard)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget_s(1.0)
     exact = junction_touch(_calibration_of([*segments, segment]), reference, target, 2, {0}, set())
     assert (exact.matched_ms, exact.unmatched_ms) == pytest.approx((touch.matched_ms, touch.unmatched_ms))
     assert touch.matched_ms == pytest.approx(300.4)  # 0,4 ms déjà perdues + 300 ms de silence nouveau
@@ -1102,7 +1103,7 @@ def test_uniqueness_of_identical_texts_is_linear() -> None:
     cues = [_cue(1_000.0 * i, 1_000.0 * i + 500, "toujours la même réplique") for i in range(20_000)]
     started = time.perf_counter()
     items = match_mod._items(cues, match_mod._Cancel(None))
-    assert time.perf_counter() - started < 1.0 and not any(item.unique for item in items)
+    assert time.perf_counter() - started < budget_s(1.0) and not any(item.unique for item in items)
 
 
 def test_dense_overlapping_two_line_cues_stay_within_the_budget() -> None:
@@ -1124,7 +1125,7 @@ def test_dense_overlapping_two_line_cues_stay_within_the_budget() -> None:
         t += rng.uniform(2_000, 5_000)
     started = time.perf_counter()
     measurement = measure_subtitle_sync(reference, target)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget_s(1.0)
     assert len(measurement.pairs) == 1500
     assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0, 1_500.0]
 
@@ -1160,7 +1161,7 @@ def test_dense_template_cues_without_anchor_stay_bounded() -> None:
             position += rng.randint(95_000, 170_000)
     started = time.perf_counter()
     measurement = measure_subtitle_sync(reference, target, reference_language="fre", target_language="fre")
-    assert time.perf_counter() - started < 3.0
+    assert time.perf_counter() - started < budget_s(3.0)
     assert len(measurement.pairs) == 1500
     assert [segment.shift_ms for segment in measurement.calibration.segments] == [-280.0, -1_780.0]
 

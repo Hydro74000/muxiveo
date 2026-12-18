@@ -250,8 +250,8 @@ def test_sync_scan_explicit_incompatible_selector_is_diagnosed(tmp_path, capsys,
     assert "Aucun flux ne correspond à « 0:a:0 » dans tgt.sup" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("selector", [None, "0:s:m:language:fra"])
-def test_audio_master_against_a_pgs_only_target_uses_its_screen_states(tmp_path, monkeypatch, selector) -> None:
+@pytest.mark.parametrize("by_language", [False, True])
+def test_audio_master_against_a_pgs_only_target_uses_its_screen_states(tmp_path, monkeypatch, by_language) -> None:
     """Master audio seul, donneur PGS seul (type auto, sélecteur omis ou désignant la piste par sa langue) : branche
     acoustique sur les intervalles des états d'écran."""
     from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
@@ -270,8 +270,12 @@ def test_audio_master_against_a_pgs_only_target_uses_its_screen_states(tmp_path,
 
     monkeypatch.setattr(SubtitleSyncScanner, "acoustic_calibration", acoustic)
     request = {"ref": str(reference), "target": str(target)}
-    if selector is not None:
-        request["stream_target"] = selector
+    if by_language:
+        # Code écrit par le muxeur (FFmpeg master : ISO 639-2/B « fre », versions antérieures : « fra »).
+        written = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s:0", "-show_entries",
+                                  "stream_tags=language", "-of", "csv=p=0", str(target)],
+                                 check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+        request["stream_target"] = f"0:s:m:language:{written}"
     monkeypatch.setattr(SubtitleSyncScanner, "historic_cues", lambda *_a, **_k: pytest.fail("lecture texte"))
     result = _service("sync.scan", request, ports={"video_fps": lambda _path: None})
     assert result.calibration["segments"][0]["shift_ms"] == -250.0

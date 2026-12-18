@@ -1,9 +1,8 @@
-"""Mesure faite sur un sous-titre appliquée par les jobs (lot A3) : répliques réellement muxées.
+"""Mesure faite sur un sous-titre appliquée par les jobs (lots A3, B9) : répliques réellement muxées.
 
-Donneur = audio + SRT + PGS, ``sync_subtitles: none`` ; mesure (simulée) à coupes sur le SRT : le SRT est recalé
-(synchro propre), le PGS garde sa position (protégé, avertissement), l'audio ne bouge pas ; en conteneur (réécriture)
-comme en physique, backends natif et FFmpeg ; même cas par le chemin avec profil (donneur sans audio) ; calibration
-fournie : règle historique (synchro de la source).
+Donneur = audio + SRT + PGS, ``sync_subtitles: none`` ; mesure (simulée) à coupes sur le SRT : SRT et PGS recalés
+(synchro propre), l'audio ne bouge pas ; en conteneur (réécriture) comme en physique, backends natif et FFmpeg ;
+même cas par le chemin avec profil (donneur sans audio) ; calibration fournie : règle historique (synchro de la source).
 """
 from __future__ import annotations
 
@@ -36,6 +35,8 @@ _SRT = ("1\n00:00:00,800 --> 00:00:01,600\nBonjour\n\n2\n00:00:02,200 --> 00:00:
 CUTS = SyncCalibration((SyncSegment(0, 400), SyncSegment(2000, 100)))
 #: Répliques attendues en sortie (début, durée) en secondes.
 EXPECTED_SRT = [(1.2, 0.8), (2.4, 0.7), (4.1, 0.8)]  # 2,0–2,3 s de la source retirés par la coupe
+#: PGS affiché de 600 à 1 200 ms dans la source : +400 ms en sortie.
+PGS_PROBES, EXPECTED_PGS = (999, 1000, 1599, 1600), [False, True, True, False]
 
 
 def _ffmpeg(*args: str) -> None:
@@ -157,13 +158,13 @@ def _audio_starts(path: Path) -> list[float]:
 
 def _assert_output(path: Path) -> None:
     assert _cues(path, "subrip") == EXPECTED_SRT
-    assert _pgs_shown(path, (599, 600, 1199, 1200)) == [False, True, True, False]  # position conservée
+    assert _pgs_shown(path, PGS_PROBES) == EXPECTED_PGS  # recalé comme le SRT
     assert all(start == 0.0 for start in _audio_starts(path))  # audio jamais déplacé par la mesure
 
 
 @pytest.mark.parametrize("sync_mode", ["container", "physical"])
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])
-def test_job_measured_on_subtitle_moves_text_subtitles_only(media, tmp_path, monkeypatch, sync_mode, backend):
+def test_job_measured_on_subtitle_moves_subtitles_only(media, tmp_path, monkeypatch, sync_mode, backend):
     monkeypatch.setattr("core.jobs.source_sync.measure_pair", lambda *a, **k: CUTS)
     logger = _Logger()
     job = {"version": 1, "output": str(tmp_path / "out.mkv"), "sync_subtitles": "none", "sync_mode": sync_mode,
@@ -174,8 +175,8 @@ def test_job_measured_on_subtitle_moves_text_subtitles_only(media, tmp_path, mon
     audio, srt, pgs = config.sources[1].tracks
     assert config.sync_mode == sync_mode and "1" not in config.sync_calibrations
     assert audio.time_shift_ms == 0 and audio.sync_calibration is None and not audio.sync_own
-    assert srt.sync_own == "user" and pgs.sync_own == "protected"
-    assert any(level == "warning" and "non recalé" in message for level, message in logger.lines)
+    assert srt.sync_own == "user" and pgs.sync_own == "user"
+    assert not any("non recalé" in message for _level, message in logger.lines)
     _assert_output(_run(config, backend, tmp_path))
 
 
@@ -194,7 +195,7 @@ def test_profile_auto_sync_measured_on_subtitle(media, tmp_path, monkeypatch, sy
         logger=_Logger(),  # type: ignore[arg-type]
     )
     audio, srt, pgs = config.sources[1].tracks
-    assert srt.sync_own == "user" and pgs.sync_own == "protected" and not config.sync_calibrations
+    assert srt.sync_own == "user" and pgs.sync_own == "user" and not config.sync_calibrations
     assert not audio.sync_own and audio.time_shift_ms == 0
     output = _run(config, backend, tmp_path)
     _assert_output(output)
@@ -263,11 +264,9 @@ def test_given_calibration_keeps_the_donor_rule(media, tmp_path):
 
 
 @pytest.mark.parametrize("omit_audio", [False, True])
-def test_protected_bitmap_follows_the_mapped_audio_mirror(media, tmp_path, monkeypatch, omit_audio):
-    """Physique, miroir, audio du donneur à +300 ms sans calibration de source : le PGS (miroir) sort à +300 ms ;
-    la mesure SRT à coupes le protège à cette position. Ordre du job sans l'audio : pas de miroir, PGS gardé à 0."""
-    from core.workflows.physical_sync import preparation_commands
-
+def test_measured_bitmap_leaves_the_audio_mirror(media, tmp_path, monkeypatch, omit_audio):
+    """Physique, miroir, audio du donneur à +300 ms sans calibration de source : la mesure SRT à coupes recale aussi
+    le PGS (synchro propre), qui ne suit plus le miroir de l'audio, avec ou sans l'audio dans l'ordre du job."""
     monkeypatch.setattr("core.jobs.source_sync.measure_pair", lambda *a, **k: CUTS)
     job = {"version": 1, "output": str(tmp_path / "out.mkv"), "sync_subtitles": "mirror", "sync_mode": "physical",
            "sources": [{"path": str(media.master)},
@@ -279,13 +278,8 @@ def test_protected_bitmap_follows_the_mapped_audio_mirror(media, tmp_path, monke
     config = build_remux_config(job, _app_config(tmp_path), CommonOptions(mediainfo="/bin/false"),  # type: ignore[arg-type]
                                 _Logger())  # type: ignore[arg-type]
     audio, srt, pgs = config.sources[1].tracks
-    expected = 0 if omit_audio else 300
-    assert audio.time_shift_ms == 300 and srt.sync_own == "user"
-    assert pgs.sync_own == "protected"
-    assert SyncCalibration.from_dict(pgs.sync_calibration) == SyncCalibration.linear(expected)
-    kept: dict = {}
-    preparation_commands(config, tmp_path, "ffmpeg", native=True, kept_offsets=kept)
-    assert kept.get((1, pgs.entry_id), 0) == expected
+    assert audio.time_shift_ms == 300 and srt.sync_own == "user" and pgs.sync_own == "user"
+    assert SyncCalibration.from_dict(pgs.sync_calibration).segments == CUTS.segments
 
 
 def test_auto_sync_never_blocks_a_track_level_sync_of_the_same_job(media, tmp_path, monkeypatch):
@@ -335,7 +329,8 @@ def panel_media(tmp_path_factory):
 def test_panel_subtitle_link_saved_then_cut_reference_keeps_the_pgs_in_the_muxed_output(panel_media, tmp_path,
                                                                                          qt_app, backend):
     """Mesure SRT constante en miroir (+600 ms) d'une source avec PGS, session sauvegardée puis rouverte, coupe
-    ajoutée à la référence : aperçu et remux réel sans refus, PGS affiché à sa position (+600 ms) dans la sortie."""
+    ajoutée à la référence : aperçu et remux réel sans refus, PGS hérité de sa source (réécrit, lot B8) affiché à
+    +600 ms dans la sortie."""
     from core.config import AppConfig
     from core.workflows.sync_ownership import output_position, position_config
     from tests.test_remux import _COLOR_A, _audio, _file_info, _subtitle, _track, _video
@@ -393,7 +388,7 @@ def test_panel_subtitle_link_saved_then_cut_reference_keeps_the_pgs_in_the_muxed
         cuts = SyncCalibration((SyncSegment(0, 0), SyncSegment(3000, -1000)))
         panel._on_audio_sync_done(current("A", 1).entry_id, current("C", 1).entry_id, 0, 0.95, cuts)
         pgs_b = current("B", 3)
-        assert pgs_b.sync_own == "protected"
+        assert not pgs_b.sync_own  # suit la synchro de sa source, à coupes
         config = panel.collect_config()
         config.mux_backend = backend
         config.output = output
@@ -405,7 +400,8 @@ def test_panel_subtitle_link_saved_then_cut_reference_keeps_the_pgs_in_the_muxed
         index = next(i for i, source in enumerate(config.sources)
                      if any(track.entry_id == pgs_b.entry_id for track in source.tracks))
         exported = next(track for track in config.sources[index].tracks if track.entry_id == pgs_b.entry_id)
-        assert output_position(position_config(config), exported, index) == SyncCalibration.linear(600)
+        position = output_position(position_config(config), exported, index)
+        assert len(position.segments) == 2 and position.output_time_ms(600) == 1200
         state = wait_task(remux.run(config), timeout=180.0)
         assert state["failed"] is None, state["failed"]
     finally:

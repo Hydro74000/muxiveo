@@ -148,8 +148,11 @@ def test_subtitle_rewrite_uses_calibration(tmp_path, monkeypatch):
         offset_ms=256, tmp_dir=tmp_path, input_idx=2, calibration=_CUT,
     )
     assert prepared is not None
-    assert [(s.start_ms, s.shift_ms) for s in captured["calibration"].segments] == pytest.approx([
-        (0.0, _CUT.segments[0].shift_ms - 1400), *((s.start_ms + 1400, s.shift_ms - 1400) for s in _CUT.segments[1:])])
+    expected = [(0.0, _CUT.segments[0].shift_ms - 1400),
+                *((s.start_ms + 1400, s.shift_ms - 1400) for s in _CUT.segments[1:])]
+    got = [(s.start_ms, s.shift_ms) for s in captured["calibration"].segments]
+    assert [value for pair in got for value in pair] == pytest.approx([value for pair in expected for value in pair])
+    assert len(got) == len(expected)
 
 
 def test_bridge_carries_calibration_to_encode(tmp_path):

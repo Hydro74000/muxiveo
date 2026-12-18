@@ -22,6 +22,7 @@ from core.subtitles.pgs import (
 )
 from core.subtitles.signature import image_signature, signature_cost, similarity
 from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+from tests._budget import budget_s
 from tests._bluray_ts import rle
 
 PLANE = (1920, 1080)
@@ -1382,7 +1383,7 @@ def test_timing_of_two_thousand_display_sets_stays_within_the_plan_budget() -> N
     assert len(blocks) == 2000
     started = time.perf_counter()
     track = track_from_blocks(blocks)
-    assert time.perf_counter() - started < 1.5
+    assert time.perf_counter() - started < budget_s(1.5)
     assert len(track.display_sets) == 2000 and len(track.states) == 1000 and track.warnings == ()
 
 
@@ -1393,7 +1394,7 @@ def test_timing_of_two_thousand_consecutive_images_of_the_same_geometry() -> Non
     blocks = _blocks(_film(2000, clears=False))
     started = time.perf_counter()
     track = track_from_blocks(blocks)
-    assert time.perf_counter() - started < 3.0
+    assert time.perf_counter() - started < budget_s(3.0)
     assert len(track.states) == 2000 and track.warnings == ()
 
 
@@ -1403,6 +1404,6 @@ def test_rendering_and_signatures_of_two_thousand_states_stay_under_five_seconds
     budget = DecodeBudget()
     started = time.perf_counter()
     signatures = [state_signature(state, budget=budget) for state in track.states]
-    assert time.perf_counter() - started < 5.0  # budget du plan (1,8 s sur la machine de référence)
+    assert time.perf_counter() - started < budget_s(5.0)  # budget du plan (1,8 s sur la machine de référence)
     assert all(signature is not None and len(signature.lines) == 2 for signature in signatures)
     assert budget.used == 0
