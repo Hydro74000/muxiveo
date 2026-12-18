@@ -1,5 +1,5 @@
 """Relecture de la conversion OCR d'une piste image (B14, étape 4) : images à relire (douteuses, sans texte) ou toutes,
-image et texte côte à côte, texte modifiable ; « Valider » rend les corrections à garder sur la piste."""
+l'image au-dessus de son texte modifiable ; « Valider » rend les corrections à garder sur la piste."""
 from __future__ import annotations
 
 import threading

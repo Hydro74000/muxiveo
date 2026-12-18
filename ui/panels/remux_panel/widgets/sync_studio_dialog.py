@@ -947,7 +947,7 @@ class SyncStudioDialog(QDialog):
         if self._ocr_review is not None:
             self.btn_ocr_review = _secondary_button(translate_text("Relire la conversion OCR…"), padding_h=10)
             self.btn_ocr_review.setToolTip(translate_text(
-                "Répliques à relire (caractère peu sûr, image sans texte), image et texte côte à côte."))
+                "Répliques à relire (caractère peu sûr, image sans texte), l'image au-dessus de son texte."))
             self.btn_ocr_review.clicked.connect(self._ocr_review)
             ctrl_row.addWidget(self.btn_ocr_review)
 

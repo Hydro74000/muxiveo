@@ -13179,12 +13179,12 @@
     "fra": "Relecture OCR : {count} correction(s) gardée(s) pour la piste #{track}.",
     "eng": "OCR review: {count} correction(s) kept for track #{track}."
   },
-  "Répliques à relire (caractère peu sûr, image sans texte), image et texte côte à côte.": {
-    "fra": "Répliques à relire (caractère peu sûr, image sans texte), image et texte côte à côte.",
-    "eng": "Cues to review (uncertain character, image without text), image and text side by side."
-  },
   "Reconnu : {value} (confiance du caractère le plus faible : {weakest})": {
     "fra": "Reconnu : {value} (confiance du caractère le plus faible : {weakest})",
     "eng": "Recognised: {value} (weakest character confidence: {weakest})"
+  },
+  "Répliques à relire (caractère peu sûr, image sans texte), l'image au-dessus de son texte.": {
+    "fra": "Répliques à relire (caractère peu sûr, image sans texte), l'image au-dessus de son texte.",
+    "eng": "Cues to review (uncertain character, image without text), the image above its text."
   }
 }
