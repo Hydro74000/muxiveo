@@ -869,11 +869,10 @@ class EncodeWorkflow(QObject):
             ffprobe_frame_dynamic_hdr_flags=self._ffprobe_frame_dynamic_hdr_flags,
         )
 
-    def _offset_subtitle_is_text(self, input_path: Path, input_stream: int, source: Path, stream_index: int) -> bool:
-        """Sous-titre texte lu par une entrée décalée : codec du flux réellement lu (artefact compris), sinon de la
-        source ; même décision à l'ouverture de l'entrée et au mappage de sa piste."""
-        codec = self._subtitle_codec_of(input_path, input_stream) or self._subtitle_codec_of(source, stream_index)
-        return normalized_rewrite_codec(codec) in REWRITE_SUBTITLE_CODECS
+    def _offset_subtitle_is_text(self, source: Path, stream_index: int) -> bool:
+        """Sous-titre texte d'une entrée décalée, d'après sa piste source (sonde de la source, playlist Blu-ray
+        comprise) : même décision à l'ouverture de l'entrée et au mappage de sa piste."""
+        return normalized_rewrite_codec(self._subtitle_codec_of(source, stream_index)) in REWRITE_SUBTITLE_CODECS
 
     def _subtitle_codec_of(self, source: Path, stream_index: int) -> str:
         """Retourne le codec (ffprobe ``codec_name``) du stream ``stream_index``.
@@ -1418,8 +1417,7 @@ class EncodeWorkflow(QObject):
     ) -> tuple[int, dict[tuple[Path, int, str], tuple[int, int]]]:
         # Sous-titre texte avancé : jamais de recherche.
         specs = [
-            replace(spec, text_subtitle=self._offset_subtitle_is_text(
-                Path(spec.input_path), int(spec.input_stream_index), Path(spec.map_key[0]), int(spec.map_key[1])))
+            replace(spec, text_subtitle=self._offset_subtitle_is_text(Path(spec.map_key[0]), int(spec.map_key[1])))
             if spec.map_key[2] == "subtitle" else spec
             for spec in specs
         ]

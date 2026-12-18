@@ -4678,12 +4678,15 @@ class TestEncodeRuntimeMultiSourceSync:
         assert f"{audio_input}:2" in map_values
         assert f"{subtitle_input}:3" in map_values
 
-    def test_text_subtitle_moved_earlier_is_never_sought(self, tmp_path):
+    @pytest.mark.parametrize("name", ["src.mkv", "BDMV/PLAYLIST/00042.mpls"])
+    def test_text_subtitle_moved_earlier_is_never_sought(self, tmp_path, name):
         """Sous-titre texte avancé : ``-itsoffset`` négatif sans recherche (la réplique en cours survit quel que soit le
-        découpage de la source), répliques avant zéro rendues par les filtres de l'assembleur natif."""
+        découpage de la source), répliques avant zéro rendues par les filtres de l'assembleur natif ; codec sondé sur
+        la source (playlist Blu-ray comprise), jamais sur l'entrée ``bluray:``."""
         from core.workflows.common.audio_timestamps import TEXT_SUBTITLE_BEFORE_ZERO_BSF
 
-        src = tmp_path / "src.mkv"
+        src = tmp_path / name
+        src.parent.mkdir(parents=True, exist_ok=True)
         src.touch()
         video_a = _make_video_settings(codec="copy", source_path=src, stream_index=0)
         video_b = _make_video_settings(codec="copy", source_path=src, stream_index=1)
@@ -4695,13 +4698,20 @@ class TestEncodeRuntimeMultiSourceSync:
         )
         wf = _make_workflow()
         captured: list[list[str]] = []
+        probed: list[Path] = []
+        playlist = SimpleNamespace(playlist_id=42, disc_root=tmp_path)  # entrée « -playlist 42 -i bluray:… »
         with patch.object(wf._runner, "_run_cmd", side_effect=lambda cmd, **_k: captured.append(list(cmd)) or "ok"), \
                 patch.object(wf, "_strict_interleave", return_value=False), \
-                patch.object(wf, "_subtitle_codec_of", return_value="subrip"):
+                patch.object(wf, "_subtitle_codec_of", side_effect=lambda path, _stream: probed.append(path) or "subrip"), \
+                patch("core.bluray.is_bluray_playlist", side_effect=lambda path: str(path).endswith(".mpls")), \
+                patch("core.bluray.title_for_playlist", return_value=playlist):
             wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())
+        assert probed and set(probed) == {src}
         final_cmd = captured[-1]
+        assert any(arg.startswith("bluray:") for arg in final_cmd) is name.endswith(".mpls")
         inputs = [i for i, token in enumerate(final_cmd) if token == "-i"]
-        subtitle_input = next(n for n, i in enumerate(inputs) if final_cmd[i - 2:i] == ["-itsoffset", "-0.080"])
+        options = [final_cmd[(inputs[n - 1] + 2 if n else 1):i] for n, i in enumerate(inputs)]  # options de chaque entrée
+        subtitle_input = next(n for n, opts in enumerate(options) if opts[:2] == ["-itsoffset", "-0.080"])
         assert "-ss" not in final_cmd
         map_values = [final_cmd[i + 1] for i, tok in enumerate(final_cmd[:-1]) if tok == "-map"]
         assert f"{subtitle_input}:3" in map_values
@@ -4718,7 +4728,7 @@ class TestEncodeRuntimeMultiSourceSync:
         codecs: list[list[tuple[object, int]]] = []
         EncodeStreamMappingService(EncodeStreamMappingCallbacks(
             subtitle_codec_args=lambda tracks: codecs.append(list(tracks)) or [],
-            offset_subtitle_is_text=lambda _input, stream, _source, _stream: stream == 3,
+            offset_subtitle_is_text=lambda _source, stream: stream == 3,
             describe_attachment_stream=lambda *_a: {}, default_attachment_filename=lambda *_a: "",
         )).append(
             cmd, _make_config(src, tmp_path / "out.mkv"), source_idx={src: 0}, subtitle_copy_input_indices=[],

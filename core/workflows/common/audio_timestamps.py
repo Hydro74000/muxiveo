@@ -87,11 +87,6 @@ def track_offset_input_args(offset_ms: int, *, text_subtitle: bool = False) -> l
     return ["-itsoffset", f"-{seconds}"] if text_subtitle else ["-ss", seconds]
 
 
-def input_path_at(cmd: Sequence[str], input_index: int) -> str:
-    """Chemin passé à ``-i`` pour l'entrée ``input_index`` d'un argv existant."""
-    return str(cmd[[index for index, arg in enumerate(cmd) if arg == "-i"][input_index] + 1])
-
-
 def text_subtitle_before_zero_args(cmd: Sequence[str], input_index: int, output_subtitle_index: int) -> list[str]:
     """Sous-titre **texte** (nature décidée par l'appelant) lu par une entrée avancée sans recherche (``-itsoffset``
     net négatif, pré-roll compris) : filtres de :data:`TEXT_SUBTITLE_BEFORE_ZERO_BSF` sur sa piste de sortie."""
