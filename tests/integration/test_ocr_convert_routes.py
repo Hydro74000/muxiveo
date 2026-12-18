@@ -219,26 +219,27 @@ def test_vobsub_of_an_mp4_is_extracted_as_srt(tmp_path, origin_s) -> None:
     assert output.read_text(encoding="utf-8").split("\n")[1:3] == ["00:00:01,000 --> 00:00:03,002", "Bonjour."]  # 176 unités SPU
 
 
-def test_an_open_last_image_of_a_late_ts_track_ends_with_the_media(tmp_path) -> None:
-    """Dernière image sans effacement d'une piste TS commençant 1 s après la vidéo : réplique jusqu'à la fin du média
-    (axe de la sortie), jamais au-delà du retard de la piste."""
+@pytest.mark.parametrize(("show_s", "duration"), [(1.0, 10), (14.0, 18)])  # 14 s : au-delà de la fenêtre de sonde
+def test_an_open_last_image_of_a_late_ts_track_ends_with_the_media(tmp_path, show_s, duration) -> None:
+    """Dernière image sans effacement d'une piste TS commençant après la vidéo : réplique placée depuis le départ de
+    la vidéo, jusqu'à la fin du média (axe de la sortie), jamais au-delà du retard de la piste."""
     from core.jobs import extract as ex
     from tests.test_ocr_text import _session
 
     sup_path = tmp_path / "in.sup"
-    sup_path.write_bytes(sup((1.0, show([[1] * 20] * 12))))
+    sup_path.write_bytes(sup((show_s, show([[1] * 20] * 12))))
     source = tmp_path / "late.m2ts"
-    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=10", "-copyts", "-i", str(sup_path), "-map", "0:v", "-map",
-            "1:s", "-c:v", "mpeg2video", "-c:s", "copy", "-f", "mpegts", str(source))
+    _ffmpeg("-f", "lavfi", "-i", f"color=s=64x64:r=25:d={duration}", "-copyts", "-i", str(sup_path), "-map", "0:v",
+            "-map", "1:s", "-c:v", "mpeg2video", "-c:s", "copy", "-f", "mpegts", str(source))
     info = FileInspector().inspect(source)
     output = tmp_path / "piste.srt"
     plan = ex.plan_track(info, str(info.subtitle_tracks[0].index), convert="srt", language="fre")  # PGS d'un TS : und
     ex.extract(info, plan, output, tools=ex.ExtractTools("ffmpeg", ffprobe="ffprobe"), run=lambda *_a: None,
                ocr=_session())
     end = round((info.duration_s or 0) * 1000)
-    assert 9_900 <= end <= 10_200  # durée du média (format), point de départ de la vidéo
+    assert duration * 1000 - 100 <= end <= duration * 1000 + 200  # durée du média (format), départ de la vidéo
     stamp = f"00:00:{end // 1000:02d},{end % 1000:03d}"
-    assert output.read_text(encoding="utf-8").split("\n")[1] == f"00:00:01,000 --> {stamp}"
+    assert output.read_text(encoding="utf-8").split("\n")[1] == f"00:00:{int(show_s):02d},000 --> {stamp}"
 
 
 def test_edited_language_is_written_in_the_extracted_matroska(tmp_path) -> None:

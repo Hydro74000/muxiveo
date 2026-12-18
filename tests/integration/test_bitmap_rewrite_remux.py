@@ -222,21 +222,26 @@ def test_a_text_and_an_image_track_of_one_source_get_the_same_times(tmp_path, ba
     assert text_times == image_times == [(1000, 2000), (5000, 6000)]
 
 
+#: Image d'un TS (début, fin en s, durée de la vidéo) → axe source (ms) → sortie sous ``SILENCE`` (3 s ajoutées à
+#: 2 s). Premier paquet sondé par FFmpeg : piste lue seule depuis son départ ; au-delà de la fenêtre de sonde :
+#: départ du format (celui de la vidéo).
+_TS_CASES = {"probed": ((1.0, 4.0, 8), (0, 3000), [(0, 2000), (5000, 6000)]),
+             "beyond_probe": ((14.0, 16.0, 18), (14000, 16000), [(17000, 19000)])}
+
+
+@pytest.mark.parametrize("case", sorted(_TS_CASES))
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
 @pytest.mark.parametrize("sync_mode", ["container", "physical"])
-def test_a_bitmap_track_of_a_transport_stream_is_placed_like_its_reading(tmp_path, backend, sync_mode) -> None:
+def test_a_bitmap_track_of_a_transport_stream_is_recalibrated_on_its_source_axis(tmp_path, backend, sync_mode,
+                                                                                case) -> None:
+    """Calibration appliquée sur l'axe source de la piste (celui de sa mesure), attendus construits d'après le .sup
+    écrit et la règle d'origine de FFmpeg, lecture vérifiée à part."""
     from core.subtitles.sources import read_bitmap_track
 
-    sup_path = tmp_path / "in.sup"
-    sup_path.write_bytes(sup((1.0, show()), (3.0, clear())))
-    source = tmp_path / "pgs.m2ts"
-    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=4", "-copyts", "-i", str(sup_path), "-map", "0:v", "-map",
-            "1:s", "-c:v", "mpeg2video", "-c:s", "copy", "-f", "mpegts", str(source))
-    read = read_bitmap_track(source)  # producteur : origine de la piste lue seule déjà retirée
-    ((start, end),) = [(state.start_ns // 1_000_000, state.end_ns // 1_000_000) for state in read.track.states]
-    expected = [(start + (3000 if start >= 2000 else 0), end + (3000 if end > 2000 else 0))]
-    if start < 2000 < end:
-        expected = [(start, 2000), (5000, end + 3000)]
+    (show_s, clear_s, duration), source_axis, expected = _TS_CASES[case]
+    source = _ts_source(tmp_path, 0.0, show_s, clear_s, duration=duration)
+    assert [(state.start_ns / 1e6, state.end_ns / 1e6) for state in read_bitmap_track(source).track.states] == [
+        source_axis]
     states = _states(_remux(tmp_path, source, backend, sync_mode), "pgs", decoded=True)
     _assert_times(states, expected, "pgs")
 
@@ -369,42 +374,50 @@ def test_a_compressed_vobsub_entirely_cut_keeps_a_decoded_empty_track(tmp_path, 
     assert track.codec_private == PRIVATE  # CodecPrivate en clair
 
 
-def _ts_source(tmp_path: Path, video_s: float, show_s: float, clear_s: float) -> Path:
-    """TS : vidéo commençant à ``video_s``, image PGS de ``show_s`` à ``clear_s`` (même horloge, décalage du muxeur
-    commun)."""
+def _ts_source(tmp_path: Path, video_s: float, show_s: float, clear_s: float, *, duration: int = 8) -> Path:
+    """TS : vidéo de ``duration`` s commençant à ``video_s``, image PGS de ``show_s`` à ``clear_s`` (même horloge,
+    décalage du muxeur commun)."""
     sup_path = tmp_path / "in.sup"
     sup_path.write_bytes(sup((show_s, show()), (clear_s, clear())))
     source = tmp_path / "pgs.m2ts"
-    _ffmpeg("-itsoffset", f"{video_s}", "-f", "lavfi", "-i", "color=s=64x64:r=25:d=8", "-copyts", "-i",
-            str(sup_path), "-map", "0:v", "-map", "1:s", "-c:v", "mpeg2video", "-c:s", "copy", "-f", "mpegts",
+    _ffmpeg("-itsoffset", f"{video_s}", "-f", "lavfi", "-i", f"color=s=64x64:r=25:d={duration}", "-copyts",
+            "-i", str(sup_path), "-map", "0:v", "-map", "1:s", "-c:v", "mpeg2video", "-c:s", "copy", "-f", "mpegts",
             str(source))
     return source
 
 
-@pytest.mark.parametrize("case", ["late", "advance"])
+#: TS (vidéo, image, effacement, durée en s) → instants attendus d'un fichier autonome (ms, départ de la vidéo).
+_STANDALONE_TS = {"late": ((0.0, 1.0, 3.0, 8), (1000, 3000)), "advance": ((3.0, 1.0, 5.0, 8), (0, 2000)),
+                  "beyond_probe": ((0.0, 14.0, 16.0, 18), (14000, 16000))}
+
+
+@pytest.mark.parametrize("case", sorted(_STANDALONE_TS))
 def test_shift_subs_places_the_track_of_a_transport_stream_from_the_media_start(tmp_path, case) -> None:
     """Fichier autonome tiré d'un TS : instants relatifs au départ de la vidéo (ceux du .sup muxé), jamais les PTS
-    bruts du TS ni l'axe de la piste lue seule ; image commencée 2 s avant la vidéo : coupée à zéro."""
+    bruts du TS ni l'axe de la piste lue seule ; image commencée 2 s avant la vidéo : coupée à zéro ; premier paquet
+    au-delà de la fenêtre de sonde : même placement."""
     from cli.logging import Logger
     from cli.parser import build_parser
     from core.config import AppConfig
 
-    source = (_ts_source(tmp_path, 0.0, 1.0, 3.0) if case == "late" else _ts_source(tmp_path, 3.0, 1.0, 5.0))
+    (video_s, show_s, clear_s, duration), expected = _STANDALONE_TS[case]
+    source = _ts_source(tmp_path, video_s, show_s, clear_s, duration=duration)
     output = tmp_path / "shifted.mks"
     args = build_parser().parse_args(["shift-subs", "-i", str(source), "-o", str(output), "--offset-ms", "0"])
     assert args.func(args, AppConfig(), Logger(fmt="text")) == 0
-    _assert_times(_states(output, "pgs"), [(1000, 3000)] if case == "late" else [(0, 2000)], "pgs")
+    _assert_times(_states(output, "pgs"), [expected], "pgs")
 
 
 @pytest.mark.parametrize("container", [False, True])
-@pytest.mark.parametrize("media", ["ts", "mp4"])
+@pytest.mark.parametrize("media", ["ts", "ts_beyond_probe", "mp4"])
 def test_ordinary_extraction_places_an_image_track_like_the_standalone_files(tmp_path, media, container) -> None:
     """Extraction sans conversion (copie FFmpeg, ``.sup`` / ``.mks``) : mêmes instants que ``shift-subs`` et la
     conversion OCR (départ du média), alors que FFmpeg seul ramène la piste d'un TS à zéro."""
     from core.jobs import extract as ex
 
-    if media == "ts":
-        source, codec, expected = _ts_source(tmp_path, 0.0, 1.0, 3.0), "pgs", [(1000.0, 3000.0)]
+    if media.startswith("ts"):
+        (video_s, show_s, clear_s, duration), times = _STANDALONE_TS["late" if media == "ts" else "beyond_probe"]
+        source, codec, expected = _ts_source(tmp_path, video_s, show_s, clear_s, duration=duration), "pgs", [times]
     else:
         source, ((start, end, _key),) = _mp4_source(tmp_path, 1.0, 5.0)
         codec, expected = "vobsub", [(start, end)]
