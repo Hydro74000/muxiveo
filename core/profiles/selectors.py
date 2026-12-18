@@ -654,6 +654,8 @@ def apply_track_spec(track: TrackEntry, spec: Mapping[str, Any]) -> None:
         track.sync_rewrite_mode = normalized_sync_rewrite_mode(str(spec["sync_rewrite_mode"] or ""))
     if "subtitle_convert" in spec:
         track.subtitle_convert = str(spec["subtitle_convert"] or "")
+    if "subtitle_corrections" in spec:
+        track.subtitle_corrections = {str(key): str(text) for key, text in (spec["subtitle_corrections"] or {}).items()}
     if "sync_own" in spec:
         track.sync_own = str(spec["sync_own"] or "")
         if track.sync_own and track.sync_calibration is None:
@@ -734,6 +736,8 @@ def remux_config_to_exact_job(
             payload["sync_rewrite_mode"] = track.sync_rewrite_mode
         if track.subtitle_convert:
             payload["subtitle_convert"] = track.subtitle_convert
+        if track.subtitle_corrections:
+            payload["subtitle_corrections"] = dict(sorted(track.subtitle_corrections.items()))
         if track.sync_own:
             # Synchro propre marquée : écrite même constante ou égale à celle de la source (jamais héritée
             # au réimport, la source pouvant bouger ensuite).

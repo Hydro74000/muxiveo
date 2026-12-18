@@ -83,6 +83,8 @@ class TrackEntry:
     sync_own: str = field(default="", repr=False)
     #: Sous-titre image converti en texte à la sortie : ``srt`` (OCR, :mod:`core.subtitles.ocr_text`), ``""`` copié.
     subtitle_convert: str = field(default="", repr=False)
+    #: Relecture de la conversion OCR : clé d'image → texte (lignes séparées par ``\n`` ; vide : réplique supprimée).
+    subtitle_corrections: dict[str, str] = field(default_factory=dict, repr=False)
     #: Piste d'origine (source, index) d'une piste réécrite par la synchro (artefact
     #: mono-piste) : ses tags et son TrackEntry suivent la piste de sortie.
     rewrite_origin: tuple[Path, int] | None = field(default=None, repr=False)

@@ -655,6 +655,7 @@ class SyncRewriteService:
         native: bool = False,
         convert: str = "",
         language: str = "",
+        corrections: Mapping[str, str] | tuple[tuple[str, str], ...] = (),
     ) -> SyncRewritePreparedInput | None:
         """Piste recalée réécrite dans ``tmp_dir``, ou ``None`` (décalage conteneur) : décision :meth:`decide`, puis
         exécution. ``native`` : assemblage natif, qui garde les horodatages d'un Matroska et écarte lui-même les blocs
@@ -704,7 +705,7 @@ class SyncRewriteService:
 
         if decision.strategy == REWRITE_OCR:
             out = self.convert_bitmap(source=source, stream_index=int(stream_index), tmp_dir=tmp_dir, token=token,
-                                      cancel_cb=cancel_cb, language=language,
+                                      cancel_cb=cancel_cb, language=language, corrections=corrections,
                                       calibration=calib or SyncCalibration.linear(int(offset_ms)))
             self._log(f"Sous-titre image converti en texte par OCR (stream={stream_index}, "
                       f"{self._calibration_label(calib, offset_ms)}).")
@@ -1353,11 +1354,12 @@ class SyncRewriteService:
         return destination
 
     def convert_bitmap(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
-                       cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration, language: str) -> Path:
+                       cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration, language: str,
+                       corrections: Mapping[str, str] | tuple[tuple[str, str], ...] = ()) -> Path:
         """Piste image convertie en texte par OCR et placée sous ``calibration`` (:func:`write_ocr_artifact`)."""
         return write_ocr_artifact(source, stream_index, calibration, self._unique_path(tmp_dir, f"ocr_{token}.mks"),
                                   language=language, ffmpeg=self._ffmpeg, ffprobe=self._ffprobe, cancel_cb=cancel_cb,
-                                  log=self._log)
+                                  log=self._log, corrections=corrections)
 
     def rewrite_bitmap(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
                        cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration) -> Path:
@@ -1767,10 +1769,11 @@ class SyncRewriteService:
 
 def write_ocr_artifact(source: Path, stream_index: int, calibration: SyncCalibration, destination: Path, *,
                        language: str, ffmpeg: str, ffprobe: str, cancel_cb: Callable[[], bool] | None = None,
-                       log: Callable[[str], None] | None = None) -> Path:
+                       log: Callable[[str], None] | None = None,
+                       corrections: Mapping[str, str] | tuple[tuple[str, str], ...] = ()) -> Path:
     """Piste image convertie en texte par OCR (:mod:`core.subtitles.ocr_text`), placée sous ``calibration`` dans
-    l'artefact Matroska ``S_TEXT/UTF8`` ``destination`` ; session OCR propre à la conversion. OCR indisponible, aucun
-    texte reconnu : ``RemuxError`` (jamais une copie de l'image à la place)."""
+    l'artefact Matroska ``S_TEXT/UTF8`` ``destination`` ; session OCR propre à la conversion ; ``corrections`` : textes
+    relus (clé d'image → texte). OCR indisponible, aucun texte reconnu : ``RemuxError`` (jamais une copie de l'image)."""
     from core.ocr import engine as ocr_engine
     from core.subtitles.cues import SubtitleSyncError
     from core.subtitles.ocr_text import doubt_warning, write_ocr_text
@@ -1778,7 +1781,8 @@ def write_ocr_artifact(source: Path, stream_index: int, calibration: SyncCalibra
     session = ocr_engine.OcrSession(ocr_engine.installed_engine_factory())
     try:
         artifact = write_ocr_text(source, stream_index, calibration, destination, session=session, language=language,
-                                  ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=CallbackEvent(cancel_cb), srt=False)
+                                  ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=CallbackEvent(cancel_cb), srt=False,
+                                  corrections=corrections)
     except ocr_engine.OcrUnavailable as exc:
         raise RemuxError(f"Conversion OCR impossible (stream={stream_index}) : {exc.reason}.") from exc
     except ocr_engine.OcrError as exc:

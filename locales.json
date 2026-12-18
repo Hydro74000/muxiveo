@@ -13122,5 +13122,9 @@
   "Converti en SRT par OCR à la sortie (extension mvo-ocr)": {
     "fra": "Converti en SRT par OCR à la sortie (extension mvo-ocr)",
     "eng": "Converted to SRT through OCR in the output (mvo-ocr extension)"
+  },
+  "Relecture de la conversion OCR (une piste) : objet JSON clé d'image → texte (vide : réplique supprimée).": {
+    "fra": "Relecture de la conversion OCR (une piste) : objet JSON clé d'image → texte (vide : réplique supprimée).",
+    "eng": "OCR conversion review (one track): JSON object image key → text (empty: cue removed)."
   }
 }

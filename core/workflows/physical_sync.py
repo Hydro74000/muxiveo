@@ -244,6 +244,7 @@ class PhysicalNativeStep:
     needs_ffmpeg: bool
     convert: str = ""   # converti en texte par OCR (``srt``)
     language: str = ""
+    corrections: tuple[tuple[str, str], ...] = ()  # textes relus (clé d'image → texte)
 #: Sous-titres image dont l'état à zéro est repris par l'assembleur natif (VobSub : durée interne au paquet, non).
 _NATIVE_OFFSET_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "pgs", "s_hdmv/pgs"})
 
@@ -359,7 +360,8 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
                 restored[output] = restored_ms
             result.append((mapped, output, PhysicalNativeStep(
                 source, int(mapped.stream_index), calibration, output,
-                not natively_read_bitmap(source), track.subtitle_convert if conversion else "", track.language),
+                not natively_read_bitmap(source), track.subtitle_convert if conversion else "", track.language,
+                tuple(sorted(track.subtitle_corrections.items())) if conversion else ()),
                 calibration))
             continue
         else:
@@ -409,7 +411,8 @@ def _prepare_bitmap(step: PhysicalNativeStep, mapped, ffmpeg, ffprobe, root: Pat
 
         return write_ocr_artifact(step.source, step.stream_index, step.calibration, step.output,
                                   language=step.language, ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),
-                                  cancel_cb=cancel_cb, log=None if log is None else (lambda text: log("WARN", text)))
+                                  cancel_cb=cancel_cb, log=None if log is None else (lambda text: log("WARN", text)),
+                                  corrections=step.corrections)
     try:
         artifact = write_retimed_bitmap(step.source, step.stream_index, step.calibration, step.output,
                                         ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),

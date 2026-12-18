@@ -260,6 +260,7 @@ def materialize_sync_rewrites(
         try:
             prepared = service.maybe_materialize(
                 **_rewrite_request(intent, native=native, cancel_cb=cancel_cb),
+                corrections=tuple(track.subtitle_corrections.items()),
                 tmp_dir=tmp_dir,
                 input_idx=input_idx,
                 token=rewrite_token(mapped),
@@ -477,7 +478,8 @@ def _bitmap_regeneration(intent: SyncRewriteIntent, service: SyncRewriteService,
         if intent.convert:
             return service.convert_bitmap(source=Path(mapped.source_path), stream_index=int(mapped.stream_index),
                                           tmp_dir=tmp_dir, token=f"{rewrite_token(mapped)}_placed",
-                                          cancel_cb=cancel_cb, calibration=moved, language=mapped.track.language)
+                                          cancel_cb=cancel_cb, calibration=moved, language=mapped.track.language,
+                                          corrections=tuple(mapped.track.subtitle_corrections.items()))
         try:
             return service.rewrite_bitmap(source=Path(mapped.source_path), stream_index=int(mapped.stream_index),
                                           tmp_dir=tmp_dir, token=f"{rewrite_token(mapped)}_placed",

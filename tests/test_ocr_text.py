@@ -185,3 +185,27 @@ def test_language_is_set_on_a_source_without_one(tmp_path: Path) -> None:
     artifact = write_ocr_text(_sup(tmp_path), None, None, tmp_path / "langue.mks", session=_session(),
                               language="fre")
     assert MatroskaReader(artifact.path).tracks()[0].language == "fre"
+
+
+def test_reviewed_texts_replace_the_ocr_and_are_never_doubtful(tmp_path: Path) -> None:
+    """Relecture (étape 4) : texte relu à la place de l'OCR (jamais douteux), texte vide = réplique supprimée,
+    image vide de l'OCR corrigée = réplique écrite, correction orpheline signalée ; tout passe jusqu'au SRT écrit."""
+    bitmap = load_bitmap_track(_sup(tmp_path))
+    keys = {cue.start_ms: cue.image for cue in bitmap.cues()}
+    corrections = {keys[8000.0]: "Pardon ?\n(Bas)", keys[1000.0]: "", keys[6000.0]: "Chut.", "absente": "x"}
+    text = ocr_track_text(bitmap, _session(), "fre", corrections=corrections)
+    assert [(cue.start_ms, cue.lines, cue.doubtful) for cue in text.cues] == [
+        (3000.0, ("Où étiez-vous ?",), False), (6000.0, ("Chut.",), False), (8000.0, ("Pardon ?", "(Bas)"), False)]
+    assert not text.doubtful and text.empty_ms == ()
+    assert any("1 correction(s) sans image" in warning for warning in text.warnings)
+    out = tmp_path / "relu.srt"
+    write_ocr_text(_sup(tmp_path), None, None, out, session=_session(), language="fre", corrections=corrections)
+    assert "Chut." in out.read_text(encoding="utf-8") and "Bonjour." not in out.read_text(encoding="utf-8")
+
+
+def test_doubt_warning_lists_every_doubtful_cue(tmp_path: Path) -> None:
+    from core.subtitles.ocr_text import OcrCue, OcrTrackText, doubt_warning
+
+    cues = tuple(OcrCue(index * 1000.0, index * 1000.0 + 500, ("?",), False, 0.1, f"k{index}") for index in range(12))
+    warning = doubt_warning(OcrTrackText(cues, (), ()))
+    assert warning is not None and "12 réplique(s)" in warning and "00:00:11" in warning and "…" not in warning

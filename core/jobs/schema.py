@@ -107,6 +107,11 @@ def _track_edit_schema(flag_properties: dict[str, Any]) -> dict[str, Any]:
                 "description": "Sous-titre image (PGS, VobSub) converti en texte à la sortie : srt (OCR, extension "
                                "mvo-ocr) ; recalé comme le sous-titre d'origine.",
             },
+            "subtitle_corrections": {
+                "type": "object", "additionalProperties": {"type": "string"},
+                "description": "Relecture de la conversion OCR : clé d'image → texte (lignes séparées par \\n ; "
+                               "vide : réplique supprimée).",
+            },
             "sync": sync_spec_schema(track_level=True),
         },
     }
@@ -318,6 +323,7 @@ def build_cli_json_schema() -> dict[str, Any]:
                     "sync_rewrite_mode": {"type": "string", "enum": list(SYNC_REWRITE_MODES)},
                     "sync_own": {"type": "string", "enum": list(SYNC_OWN_VALUES)},
                     "subtitle_convert": {"type": "string", "enum": list(SUBTITLE_CONVERT_VALUES)},
+                    "subtitle_corrections": {"type": "object", "additionalProperties": {"type": "string"}},
                 },
             },
             "chapters": {

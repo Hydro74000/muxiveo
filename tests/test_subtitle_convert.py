@@ -77,7 +77,7 @@ def test_encode_bridge_passes_the_conversions(tmp_path: Path) -> None:
                           video=VideoEncodeSettings(codec="copy"))
     merged = merge_remux_into_encode_config(encode, remux)
     pgs = remux.sources[0].tracks[1]
-    assert merged.subtitle_conversions == {pgs.entry_id: ("srt", "fre")}
+    assert merged.subtitle_conversions == {pgs.entry_id: ("srt", "fre", ())}
 
 
 def test_encode_conversions_follow_their_line_not_their_stream(tmp_path: Path) -> None:
@@ -88,11 +88,11 @@ def test_encode_conversions_follow_their_line_not_their_stream(tmp_path: Path) -
     source, alias = tmp_path / "film.mkv", tmp_path / "work" / "film.alias.mkv"
     config = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy"),
                           subtitle_tracks=[(source, 3), (alias, 3)], subtitle_entry_ids=["image", "texte"],
-                          subtitle_conversions={"texte": ("srt", "fre")})
-    assert subtitle_conversion_lookup(config) == {("subtitle", alias, 3): ("srt", "fre")}  # seconde occurrence
+                          subtitle_conversions={"texte": ("srt", "fre", ())})
+    assert subtitle_conversion_lookup(config) == {("subtitle", alias, 3): ("srt", "fre", ())}  # seconde occurrence
     orphan = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=VideoEncodeSettings(codec="copy"),
                           subtitle_tracks=[(source, 3)], subtitle_entry_ids=["image"],
-                          subtitle_conversions={"ailleurs": ("srt", "fre")})
+                          subtitle_conversions={"ailleurs": ("srt", "fre", ())})
     with pytest.raises(EncodeError, match="introuvable"):
         subtitle_conversion_lookup(orphan)
 
@@ -113,3 +113,30 @@ def test_an_unmade_conversion_is_refused(tmp_path: Path) -> None:
     with pytest.raises(RemuxError, match="jamais copié en image"):
         require_conversions_done(_config(tmp_path))
     require_conversions_done(_config(tmp_path, convert=""))
+
+
+def test_reviewed_texts_follow_the_track_to_the_job_and_the_encode(tmp_path: Path) -> None:
+    """Relecture OCR (étape 4) : corrections de la piste gardées par le job exact (aller-retour), contrôlées par le
+    contrat, transmises à l'Encodage par le pont."""
+    from core.jobs.contract import ContractError
+    from core.profiles.selectors import apply_track_spec
+    from core.workflows.encode import EncodeConfig, VideoEncodeSettings
+    from core.workflows.encode.remux_bridge import merge_remux_into_encode_config
+
+    remux = _config(tmp_path)
+    pgs = remux.sources[0].tracks[1]
+    pgs.subtitle_corrections = {"k2": "Deux", "k1": ""}
+    job = remux_config_to_exact_job(remux)
+    spec = next(track for track in job["tracks"] if track.get("subtitle_corrections"))
+    assert spec["subtitle_corrections"] == {"k1": "", "k2": "Deux"}
+    validate_job_contract(job)
+    track = TrackEntry(1, "subtitle", "hdmv_pgs_subtitle", "", "fre", "")
+    apply_track_spec(track, spec)
+    assert track.subtitle_corrections == {"k1": "", "k2": "Deux"}
+    spec["subtitle_corrections"] = {"k1": 3}
+    with pytest.raises(ContractError, match="subtitle_corrections"):
+        validate_job_contract(job)
+    encode = EncodeConfig(source=remux.sources[0].path, output=tmp_path / "enc.mkv",
+                          video=VideoEncodeSettings(codec="copy"))
+    merged = merge_remux_into_encode_config(encode, remux)
+    assert merged.subtitle_conversions == {pgs.entry_id: ("srt", "fre", (("k1", ""), ("k2", "Deux")))}

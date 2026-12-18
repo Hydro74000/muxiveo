@@ -68,13 +68,15 @@ def track_time_offset_calibration_lookup(config: EncodeConfig) -> dict[tuple[str
     return lookup
 
 
-def subtitle_conversion_lookup(config: EncodeConfig) -> dict[tuple[str, Path, int], tuple[str, str]]:
+def subtitle_conversion_lookup(
+    config: EncodeConfig,
+) -> dict[tuple[str, Path, int], tuple[str, str, tuple[tuple[str, str], ...]]]:
     """Conversions OCR par (``subtitle``, source, index) d'après les lignes de sortie (``subtitle_tracks`` et
     ``subtitle_entry_ids``, alignées par toutes les transformations : chemins absolus, alias, artefact P7) ; conversion
     sans ligne : ``EncodeError`` (jamais une copie de l'image à la place)."""
     if not config.subtitle_conversions:
         return {}
-    lookup: dict[tuple[str, Path, int], tuple[str, str]] = {}
+    lookup: dict[tuple[str, Path, int], tuple[str, str, tuple[tuple[str, str], ...]]] = {}
     found: set[str] = set()
     for (path, index), entry in zip(config.subtitle_tracks, config.subtitle_entry_ids):
         if entry in config.subtitle_conversions:

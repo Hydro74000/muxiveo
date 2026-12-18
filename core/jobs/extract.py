@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -57,6 +57,7 @@ class ExtractionPlan:
     physical_layer_index: int | None = None  # couche déjà séparée dans le Blu-ray
     ocr: bool = False  # piste image convertie en texte (SRT) par OCR
     language: str = ""  # langue de la piste conversion (modifiée dans le tableau) ; vide : celle de la source
+    corrections: tuple[tuple[str, str], ...] = ()  # textes relus de la conversion (clé d'image → texte)
     #: Flux vidéo d'une piste Dolby Vision Blu-ray à deux flux : BL et EL réunies en P7 avant écriture.
     bluray_layers: BluRayDolbyVision | None = None
     #: Piste d'une playlist P7 lue par la lecture unique (LPCM converti en FLAC, D8).
@@ -112,14 +113,18 @@ OCR_CONTAINER_PLAN = ExtractPlan("ocr", ".mks", "SRT (OCR, Matroska)", "Matroska
 
 
 def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
-               container: bool = False, convert: str | None = None, language: str = "") -> ExtractionPlan:
+               container: bool = False, convert: str | None = None, language: str = "",
+               corrections: Mapping[str, str] | None = None) -> ExtractionPlan:
     """Plan d'extraction d'une piste ou d'une de ses couches HDR ; ``convert="srt"`` : piste image en texte (OCR),
-    ``language`` : langue retenue pour elle (modifiée dans le tableau), sinon celle de la source."""
+    ``language`` : langue retenue pour elle (modifiée dans le tableau), sinon celle de la source ; ``corrections`` :
+    textes relus de la conversion (clé d'image → texte), sans conversion : refus."""
     if layer not in LAYERS:
         raise JobError(f"Extraction : couche inconnue {layer!r} ({', '.join(LAYERS)}).", EXIT_ARGS)
     kind, track = resolve_track(info, selector)
     index = int(track.index)
     codec = str(getattr(track, "codec", "") or "")
+    if corrections and convert is None:
+        raise JobError("Extraction : corrections OCR sans conversion en SRT.", EXIT_ARGS)
     if convert is not None:
         from core.workflows.sync_ownership import subtitle_kind
 
@@ -133,7 +138,8 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
         language = language or str(getattr(track, "language", "") or "und")
         return ExtractionPlan(kind, index, layer, plan,
                               TrackExtractor.default_output_name(info.path.stem, language, index, plan.extension),
-                              plan.format_label, ocr=True, language=language)
+                              plan.format_label, ocr=True, language=language,
+                              corrections=tuple(sorted((corrections or {}).items())))
     found = getattr(info, "bluray_dolby_vision", None)
     if kind == "video" and found is not None and index == found.enhancement_index and layer == "stream":
         # Flux physique de l'EL (``--all``, sélection explicite) : couche EL tirée de la lecture unique, index et
@@ -814,7 +820,8 @@ def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tool
                                   ffprobe=tools.ffprobe,
                                   observation_end_ms=(info.duration_s or 0) * 1000 or None,
                                   cancel_event=CallbackEvent(cancelled) if cancelled is not None else None,
-                                  keep_origin=True, srt=plan.plan is not None and plan.plan.extension == ".srt")
+                                  keep_origin=True, srt=plan.plan is not None and plan.plan.extension == ".srt",
+                                  corrections=plan.corrections)
     except OcrUnavailable as exc:
         raise JobError(f"Conversion OCR impossible : {exc.reason}.", EXIT_VALIDATION) from exc
     except OcrError as exc:

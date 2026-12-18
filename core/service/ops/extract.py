@@ -41,6 +41,9 @@ class ExtractItem(Model):
                                       "RPU, HDR10+.")
     attachment: str | None = field(default=None, description="Pièce jointe : rang (`inspect`) ou nom de fichier.")
     output: Path | None = field(default=None, description="Fichier de sortie (défaut : nom proposé, output_dir).")
+    ocr_corrections: dict[str, str] = field(
+        default_factory=dict, description="Relecture de la conversion OCR de cette piste (`subtitle_convert`) : clé "
+                                          "d'image → texte (lignes séparées par \\n ; vide : réplique supprimée).")
 
 
 @dataclass(frozen=True)
@@ -97,12 +100,16 @@ def _plans(request: ExtractRequest, info: Any) -> list[tuple[ExtractionPlan, Pat
             if request.subtitle_convert is not None:
                 raise ApiError(ErrorCode.INVALID_REQUEST,
                                f"items[{position}] : `subtitle_convert` réservé aux sous-titres image.")
+            if item.ocr_corrections:
+                raise ApiError(ErrorCode.INVALID_REQUEST,
+                               f"items[{position}] : `ocr_corrections` réservé aux sous-titres image.")
             plans.append((plan_attachment(info, item.attachment), item.output))
         else:
             if item.track is None:
                 raise ApiError(ErrorCode.INVALID_REQUEST, f"items[{position}] : `track` ou `attachment` attendu.")
             plans.append((plan_track(info, item.track, layer=item.layer, container=request.container,
-                                     convert=request.subtitle_convert), item.output))
+                                     convert=request.subtitle_convert, corrections=item.ocr_corrections),
+                          item.output))
     return plans
 
 

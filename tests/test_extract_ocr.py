@@ -141,7 +141,8 @@ def test_panel_offers_ocr_extraction_for_image_tracks(qt_app, tmp_path: Path, mo
     from types import MethodType
 
     fake._start_extraction = MethodType(RemuxPanel._start_extraction, fake)
-    RemuxPanel._on_extract_track(fake, SimpleNamespace(file_id="src", mkv_tid=0, language="fre"), "ocr")
+    RemuxPanel._on_extract_track(
+        fake, SimpleNamespace(file_id="src", mkv_tid=0, language="fre", subtitle_corrections={}), "ocr")
     assert filters == ["SubRip (*.srt)", "Matroska (*.mks)"]
     ((plan, output),) = started[0]
     assert plan.ocr and output == tmp_path / "o.srt"
@@ -312,3 +313,36 @@ def test_track_menu_toggles_the_output_conversion(qt_app, monkeypatch) -> None:
     table._on_context_menu(point)  # décochable même sans extension
     assert entry.subtitle_convert == "" and not table.item(0, table.COL_CODEC).toolTip()
     table.close()
+
+
+def test_reviewed_texts_reach_the_extracted_srt(tmp_path: Path, monkeypatch) -> None:
+    """Relecture OCR : corrections de l'élément (service), de la piste (plan) et du fichier JSON (CLI) ; sans
+    conversion ou sur une pièce jointe : refus."""
+    import argparse
+    import json
+
+    from cli.extract import add_extract_parser, build_request
+    from core.service import ApiError
+
+    source = _sup(tmp_path)
+    key = next(cue.image for cue in load_bitmap_track(source).cues() if cue.image)
+    monkeypatch.setattr(extract_ops.FileInspector, "inspect", lambda self, path: _info(source))
+    request = {"source": str(source), "subtitle_convert": "srt",
+               "items": [{"track": "s:0", "output": str(tmp_path / "o.srt"), "ocr_corrections": {key: "Relu."}}]}
+    call(CATALOG, "media.extract", request, _ctx(lambda: SimulatedOcrEngine(read=_reader)))
+    assert "Relu." in (tmp_path / "o.srt").read_text(encoding="utf-8")
+    with pytest.raises(JobError, match="sans conversion"):
+        ex.plan_track(_info(source), "s:0", corrections={key: "x"})
+    with pytest.raises(ApiError, match="ocr_corrections"):
+        call(CATALOG, "media.extract", {"source": str(source), "items": [
+            {"attachment": "0", "ocr_corrections": {key: "x"}}]}, _ctx(lambda: SimulatedOcrEngine(read=_reader)))
+    corrections = tmp_path / "relu.json"
+    corrections.write_text(json.dumps({key: "Relu."}), encoding="utf-8")
+    parser = argparse.ArgumentParser()
+    add_extract_parser(parser.add_subparsers())
+    args = parser.parse_args(["extract", "-i", "f.mkv", "--track", "s:0", "--subtitle-convert", "srt",
+                              "--ocr-corrections", str(corrections)])
+    assert build_request(args)["items"][0]["ocr_corrections"] == {key: "Relu."}
+    args = parser.parse_args(["extract", "-i", "f.mkv", "--all", "--ocr-corrections", str(corrections)])
+    with pytest.raises(JobError, match="une piste"):
+        build_request(args)

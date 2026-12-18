@@ -583,7 +583,7 @@ def rewrite_native_sync_tracks(
         key = (track_type, source, int(stream_index))
         offset_ms = offsets.get(key, 0)
         calibration = calibrations.get(key)
-        convert, language = conversions.get(key, ("", ""))
+        convert, language, corrections = conversions.get(key, ("", "", ()))
         rewriter = (service or converter) if convert else service
         if rewriter is None:
             if convert:
@@ -620,6 +620,7 @@ def rewrite_native_sync_tracks(
                 native=True,
                 convert=convert,
                 language=language,
+                corrections=corrections,
                 **audio_kwargs,
             )
         except EmptySubtitleRewrite:

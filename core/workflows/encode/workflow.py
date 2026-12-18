@@ -1678,8 +1678,8 @@ class EncodeWorkflow(QObject):
                     stream_index=int(source_stream_index),
                 )
                 calibration = calibration_lookup.get((track_type, Path(source_path), int(source_stream_index)))
-                convert, language = conversions.get((track_type, Path(source_path), int(source_stream_index)),
-                                                    ("", ""))
+                convert, language, corrections = conversions.get(
+                    (track_type, Path(source_path), int(source_stream_index)), ("", "", ()))
                 if not convert and not self._sync_rewrite_enabled:
                     continue  # réécriture désactivée : seules les conversions OCR sont faites
                 if not convert and offset_ms == 0 and calibration is None:
@@ -1722,6 +1722,7 @@ class EncodeWorkflow(QObject):
                     calibration=calibration,
                     convert=convert,
                     language=language,
+                    corrections=corrections,
                 )
                 if prepared is None:
                     if calibration is not None:

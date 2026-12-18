@@ -641,8 +641,8 @@ Extrait des éléments d'une source vers des fichiers autonomes : piste en flux 
 ```text
 muxiveo --cli extract [-h] -i FICHIER [--track SEL] [--layer {stream,el,bl,rpu,hdr10plus}]
                       [--attachment N|NOM] [--all] [-o SORTIE] [--output-dir DOSSIER] [--format {raw,mkv}]
-                      [--subtitle-convert {srt}] [--force] [--dry-run] [--json] [--ffmpeg FFMPEG]
-                      [--ffprobe FFPROBE] [--mediainfo MEDIAINFO] [--work-dir WORK_DIR]
+                      [--subtitle-convert {srt}] [--ocr-corrections JSON] [--force] [--dry-run] [--json]
+                      [--ffmpeg FFMPEG] [--ffprobe FFPROBE] [--mediainfo MEDIAINFO] [--work-dir WORK_DIR]
                       [--log-format {text,jsonl,events}] [--verbose]
 ```
 
@@ -657,6 +657,7 @@ muxiveo --cli extract [-h] -i FICHIER [--track SEL] [--layer {stream,el,bl,rpu,h
 | `--output-dir` | Dossier des sorties (défaut : celui de la source). |
 | `--format` | raw : flux élémentaire (défaut) ; mkv : piste dans un conteneur Matroska. — `raw`, `mkv` |
 | `--subtitle-convert` | Sous-titres image (PGS, VobSub) convertis en SRT par OCR (extension mvo-ocr) ; avec --format mkv : piste texte en Matroska. — `srt` |
+| `--ocr-corrections` | Relecture de la conversion OCR (une piste) : objet JSON clé d'image → texte (vide : réplique supprimée). |
 | `--force` | Remplacer les sorties existantes. |
 | `--dry-run` | Lister les sorties prévues sans rien extraire. |
 | `--json` | Résultat JSON sur stdout. |

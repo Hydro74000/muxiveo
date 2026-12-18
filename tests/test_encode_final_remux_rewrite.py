@@ -38,7 +38,7 @@ def test_nvencc_remux_reads_the_converted_artifact(tmp_path: Path) -> None:
         path.touch()
     config = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=_make_video_settings(codec="nvencc_hevc"),
                           copy_subtitles=False, subtitle_tracks=[(source, 3)], subtitle_entry_ids=["pgs"],
-                          subtitle_conversions={"pgs": ("srt", "fre")}, duration_s=60.0)
+                          subtitle_conversions={"pgs": ("srt", "fre", ())}, duration_s=60.0)
     workflow = _make_workflow()
     converter = _Converter(artifact)
     with patch.object(workflow, "_strict_interleave", return_value=False), \
@@ -73,12 +73,12 @@ def test_unseparable_lines_with_different_conversions_are_refused(tmp_path: Path
     source = tmp_path / "film.mkv"
     config = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=_make_video_settings(codec="copy"),
                           subtitle_tracks=[(source, 3), (source, 3)], subtitle_entry_ids=["image", "texte"],
-                          subtitle_conversions={"texte": ("srt", "fre")})
+                          subtitle_conversions={"texte": ("srt", "fre", ())})
     with pytest.raises(EncodeError, match="conversions OCR différentes"):
         split_duplicate_lines(config, lambda _path, _count: None)
     same = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=_make_video_settings(codec="copy"),
                         subtitle_tracks=[(source, 3), (source, 3)], subtitle_entry_ids=["a", "b"],
-                        subtitle_conversions={"a": ("srt", "fre"), "b": ("srt", "fre")})
+                        subtitle_conversions={"a": ("srt", "fre", ()), "b": ("srt", "fre", ())})
     assert split_duplicate_lines(same, lambda _path, _count: None).subtitle_tracks == same.subtitle_tracks
 
 
@@ -106,7 +106,7 @@ def test_nvencc_remux_leaves_audio_to_its_previous_handling(tmp_path: Path) -> N
     config = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=_make_video_settings(codec="nvencc_hevc"),
                           audio_tracks=[AudioTrackSettings(stream_index=1, codec="aac")], copy_subtitles=False,
                           subtitle_tracks=[(source, 3)], subtitle_entry_ids=["pgs"],
-                          subtitle_conversions={"pgs": ("srt", "fre")}, duration_s=60.0,
+                          subtitle_conversions={"pgs": ("srt", "fre", ())}, duration_s=60.0,
                           track_time_offsets=[TrackOffset("audio", source, 1, calibration=cuts)])
     workflow = _make_workflow()
     workflow._sync_rewrite_enabled = True

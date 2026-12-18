@@ -57,11 +57,12 @@ def _text(path: Path, *, language: bool = True) -> list[tuple[int, int, str]]:
 
 
 def _remux(tmp_path: Path, source: Path, backend: str, sync_mode: str, calibration: SyncCalibration | None,
-           rewrite: bool) -> Path:
+           rewrite: bool, corrections: dict[str, str] | None = None) -> Path:
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
     for track in tracks:
         if track.track_type == "subtitle":
             track.subtitle_convert, track.language = "srt", "fre"
+            track.subtitle_corrections = dict(corrections or {})
     output = tmp_path / f"out_{backend}_{sync_mode}.mkv"
     config = RemuxConfig(sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
                          track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
@@ -88,23 +89,42 @@ def test_conversion_happens_without_sync_and_with_rewrite_disabled(tmp_path, bac
     assert _text(output) == [(300_000, 2000, "Bonjour.")]  # départ tardif gardé
 
 
+def _image_key(source: Path) -> str:
+    from core.subtitles.sources import load_bitmap_track
+
+    return next(cue.image for cue in load_bitmap_track(source, 1).cues() if cue.image)
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("sync_mode", ["container", "physical"])
+def test_reviewed_text_replaces_the_ocr_on_every_remux_route(tmp_path, backend, sync_mode) -> None:
+    """Relecture OCR (étape 4) : texte relu de la piste écrit à la place de l'OCR, placé comme lui."""
+    source = _source(tmp_path)
+    output = _remux(tmp_path, source, backend, sync_mode, SILENCE, rewrite=True,
+                    corrections={_image_key(source): "Salut.\n(Bas)"})
+    assert _text(output) == [(1000, 1000, "Salut.\n(Bas)"), (5000, 1000, "Salut.\n(Bas)")]
+
+
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
 def test_converted_track_on_the_encode_routes(tmp_path, backend) -> None:
     from core.workflows.common.track_types import TrackOffset
     from core.workflows.encode import EncodeConfig, EncodeWorkflow, VideoEncodeSettings
 
     source = _source(tmp_path)
-    config = EncodeConfig(
-        source=source, output=tmp_path / f"encode_{backend}.mkv", work_dir=tmp_path / f"encode_work_{backend}",
-        video=VideoEncodeSettings(codec="copy"), audio_tracks=[], copy_subtitles=False,
-        subtitle_tracks=[(source, 1)], keep_chapters=False, mux_backend=backend,
-        track_time_offsets=[TrackOffset("subtitle", source, 1, calibration=SILENCE.to_dict())],
-        subtitle_entry_ids=["sous-titre"], subtitle_conversions={"sous-titre": ("srt", "fre")})
-    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=False, generate_nfo=False)
-    state = wait_task(workflow.run(config), timeout=180.0)
-    assert state["failed"] is None, state["failed"]
-    assert [(start, text) for start, _duration, text in _text(config.output, language=False)] == [(1000, "Bonjour."),
-                                                                                  (5000, "Bonjour.")]
+    for reviewed in ((), ((_image_key(source), "Salut."),)):
+        config = EncodeConfig(
+            source=source, output=tmp_path / f"encode_{backend}_{len(reviewed)}.mkv",
+            work_dir=tmp_path / f"encode_work_{backend}_{len(reviewed)}",
+            video=VideoEncodeSettings(codec="copy"), audio_tracks=[], copy_subtitles=False,
+            subtitle_tracks=[(source, 1)], keep_chapters=False, mux_backend=backend,
+            track_time_offsets=[TrackOffset("subtitle", source, 1, calibration=SILENCE.to_dict())],
+            subtitle_entry_ids=["sous-titre"], subtitle_conversions={"sous-titre": ("srt", "fre", reviewed)})
+        workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=False, generate_nfo=False)
+        state = wait_task(workflow.run(config), timeout=180.0)
+        assert state["failed"] is None, state["failed"]
+        text = "Salut." if reviewed else "Bonjour."  # texte relu à la place de l'OCR
+        assert [(start, line) for start, _duration, line in _text(config.output, language=False)] == [
+            (1000, text), (5000, text)]
 
 
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Any
 
 from core.config import AppConfig
 from core.jobs.constants import EXIT_ARGS, EXIT_OK
 from core.jobs.errors import JobError
+from core.json_documents import read_json_document
 from core.service.context import CancelToken
 
 from cli.constants import LOG_FORMATS
@@ -49,6 +51,9 @@ def add_extract_parser(sub: Any) -> None:
     parser.add_argument("--subtitle-convert", choices=("srt",),
                         help="Sous-titres image (PGS, VobSub) convertis en SRT par OCR (extension mvo-ocr) ; "
                              "avec --format mkv : piste texte en Matroska.")
+    parser.add_argument("--ocr-corrections", metavar="JSON",
+                        help="Relecture de la conversion OCR (une piste) : objet JSON clé d'image → texte "
+                             "(vide : réplique supprimée).")
     parser.add_argument("--force", action="store_true", help="Remplacer les sorties existantes.")
     parser.add_argument("--dry-run", action="store_true", help="Lister les sorties prévues sans rien extraire.")
     parser.add_argument("--json", dest="json_output", action="store_true", help="Résultat JSON sur stdout.")
@@ -102,6 +107,16 @@ def build_request(args: argparse.Namespace) -> dict[str, Any]:
         request["output_dir"] = args.output_dir
     if getattr(args, "subtitle_convert", None):
         request["subtitle_convert"] = args.subtitle_convert
+    if getattr(args, "ocr_corrections", None):
+        if args.extract_all or len(items) != 1 or "track" not in items[0]:
+            raise JobError("--ocr-corrections n'accepte qu'une piste (--track).", EXIT_ARGS)
+        try:
+            corrections = read_json_document(Path(args.ocr_corrections))
+        except (OSError, ValueError) as exc:
+            raise JobError(f"--ocr-corrections : {exc}", EXIT_ARGS) from exc
+        if not isinstance(corrections, dict) or not all(isinstance(text, str) for text in corrections.values()):
+            raise JobError("--ocr-corrections : objet JSON clé d'image → texte attendu.", EXIT_ARGS)
+        items[0]["ocr_corrections"] = corrections
     return request
 
 
