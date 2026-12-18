@@ -229,6 +229,72 @@ def test_a_bitmap_track_of_a_transport_stream_is_placed_like_its_reading(tmp_pat
     _assert_times(states, expected, "pgs")
 
 
+def _mp4_source(tmp_path: Path, first_s: float) -> tuple[Path, list[tuple[int, int, str]]]:
+    """Vidéo MPEG-4 + VobSub dans un MP4 (PGS : refusé par le format) ; états relus par le producteur FFmpeg
+    (axe source, palette YCbCr du MP4 convertie)."""
+    from core.subtitles.sources import read_bitmap_track
+
+    subtitle = tmp_path / "in.mks"
+    vobsub_mks(subtitle, [(round(first_s * 1000), None, shown(176))])
+    source = tmp_path / "vobsub.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(subtitle),
+            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy", str(source))
+    read = read_bitmap_track(source)
+    return source, [(round(state.start_ns / 1e6), round(state.end_ns / 1e6), state.key)
+                    for state in read.track.states if state.end_ns is not None]
+
+
+@pytest.mark.parametrize("first_s", [1.0, 300.0])
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("sync_mode", ["container", "physical"])
+def test_a_vobsub_track_of_an_mp4_is_rewritten_on_every_remux_route(tmp_path, first_s, backend, sync_mode) -> None:
+    source, ((start, end, key),) = _mp4_source(tmp_path, first_s)
+    states = _states(_remux(tmp_path, source, backend, sync_mode), "vobsub", decoded=True)
+    expected = [(1000, 2000), (5000, 3000 + end)] if first_s < 2 else [(start + 3000, end + 3000)]
+    _assert_times(states, expected, "vobsub")
+    assert {item[2] for item in states} == {key}
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("case", ["silence", "cadence", "late"])
+def test_a_vobsub_track_of_an_mp4_is_rewritten_by_the_encode_routes(tmp_path, qt_app, backend, case) -> None:
+    first_s = {"silence": 1.0, "cadence": 2.4, "late": 300.0}[case]
+    source, ((start, end, key),) = _mp4_source(tmp_path, first_s)
+    calibration = CADENCE if case == "cadence" else SILENCE
+    states = _states(_encode(tmp_path, source, backend, calibration), "vobsub", decoded=True)
+    expected = {"silence": [(1000, 2000), (5000, 3000 + end)], "cadence": [(round(start * 1.25), round(end * 1.25))],
+                "late": [(start + 3000, end + 3000)]}[case]
+    _assert_times(states, expected, "vobsub")
+    assert {item[2] for item in states} == {key}
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_a_constant_shift_of_an_mp4_vobsub_in_physical_mode_is_placed_by_every_backend(tmp_path, backend) -> None:
+    source, ((start, end, key),) = _mp4_source(tmp_path, 1.0)
+    output = _remux(tmp_path, source, backend, "physical", SyncCalibration.linear(2_500))
+    ((got_start, got_end, got_key),) = _states(output, "vobsub")
+    assert got_key == key and abs(got_start - start - 2500) <= 1 and abs(got_end - end - 2500) <= 12
+
+
+def test_shift_subs_writes_the_vobsub_track_of_an_mp4_as_mks(tmp_path) -> None:
+    import json
+
+    from cli.logging import Logger
+    from cli.parser import build_parser
+    from core.config import AppConfig
+
+    source, ((_start, end, key),) = _mp4_source(tmp_path, 1.0)
+    calibration = tmp_path / "calib.json"
+    calibration.write_text(json.dumps(SILENCE.to_dict()))
+    output = tmp_path / "shifted.mks"
+    args = build_parser().parse_args(["shift-subs", "-i", str(source), "--stream", "0:s:0", "-o", str(output),
+                                      "--calibration", str(calibration)])
+    assert args.func(args, AppConfig(), Logger(fmt="text")) == 0
+    states = _states(output, "vobsub", decoded=True)
+    assert {item[2] for item in states} == {key}
+    _assert_times(states, [(1000, 2000), (5000, 3000 + end)], "vobsub")
+
+
 @pytest.mark.parametrize("route", ["container", "physical", "encode"])
 def test_a_compressed_vobsub_entirely_cut_keeps_a_decoded_empty_track(tmp_path, qt_app, route) -> None:
     from core.matroska.content_encoding import track_encodings

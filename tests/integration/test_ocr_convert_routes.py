@@ -161,6 +161,59 @@ def test_vobsub_is_converted_on_the_remux_routes(tmp_path, backend) -> None:
     assert texts[0][1] == 1000 and abs(texts[1][1] - 1003) <= 12  # fin à une unité SPU près
 
 
+def _mp4_vobsub(tmp_path: Path) -> Path:
+    """VobSub « Bonjour. » de 1 s à ≈ 3 s dans un MP4 (palette YCbCr du format)."""
+    from tests.test_subtitles_vobsub import _mkv as vobsub_mks
+    from tests.test_subtitles_vobsub import shown
+
+    subtitle = tmp_path / "in.mks"
+    vobsub_mks(subtitle, [(1000, None, shown(176, rows=[[1] * 20] * 12))])
+    source = tmp_path / "vobsub.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(subtitle),
+            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy", str(source))
+    return source
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("sync_mode", ["container", "physical"])
+def test_vobsub_of_an_mp4_is_converted_on_the_remux_routes(tmp_path, backend, sync_mode) -> None:
+    output = _remux(tmp_path, _mp4_vobsub(tmp_path), backend, sync_mode, SILENCE, rewrite=True)
+    texts = _text(output)
+    assert [(start, text) for start, _duration, text in texts] == [(1000, "Bonjour."), (5000, "Bonjour.")]
+    assert texts[0][1] == 1000 and abs(texts[1][1] - 1003) <= 12
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_vobsub_of_an_mp4_is_converted_on_the_encode_routes(tmp_path, backend) -> None:
+    from core.workflows.common.track_types import TrackOffset
+    from core.workflows.encode import EncodeConfig, EncodeWorkflow, VideoEncodeSettings
+
+    source = _mp4_vobsub(tmp_path)
+    config = EncodeConfig(
+        source=source, output=tmp_path / f"encode_{backend}.mkv", work_dir=tmp_path / f"encode_work_{backend}",
+        video=VideoEncodeSettings(codec="copy"), audio_tracks=[], copy_subtitles=False,
+        subtitle_tracks=[(source, 1)], keep_chapters=False, mux_backend=backend,
+        track_time_offsets=[TrackOffset("subtitle", source, 1, calibration=SILENCE.to_dict())],
+        subtitle_entry_ids=["sous-titre"], subtitle_conversions={"sous-titre": ("srt", "fre", ())})
+    state = wait_task(EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=False, generate_nfo=False).run(config),
+                      timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    assert [(start, line) for start, _duration, line in _text(config.output, language=False)] == [
+        (1000, "Bonjour."), (5000, "Bonjour.")]
+
+
+def test_vobsub_of_an_mp4_is_extracted_as_srt(tmp_path) -> None:
+    from core.jobs import extract as ex
+    from tests.test_ocr_text import _session
+
+    source = _mp4_vobsub(tmp_path)
+    info = FileInspector().inspect(source)
+    output = tmp_path / "piste.srt"
+    ex.extract(info, ex.plan_track(info, str(info.subtitle_tracks[0].index), convert="srt"), output,
+               tools=ex.ExtractTools("ffmpeg", ffprobe="ffprobe"), run=lambda *_a: None, ocr=_session())
+    assert output.read_text(encoding="utf-8").split("\n")[1:3] == ["00:00:01,000 --> 00:00:03,002", "Bonjour."]  # 176 unités SPU
+
+
 def test_edited_language_is_written_in_the_extracted_matroska(tmp_path) -> None:
     from core.jobs import extract as ex
     from tests.test_ocr_text import _session
