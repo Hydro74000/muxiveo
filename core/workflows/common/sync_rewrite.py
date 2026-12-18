@@ -612,12 +612,15 @@ class SyncRewriteService:
         progress_cb: Callable[[str], None] | None = None,
         audio_bitrate_per_channel: Mapping[str, int] | None = None,
         advanced_audio_enabled: bool = False,
+        warn_cb: Callable[[str], None] | None = None,
     ) -> None:
         self._ffmpeg = ffmpeg_bin
         self._ffprobe = ffprobe_bin
         self._progress_args = list(ffmpeg_progress_args or [])
         self._thread_args = list(ffmpeg_thread_args or [])
         self._log = log_cb or (lambda _message: None)
+        #: Avertissements (conversion OCR : répliques douteuses, images sans texte) ; défaut : journal ordinaire.
+        self._warn = warn_cb or self._log
         self._progress = progress_cb
         self._advanced_audio_enabled = bool(advanced_audio_enabled)
         #: Réplique en avance de chaque piste texte d'un Matroska (lecture des blocs une fois par piste et par service).
@@ -1359,7 +1362,7 @@ class SyncRewriteService:
         """Piste image convertie en texte par OCR et placée sous ``calibration`` (:func:`write_ocr_artifact`)."""
         return write_ocr_artifact(source, stream_index, calibration, self._unique_path(tmp_dir, f"ocr_{token}.mks"),
                                   language=language, ffmpeg=self._ffmpeg, ffprobe=self._ffprobe, cancel_cb=cancel_cb,
-                                  log=self._log, corrections=corrections)
+                                  log=self._warn, corrections=corrections)
 
     def rewrite_bitmap(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
                        cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration) -> Path:

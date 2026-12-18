@@ -142,10 +142,10 @@ def test_panel_offers_ocr_extraction_for_image_tracks(qt_app, tmp_path: Path, mo
 
     fake._start_extraction = MethodType(RemuxPanel._start_extraction, fake)
     RemuxPanel._on_extract_track(
-        fake, SimpleNamespace(file_id="src", mkv_tid=0, language="fre", subtitle_corrections={}), "ocr")
+        fake, SimpleNamespace(file_id="src", mkv_tid=0, language="fre", subtitle_corrections={"k": "Relu."}), "ocr")
     assert filters == ["SubRip (*.srt)", "Matroska (*.mks)"]
     ((plan, output),) = started[0]
-    assert plan.ocr and output == tmp_path / "o.srt"
+    assert plan.ocr and output == tmp_path / "o.srt" and plan.corrections == (("k", "Relu."),)  # relecture suivie
     entry = SimpleNamespace(orig_codec="hdmv_pgs_subtitle", codec="hdmv_pgs_subtitle", language="fre")
     from core.i18n import translate_text
 

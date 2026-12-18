@@ -140,3 +140,25 @@ def test_reviewed_texts_follow_the_track_to_the_job_and_the_encode(tmp_path: Pat
                           video=VideoEncodeSettings(codec="copy"))
     merged = merge_remux_into_encode_config(encode, remux)
     assert merged.subtitle_conversions == {pgs.entry_id: ("srt", "fre", (("k1", ""), ("k2", "Deux")))}
+
+
+def test_ocr_warnings_reach_the_warning_channel(tmp_path: Path, monkeypatch) -> None:
+    """Répliques douteuses, images sans texte, corrections orphelines : avertissements (WARN), jamais le journal
+    ordinaire, sur les routes de remux conteneur et d'encodage (le journal sert de rapport de relecture)."""
+    from core.ocr import engine as ocr_engine
+    from core.subtitles import ocr_text
+    from core.subtitles.ocr_text import OcrCue, OcrTrackText, TextArtifact
+    from core.workflows.common.sync_rewrite import SyncRewriteService
+    from core.workflows.sync_calibration import SyncCalibration
+
+    text = OcrTrackText((OcrCue(1000.0, 2000.0, ("?",), False, 0.1, "k"),), (), ("OCR : 1 image(s) sans texte",))
+    monkeypatch.setattr(ocr_engine, "installed_engine_factory", lambda: lambda: None)
+    monkeypatch.setattr(ocr_text, "write_ocr_text",
+                        lambda *_a, **kwargs: TextArtifact(tmp_path / "o.mks", text, text.warnings))
+    infos: list[str] = []
+    warnings: list[str] = []
+    service = SyncRewriteService(ffmpeg_bin="ffmpeg", log_cb=infos.append, warn_cb=warnings.append)
+    service.convert_bitmap(source=tmp_path / "in.mkv", stream_index=1, tmp_dir=tmp_path, token="t", cancel_cb=None,
+                           calibration=SyncCalibration.linear(0), language="fre")
+    assert not infos and any("sans texte" in item for item in warnings)
+    assert any("douteuse" in item and "00:00:01" in item for item in warnings)

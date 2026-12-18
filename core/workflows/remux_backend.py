@@ -650,6 +650,7 @@ def run_native_remux(
                         audio_bitrate_per_channel=dict(sync_rewrite.audio_bitrates),
                         advanced_audio_enabled=sync_rewrite.advanced_audio,
                         log_cb=lambda message: log("INFO", message),
+                        warn_cb=lambda message: log("WARN", message),
                         progress_cb=signals.progress.emit,
                     ),
                     ffprobe_bin=ffprobe_bin,

@@ -219,6 +219,7 @@ class RemuxRuntimeRunner:
                         audio_bitrate_per_channel=dict(rewrite_settings.audio_bitrates),
                         advanced_audio_enabled=rewrite_settings.advanced_audio,
                         log_cb=lambda msg: cb.log("INFO", msg),
+                        warn_cb=lambda msg: cb.log("WARN", msg),
                         progress_cb=signals.progress.emit,
                     )
                     materialized = materialize_sync_rewrites(

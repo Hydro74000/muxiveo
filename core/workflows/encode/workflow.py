@@ -1606,6 +1606,7 @@ class EncodeWorkflow(QObject):
             ffmpeg_thread_args=self._ffmpeg_thread_args(None),
             audio_bitrate_per_channel=self._sync_rewrite_audio_bitrates,
             log_cb=lambda message: self.log_message.emit("INFO", message),
+            warn_cb=lambda message: self.log_message.emit("WARN", message),
             progress_cb=(signals.progress.emit if signals is not None else None),
         )
 
