@@ -184,8 +184,8 @@ def test_coherent_excursion_is_kept_when_texts_are_compared() -> None:
 def test_adaptive_thresholds_are_capped_so_a_one_second_cut_stays_visible(verified) -> None:
     """95 couples très bruités (±360 ms : bande et saut adaptatifs au-delà d'une seconde sans plafond) puis 15 couples
     à +1 s : coupure trouvée sur 100 tirages (graines 27 et 72 : rupture absorbée peu à peu par la bande large) ;
-    couples prouvés : deux segments exactement (non prouvés, deux fois le bruit réel : faux segment possible au
-    début, graine 53)."""
+    couples prouvés : deux segments exactement (graines 21 et 74 : fusion revue en arrière, bruit de la chaîne) ;
+    non prouvés, deux fois le bruit réel : faux segment possible au début (graine 53)."""
     for seed in range(100):
         rng = random.Random(seed)
         offsets = [rng.gauss(0.0, 360.0) for _ in range(95)] + [1_000.0] * 15
@@ -208,6 +208,17 @@ def test_short_excursion_is_dropped_only_without_compared_content(verified) -> N
     offsets = [0.0] * 50 + [1_500.0] * 4 + [0.0] * 50
     groups = _direct_segments(offsets, verified, spacing_ms=12_000.0)
     assert [round(_median(group)) for group in groups] == ([0, 1_500, 0] if verified else [0])
+
+
+@pytest.mark.parametrize("offsets", [[0.0] * 100 + [8.0 * i for i in range(1, 51)],
+                                     [0.0] * 100 + [160.0, -160.0] * 15 + [0.0] * 50], ids=["derive", "alternance"])
+def test_drift_or_symmetric_noise_of_one_language_gives_no_cut(offsets) -> None:
+    """Dérive de 8 ms par réplique ou bruit alterné ±160 ms autour de 0 (même langue, couples prouvés) : aucune
+    coupure (ni rampe scindée, ni aller-retour fait d'un seul signe du bruit)."""
+    reference = _track(len(offsets))
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]], c.end_ms - offsets[c.cue_id[1]]))
+    measurement = measure_subtitle_sync(reference, target, reference_language="fra", target_language="fra")
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0]
 
 
 def _direct_segments(offsets: list[float], verified: bool, *, spacing_ms: float = 4_000.0) -> list[list[float]]:
