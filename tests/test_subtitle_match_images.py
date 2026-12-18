@@ -185,6 +185,57 @@ def test_insufficient_image_pairing_uses_the_state_activity_fallback() -> None:
     assert [s.shift_ms for s in measurement.calibration.segments] == [-400.0]
 
 
+def _other_language(cues, signatures, place, *, seed: int = 11, prefix: str = "t"):
+    """Même disque, autre langue : autres images (même nombre de lignes, encre ±30 %), repérage propre à la langue,
+    à l'image près comme sur un Blu-ray : tendance de ±200 ms par tranche de 5 min, puis ±180 ms par réplique (15 %
+    des débuts identiques)."""
+    rng, jitter = np.random.default_rng(seed), random.Random(seed)
+    frame = 1001 / 24
+    trend = [round(jitter.uniform(-200.0, 200.0) / frame) * frame for _ in range(64)]
+    out, out_signatures = [], {}
+    for i, cue in enumerate(cues):
+        source = signatures[cue.image]
+        ink = tuple(min(1.0, value * jitter.uniform(0.7, 1.3)) for value in source.ink)
+        key = f"{prefix}{i:04d}"
+        out_signatures[key] = ImageSignature(source.box, source.lines, ink, source.position,
+                                             _thumb(rng, len(source.lines)), source.pixels)
+        placed = place(cue)
+        if placed is None:
+            continue
+        bias = trend[int(cue.start_ms // 300_000)]
+        start, end = (value + bias + (round(jitter.gauss(0.0, 180.0) / frame) * frame if jitter.random() < 0.85
+                                      else 0.0) for value in placed)
+        out.append(SubtitleCue(start, end, "", cue_id=(prefix, i), image=key, position=cue.position))
+    return out, out_signatures
+
+
+def test_image_tracks_of_two_languages_are_compared_by_layout_without_false_cuts() -> None:
+    """Deux langues du même disque : aucune empreinte commune (mise en page), repérage indépendant (≈ ±180 ms) ; un
+    seul segment, aucun repli, et un aller-retour de 3 répliques sur une minute (les autres sans équivalent) n'est pas
+    une coupure."""
+    reference, signatures, _texts = _bitmap_track(n=600, seed=5)
+    excursion = {reference[k].cue_id for k in (300, 306, 312)}
+    missing = {reference[k].cue_id for k in range(300, 313)} - excursion
+
+    def place(cue):
+        if cue.cue_id in missing:
+            return None
+        return (cue.start_ms + 1_500, cue.end_ms + 1_500) if cue.cue_id in excursion else (cue.start_ms, cue.end_ms)
+
+    assert reference[312].start_ms - reference[300].start_ms > 30_000
+    target, target_signatures = _other_language(reference, signatures, place)
+    both = {**signatures, **target_signatures}
+    measurement = measure_subtitle_sync(reference, target, signatures=both, reference_language="fre",
+                                        target_language="eng",
+                                        fallback=lambda ratio: pytest.fail("repli de corrélation"))
+    assert measurement.method == "layout" and not measurement.review_junctions
+    assert len(measurement.calibration.segments) == 1
+    assert abs(measurement.calibration.segments[0].shift_ms) < 200
+    comparison = compare_under_calibration(reference, target, SyncCalibration.linear(0), signatures=both,
+                                           reference_language="fre", target_language="eng")
+    assert comparison.method == "layout" and len(comparison.pairs) > 300
+
+
 def test_comparison_under_a_calibration_pairs_images() -> None:
     reference, signatures, _texts = _bitmap_track(n=120)
     target, target_signatures = _other_master(reference, signatures, lambda c: (c.start_ms - 900, c.end_ms - 900))
