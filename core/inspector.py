@@ -32,10 +32,10 @@ from pathlib import Path
 from typing import Any
 
 from core.bluray import (
-    BluRayTitle,
     ffprobe_input_args,
     is_bluray_playlist,
-    title_for_playlist,
+    opened_title,
+    playlist_stream_language,
 )
 from core.bluray_dovi import BluRayDolbyVision, detect_bluray_dolby_vision
 from core.dovi_profile_detector import DoviProfileDetector
@@ -536,7 +536,7 @@ class FileInspector:
             self._emit_verbose(f"Inspection impossible : fichier introuvable ({path})")
             raise InspectionError(path, "fichier introuvable")
 
-        bluray_title = title_for_playlist(path) if is_bluray_playlist(path) else None
+        bluray_title = opened_title(path) if is_bluray_playlist(path) else None
         source_key = self._source_cache_key(path)
         raw = self._run_ffprobe(path)
         probe_source_key = self._source_cache_key(path)
@@ -557,7 +557,7 @@ class FileInspector:
                 info.size_bytes = title_size
             if bluray_title.segments:
                 mediainfo_path = bluray_title.segments[0].path
-            self._apply_bluray_stream_languages(info, bluray_title)
+            self._apply_bluray_stream_languages(info, path)
 
         # ── Enrichissement mediainfo (un seul appel JSON couvrant frame_count,
         #    HDR_Format, HDR_Format_Compatibility, profil DoVi). Remplace les
@@ -706,35 +706,12 @@ class FileInspector:
             self._emit_verbose(f"Détection des sous-titres embarqués indisponible : {exc}")
 
     @staticmethod
-    def _stream_pid_from_raw(raw: dict[str, Any]) -> int | None:
-        value = raw.get("id")
-        if value in (None, ""):
-            return None
-        try:
-            return int(str(value), 0)
-        except (TypeError, ValueError):
-            return None
-
-    def _apply_bluray_stream_languages(self, info: FileInfo, title: BluRayTitle) -> None:
-        by_pid = title.stream_by_pid
-        if not by_pid:
-            return
-
-        def apply_language(track: AudioTrack | SubtitleTrack) -> None:
-            if (track.language or "").strip():
-                return
-            pid = self._stream_pid_from_raw(track.raw)
-            if pid is None:
-                return
-            stream = by_pid.get(pid)
-            if stream is None or not stream.language:
-                return
-            track.language = stream.language
-
-        for audio_track in info.audio_tracks:
-            apply_language(audio_track)
-        for subtitle_track in info.subtitle_tracks:
-            apply_language(subtitle_track)
+    def _apply_bluray_stream_languages(info: FileInfo, path: Path) -> None:
+        """Langue STN (MPLS ouverte par libbluray) des pistes sans langue FFprobe."""
+        tracks: list[AudioTrack | SubtitleTrack] = [*info.audio_tracks, *info.subtitle_tracks]
+        for track in tracks:
+            if not (track.language or "").strip():
+                track.language = playlist_stream_language(path, track.raw) or track.language
 
     @staticmethod
     def _source_cache_key(path: Path) -> tuple[str, int, int] | None:

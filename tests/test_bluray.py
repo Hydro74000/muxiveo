@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from io import StringIO
 from pathlib import Path
@@ -235,6 +236,144 @@ def test_bluray_title_parser_extracts_stn_languages(tmp_path: Path) -> None:
     assert by_pid[0x12A0].coding_type == 0x90
     assert isinstance(by_pid[0x12A0], BluRayStreamInfo)
 
+
+def test_playlist_stream_language_reads_the_stn_table_by_pid(tmp_path: Path) -> None:
+    """Flux FFprobe d'une playlist (aucune balise de langue) : langue de la table STN par PID ; balise d'abord, « und »
+    hors playlist ou PID inconnu (lecteurs de sous-titres : ``stream_language``)."""
+    from core.bluray import playlist_stream_language
+    from core.subtitles.cues import stream_language
+
+    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=4, streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "eng", 0x90), ("subtitle", 0x12A1, "fra", 0x90)])
+    assert playlist_stream_language(playlist, {"id": "0x12a1"}) == "fra"
+    assert playlist_stream_language(playlist, {"id": "0x1300"}) == ""
+    assert playlist_stream_language(playlist, {}) == ""
+    assert playlist_stream_language(tmp_path / "film.mkv", {"id": "0x12a1"}) == ""
+    assert stream_language(playlist, {"index": 2, "id": "0x12a1"}) == "fra"
+    assert stream_language(playlist, {"index": 2, "id": "0x12a1", "tags": {"language": "deu"}}) == "deu"
+    assert stream_language(tmp_path / "film.mkv", {"index": 2, "id": "0x12a1"}) == "und"
+
+
+def test_an_empty_stn_language_is_no_language(tmp_path: Path) -> None:
+    """Langue STN faite d'octets nuls (ou autre que trois lettres) : aucune langue (jamais « \\0\\0\\0 », qui
+    passerait pour une langue connue), ni pour l'inspecteur ni pour les lecteurs."""
+    from core.bluray import playlist_stream_language
+
+    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=5, streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "", 0x90), ("subtitle", 0x12A1, "e1g", 0x90)])
+    title = title_for_playlist(playlist)
+    assert title is not None
+    assert [stream.language for stream in title.streams if stream.kind == "subtitle"] == ["", ""]
+    assert playlist_stream_language(playlist, {"id": "0x12a0"}) == ""
+
+
+
+def test_the_stn_language_is_read_in_the_playlist_libbluray_opens(tmp_path: Path) -> None:
+    """Requête par la copie BACKUP (langues inversées) : libbluray ouvre la principale, sa table STN fait foi ;
+    principale illisible : la copie. Inspecteur et lecteurs donnent la même langue."""
+    import os
+    from core.bluray import playlist_stream_language
+
+    root, main = _make_bluray_tree(tmp_path, playlist_id=12, streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "eng", 0x90), ("subtitle", 0x12A1, "fra", 0x90)])
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00012.mpls"
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(_mpls_bytes([("00001", 10.0), ("00002", 5.5)], streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "fra", 0x90), ("subtitle", 0x12A1, "eng", 0x90)]))
+    assert playlist_stream_language(backup, {"id": "0x12a0"}) == "eng"
+    assert playlist_stream_language(main, {"id": "0x12a0"}) == "eng"
+    state = main.stat()
+    main.write_bytes(b"MPLS0200")  # principale illisible : libbluray se replie sur la copie
+    os.utime(main, ns=(state.st_atime_ns, state.st_mtime_ns))
+    assert playlist_stream_language(main, {"id": "0x12a0"}) == "fra"
+
+
+def test_a_replaced_playlist_is_read_again_despite_the_same_size_and_date(tmp_path: Path) -> None:
+    """MPLS remplacée à taille et date de modification égales (langues inversées) : relue (inode, ctime)."""
+    import os
+    from core.bluray import playlist_stream_language
+
+    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=4, streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "eng", 0x90), ("subtitle", 0x12A1, "fra", 0x90)])
+    assert playlist_stream_language(playlist, {"id": "0x12a0"}) == "eng"
+    state = playlist.stat()
+    swapped = playlist.with_suffix(".tmp")
+    swapped.write_bytes(_mpls_bytes([("00001", 10.0), ("00002", 5.5)], streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "fra", 0x90), ("subtitle", 0x12A1, "eng", 0x90)]))
+    os.utime(swapped, ns=(state.st_atime_ns, state.st_mtime_ns))
+    os.replace(swapped, playlist)
+    assert (playlist.stat().st_size, playlist.stat().st_mtime_ns) == (state.st_size, state.st_mtime_ns)
+    assert playlist_stream_language(playlist, {"id": "0x12a0"}) == "fra"
+
+
+def test_an_unreadable_playlist_is_read_like_an_invalid_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """MPLS illisible à sa lecture (erreur d'E/S après la validation) : titre vide et aucune langue, jamais d'erreur
+    remontée aux lecteurs ; l'échec n'est pas mémorisé."""
+    import core.bluray as bluray
+
+    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=6, streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "eng", 0x90)])
+
+    def unreadable(*_args):
+        raise OSError(5, "Input/output error")
+
+    readable = bluray._parse_mpls_playitems
+    monkeypatch.setattr(bluray, "_parse_mpls_playitems", unreadable)
+    title = title_for_playlist(playlist)
+    assert title is not None and title.segments == () and title.streams == ()
+    assert bluray.playlist_stream_language(playlist, {"id": "0x12a0"}) == ""
+    monkeypatch.setattr(bluray, "_parse_mpls_playitems", readable)  # lecture rétablie : l'échec n'est pas mémorisé
+    assert bluray.playlist_stream_language(playlist, {"id": "0x12a0"}) == "eng"
+    _root2, other = _make_bluray_tree(tmp_path / "other", playlist_id=7, streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "fra", 0x90)])
+    resolve = bluray.find_disc_root
+    calls: list[Path] = []
+
+    def lost_once(path):  # erreur d'E/S passagère sur les métadonnées : racine introuvable (Python ≥ 3.14), puis
+        calls.append(Path(path))  # OSError levée par is_file() (Python ≤ 3.13), puis rétablie
+        if len(calls) == 1:
+            return None
+        if len(calls) == 2:
+            raise OSError(5, "Input/output error")
+        return resolve(path)
+
+    monkeypatch.setattr(bluray, "find_disc_root", lost_once)
+    monkeypatch.setattr(bluray, "effective_playlist", lambda path: Path(path))
+    assert bluray.playlist_stream_language(other, {"id": "0x12a0"}) == ""
+    assert bluray.playlist_stream_language(other, {"id": "0x12a0"}) == ""
+    assert bluray.playlist_stream_language(other, {"id": "0x12a0"}) == "fra"
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="droits de fichier sans effet")
+def test_the_inspector_reads_the_backup_playlist_when_the_main_one_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Principale illisible (droits), copie BACKUP valide : libbluray ouvre la copie ; l'inspection aboutit avec ses
+    clips et ses langues."""
+    root, main = _make_bluray_tree(tmp_path, playlist_id=8, items=[("00012", 12.0)], streams=[
+        ("audio", 0x1100, "eng", 0x86), ("subtitle", 0x12A0, "eng", 0x90)])
+    backup = root / "BDMV" / "BACKUP" / "PLAYLIST" / "00008.mpls"
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(_mpls_bytes([("00012", 12.0)], streams=[
+        ("audio", 0x1100, "fra", 0x86), ("subtitle", 0x12A0, "fra", 0x90)]))
+
+    def fake_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        if Path(str(cmd[0])).name == "ffprobe":
+            return subprocess.CompletedProcess(cmd, 0, stderr="", stdout=json.dumps({
+                "format": {"format_name": "mpegts", "duration": "3.0"}, "chapters": [], "streams": [
+                    {"index": 0, "id": "0x1011", "codec_type": "video", "codec_name": "hevc"},
+                    {"index": 1, "id": "0x1100", "codec_type": "audio", "codec_name": "dts"},
+                    {"index": 2, "id": "0x12a0", "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"}]}))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"media": {"track": []}}), stderr="")
+
+    monkeypatch.setattr("core.inspector.run_probe", fake_run)
+    main.chmod(0)
+    try:
+        info = FileInspector(ffprobe_bin="ffprobe", mediainfo_bin="mediainfo").inspect(main)
+    finally:
+        main.chmod(0o644)
+    assert info.bluray_segments == ["00012.m2ts"]
+    assert info.audio_tracks[0].language == "fr-FR" and info.subtitle_tracks[0].language == "fr-FR"
 
 def test_bluray_discovery_sorts_by_duration_size_and_filters_titles(tmp_path: Path) -> None:
     root, _playlist = _make_bluray_tree(

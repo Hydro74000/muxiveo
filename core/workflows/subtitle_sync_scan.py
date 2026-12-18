@@ -354,6 +354,7 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
     référence lue dans la sonde (``""`` si elle ne la désigne pas). ``cache`` : sondes partagées avec la mesure (une
     par fichier et sélecteur)."""
     from core.lang_tags import language_key
+    from core.subtitles.cues import stream_language
 
     def streams(path: Path) -> list[dict]:
         return _probed_streams(ffprobe, path, cancel_event, cache)  # sonde impossible : refus
@@ -361,10 +362,10 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
     def designated(path: Path, selector: str) -> dict | None:
         return designated_stream(ffprobe, path, selector, cancel_event=cancel_event, cache=cache)
 
-    def language(item: dict | None) -> str:
-        # Langue de base (``en-US`` = ``eng``), comme les jobs et Hybrid (:func:`reference_subtitle`).
-        tags = item.get("tags") if item is not None else None
-        return (language_key(str(tags.get("language") or "")) or "und") if isinstance(tags, dict) else "und"
+    def language(path: Path, item: dict | None) -> str:
+        # Langue de base (``en-US`` = ``eng``), comme les jobs et Hybrid (:func:`reference_subtitle`) ; playlist :
+        # celle de la table STN, comme les lecteurs.
+        return (language_key(stream_language(Path(path), item)) or "und") if item is not None else "und"
 
     same_file = same_media_file(reference, target)
     ref_item = designated(reference, stream_ref) if stream_ref is not None else None
@@ -386,13 +387,14 @@ def default_sync_streams(ffprobe: str, reference: Path, target: Path, stream_ref
     if stream_ref is not None:
         kind = str(ref_item.get("codec_type") or "") if ref_item is not None else ""
         return stream_ref, stream_target, kind if kind in ("audio", "subtitle") else ""
-    target_language = language(target_item)
+    target_language = language(target, target_item)
     excluded = str(target_item.get("index")) if same_file and target_item is not None else None
     items = streams(reference)
     target_kind = _subtitle_kind(target_item) if target_item is not None else "text"
     subtitles = [item for item in _eligible_in_order(items, kind=target_kind or "text")
                  if str(item.get("index")) != excluded]
-    found = (next((item for item in subtitles if target_language != "und" and language(item) == target_language), None)
+    found = (next((item for item in subtitles
+                   if target_language != "und" and language(reference, item) == target_language), None)
              or next(iter(subtitles), None))
     if found is not None:
         return f"0:{found['index']}", stream_target, "subtitle"

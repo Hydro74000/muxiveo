@@ -295,12 +295,12 @@ def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, ca
           budget: DecodeBudget | None, on_kept: Callable[[int], None] | None,
           work_dir: Path | None, on_temporary: Callable[[int], None] | None = None,
           on_settle: Callable[[int], None] | None = None) -> BitmapTrack:
+    from core.subtitles.cues import stream_language
     from core.workflows.common.audio_timestamps import ffmpeg_input_origin, standalone_subtitle_shift
 
     index = int(entry["index"])
     codec = str(entry.get("codec_name") or "").lower()
-    tags = entry.get("tags")
-    language = str(tags.get("language") or "und") if isinstance(tags, dict) else "und"
+    language = stream_language(path, entry)
 
     watch = _CancelWatch(cancel_event)
     try:

@@ -569,11 +569,21 @@ def probe_subtitle_payload(path: Path, ffprobe: str, cancel_event: threading.Eve
     except ValueError as exc:
         raise _NativeUnavailable(str(exc)) from exc
     command = [ffprobe, "-v", "error", "-show_entries",
-               "format=start_time,format_name:stream=index,codec_type,codec_name,start_time,avg_frame_rate,"
+               "format=start_time,format_name:stream=index,id,codec_type,codec_name,start_time,avg_frame_rate,"
                "r_frame_rate:stream_tags=language"
                ":stream_disposition=attached_pic",
                "-of", "json", *source]
     return _probe_json(command, cancel_event)
+
+
+def stream_language(path: Path, entry: dict) -> str:
+    """Langue d'un flux de la sonde : sa balise, sinon (playlist Blu-ray : FFprobe n'en donne aucune) celle de la
+    table STN du MPLS, sinon « und »."""
+    from core.bluray import playlist_stream_language
+
+    tags = entry.get("tags")
+    return (str(tags.get("language") or "") if isinstance(tags, dict) else "") or playlist_stream_language(
+        path, entry) or "und"
 
 
 def _cached_probe(path: Path, ffprobe: str, cancel_event: threading.Event | None, cache: PreparationCache | None,
@@ -930,8 +940,7 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
         if index is not None else {}
     if str(entry.get("codec_name") or codec or "").lower() in IMAGE_CODECS:
         raise ImageTrackError(str(entry.get("codec_name") or codec or "").lower())
-    tags = entry.get("tags")
-    language = str(tags.get("language") or "und") if isinstance(tags, dict) else "und"
+    language = stream_language(path, entry)
     result: SubtitleCueTrack | None = None
     certain = index is not None
     warnings: list[str] = []

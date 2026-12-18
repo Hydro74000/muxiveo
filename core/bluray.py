@@ -7,8 +7,10 @@ to the libbluray protocol form: ``-playlist N -i bluray:/disc/root``.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -115,6 +117,12 @@ def _decode_ascii(value: bytes) -> str:
     return value.decode("ascii", errors="ignore")
 
 
+def _stn_language(value: bytes) -> str:
+    """Code ISO 639-2 d'une entrée STN ; octets nuls ou autre chose que trois lettres : aucune langue."""
+    language = _decode_ascii(value)
+    return language if len(language) == 3 and language.isalpha() else ""
+
+
 def _parse_stream_pid(entry: bytes) -> int | None:
     if len(entry) < 4 or entry[1] != 0x01:
         return None
@@ -162,9 +170,9 @@ def _parse_mpls_stn_table(item: bytes) -> tuple[BluRayStreamInfo, ...]:
             coding_type = int(attr[1])
             language = ""
             if kind in {"audio", "secondary_audio"} and len(attr) >= 6:
-                language = _decode_ascii(attr[3:6])
+                language = _stn_language(attr[3:6])
             elif kind in {"subtitle", "interactive_graphics", "pip_subtitle"} and len(attr) >= 5:
-                language = _decode_ascii(attr[2:5])
+                language = _stn_language(attr[2:5])
             streams.append(
                 BluRayStreamInfo(
                     kind=kind,
@@ -227,7 +235,10 @@ def title_for_playlist(path: Path | str) -> BluRayTitle | None:
     disc_root = find_disc_root(playlist_path)
     if playlist_id is None or disc_root is None or not playlist_path.is_file():
         return None
-    segments, streams = _parse_mpls_playitems(playlist_path, disc_root)
+    try:
+        segments, streams = _parse_mpls_playitems(playlist_path, disc_root)
+    except OSError:  # illisible (droits, erreur d'E/S) : comme une MPLS invalide, libbluray passe à la copie
+        segments, streams = (), ()
     return BluRayTitle(
         playlist_id=playlist_id,
         playlist_path=playlist_path,
@@ -236,6 +247,44 @@ def title_for_playlist(path: Path | str) -> BluRayTitle | None:
         segments=segments,
         streams=streams,
     )
+
+
+def playlist_stream_language(path: Path | str, stream: Mapping[str, object]) -> str:
+    """Langue d'un flux FFprobe d'une playlist d'après la table STN de la MPLS que libbluray ouvre
+    (:func:`effective_playlist`, par PID : FFprobe n'en donne aucune) ; ``""`` hors playlist ou flux absent."""
+    if not is_bluray_playlist(path):
+        return ""
+    try:
+        pid = int(str(stream.get("id")), 0)
+        opened = effective_playlist(path)
+        state = opened.stat()
+    except (TypeError, ValueError, OSError):
+        return ""
+    identity = (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns)
+    try:  # racine ou lecture en échec : rien de mémorisé, relue au prochain appel
+        disc_root = find_disc_root(opened)
+        if disc_root is None:
+            return ""
+        return dict(_stn_languages(str(opened), str(disc_root), identity)).get(pid, "")
+    except OSError:
+        return ""
+
+
+def opened_title(path: Path | str) -> BluRayTitle | None:
+    """Titre de la MPLS que libbluray ouvre (:func:`effective_playlist`) ; aucune valide : la MPLS demandée."""
+    try:
+        path = effective_playlist(path)
+    except ValueError:
+        pass
+    return title_for_playlist(path)
+
+
+@functools.lru_cache(maxsize=32)
+def _stn_languages(path: str, disc_root: str, _identity: tuple[int, ...]) -> tuple[tuple[int, str], ...]:
+    """PID → langue de la table STN d'une MPLS, lue une fois par identité du fichier (inode, taille, dates) ;
+    ``OSError`` propagée (jamais mémorisée)."""
+    _segments, streams = _parse_mpls_playitems(Path(path), Path(disc_root))
+    return tuple((stream.pid, stream.language) for stream in streams)
 
 
 def discover_titles(path: Path | str, *, min_duration_s: float = 0.0) -> list[BluRayTitle]:

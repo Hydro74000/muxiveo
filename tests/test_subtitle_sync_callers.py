@@ -218,6 +218,37 @@ def test_omitted_selectors_choose_eligible_subtitles_of_the_target_language(prob
     assert default_sync_streams("ffprobe", ref, tgt, "0:1", None) == ("0:1", "0:2", "audio")  # nature sondée
 
 
+def test_omitted_reference_follows_the_target_language_read_in_a_playlist_stn_table(probed, tmp_path):
+    """Playlist Blu-ray (FFprobe : aucune balise de langue, PID seul) : langues de sa table STN, en référence comme en
+    cible ; le premier PGS (anglais) n'est pas choisi pour une cible française."""
+    from tests.test_bluray import _make_bluray_tree, _mpls_bytes
+
+    _root, playlist = _make_bluray_tree(tmp_path, playlist_id=4, streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "eng", 0x90), ("subtitle", 0x12A1, "fra", 0x90)])
+    probed[playlist.name] = {"format": {"start_time": "0"}, "streams": [
+        {"index": 0, "id": "0x1011", "codec_type": "video", "codec_name": "hevc"},
+        {"index": 1, "id": "0x12a0", "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"},
+        {"index": 2, "id": "0x12a1", "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"}]}
+    probed["tgt.mkv"] = _streams((0, "subtitle", "hdmv_pgs_subtitle", "eng"), (1, "subtitle", "hdmv_pgs_subtitle", "fre"))
+    assert default_sync_streams("ffprobe", playlist, tmp_path / "tgt.mkv", None, "0:1") == ("0:2", "0:1", "subtitle")
+    assert default_sync_streams("ffprobe", tmp_path / "tgt.mkv", playlist, None, "0:2") == ("0:1", "0:2", "subtitle")
+    # Requête par la copie BACKUP aux langues inversées : la principale, que libbluray ouvre, fait foi.
+    backup = playlist.parents[1] / "BACKUP" / "PLAYLIST" / playlist.name
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(_mpls_bytes([("00001", 10.0), ("00002", 5.5)], streams=[
+        ("video", 0x1011, "", 0x24), ("subtitle", 0x12A0, "fra", 0x90), ("subtitle", 0x12A1, "eng", 0x90)]))
+    assert default_sync_streams("ffprobe", backup, tmp_path / "tgt.mkv", None, "0:1") == ("0:2", "0:1", "subtitle")
+
+
+def test_the_subtitle_probe_reports_the_pid_read_by_the_stn_language(monkeypatch, tmp_path):
+    """Sonde des lecteurs : PID (``id``) de chaque flux demandé, d'où la langue STN d'une playlist."""
+    seen: list[list[str]] = []
+    monkeypatch.setattr(cues_mod, "_probe_json", lambda command, _cancel: seen.append(command) or {"streams": []})
+    cues_mod.probe_subtitle_payload(tmp_path / "film.mkv", "ffprobe", None)
+    entries = seen[0][seen[0].index("-show_entries") + 1]
+    assert "stream=index,id," in entries
+
+
 def test_language_specifier_target_resolved_by_the_probe(probed, monkeypatch, tmp_path):
     probed["ref.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "eng"))
     probed["tgt.mkv"] = _streams((0, "subtitle", "subrip", "fre"), (1, "subtitle", "subrip", "eng"))

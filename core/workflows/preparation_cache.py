@@ -55,8 +55,8 @@ def file_identity(path: Path) -> FileIdentity | None:
     ou réécrit à taille égale avec une date de modification préservée.
     """
     try:
-        # Playlist : état de la MPLS que libbluray ouvre réellement (principale valide, sinon sa copie BACKUP) pour
-        # les sondes, et de la MPLS demandée, que l'inspection lit (durée, clips).
+        # Playlist : état de la MPLS que libbluray ouvre réellement (principale valide, sinon sa copie BACKUP), lue
+        # par les sondes et l'inspection, et de la MPLS demandée (lue par l'inspection si aucune n'est valide).
         opened = _opened_playlist(path)
         stats = [opened.stat()] + ([Path(path).stat()] if opened != Path(path) else [])
         return (identity_key(path), *(value for stat in stats for value in (
