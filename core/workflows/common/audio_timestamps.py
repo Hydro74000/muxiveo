@@ -69,6 +69,34 @@ def copied_audio_cut_args(cmd: Sequence[str], input_index: int, output_audio_ind
     return [f"-copypriorss:a:{output_audio_index}", "0"] if "-ss" in cmd[start:position] else []
 
 
+#: Sous-titre texte avancé sous zéro (route FFmpeg), règle de l'assembleur natif : réplique finie avant zéro écartée,
+#: réplique à cheval placée à zéro et raccourcie.
+TEXT_SUBTITLE_BEFORE_ZERO_BSF = (
+    "noise=drop=lt(pts\\,0)*lte(pts+duration\\,0),"
+    "setts=pts=max(PTS\\,0):dts=max(DTS\\,0):duration=if(lt(PTS\\,0)\\,DURATION+PTS\\,DURATION)"
+)
+
+
+def track_offset_input_args(offset_ms: int, *, text_subtitle: bool = False) -> list[str]:
+    """Entrée rouverte pour une piste décalée : retard par ``-itsoffset``, avance par recherche (``-ss``) ; sous-titre
+    texte avancé : ``-itsoffset`` négatif, sans recherche (elle perd la réplique en cours selon le découpage de la
+    source en Clusters), répliques rendues par :func:`text_subtitle_before_zero_args`."""
+    seconds = f"{abs(int(offset_ms)) / 1000.0:.3f}"
+    if offset_ms > 0:
+        return ["-itsoffset", seconds]
+    return ["-itsoffset", f"-{seconds}"] if text_subtitle else ["-ss", seconds]
+
+
+def text_subtitle_before_zero_args(cmd: Sequence[str], input_index: int, output_subtitle_index: int) -> list[str]:
+    """Sous-titre texte lu par une entrée avancée (``-itsoffset`` négatif) : filtres de
+    :data:`TEXT_SUBTITLE_BEFORE_ZERO_BSF` sur sa piste de sortie."""
+    start, position = _input_options_range(cmd, input_index)
+    options = list(cmd[start:position])
+    if "-itsoffset" in options and float(options[options.index("-itsoffset") + 1]) < 0:
+        return [f"-bsf:s:{output_subtitle_index}", TEXT_SUBTITLE_BEFORE_ZERO_BSF]
+    return []
+
+
 def adjust_input_timestamp(cmd: list[str], input_index: int, offset_s: float) -> None:
     """Compose la correction avec l'offset éventuel de cette entrée, dans un argv existant."""
     if not offset_s:

@@ -62,8 +62,10 @@ from core.workflows.common.metadata import (
     resolve_global_tags as _common_resolve_global_tags,
 )
 from core.workflows.common.sync_rewrite import (
+    REWRITE_SUBTITLE_CODECS,
     SYNC_REWRITE_MODE_OFFSET,
     SyncRewriteService,
+    normalized_rewrite_codec,
     normalized_sync_rewrite_mode,
     sync_rewrite_output_token,
 )
@@ -1408,6 +1410,14 @@ class EncodeWorkflow(QObject):
         *,
         start_input_index: int,
     ) -> tuple[int, dict[tuple[Path, int, str], tuple[int, int]]]:
+        # Sous-titre texte avancé : jamais de recherche (codec du flux réellement lu, artefact compris).
+        specs = [
+            replace(spec, text_subtitle=normalized_rewrite_codec(
+                self._subtitle_codec_of(Path(spec.input_path), int(spec.input_stream_index))
+                or self._subtitle_codec_of(Path(spec.map_key[0]), int(spec.map_key[1]))
+            ) in REWRITE_SUBTITLE_CODECS) if spec.map_key[2] == "subtitle" and spec.offset_ms < 0 else spec
+            for spec in specs
+        ]
         return _append_offset_aux_inputs_runtime(
             cmd,
             specs,

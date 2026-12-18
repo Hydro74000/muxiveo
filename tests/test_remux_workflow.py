@@ -243,6 +243,25 @@ class TestRemuxWorkflowBuildCommand:
         assert cmd[cmd.index("-ss") + 1] == "0.080"
         map_values = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
         assert "1:2" in map_values
+        assert not any(token.startswith("-bsf:s") for token in cmd)
+
+    def test_build_command_text_subtitle_moved_earlier_is_never_sought(self, tmp_path):
+        """Sous-titre texte avancé : ``-itsoffset`` négatif sans recherche, filtres de l'assembleur natif."""
+        from core.workflows.common.audio_timestamps import TEXT_SUBTITLE_BEFORE_ZERO_BSF
+
+        src = tmp_path / "in.mkv"
+        src.touch()
+        cfg = RemuxConfig(
+            sources=[SourceInput(path=src, file_index=0, tracks=[
+                _track(0, "video"), _track(2, "subtitle", codec="SRT", time_shift_ms=-80)])],
+            output=tmp_path / "out.mkv", track_order=[(0, 0), (0, 2)], keep_chapters=False,
+        )
+        cmd = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe").build_command(cfg)
+        assert "-ss" not in cmd
+        position = cmd.index("-itsoffset")
+        assert cmd[position + 1:position + 4] == ["-0.080", "-i", str(src)]
+        assert "1:2" in [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "-map"]
+        assert cmd[cmd.index("-bsf:s:0") + 1] == TEXT_SUBTITLE_BEFORE_ZERO_BSF
 
     def test_copied_audio_moved_earlier_starts_at_the_requested_instant(self, tmp_path):
         """Paquets d'avant l'instant cherché écartés pour la seule piste audio avancée (sinon FFmpeg les copie)."""

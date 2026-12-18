@@ -4678,6 +4678,35 @@ class TestEncodeRuntimeMultiSourceSync:
         assert f"{audio_input}:2" in map_values
         assert f"{subtitle_input}:3" in map_values
 
+    def test_text_subtitle_moved_earlier_is_never_sought(self, tmp_path):
+        """Sous-titre texte avancé : ``-itsoffset`` négatif sans recherche (la réplique en cours survit quel que soit le
+        découpage de la source), répliques avant zéro rendues par les filtres de l'assembleur natif."""
+        from core.workflows.common.audio_timestamps import TEXT_SUBTITLE_BEFORE_ZERO_BSF
+
+        src = tmp_path / "src.mkv"
+        src.touch()
+        video_a = _make_video_settings(codec="copy", source_path=src, stream_index=0)
+        video_b = _make_video_settings(codec="copy", source_path=src, stream_index=1)
+        cfg = _make_config(
+            src, tmp_path / "out.mkv", video=video_a, video_tracks=[video_a, video_b],
+            audio_tracks=[AudioTrackSettings(stream_index=2, codec="copy", source_path=src)],
+            subtitle_tracks=[(src, 3)], copy_subtitles=False,
+            track_time_offsets=[TrackTimeOffset(track_type="subtitle", source_path=src, stream_index=3, offset_ms=-80)],
+        )
+        wf = _make_workflow()
+        captured: list[list[str]] = []
+        with patch.object(wf._runner, "_run_cmd", side_effect=lambda cmd, **_k: captured.append(list(cmd)) or "ok"), \
+                patch.object(wf, "_strict_interleave", return_value=False), \
+                patch.object(wf, "_subtitle_codec_of", return_value="subrip"):
+            wf._run_multi_video_pipeline(cfg, cleanup_paths=[], prep_signals=TaskSignals())
+        final_cmd = captured[-1]
+        inputs = [i for i, token in enumerate(final_cmd) if token == "-i"]
+        subtitle_input = next(n for n, i in enumerate(inputs) if final_cmd[i - 2:i] == ["-itsoffset", "-0.080"])
+        assert "-ss" not in final_cmd
+        map_values = [final_cmd[i + 1] for i, tok in enumerate(final_cmd[:-1]) if tok == "-map"]
+        assert f"{subtitle_input}:3" in map_values
+        assert final_cmd[final_cmd.index("-bsf:s:0") + 1] == TEXT_SUBTITLE_BEFORE_ZERO_BSF
+
     def test_run_multi_video_pipeline_keeps_video_offsets_stream_specific(self, tmp_path):
         src = tmp_path / "src.mkv"
         out = tmp_path / "out.mkv"

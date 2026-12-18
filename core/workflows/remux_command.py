@@ -9,6 +9,7 @@ from core.workflows.common.audio_timestamps import (
     adjust_input_timestamp,
     copied_audio_cut_args,
     input_timestamp_offset_args,
+    text_subtitle_before_zero_args,
 )
 from typing import Callable
 
@@ -162,6 +163,8 @@ def build_remux_command(
             cmd.extend(codec_args)
         elif (map_key := offset_map_key(mapped_track)) in offset_remap and mapped_track.track.track_type == "audio":
             cmd.extend(copied_audio_cut_args(cmd, offset_remap[map_key][0], mapped_track.out_type_index))
+        elif map_key in offset_remap and mapped_track.track.track_type == "subtitle":
+            cmd.extend(text_subtitle_before_zero_args(cmd, offset_remap[map_key][0], mapped_track.out_type_index))
 
     if needs_strict_interleave:
         append_strict_interleave_mux_flags(cmd)

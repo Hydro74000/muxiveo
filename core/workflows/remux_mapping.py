@@ -14,6 +14,8 @@ from core.workflows.common.metadata import (
     normalize_track_language_from_track,
     resolve_global_tags,
 )
+from core.workflows.common.audio_timestamps import track_offset_input_args
+from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
 from core.workflows.common.timeline_sync import needs_strict_interleave as common_needs_strict_interleave
 from core.workflows.remux_models import RemuxConfig, RemuxError, TrackEntry
 from core.workflows.sync_calibration import resolve_track_sync
@@ -35,6 +37,7 @@ class OffsetInputSpec:
     input_path: Path | str
     input_stream_index: int
     offset_ms: int
+    text_subtitle: bool = False
 
 
 @dataclass(frozen=True)
@@ -161,11 +164,14 @@ def offset_input_specs_from_mapped_tracks(mapped_tracks: list[MappedTrack]) -> l
                 "Décalage vidéo négatif interdit : "
                 f"file_index={mapped_track.source_file_index}, stream={mapped_track.stream_index}, offset={offset_ms} ms"
             )
+        track = mapped_track.track
         specs.append(OffsetInputSpec(
             map_key=offset_map_key(mapped_track),
             input_path=mapped_track.source_path,
             input_stream_index=int(mapped_track.stream_index),
             offset_ms=offset_ms,
+            text_subtitle=track.track_type == "subtitle"
+            and normalized_rewrite_codec(track.orig_codec or track.codec) in REWRITE_SUBTITLE_CODECS,
         ))
     return specs
 
@@ -190,12 +196,8 @@ def append_offset_inputs(
         )
         input_idx = input_by_key.get(input_key)
         if input_idx is None:
-            if int(spec.offset_ms) > 0:
-                cmd.extend(["-itsoffset", offset_seconds(spec.offset_ms)])
-                append_ffmpeg_input_args(cmd, spec.input_path, cli_path=cli_path)
-            else:
-                cmd.extend(["-ss", offset_seconds(spec.offset_ms)])
-                append_ffmpeg_input_args(cmd, spec.input_path, cli_path=cli_path)
+            cmd.extend(track_offset_input_args(spec.offset_ms, text_subtitle=spec.text_subtitle))
+            append_ffmpeg_input_args(cmd, spec.input_path, cli_path=cli_path)
             input_idx = next_input_index
             input_by_key[input_key] = input_idx
             next_input_index += 1

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from core.bluray import append_ffmpeg_input_args
-from core.workflows.common.audio_timestamps import copied_audio_cut_args
+from core.workflows.common.audio_timestamps import copied_audio_cut_args, text_subtitle_before_zero_args
 from core.workflows.common.attachments import canonical_attachment_output_name, mime_for_path
 from core.workflows.common.metadata import (
     disposition_value as _common_disposition_value,
@@ -72,19 +72,26 @@ class EncodeStreamMappingService:
             else config.subtitle_tracks
         )
         if subtitle_tracks:
+            subtitle_out = 0
             for src_path, stream_idx in subtitle_tracks:
                 key = (Path(src_path), int(stream_idx), "subtitle")
                 remapped = offset_remap.get(key)
-                if remapped is None:
-                    remapped = sync_remap.get((src_path, int(stream_idx), "subtitle"))
+                if remapped is not None:
+                    cmd.extend(["-map", f"{remapped[0]}:{remapped[1]}"])
+                    cmd.extend(text_subtitle_before_zero_args(cmd, remapped[0], subtitle_out))
+                    subtitle_out += 1
+                    continue
+                remapped = sync_remap.get((src_path, int(stream_idx), "subtitle"))
                 if remapped is not None:
                     mapped_subtitle_inp_idx, mapped_stream_idx = remapped
                     cmd.extend(["-map", f"{mapped_subtitle_inp_idx}:{mapped_stream_idx}"])
+                    subtitle_out += 1
                     continue
                 source_subtitle_inp_idx = source_idx.get(Path(src_path))
                 if source_subtitle_inp_idx is None:
                     continue
                 cmd.extend(["-map", f"{source_subtitle_inp_idx}:{stream_idx}"])
+                subtitle_out += 1
             cmd.extend(self._cb.subtitle_codec_args([
                 (track[0], int(track[1])) for track in subtitle_tracks
             ]))

@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Callable
 
 from core.bluray import append_ffmpeg_input_args
+from core.workflows.common.audio_timestamps import track_offset_input_args
 from core.workflows.common.timeline_sync import (
     append_strict_interleave_mux_flags as _common_append_strict_interleave_mux_flags,
 )
-from core.workflows.encode.planning.offsets import offset_seconds as _offset_seconds_plan
 from core.workflows.encode.planning.plan_models import EncodePlan
 from core.workflows.encode.models import EncodeConfig
 from core.workflows.encode.runtime_helpers import EncodeOffsetInputSpec
@@ -46,12 +46,8 @@ def append_offset_aux_inputs(
         )
         input_idx = input_by_key.get(input_key)
         if input_idx is None:
-            if int(spec.offset_ms) > 0:
-                cmd.extend(["-itsoffset", _offset_seconds_plan(spec.offset_ms)])
-                append_ffmpeg_input_args(cmd, spec.input_path)
-            else:
-                cmd.extend(["-ss", _offset_seconds_plan(spec.offset_ms)])
-                append_ffmpeg_input_args(cmd, spec.input_path)
+            cmd.extend(track_offset_input_args(spec.offset_ms, text_subtitle=spec.text_subtitle))
+            append_ffmpeg_input_args(cmd, spec.input_path)
             input_idx = next_input_index
             input_by_key[input_key] = input_idx
             next_input_index += 1

@@ -47,6 +47,7 @@ class EncodeOffsetInputSpec:
     input_path: Path | str
     input_stream_index: int
     offset_ms: int
+    text_subtitle: bool = False
 
 
 @dataclass(frozen=True)
