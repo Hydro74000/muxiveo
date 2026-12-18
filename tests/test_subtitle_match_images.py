@@ -236,6 +236,43 @@ def test_image_tracks_of_two_languages_are_compared_by_layout_without_false_cuts
     assert comparison.method == "layout" and len(comparison.pairs) > 300
 
 
+def test_real_one_second_cut_between_two_languages_is_found() -> None:
+    """Même repérage bruité entre langues, mais une vraie coupure d'une seconde à mi-film : deux segments."""
+    reference, signatures, _texts = _bitmap_track(n=600, seed=5)
+    middle = reference[300].start_ms
+    target, target_signatures = _other_language(
+        reference, signatures, lambda c: (c.start_ms + 1_000, c.end_ms + 1_000) if c.start_ms >= middle
+        else (c.start_ms, c.end_ms))
+    measurement = measure_subtitle_sync(reference, target, signatures={**signatures, **target_signatures},
+                                        reference_language="fre", target_language="eng")
+    shifts = [segment.shift_ms for segment in measurement.calibration.segments]
+    assert len(shifts) == 2 and 700 < shifts[0] - shifts[1] < 1_300
+
+
+@pytest.mark.parametrize(("shared", "expected"), [(10, True), (9, False)])
+def test_same_rendering_needs_ten_percent_of_identical_images(shared, expected) -> None:
+    """100 images de part et d'autre : 10 identiques (10 %) prouvent un même rendu, 9 non."""
+    from types import SimpleNamespace
+
+    from core.subtitles.match import _same_rendering
+
+    reference = [SimpleNamespace(identity=f"r{k}") for k in range(100)]
+    target = [SimpleNamespace(identity=f"r{k}" if k < shared else f"t{k}") for k in range(100)]
+    assert _same_rendering([], reference, target) is expected  # type: ignore[arg-type]
+
+
+def test_excluded_pairs_do_not_change_the_rendering_decision() -> None:
+    """Même rendu, 91 couples sur 100 écartés par l'utilisateur : mesure et comparaison restent en mode image."""
+    reference, signatures, _texts = _bitmap_track(n=100, seed=8)
+    target, target_signatures = _other_master(reference, signatures, lambda c: (c.start_ms + 300, c.end_ms + 300))
+    excluded = [(ref.cue_id, tgt.cue_id) for ref, tgt in zip(reference[:91], target[:91])]
+    both = {**signatures, **target_signatures}
+    measurement = measure_subtitle_sync(reference, target, signatures=both, excluded=excluded)
+    comparison = compare_under_calibration(reference, target, SyncCalibration.linear(-300), signatures=both,
+                                           excluded=excluded)
+    assert measurement.method == comparison.method == "image"
+
+
 def test_comparison_under_a_calibration_pairs_images() -> None:
     reference, signatures, _texts = _bitmap_track(n=120)
     target, target_signatures = _other_master(reference, signatures, lambda c: (c.start_ms - 900, c.end_ms - 900))

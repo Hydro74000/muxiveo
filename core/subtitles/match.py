@@ -63,11 +63,12 @@ _GROUP_GAIN = 0.02
 #: Préfiltre d'un groupe : recouvrement des trigrammes réunis (avant l'alignement de caractères).
 _GROUP_PREFILTER = 0.15
 _GROUP_MAX_SPAN_ERROR_MS = 1_500.0
-#: Saut minimal entre deux segments, porté à quatre fois le bruit du repérage (:func:`_spotting_noise`) s'il est
-#: plus grand ; deux langues repérées séparément varient d'une scène à l'autre de plusieurs centaines de ms sans
-#: coupure (Blu-ray réel : médianes par tranche de 5 min de −84 à +334 ms), d'où un saut minimal d'une demi-seconde.
+#: Saut entre deux segments (:func:`_segments`) : 80 ms, 500 ms entre deux langues connues (repérées séparément, elles
+#: varient sans coupure de plusieurs centaines de ms : Blu-ray réel, médianes par 5 min de −84 à +334 ms), plafond
+#: 800 ms (une coupure d'une seconde reste vue).
 _JUMP_FLOOR_MS = 80.0
 _INDEPENDENT_JUMP_MS = 500.0
+_MAX_JUMP_MS = 800.0
 _MIN_TEXT_SCORE = 0.5
 _MIN_LAYOUT_SCORE = 0.55
 #: Images (lot B9) : couple retenu, ancre (empreintes uniques, marge sur la suivante), doublon dans la piste, image
@@ -616,14 +617,19 @@ def _image_score(ref: _Item, tgt: _Item) -> float:
 
 def _same_rendering(anchors: Sequence[tuple[int, int, float]], reference: Sequence[_Item],
                     target: Sequence[_Item]) -> bool:
-    """Deux pistes image du même rendu (même langue, même police) : assez d'images identiques (ancres d'empreinte, ou
-    clés de pixels communes) : :data:`_MIN_IMAGE_ANCHORS`, ou :data:`_MIN_IMAGE_ANCHOR_SHARE` de la plus courte ;
-    sinon (autre langue, autre édition) aucune empreinte ne peut se ressembler, les images sont comparées par leur
-    mise en page."""
+    """Même rendu (même langue, même police) : ancres d'empreinte ou clés communes ≥ min(20, 10 % de la plus courte)."""
     needed = min(_MIN_IMAGE_ANCHORS, max(1, round(_MIN_IMAGE_ANCHOR_SHARE * min(len(reference), len(target)))))
     shared = len({item.identity for item in reference if item.identity}
                  & {item.identity for item in target if item.identity})
     return max(len(anchors), shared) >= needed
+
+
+def _image_mode(reference: list[_Item], target: list[_Item],
+                cancel: _Cancel) -> tuple[str, list[tuple[int, int, float]]]:
+    """Paire image ↔ image jugée sur les pistes entières, sans exclusion (mesure et comparaison) : ``image`` et ses
+    ancres si :func:`_same_rendering`, sinon ``mixed`` (autre langue : mise en page)."""
+    anchors = _image_anchor_pairs(reference, target, cancel)
+    return ("image", anchors) if _same_rendering(anchors, reference, target) else ("mixed", [])
 
 
 def _image_anchor_pairs(reference: list[_Item], target: list[_Item],
@@ -1154,18 +1160,17 @@ def _pair_offset(reference: list[_Item], target: list[_Item], edge: _Edge) -> fl
 
 
 def _spotting_noise(groups: list[np.ndarray]) -> float:
-    """Écart absolu médian des couples à la médiane de leur segment : bruit du repérage des répliques (deux langues
-    repérées séparément : une centaine de ms, avec ses tendances d'une scène à l'autre ; même texte : quasi nul)."""
+    """Bruit du repérage : écart absolu médian des couples à la médiane de leur segment."""
     deviations = [np.abs(values - np.median(values)) for values in groups if len(values)]
     return float(np.median(np.concatenate(deviations))) if deviations else 0.0
 
 
 def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], detect_cuts: bool,
-              min_jump: float = _JUMP_FLOOR_MS) -> tuple[list[list[_Edge]], list[_Edge]]:
-    """Segments d'écart constant (≥ 5 couples ou 30 s) et couples écartés comme aberrants. Deux segments ne sont
-    distincts que si leurs écarts diffèrent de plus que ``min_jump`` et que le bruit du repérage des couples retenus
-    (:func:`_spotting_noise`) ; sous ce seuil élargi, un aller-retour (segment entre deux voisins d'accord) exige
-    :data:`SEGMENT_MIN_PAIRS` couples."""
+              min_jump: float = _JUMP_FLOOR_MS, verified: bool = True) -> tuple[list[list[_Edge]], list[_Edge]]:
+    """Segments d'écart constant (≥ 5 couples ou 30 s) et couples écartés comme aberrants. Bande d'un segment
+    min(800 ms, max(80 ms, 4 × MAD des 15 derniers couples)) ; saut = min(800 ms, max(``min_jump``,
+    4 × :func:`_spotting_noise`)) : deux segments voisins plus proches sont fusionnés ; contenu non comparé
+    (``verified`` faux) et saut > 80 ms : aller-retour de moins de 5 couples écarté."""
     if not chain:
         return [], []
     if not detect_cuts:
@@ -1183,7 +1188,7 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
         values = np.array([_pair_offset(reference, target, edge) for edge in group[-15:]])
         median = float(np.median(values))
         mad = float(np.median(np.abs(values - median)))
-        return median, max(_JUMP_FLOOR_MS, 4 * mad)
+        return median, min(_MAX_JUMP_MS, max(_JUMP_FLOOR_MS, 4 * mad))
 
     for edge in chain:
         value = _pair_offset(reference, target, edge)
@@ -1221,10 +1226,10 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
     if not valid:
         valid = [max(segments, key=len)] if any(segments) else []
     outliers.extend(edge for group in segments if group not in valid for edge in group)
-    floor = max(min_jump, 4 * _spotting_noise([np.array([_pair_offset(reference, target, edge) for edge in group])
-                                                for group in valid]))
+    noise = _spotting_noise([np.array([_pair_offset(reference, target, edge) for edge in group]) for group in valid])
+    floor = min(_MAX_JUMP_MS, max(min_jump, 4 * noise))
     k = 1
-    while floor > _JUMP_FLOOR_MS and k < len(valid) - 1:
+    while not verified and floor > _JUMP_FLOOR_MS and k < len(valid) - 1:
         if (len(valid[k]) < SEGMENT_MIN_PAIRS
                 and abs(group_median(valid[k - 1]) - group_median(valid[k + 1])) <= floor):
             outliers.extend(valid.pop(k))
@@ -1873,11 +1878,11 @@ def measure_subtitle_sync(
     ref_items = _items(reference, guard, signatures)
     base_targets = _items(target, guard, signatures)
     forbidden = _excluded_positions(ref_items, base_targets, excluded)
-    anchoring = (_image_anchor_pairs if mode == "image" else _text_anchor_pairs if same else None)
-    text_pairs = ([pair for pair in anchoring(ref_items, base_targets, guard) if pair[:2] not in forbidden]
-                  if anchoring is not None else [])
-    if mode == "image" and not _same_rendering(text_pairs, ref_items, base_targets):
-        mode, text_pairs = "mixed", []  # autre langue ou autre édition : images comparées par leur mise en page
+    if mode == "image":
+        mode, unique_pairs = _image_mode(ref_items, base_targets, guard)
+    else:
+        unique_pairs = _text_anchor_pairs(ref_items, base_targets, guard) if same else []
+    text_pairs = [pair for pair in unique_pairs if pair[:2] not in forbidden]
 
     # 1–2. Rapports de cadence comparés sur un score d'alignement commun (pics de l'histogramme des ancres et de la
     # corrélation d'activité, alignement échantillonné), puis marge et priorités de provenance.
@@ -1929,7 +1934,8 @@ def measure_subtitle_sync(
     # 3. Réancrage itératif des zones sans couple retenu, autour des écarts confirmés voisins.
     near = [anchor for anchor in chosen.anchors if abs(anchor.offset - global_offset) <= REANCHOR_BAND_MS]
     min_jump = _INDEPENDENT_JUMP_MS if _other_languages(reference_language, target_language) else _JUMP_FLOOR_MS
-    groups, _outliers = _segments(ref_items, tgt_items, chain, detect_cuts, min_jump)
+    verified = same or mode == "image"  # contenu comparé (texte, OCR, empreintes) : chaque couple est prouvé
+    groups, _outliers = _segments(ref_items, tgt_items, chain, detect_cuts, min_jump, verified)
     zones: dict[int, float] = {}
     # Chaque passe gagne au moins une réplique de référence : nombre de passes borné par la piste.
     for _pass in range(len(ref_items)):
@@ -1942,7 +1948,7 @@ def measure_subtitle_sync(
         zones.update(_zone_offsets(ref_items, tgt_items, runs, kept, global_offset))
         retry = _best_chain(aligner.edges(_local_offsets(ref_items, near, global_offset, zones)), len(tgt_items),
                             guard)
-        new_groups, _outliers = _segments(ref_items, tgt_items, retry, detect_cuts, min_jump)
+        new_groups, _outliers = _segments(ref_items, tgt_items, retry, detect_cuts, min_jump, verified)
         before = {(edge.i0, edge.j0) for edge in kept}
         gained = [edge for group in new_groups for edge in group if (edge.i0, edge.j0) not in before]
         gained_span = (max(ref_items[edge.i1].end for edge in gained) - min(ref_items[edge.i0].start for edge in gained)
@@ -2009,7 +2015,7 @@ def measure_subtitle_sync(
 
     # Mise en page seule (autre langue, rendus différents) : la corrélation ne compare que les mêmes instants, déjà
     # candidats de l'ancrage, et lit chaque variation du repérage comme une coupure ; repli faute de couples seulement.
-    weak = confidence < FALLBACK_MIN_CONFIDENCE and (same or mode == "image")
+    weak = confidence < FALLBACK_MIN_CONFIDENCE and verified
     insufficient = (len(kept) < FALLBACK_MIN_PAIRS or share < FALLBACK_MIN_SHARE or weak
                     or coverage < MIN_COVERAGE)
     if insufficient and fallback is not None:
@@ -2186,9 +2192,13 @@ def compare_under_calibration(
     tgt_placed, tgt_removed = _placed(target, calibration, guard)
     guard.check()
     ref_items, tgt_items = _items(ref_placed, guard, signatures), _items(tgt_placed, guard, signatures)
-    if mode == "image" and not _same_rendering(_image_anchor_pairs(ref_items, tgt_items, guard), ref_items,
-                                               tgt_items):
-        mode = "mixed"  # même règle que la mesure : rendus différents comparés par leur mise en page
+    if mode == "image":  # décision de la mesure : pistes entières, sans exclusion
+
+        def by_time(cue: SubtitleCue) -> tuple[float, float]:
+            return cue.start_ms, cue.end_ms
+
+        mode = _image_mode(_items(sorted(reference, key=by_time), guard, signatures),
+                           _items(sorted(target, key=by_time), guard, signatures), guard)[0]
     method = _method(mode, same, _read_by_ocr(reference, target))
     if not ref_placed or not tgt_placed:
         return SubtitleComparison((), tuple(cue.cue_id for cue in ref_placed if cue.cue_id is not None),

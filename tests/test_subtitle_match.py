@@ -160,6 +160,47 @@ def test_other_language_uses_layout_indices() -> None:
     assert measurement.method == "layout" and measurement.calibration.segments[0].shift_ms == -700.0
 
 
+def test_coherent_excursion_is_kept_when_texts_are_compared() -> None:
+    """Même texte repéré par deux auteurs (±150 ms) : un aller-retour de 3 répliques à +1,5 s sur plus de 30 s (les
+    répliques entre elles absentes de la cible) est prouvé par le texte, il reste un segment."""
+    reference = _track(600, seed=3)
+    rng = random.Random(4)
+    excursion = {300, 306, 312}
+
+    def place(cue):
+        rank = cue.cue_id[1]
+        if 300 < rank < 312 and rank not in excursion:
+            return None
+        shift = 1_500 if rank in excursion else 0
+        jitter = rng.gauss(0.0, 150.0)
+        return cue.start_ms + shift + jitter, cue.end_ms + shift + jitter
+
+    assert reference[312].start_ms - reference[300].start_ms > 30_000
+    measurement = measure_subtitle_sync(reference, _target(reference, place))
+    assert any(abs(segment.shift_ms + 1_500) < 300 for segment in measurement.calibration.segments)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_adaptive_thresholds_are_capped_so_a_one_second_cut_stays_visible(verified) -> None:
+    """95 couples très bruités (±360 ms : bande et saut adaptatifs au-delà d'une seconde sans plafond) puis 15 couples
+    à +1 s : deux segments, sur 20 tirages."""
+    from types import SimpleNamespace
+
+    for seed in range(20):
+        rng = random.Random(seed)
+        reference, target, chain = [], [], []
+        for k in range(110):
+            start = 10_000.0 + 4_000.0 * k
+            offset = 1_000.0 if k >= 95 else rng.gauss(0.0, 360.0)
+            reference.append(SimpleNamespace(start=start, end=start + 1_500.0))
+            target.append(SimpleNamespace(start=start - offset, end=start - offset + 1_500.0))
+            chain.append(match_mod._Edge(k, k, k, k, 0.8, "layout"))
+        groups, _outliers = match_mod._segments(reference, target, chain, True, 500.0,  # type: ignore[arg-type]
+                                                verified)
+        last = sorted(reference[e.i0].start - target[e.j0].start for e in groups[-1])
+        assert len(groups) == 2 and last[len(last) // 2] == 1_000.0, seed
+
+
 def test_repeated_cards_are_not_anchors() -> None:
     reference = _track(300)
     for i in range(0, 300, 25):  # carton répété (« Vingt ans plus tard ») à travers le film
