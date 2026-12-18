@@ -210,15 +210,19 @@ def test_short_excursion_is_dropped_only_without_compared_content(verified) -> N
     assert [round(_median(group)) for group in groups] == ([0, 1_500, 0] if verified else [0])
 
 
-@pytest.mark.parametrize("offsets", [[0.0] * 100 + [8.0 * i for i in range(1, 51)],
-                                     [0.0] * 100 + [160.0, -160.0] * 15 + [0.0] * 50], ids=["derive", "alternance"])
-def test_drift_or_symmetric_noise_of_one_language_gives_no_cut(offsets) -> None:
-    """Dérive de 8 ms par réplique ou bruit alterné ±160 ms autour de 0 (même langue, couples prouvés) : aucune
-    coupure (ni rampe scindée, ni aller-retour fait d'un seul signe du bruit)."""
+@pytest.mark.parametrize("offsets, shifts", [
+    ([0.0] * 100 + [8.0 * i for i in range(1, 51)], [0]),
+    ([0.0] * 100 + [160.0, -160.0] * 15 + [0.0] * 50, [0]),
+    ([-40.0, 40.0, 0.0] * 6 + [-80.0, 80.0, 0.0] * 6 + [100.0, 220.0, 160.0] * 5 + [0.0] * 100, [0, 160, 0]),
+    ([-40.0, 40.0] * 40 + [160.0, 240.0] * 40, [0, 200]),
+], ids=["derive", "alternance autour de 0", "aller-retour bref", "coupure entre deux alternances"])
+def test_drift_noise_and_short_excursions_of_one_language(offsets, shifts) -> None:
+    """Même langue, couples prouvés : une dérive ou un bruit alterné ne font aucune coupure ; un aller-retour de 15
+    répliques dans un bruit régulier et une coupure entre deux bruits alternés sont gardés."""
     reference = _track(len(offsets))
     target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]], c.end_ms - offsets[c.cue_id[1]]))
     measurement = measure_subtitle_sync(reference, target, reference_language="fra", target_language="fra")
-    assert [segment.shift_ms for segment in measurement.calibration.segments] == [0.0]
+    assert [round(segment.shift_ms) for segment in measurement.calibration.segments] == shifts
 
 
 def _direct_segments(offsets: list[float], verified: bool, *, spacing_ms: float = 4_000.0) -> list[list[float]]:

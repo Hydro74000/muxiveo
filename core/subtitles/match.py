@@ -1171,9 +1171,21 @@ def _trend(side: np.ndarray) -> float:
     return float(np.median((side[second] - side[first]) / (second - first))) if len(first) else 0.0
 
 
+def _chain_noise(reference: list[_Item], target: list[_Item], chain: list[_Edge], groups: list[list[_Edge]]) -> float:
+    """Bruit de tous les couples de la chaîne, écartés compris : écart médian à la médiane du segment qui les entoure
+    (le précédent entre deux segments), au-delà de 800 ms ignoré."""
+    order = {id(edge): index for index, edge in enumerate(chain)}
+    starts = [order[id(group[0])] for group in groups]
+    medians = [float(np.median([_pair_offset(reference, target, edge) for edge in group])) for group in groups]
+    deviations = [abs(_pair_offset(reference, target, edge)
+                      - medians[max(0, bisect.bisect_right(starts, index) - 1)]) for index, edge in enumerate(chain)]
+    kept = [value for value in deviations if value <= _MAX_JUMP_MS]
+    return float(np.median(kept)) if kept else 0.0
+
+
 def _split_steps(values: np.ndarray, floor: float) -> list[int]:
     """Ruptures d'un segment absorbées par une bande large : situées entre les 15 couples de part et d'autre, puis
-    retenues si l'écart des médianes (jusqu'à 60 couples de chaque côté) dépasse ``floor``, le bruit et la pente de
+    retenues si l'écart des médianes de 15 ou de 60 couples de chaque côté dépasse ``floor``, le bruit et la pente de
     chaque côté (une dérive n'en donne aucune)."""
     size = len(values)
     if size < 2 * SEGMENT_MIN_PAIRS:
@@ -1185,21 +1197,23 @@ def _split_steps(values: np.ndarray, floor: float) -> list[int]:
     window = range(max(SEGMENT_MIN_PAIRS, cut - 7), min(size - SEGMENT_MIN_PAIRS, cut + 7) + 1)
     lo, hi = window.start - SEGMENT_MIN_PAIRS, window.stop - 1 + SEGMENT_MIN_PAIRS
     cut = min(window, key=lambda at: float(np.abs(values[lo:at] - low).sum() + np.abs(values[at:hi] - high).sum()))
-    left, right = values[max(0, cut - 60):cut], values[cut:cut + 60]
-    step = abs(float(np.median(right)) - float(np.median(left)))
     sigma = 1.4826 * float(np.median(np.abs(values - np.median(values))))
-    error = 1.25 * sigma * math.sqrt(1 / len(left) + 1 / len(right))  # écart type d'une différence de médianes
-    slope = max(abs(_trend(left)) * len(left), abs(_trend(right)) * len(right))
-    if step <= max(floor, 3 * error, 1.5 * slope):
-        return []
-    return [*_split_steps(values[:cut], floor), cut, *(cut + at for at in _split_steps(values[cut:], floor))]
+    for reach in (15, 60):  # court : aller-retour bref ; long : coupure dans un fort bruit
+        left, right = values[max(0, cut - reach):cut], values[cut:cut + reach]
+        step = abs(float(np.median(right)) - float(np.median(left)))
+        error = 1.25 * sigma * math.sqrt(1 / len(left) + 1 / len(right))  # écart type d'une différence de médianes
+        slope = max(abs(_trend(left)) * len(left), abs(_trend(right)) * len(right))
+        if step > max(floor, 3 * error, 1.5 * slope):
+            return [*_split_steps(values[:cut], floor), cut, *(cut + at for at in _split_steps(values[cut:], floor))]
+    return []
 
 
 def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], detect_cuts: bool,
               min_jump: float = _JUMP_FLOOR_MS, verified: bool = True) -> tuple[list[list[_Edge]], list[_Edge]]:
     """Segments d'écart constant (≥ 5 couples ou 30 s) et couples écartés comme aberrants. Bande d'un segment
-    min(800 ms, max(80 ms, 4 × MAD des 15 derniers couples)) ; saut = min(800 ms, max(``min_jump``,
-    4 × :func:`_spotting_noise`)) : ruptures absorbées par la bande retrouvées (:func:`_split_steps`), deux segments
+    min(800 ms, max(80 ms, 4 × MAD des 15 derniers couples)) ; saut = min(800 ms, max(``min_jump``, 4 × bruit))
+    (bruit : :func:`_spotting_noise`, couples prouvés : au moins :func:`_chain_noise`) : ruptures absorbées par la
+    bande retrouvées (:func:`_split_steps`), deux segments
     voisins plus proches fusionnés ; contenu non comparé
     (``verified`` faux) et saut > 80 ms : aller-retour de moins de 5 couples écarté."""
     if not chain:
@@ -1224,7 +1238,7 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
     def spread(median: float, center: float) -> float:
         """Couples en attente cohérents à 80 ms ; prouvés, jusqu'à la moitié de leur distance au segment courant
         (loin : coupure bruitée ; proches : simple bruit). Non prouvés : jamais plus (entre deux langues, des suites de
-        faux couples deviendraient des segments : disque réel, 1 → 16 à 30)."""
+        faux couples deviendraient des segments)."""
         return min(_MAX_JUMP_MS, max(_JUMP_FLOOR_MS, abs(median - center) / 2)) if verified else _JUMP_FLOOR_MS
 
     for edge in chain:
@@ -1265,9 +1279,8 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
         valid = [max(segments, key=len)] if any(segments) else []
     outliers.extend(edge for group in segments if group not in valid for edge in group)
     noise = _spotting_noise([np.array([_pair_offset(reference, target, edge) for edge in group]) for group in valid])
-    if verified and len(chain) > 1:  # bande étroite : couples bruités écartés, bruit des segments sous-estimé
-        steps = np.abs(np.diff([_pair_offset(reference, target, edge) for edge in chain]))
-        noise = max(noise, 0.707 * float(np.median(steps)))  # MAD gaussienne ≈ 0,707 × écart médian successif
+    if verified and valid:  # bande étroite : couples bruités écartés, bruit des seuls segments sous-estimé
+        noise = max(noise, _chain_noise(reference, target, chain, valid))
     floor = min(_MAX_JUMP_MS, max(min_jump, 4 * noise))
     split: list[list[_Edge]] = []
     for group in valid:
