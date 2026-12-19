@@ -1,12 +1,14 @@
 """Origine commune, pré-roll et cycle de vie des sondes audio du runtime."""
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from core.runner import TaskCancelledError
 from core.workflows.common.audio_timestamps import (
-    adjust_input_timestamp, common_timestamp_origin, preroll_input_offset, probe_timestamp_payload,
+    adjust_input_seek, adjust_input_timestamp, common_timestamp_origin, offset_seek_corrections, preroll_input_offset,
+    probe_timestamp_payload,
 )
 from core.workflows.common.sync_rewrite import SyncRewriteService
 from core.workflows.physical_sync import preparation_commands
@@ -40,6 +42,38 @@ def test_input_correction_composes_offsets_without_touching_other_inputs():
     adjust_input_timestamp(cmd, 2, -0.021)
     assert cmd == ["ffmpeg", "-itsoffset", "0.245000000", "-f", "matroska", "-i", "one.mkv",
                    "-i", "two.ts", "-itsoffset", "-0.021000000", "-i", "three.mkv"]
+
+
+@pytest.mark.parametrize("faulty", [False, True])
+def test_seek_of_an_advanced_transport_stream_track_counts_from_its_own_start(monkeypatch, faulty):
+    """TS : recherche complétée de l'écart du flux au format ; FFmpeg 6.0 → 7.1.5 (qui retire max(recherche relative,
+    départ du flux)) : avance rendue par ``-itsoffset``. Flux au départ du format, Matroska : rien à corriger ; flux
+    antérieur au format : lu en négatif (8.0+), origine reculée (6.0 → 7.1.5)."""
+    payloads = {
+        "a.m2ts": {"format": {"start_time": "1.44", "format_name": "mpegts"},
+                   "streams": [{"index": 0, "start_time": "1.44"}, {"index": 3, "start_time": "3.44"},
+                               {"index": 4, "start_time": "-0.06"}]},
+        "b.mkv": {"format": {"start_time": "0", "format_name": "matroska,webm"},
+                  "streams": [{"index": 0, "start_time": "0"}, {"index": 1, "start_time": "2"}]},
+    }
+    probed = []
+    monkeypatch.setattr("core.workflows.common.audio_timestamps.probe_origin_payload",
+                        lambda source, ffprobe, cancel_cb=None: probed.append(source.name) or payloads[source.name])
+    monkeypatch.setattr("core.workflows.common.ffmpeg_runtime.ffmpeg_origin_follows_retained_streams",
+                        lambda _ffmpeg: faulty)
+    corrections = offset_seek_corrections([("a.m2ts", 3, -250), ("a.m2ts", 0, -250), ("a.m2ts", 4, -250),
+                                           ("b.mkv", 1, -250)], ffmpeg="ffmpeg", ffprobe="ffprobe")
+    expected = {(Path("a.m2ts"), 3, -250): (2.0, -0.25 if faulty else 0.0)}
+    if faulty:  # origine reculée au départ du flux : recherche négative, avance rendue par -itsoffset
+        expected[(Path("a.m2ts"), 4, -250)] = (-1.5, -0.25)
+    assert corrections == {key: pytest.approx(value) for key, value in expected.items()}
+    assert probed == ["a.m2ts", "b.mkv"]
+    cmd = ["ffmpeg", "-i", "a.m2ts", "-ss", "0.250", "-i", "a.m2ts", "-itsoffset", "-0.250", "-i", "a.m2ts"]
+    adjust_input_seek(cmd, 1, corrections[(Path("a.m2ts"), 3, -250)])
+    adjust_input_seek(cmd, 2, (2.0, -0.25))
+    assert cmd == ["ffmpeg", "-i", "a.m2ts", "-ss", "2.250000",
+                   *(["-itsoffset", "-0.250000000"] if faulty else []), "-i", "a.m2ts",
+                   "-itsoffset", "-0.250", "-i", "a.m2ts"]
 
 
 @pytest.mark.parametrize("kind", ["source", "artifact"])

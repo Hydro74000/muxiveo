@@ -71,7 +71,13 @@ from core.workdir import (
 )
 from core.workflows.common.ffmpeg_runtime import ffmpeg_progress_args, ffmpeg_version_log_line
 from core.workflows.common.sync_rewrite import SyncRewriteService
-from core.workflows.common.audio_timestamps import MatroskaInputOrigin, file_identity, matroska_input_origin
+from core.workflows.common.audio_timestamps import (
+    MatroskaInputOrigin,
+    discontinuous_copy,
+    file_identity,
+    matroska_input_origin,
+    measured_copy_origin,
+)
 from core.workflows.remux_sync_rewrite import (
     NativeRewrite,
     SyncRewriteSettings,
@@ -99,56 +105,59 @@ def _measured_canonical_origin(
     *,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> float:
-    """Origine retirée par la canonicalisation, mesurée sur un même paquet (s).
+    """Origine retirée par la canonicalisation, mesurée sur un même paquet (s) : :func:`measured_copy_origin`."""
+    origin = measured_copy_origin(original, canonical_source.path, index_map, ffprobe_bin, cancel_cb=cancel_cb)
+    if origin is None:
+        raise RemuxError(f"Origine temporelle de {original.name} illisible après canonicalisation.")
+    return origin
 
-    PTS du premier paquet d'un flux retenu dans la source d'origine moins celui
-    de son premier bloc dans l'artefact canonical : couvre une sélection
-    partielle, le rebasage et ``avoid_negative_ts`` de FFmpeg sans hypothèse.
-    """
-    import json
 
-    from core.bluray import ffprobe_input_args
-    from core.subprocess_utils import run_cancellable_capture
-
-    def _check_cancelled() -> None:
-        if cancel_cb is not None and cancel_cb():
-            raise TaskCancelledError()
-
-    canonical_to_original = {canonical: original_index for original_index, canonical in index_map.items()}
-    reader = MatroskaReader(canonical_source.path)
-    tracks = reader.tracks()
-    # Audio de préférence (paquets tous indépendants), sinon le premier flux retenu.
-    candidates = sorted(
-        canonical_to_original, key=lambda index: (tracks[index].track_type != 2, index),
-    ) if tracks else []
-    for canonical_index in candidates:
-        if not 0 <= canonical_index < len(tracks):
+def placed_like_ffmpeg(
+    config: RemuxConfig,
+    originals: Mapping[int, Path],
+    index_maps: Mapping[int, Mapping[int, int]],
+    *,
+    ffmpeg_bin: str,
+    ffprobe_bin: str,
+    cancel_cb: Callable[[], bool] | None = None,
+) -> RemuxConfig:
+    """Pistes lues dans la copie Matroska d'une source à discontinuités (``originals`` : source d'origine par indice
+    de source, ``index_maps`` : flux d'origine → piste de la copie) placées comme le muxage FFmpeg
+    (:class:`DiscontinuousCopy`, ``TrackEntry.native_shift_ns``) ; une source sans piste décalée est inchangée. Piste
+    non avancée placée sous zéro (sous-titre antérieur au départ du format) : toute la sortie avance d'autant
+    (``RemuxConfig.native_lead_ns``, comme ``avoid_negative_ts``)."""
+    mapped = resolve_mapped_tracks(config)
+    copies = {source.file_index: source.path for source in config.sources}
+    shifts: dict[tuple[int, str, int], int] = {}
+    lead_ns = 0
+    for file_index, original in originals.items():
+        to_original = {position: index for index, position in index_maps.get(file_index, {}).items()}
+        items = [item for item in mapped if item.source_file_index == file_index and item.stream_index in to_original]
+        if not any(item.track.time_shift_ms for item in items):
             continue
-        command = [
-            ffprobe_bin, "-v", "error", "-select_streams", str(canonical_to_original[canonical_index]),
-            "-show_entries", "packet=pts_time", "-read_intervals", "%+#1", "-of", "json",
-            *ffprobe_input_args(original),
-        ]
-        result = run_cancellable_capture(
-            command, cancel_cb=cancel_cb, check_cancelled=_check_cancelled, timeout=30, **subprocess_text_kwargs(),
+        copy = discontinuous_copy(
+            original, copies[file_index], index_maps[file_index],
+            [to_original[item.stream_index] for item in items if not item.track.time_shift_ms],
+            ffmpeg=ffmpeg_bin, ffprobe=ffprobe_bin, cancel_cb=cancel_cb,
         )
-        try:
-            packets = json.loads(result.stdout or "{}").get("packets") or []
-            source_pts = float(packets[0]["pts_time"])
-        except (ValueError, KeyError, IndexError, TypeError):
+        if copy is None:
             continue
-        blocks = reader.blocks(track_numbers={tracks[canonical_index].number}, first_lace_only=True)
-        try:
-            first = next(blocks, None)
-        finally:
-            close = getattr(blocks, "close", None)
-            if callable(close):
-                close()
-        if first is None:
-            continue
-        canonical_ns = first.timestamp_ns if first.timestamp_ns is not None else first.timestamp_ms * 1_000_000
-        return source_pts - canonical_ns / 1e9
-    raise RemuxError(f"Origine temporelle de {original.name} illisible après canonicalisation.")
+        for item in items:
+            stream, offset_ms = to_original[item.stream_index], int(item.track.time_shift_ms or 0)
+            shifts[(file_index, item.track.entry_id, item.track.mkv_tid)] = copy.shift_ns(stream, offset_ms)
+            start_ns = copy.start_ns(stream, offset_ms) if offset_ms >= 0 else None
+            if start_ns is not None:
+                lead_ns = max(lead_ns, -start_ns)
+    if not shifts:
+        return config
+    return replace(config, native_lead_ns=max(config.native_lead_ns, lead_ns), sources=[
+        replace(source, tracks=[
+            replace(track, native_shift_ns=shifts[key]) if (key := (source.file_index, track.entry_id, track.mkv_tid))
+            in shifts else track
+            for track in source.tracks
+        ])
+        for source in config.sources
+    ])
 
 
 class RemuxBackend(Protocol):
@@ -258,7 +267,8 @@ def with_native_lead(config: RemuxConfig, origins: Mapping[Path, MatroskaInputOr
             continue
         delay_ms = int(item.track.time_shift_ms or 0) + source.timeline_shift_ms
         routed.setdefault(path, []).append((int(item.stream_index), delay_ms * 1_000_000))
-    lead_ns = max([0, *(origins[path].lead_ns(tracks) for path, tracks in routed.items())])
+    # Avance déjà demandée par une source à discontinuités (:func:`placed_like_ffmpeg`), chapitres non encore décalés.
+    lead_ns = max([config.native_lead_ns, *(origins[path].lead_ns(tracks) for path, tracks in routed.items())])
     if not lead_ns:
         return config
     chapters = config.chapter_overrides
@@ -298,7 +308,8 @@ def remux_assembly_plan(config: RemuxConfig) -> MatroskaAssemblyPlan:
             ),
             time_shift_ms=int(track.time_shift_ms or 0) + source_by_index[item.source_file_index].timeline_shift_ms,
             # Matroska lu directement : départ de la source retiré (ns, avant quantification) ; avance de la sortie.
-            time_shift_ns=config.native_lead_ns - source_by_index[item.source_file_index].native_origin_ns,
+            time_shift_ns=(config.native_lead_ns - source_by_index[item.source_file_index].native_origin_ns
+                           + track.native_shift_ns),
             remove_closed_captions=bool(track.remove_closed_captions) if track.is_video else False,
             # Piste réécrite : tags et TrackEntry de la piste d'origine suivent la sortie.
             origin=track.rewrite_origin,
@@ -780,6 +791,12 @@ def run_native_remux(
                         mkv_tid = execution_plan.canonical_index_map(file_index).get(mkv_tid, mkv_tid)
                     new_order.append((file_index, mkv_tid, entry_id) if entry_id else (file_index, mkv_tid))
                 run_config = replace(run_config, sources=new_sources, track_order=new_order)
+                # Piste de TS décalée : placée sur l'axe de sa mesure, comme le muxage FFmpeg (entrée à elle).
+                run_config = placed_like_ffmpeg(
+                    run_config, {source.file_index: source.path for source in non_matroska},
+                    {file_index: execution_plan.canonical_index_map(file_index) for file_index in replacements},
+                    ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin, cancel_cb=signals._cancel_event.is_set,
+                )
                 _check_cancel()
 
             if native_rewrites:

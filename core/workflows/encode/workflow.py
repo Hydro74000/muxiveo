@@ -29,7 +29,8 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, Qt, Signal
 from core.bluray import append_ffmpeg_input_args, ffprobe_input_args
 from core.workflows.common.audio_timestamps import (
-    adjust_input_timestamp, preroll_input_offset, probe_timestamp_payload, timestamp_seconds,
+    adjust_input_seek, adjust_input_timestamp, input_seeks, offset_seek_corrections, preroll_input_offset,
+    probe_timestamp_payload, timestamp_seconds,
 )
 from core.runner import CommandError, TaskCancelledError, TaskSignals, ToolRunner
 from core.subprocess_utils import (
@@ -1257,7 +1258,8 @@ class EncodeWorkflow(QObject):
             config,
             video_artifacts=[
                 _NativeVideoArtifactRef(Path(intermediate), 0, int(video_offset_ms or 0), reencoded=True,
-                                        timeline_source=self._video_source_path(config)),
+                                        timeline_source=self._video_source_path(config),
+                                        source_stream_index=self._video_stream_index(config)),
             ],
             validation_override=self._validation_override_for(config),
             resolved_subtitles=self._plan_resolved_subtitles(plan),
@@ -1297,7 +1299,7 @@ class EncodeWorkflow(QObject):
                            - _stream_start_time(self._ffprobe_path(), Path(prepared.path), 0))
                 refs.append(_NativeVideoArtifactRef(
                     Path(prepared.path), 0, int(spec.offset_ms or 0) + round(1000 * shift_s),
-                    timeline_source=Path(spec.source),
+                    timeline_source=Path(spec.source), source_stream_index=int(spec.stream_index),
                 ))
             elif str(spec.video.codec or "").strip().lower() == "copy":
                 refs.append(_NativeVideoArtifactRef(
@@ -1309,7 +1311,8 @@ class EncodeWorkflow(QObject):
                 artifact_start_s = _stream_start_time(self._ffprobe_path(), Path(prepared.path), 0)
                 offset_ms = round(1000 * (prepared.start_offset_s - artifact_start_s))
                 refs.append(_NativeVideoArtifactRef(Path(prepared.path), 0, offset_ms, reencoded=True,
-                                                    timeline_source=Path(spec.source)))
+                                                    timeline_source=Path(spec.source),
+                                                    source_stream_index=int(spec.stream_index)))
         _assemble_encode_output_native(
             config,
             video_artifacts=refs,
@@ -1772,10 +1775,19 @@ class EncodeWorkflow(QObject):
         )
         # Une piste en mode offset rouvre sa source ; elle doit recevoir la
         # même compensation de pré-roll que l'entrée originale, une seule fois.
+        # Avance par recherche : complément d'un format à discontinuités (sonde au lancement seulement).
+        sought = [(spec.input_path, spec.input_stream_index, spec.offset_ms) for spec in offset_specs
+                  if input_seeks(cmd, offset_remap[spec.map_key][0])]
+        seek_corrections = offset_seek_corrections(
+            sought, ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(),
+            cancel_cb=signals._cancel_event.is_set if signals is not None else None,
+        ) if allow_sync_rewrite and sought else {}
         adjusted_inputs: set[int] = set()
         for spec in offset_specs:
             index = offset_remap[spec.map_key][0]
             if index not in adjusted_inputs:
+                adjust_input_seek(cmd, index, seek_corrections.get(
+                    (Path(spec.input_path), int(spec.input_stream_index), int(spec.offset_ms))))
                 adjust_input_timestamp(cmd, index, timestamp_offsets.get(Path(spec.input_path), 0.0))
                 adjusted_inputs.add(index)
         _ = _next_input_index
@@ -5077,7 +5089,8 @@ class EncodeWorkflow(QObject):
             commands = self._build_video_only_mkv_commands(
                 config, video, source, intermediate, offset_ms=video_offset_ms,
             )
-            video_artifacts = [_NativeVideoArtifactRef(intermediate, reencoded=True, timeline_source=source)]
+            video_artifacts = [_NativeVideoArtifactRef(intermediate, reencoded=True, timeline_source=source,
+                                                       source_stream_index=self._video_stream_index(config))]
 
         def _task() -> None:
             try:

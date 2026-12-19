@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import dataclass, field, is_dataclass, replace
 from pathlib import Path
 from collections.abc import Iterable
-from typing import Callable, Mapping
+from typing import Callable, Literal, Mapping
 
 from core.bluray import append_ffmpeg_input_args, ffprobe_input_args
 from core.runner import TaskCancelledError, TaskSignals
@@ -23,7 +23,16 @@ from core.subprocess_utils import subprocess_text_kwargs
 from core.subtitle_codec import plan_subtitle_codec
 from core.workdir import remove_path
 from core.workflows.common.ffmpeg_runtime import ffmpeg_progress_args
-from core.workflows.common.audio_timestamps import MatroskaInputOrigin, file_identity, matroska_input_origin
+from core.workflows.common.audio_timestamps import (
+    DiscontinuousCopy,
+    MatroskaInputOrigin,
+    discontinuous_copy,
+    file_identity,
+    is_discontinuous_format,
+    matroska_input_origin,
+    probe_origin_payload,
+    produced_stream,
+)
 from core.workflows.common.metadata import matroska_video_tag_args
 from core.workflows.common.sync_rewrite import (
     EmptySubtitleRewrite,
@@ -63,7 +72,7 @@ from core.workflows.encode.planning.offsets import (
 )
 from core.workflows.encode.planning.sources import resolve_source_layout
 from core.workflows.encode.planning.plan_models import PlannedTrackMetadata
-from core.workflows.encode.planning.track_metadata import resolve_track_metadata
+from core.workflows.encode.planning.track_metadata import looks_like_matroska, resolve_track_metadata
 from core.workflows.remux_plan import MATROSKA_EXTENSIONS
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 from core.matroska.validation import interleave_warning_lines, mux_track_labels
@@ -94,6 +103,8 @@ class NativeVideoArtifactRef:
     #: artefact P7), vidéo réencodée déjà recalée sur son départ par FFmpeg (départ rendu pour un artefact P7, qui
     #: garde la chronologie de sa playlist). ``None`` : ``path`` pour une copie, aucune pour une vidéo réencodée.
     timeline_source: Path | None = None
+    #: Flux de la vidéo (réencodée ou copie patchée) dans ``timeline_source`` : placement comme la commande FFmpeg directe.
+    source_stream_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -207,6 +218,81 @@ def _offset_ms(config: EncodeConfig, track_type: str, source: Path, stream_index
         ):
             return int(offset.offset_ms or 0)
     return 0
+
+
+#: Dépôt d'une piste produite à part par sa route, rapporté à l'axe de son flux lu seul : son réencodé sur cet axe
+#: (``own``), vidéo réencodée au départ du flux moins celui du format (``format``), copie patchée à son PTS brut (``raw``).
+ProducedDeposit = Literal["own", "format", "raw"]
+
+
+def discontinuous_copy_shifts(
+    preparation: NativeEncodePreparation, tracks: Iterable[tuple[Path, int, int]], *, ffmpeg_bin: str,
+    ffprobe_bin: str, subtitles: Iterable[tuple[Path, int, int]] = (),
+    produced: Iterable[tuple[Path, int, int, ProducedDeposit]] = (), video_sources: Iterable[Path] = (),
+    cancel_cb: Callable[[], bool] | None = None,
+) -> tuple[dict[tuple[Path, int, str], int], int]:
+    """Pistes d'une source à discontinuités (TS) lues dans sa copie Matroska (``tracks`` : vidéo et son, source, flux,
+    décalage ; ``subtitles``) ou produites à part (``produced`` : son ou vidéo, avec leur dépôt :data:`ProducedDeposit`)
+    placées comme la commande FFmpeg directe les lit (:class:`~core.workflows.common.audio_timestamps.DiscontinuousCopy`) :
+    décalage (ns) par (source, flux, ``copy`` ou dépôt), et avance (ns) de toute la sortie quand une piste non avancée
+    passerait sous zéro (sous-titre antérieur au départ du format, que FFmpeg garde par ``avoid_negative_ts``). Piste
+    décalée : entrée à elle (axe de sa mesure). Sinon entrée de sa source, dont FFmpeg isole les sous-titres hors de la
+    source de la vidéo (``video_sources``, ``plan_isolated_subtitle_inputs``) : origine des seuls flux non décalés de
+    cette entrée, vidéo réencodée comprise ; source sans écart possible : inchangée."""
+    copies: dict[Path, tuple[Path, dict[int, int]]] = {}
+    for (source, index), (artifact, position) in preparation.track_artifacts.items():
+        if Path(artifact) != Path(source):
+            copies.setdefault(Path(artifact), (Path(source), {}))[1][int(index)] = int(position)
+    with_video = {Path(source) for source in video_sources}
+    # Par source : (flux, copie lue ou dépôt de la piste produite, entrée isolée des sous-titres) → décalage demandé.
+    read: dict[Path, dict[tuple[int, Path | str, bool], int]] = {}
+    for entries, subtitle in ((tracks, False), (subtitles, True)):
+        for source, index, offset_ms in entries:
+            copied = Path(preparation.track_artifacts.get((Path(source), int(index)), (Path(source), 0))[0])
+            if copied in copies:
+                isolated = subtitle and Path(source) not in with_video
+                read.setdefault(Path(source), {})[(int(index), copied, isolated)] = int(offset_ms)
+    for source, index, offset_ms, deposit in produced:
+        read.setdefault(Path(source), {})[(int(index), deposit, False)] = int(offset_ms)
+    shifts: dict[tuple[Path, int, str], int] = {}
+    lead_ns = 0
+    for source, offsets in read.items():
+        groups: dict[bool, list[int]] = {}
+        for (index, _origin, isolated), value in offsets.items():
+            if not value:
+                groups.setdefault(isolated, []).append(index)
+        if not (len(groups) > 1 or any(value or isinstance(origin, str)
+                                       for (_index, origin, _isolated), value in offsets.items())):
+            continue
+        if looks_like_matroska(source):
+            continue  # piste produite d'une source Matroska : aucune sonde
+        payload = probe_origin_payload(source, ffprobe_bin, cancel_cb=cancel_cb)
+        if not is_discontinuous_format(payload):
+            continue
+        read_copies: dict[Path, DiscontinuousCopy | None] = {}
+        for (index, origin, isolated), value in offsets.items():
+            unshifted = sorted(groups.get(isolated, ()))
+            deposit_ns = 0
+            if isinstance(origin, str):
+                produced_copy = produced_stream(payload, index, unshifted, ffmpeg=ffmpeg_bin)
+                deposit_ns = {"format": produced_copy.format_shift_ns(),
+                              "raw": round(produced_copy.copy_origin_s * 1e9)}.get(origin, 0)
+                placed: DiscontinuousCopy | None = produced_copy
+            else:
+                if origin not in read_copies:
+                    read_copies[origin] = discontinuous_copy(
+                        source, origin, copies[origin][1], (), ffmpeg=ffmpeg_bin, ffprobe=ffprobe_bin,
+                        cancel_cb=cancel_cb, payload=payload)
+                copy = read_copies[origin]
+                placed = replace(copy, unshifted=tuple(unshifted)) if copy is not None else None
+            if placed is None:
+                continue
+            shifts[(source, index, "copy" if isinstance(origin, Path) else origin)] = (
+                placed.shift_ns(index, value) - deposit_ns)
+            start_ns = placed.start_ns(index, value) if value >= 0 else None
+            if start_ns is not None:
+                lead_ns = max(lead_ns, -start_ns)
+    return shifts, lead_ns
 
 
 def probe_source_streams(source: Path, ffprobe_bin: str) -> dict[int, ProbedStream] | None:
@@ -721,6 +807,8 @@ def build_encode_assembly_plan(
     sync_rewrites: NativeSyncRewrites | None = None,
     ffprobe_bin: str = "ffprobe",
     source_origins: Mapping[Path, MatroskaInputOrigin] | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+    cancel_cb: Callable[[], bool] | None = None,
 ) -> MatroskaAssemblyPlan:
     """Compile la configuration encode vers le contrat d'assemblage partagé.
 
@@ -735,7 +823,9 @@ def build_encode_assembly_plan(
     pistes lues directement et de ses chapitres, comme FFmpeg recale chaque entrée (et l'image réencodée) ; un
     artefact P7 (``EncodeConfig.playlist_timeline_sources``, alias compris) garde la chronologie de sa playlist, comme
     au remux. Sous-titre lu directement antérieur au départ de sa source : toute la sortie avance d'autant (chapitres
-    compris), comme FFmpeg la décale pour le garder.
+    compris), comme FFmpeg la décale pour le garder. Piste lue dans la copie Matroska d'une source à discontinuités :
+    placée comme la commande FFmpeg directe (:func:`discontinuous_copy_shifts` : entrée à elle si décalée, sinon
+    origine des flux non décalés de son entrée), son et vidéo réencodés de cette source (produits à part) compris.
     """
     preparation = preparation or NativeEncodePreparation()
     sync_rewrites = sync_rewrites or NativeSyncRewrites()
@@ -750,10 +840,11 @@ def build_encode_assembly_plan(
         origin = origins.get(Path(source))
         return origin.origin_ns if origin is not None else 0
 
-    def _direct_shift_ns(artifact: Path, source: Path) -> int:
-        """Piste lue directement dans sa source Matroska : départ de la source retiré (ns), sauf artefact P7."""
+    def _direct_shift_ns(artifact: Path, source: Path, stream: int) -> int:
+        """Piste lue directement dans sa source Matroska : départ de la source retiré (ns), sauf artefact P7 ; copie
+        d'une source à discontinuités : placée comme par le muxage FFmpeg (:func:`discontinuous_copy_shifts`)."""
         if Path(artifact) != Path(source):
-            return 0
+            return copy_shifts_ns.get((Path(source), int(stream), "copy"), 0)
         return 0 if _keeps_playlist(source) else -_origin_ns(source)
 
     def _produced_shift_ns(source: Path | None) -> int:
@@ -767,6 +858,31 @@ def build_encode_assembly_plan(
         return identities[path]
 
     subtitles = _assembly_subtitles(config, resolved_subtitles, preparation)
+    copy_shifts_ns, discontinuous_lead_ns = discontinuous_copy_shifts(preparation, [
+        *((Path(ref.path), int(ref.track_index), int(ref.offset_ms or 0))
+          for ref in video_artifacts if not ref.reencoded and ref.timeline_source is None),
+        *((Path(audio.source_path or config.source), int(audio.stream_index),
+           _offset_ms(config, "audio", Path(audio.source_path or config.source), audio.stream_index))
+          for audio_index, audio in enumerate(config.audio_tracks) if audio_index not in materialized_audio),
+    ], subtitles=[
+        (Path(path), int(index), _offset_ms(config, "subtitle", path, index))
+        for path, index in subtitles if (path, index) not in sync_rewrites.subtitles
+    ], produced=[
+        *((Path(audio.source_path or config.source), int(audio.stream_index),
+           _offset_ms(config, "audio", Path(audio.source_path or config.source), audio.stream_index), "own")
+          for audio_index, audio in enumerate(config.audio_tracks)
+          if audio_index in materialized_audio and audio_index not in sync_rewrites.audio
+          and not _keeps_playlist(Path(audio.source_path or config.source))),
+        # Vidéo réencodée, ou copie patchée placée sur la chronologie brute de sa source.
+        *((Path(ref.timeline_source), int(ref.source_stream_index),
+           _offset_ms(config, "video", Path(ref.timeline_source), int(ref.source_stream_index)),
+           "format" if ref.reencoded else "raw")
+          for ref in video_artifacts
+          if ref.timeline_source is not None and ref.source_stream_index is not None
+          and not _keeps_playlist(Path(ref.timeline_source))),
+    ], ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin, cancel_cb=cancel_cb, video_sources=[
+        Path(ref.timeline_source if ref.timeline_source is not None else ref.path) for ref in video_artifacts
+    ])
     # Pistes lues en flux : vidéo et audio d'une même source sur un seul producteur.
     preparation.declare_routes([
         *((Path(ref.path), int(ref.track_index)) for ref in video_artifacts),
@@ -780,13 +896,17 @@ def build_encode_assembly_plan(
     for ref in video_artifacts:
         artifact, track_index = preparation.artifact_for_track(ref.path, ref.track_index)
         if ref.reencoded:
-            video_shift_ns = _produced_shift_ns(ref.timeline_source)
+            video_shift_ns = _produced_shift_ns(ref.timeline_source) + (
+                copy_shifts_ns.get((Path(ref.timeline_source), int(ref.source_stream_index), "format"), 0)
+                if ref.timeline_source is not None and ref.source_stream_index is not None else 0)
         elif ref.timeline_source is not None and Path(ref.timeline_source) != Path(artifact):
             # Intermédiaire placé sur la chronologie brute de sa source (copie patchée).
             source = Path(ref.timeline_source)
-            video_shift_ns = 0 if _keeps_playlist(source) else -_origin_ns(source)
+            video_shift_ns = (0 if _keeps_playlist(source) else -_origin_ns(source)) + (
+                copy_shifts_ns.get((source, int(ref.source_stream_index), "raw"), 0)
+                if ref.source_stream_index is not None else 0)
         else:
-            video_shift_ns = _direct_shift_ns(artifact, Path(ref.path))
+            video_shift_ns = _direct_shift_ns(artifact, Path(ref.path), ref.track_index)
         ordered.append(MatroskaAssemblyTrack(
             artifact=artifact,
             artifact_track_index=track_index,
@@ -813,7 +933,8 @@ def build_encode_assembly_plan(
                     else _offset_ms(config, "audio", source, audio.stream_index)
                 ),
                 # Réécrite : départ P7 déjà intégré à la réécriture.
-                time_shift_ns=0 if audio_index in sync_rewrites.audio else _produced_shift_ns(source),
+                time_shift_ns=0 if audio_index in sync_rewrites.audio else _produced_shift_ns(source)
+                + copy_shifts_ns.get((source, int(audio.stream_index), "own"), 0),
                 provenance=f"audio:{audio.stream_index}:{audio.codec}",
                 origin=_line_origin(config, source, audio.stream_index)
                 or _matroska_origin(preparation, source, audio.stream_index),
@@ -825,7 +946,7 @@ def build_encode_assembly_plan(
                 artifact_track_index=track_index,
                 source_identity=_identity(source),
                 time_shift_ms=_offset_ms(config, "audio", source, audio.stream_index),
-                time_shift_ns=_direct_shift_ns(track_artifact, source),
+                time_shift_ns=_direct_shift_ns(track_artifact, source, audio.stream_index),
                 origin=_line_origin(config, source, audio.stream_index),
             ))
 
@@ -849,7 +970,7 @@ def build_encode_assembly_plan(
             artifact_track_index=track_index,
             source_identity=_identity(subtitle_path),
             time_shift_ms=_offset_ms(config, "subtitle", subtitle_path, subtitle_index),
-            time_shift_ns=_direct_shift_ns(track_artifact, subtitle_path),
+            time_shift_ns=_direct_shift_ns(track_artifact, subtitle_path, subtitle_index),
             origin=_line_origin(config, subtitle_path, subtitle_index),
         ))
 
@@ -903,10 +1024,10 @@ def build_encode_assembly_plan(
             flags=flags,
         )
 
-    # Sous-titre antérieur au départ de sa source (hors ``start_time`` de FFmpeg), délai compris : toute la sortie
-    # avance d'autant.
-    lead_ns = max((origins[source].lead_ns(tracks) for source, tracks in early_candidates.items()
-                   if source in origins and not _keeps_playlist(source)), default=0)
+    # Sous-titre antérieur au départ de sa source (hors ``start_time`` de FFmpeg), délai compris, ou piste d'une
+    # source à discontinuités placée sous zéro : toute la sortie avance d'autant.
+    lead_ns = max([discontinuous_lead_ns, *(origins[source].lead_ns(tracks) for source, tracks in early_candidates.items()
+                                            if source in origins and not _keeps_playlist(source))])
     if lead_ns:
         ordered = [replace(track, time_shift_ns=track.time_shift_ns + lead_ns) for track in ordered]
     chapter_entries = tuple(config.chapter_overrides) if config.chapter_overrides is not None else None
@@ -1116,6 +1237,8 @@ def assemble_encode_output_native(
             sync_rewrites=sync_rewrites,
             ffprobe_bin=ffprobe_bin,
             source_origins=source_origins,
+            ffmpeg_bin=ffmpeg_bin,
+            cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
         )
         dovi_video_indexes = {
             index

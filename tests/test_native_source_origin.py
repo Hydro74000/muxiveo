@@ -476,3 +476,25 @@ def test_an_early_ass_cue_is_placed_by_the_first_segment() -> None:
     assert ",,A" not in shift_text(text, SyncCalibration.linear(-300), suffix=".ass")
     assert "Dialogue: 0,0:00:00.00,0:00:00.20,Default,,0,0,0,,A" in shift_text(
         text, SyncCalibration.linear(1600), suffix=".ass")
+
+
+@pytest.mark.parametrize(("delay_ms", "sound_start", "video_ns", "sound_ns"), [
+    (250, "1.500000", -1_400_000_000, 0),   # vidéo retardée : entrée à elle, son seul dans l'entrée commune
+    (0, "1.600000", -1_400_000_000, 200_000_000),  # vidéo et son dans l'entrée commune (origine 1,4 s)
+])
+def test_produced_tracks_of_a_transport_stream_follow_the_direct_ffmpeg_command(monkeypatch, tmp_path, delay_ms,
+                                                                               sound_start, video_ns,
+                                                                               sound_ns) -> None:
+    """Copie patchée (HDR10+ généré) déposée à son PTS brut + retard, son réencodé sur son axe propre : décalages qui
+    les placent comme la commande FFmpeg directe (vidéo à son retard, ou à son départ dans l'entrée commune)."""
+    from core.workflows.encode.runtime import native_mux
+
+    payload = {"format": {"start_time": "1.400000", "format_name": "mpegts"},
+               "streams": [{"index": 0, "start_time": "1.400000"}, {"index": 1, "start_time": sound_start}]}
+    monkeypatch.setattr(native_mux, "probe_origin_payload", lambda *_args, **_kwargs: payload)
+    source = tmp_path / "src.m2ts"
+    shifts, lead_ns = native_mux.discontinuous_copy_shifts(
+        native_mux.NativeEncodePreparation(), [], ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe",
+        produced=[(source, 0, delay_ms, "raw"), (source, 1, 0, "own")], video_sources=[source])
+    assert shifts == {(source, 0, "raw"): video_ns, (source, 1, "own"): sound_ns}
+    assert lead_ns == 0

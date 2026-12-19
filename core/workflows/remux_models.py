@@ -88,6 +88,9 @@ class TrackEntry:
     #: Piste d'origine (source, index) d'une piste réécrite par la synchro (artefact
     #: mono-piste) : ses tags et son TrackEntry suivent la piste de sortie.
     rewrite_origin: tuple[Path, int] | None = field(default=None, repr=False)
+    #: Décalage (ns) ajouté par l'assemblage natif à une piste lue dans la copie Matroska d'une source à
+    #: discontinuités : placée comme le muxage FFmpeg (``remux_backend.placed_like_ffmpeg``) ; état runtime.
+    native_shift_ns: int = field(default=0, repr=False)
 
     # Flags MKV éditables (transmis à FFmpeg si modifiés)
     flag_enabled:          bool = field(default=True,  repr=False)  # --track-enabled-flag
@@ -353,6 +356,9 @@ class RemuxConfig:
     sync_calibrations: dict[str, dict] = field(default_factory=dict)
     #: Compensation des seules entrées matérialisées (état runtime, absent du contrat JSON).
     input_timestamp_offsets: dict[Path, float] = field(default_factory=dict, repr=False)
+    #: Correction (recherche, ``-itsoffset``) des entrées rouvertes en avance, par (source, flux, décalage ms)
+    #: (``offset_seek_corrections``) : état runtime.
+    offset_seek_corrections: dict[tuple[Path, int, int], tuple[float, float]] = field(default_factory=dict, repr=False)
     #: Avance (ns) de toute la sortie de l'assemblage natif pour garder un sous-titre lu directement antérieur au départ
     #: de sa source (comme ``avoid_negative_ts`` de FFmpeg) : état runtime, fixé une fois les délais résolus.
     native_lead_ns: int = field(default=0, repr=False)

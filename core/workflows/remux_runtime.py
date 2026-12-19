@@ -40,7 +40,8 @@ from core.workflows.common.track_statistics import derive_output_statistics
 from core.workflows.remux_plan import passthrough_source_refs
 from core.workflows.common.attachments import canonical_attachment_output_name
 from core.workflows.remux_attachments import extract_attached_pics as _extract_attached_pics_helper
-from core.workflows.remux_mapping import MappedTrack
+from core.workflows.common.audio_timestamps import offset_seek_corrections
+from core.workflows.remux_mapping import MappedTrack, offset_input_specs_from_mapped_tracks
 from core.workflows.remux_models import RemuxConfig, RemuxError
 from core.workflows.remux_plan import MuxExecutionPlan
 from core.workflows.remux_sync import (
@@ -277,6 +278,13 @@ class RemuxRuntimeRunner:
                 else:
                     cb.log_step(6, "Chapitres: copie source ou désactivé (pas d'override)")
 
+                # Pistes avancées par recherche : complément propre aux formats à discontinuités (TS).
+                run_config = replace(run_config, offset_seek_corrections=offset_seek_corrections(
+                    ((spec.input_path, spec.input_stream_index, spec.offset_ms)
+                     for spec in offset_input_specs_from_mapped_tracks(mapped_tracks)
+                     if spec.offset_ms < 0 and not spec.text_subtitle),
+                    ffmpeg=cb.ffmpeg_bin, ffprobe=cb.ffprobe_bin, cancel_cb=signals._cancel_event.is_set,
+                ))
                 cb.log_step(7, "Construction de la commande ffmpeg remux")
                 cmd = cb.build_command(
                     run_config,

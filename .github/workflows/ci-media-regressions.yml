@@ -193,6 +193,7 @@ jobs:
           tests/integration/test_physical_sync_timestamps.py
           tests/integration/test_encode_native_sync.py
           tests/integration/test_unified_hybrid_batch.py
+          tests/integration/test_ts_constant_shift.py
           -W error::pytest.PytestUnhandledThreadExceptionWarning
           --junitxml=pytest-timestamps-${{ matrix.ffmpeg }}.xml
       - name: Test real FEL reconstruction without a GPU

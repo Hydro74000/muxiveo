@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 from core.workflows.common.audio_timestamps import (
+    adjust_input_seek,
     adjust_input_timestamp,
     copied_audio_cut_args,
     input_timestamp_offset_args,
@@ -130,6 +131,8 @@ def build_remux_command(
     for spec in offset_specs:
         index = offset_remap[spec.map_key][0]
         if index not in adjusted_inputs:
+            adjust_input_seek(cmd, index, config.offset_seek_corrections.get(
+                (Path(spec.input_path), int(spec.input_stream_index), int(spec.offset_ms))))
             adjust_input_timestamp(cmd, index, config.input_timestamp_offsets.get(Path(spec.input_path), 0.0))
             adjusted_inputs.add(index)
 

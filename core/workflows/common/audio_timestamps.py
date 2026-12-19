@@ -8,7 +8,7 @@ import subprocess
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Callable, Mapping, NamedTuple
 
 from core.bluray import ffprobe_input_args
 from core.runner import TaskCancelledError
@@ -60,6 +60,12 @@ def _input_options_range(cmd: Sequence[str], input_index: int) -> tuple[int, int
     return positions[input_index - 1] + 2 if input_index else 1, positions[input_index]
 
 
+def input_seeks(cmd: Sequence[str], input_index: int) -> bool:
+    """Vrai si l'entrée ``input_index`` d'un argv existant est ouverte par une recherche (``-ss``)."""
+    start, position = _input_options_range(cmd, input_index)
+    return "-ss" in cmd[start:position]
+
+
 def copied_audio_cut_args(cmd: Sequence[str], input_index: int, output_audio_index: int) -> list[str]:
     """Piste audio copiée d'une entrée avancée (``-ss``) : commence au premier paquet situé après l'instant cherché.
 
@@ -96,6 +102,30 @@ def text_subtitle_before_zero_args(cmd: Sequence[str], input_index: int, output_
             and float(options[options.index("-itsoffset") + 1]) < 0):
         return [f"-bsf:s:{output_subtitle_index}", TEXT_SUBTITLE_BEFORE_ZERO_BSF]
     return []
+
+
+class SeekCorrection(NamedTuple):
+    """Correction d'une entrée rouverte pour avancer un seul flux par recherche (:func:`offset_seek_corrections`) :
+    complément du ``-ss`` et ``-itsoffset`` ajouté (FFmpeg 6.0 → 7.1.5)."""
+
+    seek_s: float = 0.0
+    timestamp_s: float = 0.0
+
+
+def adjust_input_seek(cmd: list[str], input_index: int, correction: tuple[float, float] | None) -> None:
+    """Applique une :class:`SeekCorrection` à l'entrée ``input_index`` d'un argv existant ouverte par une recherche
+    (``-ss``) ; entrée sans recherche (retard, sous-titre texte avancé par ``-itsoffset``) : inchangée."""
+    if correction is None:
+        return
+    seek_s, timestamp_s = correction
+    start, position = _input_options_range(cmd, input_index)
+    options = cmd[start:position]
+    if "-ss" not in options:
+        return
+    if seek_s:
+        value_index = start + options.index("-ss") + 1
+        cmd[value_index] = f"{float(cmd[value_index]) + seek_s:.6f}"
+    adjust_input_timestamp(cmd, input_index, timestamp_s)
 
 
 def adjust_input_timestamp(cmd: list[str], input_index: int, offset_s: float) -> None:
@@ -340,6 +370,13 @@ def probe_origin_payload(
         raise RemuxError(f"Origine temporelle illisible : {Path(source).name}") from exc
 
 
+def is_discontinuous_format(payload: Mapping[str, object]) -> bool:
+    """Format à discontinuités (:data:`TS_DISCONT_FORMATS` : TS, playlist Blu-ray…) d'après la sonde."""
+    fmt = payload.get("format")
+    names = str(fmt.get("format_name") or "") if isinstance(fmt, dict) else ""
+    return bool({name.strip() for name in names.split(",")} & TS_DISCONT_FORMATS)
+
+
 def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequence[int] = (), *,
                         ffmpeg: str | Path | None = None) -> float:
     """Origine (s) que ``ffmpeg`` retire d'une entrée lue sans ``-copyts``.
@@ -370,6 +407,45 @@ def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequenc
     from .ffmpeg_runtime import ffmpeg_origin_follows_retained_streams
 
     return min(starts) if ffmpeg is not None and ffmpeg_origin_follows_retained_streams(ffmpeg) else start
+
+
+def offset_seek_corrections(
+    entries: Iterable[tuple[Path | str, int, int]], *, ffmpeg: str, ffprobe: str,
+    cancel_cb: Callable[[], bool] | None = None,
+) -> dict[tuple[Path, int, int], tuple[float, float]]:
+    """Corrections des entrées rouvertes pour avancer le seul flux ``(source, flux, décalage ms)`` par recherche, sur
+    l'axe du flux lu seul (celui de sa mesure et de son retard ``-itsoffset``) ; sonde au lancement.
+
+    FFmpeg cherche depuis le départ du format (tous les flux), puis, flux retenu parti ailleurs dans un format à
+    discontinuités, retire max(départ du format + recherche, départ du flux) (``correct_input_start_times``) : la
+    recherche est complétée de l'écart du flux au format. FFmpeg 6.0 → 7.1.5 (parenthésage fautif) y compare la
+    recherche **relative** au départ du flux : l'avance perdue est rendue par ``-itsoffset``."""
+    from .ffmpeg_runtime import ffmpeg_origin_follows_retained_streams
+
+    payloads: dict[Path, Mapping[str, object]] = {}
+    corrections: dict[tuple[Path, int, int], tuple[float, float]] = {}
+    for path, stream, offset_ms in entries:
+        source = Path(path)
+        if source not in payloads:
+            payloads[source] = probe_origin_payload(source, ffprobe, cancel_cb=cancel_cb)
+        payload = payloads[source]
+        fmt = payload.get("format")
+        listed = payload.get("streams")
+        stream_start = next((item.get("start_time") for item in (listed if isinstance(listed, list) else [])
+                             if isinstance(item, dict) and str(item.get("index")) == str(int(stream))), None)
+        if (not is_discontinuous_format(payload) or not isinstance(fmt, dict)
+                or fmt.get("start_time") in (None, "", "N/A") or stream_start in (None, "", "N/A")):
+            continue
+        start, first = timestamp_seconds(fmt.get("start_time")), timestamp_seconds(stream_start)
+        advance = abs(int(offset_ms)) / 1000.0
+        origin = ffmpeg_input_origin(payload, [int(stream)], ffmpeg=ffmpeg)
+        seek = origin - start
+        timestamp = 0.0
+        if abs(first - start) > 5e-7 and ffmpeg_origin_follows_retained_streams(ffmpeg):
+            timestamp = max(advance + seek, first) - origin - advance
+        if seek or timestamp:
+            corrections[(source, int(stream), int(offset_ms))] = SeekCorrection(seek, timestamp)
+    return corrections
 
 
 def standalone_subtitle_shift(payload: Mapping[str, object], stream_index: int, *,
@@ -433,3 +509,105 @@ def matroska_early_cue_s(source: Path, stream_index: int, ffprobe: str, *,
     value = matroska_input_origin(Path(source), ffprobe, cancel_cb=cancel_cb,
                                   payload=payload).early_subtitles_ns.get(int(stream_index))
     return None if value is None else value / 1_000_000_000
+
+
+def measured_copy_origin(original: Path, copy: Path, index_map: Mapping[int, int], ffprobe: str, *,
+                         cancel_cb: Callable[[], bool] | None = None) -> float | None:
+    """Origine (s) retirée par la copie Matroska ``copy`` de ``original`` (flux d'origine → position dans la copie),
+    mesurée sur un même paquet : sélection partielle, rebasage et ``avoid_negative_ts`` de FFmpeg compris ; ``None``
+    si aucun flux n'est lisible des deux côtés."""
+    from core.matroska.reader import MatroskaReader
+
+    def check_cancelled() -> None:
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelledError()
+
+    to_original = {position: index for index, position in index_map.items()}
+    tracks = MatroskaReader(copy).tracks()
+    # Audio de préférence (paquets tous indépendants), sinon le premier flux copié.
+    for position in sorted(to_original, key=lambda item: (item >= len(tracks) or tracks[item].track_type != 2, item)):
+        if not 0 <= position < len(tracks):
+            continue
+        result = run_cancellable_capture(
+            [ffprobe, "-v", "error", "-select_streams", str(to_original[position]), "-show_entries", "packet=pts_time",
+             "-read_intervals", "%+#1", "-of", "json", *ffprobe_input_args(original)],
+            cancel_cb=cancel_cb, check_cancelled=check_cancelled, timeout=30, **subprocess_text_kwargs(),
+        )
+        try:
+            source_pts = float((json.loads(result.stdout or "{}").get("packets") or [])[0]["pts_time"])
+        except (ValueError, KeyError, IndexError, TypeError):
+            continue
+        blocks = MatroskaReader(copy).blocks(track_numbers={tracks[position].number}, first_lace_only=True)
+        try:
+            first = next(blocks, None)
+        finally:
+            close = getattr(blocks, "close", None)
+            if callable(close):
+                close()
+        if first is not None:
+            return source_pts - (first.timestamp_ns if first.timestamp_ns is not None
+                                 else first.timestamp_ms * 1_000_000) / 1e9
+    return None
+
+
+@dataclass(frozen=True)
+class DiscontinuousCopy:
+    """Copie Matroska d'une source à discontinuités : chaque flux placé comme le muxage FFmpeg le lit, décalé sur une
+    entrée à lui (origine de ce seul flux, axe de sa mesure), sinon sur l'entrée commune (origine des flux non décalés),
+    au lieu de l'origine retirée par la copie."""
+
+    copy_origin_s: float
+    payload: Mapping[str, object]
+    unshifted: tuple[int, ...]
+    ffmpeg: str | None = None
+
+    def shift_ns(self, stream: int, offset_ms: int) -> int:
+        """Décalage (ns) à ajouter au flux ``stream`` de la copie, décalé de ``offset_ms`` par sa synchro."""
+        streams = [int(stream)] if offset_ms or not self.unshifted else list(self.unshifted)
+        return round((self.copy_origin_s - ffmpeg_input_origin(self.payload, streams, ffmpeg=self.ffmpeg)) * 1e9)
+
+    def format_shift_ns(self) -> int:
+        """Décalage (ns) qui place la copie sur l'axe du format de sa source (départ du conteneur), celui où l'encodage
+        dépose la vidéo réencodée de cette source (départ du flux moins celui du format) ; départ inconnu : aucun."""
+        fmt = self.payload.get("format")
+        start = fmt.get("start_time") if isinstance(fmt, dict) else None
+        if start in (None, "", "N/A"):
+            return 0
+        return round((self.copy_origin_s - timestamp_seconds(start)) * 1e9)
+
+    def start_ns(self, stream: int, offset_ms: int) -> int | None:
+        """Instant (ns) où le muxage FFmpeg place le premier paquet sondé du flux ``stream``, décalé de ``offset_ms``,
+        avant toute avance de la sortie (``avoid_negative_ts``) ; départ inconnu : ``None``."""
+        streams = self.payload.get("streams")
+        start = next((stream_info.get("start_time") for stream_info in (streams if isinstance(streams, list) else [])
+                      if isinstance(stream_info, dict) and str(stream_info.get("index", "")) == str(int(stream))), None)
+        if start in (None, "", "N/A"):
+            return None
+        return (round((timestamp_seconds(start) - self.copy_origin_s) * 1e9) + self.shift_ns(stream, offset_ms)
+                + int(offset_ms) * 1_000_000)
+
+
+def produced_stream(payload: Mapping[str, object], stream: int, unshifted: Iterable[int], *,
+                    ffmpeg: str) -> DiscontinuousCopy:
+    """Flux ``stream`` d'une source à discontinuités produit à part par FFmpeg (lu seul : origine de ce seul flux
+    retirée), vu comme une copie à lui seul : placé comme le muxage FFmpeg le lit dans son entrée."""
+    return DiscontinuousCopy(ffmpeg_input_origin(payload, [int(stream)], ffmpeg=ffmpeg), payload,
+                             tuple(sorted({int(index) for index in unshifted})), ffmpeg)
+
+
+def discontinuous_copy(original: Path, copy: Path, index_map: Mapping[int, int], unshifted: Iterable[int], *,
+                       ffmpeg: str, ffprobe: str, cancel_cb: Callable[[], bool] | None = None,
+                       payload: Mapping[str, object] | None = None) -> DiscontinuousCopy | None:
+    """:class:`DiscontinuousCopy` de ``copy`` (copie sans ``-copyts`` des flux ``index_map`` de ``original``) ;
+    ``None`` hors format à discontinuités. Origine de la copie mesurée, ramenée à celle que FFmpeg retire de ces flux
+    à moins d'une milliseconde (arrondi des blocs) ; ``payload`` : sonde de ``original`` déjà faite."""
+    if payload is None:
+        payload = probe_origin_payload(original, ffprobe, cancel_cb=cancel_cb)
+    if not is_discontinuous_format(payload):
+        return None
+    measured = measured_copy_origin(original, copy, index_map, ffprobe, cancel_cb=cancel_cb)
+    if measured is None:
+        raise RemuxError(f"Origine temporelle de {Path(original).name} illisible après sa copie Matroska.")
+    expected = ffmpeg_input_origin(payload, sorted(index_map), ffmpeg=ffmpeg)
+    return DiscontinuousCopy(expected if abs(measured - expected) < 1e-3 else measured, payload,
+                             tuple(sorted({int(index) for index in unshifted})), ffmpeg)

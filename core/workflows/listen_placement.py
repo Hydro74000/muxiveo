@@ -17,10 +17,10 @@ from core.bluray import analysis_title, ffprobe_input_args
 from core.runner import TaskCancelledError
 from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwargs
 from core.workflows.common.audio_timestamps import (
-    TS_DISCONT_FORMATS,
     common_timestamp_origin,
     ffmpeg_input_origin,
     file_identity,
+    is_discontinuous_format,
     probe_origin_payload,
 )
 from core.workflows.common.sync_rewrite import (
@@ -222,15 +222,9 @@ class ListenResolver:
 
     # ----- axes -----
 
-    @staticmethod
-    def _discontinuous(payload: Mapping[str, object]) -> bool:
-        fmt = payload.get("format")
-        names = str(fmt.get("format_name") or "") if isinstance(fmt, dict) else ""
-        return bool({name.strip() for name in names.split(",")} & TS_DISCONT_FORMATS)
-
     def _origin_s(self, payload: Mapping[str, object], streams: Sequence[int]) -> float:
         """Origine retirée par une lecture FFmpeg des flux donnés, pré-roll exclu."""
-        if self._discontinuous(payload):
+        if is_discontinuous_format(payload):
             return ffmpeg_input_origin(payload, streams, ffmpeg=self._ffmpeg)
         return common_timestamp_origin(payload)
 
@@ -382,7 +376,7 @@ class ListenResolver:
     def _apart(self, config: RemuxConfig, mapped_tracks: Sequence[MappedTrack], index: int,
                settings: SyncRewriteSettings, native: bool, cancel_cb: Callable[[], bool] | None) -> bool:
         """Piste lue hors de l'entrée commune de sa source : préparée, réécrite ou coupée à part (refusée : comme si le
-        lancement l'acceptait), ou décalée sur une entrée à elle en muxage FFmpeg."""
+        lancement l'acceptait), ou décalée (entrée à elle en muxage FFmpeg, placée de même par l'assemblage natif)."""
         mapped = mapped_tracks[index]
         try:
             if config.sync_mode == "physical":
@@ -391,7 +385,7 @@ class ListenResolver:
                 rewritten, offset_ms, trimmed = self._container(config, mapped, settings, native, cancel_cb)
         except RemuxError:
             return mapped.track.track_type in {"audio", "subtitle"}
-        return rewritten is not None or trimmed or (bool(offset_ms) and not native)
+        return rewritten is not None or trimmed or bool(offset_ms)
 
     @staticmethod
     def _reconstituted(config: RemuxConfig, mapped: MappedTrack) -> bool:
@@ -417,11 +411,12 @@ class ListenResolver:
         if path.suffix.lower() in MATROSKA_EXTENSIONS or self._reconstituted(config, mapped):
             mux_s = common_timestamp_origin(payload)
         else:
-            # Flux lus par la même entrée que la piste ; en FFmpeg, une piste décalée a son entrée à elle.
+            # Flux lus par la même entrée que la piste ; une piste décalée a son entrée à elle (assemblage natif : même
+            # placement, ``remux_backend.placed_like_ffmpeg``).
             read = [int(item.stream_index) for index, item in enumerate(mapped_tracks)
                     if item.source_file_index == mapped.source_file_index
-                    and (item is mapped or not self._discontinuous(payload) or not apart(index))]
-            mux_s = self._origin_s(payload, [stream] if offset_ms and not native else read)
+                    and (item is mapped or not is_discontinuous_format(payload) or not apart(index))]
+            mux_s = self._origin_s(payload, [stream] if offset_ms else read)
         shift_ms = offset_ms + (axis_s - mux_s) * 1000
         if not (audio and shift_ms < 0) or requested_audio_reencode(mapped.track):
             return SyncCalibration.linear(shift_ms)

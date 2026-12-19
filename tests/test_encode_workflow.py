@@ -4629,7 +4629,10 @@ class TestEncodeRuntimeMultiSourceSync:
         offset_input = next(n for n, i in enumerate(inputs) if pass2[i - 2:i] == ["-itsoffset", "0.150"])
         assert f"{offset_input}:1" in map_values
 
-    def test_run_multi_video_pipeline_applies_audio_and_subtitle_offsets(self, tmp_path):
+    def test_run_multi_video_pipeline_applies_audio_and_subtitle_offsets(self, tmp_path, monkeypatch):
+        # Source fictive : sondée comme le Matroska qu'elle simule (avance par recherche sans complément).
+        monkeypatch.setattr("core.workflows.common.audio_timestamps.probe_origin_payload",
+                            lambda *_a, **_k: {"format": {"start_time": "0", "format_name": "matroska,webm"}})
         src = tmp_path / "src.mkv"
         out = tmp_path / "out.mkv"
         src.touch()
@@ -6081,10 +6084,13 @@ class TestPreparedVideoSubtitleIsolation:
     @pytest.mark.parametrize("subtitles", ["explicit", "auto", "wildcard", "none"])
     @pytest.mark.parametrize("offsets", [False, True])
     def test_final_mux_keeps_audio_independent_of_sparse_subtitles(
-        self, tmp_path, route, subtitles, offsets,
+        self, tmp_path, monkeypatch, route, subtitles, offsets,
     ):
         from core.inspector import ChapterEntry
 
+        # Source fictive : sondée comme le Matroska qu'elle simule (avance par recherche sans complément).
+        monkeypatch.setattr("core.workflows.common.audio_timestamps.probe_origin_payload",
+                            lambda *_a, **_k: {"format": {"start_time": "0", "format_name": "matroska,webm"}})
         src = tmp_path / "source.mkv"
         src.write_bytes(b"\0" * 200_000)
         wf = _make_workflow()
