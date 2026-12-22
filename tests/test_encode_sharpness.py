@@ -39,7 +39,7 @@ from ui.panels.encode_panel.panel import EncodePanel
 SHARP = SharpnessSettings(enabled=True)
 R2 = RestoreSettings(enabled=True, level="moyen")
 X2 = FrameInterpolationSettings(enabled=True, factor=2)
-ALL_OPTIONS = ("restore", "restore-sharpen", "sharpen", "output-depth", "frame-statistics", "source-statistics")
+ALL_OPTIONS = ("restore", "restore-sharpen", "sharpen", "output-depth", "work-depth", "frame-statistics", "source-statistics")
 
 
 def _video(**kw) -> VideoEncodeSettings:
@@ -104,6 +104,24 @@ def test_eight_bit_output_is_reduced_once_at_the_end(kw, dither, reduced):
     assert ("--restore-dither" in old) is dither and "--output-depth" not in old  # réduction par l'encodeur
     ten = _engine_args(_video(bit_depth="10", **kw))
     assert "--restore-dither" not in ten and "--output-depth" not in ten
+
+
+@pytest.mark.parametrize("kw,deep", [
+    ({}, False),
+    ({"sharpness": SharpnessSettings(), "restoration": R2}, False),
+    ({"sharpness": SharpnessSettings(), "restoration": R2, "interpolation": X2}, True),
+    ({"interpolation": X2}, True),
+    ({"restoration": R2}, True),
+    ({"restoration": R2, "interpolation": X2}, True),
+])
+def test_chained_treatments_run_in_16_bits(kw, deep):
+    """Aucun arrondi entre deux traitements ; un seul traitement, ou un moteur antérieur : commande inchangée."""
+    args = _engine_args(_video(**kw))
+    assert ("--work-depth" in args) is deep
+    if deep:
+        assert args[args.index("--work-depth") + 1] == "16"
+        assert "--restore-dither" not in _engine_args(_video(bit_depth="8", **kw))  # refusé avec --work-depth
+    assert "--work-depth" not in _engine_args(_video(**kw), options=("restore", "sharpen", "output-depth"))
 
 
 def test_statistics_are_requested_for_sharpness_alone(tmp_path):

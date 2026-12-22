@@ -551,7 +551,7 @@ def engine_filter_args(video: VideoEncodeSettings, source: InterpolationSource, 
                        animation: bool = False, rife_bin: str = "",
                        cancel_event: threading.Event | None = None) -> list[str]:
     """Options des traitements d'image du moteur ([] sans Restauration ni Netteté) : Restauration, Netteté, réduction
-    unique à 8 bits à l'écriture, statistiques des trames si MaxCLL/MaxFALL ou les métadonnées sont contrôlés."""
+    unique à 8 bits à l'écriture, enchaînement en 16 bits, statistiques des trames si MaxCLL/MaxFALL ou les métadonnées sont contrôlés."""
     if not video.engine_filters():
         return []
     from core.workflows.encode.domain.codecs import resolve_output_bit_depth
@@ -564,6 +564,10 @@ def engine_filter_args(video: VideoEncodeSettings, source: InterpolationSource, 
     if (resolve_output_bit_depth(video) == 8 and "--restore-dither" not in args and rife_bin
             and rife_supports(rife_bin, "output-depth", cancel_event)):
         args.extend(["--output-depth", "8"])  # moteur antérieur : réduction en fin de chaîne par l'encodeur
+    # Plusieurs traitements : enchaînés en 16 bits, un seul arrondi à l'écriture (les images arrivent en 10 bits).
+    if (video.restores() + video.sharpens() + video.interpolates() > 1 and rife_bin
+            and rife_supports(rife_bin, "work-depth", cancel_event)):
+        args.extend(["--work-depth", "16"])
     if video.restore_statistics is not None:  # luminance de l'image traitée (sources PQ)
         args.extend(["--frame-statistics", str(video.restore_statistics)])
         if video.restore_source_statistics is not None:

@@ -275,6 +275,8 @@ def test_sharpness(tmp_path: Path, codec: str, chain: str) -> None:
     # NVEncC ne journalise pas sa commande : options lues dans l'aperçu, effet contrôlé par les valeurs mesurées
     text = "\n".join([*logs, *(str(line) for line in state["progress"]), wf.preview_command(cfg)])
     assert f"--sharpen {SHARPNESS_LEVELS['strong']:g}" in text and ("--output-depth 8" in text) is eight
+    if "work-depth" in (rife_capabilities(str(RIFE_BIN)) or _NO_CAPS).options:
+        assert ("--work-depth 16" in text) is double
     [video] = streams_of_type(ffprobe_json(out), "video")
     assert video["pix_fmt"] == ("yuv420p" if eight else "yuv420p10le")
     assert _frames(out) == (2 if double else 1) * _frames(src)
