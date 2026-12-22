@@ -183,11 +183,14 @@ _INTERPOLATION_PRESET_ITEMS: tuple[tuple[str, str, str], ...] = (
 
 
 # Filtres de débruitage (libellé, valeur) : MVO-R2 par défaut, NLMeans au choix.
-_DENOISE_FILTER_ITEMS: tuple[tuple[str, str], ...] = (("MVO-R2", "mvo-r2"), ("NLMeans", "nlmeans"))
+_DENOISE_FILTER_ITEMS: tuple[tuple[str, str], ...] = (
+    ("MVO-R2", "mvo-r2"), ("NLMeans", "nlmeans"), ("NLMeans processeur (8 bits)", "nlmeans-cpu"))
 _DENOISE_FILTER_TIPS = {
     "mvo-r2": "MVO-R2 : réseau appris sur plusieurs images recalées (GPU Vulkan ou NVIDIA TensorRT) ; retire le grain "
               "et le bruit en gardant le détail, dosé plan par plan. Sortie en 10 bits en profondeur Auto.",
     "nlmeans": "NLMeans : filtre FFmpeg image par image (CPU, ou GPU Vulkan en 10 bits).",
+    "nlmeans-cpu": "NLMeans sur le processeur, sans GPU Vulkan : une source de plus de 8 bits est réduite à 8 bits avant "
+                   "le débruitage (dégradés moins fins, surtout en HDR).",
 }
 
 # MVO-R2 : niveaux (libellé, valeur, infobulle), dosage adapté à chaque plan (D-a).
@@ -2265,8 +2268,9 @@ class EncodePanel(QWidget):
             item.setEnabled(available)
         combo.setItemData(row, translate_text(_DENOISE_FILTER_TIPS["mvo-r2"] if available else reason),
                           Qt.ItemDataRole.ToolTipRole)
-        combo.setItemData(combo.findData("nlmeans"), translate_text(_DENOISE_FILTER_TIPS["nlmeans"]),
-                          Qt.ItemDataRole.ToolTipRole)
+        for value in ("nlmeans", "nlmeans-cpu"):
+            combo.setItemData(combo.findData(value), translate_text(_DENOISE_FILTER_TIPS[value]),
+                              Qt.ItemDataRole.ToolTipRole)
         if not available and combo.currentData() == "mvo-r2":
             if self._denoise_cb.isChecked():
                 self._denoise_cb.setChecked(False)
@@ -2323,7 +2327,7 @@ class EncodePanel(QWidget):
     def _denoise_filter(self) -> str:
         """Filtre de débruitage sélectionné (« mvo-r2 » seulement si disponible)."""
         value = str(self._denoise_filter_combo.currentData() or "nlmeans")
-        return value if value == "nlmeans" or self._r2_available else "nlmeans"
+        return value if value != "mvo-r2" or self._r2_available else "nlmeans"
 
     def _sync_denoise_controls(self) -> None:
         """Options affichées selon le filtre : niveau / mode / animation (MVO-R2), intensité / profil (NLMeans)."""
@@ -2393,11 +2397,11 @@ class EncodePanel(QWidget):
         if restoration.enabled and self._r2_available:
             choice, enabled = "mvo-r2", True
         elif filters.nlmeans_enabled:
-            choice, enabled = "nlmeans", True
+            choice, enabled = "nlmeans-cpu" if filters.nlmeans_on_cpu() else "nlmeans", True
         else:
             choice, enabled = filters.denoise_filter, False
         self._denoise_fallback = choice == "mvo-r2" and not self._r2_available
-        self._set_combo_data(self._denoise_filter_combo, choice if self._r2_available else "nlmeans")
+        self._set_combo_data(self._denoise_filter_combo, "nlmeans" if self._denoise_fallback else choice)
         self._denoise_cb.setChecked(enabled)
         self._sync_denoise_controls()
 
@@ -2959,7 +2963,8 @@ class EncodePanel(QWidget):
 
     def set_vulkan_capability(self, ffmpeg_bin: str, capability: object) -> None:
         """Capacité Vulkan détectée au lancement (tableau de bord) : workflow et badges NLMeans."""
-        self._vulkan_nlmeans = bool(getattr(capability, "nlmeans", False))
+        self._vulkan_nlmeans = bool(getattr(capability, "nlmeans", False)) and (
+            getattr(capability, "kind", "discrete") == "discrete")  # GPU intégré : selon la source, au lancement
         self._workflow.set_vulkan_capability(str(ffmpeg_bin), capability)  # type: ignore[arg-type]
         self._refresh_video_source_rows()
         self._rebuild_preview()
@@ -5284,7 +5289,7 @@ class EncodePanel(QWidget):
             deblock_enabled=self._deblock_cb.isChecked(),
             deblock_strength=str(self._deblock_strength_combo.currentData() or "medium"),
             deblock_block=int(str(self._deblock_block_combo.currentData() or "8")),
-            nlmeans_enabled=self._denoise_cb.isChecked() and self._denoise_filter() == "nlmeans",
+            nlmeans_enabled=self._denoise_cb.isChecked() and self._denoise_filter() != "mvo-r2",
             nlmeans_strength=str(self._nlmeans_strength_combo.currentData() or "light"),
             nlmeans_profile=str(self._nlmeans_profile_combo.currentData() or "standard"),
             denoise_filter=str(self._denoise_filter_combo.currentData() or "mvo-r2"),
@@ -5480,10 +5485,12 @@ class EncodePanel(QWidget):
             badges.append("Deblock")
         if filters.nlmeans_enabled:
             codec_id = self._video_state_target_codec(state)
-            gpu = self._vulkan_nlmeans and codec_id not in VAAPI_VIDEO_CODECS and not (
-                codec_id in AMF_VIDEO_CODECS and sys.platform == "win32"
-            )
-            badges.append("NLMeans·Vulkan" if gpu else "NLMeans")
+            engine = any(cls.from_value(state.get(key)).is_active() for key, cls in (
+                ("interpolation", FrameInterpolationSettings), ("restoration", RestoreSettings),
+                ("sharpness", SharpnessSettings)))
+            gpu = self._vulkan_nlmeans and (engine or (codec_id not in VAAPI_VIDEO_CODECS and not (
+                codec_id in AMF_VIDEO_CODECS and sys.platform == "win32")))
+            badges.append("NLMeans·CPU" if filters.nlmeans_on_cpu() else "NLMeans·Vulkan" if gpu else "NLMeans")
         if filters.chroma_smooth_enabled:
             badges.append("Chroma")
         restoration = RestoreSettings.from_value(state.get("restoration"))

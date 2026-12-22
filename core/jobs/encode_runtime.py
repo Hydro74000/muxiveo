@@ -90,8 +90,9 @@ def probe_cancel_scope(wf: Any, cancel_event: threading.Event | None) -> Iterato
 
 def prepare_vulkan(wf: EncodeWorkflow, encode_config: EncodeConfig, ffmpeg: str,
                    cancel_event: threading.Event | None = None) -> None:
-    """NLMeans demandé : sonde Vulkan (GPU dédié) transmise au workflow, comme le tableau de bord ; annulable."""
-    if not any(video.filters.nlmeans_enabled for video in encode_config.video_tracks):
+    """NLMeans demandé : sonde Vulkan transmise au workflow, comme le tableau de bord ; annulable."""
+    if not any(video.filters.nlmeans_enabled and not video.filters.nlmeans_on_cpu()
+               for video in encode_config.video_tracks):
         return
     from core.workflows.encode.vulkan import detect_vulkan
 

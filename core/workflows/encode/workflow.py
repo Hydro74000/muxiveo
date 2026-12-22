@@ -3218,6 +3218,7 @@ class EncodeWorkflow(QObject):
         errors.extend(self.size_target_errors(config))
         errors.extend(self._interpolation_validation_errors(config))
         errors.extend(self._restoration_validation_errors(config))
+        errors.extend(self._nlmeans_depth_errors(config))
         # Backend natif strict : toute incompatibilité est signalée avant
         # l'encodage lourd, aucun repli FFmpeg n'est autorisé.
         # Vidéos Blu-ray reconstituées (couple signalé par l'inspection) : lues dans leur P7 Matroska au muxage.
@@ -4332,16 +4333,18 @@ class EncodeWorkflow(QObject):
             _preset_error, preset_warning = _preset_problem(video)
             if preset_warning:
                 messages.append(f"Piste vidéo #{index} — {preset_warning}")
-            if (
-                video.codec != "copy" and video.filters.nlmeans_enabled and video.source_bit_depth > 8
-                and not video.nlmeans_vulkan
-                and (not _is_nvencc_codec_runtime(video.codec) or _nvencc_requires_ffmpeg_filter_pipe(video))
-            ):
-                # nlmeans FFmpeg n'accepte que des formats 8 bits (conversion implicite).
+            if self._nlmeans_reduces_depth(config, video):
+                # nlmeans FFmpeg n'accepte que des formats 8 bits (conversion implicite) ; sans choix explicite, refusé
+                # par ``_nlmeans_depth_errors``.
                 messages.append(
-                    f"Piste vidéo #{index} — NLMeans (FFmpeg) ne traite que le 8 bits : source "
-                    f"{video.source_bit_depth} bits réduite à 8 bits avant le débruitage "
+                    f"Piste vidéo #{index} — NLMeans processeur (FFmpeg) ne traite que le 8 bits : source "
+                    f"{video.source_bit_depth or 10} bits réduite à 8 bits avant le débruitage "
                     "(risque de banding, surtout en HDR)."
+                )
+            if video.nlmeans_vulkan and video.filters.nlmeans_enabled and self.vulkan_capability().kind != "discrete":
+                messages.append(
+                    f"Piste vidéo #{index} — NLMeans sur le GPU intégré ({self.vulkan_capability().device}) : 10 bits "
+                    "conservés, mais plus lent que le filtre processeur."
                 )
             if video.restores() and _resolve_output_bit_depth(video) == 8:
                 # Grain retiré : les dégradés ne sont plus tramés par la source (D-h).
@@ -4351,6 +4354,44 @@ class EncodeWorkflow(QObject):
                 )
         messages.extend(self.size_target_warnings(config))
         return messages
+
+    def _nlmeans_reduces_depth(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
+        """NLMeans exécuté par le filtre processeur 8 bits de FFmpeg sur des images de plus de 8 bits."""
+        from core.fel.preparation import requested as fel_requested
+
+        if (video.codec == "copy" or not video.filters.nlmeans_enabled or video.nlmeans_vulkan
+                or not (video.source_bit_depth > 8 or video.p5_to_hdr10)):
+            return False
+        if (not _is_nvencc_codec_runtime(video.codec) or _nvencc_requires_ffmpeg_filter_pipe(video)
+                or fel_requested(video)):
+            return True
+        # NVEncC débruite lui-même, sauf si son entrée passe par FFmpeg (playlist, tone mapping, base IPT).
+        try:
+            single = dataclasses.replace(config, video=video, video_tracks=[video])
+            return _nvencc_needs_ffmpeg_pipe(self._resolve_nvencc_input_routing(single), video)
+        except EncodeError:
+            return False
+
+    def _nlmeans_depth_errors(self, config: EncodeConfig) -> list[str]:
+        """NLMeans d'une source de plus de 8 bits sans Vulkan utilisable : choix explicite exigé (jamais de réduction à
+        8 bits décidée par Muxiveo)."""
+        errors: list[str] = []
+        for index, video in enumerate(self._video_tracks(config), start=1):
+            if video.filters.nlmeans_on_cpu() or not self._nlmeans_reduces_depth(config, video):
+                continue
+            if _vulkan_filters_compatible(video, self._codec_domain_callbacks()):
+                width, height = self._source_video_dimensions(
+                    self._video_source_from_settings(config, video), stream_index=self._video_stream_from_settings(video),
+                )
+                reason = self.vulkan_capability().nlmeans_refusal(width, height, 10)
+            else:
+                reason = "filtres GPU occupés par l'encodeur choisi"
+            errors.append(
+                f"Piste vidéo #{index} — NLMeans sur une source {video.source_bit_depth or 10} bits : aucun GPU Vulkan "
+                f"utilisable ({reason}), le filtre processeur réduirait l'image à 8 bits. Choisir « NLMeans processeur "
+                "(8 bits) » (CLI : --denoise nlmeans-cpu) pour l'accepter, MVO-R2, ou désactiver le débruitage."
+            )
+        return errors
 
     def _is_animation(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
         """Genre « Animation » : balise GENRE écrite en sortie (TMDB), sinon celle de la source de la piste."""
@@ -4396,17 +4437,20 @@ class EncodeWorkflow(QObject):
                         updates["source_pix_fmt"] = str(stream["pix_fmt"]).strip().lower()
                 if video.codec == "nvencc_h264" and video.encoder_supports_10bit is None:
                     updates["encoder_supports_10bit"] = video.codec in detect_nvencc_10bit_codecs(self._nvencc_bin)
-                # NLMeans 10 bits sur le GPU dédié (Vulkan) quand le matériel et l'encodeur le permettent.
+                # NLMeans 10 bits sur le GPU (Vulkan) quand le matériel et l'encodeur le permettent.
                 capability = (
                     self.vulkan_capability()
-                    if video.filters.nlmeans_enabled and _vulkan_filters_compatible(video, self._codec_domain_callbacks())
+                    if video.filters.nlmeans_enabled and not video.filters.nlmeans_on_cpu() and _vulkan_filters_compatible(video, self._codec_domain_callbacks())
                     else None
                 )
-                if capability is not None and capability.nlmeans and capability.index is not None:
+                width = height = 0
+                if capability is not None and capability.nlmeans:
                     width, height = self._source_video_dimensions(
                         self._video_source_from_settings(config, video),
                         stream_index=self._video_stream_from_settings(video),
                     )
+                depth = 10 if video.p5_to_hdr10 else int(updates.get("source_bit_depth") or video.source_bit_depth or 0)
+                if capability is not None and not capability.nlmeans_refusal(width, height, depth):
                     vulkan_updates = {
                         "nlmeans_vulkan": True,
                         "vulkan_device": str(capability.index),

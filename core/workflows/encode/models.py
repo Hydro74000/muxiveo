@@ -226,7 +226,7 @@ class VideoCropSettings:
         return _dataclass_from_value(cls, value)
 
 
-DENOISE_FILTERS = ("mvo-r2", "nlmeans")
+DENOISE_FILTERS = ("mvo-r2", "nlmeans", "nlmeans-cpu")
 # Alias numériques de FFmpeg ramenés aux noms : la cadence de sortie et NVEncC sont décidés d'après eux.
 _YADIF_MODES = {"0": "send_frame", "1": "send_field", "2": "send_frame_nospatial", "3": "send_field_nospatial"}
 _YADIF_PARITIES = {"-1": "auto", "0": "tff", "1": "bff"}
@@ -246,8 +246,9 @@ class VideoFilterSettings:
     nlmeans_enabled: bool = False
     nlmeans_strength: str = "light"
     nlmeans_profile: str = "standard"
-    # Filtre de la ligne Débruitage du panneau (mvo-r2 | nlmeans), mémorisé case décochée ; actifs effectifs :
-    # ``nlmeans_enabled`` et ``VideoEncodeSettings.restoration``.
+    # Filtre de la ligne Débruitage du panneau (DENOISE_FILTERS), mémorisé case décochée ; actifs effectifs :
+    # ``nlmeans_enabled`` et ``VideoEncodeSettings.restoration``. « nlmeans-cpu » : filtre processeur 8 bits accepté
+    # sur une source de plus de 8 bits.
     denoise_filter: str = "mvo-r2"
     chroma_smooth_enabled: bool = False
     chroma_smooth_strength: str = "medium"
@@ -258,6 +259,10 @@ class VideoFilterSettings:
         self.yadif_mode = _YADIF_MODES.get(str(self.yadif_mode).strip(), self.yadif_mode)
         self.yadif_parity = _YADIF_PARITIES.get(str(self.yadif_parity).strip(), self.yadif_parity)
         self.yadif_deint = _YADIF_DEINT.get(str(self.yadif_deint).strip(), self.yadif_deint)
+
+    def nlmeans_on_cpu(self) -> bool:
+        """NLMeans processeur (8 bits) choisi explicitement."""
+        return self.nlmeans_enabled and self.denoise_filter == "nlmeans-cpu"
 
     def field_rate_multiplier(self) -> int:
         """Images produites par trame source au désentrelacement (2 : YADIF une image par champ)."""

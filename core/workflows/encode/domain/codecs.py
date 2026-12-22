@@ -1025,7 +1025,10 @@ def vulkan_filter_device_args(video: VideoEncodeSettings) -> list[str]:
 
 
 def vulkan_filters_compatible(video: VideoEncodeSettings, callbacks: EncodeCodecDomainCallbacks) -> bool:
-    """Un seul ``-filter_hw_device`` par commande : VAAPI et AMF Windows (upload D3D11) gardent le leur."""
+    """Un seul ``-filter_hw_device`` par commande : VAAPI et AMF Windows (upload D3D11) gardent le leur, sauf si les
+    filtres ont leur propre étage FFmpeg (moteur vidéo)."""
+    if video.uses_engine():
+        return True
     if video.codec in VAAPI_VIDEO_CODECS:
         return False
     return not (video.codec in AMF_VIDEO_CODECS and callbacks.platform == "win32" and callbacks.amf_device is not None)

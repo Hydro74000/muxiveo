@@ -442,3 +442,10 @@ def _hdr10_encode(encode: dict):
     config = SimpleNamespace(work_dir=Path("/tmp/work"), aac_bitrate_per_channel_kbps=96,
                              eac3_bitrate_per_channel_kbps=96)
     return resolve_encode(EncodeBlock.from_dict(encode), remux, infos=infos, config=config).config.video_tracks[0]
+
+
+@pytest.mark.parametrize("choice", ["nlmeans", "nlmeans-cpu"])
+def test_denoise_option_distinguishes_the_processor_filter(choice):
+    block = encode_block_from_args(_args("--denoise", f"{choice}:strong"))
+    filters = block["video"]["default"]["filters"]
+    assert filters == {"denoise_filter": choice, "nlmeans_enabled": True, "nlmeans_strength": "strong"}

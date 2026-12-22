@@ -9671,6 +9671,18 @@
     "fra": "MVO-R2 ou sa compensation de netteté absents du moteur vidéo MVO installé : le mettre à jour (page Extensions).",
     "eng": "MVO-R2 or its sharpness compensation is missing from the installed MVO video engine: update it (Extensions page)."
   },
+  "NLMeans processeur (8 bits)": {
+    "fra": "NLMeans processeur (8 bits)",
+    "eng": "CPU NLMeans (8-bit)"
+  },
+  "NLMeans sur le processeur, sans GPU Vulkan : une source de plus de 8 bits est réduite à 8 bits avant le débruitage (dégradés moins fins, surtout en HDR).": {
+    "fra": "NLMeans sur le processeur, sans GPU Vulkan : une source de plus de 8 bits est réduite à 8 bits avant le débruitage (dégradés moins fins, surtout en HDR).",
+    "eng": "NLMeans on the processor, without a Vulkan GPU: a source above 8 bits is reduced to 8 bits before denoising (coarser gradients, especially in HDR)."
+  },
+  "Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive.": {
+    "fra": "Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive.",
+    "eng": "Denoising: MVO-R2 (auto, leger, moyen, fort) or NLMeans; nlmeans-cpu accepts the 8-bit processor filter on a source above 8 bits; off disables it."
+  },
   "Netteté : Compensée": {
     "fra": "Netteté : Compensée",
     "eng": "Sharpness: Compensated"

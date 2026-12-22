@@ -63,7 +63,7 @@ class FilterSpec(Model):
     nlmeans_enabled: bool | None = None
     nlmeans_strength: str | None = None
     nlmeans_profile: str | None = None
-    denoise_filter: Literal["mvo-r2", "nlmeans"] | None = None
+    denoise_filter: Literal["mvo-r2", "nlmeans", "nlmeans-cpu"] | None = None
     chroma_smooth_enabled: bool | None = None
     chroma_smooth_strength: str | None = None
 

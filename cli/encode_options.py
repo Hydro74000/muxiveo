@@ -27,8 +27,9 @@ def add_encode_options(parser: argparse.ArgumentParser) -> None:
                        help="Recadrage : auto (bandes noires mesurées) ou valeurs en pixels.")
     group.add_argument("--resize", metavar="PRESET|LxH|N%", help="Redimensionnement (1080p, 1920x1080, 50%%).")
     group.add_argument("--deinterlace", action="store_true", help="Désentrelacement YADIF.")
-    group.add_argument("--denoise", metavar="mvo-r2[:NIVEAU]|nlmeans[:FORCE]|off",
-                       help="Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; off le désactive.")
+    group.add_argument("--denoise", metavar="mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off",
+                       help="Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre "
+                            "processeur 8 bits sur une source de plus de 8 bits ; off le désactive.")
     group.add_argument("--sharpness", choices=("off", "light", "medium", "strong"),
                        help="Netteté : accentue les contours de toutes les images, après débruitage et interpolation.")
     group.add_argument("--interpolate", metavar="xN|CADENCE",
@@ -109,12 +110,12 @@ def _video_spec(args: argparse.Namespace) -> dict[str, Any]:
         elif kind == "mvo-r2":
             spec.setdefault("filters", {})["denoise_filter"] = "mvo-r2"
             spec["restoration"] = {"enabled": True, **({"level": level} if level else {})}
-        elif kind == "nlmeans":
-            spec.setdefault("filters", {}).update(denoise_filter="nlmeans", nlmeans_enabled=True,
+        elif kind in {"nlmeans", "nlmeans-cpu"}:
+            spec.setdefault("filters", {}).update(denoise_filter=kind, nlmeans_enabled=True,
                                                   **({"nlmeans_strength": level} if level else {}))
             spec["restoration"] = {"enabled": False}
         else:
-            raise JobError("--denoise : mvo-r2[:NIVEAU], nlmeans[:FORCE] ou off attendu.", EXIT_ARGS)
+            raise JobError("--denoise : mvo-r2[:NIVEAU], nlmeans[:FORCE], nlmeans-cpu[:FORCE] ou off attendu.", EXIT_ARGS)
     sharpness = getattr(args, "sharpness", None)
     if sharpness:
         spec["sharpness"] = {"enabled": False} if sharpness == "off" else {"enabled": True, "level": sharpness}

@@ -111,6 +111,12 @@ def test_apply_restores_the_effective_filter(panel):
     panel._apply_denoise_settings(VideoFilterSettings(nlmeans_enabled=True, nlmeans_strength="strong"), RestoreSettings())
     assert panel._denoise_filter() == "nlmeans" and panel._denoise_cb.isChecked()
     assert panel._current_filter_settings().nlmeans_strength == "strong"
+    # Filtre processeur 8 bits : choix explicite conservé, options de NLMeans, badge distinct.
+    cpu = VideoFilterSettings(nlmeans_enabled=True, denoise_filter="nlmeans-cpu")
+    panel._apply_denoise_settings(cpu, RestoreSettings())
+    assert panel._current_filter_settings().nlmeans_on_cpu() and not panel._nlmeans_strength_combo.isHidden()
+    assert not panel._current_restore_settings().enabled
+    assert "NLMeans·CPU" in panel._video_filter_badges_from_state({"codec": "libx265", "filters": cpu})
     # Filtre mémorisé, case décochée.
     panel._apply_denoise_settings(VideoFilterSettings(denoise_filter="nlmeans"), RestoreSettings())
     assert panel._denoise_filter() == "nlmeans" and not panel._denoise_cb.isChecked()

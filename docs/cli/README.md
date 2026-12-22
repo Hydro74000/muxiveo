@@ -837,7 +837,7 @@ refusé (code 3, recadrage calculé et encodeurs sans cette contrainte indiqués
 
 **Options courtes** : `--encode-preset`, `--video-codec`, `--rate-control`, `--crf`, `--cq`,
 `--bitrate`, `--target-size`, `--encoder-preset`, `--bit-depth`, `--crop auto|HAUT,BAS,GAUCHE,DROITE`,
-`--resize PRESET|LxH|N%`, `--deinterlace`, `--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|off`,
+`--resize PRESET|LxH|N%`, `--deinterlace`, `--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off`,
 `--interpolate xN|CADENCE`, `--interpolation-preset`, `--tonemap [ALGO]`, `--dv copy|off`,
 `--hdr10plus copy|off`, `--bake-fel`, `--audio-codec SOURCE:FLUX=CODEC[:KBPS]` (répétable),
 `--video-track SOURCE:FLUX` (options vidéo pour cette piste seulement), `--video-set

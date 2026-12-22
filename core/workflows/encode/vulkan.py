@@ -7,8 +7,10 @@ plus petites et la force n'agit plus (contraste écrasé, constaté FFmpeg 8.1).
 
 Choix du GPU (banc du 2026-10-06, NLMeans 1080p, 48 images) : RTX 4070 Ti 1,7 s,
 CPU 16 threads 24 s, iGPU AMD (RADV) 38 s et perte du périphérique en 4K
-(chien de garde du pilote). Seul un GPU dédié est retenu, désigné par son index
-(FFmpeg prend sinon le périphérique 0, parfois l'iGPU) ; jamais llvmpipe.
+(chien de garde du pilote). Un GPU dédié est préféré, désigné par son index
+(FFmpeg prend sinon le périphérique 0, parfois l'iGPU). À défaut, un GPU intégré
+sert aux seules images de plus de 8 bits, jusqu'à ``INTEGRATED_MAX_PIXELS`` ;
+jamais llvmpipe.
 """
 
 from __future__ import annotations
@@ -34,6 +36,9 @@ _ALLOCATION_BUDGET = 2 << 30
 # t=4 1,7 s ; t=8 1,9 s) ; 4K : t=8 épuise l'allocation (ENOMEM, 16 Go de VRAM).
 _BEST_PARALLELISM = 2
 
+# GPU intégré : taille d'image maximale (1920 × 1200) ; au-delà, perte du périphérique constatée en 4K.
+INTEGRATED_MAX_PIXELS = 1920 * 1200
+
 
 @dataclass(frozen=True)
 class VulkanDevice:
@@ -45,16 +50,30 @@ class VulkanDevice:
 
 @dataclass(frozen=True)
 class VulkanCapability:
-    """Vulkan utilisable par FFmpeg pour les filtres GPU (GPU dédié retenu)."""
+    """Vulkan utilisable par FFmpeg pour les filtres GPU."""
 
     available: bool = False
-    #: GPU retenu (nom) et son index Vulkan ; vide / None sans GPU dédié.
+    #: GPU retenu (nom) et son index Vulkan ; vide / None sans GPU.
     device: str = ""
     index: int | None = None
     #: ``nlmeans_vulkan`` fonctionnel sur ce GPU (une image 10 bits débruitée).
     nlmeans: bool = False
     reason: str = ""
     devices: tuple[VulkanDevice, ...] = ()
+    #: Nature du GPU retenu (``VulkanDevice.kind``).
+    kind: str = "discrete"
+
+    def nlmeans_refusal(self, width: int, height: int, bit_depth: int) -> str:
+        """Raison de ne pas débruiter ces images sur ce GPU ("" : il convient)."""
+        if not self.nlmeans or self.index is None:
+            return self.reason or "aucun GPU Vulkan"
+        if self.kind == "discrete":
+            return ""
+        if bit_depth <= 8:
+            return "GPU intégré plus lent que le processeur"  # 8 bits : le processeur ne perd aucune précision
+        if not 0 < width * height <= INTEGRATED_MAX_PIXELS:
+            return "GPU intégré limité au 1080p pour ce filtre"
+        return ""
 
 
 def parse_vulkan_devices(output: str) -> tuple[VulkanDevice, ...]:
@@ -66,8 +85,9 @@ def parse_vulkan_devices(output: str) -> tuple[VulkanDevice, ...]:
 
 
 def choose_vulkan_device(devices: tuple[VulkanDevice, ...]) -> VulkanDevice | None:
-    """Premier GPU dédié ; iGPU (plus lent que le CPU, instable en 4K) et rendu logiciel exclus."""
-    return next((device for device in devices if device.kind == "discrete"), None)
+    """Premier GPU dédié, sinon premier GPU intégré ou virtuel ; rendu logiciel exclu."""
+    return next((device for kinds in (("discrete",), ("integrated", "virtual"))
+                 for device in devices if device.kind in kinds), None)
 
 
 def vulkan_parallelism(width: int, height: int) -> int:
@@ -95,7 +115,7 @@ def _run(cmd: list[str], timeout: int,
 
 
 def detect_vulkan(ffmpeg_bin: str, cancel_event: threading.Event | None = None) -> VulkanCapability:
-    """GPU dédié Vulkan et ``nlmeans_vulkan`` fonctionnel dessus (≈ 1 s, au lancement) ; annulable."""
+    """GPU Vulkan retenu et ``nlmeans_vulkan`` fonctionnel dessus (≈ 1 s, au lancement) ; annulable."""
     filters = _run([ffmpeg_bin, "-hide_banner", "-filters"], 15, cancel_event)
     if filters is None:
         return VulkanCapability(reason="FFmpeg introuvable")
@@ -111,9 +131,7 @@ def detect_vulkan(ffmpeg_bin: str, cancel_event: threading.Event | None = None) 
         return VulkanCapability(reason="aucun périphérique Vulkan")
     chosen = choose_vulkan_device(devices)
     if chosen is None:
-        return VulkanCapability(
-            reason="aucun GPU dédié (GPU intégré plus lent que le CPU pour NLMeans)", devices=devices,
-        )
+        return VulkanCapability(reason="aucun GPU (rendu logiciel seul)", devices=devices)
     probe = _run(
         [ffmpeg_bin, "-hide_banner", "-nostdin", "-loglevel", "error",
          "-init_hw_device", f"vulkan=vk:{chosen.index}", "-filter_hw_device", "vk",
@@ -124,13 +142,15 @@ def detect_vulkan(ffmpeg_bin: str, cancel_event: threading.Event | None = None) 
     if probe is None or probe.returncode != 0:
         lines = [line for line in ((probe.stderr or "") if probe else "").splitlines() if line.strip()]
         return VulkanCapability(
-            available=True, device=chosen.name, index=chosen.index, devices=devices,
+            available=True, device=chosen.name, index=chosen.index, devices=devices, kind=chosen.kind,
             reason=lines[-1] if lines else "sonde nlmeans_vulkan en échec",
         )
-    return VulkanCapability(available=True, device=chosen.name, index=chosen.index, nlmeans=True, devices=devices)
+    return VulkanCapability(available=True, device=chosen.name, index=chosen.index, nlmeans=True, devices=devices,
+                            kind=chosen.kind)
 
 
 __all__ = [
+    "INTEGRATED_MAX_PIXELS",
     "VulkanCapability",
     "VulkanDevice",
     "choose_vulkan_device",

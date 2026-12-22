@@ -16,7 +16,7 @@ from core.workflows.encode.domain.codecs import (
     vulkan_filter_device_args,
     vulkan_filters_compatible,
 )
-from core.workflows.encode.models import VideoFilterSettings
+from core.workflows.encode.models import SharpnessSettings, VideoFilterSettings
 from core.workflows.encode.vulkan import (
     VulkanCapability,
     choose_vulkan_device,
@@ -34,12 +34,24 @@ _LISTING = """
 """
 
 
-def test_discrete_gpu_chosen_by_index_never_igpu_or_software():
+def test_discrete_gpu_preferred_then_integrated_never_software():
     devices = parse_vulkan_devices(_LISTING)
     assert [(d.index, d.kind) for d in devices] == [(0, "integrated"), (1, "discrete"), (2, "software")]
     # FFmpeg prendrait le périphérique 0 (iGPU, plus lent que le CPU) : le GPU dédié est désigné.
     assert choose_vulkan_device(devices).index == 1
-    assert choose_vulkan_device(tuple(d for d in devices if d.kind != "discrete")) is None
+    assert choose_vulkan_device(tuple(d for d in devices if d.kind != "discrete")).kind == "integrated"
+    assert choose_vulkan_device(tuple(d for d in devices if d.kind == "software")) is None
+
+
+@pytest.mark.parametrize("kind,size,depth,usable", [
+    ("discrete", (3840, 2160), 10, True), ("discrete", (0, 0), 8, True),
+    ("integrated", (1920, 1080), 10, True), ("integrated", (1920, 1080), 8, False),
+    ("integrated", (3840, 2160), 10, False), ("integrated", (0, 0), 10, False),
+])
+def test_integrated_gpu_only_keeps_ten_bits_up_to_1080p(kind, size, depth, usable):
+    capability = VulkanCapability(available=True, device="GPU", index=0, nlmeans=True, kind=kind)
+    assert (not capability.nlmeans_refusal(*size, depth)) is usable
+    assert VulkanCapability(reason="aucun périphérique Vulkan").nlmeans_refusal(*size, depth)
 
 
 @pytest.mark.parametrize("size,expected", [((1920, 1080), 2), ((3840, 2160), 2), ((7680, 4320), 1), ((0, 0), 1)])
@@ -73,6 +85,9 @@ def test_encoders_with_their_own_filter_device_keep_cpu_nlmeans():
     assert not vulkan_filters_compatible(_nlmeans_video(codec="hevc_amf"), windows)
     for codec in ("libx265", "hevc_nvenc", "hevc_qsv", "nvencc_hevc"):
         assert vulkan_filters_compatible(_nlmeans_video(codec=codec), windows)
+    # Moteur vidéo : filtres dans leur propre étage FFmpeg, le périphérique de l'encodeur ne gêne plus.
+    for codec, callbacks in (("hevc_vaapi", linux), ("hevc_amf", windows)):
+        assert vulkan_filters_compatible(_nlmeans_video(codec=codec, sharpness=SharpnessSettings(True)), callbacks)
 
 
 def test_workflow_resolves_gpu_and_parallelism_from_injected_capability(qt_app, tmp_path, monkeypatch):
@@ -98,9 +113,48 @@ def test_workflow_resolves_gpu_and_parallelism_from_injected_capability(qt_app, 
 
     # Avertissement 8 bits seulement sur le repli CPU.
     assert not warnings("libx265") and warnings("hevc_vaapi")
-    # Sans GPU dédié : repli CPU.
-    wf.set_vulkan_capability("ffmpeg", VulkanCapability(reason="aucun GPU dédié"))
+    # GPU intégré : 10 bits gardés en 1080p (averti), processeur pour une source 8 bits et au-delà du 1080p.
+    wf.set_vulkan_capability("ffmpeg", VulkanCapability(available=True, device="RADV", index=0, nlmeans=True,
+                                                        kind="integrated"))
     assert not resolved("libx265").nlmeans_vulkan
+    monkeypatch.setattr(wf, "_source_video_dimensions", lambda *_a, **_k: (1920, 1080))
+    assert resolved("libx265").nlmeans_vulkan and not resolved("libx265", 8).nlmeans_vulkan
+    assert any("GPU intégré" in w for w in warnings("libx265"))
+    # Sans GPU : repli CPU.
+    wf.set_vulkan_capability("ffmpeg", VulkanCapability(reason="aucun périphérique Vulkan"))
+    assert not resolved("libx265").nlmeans_vulkan
+
+
+def test_high_bit_depth_without_vulkan_requires_an_explicit_choice(qt_app, tmp_path, monkeypatch):
+    """D12 : jamais de réduction à 8 bits avant NLMeans sans l'accord de l'utilisateur."""
+    source = tmp_path / "src.mkv"
+    source.write_bytes(b"")
+    wf = EncodeWorkflow(ffmpeg_bin="ffmpeg")
+    monkeypatch.setattr(wf, "_source_video_dimensions", lambda *_a, **_k: (1920, 1080))
+    wf.set_vulkan_capability("ffmpeg", VulkanCapability(reason="aucun périphérique Vulkan"))
+
+    def errors(codec: str = "libx265", depth: int = 10, choice: str = "nlmeans", **kw) -> list[str]:
+        video = replace(_nlmeans_video(codec=codec, source_path=source, source_bit_depth=depth,
+                                       source_pix_fmt="yuv420p10le" if depth == 10 else "yuv420p", **kw),
+                        filters=VideoFilterSettings(nlmeans_enabled=True, denoise_filter=choice))
+        config = EncodeConfig(source=source, output=tmp_path / "o.mkv", video=video, video_tracks=[video], audio_tracks=[])
+        config = wf.resolve_source_color_transfer(config)
+        found = wf._nlmeans_depth_errors(config)
+        assert all(error in wf.validate(config) for error in found)
+        return found
+
+    assert len(errors()) == 1
+    assert "aucun périphérique Vulkan" in errors()[0] and "nlmeans-cpu" in errors()[0]
+    assert not errors(choice="nlmeans-cpu") and not errors(depth=8)
+    assert not errors("copy")
+    # NVEncC débruite en 10 bits ; par le pipe FFmpeg (Netteté), le choix redevient nécessaire.
+    monkeypatch.setattr("core.workflows.encode.workflow._nvencc_needs_ffmpeg_pipe", lambda *_a: False)
+    monkeypatch.setattr(wf, "_resolve_nvencc_input_routing", lambda _config: SimpleNamespace())
+    assert not errors("nvencc_hevc") and errors("nvencc_hevc", sharpness=SharpnessSettings(True))
+    # VAAPI : filtres GPU occupés par l'encodeur, sauf étage séparé du moteur vidéo.
+    wf.set_vulkan_capability("ffmpeg", VulkanCapability(available=True, device="RTX", index=0, nlmeans=True))
+    assert "encodeur" in errors("hevc_vaapi")[0]
+    assert not errors("hevc_vaapi", sharpness=SharpnessSettings(True))
 
 
 def test_dashboard_vulkan_badge_and_propagation(qt_app):
@@ -156,7 +210,7 @@ def test_vulkan_detection_on_real_tools():
     capability = detect_vulkan("ffmpeg")
     if capability.nlmeans:
         assert capability.index is not None and any(
-            d.index == capability.index and d.kind == "discrete" for d in capability.devices
+            d.index == capability.index and d.kind == capability.kind for d in capability.devices
         )
     else:
         assert capability.reason
