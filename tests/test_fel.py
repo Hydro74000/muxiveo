@@ -714,3 +714,15 @@ def test_base_only_frames_read_from_plugin_statistics():
     # Flux commençant avant la première IRAP de l'EL (plugin ≥ 0.6.1) : compteur distinct.
     statistics = '{"bl_only_frames":0,"el_unavailable_frames":4}'
     assert _base_only_frames(statistics) == 0 and _base_only_frames(statistics, "el_unavailable_frames") == 4
+
+
+def test_fallback_keeps_the_engine_measurement(tmp_path):
+    """Repli sur le BL avec MVO-R2 ou Netteté : la luminance de l'image traitée reste mesurée par le moteur, les
+    valeurs de la source servant de référence."""
+    from core.fel.hdr10plus import deferred_light_levels
+    video = VideoEncodeSettings(fel_context=context(tmp_path), bake_dovi_fel=True, inject_hdr_meta=True, max_cll="",
+                                static_hdr_light_level_source="restore_frame_statistics",
+                                restore_statistics=tmp_path / "s.jsonl")
+    fallback = fallback_video(video)
+    assert deferred_light_levels(fallback) and fallback.max_cll == ""
+    assert fallback.restore_source_light_levels == "1000,400"

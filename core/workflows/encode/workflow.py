@@ -3938,9 +3938,6 @@ class EncodeWorkflow(QObject):
             )
             changed = changed or prepared_fel is not video
             video = prepared_fel
-            prepared_restore = self._prepare_restore_statistics(video, work_dir=work_dir, index=index)
-            changed = changed or prepared_restore is not video
-            video = prepared_restore
 
             def with_generated_hdr10plus(video: VideoEncodeSettings, index: int = index) -> VideoEncodeSettings:
                 """HDR10+ généré préparé en dernier (méthode selon le FEL retenu, RPU P5 réutilisé)."""
@@ -3950,7 +3947,8 @@ class EncodeWorkflow(QObject):
                                                         signals=signals, engine_loader=load_fel_engine)
 
             if not video.p5_to_hdr10 or not (video.copy_dv or needs_static):
-                generated = with_generated_hdr10plus(video)
+                generated = with_generated_hdr10plus(
+                    self._prepare_restore_statistics(video, work_dir=work_dir, index=index))
                 changed = changed or generated is not video
                 resolved.append(generated)
                 continue
@@ -3999,7 +3997,9 @@ class EncodeWorkflow(QObject):
                     )
                 for warning in estimate.warnings:
                     self.log_message.emit("WARN", f"Piste vidéo #{index} — {warning}")
-            resolved.append(with_generated_hdr10plus(dataclasses.replace(video, **updates)))
+            # Mesure posée après l'estimation du RPU P5 : elle la remplace au lieu d'être écrasée par elle.
+            resolved.append(with_generated_hdr10plus(self._prepare_restore_statistics(
+                dataclasses.replace(video, **updates), work_dir=work_dir, index=index)))
             changed = True
         if changed:
             config = dataclasses.replace(config, video=resolved[0], video_tracks=resolved)
@@ -4333,6 +4333,7 @@ class EncodeWorkflow(QObject):
             _preset_error, preset_warning = _preset_problem(video)
             if preset_warning:
                 messages.append(f"Piste vidéo #{index} — {preset_warning}")
+            messages.extend(f"Piste vidéo #{index} — {warning}" for warning in self._manual_input_warnings(config, video))
             if self._nlmeans_reduces_depth(config, video):
                 # nlmeans FFmpeg n'accepte que des formats 8 bits (conversion implicite) ; sans choix explicite, refusé
                 # par ``_nlmeans_depth_errors``.
@@ -4355,22 +4356,39 @@ class EncodeWorkflow(QObject):
         messages.extend(self.size_target_warnings(config))
         return messages
 
-    def _nlmeans_reduces_depth(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
-        """NLMeans exécuté par le filtre processeur 8 bits de FFmpeg sur des images de plus de 8 bits."""
+    def _manual_input_warnings(self, config: EncodeConfig, video: VideoEncodeSettings) -> list[str]:
+        """Réduction à 8 bits avant un filtre et marquage couleur contraire à l'image (``depth_policy``)."""
+        from core.workflows.encode.depth_policy import (
+            contradictory_color_warnings, manual_format_warning, nvencc_reduction_warning)
+
+        if video.codec == "copy":
+            return []
+        native = _is_nvencc_codec_runtime(video.codec) and not self._nvencc_filters_through_ffmpeg(config, video)
+        found = [manual_format_warning(video), nvencc_reduction_warning(video, native=native)]
+        if (video.extra_params or "").strip():
+            image = self._interpolation_source(video, self._video_source_from_settings(config, video))
+            found.extend(contradictory_color_warnings(video, image))
+        return [warning for warning in found if warning]
+
+    def _nvencc_filters_through_ffmpeg(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
+        """Piste NVEncC dont les images passent par FFmpeg (préfiltres, moteur vidéo, FEL, playlist, tone mapping,
+        base IPT) : NVEncC n'exécute pas les filtres de l'onglet Video."""
         from core.fel.preparation import requested as fel_requested
 
-        if (video.codec == "copy" or not video.filters.nlmeans_enabled or video.nlmeans_vulkan
-                or not (video.source_bit_depth > 8 or video.p5_to_hdr10)):
-            return False
-        if (not _is_nvencc_codec_runtime(video.codec) or _nvencc_requires_ffmpeg_filter_pipe(video)
-                or fel_requested(video)):
+        if _nvencc_requires_ffmpeg_filter_pipe(video) or fel_requested(video):
             return True
-        # NVEncC débruite lui-même, sauf si son entrée passe par FFmpeg (playlist, tone mapping, base IPT).
         try:
             single = dataclasses.replace(config, video=video, video_tracks=[video])
             return _nvencc_needs_ffmpeg_pipe(self._resolve_nvencc_input_routing(single), video)
         except EncodeError:
             return False
+
+    def _nlmeans_reduces_depth(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
+        """NLMeans exécuté par le filtre processeur 8 bits de FFmpeg sur des images de plus de 8 bits."""
+        if (video.codec == "copy" or not video.filters.nlmeans_enabled or video.nlmeans_vulkan
+                or not (video.source_bit_depth > 8 or video.p5_to_hdr10)):
+            return False
+        return not _is_nvencc_codec_runtime(video.codec) or self._nvencc_filters_through_ffmpeg(config, video)
 
     def _nlmeans_depth_errors(self, config: EncodeConfig) -> list[str]:
         """NLMeans d'une source de plus de 8 bits sans Vulkan utilisable : choix explicite exigé (jamais de réduction à
@@ -4609,8 +4627,9 @@ class EncodeWorkflow(QObject):
         if not measure:
             return video
         self.log_message.emit("INFO", prefix + f"MaxCLL/MaxFALL mesurés sur {engine_image_label(video)} (statistiques du moteur).")
-        return dataclasses.replace(video, restore_source_light_levels=video.max_cll, max_cll="",
-                                   static_hdr_light_level_source="restore_frame_statistics")
+        from core.fel.preparation import measured_by_engine
+
+        return measured_by_engine(video)
 
     def _restoration_validation_errors(self, config: EncodeConfig) -> list[str]:
         """Contrôles propres à la Restauration et à la Netteté (outil, capacités, cadence, entrelacement).

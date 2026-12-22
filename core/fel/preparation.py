@@ -60,7 +60,18 @@ def recomputes_hdr10plus(video: VideoEncodeSettings) -> bool:
 
 
 #: Provenances des MaxCLL/MaxFALL déduites automatiquement (source, RPU) : remplacées par la mesure.
-_AUTOMATIC_LIGHT_LEVELS = {"source", "rpu_estimate", "source_metadata"}
+_AUTOMATIC_LIGHT_LEVELS = {"source", "rpu_estimate", "source_metadata", "fel_rpu_l1_estimate"}
+#: Provenances estimées depuis le RPU : jamais conservées face à une mesure.
+_ESTIMATED_LIGHT_LEVELS = {"rpu_estimate", "fel_rpu_l1_estimate"}
+
+
+def measured_by_engine(video: VideoEncodeSettings) -> VideoEncodeSettings:
+    """MaxCLL/MaxFALL différés jusqu'aux statistiques du moteur vidéo ; ceux que déclare la source (pas une
+    estimation) restent la référence de ``written_light_levels``."""
+    provenance = video.static_hdr_light_level_source or video.static_hdr_metadata_source
+    declared = "" if provenance in _ESTIMATED_LIGHT_LEVELS else video.max_cll
+    return replace(video, restore_source_light_levels=declared, max_cll="",
+                   static_hdr_light_level_source="restore_frame_statistics")
 
 
 def measures_light_levels(video: VideoEncodeSettings) -> bool:
@@ -175,8 +186,11 @@ def fallback_video(video: VideoEncodeSettings) -> VideoEncodeSettings:
                        max_cll=context.original_max_cll, static_hdr_light_level_source=context.original_light_source)
     if video.generate_hdr10plus and video.hdr10plus_generation_method in _FEL_GENERATION_METHODS:
         restored = replace(restored, generated_hdr10plus_json=None, hdr10plus_generation_method="")
-    return replace(restored, master_display=context.original_master_display) if context.original_master_display \
-        else restored
+    if context.original_master_display:
+        restored = replace(restored, master_display=context.original_master_display)
+    # Image du BL encore débruitée ou accentuée : sa luminance reste mesurée par le moteur.
+    measured = video.static_hdr_light_level_source == "restore_frame_statistics"
+    return measured_by_engine(restored) if measured else restored
 
 
 _LUMINANCE = re.compile(r"L\(\s*\d+\s*,\s*\d+\s*\)")

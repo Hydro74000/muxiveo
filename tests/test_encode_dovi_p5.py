@@ -511,6 +511,33 @@ def test_copy_keep_p7_is_never_analysed_or_converted(tmp_path, qt_app):
     assert prepared.video == config.video
 
 
+def test_engine_measurement_replaces_the_p5_estimate(tmp_path, qt_app, monkeypatch):
+    """P5 débruité ou accentué : MaxCLL/MaxFALL mesurés par le moteur, jamais l'estimation tirée du RPU."""
+    from types import SimpleNamespace
+
+    from core.workflows.encode.models import SharpnessSettings
+
+    _ = qt_app
+    wf = _workflow()
+    module = "core.workflows.encode.workflow."
+    monkeypatch.setattr(module + "_rife_supports", lambda *_a, **_k: True)
+    monkeypatch.setattr(module + "_estimate_static_hdr_from_rpu", lambda *_a, **_k: SimpleNamespace(
+        master_display="G(1,1)B(1,1)R(1,1)WP(1,1)L(10000000,1)", max_cll="900,200", warnings=(),
+        describe_master_display=lambda: "", describe_light_levels=lambda: ""))
+    monkeypatch.setattr("core.workflows.encode.runtime.dovi_geometry.extract_dovi_rpu", lambda **_k: None)
+    monkeypatch.setattr(wf, "validate", lambda _config: [])
+    wf._rife_bin = "muxiveo-rife"
+    for sharpness in (SharpnessSettings(True), SharpnessSettings(False)):
+        config = _config(tmp_path, codec="libx265", inject_hdr_meta=True, sharpness=sharpness)
+        video = wf.prepare_dovi_sources(config, work_dir=tmp_path).video
+        assert video.master_display.startswith("G(1,1)")
+        if sharpness.enabled:
+            assert (video.max_cll, video.static_hdr_light_level_source) == ("", "restore_frame_statistics")
+            assert video.restore_source_light_levels == ""  # estimation : jamais conservée face à la mesure
+        else:
+            assert (video.max_cll, video.static_hdr_light_level_source) == ("900,200", "rpu_estimate")
+
+
 def test_validation_refuses_impossible_dovi_combinations(tmp_path, qt_app):
     _ = qt_app
     errors = _workflow(P5)._dovi_policy_errors(
