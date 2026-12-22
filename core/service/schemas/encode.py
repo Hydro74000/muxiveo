@@ -94,6 +94,14 @@ class RestorationSpec(Model):
 
 
 @dataclass(frozen=True)
+class SharpnessSpec(Model):
+    """Netteté : accentue la luma de toutes les images produites, après débruitage et interpolation."""
+
+    enabled: bool | None = None
+    level: Literal["light", "medium", "strong"] | None = None
+
+
+@dataclass(frozen=True)
 class StaticHdrSpec(Model):
     """HDR10 statique : ``source`` (valeurs de la source), ``manual`` (saisies), ``off`` (non écrit)."""
 
@@ -157,6 +165,7 @@ class VideoEncodeSpec(Model):
     filters: FilterSpec | None = None
     interpolation: InterpolationSpec | None = None
     restoration: RestorationSpec | None = None
+    sharpness: SharpnessSpec | None = None
     static_hdr: StaticHdrSpec | None = None
     dolby_vision: DolbyVisionSpec | None = None
     hdr10plus: Hdr10PlusSpec | None = None

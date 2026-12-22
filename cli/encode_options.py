@@ -29,6 +29,8 @@ def add_encode_options(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--deinterlace", action="store_true", help="Désentrelacement YADIF.")
     group.add_argument("--denoise", metavar="mvo-r2[:NIVEAU]|nlmeans[:FORCE]|off",
                        help="Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; off le désactive.")
+    group.add_argument("--sharpness", choices=("off", "light", "medium", "strong"),
+                       help="Netteté : accentue les contours de toutes les images, après débruitage et interpolation.")
     group.add_argument("--interpolate", metavar="xN|CADENCE",
                        help="Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001).")
     group.add_argument("--interpolation-preset", choices=("fast", "balanced", "quality", "ultra", "light"))
@@ -113,6 +115,9 @@ def _video_spec(args: argparse.Namespace) -> dict[str, Any]:
             spec["restoration"] = {"enabled": False}
         else:
             raise JobError("--denoise : mvo-r2[:NIVEAU], nlmeans[:FORCE] ou off attendu.", EXIT_ARGS)
+    sharpness = getattr(args, "sharpness", None)
+    if sharpness:
+        spec["sharpness"] = {"enabled": False} if sharpness == "off" else {"enabled": True, "level": sharpness}
     interpolate = getattr(args, "interpolate", None)
     if interpolate:
         text = interpolate.strip().lower()

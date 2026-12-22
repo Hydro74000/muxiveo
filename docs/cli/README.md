@@ -796,13 +796,13 @@ ffprobe, `index` rang parmi les pistes vidéo, ou `entry_id`) → options courte
 bandes noires comme le bouton Auto-crop ; sinon `top` / `bottom` / `left` / `right` en pixels),
 `resize`, `filters` (YADIF, deblock, NLMeans…), `interpolation` (MVO-RIFE : `factor` ou
 `target_fps`, `quality`, `mode`), `restoration` (débruitage MVO-R2 : `level`, `mode`, `animation`,
-`sharpen`), `static_hdr` (`mode` `source` / `manual` / `off`, `master_display`, `max_cll`,
+`sharpen`), `sharpness` (netteté, après débruitage et interpolation : `level` `light` / `medium` / `strong`), `static_hdr` (`mode` `source` / `manual` / `off`, `master_display`, `max_cll`,
 `estimate` `fast` / `precise`), `dolby_vision` (`mode` `copy` / `off`, `profile`), `hdr10plus`
 (`mode` `copy` / `generate` / `off` ; `generate` : HDR10+ généré depuis le Dolby Vision de la source, mesuré sur
 l'image par l'extension mvo-fel sinon estimé depuis le L1 du RPU, remplace celui de la source, Copy compris
 sauf source HEVC brute `.hevc` / `.h265` (sans horodatage : remuxer d'abord en MKV) ; NVEncC : préfiltres FFmpeg
 — deblock, chroma_smooth, crop ou resize en % — refusés hors intégration FEL), `fel` (`bake`, `precision`, `device`, `hdr10plus`), `tonemap` (`enabled`,
-`algorithm`). Fournir un bloc `resize`, `interpolation` ou `restoration` l'active (sauf
+`algorithm`). Fournir un bloc `resize`, `interpolation`, `restoration` ou `sharpness` l'active (sauf
 `"enabled": false`). Le bloc est validé strictement : clé inconnue ou valeur hors bornes refusée.
 
 **Audio** : `audio[]` = `select`, `codec` (`copy`, `aac`, `ac3`, `eac3`, `flac`), `bitrate_kbps`

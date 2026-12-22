@@ -43,7 +43,7 @@ from core.workflows.encode import (
     TONEMAP_ALGORITHMS, EncodeConfig,
     EncodePreviewRequest,
     EncodePreset, EncodeWorkflow, HardwareEncoderDetector,
-    FrameInterpolationSettings, ProfileManager, QualityMode, RestoreSettings, VideoCropSettings, VideoEncodeSettings,
+    FrameInterpolationSettings, ProfileManager, QualityMode, RestoreSettings, SharpnessSettings, VideoCropSettings, VideoEncodeSettings,
     VideoFilterSettings, VideoResizeSettings, VideoTrackEncodePlan, presets_for_codec,
 )
 from core.workflows.encode.progress_tracking import progress_target
@@ -198,6 +198,21 @@ _RESTORE_LEVEL_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("Léger", "leger", "Léger : retire moins de grain, texture d'origine davantage préservée."),
     ("Moyen", "moyen", "Moyen : équilibre entre retrait du grain et texture, dosé plan par plan."),
     ("Fort", "fort", "Fort : retire le plus de grain, pour les grains épais ou le bruit numérique marqué."),
+)
+# Netteté : niveaux (libellé, valeur, badge).
+_SHARPNESS_LEVEL_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("Force : Légère", "light", "Netteté légère"),
+    ("Force : Moyenne", "medium", "Netteté moyenne"),
+    ("Force : Forte", "strong", "Netteté forte"),
+)
+_SHARPNESS_TIP = (
+    "Accentue les contours et les textures de toutes les images, après le débruitage et l'interpolation ; épargne les "
+    "aplats et le grain isolé, sans halo ni dépassement des hautes lumières. Le grain encore présent peut ressortir : "
+    "à associer au débruitage. Sortie en 10 bits en profondeur Auto."
+)
+_CLEAN_SHARP_TIP = (
+    "Image sans grain aux contours nets : règle le débruitage MVO-R2 (Moyen, mode Auto, netteté compensée) et la "
+    "Netteté (Moyenne). Chaque réglage reste modifiable ensuite."
 )
 _RESTORE_LEVEL_BADGES = {"auto": "Auto", "leger": "Léger", "moyen": "Moyen", "fort": "Fort"}
 
@@ -2173,6 +2188,24 @@ class EncodePanel(QWidget):
             self._trt_hint,
             self._rife_hint,
         ))
+        self._sharpness_available = False
+        self._sharpness_cb = QCheckBox("Netteté")
+        self._sharpness_cb.setStyleSheet(_checkbox_style())
+        self._sharpness_cb.toggled.connect(lambda _: self._rebuild_preview())
+        self._sharpness_level_combo = QComboBox()
+        self._sharpness_level_combo.setStyleSheet(_combo_style())
+        self._sharpness_level_combo.setToolTip("Force de la netteté.")
+        for label, value, _badge in _SHARPNESS_LEVEL_ITEMS:
+            self._sharpness_level_combo.addItem(label, value)
+        self._set_combo_data(self._sharpness_level_combo, SharpnessSettings().level)
+        self._sharpness_level_combo.currentIndexChanged.connect(lambda _: self._rebuild_preview())
+        self._clean_sharp_btn = _secondary_button("Rendu propre et net")
+        self._clean_sharp_btn.clicked.connect(lambda _=False: self._apply_clean_sharp())
+        fl.addWidget(self._build_filter_row(
+            self._sharpness_cb,
+            self._sharpness_level_combo,
+            self._clean_sharp_btn,
+        ))
         self._sync_interpolation_availability()
 
         cl.addWidget(self._filters_controls)
@@ -2243,6 +2276,46 @@ class EncodePanel(QWidget):
             self._denoise_fallback = False
             self._set_combo_data(combo, "mvo-r2")
         self._sync_denoise_controls()
+        self._sync_sharpness_availability()
+
+    def _sync_sharpness_availability(self) -> None:
+        """Netteté et bouton « Rendu propre et net » selon les capacités du moteur installé."""
+        installed = self._interpolation_tool_available()
+        rife = str(getattr(self._config, "tool_muxiveo_rife", "") or "")
+        capabilities = rife_capabilities(rife) if installed else None
+        available = capabilities is not None and capabilities.supports("sharpen")
+        self._sharpness_available = available
+        reason = ("Moteur vidéo MVO non installé : page Extensions." if not installed
+                  else "Netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).")
+        if not available and self._sharpness_cb.isChecked():
+            self._sharpness_cb.setChecked(False)
+        self._sharpness_cb.setEnabled(available)
+        self._sharpness_cb.setToolTip(translate_text(_SHARPNESS_TIP if available else reason))
+        self._sharpness_level_combo.setEnabled(available)
+        ready = available and self._r2_available and self._restore_sharpen_available
+        self._clean_sharp_btn.setEnabled(ready)
+        self._clean_sharp_btn.setToolTip(translate_text(_CLEAN_SHARP_TIP if ready else reason))
+
+    def _current_sharpness_settings(self) -> SharpnessSettings:
+        if not hasattr(self, "_sharpness_cb"):
+            return SharpnessSettings()
+        return SharpnessSettings(
+            enabled=self._sharpness_cb.isChecked() and self._sharpness_cb.isEnabled(),
+            level=str(self._sharpness_level_combo.currentData() or "medium"),
+        )
+
+    def _apply_sharpness_settings(self, sharpness: SharpnessSettings) -> None:
+        if not hasattr(self, "_sharpness_cb"):
+            return
+        self._set_combo_data(self._sharpness_level_combo, sharpness.level)
+        self._sharpness_cb.setChecked(sharpness.enabled and self._sharpness_available)
+
+    def _apply_clean_sharp(self) -> None:
+        """Bouton « Rendu propre et net » : règle MVO-R2 et la Netteté, sans état propre."""
+        self._apply_denoise_settings(self._current_filter_settings(),
+                                     RestoreSettings(enabled=True, level="moyen", mode="auto", sharpen=True))
+        self._apply_sharpness_settings(SharpnessSettings(enabled=True, level="medium"))
+        self._rebuild_preview()
 
     def _denoise_filter(self) -> str:
         """Filtre de débruitage sélectionné (« mvo-r2 » seulement si disponible)."""
@@ -4332,6 +4405,7 @@ class EncodePanel(QWidget):
             filters=vs.filters,
             interpolation=vs.interpolation,
             restoration=vs.restoration,
+            sharpness=vs.sharpness,
             bake_dovi_fel=vs.bake_dovi_fel,
             fel_device=vs.fel_device,
             fel_precision=vs.fel_precision,
@@ -5246,6 +5320,7 @@ class EncodePanel(QWidget):
             "filters": self._current_filter_settings(),
             "interpolation": self._current_interpolation_settings(),
             "restoration": self._current_restore_settings(),
+            "sharpness": self._current_sharpness_settings(),
             "inject_hdr_meta": self._inject_hdr_cb.isChecked(),
             "hdr_disabled_by_codec": self._hdr_disabled_by_codec,
             "dynamic_hdr_disabled_by_codec": self._dynamic_hdr_disabled_by_codec,
@@ -5438,12 +5513,16 @@ class EncodePanel(QWidget):
             if self._trt_plugin_dir and getattr(self._trt_state, "ready", False):
                 badge += " TRT"
             badges.append(badge)
+        sharpness = SharpnessSettings.from_value(state.get("sharpness"))
+        if sharpness.is_active():
+            badges.append(translate_text(
+                next(badge for _label, value, badge in _SHARPNESS_LEVEL_ITEMS if value == sharpness.level)))
         codec = self._video_state_target_codec(state)
         if badges and is_nvencc_codec(codec):
             # V18b : NVEncC filtre lui-même, sauf préfiltres sans équivalent ou RIFE (pipe FFmpeg).
             piped = nvencc_requires_ffmpeg_filter_pipe(VideoEncodeSettings(
                 codec=codec, resize=resize, crop=crop, filters=filters, interpolation=interpolation,
-                restoration=restoration,
+                restoration=restoration, sharpness=sharpness,
             ))
             badges.append(translate_text("Filtres FFmpeg") if piped else translate_text("Filtres NVEncC"))
         return tuple(badges)
@@ -5479,6 +5558,7 @@ class EncodePanel(QWidget):
             or bool(VideoFilterSettings.from_value(state.get("filters")).is_active())
             or bool(FrameInterpolationSettings.from_value(state.get("interpolation")).is_active())
             or bool(RestoreSettings.from_value(state.get("restoration")).is_active())
+            or bool(SharpnessSettings.from_value(state.get("sharpness")).is_active())
             or bool(state.get("inject_hdr_meta"))
             or bool(state.get("tonemap_to_sdr"))
             or bool(state.get("extra_params"))
@@ -5584,6 +5664,7 @@ class EncodePanel(QWidget):
             self._apply_interpolation_settings(FrameInterpolationSettings.from_value(state.get("interpolation")))
             self._apply_denoise_settings(VideoFilterSettings.from_value(state.get("filters")),
                                          RestoreSettings.from_value(state.get("restoration")))
+            self._apply_sharpness_settings(SharpnessSettings.from_value(state.get("sharpness")))
             # Profil Dolby Vision avant les cases : leurs signaux lisent l'état complet de la piste.
             self._dovi_profile_choice = NORMALIZE_P81 if str(state.get("dovi_profile") or "0").strip() == NORMALIZE_P81 else "0"
             self._inject_hdr_cb.setChecked(bool(state.get("inject_hdr_meta")))
@@ -6024,6 +6105,7 @@ class EncodePanel(QWidget):
             filters=self._current_filter_settings(),
             interpolation=self._current_interpolation_settings(),
             restoration=self._current_restore_settings(),
+            sharpness=self._current_sharpness_settings(),
             inject_hdr_meta=inject_hdr_meta,
             master_display=master_display,
             max_cll=max_cll,

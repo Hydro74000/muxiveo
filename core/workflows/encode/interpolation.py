@@ -525,20 +525,46 @@ def restore_args_for(video: VideoEncodeSettings, source: InterpolationSource, *,
                      cancel_event: threading.Event | None = None) -> list[str]:
     """Options de Restauration d'une piste ([] sans Restauration) : transfert des images transmises, contenu animé
     (réglage « on », ou « auto » avec ``animation`` : genre TMDB), tramage 8 bits si la sortie est en 8 bits,
-    compensation de netteté si le moteur ``rife_bin`` la propose, statistiques des trames si MaxCLL/MaxFALL sont
-    mesurés sur l'image débruitée."""
+    compensation de netteté si le moteur ``rife_bin`` la propose."""
     if not video.restores():
         return []
     from core.workflows.encode.domain.codecs import resolve_output_bit_depth
     settings = video.restoration
     animated = settings.animation == "on" or (settings.animation == "auto" and animation)
+    # Tramage 8 bits seulement si le débruitage est le dernier traitement ; sinon il quantifierait au milieu de la
+    # chaîne (la réduction vient alors à l'écriture, ``engine_filter_args``, ou de l'encodeur).
+    last = not video.sharpens() and not video.interpolates()
     args = restore_engine_args(settings, transfer=restore_transfer(source), model_dir=model_dir, animation=animated,
-                               dither="8" if resolve_output_bit_depth(video) == 8 else "auto",
+                               dither="8" if last and resolve_output_bit_depth(video) == 8 else "auto",
                                sharpen=bool(rife_bin) and settings.sharpen
                                and rife_supports(rife_bin, "restore-sharpen", cancel_event),
                                fast=restore_fast(video, source,
                                                  rife_capabilities(rife_bin, cancel_event) if rife_bin else None))
-    if video.restore_statistics is not None:  # MaxCLL/MaxFALL de l'image débruitée (sources PQ)
+    return args
+
+
+# Netteté (--sharpen) : force par niveau, calibrée sur banc (internal-docs/benchmarks/2026-12-22-nettete.md)
+SHARPNESS_LEVELS: dict[str, float] = {"light": 0.75, "medium": 1.25, "strong": 2.0}
+
+
+def engine_filter_args(video: VideoEncodeSettings, source: InterpolationSource, *, model_dir: str = "",
+                       animation: bool = False, rife_bin: str = "",
+                       cancel_event: threading.Event | None = None) -> list[str]:
+    """Options des traitements d'image du moteur ([] sans Restauration ni Netteté) : Restauration, Netteté, réduction
+    unique à 8 bits à l'écriture, statistiques des trames si MaxCLL/MaxFALL ou les métadonnées sont contrôlés."""
+    if not video.engine_filters():
+        return []
+    from core.workflows.encode.domain.codecs import resolve_output_bit_depth
+    args = restore_args_for(video, source, model_dir=model_dir, animation=animation, rife_bin=rife_bin,
+                            cancel_event=cancel_event)
+    if not args:
+        args = ["--transfer", restore_transfer(source) or "sdr"]
+    if video.sharpens():
+        args.extend(["--sharpen", f"{SHARPNESS_LEVELS[video.sharpness.level]:g}"])
+    if (resolve_output_bit_depth(video) == 8 and "--restore-dither" not in args and rife_bin
+            and rife_supports(rife_bin, "output-depth", cancel_event)):
+        args.extend(["--output-depth", "8"])  # moteur antérieur : réduction en fin de chaîne par l'encodeur
+    if video.restore_statistics is not None:  # luminance de l'image traitée (sources PQ)
         args.extend(["--frame-statistics", str(video.restore_statistics)])
         if video.restore_source_statistics is not None:
             args.extend(["--source-statistics", str(video.restore_source_statistics)])
@@ -564,8 +590,8 @@ def build_rife_stage(
 ) -> list[str]:
     """Étage 2 : muxiveo-rife (y4m stdin → y4m stdout), facteur entier ou cadence cible.
 
-    ``restore_args`` (``restore_engine_args``) : Restauration avant l'interpolation ; ``interpolate=False`` :
-    Restauration seule (``--factor 1``, sans les options d'interpolation).
+    ``restore_args`` (``engine_filter_args``) : Restauration avant l'interpolation, Netteté après ;
+    ``interpolate=False`` : ces traitements seuls (``--factor 1``, sans les options d'interpolation).
 
     ``mode="fast"`` : flux optique calculé à demi-résolution (``--uhd``) ;
     ``tta`` > 1 : moyenne de ``tta`` passes (sens inverse, miroirs), coût x ``tta``.
@@ -717,6 +743,7 @@ RESTORE_MIN_VERSION = (1, 12, 0)  # premier muxiveo-rife à étage de Restaurati
 # détail + 0,044, grain + 0,016, pompage inchangé) ; le moteur ne rend jamais plus que ce que le débruitage a retiré.
 # Option du moteur détectée par ses capacités
 RESTORE_SHARPEN_STRENGTH = 1.0
+SHARPEN_MIN_VERSION = (1, 16, 0)  # premier muxiveo-rife à étage de Netteté (--sharpen)
 
 
 def restore_model_name(restore: RestoreSettings) -> str:
@@ -744,6 +771,20 @@ def restore_support_errors(capabilities: RifeCapabilities | None, restore: Resto
         mode = " du mode rapide" if restore.mode == "fast" else ""
         return [f"MVO-R2 : graphes{mode} « {model} » absents de l'extension muxiveo-rife {label} ; "
                 f"{_RIFE_UPDATE_HINT}."]
+    return []
+
+
+def sharpen_support_errors(capabilities: RifeCapabilities | None) -> list[str]:
+    """Netteté non prise en charge par le binaire ; capacités illisibles (None) : aucun blocage ici."""
+    if capabilities is None:
+        return []
+    label = capabilities.label
+    if capabilities.contract != MVO_RIFE_CONTRACT:
+        return [f"Netteté : muxiveo-rife {label} (contrat {capabilities.contract}) incompatible avec "
+                f"cette version de Muxiveo ; {_RIFE_UPDATE_HINT}."]
+    if not capabilities.supports("sharpen"):
+        return [f"Netteté : muxiveo-rife {'.'.join(map(str, SHARPEN_MIN_VERSION))} ou plus récent requis "
+                f"(installé : {label}) ; {_RIFE_UPDATE_HINT}."]
     return []
 
 
@@ -1365,6 +1406,10 @@ __all__ = [
     "restore_model_name",
     "restore_support_errors",
     "restore_args_for",
+    "engine_filter_args",
+    "SHARPNESS_LEVELS",
+    "SHARPEN_MIN_VERSION",
+    "sharpen_support_errors",
     "restore_engine_width",
     "restore_fast",
     "restore_engine_args",

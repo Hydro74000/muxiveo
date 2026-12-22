@@ -63,7 +63,7 @@ def _preset_from_args(args: argparse.Namespace) -> dict[str, Any]:
     spec = dict((block.get("video") or {}).get("default") or {})
     preset: dict[str, Any] = {"name": args.name, "description": args.description}
     for key in ("codec", "rate_control", "crf", "cq", "bitrate_kbps", "extra_params", "bit_depth", "crop", "resize",
-                "filters", "interpolation", "restoration"):
+                "filters", "interpolation", "restoration", "sharpness"):
         if key in spec:
             preset[key] = spec.pop(key)
     if "encoder_preset" in spec:
@@ -80,7 +80,7 @@ def _preset_from_args(args: argparse.Namespace) -> dict[str, Any]:
             if key in (spec.get(nested) or {}):
                 preset[target] = spec[nested][key]
         spec.pop(nested, None)
-    for key in ("crop", "resize", "interpolation", "restoration"):
+    for key in ("crop", "resize", "interpolation", "restoration", "sharpness"):
         if isinstance(preset.get(key), dict) and "enabled" not in preset[key] and key != "crop":
             preset[key] = {"enabled": True, **preset[key]}
     if isinstance(preset.get("crop"), dict):

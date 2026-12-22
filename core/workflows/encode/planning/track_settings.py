@@ -29,6 +29,7 @@ from core.workflows.encode.models import (
     FrameInterpolationSettings,
     QualityMode,
     RestoreSettings,
+    SharpnessSettings,
     VideoCropSettings,
     VideoEncodeSettings,
     VideoFilterSettings,
@@ -58,6 +59,7 @@ PER_SOURCE_HDR_KEYS: tuple[str, ...] = (
 PRESET_FIELDS: tuple[str, ...] = (
     "codec", "quality_mode", "rate_control", "crf", "cq", "bitrate_kbps", "target_size_mb", "preset",
     "extra_params", "bit_depth", "resize", "crop", "filters", "interpolation", "restoration",
+    "sharpness",
     "bake_dovi_fel", "fel_device", "fel_precision", "fel_hdr10plus", "generate_hdr10plus", "tonemap_algorithm",
 )
 
@@ -620,6 +622,7 @@ def default_video_state(ctx: SourceVideoContext, env: EncoderEnvironment | None 
         "filters": VideoFilterSettings(),
         "interpolation": FrameInterpolationSettings(),
         "restoration": RestoreSettings(),
+        "sharpness": SharpnessSettings(),
         "inject_hdr_meta": is_hdr_source,
         "master_display": ctx.master_display,
         "max_cll": ctx.max_cll,
@@ -847,6 +850,7 @@ def video_settings_from_state(
         filters=VideoFilterSettings.from_value(state.get("filters")),
         interpolation=FrameInterpolationSettings.from_value(state.get("interpolation")),
         restoration=RestoreSettings.from_value(state.get("restoration")),
+        sharpness=SharpnessSettings.from_value(state.get("sharpness")),
         inject_hdr_meta=inject_hdr_meta,
         master_display=master_display,
         max_cll=max_cll,

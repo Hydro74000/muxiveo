@@ -162,6 +162,8 @@ When recompression, codec conversion, or size reduction is needed, the Encoding 
 * **Sharpness compensation**: restores part of the fine detail removed, only where it is stable from frame to frame.
 * **HDR, Dolby Vision, FEL**: 10-bit processing, MaxCLL / MaxFALL kept or measured on the denoised picture, dynamic metadata copied and checked; denoising then interpolation in a single pass.
 
+* **Sharpness** (optional, off by default): sharpens edges and textures in every frame as the last processing step, with no halos and no highlight overshoot; the "Clean and sharp look" button sets denoising and sharpness together.
+
 > 📖 See the [MVO-R2 Denoising Guide](https://github.com/Hydro74000/Muxiveo/wiki/Debruitage-MVO-R2).
 
 ### 🏎️ AI Frame Interpolation (MVO-RIFE)

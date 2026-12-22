@@ -33,7 +33,7 @@ from core.workflows.encode.interpolation import (
     build_decode_stage,
     build_rife_stage,
     decode_normalization_rate,
-    restore_args_for,
+    engine_filter_args,
 )
 from core.workflows.encode.models import EncodeConfig, EncodeError, QualityMode, VideoEncodeSettings
 from core.workflows.encode.runtime_helpers import VideoPreparationResourcePolicy, VideoTrackPrepSpec
@@ -142,7 +142,7 @@ class VideoOnlyCommandBuilder:
         """
         cb = self._cb
         if not cb.rife_bin or cb.interpolation_source is None:
-            raise EncodeError("Moteur muxiveo-rife introuvable (interpolation d'images, débruitage MVO-R2).")
+            raise EncodeError("Moteur muxiveo-rife introuvable (interpolation d'images, débruitage MVO-R2, Netteté).")
         domain = cb.codec_domain_callbacks()
         info = cb.interpolation_source(video, source)
         settings = video.interpolation
@@ -158,7 +158,7 @@ class VideoOnlyCommandBuilder:
         decode_vf = ",".join(part for part in (
             build_vf(video),
             f"fps={rate}" if rate else "",
-            f"format={RESTORE_DECODE_FORMAT}" if video.restores() else "",
+            f"format={RESTORE_DECODE_FORMAT}" if video.engine_filters() else "",
         ) if part)
         decode = build_decode_stage(
             cb.ffmpeg_bin,
@@ -182,7 +182,7 @@ class VideoOnlyCommandBuilder:
             trt_plugin=trt_plugin,
             trt_cache=trt_cache,
             interpolate=video.interpolates(),
-            restore_args=restore_args_for(video, info, rife_bin=cb.rife_bin, cancel_event=probe_cancel),
+            restore_args=engine_filter_args(video, info, rife_bin=cb.rife_bin, cancel_event=probe_cancel),
             cancel_event=probe_cancel,
         )
 

@@ -351,6 +351,27 @@ class RestoreSettings:
         return _dataclass_from_value(cls, value)
 
 
+SHARPNESS_CHOICES = ("light", "medium", "strong")
+
+
+@dataclass
+class SharpnessSettings:
+    """Netteté (muxiveo-rife ``--sharpen``) : accentue la luma de toutes les images produites, en dernier."""
+    enabled: bool = False
+    level: str = "medium"       # light | medium | strong (interpolation.SHARPNESS_LEVELS)
+
+    def __post_init__(self) -> None:
+        if self.level not in SHARPNESS_CHOICES:
+            self.level = "medium"
+
+    def is_active(self) -> bool:
+        return bool(self.enabled)
+
+    @classmethod
+    def from_value(cls, value: object) -> "SharpnessSettings":
+        return _dataclass_from_value(cls, value)
+
+
 def fel_hdr10plus_choice(value: object) -> str:
     """HDR10+ d'une sortie FEL : « recompute » (défaut) ou « source » ; valeur inconnue → défaut."""
     return value if isinstance(value, str) and value in {"recompute", "source"} else "recompute"
@@ -398,6 +419,7 @@ class VideoEncodeSettings:
     filters:          VideoFilterSettings = field(default_factory=VideoFilterSettings)
     interpolation:    FrameInterpolationSettings = field(default_factory=FrameInterpolationSettings)
     restoration:      RestoreSettings = field(default_factory=RestoreSettings)
+    sharpness:        SharpnessSettings = field(default_factory=SharpnessSettings)
     # HDR statique
     inject_hdr_meta:  bool         = False
     master_display:   str          = ""   # ex. "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(40000000,50)"
@@ -489,6 +511,7 @@ class VideoEncodeSettings:
         self.filters = VideoFilterSettings.from_value(self.filters)
         self.interpolation = FrameInterpolationSettings.from_value(self.interpolation)
         self.restoration = RestoreSettings.from_value(self.restoration)
+        self.sharpness = SharpnessSettings.from_value(self.sharpness)
         from core.fel.devices import device_choice, precision_choice
         self.fel_device = device_choice(self.fel_device)
         self.fel_precision = precision_choice(self.fel_precision)
@@ -510,6 +533,7 @@ class VideoEncodeSettings:
             or self.filters.is_active()
             or self.interpolation.is_active()
             or self.restoration.is_active()
+            or self.sharpness.is_active()
             or self.tonemap_to_sdr
             or self.p5_to_hdr10
         )
@@ -522,10 +546,19 @@ class VideoEncodeSettings:
         """Restauration active sur une piste réencodée."""
         return self.codec != "copy" and self.restoration.is_active()
 
+    def sharpens(self) -> bool:
+        """Netteté active sur une piste réencodée."""
+        return self.codec != "copy" and self.sharpness.is_active()
+
+    def engine_filters(self) -> bool:
+        """Traitement d'image du moteur (Restauration, Netteté) : images transmises en 10 bits, profondeur Auto en 10
+        bits, luminance de la sortie mesurée."""
+        return self.restores() or self.sharpens()
+
     def uses_engine(self) -> bool:
-        """Moteur muxiveo-rife dans le pipeline (interpolation et / ou Restauration) : images transmises en y4m,
+        """Moteur muxiveo-rife dans le pipeline (interpolation, Restauration, Netteté) : images transmises en y4m,
         sans marquage couleur ni métadonnées (rétablis par l'encodeur)."""
-        return self.interpolates() or self.restores()
+        return self.interpolates() or self.engine_filters()
 
     def frame_ratio(self, source_rate: str | None = None) -> Fraction:
         """Trames encodées par trame source (1 sans interpolation ; x2,5 pour 23,976 -> 59,94)."""
@@ -757,6 +790,7 @@ class EncodePreset:
     filters:                    VideoFilterSettings = field(default_factory=VideoFilterSettings)
     interpolation:              FrameInterpolationSettings = field(default_factory=FrameInterpolationSettings)
     restoration:                RestoreSettings = field(default_factory=RestoreSettings)
+    sharpness:                  SharpnessSettings = field(default_factory=SharpnessSettings)
     inject_hdr_meta:            bool = False
     fel_device: str = "auto"
     fel_precision: str = "exact"  # Profils antérieurs : Lent (recommandé).
@@ -777,6 +811,7 @@ class EncodePreset:
         self.filters = VideoFilterSettings.from_value(self.filters)
         self.interpolation = FrameInterpolationSettings.from_value(self.interpolation)
         self.restoration = RestoreSettings.from_value(self.restoration)
+        self.sharpness = SharpnessSettings.from_value(self.sharpness)
         from core.fel.devices import device_choice, precision_choice
         self.fel_device = device_choice(self.fel_device)
         self.fel_precision = precision_choice(self.fel_precision)
@@ -802,6 +837,7 @@ class EncodePreset:
             filters=self.filters,
             interpolation=self.interpolation,
             restoration=self.restoration,
+            sharpness=self.sharpness,
             inject_hdr_meta=self.inject_hdr_meta,
             bake_dovi_fel=self.bake_dovi_fel,
             fel_device=self.fel_device,

@@ -45,6 +45,7 @@ from core.workflows.encode.models import (
     FrameInterpolationSettings,
     QualityMode,
     RestoreSettings,
+    SharpnessSettings,
     VideoCropSettings,
     VideoEncodeSettings,
     VideoFilterSettings,
@@ -207,6 +208,8 @@ def apply_video_spec(state: dict[str, object], spec: VideoEncodeSpec,
     if spec.restoration is not None:
         state["restoration"] = _merge(state.get("restoration"), spec.restoration, RestoreSettings,
                                       enable_on_presence=True)
+    if spec.sharpness is not None:
+        state["sharpness"] = _merge(state.get("sharpness"), spec.sharpness, SharpnessSettings, enable_on_presence=True)
     if spec.static_hdr is not None and spec.static_hdr.estimate is not None:
         # Analyse HDR10 P5→P8.1 (règle du panneau : sur champs vides) : valeurs de la source, aucune saisie, HDR10
         # injecté. Une couche la demande ou la retire en entier (les fusions de documents l'isolent, ``json_io``).
@@ -315,7 +318,7 @@ def _plan_entry(source: SourceInput, track: TrackEntry, settings: VideoEncodeSet
             entry.pop(key, None)
     if settings.codec != "copy":
         entry["output_bit_depth"] = resolve_output_bit_depth(settings)
-    for key in ("crop", "resize", "filters", "interpolation", "restoration"):
+    for key in ("crop", "resize", "filters", "interpolation", "restoration", "sharpness"):
         entry[key] = dataclasses.asdict(getattr(settings, key))
     return entry
 

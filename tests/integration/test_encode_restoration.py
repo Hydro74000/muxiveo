@@ -23,9 +23,15 @@ from core.workflows.encode import (
     FrameInterpolationSettings,
     QualityMode,
     RestoreSettings,
+    SharpnessSettings,
     VideoEncodeSettings,
 )
-from core.workflows.encode.interpolation import RESTORE_SHARPEN_STRENGTH, RifeCapabilities, rife_capabilities
+from core.workflows.encode.interpolation import (
+    RESTORE_SHARPEN_STRENGTH,
+    SHARPNESS_LEVELS,
+    RifeCapabilities,
+    rife_capabilities,
+)
 from tests.integration._synth import ffprobe_json, streams_of_type, wait_task
 
 
@@ -225,6 +231,61 @@ def test_restoration_hdr10_measures_light_levels(tmp_path: Path, codec: str, dec
                if "restore-sharpen" in (rife_capabilities(str(RIFE_BIN)) or _NO_CAPS).options else [])
     assert colour == sei == ((1000, 400) if declared else _measured(src, "--restore", "fort", *sharpen))
     assert _frames(out) == _frames(src)
+
+
+_HARDWARE = set(os.environ.get("MUXIVEO_TEST_HW", "").split(","))
+_NVENC = pytest.mark.skipif("nvenc" not in _HARDWARE, reason="Activer MUXIVEO_TEST_HW=nvenc")
+_NVENCC = pytest.mark.skipif("nvencc" not in _HARDWARE or not shutil.which("nvencc"),
+                             reason="Activer MUXIVEO_TEST_HW=nvencc (NVEncC requis)")
+
+
+@pytest.mark.parametrize("codec", ["libx265", pytest.param("hevc_nvenc", marks=_NVENC),
+                                   pytest.param("nvencc_hevc", marks=_NVENCC)])
+@pytest.mark.parametrize("chain", ["sharp", "clean-sharp-x2", "sharp-8"])
+def test_sharpness(tmp_path: Path, codec: str, chain: str) -> None:
+    """Netteté seule, avec MVO-R2 et interpolation, et en sortie 8 bits : nombre d'images, profondeur, MaxCLL/MaxFALL
+    de l'image accentuée ; une seule réduction à 8 bits, demandée au moteur à l'écriture."""
+    if not {"sharpen", "output-depth"} <= (rife_capabilities(str(RIFE_BIN)) or _NO_CAPS).options:
+        pytest.skip("muxiveo-rife sans --sharpen")
+    src = tmp_path / "hdr.mkv"
+    _hdr10_source(src)
+    double, eight = chain == "clean-sharp-x2", chain == "sharp-8"
+    out = tmp_path / f"{chain}-{codec}.mkv"
+    cfg = EncodeConfig(
+        source=src, output=out,
+        video=VideoEncodeSettings(
+            codec=codec, quality_mode=QualityMode.CRF if codec == "libx265" else QualityMode.CQ, crf=8, cq=12,
+            preset={"libx265": "ultrafast", "hevc_nvenc": "p4", "nvencc_hevc": "P4"}[codec],
+            source_color_transfer="smpte2084", source_bit_depth=10, bit_depth="8" if eight else "auto",
+            tonemap_to_sdr=eight, inject_hdr_meta=not eight, master_display="" if eight else _MASTER_DISPLAY,
+            static_hdr_light_level_source="source", sharpness=SharpnessSettings(True, "strong"),
+            restoration=RestoreSettings(enabled=double, level="moyen"),
+            interpolation=FrameInterpolationSettings(enabled=double, factor=2, quality="fast"),
+        ),
+        audio_tracks=[AudioTrackSettings(stream_index=1, codec="copy")],
+        copy_subtitles=False, keep_chapters=False, duration_s=DURATION, work_dir=tmp_path / "work",
+    )
+    wf = EncodeWorkflow(ffmpeg_bin="ffmpeg", nvencc_bin=shutil.which("nvencc"), rife_bin=RIFE_BIN,
+                        ffmpeg_threads=2, generate_nfo=False)
+    logs: list[str] = []
+    wf.log_message.connect(lambda level, message: logs.append(f"{level}: {message}"))
+    assert wf.validate(cfg) == []
+    state = wait_task(wf.run(cfg), timeout=300.0)
+    assert state["failed"] is None, f"Encode failed: {state['failed']}"
+    # NVEncC ne journalise pas sa commande : options lues dans l'aperçu, effet contrôlé par les valeurs mesurées
+    text = "\n".join([*logs, *(str(line) for line in state["progress"]), wf.preview_command(cfg)])
+    assert f"--sharpen {SHARPNESS_LEVELS['strong']:g}" in text and ("--output-depth 8" in text) is eight
+    [video] = streams_of_type(ffprobe_json(out), "video")
+    assert video["pix_fmt"] == ("yuv420p" if eight else "yuv420p10le")
+    assert _frames(out) == (2 if double else 1) * _frames(src)
+    if eight:
+        return
+    image = "l'image débruitée et accentuée" if double else "l'image accentuée"
+    assert f"MaxCLL/MaxFALL exacts de {image}" in text
+    colour, sei = _light_levels(out)
+    assert colour == sei
+    if not double:
+        assert colour == _measured(src, "--sharpen", f"{SHARPNESS_LEVELS['strong']:g}")
 
 
 def _media(cmd: list[str]) -> str:

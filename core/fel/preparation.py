@@ -109,7 +109,7 @@ def prepare_fel(
         plan = FelDevicePlan(choice, devices, video, log, precision_supported=precision_supported(engine))
         # Moteur muxiveo-rife (interpolation RIFE, Restauration) : il limite le débit et partage le GPU ;
         # une seule image FEL en vol suffit (mesures de bout en bout du plugin) et économise la mémoire vidéo.
-        workers = 1 if video.interpolation.enabled or video.restoration.enabled else None
+        workers = 1 if video.uses_engine() else None
         statistics: Path | None = None
         if recomputes_hdr10plus(video) or measures_light_levels(video):
             if frame_statistics_supported(engine):

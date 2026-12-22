@@ -117,8 +117,9 @@ def resolve_output_bit_depth(video: VideoEncodeSettings, source_bit_depth: int |
     if output_hdr_transfer(video):
         return 10
     # Source > 8 bits (10, 12, 16) : 10 bits, la plus proche que les encodeurs proposent. Restauration : 10 bits
-    # aussi (grain retiré, les dégradés ne sont plus tramés : marches visibles après un encodage 8 bits, D-h).
-    if (source > 8 or video.restores()) and supports_output_10bit(video):
+    # aussi (grain retiré, les dégradés ne sont plus tramés : marches visibles après un encodage 8 bits, D-h) ; de même
+    # pour la Netteté, calculée en 10 bits.
+    if (source > 8 or video.engine_filters()) and supports_output_10bit(video):
         return 10
     return 8
 
@@ -1226,8 +1227,8 @@ def build_encoder_vf(
         return f"{vf},{upload}" if vf else upload
     # Une entrée auxiliaire ou un pipe n'a pas les surfaces GPU prévues par
     # les options du codec : convertir ici plutôt que laisser l'encodeur deviner.
-    # Pipe y4m sous Restauration : images du moteur en 4:2:0 10 bits, quelle que soit la source.
-    matches = target == 10 if piped_frames and video.restores() else frames_match_target(video, target)
+    # Pipe y4m sous Restauration ou Netteté : images du moteur en 4:2:0 10 bits, quelle que soit la source.
+    matches = target == 10 if piped_frames and video.engine_filters() else frames_match_target(video, target)
     if (piped_frames or not hw_decoded) and not matches:
         fmt = "yuv420p10le" if target == 10 else "yuv420p"
         vf = ",".join(part for part in (vf, f"format={fmt}") if part)
@@ -1268,8 +1269,8 @@ def build_vf(video: VideoEncodeSettings) -> str:
         "zscale=primaries=bt709,"
         f"tonemap=tonemap={algo}:desat=0,"
         f"zscale=transfer=bt709:matrix=bt709:range=tv{dither},"
-        # Restauration : 10 bits vers le moteur (aucune quantification 8 bits avant le réseau).
-        f"format={'yuv420p10le' if video.restores() else 'yuv420p'},"
+        # Restauration, Netteté : 10 bits vers le moteur (aucune quantification 8 bits avant le réseau).
+        f"format={'yuv420p10le' if video.engine_filters() else 'yuv420p'},"
         f"{mark}"
         # Les métadonnées HDR de frame traversent tonemap : l'encodeur les
         # réécrirait en SEI dans un flux SDR.

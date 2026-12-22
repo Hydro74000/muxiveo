@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import QObject, Qt, Signal
 from core.bluray import append_ffmpeg_input_args, ffprobe_input_args
+from core.fel.hdr10plus import engine_image_label
 from core.workflows.common.audio_timestamps import (
     adjust_input_seek, adjust_input_timestamp, input_seeks, offset_seek_corrections, preroll_input_offset,
     probe_timestamp_payload, timestamp_seconds,
@@ -134,7 +135,8 @@ from core.workflows.encode.interpolation import (
     InterpolationSource as _InterpolationSource,
     build_rife_stage as _build_rife_stage,
     decode_normalization_rate as _decode_normalization_rate,
-    restore_args_for as _restore_args_for,
+    engine_filter_args as _engine_filter_args,
+    sharpen_support_errors as _sharpen_support_errors,
     RESTORE_DECODE_FORMAT as _RESTORE_DECODE_FORMAT,
     parse_rife_progress as _parse_rife_progress,
     interpolation_source_from_probe as _interpolation_source_from_probe,
@@ -366,19 +368,19 @@ def _is_prepared_attachment_entry(entry: Path) -> bool:
 
 
 def _restore_measures_light_levels(video: VideoEncodeSettings) -> bool:
-    """Restauration d'une source PQ avec HDR10 écrit, valeurs non saisies, sortie HEVC : MaxCLL/MaxFALL mesurés
+    """Restauration ou Netteté d'une source PQ avec HDR10 écrit, valeurs non saisies, sortie HEVC : MaxCLL/MaxFALL mesurés
     pendant l'encodage (``_prepare_restore_statistics``)."""
     from core.fel.preparation import measures_light_levels
 
     pq = video.p5_to_hdr10 or str(video.source_color_transfer or "").strip().lower() == "smpte2084"
-    return video.restores() and pq and measures_light_levels(video)
+    return video.engine_filters() and pq and measures_light_levels(video)
 
 
 def _restore_checks_dynamic_metadata(video: VideoEncodeSettings) -> bool:
-    """Restauration d'une source PQ avec copie Dolby Vision / HDR10+ : métadonnées copiées contrôlées après
+    """Restauration ou Netteté d'une source PQ avec copie Dolby Vision / HDR10+ : métadonnées copiées contrôlées après
     l'encodage (``dynamic_metadata_adequacy``)."""
     pq = video.p5_to_hdr10 or str(video.source_color_transfer or "").strip().lower() == "smpte2084"
-    return video.restores() and pq and _outputs_dynamic_hdr(video)
+    return video.engine_filters() and pq and _outputs_dynamic_hdr(video)
 
 
 def _interpolation_decode_cmd(
@@ -395,14 +397,14 @@ def _interpolation_decode_cmd(
     """
     cmd = list(decode_cmd)
     rate = _decode_normalization_rate(info, video) if video is not None else info.cfr_rate
-    restore_format = f"format={_RESTORE_DECODE_FORMAT}" if video is not None and video.restores() else ""
+    restore_format = f"format={_RESTORE_DECODE_FORMAT}" if video is not None and video.engine_filters() else ""
 
     def insert_before_output(args: list[str]) -> None:
         # options de sortie : avant ``-f yuv4mpegpipe`` (sinon avant la sortie)
         at = cmd.index("-f") if "-f" in cmd else max(1, len(cmd) - 1)
         cmd[at:at] = args
 
-    # un seul fps= (source VFR, YADIF par champ), puis 10 bits sous Restauration (précision de sortie du réseau)
+    # un seul fps= (source VFR, YADIF par champ), puis 10 bits sous Restauration ou Netteté (précision de sortie)
     extra = ",".join(part for part in (f"fps={rate}" if rate else "", restore_format) if part)
     if extra:
         if "-vf" in cmd:
@@ -1159,7 +1161,7 @@ class EncodeWorkflow(QObject):
         if not video.uses_engine():
             return decode_cmd
         if not self._rife_bin:
-            raise EncodeError("Moteur muxiveo-rife introuvable (interpolation d'images, débruitage MVO-R2).")
+            raise EncodeError("Moteur muxiveo-rife introuvable (interpolation d'images, débruitage MVO-R2, Netteté).")
         settings = video.interpolation
         info = self._interpolation_source(video, source)
         trt_plugin, trt_cache = self._rife_trt_args()
@@ -1176,8 +1178,8 @@ class EncodeWorkflow(QObject):
             trt_plugin=trt_plugin,
             trt_cache=trt_cache,
             interpolate=video.interpolates(),
-            restore_args=_restore_args_for(video, info, rife_bin=self._rife_bin or "",
-                                           cancel_event=self._probe_cancel_event),
+            restore_args=_engine_filter_args(video, info, rife_bin=self._rife_bin or "",
+                                             cancel_event=self._probe_cancel_event),
             cancel_event=self._probe_cancel_event,
         )
         return _PipelineCommand(rife, [_interpolation_decode_cmd(decode_cmd, info, video)])
@@ -2381,9 +2383,9 @@ class EncodeWorkflow(QObject):
                        else "injecté par hdr10plus_tool")
                     + " ; remplace le HDR10+ de la source ; absent de cet aperçu."
                 )
-            if video.restores() and _restore_measures_light_levels(video):
+            if _restore_measures_light_levels(video):
                 header.append(
-                    f"Piste vidéo #{index} : MaxCLL/MaxFALL mesurés pendant l'encodage sur l'image débruitée "
+                    f"Piste vidéo #{index} : MaxCLL/MaxFALL mesurés pendant l'encodage sur {engine_image_label(video)} "
                     "(statistiques du moteur) puis écrits après ; ceux de la source restent si l'écart se limite "
                     "à des pixels isolés ; absent de cet aperçu."
                 )
@@ -4541,7 +4543,7 @@ class EncodeWorkflow(QObject):
         return errors
 
     def _prepare_restore_statistics(self, video: VideoEncodeSettings, *, work_dir: Path, index: int) -> VideoEncodeSettings:
-        """Restauration d'une source PQ : statistiques de la source et de l'image débruitée mesurées par le moteur
+        """Restauration, Netteté d'une source PQ : statistiques de la source et de l'image traitée mesurées par le moteur
         pendant l'encodage (D-e), pour MaxCLL/MaxFALL (écrits après l'encodage, SEI CLL et élément Colour ; ceux de
         la source restent si l'écart est invisible, ``written_light_levels`` ; rien de provisoire n'est transmis à
         l'encodeur) et pour le contrôle des métadonnées Dolby Vision / HDR10+ copiées (``dynamic_metadata_adequacy``)."""
@@ -4562,34 +4564,39 @@ class EncodeWorkflow(QObject):
                                     restore_source_statistics=work_dir / f"restore_source_statistics_{index}.jsonl")
         if not measure:
             return video
-        self.log_message.emit("INFO", prefix + "MaxCLL/MaxFALL mesurés sur l'image débruitée (statistiques du moteur).")
+        self.log_message.emit("INFO", prefix + f"MaxCLL/MaxFALL mesurés sur {engine_image_label(video)} (statistiques du moteur).")
         return dataclasses.replace(video, restore_source_light_levels=video.max_cll, max_cll="",
                                    static_hdr_light_level_source="restore_frame_statistics")
 
     def _restoration_validation_errors(self, config: EncodeConfig) -> list[str]:
-        """Contrôles propres à la Restauration (outil, graphes livrés, cadence, entrelacement).
+        """Contrôles propres à la Restauration et à la Netteté (outil, capacités, cadence, entrelacement).
 
         Avec l'interpolation, outil, cadence et entrelacement sont déjà contrôlés par
-        ``_interpolation_validation_errors`` (même pipe y4m) : seules les capacités de Restauration s'ajoutent.
+        ``_interpolation_validation_errors`` (même pipe y4m) : seules les capacités du moteur s'ajoutent.
         """
         errors: list[str] = []
         for video in self._video_tracks(config):
-            if not video.restoration.is_active():
+            restores, sharpens = video.restoration.is_active(), video.sharpness.is_active()
+            if not (restores or sharpens):
                 continue
+            label = "MVO-R2 et Netteté" if restores and sharpens else "MVO-R2" if restores else "Netteté"
             if video.codec == "copy":
-                errors.append("MVO-R2 : impossible avec le codec vidéo COPY (réencodage requis).")
+                errors.append(f"{label} : impossible avec le codec vidéo COPY (réencodage requis).")
                 continue
             rife_bin = self._rife_bin
             available = bool(rife_bin) and (Path(str(rife_bin)).is_file() or bool(shutil.which(str(rife_bin))))
             if available:
                 resolved = str(shutil.which(str(rife_bin)) or rife_bin)
-                errors.extend(_restore_support_errors(_rife_capabilities(resolved, self._probe_cancel_event),
-                                                      video.restoration))
+                capabilities = _rife_capabilities(resolved, self._probe_cancel_event)
+                if restores:
+                    errors.extend(_restore_support_errors(capabilities, video.restoration))
+                if sharpens:
+                    errors.extend(_sharpen_support_errors(capabilities))
             if video.interpolates():
                 continue
             if not available:
                 errors.append(
-                    "MVO-R2 : moteur muxiveo-rife introuvable "
+                    f"{label} : moteur muxiveo-rife introuvable "
                     "(installer le moteur vidéo MVO depuis la page Extensions)."
                 )
             source = self._video_source_from_settings(config, video)
@@ -4597,16 +4604,18 @@ class EncodeWorkflow(QObject):
             # dynamiques indexées par trame.
             if _outputs_dynamic_hdr(video) and self._interpolation_source(video, source).is_vfr:
                 errors.append(
-                    f"MVO-R2 : {source.name} est à cadence variable (VFR). La copie Dolby Vision / HDR10+ "
+                    f"{label} : {source.name} est à cadence variable (VFR). La copie Dolby Vision / HDR10+ "
                     "impose de conserver chaque trame, ce qui fausserait la durée : désactiver la copie DoVi / "
-                    "HDR10+ (la cadence sera alors normalisée) ou le débruitage MVO-R2."
+                    "HDR10+ (la cadence sera alors normalisée) ou "
+                    + ("ces traitements." if restores and sharpens
+                       else "le débruitage MVO-R2." if restores else "la Netteté.")
                 )
             if self._video_stream_is_interlaced(source, self._video_stream_from_settings(video)) and not (
                 video.filters.yadif_enabled
             ):
                 errors.append(
-                    f"MVO-R2 : {source.name} est entrelacée ; "
-                    "activez le désentrelacement (appliqué avant MVO-R2)."
+                    f"{label} : {source.name} est entrelacée ; "
+                    f"activez le désentrelacement (appliqué avant {label})."
                 )
         return errors
 

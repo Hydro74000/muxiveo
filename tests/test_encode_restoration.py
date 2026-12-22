@@ -38,6 +38,7 @@ from core.workflows.encode.interpolation import (
     InterpolationSource,
     RifeCapabilities,
     build_rife_stage,
+    engine_filter_args,
     restore_args_for,
     restore_engine_args,
     restore_fast,
@@ -239,7 +240,7 @@ class TestPipeline:
         [cmd] = _builder(InterpolationSource()).build_video_only_mkv_commands(cfg, video, cfg.source, tmp_path / "v.mkv")
         _decode, rife, encode = command_stages(cmd)
         assert rife[rife.index("--factor") + 1] == "2" and "--restore" in rife
-        assert rife[rife.index("--restore-dither") + 1] == "8"
+        assert "--restore-dither" not in rife  # jamais 8 bits avant l'interpolation : réduction en fin de chaîne
         assert encode[encode.index("-vf") + 1].endswith("format=yuv420p")
 
     def test_tonemap_stays_10_bits_before_the_engine(self):
@@ -433,7 +434,7 @@ class TestLightLevels:
         assert prepared.max_cll == "" and prepared.static_hdr_light_level_source == "restore_frame_statistics"
         assert prepared.restore_source_light_levels == "1000,400"
         assert prepared.restore_source_statistics == tmp_path / "restore_source_statistics_1.jsonl"
-        args = restore_args_for(prepared, InterpolationSource(transfer="smpte2084"))
+        args = engine_filter_args(prepared, InterpolationSource(transfer="smpte2084"))
         assert args[args.index("--frame-statistics") + 1] == str(prepared.restore_statistics)
         assert args[args.index("--source-statistics") + 1] == str(prepared.restore_source_statistics)
 

@@ -9615,6 +9615,58 @@
     "fra": "Fichiers temporaires conservés : {path} (proposés au nettoyage au prochain démarrage).",
     "eng": "Temporary files kept: {path} (offered for cleanup at next startup)."
   },
+  "Netteté": {
+    "fra": "Netteté",
+    "eng": "Sharpness"
+  },
+  "Force : Légère": {
+    "fra": "Force : Légère",
+    "eng": "Strength: Light"
+  },
+  "Force : Moyenne": {
+    "fra": "Force : Moyenne",
+    "eng": "Strength: Medium"
+  },
+  "Force : Forte": {
+    "fra": "Force : Forte",
+    "eng": "Strength: Strong"
+  },
+  "Netteté légère": {
+    "fra": "Netteté légère",
+    "eng": "Light sharpness"
+  },
+  "Netteté moyenne": {
+    "fra": "Netteté moyenne",
+    "eng": "Medium sharpness"
+  },
+  "Netteté forte": {
+    "fra": "Netteté forte",
+    "eng": "Strong sharpness"
+  },
+  "Force de la netteté.": {
+    "fra": "Force de la netteté.",
+    "eng": "Sharpness strength."
+  },
+  "Rendu propre et net": {
+    "fra": "Rendu propre et net",
+    "eng": "Clean and sharp look"
+  },
+  "Netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).": {
+    "fra": "Netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).",
+    "eng": "Sharpness is missing from the installed MVO video engine: update it (Extensions page)."
+  },
+  "Accentue les contours et les textures de toutes les images, après le débruitage et l'interpolation ; épargne les aplats et le grain isolé, sans halo ni dépassement des hautes lumières. Le grain encore présent peut ressortir : à associer au débruitage. Sortie en 10 bits en profondeur Auto.": {
+    "fra": "Accentue les contours et les textures de toutes les images, après le débruitage et l'interpolation ; épargne les aplats et le grain isolé, sans halo ni dépassement des hautes lumières. Le grain encore présent peut ressortir : à associer au débruitage. Sortie en 10 bits en profondeur Auto.",
+    "eng": "Sharpens edges and textures in every frame, after denoising and interpolation; leaves flat areas and isolated grain alone, with no halos and no highlight overshoot. Remaining grain may stand out more: best combined with denoising. 10-bit output with Auto depth."
+  },
+  "Image sans grain aux contours nets : règle le débruitage MVO-R2 (Moyen, mode Auto, netteté compensée) et la Netteté (Moyenne). Chaque réglage reste modifiable ensuite.": {
+    "fra": "Image sans grain aux contours nets : règle le débruitage MVO-R2 (Moyen, mode Auto, netteté compensée) et la Netteté (Moyenne). Chaque réglage reste modifiable ensuite.",
+    "eng": "Grain-free image with crisp edges: sets MVO-R2 denoising (Medium, Auto mode, compensated sharpness) and Sharpness (Medium). Every setting can still be changed afterwards."
+  },
+  "Netteté : accentue les contours de toutes les images, après débruitage et interpolation.": {
+    "fra": "Netteté : accentue les contours de toutes les images, après débruitage et interpolation.",
+    "eng": "Sharpness: sharpens edges in every frame, after denoising and interpolation."
+  },
   "Netteté : Compensée": {
     "fra": "Netteté : Compensée",
     "eng": "Sharpness: Compensated"

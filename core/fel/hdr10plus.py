@@ -74,7 +74,7 @@ MEASURED_LIGHT_LEVEL_SOURCES = frozenset({"fel_frame_statistics", "restore_frame
 
 
 def restore_statistics_path(video: object) -> Path | None:
-    """Statistiques de l'image débruitée (moteur muxiveo-rife ``--frame-statistics``) ; None sans mesure."""
+    """Statistiques de l'image débruitée ou accentuée (muxiveo-rife ``--frame-statistics``) ; None sans mesure."""
     statistics = getattr(video, "restore_statistics", None)
     return statistics if isinstance(statistics, Path) else None
 
@@ -84,9 +84,31 @@ def light_level_statistics_path(video: object) -> Path | None:
     return restore_statistics_path(video) or fel_statistics_path(video)
 
 
+def _engine_filters(video: object) -> tuple[bool, bool]:
+    """(MVO-R2, Netteté) actifs sur la piste."""
+    def active(name: str) -> bool:
+        predicate = getattr(video, name, None)
+        return bool(callable(predicate) and predicate())
+
+    return active("restores"), active("sharpens")
+
+
+def engine_filter_label(video: object) -> str:
+    """Traitements du moteur qui modifient l'image, pour le journal."""
+    restores, sharpens = _engine_filters(video)
+    return "MVO-R2 et Netteté" if restores and sharpens else "Netteté" if sharpens else "MVO-R2"
+
+
+def engine_image_label(video: object) -> str:
+    """Image produite par le moteur, pour le journal."""
+    restores, sharpens = _engine_filters(video)
+    return "l'image débruitée et accentuée" if restores and sharpens else (
+        "l'image accentuée" if sharpens else "l'image débruitée")
+
+
 def light_level_origin(video: object) -> str:
     """Image mesurée, pour le journal."""
-    return "l'image débruitée" if restore_statistics_path(video) is not None else "l'image reconstruite"
+    return engine_image_label(video) if restore_statistics_path(video) is not None else "l'image reconstruite"
 
 
 def deferred_light_levels(video: object) -> bool:
@@ -226,6 +248,7 @@ def dynamic_metadata_adequacy(video: object, ratio: Fraction | int = 1) -> tuple
     from core.hdr_inspection.realign import DYNAMIC_SHARE
     from core.workflows.encode.interpolation import frame_repeats
 
+    label = engine_filter_label(video)
     copied = " / ".join(name for name, on in (("Dolby Vision", getattr(video, "copy_dv", False)),
                                               ("HDR10+", getattr(video, "copy_hdr10plus", False)
                                                or getattr(video, "generate_hdr10plus", False))) if on)
@@ -242,13 +265,13 @@ def dynamic_metadata_adequacy(video: object, ratio: Fraction | int = 1) -> tuple
     try:
         pair = _restore_statistics_pair(video)
     except FrameStatisticsError as exc:
-        return "WARN", f"MVO-R2 : contrôle des métadonnées {copied} copiées impossible ({exc})."
+        return "WARN", f"{label} : contrôle des métadonnées {copied} copiées impossible ({exc})."
     if pair is None:
         return None
     source, restored = pair
     expected = sum(frame_repeats(index, ratio) for index in range(len(source.frames)))
     if expected != len(restored.frames):
-        return "WARN", (f"MVO-R2 : contrôle des métadonnées {copied} copiées impossible ({len(restored.frames)} "
+        return "WARN", (f"{label} : contrôle des métadonnées {copied} copiées impossible ({len(restored.frames)} "
                         f"images mesurées pour {expected} attendues).")
     changed, produced = 0, iter(restored.frames)
     for index, frame in enumerate(source.frames):
@@ -258,9 +281,9 @@ def dynamic_metadata_adequacy(video: object, ratio: Fraction | int = 1) -> tuple
     share = changed / len(restored.frames)
     percent = f"{100 * share:.1f}".replace(".", ",")
     if share > DYNAMIC_SHARE:
-        return "WARN", (f"MVO-R2 : métadonnées {copied} copiées de la source, lumière visiblement changée sur "
+        return "WARN", (f"{label} : métadonnées {copied} copiées de la source, lumière visiblement changée sur "
                         f"{percent} % des images (pic ou moyenne) : à vérifier dans le HDR Studio.")
-    return "INFO", (f"MVO-R2 : métadonnées {copied} copiées de la source, adéquates (lumière visiblement changée "
+    return "INFO", (f"{label} : métadonnées {copied} copiées de la source, adéquates (lumière visiblement changée "
                     f"sur {percent} % des images).")
 
 
@@ -281,12 +304,12 @@ def written_light_levels(video: object, statistics: FrameStatistics) -> tuple[st
     try:
         source = read_frame_statistics(source_path)
     except FrameStatisticsError as exc:
-        return exact, f"MaxCLL/MaxFALL exacts de l'image débruitée : {exact} (source non comparée : {exc})."
+        return exact, f"MaxCLL/MaxFALL exacts de {light_level_origin(video)} : {exact} (source non comparée : {exc})."
     measured_source = source.static_light_levels()
     if isolated_light_level_change(source, statistics):
-        return kept, (f"MaxCLL/MaxFALL de la source conservés : {kept} (image restaurée {exact}, source mesurée "
+        return kept, (f"MaxCLL/MaxFALL de la source conservés : {kept} ({light_level_origin(video)} : {exact}, source mesurée "
                       f"{measured_source} : écart invisible).")
-    return exact, (f"MaxCLL/MaxFALL exacts de l'image débruitée : {exact} (source mesurée {measured_source} : "
+    return exact, (f"MaxCLL/MaxFALL exacts de {light_level_origin(video)} : {exact} (source mesurée {measured_source} : "
                    "écart visible).")
 
 
