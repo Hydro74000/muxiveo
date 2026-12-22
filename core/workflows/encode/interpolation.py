@@ -544,7 +544,7 @@ def restore_args_for(video: VideoEncodeSettings, source: InterpolationSource, *,
 
 
 # Netteté (--sharpen) : force par niveau, calibrée sur banc (internal-docs/benchmarks/2026-12-22-nettete.md)
-SHARPNESS_LEVELS: dict[str, float] = {"light": 0.75, "medium": 1.25, "strong": 2.0}
+SHARPNESS_LEVELS: dict[str, float] = {"light": 0.25, "medium": 0.5, "strong": 0.75}
 
 
 def engine_filter_args(video: VideoEncodeSettings, source: InterpolationSource, *, model_dir: str = "",
