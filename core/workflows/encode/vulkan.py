@@ -64,12 +64,12 @@ class VulkanCapability:
     kind: str = "discrete"
 
     def nlmeans_refusal(self, width: int, height: int, bit_depth: int) -> str:
-        """Raison de ne pas débruiter ces images sur ce GPU ("" : il convient)."""
+        """Raison de ne pas débruiter ces images sur ce GPU ("" : il convient) ; profondeur 0 : inconnue."""
         if not self.nlmeans or self.index is None:
             return self.reason or "aucun GPU Vulkan"
         if self.kind == "discrete":
             return ""
-        if bit_depth <= 8:
+        if 0 < bit_depth <= 8:
             return "GPU intégré plus lent que le processeur"  # 8 bits : le processeur ne perd aucune précision
         if not 0 < width * height <= INTEGRATED_MAX_PIXELS:
             return "GPU intégré limité au 1080p pour ce filtre"

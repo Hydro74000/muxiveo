@@ -102,7 +102,8 @@ def source_bit_depth_from_stream(stream: dict) -> int:
         return 10
     if fmt in {"p016le", "p016be"}:
         return 16
-    if fmt in {"nv12", "nv21", "yuv420p", "yuv422p", "yuv444p", "yuvj420p", "yuvj422p", "yuvj444p", "gbrp", "gray", "rgb24", "rgba", "bgra"}:
+    if re.fullmatch(r"yuv[aj]?4[1-4][0-4]p|nv(?:12|21|16|24|42)|yuyv422|uyvy422|gbrap?|gray|pal8|"
+                    r"(?:rgb|bgr)24|(?:rgb|bgr)[a0]|[a0](?:rgb|bgr)", fmt):
         return 8
     return 0
 

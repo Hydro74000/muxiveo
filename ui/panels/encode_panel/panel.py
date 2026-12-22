@@ -264,6 +264,7 @@ class EncodePanel(QWidget):
     _hdr_meta_frame_probe_ready = Signal(int, str, str)
     _track_hdr_ready = Signal(str, object, object, str, str)
     _command_preview_ready = Signal(int, str)
+    _vulkan_probed = Signal()
     _VIDEO_ENCODER_BADGES = VIDEO_ENCODER_BADGES
     _VIDEO_HDR_BADGE_ORDER = VIDEO_HDR_BADGE_ORDER
     _MAX_VISIBLE_VIDEO_SOURCE_ROWS = 10
@@ -359,6 +360,7 @@ class EncodePanel(QWidget):
         self._vaapi_drivers: dict[str, str] = {}
         # NLMeans 10 bits sur le GPU (Vulkan détecté au lancement).
         self._vulkan_nlmeans = False
+        self._vulkan_retry: Callable[[], None] | None = None   # lancement en attente de la sonde Vulkan
         # Extension d'accélération NVIDIA (TensorRT) : dossier transmis aux encodages et état (TrtState).
         self._trt_plugin_dir = ""
         self._trt_state: object | None = None
@@ -408,6 +410,7 @@ class EncodePanel(QWidget):
         self._command_timer.setInterval(180)
         self._command_timer.timeout.connect(self._start_command_preview)
         self._command_preview_ready.connect(self._apply_command_preview, Qt.ConnectionType.QueuedConnection)
+        self._vulkan_probed.connect(self._on_vulkan_probed, Qt.ConnectionType.QueuedConnection)
         self._track_hdr_ready.connect(self._apply_track_hdr, Qt.ConnectionType.QueuedConnection)
 
         self._sw_encoders: set[str] = {codec_id for codec_id, _ in SOFTWARE_VIDEO_CODECS}
@@ -2307,7 +2310,7 @@ class EncodePanel(QWidget):
         if not hasattr(self, "_sharpness_cb"):
             return SharpnessSettings()
         return SharpnessSettings(
-            enabled=self._sharpness_cb.isChecked() and self._sharpness_cb.isEnabled(),
+            enabled=self._sharpness_cb.isChecked() and self._sharpness_available,
             level=str(self._sharpness_level_combo.currentData() or "medium"),
         )
 
@@ -2376,7 +2379,7 @@ class EncodePanel(QWidget):
         if not hasattr(self, "_denoise_cb"):
             return RestoreSettings()
         return RestoreSettings(
-            enabled=self._denoise_cb.isChecked() and self._denoise_cb.isEnabled() and self._denoise_filter() == "mvo-r2",
+            enabled=self._denoise_cb.isChecked() and self._denoise_filter() == "mvo-r2",  # gardé en Copy (carte grisée)
             level=str(self._restore_level_combo.currentData() or "auto"),
             mode=self._current_restore_mode(),
             animation=str(self._restore_animation_combo.currentData() or "auto"),
@@ -2492,7 +2495,7 @@ class EncodePanel(QWidget):
         choice = str(self._interp_factor_combo.currentData() or "2")
         is_target = bool(self._interp_factor_combo.currentData(_INTERPOLATION_TARGET_ROLE)) or "/" in choice
         return FrameInterpolationSettings(
-            enabled=self._interp_cb.isChecked() and self._interp_cb.isEnabled(),
+            enabled=self._interp_cb.isChecked() and self._interpolation_tool_flag(),
             factor=2 if is_target else float(choice),
             target_fps=choice if is_target else "",
             quality=str(self._interp_quality_combo.currentData() or INTERPOLATION_DEFAULT_QUALITY),
@@ -2968,6 +2971,30 @@ class EncodePanel(QWidget):
         self._workflow.set_vulkan_capability(str(ffmpeg_bin), capability)  # type: ignore[arg-type]
         self._refresh_video_source_rows()
         self._rebuild_preview()
+
+    def defer_until_vulkan_known(self, config: "EncodeConfig", retry: Callable[[], None]) -> bool:
+        """Sonde Vulkan encore attendue par cette configuration : faite hors du fil de l'interface, puis ``retry``."""
+        waiting = self._vulkan_retry is not None
+        if not waiting and not self._workflow.needs_vulkan_probe(config):
+            return False
+        self._vulkan_retry = retry
+        if not waiting:
+            self.log_message.emit("INFO", translate_text(
+                "Détection du GPU pour le débruitage NLMeans : l'encodage démarre ensuite."))
+            self._command_executor.submit(self._probe_vulkan)
+        return True
+
+    def _probe_vulkan(self) -> None:
+        try:
+            self._workflow.vulkan_capability()
+        finally:
+            if not self._closing:
+                self._vulkan_probed.emit()
+
+    def _on_vulkan_probed(self) -> None:
+        retry, self._vulkan_retry = self._vulkan_retry, None
+        if retry is not None and not self._closing:
+            retry()
 
     def _default_preset(self, codec: str) -> str:
         """Preset par défaut du codec (catalogue ; VAAPI selon le pilote détecté)."""
@@ -5467,6 +5494,8 @@ class EncodePanel(QWidget):
 
     def _video_filter_badges_from_state(self, state: dict[str, object]) -> tuple[str, ...]:
         badges: list[str] = []
+        if str(state.get("codec") or "").lower() == "copy":  # traitements du moteur mémorisés, sans effet en Copy
+            state = {**state, "interpolation": None, "restoration": None, "sharpness": None}
         resize = VideoResizeSettings.from_value(state.get("resize"))
         crop = VideoCropSettings.from_value(state.get("crop"))
         filters = VideoFilterSettings.from_value(state.get("filters"))
@@ -5566,9 +5595,6 @@ class EncodePanel(QWidget):
             or bool(VideoResizeSettings.from_value(state.get("resize")).is_active())
             or bool(VideoCropSettings.from_value(state.get("crop")).is_active())
             or bool(VideoFilterSettings.from_value(state.get("filters")).is_active())
-            or bool(FrameInterpolationSettings.from_value(state.get("interpolation")).is_active())
-            or bool(RestoreSettings.from_value(state.get("restoration")).is_active())
-            or bool(SharpnessSettings.from_value(state.get("sharpness")).is_active())
             or bool(state.get("inject_hdr_meta"))
             or bool(state.get("tonemap_to_sdr"))
             or bool(state.get("extra_params"))
@@ -6087,7 +6113,7 @@ class EncodePanel(QWidget):
             else ("", "")
         )
         base_only = bool(selected_track is not None and selected_track.bluray_base_only)
-        return VideoEncodeSettings(
+        return self._without_engine_in_copy(VideoEncodeSettings(
             stream_index=stream_index,
             source_path=video_source,
             track_entry_id=track_entry_id,
@@ -6137,7 +6163,17 @@ class EncodePanel(QWidget):
             source_color_transfer=source_transfer,
             tonemap_to_sdr=tonemap,
             tonemap_algorithm=self._tonemap_algo.currentData() or "hable",
-        )
+        ))
+
+    @staticmethod
+    def _without_engine_in_copy(video: VideoEncodeSettings) -> VideoEncodeSettings:
+        """Piste copiée : traitements du moteur mémorisés dans son état, jamais transmis à l'encodage."""
+        if video.codec != "copy":
+            return video
+        return dataclasses.replace(
+            video, interpolation=dataclasses.replace(video.interpolation, enabled=False),
+            restoration=dataclasses.replace(video.restoration, enabled=False),
+            sharpness=dataclasses.replace(video.sharpness, enabled=False))
 
     def _video_settings_from_state(
         self,
@@ -6146,7 +6182,7 @@ class EncodePanel(QWidget):
         track: TrackEntry,
         state: dict[str, object],
     ) -> VideoEncodeSettings:
-        return video_settings_from_state(
+        return self._without_engine_in_copy(video_settings_from_state(
             state,
             self._source_context(file_info, track),
             stream_index=int(track.mkv_tid),
@@ -6155,7 +6191,7 @@ class EncodePanel(QWidget):
             bluray_base_only=bool(track.bluray_base_only),
             env=self._encoder_environment(),
             bluray_dolby_vision_pair=track.bluray_dolby_vision is not None,
-        )
+        ))
 
     @staticmethod
     def _state_int(state: dict[str, object], key: str, default: int) -> int:

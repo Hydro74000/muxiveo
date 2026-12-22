@@ -2716,6 +2716,8 @@ class MainWindow(QMainWindow):
             # Enrichir l'encode config avec les sous-titres / chapitres du remux
             if remux_cfg is not None:
                 encode_cfg = self._merge_remux_extras(encode_cfg, remux_cfg)
+            if self._encode_panel.defer_until_vulkan_known(encode_cfg, self._run_media_operation):
+                return
             errors = self._encode_panel.validate_config(encode_cfg)
             if errors:
                 self._report_blocking_errors(errors)

@@ -420,6 +420,15 @@ def _interpolation_decode_cmd(
 # Compatibilité : le budget est calculé par planning.size_budget.
 _SizeBudget = SizeBudget
 
+# Une seule sonde Vulkan à la fois : l'aperçu de commande et le lancement peuvent la demander ensemble.
+_VULKAN_PROBE_LOCK = threading.Lock()
+
+
+def _source_depth_label(video: VideoEncodeSettings) -> str:
+    if video.p5_to_hdr10:
+        return "10 bits"
+    return f"{video.source_bit_depth} bits" if video.source_bit_depth else "de profondeur inconnue"
+
 
 class EncodeWorkflow(QObject):
     """
@@ -1125,7 +1134,9 @@ class EncodeWorkflow(QObject):
         selection = _build_encode_command_selection_plan(
             config,
             plan=self._build_encode_plan(config),
-            is_multi_video=lambda cfg: self._is_multi_video(cfg) or self._needs_split_video_encode(cfg),
+            # Moteur vidéo avec injection de métadonnées dynamiques : pipeline montré comme au lancement.
+            is_multi_video=lambda cfg: self._is_multi_video(cfg) or self._needs_split_video_encode(cfg) or (
+                self._needs_metadata_inject(cfg) and self._primary_video_settings(cfg).uses_engine()),
             uses_two_pass=self._uses_two_pass,
             build_multi_video_preview=self._build_multi_video_command_preview,
             build_two_pass=self._build_two_pass,
@@ -1956,11 +1967,21 @@ class EncodeWorkflow(QObject):
         self.__dict__.setdefault("_vulkan_cache", {})[str(ffmpeg_bin)] = capability
 
     def vulkan_capability(self) -> _VulkanCapability:
-        """Capacité Vulkan du FFmpeg utilisé : injectée par l'interface, sinon sondée une fois (CLI)."""
+        """Capacité Vulkan du FFmpeg utilisé : injectée par l'interface, sinon sondée une fois (≈ 1 s, bloquant)."""
         cache: dict[str, _VulkanCapability] = self.__dict__.setdefault("_vulkan_cache", {})
-        if self._ffmpeg not in cache:
-            cache[self._ffmpeg] = _detect_vulkan(self._ffmpeg)
-        return cache[self._ffmpeg]
+        ffmpeg = self._ffmpeg
+        if ffmpeg not in cache:
+            with _VULKAN_PROBE_LOCK:
+                if ffmpeg not in cache:
+                    cache.setdefault(ffmpeg, _detect_vulkan(ffmpeg))
+        return cache[ffmpeg]
+
+    def needs_vulkan_probe(self, config: EncodeConfig) -> bool:
+        """La validation de cette configuration lancerait la sonde Vulkan (à faire hors du fil de l'interface)."""
+        return self._ffmpeg not in self.__dict__.get("_vulkan_cache", {}) and any(
+            video.codec != "copy" and video.filters.nlmeans_enabled and not video.filters.nlmeans_on_cpu()
+            for video in self._video_tracks(config)
+        )
 
     def _depth_conversion_filters(self) -> frozenset[str]:
         """Filtres GPU compilés ; un binaire sans ces filtres utilise le chemin logiciel."""
@@ -4339,7 +4360,7 @@ class EncodeWorkflow(QObject):
                 # par ``_nlmeans_depth_errors``.
                 messages.append(
                     f"Piste vidéo #{index} — NLMeans processeur (FFmpeg) ne traite que le 8 bits : source "
-                    f"{video.source_bit_depth or 10} bits réduite à 8 bits avant le débruitage "
+                    f"{_source_depth_label(video)} réduite à 8 bits avant le débruitage "
                     "(risque de banding, surtout en HDR)."
                 )
             if video.nlmeans_vulkan and video.filters.nlmeans_enabled and self.vulkan_capability().kind != "discrete":
@@ -4384,9 +4405,10 @@ class EncodeWorkflow(QObject):
             return False
 
     def _nlmeans_reduces_depth(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
-        """NLMeans exécuté par le filtre processeur 8 bits de FFmpeg sur des images de plus de 8 bits."""
+        """NLMeans exécuté par le filtre processeur 8 bits de FFmpeg sur des images de plus de 8 bits, ou de profondeur
+        inconnue (réduction possible)."""
         if (video.codec == "copy" or not video.filters.nlmeans_enabled or video.nlmeans_vulkan
-                or not (video.source_bit_depth > 8 or video.p5_to_hdr10)):
+                or (0 < video.source_bit_depth <= 8 and not video.p5_to_hdr10)):
             return False
         return not _is_nvencc_codec_runtime(video.codec) or self._nvencc_filters_through_ffmpeg(config, video)
 
@@ -4405,7 +4427,7 @@ class EncodeWorkflow(QObject):
             else:
                 reason = "filtres GPU occupés par l'encodeur choisi"
             errors.append(
-                f"Piste vidéo #{index} — NLMeans sur une source {video.source_bit_depth or 10} bits : aucun GPU Vulkan "
+                f"Piste vidéo #{index} — NLMeans sur une source {_source_depth_label(video)} : aucun GPU Vulkan "
                 f"utilisable ({reason}), le filtre processeur réduirait l'image à 8 bits. Choisir « NLMeans processeur "
                 "(8 bits) » (CLI : --denoise nlmeans-cpu) pour l'accepter, MVO-R2, ou désactiver le débruitage."
             )

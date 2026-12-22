@@ -47,6 +47,7 @@ def test_discrete_gpu_preferred_then_integrated_never_software():
     ("discrete", (3840, 2160), 10, True), ("discrete", (0, 0), 8, True),
     ("integrated", (1920, 1080), 10, True), ("integrated", (1920, 1080), 8, False),
     ("integrated", (3840, 2160), 10, False), ("integrated", (0, 0), 10, False),
+    ("integrated", (1920, 1080), 0, True),   # profondeur inconnue : traitée comme plus de 8 bits
 ])
 def test_integrated_gpu_only_keeps_ten_bits_up_to_1080p(kind, size, depth, usable):
     capability = VulkanCapability(available=True, device="GPU", index=0, nlmeans=True, kind=kind)
@@ -146,6 +147,12 @@ def test_high_bit_depth_without_vulkan_requires_an_explicit_choice(qt_app, tmp_p
     assert len(errors()) == 1
     assert "aucun périphérique Vulkan" in errors()[0] and "nlmeans-cpu" in errors()[0]
     assert not errors(choice="nlmeans-cpu") and not errors(depth=8)
+    # Profondeur illisible : la réduction reste possible, donc jamais silencieuse.
+    monkeypatch.setattr(wf, "_ffprobe_streams_payload", lambda *_a, **_k: {})
+    assert "profondeur inconnue" in errors(depth=0)[0]
+    unknown = replace(_nlmeans_video(source_path=source), filters=VideoFilterSettings(nlmeans_enabled=True, denoise_filter="nlmeans-cpu"))
+    config = EncodeConfig(source=source, output=tmp_path / "o.mkv", video=unknown, video_tracks=[unknown], audio_tracks=[])
+    assert any("profondeur inconnue" in w for w in wf.config_warnings(config))
     assert not errors("copy")
     # NVEncC débruite en 10 bits ; par le pipe FFmpeg (Netteté), le choix redevient nécessaire.
     monkeypatch.setattr("core.workflows.encode.workflow._nvencc_needs_ffmpeg_pipe", lambda *_a: False)
@@ -198,6 +205,49 @@ def test_encode_panel_forwards_capability_to_workflow(qt_app):
     panel.set_vulkan_capability(panel._workflow._ffmpeg, capability)
     assert panel._workflow.vulkan_capability() is capability
     panel.close()
+
+
+def test_launch_waits_for_the_vulkan_probe_off_the_ui_thread(qt_app, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from core.config import AppConfig
+    from ui.panels.encode_panel.panel import EncodePanel
+
+    panel = EncodePanel(AppConfig())
+    probes: list[threading.Thread] = []
+    capability = VulkanCapability(reason="tests")
+    monkeypatch.setattr("core.workflows.encode.workflow._detect_vulkan",
+                        lambda _ffmpeg: (probes.append(threading.current_thread()), capability)[1])
+    launched: list[bool] = []
+
+    def config(video: VideoEncodeSettings) -> EncodeConfig:
+        source = tmp_path / "src.mkv"
+        return EncodeConfig(source=source, output=tmp_path / "o.mkv", video=video, video_tracks=[video], audio_tracks=[])
+
+    retry = lambda: launched.append(True)  # noqa: E731
+    assert not panel.defer_until_vulkan_known(config(VideoEncodeSettings(codec="libx265")), retry)
+    wanted = config(_nlmeans_video())
+    # Deux clics pendant la sonde : une seule sonde, un seul lancement.
+    assert panel.defer_until_vulkan_known(wanted, retry) and panel.defer_until_vulkan_known(wanted, retry)
+    assert not launched
+    limit = time.monotonic() + 5
+    while not launched and time.monotonic() < limit:
+        qt_app.processEvents()
+        time.sleep(0.01)
+    assert launched == [True] and len(probes) == 1 and probes[0] is not threading.main_thread()
+    assert not panel.defer_until_vulkan_known(wanted, retry)
+    panel.close()
+
+
+@pytest.mark.parametrize("pix_fmt,depth", [
+    ("yuv411p", 8), ("yuvj440p", 8), ("yuva420p", 8), ("nv16", 8), ("bgr0", 8), ("yuv420p10le", 10), ("yuva444p12le", 12),
+    ("p010le", 10), ("yuv420p14le", 0), ("", 0),
+])
+def test_source_depth_read_from_the_pixel_format(pix_fmt, depth):
+    from core.workflows.encode.domain.codecs import source_bit_depth_from_stream
+
+    assert source_bit_depth_from_stream({"pix_fmt": pix_fmt}) == depth
 
 
 def test_vulkan_detection_on_real_tools():

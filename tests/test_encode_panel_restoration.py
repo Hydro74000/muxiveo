@@ -143,6 +143,35 @@ def test_track_state_reaches_the_workflow_settings(panel):
     assert RestoreSettings.from_value(panel._video_settings_by_entry_id["video-restore"]["restoration"]).enabled
 
 
+def test_engine_settings_survive_copy_and_a_track_change(panel):
+    _sync(panel, _caps(options=("restore", "sharpen")))
+    first, second = _video_entry(0), _video_entry(1)
+    first.entry_id, second.entry_id = "video-a", "video-b"
+    info = _file_info(_PATH_A, [_video_track(0, HDRType.NONE), _video_track(1, HDRType.NONE)])
+    panel.set_video_tracks([(info, first, _COLOR), (info, second, _COLOR)])
+
+    def show(entry_id: str) -> None:
+        panel._video_list.setCurrentRow(
+            next(i for i, (_info, track, _color) in enumerate(panel._video_tracks) if panel._video_entry_id(track) == entry_id))
+
+    show("video-a")
+    _select_codec(panel, "libx265")
+    for box in (panel._denoise_cb, panel._sharpness_cb, panel._interp_cb):
+        box.setChecked(True)
+    _select_codec(panel, "copy")
+    copied = panel._current_video_settings()
+    assert not (copied.restoration.enabled or copied.sharpness.enabled or copied.interpolation.enabled)
+    show("video-b")
+    state = panel._video_settings_by_entry_id["video-a"]
+    assert state["codec"] == "copy" and not panel._video_filter_badges_from_state(state)
+    queued = panel._video_settings_from_state(file_info=info, track=first, state=state)
+    assert not (queued.restoration.enabled or queued.sharpness.enabled or queued.interpolation.enabled)
+    show("video-a")
+    _select_codec(panel, "libx265")
+    video = panel._current_video_settings()
+    assert video.restores() and video.sharpens() and video.interpolates()
+
+
 def test_profile_roundtrip(panel, tmp_path):
     _sync(panel, _caps())
     panel._profiles = ProfileManager(tmp_path / "profiles")

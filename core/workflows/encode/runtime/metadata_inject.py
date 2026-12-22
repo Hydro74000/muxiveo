@@ -497,10 +497,7 @@ class MetadataInjectRunner:
                 expand_dynamic_hdr_metadata(
                     ratio=frame_ratio,
                     rpu_bin=rpu_bin if dv_processing else None,
-                    hdr10p_json=hdr10p_json if (
-                        (hdr10plus_from_source(video) and fel_statistics is None)
-                        or (generates_hdr10plus(video) and not hdr10plus_recomputed(video))
-                    ) else None,
+                    hdr10p_json=hdr10p_json if outputs_hdr10plus(video) and not hdr10plus_recomputed(video) else None,
                     dovi_tool_bin=cb.bins.get("dovi_tool"),
                     run_cmd=_run,
                     log=cb.log_info,

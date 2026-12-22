@@ -607,3 +607,30 @@ def test_nvencc_cancellation_during_the_source_count_stops_before_encoding(tmp_p
     outcome = run.run(patch.object(run.workflow, "_frame_count_guard", side_effect=guard_for))
     assert outcome.cancelled == 1 and not outcome.failed and "nvencc" not in run.labels
     assert seen and seen[0] is not None  # sondes liées aux signaux du job
+
+
+# ── HDR10+ de la source conservé avec le FEL intégré ─────────────────────────
+@pytest.mark.parametrize("route", ["multi", "inject"])
+@pytest.mark.parametrize("choice, extended", [("source", True), ("recompute", False)])
+def test_source_hdr10plus_follows_the_output_rate_with_fel_statistics(tmp_path, route, choice, extended):
+    """Statistiques du plugin demandées pour MaxCLL/MaxFALL : le JSON de la source est étendu quand même."""
+    from tests.test_encode_runtime_failures import _Multi
+
+    video: dict = {"copy_hdr10plus": True, "fel_hdr10plus": choice,
+                   "interpolation": FrameInterpolationSettings(enabled=True, factor=2),
+                   "fel_context": SimpleNamespace(statistics=tmp_path / "fel.jsonl", original_rpu=None)}
+    seen: list[tuple[Fraction, Path | None]] = []
+
+    def expand(*, ratio, hdr10p_json, **_kwargs):
+        seen.append((Fraction(ratio), hdr10p_json))
+        raise EncodeError("extension relevée")
+
+    module = multi_video if route == "multi" else metadata_inject
+    with patch.object(module, "expand_dynamic_hdr_metadata", side_effect=expand):
+        if route == "multi":
+            run = _Multi(tmp_path)
+            with pytest.raises(EncodeError, match="extension relevée"):
+                run.prepare(run.spec(**video))
+        else:
+            _Inject(tmp_path).run(_inject_config(tmp_path, **video))
+    assert len(seen) == 1 and seen[0][0] == 2 and (seen[0][1] is not None) is extended

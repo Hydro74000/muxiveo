@@ -9683,6 +9683,10 @@
     "fra": "Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive.",
     "eng": "Denoising: MVO-R2 (auto, leger, moyen, fort) or NLMeans; nlmeans-cpu accepts the 8-bit processor filter on a source above 8 bits; off disables it."
   },
+  "Détection du GPU pour le débruitage NLMeans : l'encodage démarre ensuite.": {
+    "fra": "Détection du GPU pour le débruitage NLMeans : l'encodage démarre ensuite.",
+    "eng": "Detecting the GPU for NLMeans denoising: encoding starts afterwards."
+  },
   "Netteté : Compensée": {
     "fra": "Netteté : Compensée",
     "eng": "Sharpness: Compensated"
