@@ -468,6 +468,25 @@ def test_sdr_is_reduced_once_with_or_without_chroma_marking(tmp_path, supported,
     assert (f"setparams=chroma_location={location}" in vf) is supported
 
 
+@pytest.mark.parametrize("engine", [False, True])
+def test_ten_bit_tonemap_is_neither_reduced_nor_resampled_twice(tmp_path, engine):
+    """Tone mapping en 10 bits (sortie 10 bits, ou interpolation avant une sortie 8 bits) : une seule réduction."""
+    from core.pipeline_command import PipelineCommand
+    from core.workflows.encode.domain.codecs import build_vf
+    from core.workflows.encode.models import FrameInterpolationSettings
+    video = VideoEncodeSettings(fel_context=seek_context(tmp_path, {}, "topleft"), tonemap_to_sdr=True,
+                                source_bit_depth=10, bit_depth="8" if engine else "10",
+                                interpolation=FrameInterpolationSettings(enabled=engine),
+                                source_color_transfer="smpte2084")
+    first = ["ffmpeg", "-i", "original.mkv", "-vf", build_vf(video), "-"]
+    command = PipelineCommand(["ffmpeg", "-f", "yuv4mpegpipe", "-i", "pipe:0", "out.mkv"],
+                              [first, ["muxiveo-rife", "--factor", "2"]]) if engine else first
+    result = with_fel_input(command, video)
+    stage = result.upstream[0] if engine else result
+    vf = stage[stage.index("-vf")+1]
+    assert vf.count("chromal=") == 1 and "format=yuv420p10le" in vf.split(",") and "format=yuv420p" not in vf.split(",")
+
+
 @pytest.mark.parametrize("supported", [False, True])
 def test_interpolated_frames_mark_the_final_encoder_without_breaking_old_ffmpeg(tmp_path, supported):
     from core.pipeline_command import PipelineCommand

@@ -227,6 +227,7 @@ def test_row_follows_the_engine(panel):
     assert not panel._clean_sharp_btn.isEnabled()
     _sync(panel, ("restore", "sharpen"))
     assert panel._sharpness_cb.isEnabled() and not panel._clean_sharp_btn.isEnabled()  # compensation absente
+    assert "compensation" in panel._clean_sharp_btn.toolTip()
     _sync(panel)
     assert panel._clean_sharp_btn.isEnabled() and not panel._sharpness_cb.isChecked()
     panel._sharpness_cb.setChecked(True)

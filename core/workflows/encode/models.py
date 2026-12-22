@@ -227,6 +227,10 @@ class VideoCropSettings:
 
 
 DENOISE_FILTERS = ("mvo-r2", "nlmeans")
+# Alias numériques de FFmpeg ramenés aux noms : la cadence de sortie et NVEncC sont décidés d'après eux.
+_YADIF_MODES = {"0": "send_frame", "1": "send_field", "2": "send_frame_nospatial", "3": "send_field_nospatial"}
+_YADIF_PARITIES = {"-1": "auto", "0": "tff", "1": "bff"}
+_YADIF_DEINT = {"0": "all", "1": "interlaced"}
 
 
 @dataclass
@@ -251,6 +255,9 @@ class VideoFilterSettings:
     def __post_init__(self) -> None:
         if self.denoise_filter not in DENOISE_FILTERS:
             self.denoise_filter = "mvo-r2"
+        self.yadif_mode = _YADIF_MODES.get(str(self.yadif_mode).strip(), self.yadif_mode)
+        self.yadif_parity = _YADIF_PARITIES.get(str(self.yadif_parity).strip(), self.yadif_parity)
+        self.yadif_deint = _YADIF_DEINT.get(str(self.yadif_deint).strip(), self.yadif_deint)
 
     def field_rate_multiplier(self) -> int:
         """Images produites par trame source au désentrelacement (2 : YADIF une image par champ)."""

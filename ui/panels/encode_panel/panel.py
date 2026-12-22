@@ -2293,6 +2293,9 @@ class EncodePanel(QWidget):
         self._sharpness_cb.setToolTip(translate_text(_SHARPNESS_TIP if available else reason))
         self._sharpness_level_combo.setEnabled(available)
         ready = available and self._r2_available and self._restore_sharpen_available
+        if available and not ready:
+            reason = ("MVO-R2 ou sa compensation de netteté absents du moteur vidéo MVO installé : "
+                      "le mettre à jour (page Extensions).")
         self._clean_sharp_btn.setEnabled(ready)
         self._clean_sharp_btn.setToolTip(translate_text(_CLEAN_SHARP_TIP if ready else reason))
 

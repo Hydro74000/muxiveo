@@ -151,10 +151,16 @@ def _incompatible_pixel_format(video: VideoEncodeSettings, value: str, callbacks
     ))
 
 
+def tonemap_bit_depth(video: VideoEncodeSettings) -> int:
+    """Profondeur des images écrites par le tone mapping FFmpeg : 10 bits si la sortie l'est ou si le moteur MVO les
+    traite encore (interpolation, MVO-R2, Netteté), 8 seulement en fin de chaîne."""
+    return 10 if video.uses_engine() or resolve_output_bit_depth(video) == 10 else 8
+
+
 def filtered_bit_depth(video: VideoEncodeSettings) -> int:
     """Profondeur après les conversions couleur du workflow, avant encodage."""
     if video.tonemap_to_sdr:
-        return 8
+        return tonemap_bit_depth(video)
     if video.p5_to_hdr10:
         return 10
     return int(video.source_bit_depth or 0)
@@ -171,7 +177,7 @@ _TARGET_420_FORMATS: dict[int, frozenset[str]] = {
 def filtered_pix_fmt(video: VideoEncodeSettings) -> str:
     """Format des images après les conversions du workflow ("" si inconnu)."""
     if video.tonemap_to_sdr:
-        return "yuv420p"
+        return "yuv420p10le" if tonemap_bit_depth(video) == 10 else "yuv420p"
     if video.p5_to_hdr10:
         return "yuv420p10le"
     return str(video.source_pix_fmt or "").strip().lower()
@@ -1269,8 +1275,7 @@ def build_vf(video: VideoEncodeSettings) -> str:
         "zscale=primaries=bt709,"
         f"tonemap=tonemap={algo}:desat=0,"
         f"zscale=transfer=bt709:matrix=bt709:range=tv{dither},"
-        # Restauration, Netteté : 10 bits vers le moteur (aucune quantification 8 bits avant le réseau).
-        f"format={'yuv420p10le' if video.engine_filters() else 'yuv420p'},"
+        f"format={filtered_pix_fmt(video)},"
         f"{mark}"
         # Les métadonnées HDR de frame traversent tonemap : l'encodeur les
         # réécrirait en SEI dans un flux SDR.

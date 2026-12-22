@@ -7,7 +7,7 @@ from dataclasses import replace
 from core.fel.engine import FelSource
 from core.pipeline_command import PipelineCommand
 from core.workflows.encode.models import VideoEncodeSettings
-from core.workflows.encode.domain.codecs import resolve_output_bit_depth
+from core.workflows.encode.domain.codecs import filtered_pix_fmt, resolve_output_bit_depth
 
 RGB_TO_YUV = (
     "setparams=range=full:color_primaries=bt2020:color_trc=smpte2084:colorspace=gbr,"
@@ -170,8 +170,8 @@ def with_fel_input(command: list[str], video: VideoEncodeSettings, threads: int 
                 *first[index+2:]]
     if "-map" in first:
         first[first.index("-map")+1] = "0:0"
-    # Restauration, Netteté : le moteur reçoit du 10 bits et trame lui-même à la profondeur de sortie.
-    depth = 10 if video.engine_filters() else resolve_output_bit_depth(video)
+    # Moteur MVO : toujours alimenté en 10 bits, la réduction à la profondeur de sortie vient après lui.
+    depth = 10 if video.uses_engine() else resolve_output_bit_depth(video)
     chain = first[first.index("-vf")+1] if "-vf" in first else ""
     final = (final_output_format(chain, depth)
              if "yuv420p10le" in listed_capability(source.engine, "output_formats") else None)
@@ -217,7 +217,7 @@ def with_fel_input(command: list[str], video: VideoEncodeSettings, threads: int 
     # Tone mapping FEL (build_vf) : images déjà en 4:2:0 à la position du BL, et marquées.
     # La réduction SDR ne dépend pas de la disponibilité du marquage : FFmpeg 6
     # doit également éviter une seconde conversion, depuis sa position implicite.
-    tonemapped = (video.tonemap_to_sdr and "format=yuv420p" in chain.split(",")
+    tonemapped = (video.tonemap_to_sdr and f"format={filtered_pix_fmt(video)}" in chain.split(",")
                   and any(item.startswith("tonemap=") for item in chain.split(",")))
     if not tonemapped:
         first[pos] = chain.replace(hardware, "," + reduce + hardware) if hardware else chain + "," + reduce

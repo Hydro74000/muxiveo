@@ -6,17 +6,19 @@ import pytest
 
 from core.workflows.encode.catalog import VIDEO_CODEC_SPECS
 from core.workflows.encode.domain.codecs import (
-    EncodeCodecDomainCallbacks, bit_depth_error, build_encoder_vf, depth_args,
+    EncodeCodecDomainCallbacks, bit_depth_error, build_encoder_vf, build_vf, depth_args,
     hardware_input_args, resolve_output_bit_depth, source_bit_depth_from_stream,
     supports_output_10bit, video_codec_args,
     ffmpeg_extra_params_report,
 )
-from core.workflows.encode.models import EncodePreset, VideoEncodeSettings
+from core.workflows.encode.models import (
+    EncodePreset, FrameInterpolationSettings, SharpnessSettings, VideoEncodeSettings, VideoFilterSettings,
+)
 from core.workflows.encode.profiles import ProfileManager
 from core.workflows.encode.runtime.nvencc import (
     _cached_10bit_codecs, _parse_10bit_codecs, build_nvencc_command,
     detect_nvencc_10bit_codecs, nvencc_pipe_encode_video,
-    nvencc_extra_params_report,
+    nvencc_extra_params_report, nvencc_yadif_mode,
 )
 
 
@@ -98,7 +100,35 @@ def test_lot6_x264_high10_and_tonemapping_conversion():
     video = VideoEncodeSettings(codec="libx264", bit_depth="10", source_bit_depth=10)
     assert depth_args(video) == ["-profile:v", "high10"]
     assert depth_args(replace(video, source_bit_depth=8)) == ["-pix_fmt", "yuv420p10le", "-profile:v", "high10"]
-    assert "yuv420p10le" in depth_args(replace(video, tonemap_to_sdr=True))
+    # Le tone mapping livre déjà du 10 bits 4:2:0 : aucune conversion à demander.
+    assert depth_args(replace(video, tonemap_to_sdr=True)) == ["-profile:v", "high10"]
+
+
+@pytest.mark.parametrize("codec", ["libx265", "hevc_nvenc", "nvencc_hevc", "libx264"])
+@pytest.mark.parametrize("choice", ["auto", "8", "10"])
+@pytest.mark.parametrize("engine", [{}, {"interpolation": FrameInterpolationSettings(enabled=True)},
+                                    {"sharpness": SharpnessSettings(enabled=True)}])
+def test_tone_mapping_never_reduces_before_a_ten_bit_stage(codec, choice, engine):
+    """8 bits seulement si le tone mapping est la dernière étape d'une sortie 8 bits."""
+    video = VideoEncodeSettings(codec=codec, bit_depth=choice, source_bit_depth=10, source_pix_fmt="yuv420p10le",
+                                source_color_transfer="smpte2084", tonemap_to_sdr=True, **engine)
+    ten = bool(engine) or resolve_output_bit_depth(video) == 10
+    chain = build_vf(video).split(",")
+    assert ("format=yuv420p10le" in chain) is ten and ("format=yuv420p" in chain) is not ten
+    assert nvencc_pipe_encode_video(video).source_bit_depth == (10 if ten else 8)
+    # Réduction à la profondeur de sortie : après le moteur, à l'encodeur.
+    if engine and resolve_output_bit_depth(video) == 8:
+        encoder = build_encoder_vf(video, callbacks=EncodeCodecDomainCallbacks(platform="linux"), piped_frames=True)
+        assert "format=yuv420p" in encoder.split(",")
+
+
+def test_yadif_numeric_aliases_are_named():
+    filters = VideoFilterSettings(yadif_enabled=True, yadif_mode="1", yadif_parity="-1", yadif_deint="1")
+    assert (filters.yadif_mode, filters.yadif_parity, filters.yadif_deint) == ("send_field", "auto", "interlaced")
+    assert filters.field_rate_multiplier() == 2
+    assert nvencc_yadif_mode(replace(filters, yadif_parity="0")) == "bob_tff"
+    assert "yadif=send_field:auto:interlaced" in build_vf(VideoEncodeSettings(codec="libx265", filters=filters))
+    assert VideoFilterSettings(yadif_mode="9").yadif_mode == "9"  # valeur inconnue : refusée par la validation
 
 
 def test_lot6_high10_source_falls_back_before_gpu_filter():
@@ -115,7 +145,7 @@ def test_lot6_nvencc_pipe_preserves_resolved_target(tonemap):
     video = VideoEncodeSettings(codec="nvencc_hevc", source_bit_depth=10, p5_to_hdr10=True, tonemap_to_sdr=tonemap)
     piped = nvencc_pipe_encode_video(video)
     assert piped.bit_depth == "10"
-    assert piped.source_bit_depth == (8 if tonemap else 10)
+    assert piped.source_bit_depth == 10  # tone mapping écrit en 10 bits pour une sortie 10 bits
     assert not piped.p5_to_hdr10 and not piped.tonemap_to_sdr
     cmd = build_nvencc_command("nvencc", piped, "out.mkv")
     assert cmd[cmd.index("--output-depth") + 1] == "10"

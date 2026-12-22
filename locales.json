@@ -9667,6 +9667,10 @@
     "fra": "Netteté : accentue les contours de toutes les images, après débruitage et interpolation.",
     "eng": "Sharpness: sharpens edges in every frame, after denoising and interpolation."
   },
+  "MVO-R2 ou sa compensation de netteté absents du moteur vidéo MVO installé : le mettre à jour (page Extensions).": {
+    "fra": "MVO-R2 ou sa compensation de netteté absents du moteur vidéo MVO installé : le mettre à jour (page Extensions).",
+    "eng": "MVO-R2 or its sharpness compensation is missing from the installed MVO video engine: update it (Extensions page)."
+  },
   "Netteté : Compensée": {
     "fra": "Netteté : Compensée",
     "eng": "Sharpness: Compensated"
