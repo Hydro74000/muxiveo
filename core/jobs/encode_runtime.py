@@ -61,7 +61,20 @@ def encode_workflow(config: Any, options: CommonOptions) -> EncodeWorkflow:
         regenerate_statistics=getattr(config, "matroska_regenerate_statistics", True),
         measurement_cache_dir=_measurement_cache_dir(config),
     )
+    _use_tensorrt(wf, config)
     return wf
+
+
+def _use_tensorrt(wf: EncodeWorkflow, config: Any) -> None:
+    """Accélération NVIDIA installée et activée (``[plugins] tensorrt_enabled``) : transmise au moteur vidéo comme par
+    le panneau Encodage ; le moteur revient seul sur Vulkan si elle est inutilisable."""
+    if not getattr(config, "trt_enabled", False):
+        return
+    from core import plugins
+
+    installed = plugins.installed_plugin(plugins.TRT)
+    if installed is not None:
+        wf.set_rife_trt_plugin(installed.path, plugins.trt_engine_cache_dir())
 
 
 def _measurement_cache_dir(config: Any) -> Path | None:

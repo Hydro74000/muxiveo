@@ -320,6 +320,24 @@ def test_workflow_passes_plugin_only_to_recent_rife(qt_app, tmp_path):
         assert wf._rife_trt_args() == ("", "")
 
 
+@pytest.mark.parametrize("enabled, installed", [(True, True), (False, True), (True, False)])
+def test_cli_and_service_encodes_use_the_installed_acceleration(qt_app, tmp_path, enabled, installed):
+    """Même accélération que le panneau Encodage : la CLI, l'API et le Hybrid Studio encodaient toujours en Vulkan."""
+    from core.config import AppConfig
+    from core.jobs.encode_runtime import encode_workflow
+    from core.jobs.options import CommonOptions
+
+    config = AppConfig()
+    config.trt_enabled = enabled
+    config.tool_muxiveo_rife = str(tmp_path / "muxiveo-rife")
+    (tmp_path / "muxiveo-rife").write_text("")
+    found = SimpleNamespace(path=tmp_path / "plugin") if installed else None
+    with patch("core.plugins.installed_plugin", return_value=found), \
+            patch("core.workflows.encode.workflow._rife_capabilities", return_value=_legacy_capabilities((1, 4, 0))):
+        args = encode_workflow(config, CommonOptions())._rife_trt_args()
+    assert args == ((str(tmp_path / "plugin"), str(plugins.trt_engine_cache_dir())) if enabled and installed else ("", ""))
+
+
 def test_acceleration_probe_reads_nvof_and_tensorrt(tmp_path):
     binary = tmp_path / "muxiveo-rife"
     binary.write_text("")
