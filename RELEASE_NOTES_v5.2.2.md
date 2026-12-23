@@ -32,6 +32,20 @@
 * **Conversion en SRT par OCR.** Clic droit d'une piste PGS / VobSub : « Extraire en SRT (OCR)… » ou « Convertir en SRT par OCR à la sortie » (remux et encodage ; une réplique par état d'écran, position haute en `{\an8}`, recalée comme l'image). CLI / API : `extract --subtitle-convert srt`, `tracks[].subtitle_convert`.
 * **Relecture de la conversion.** Les répliques douteuses (caractère peu sûr) sont listées au journal, les images sans texte signalées ; « Relire la conversion OCR… » (clic droit d'une piste convertie ou Synchro Studio) montre l'image au-dessus de son texte pour corriger ou supprimer une réplique ; corrections gardées dans la session et le job exact (`tracks[].subtitle_corrections`, `extract --ocr-corrections`).
 
+### Image plus nette : Netteté et interpolation plus fine
+
+* **Netteté.** Nouveau filtre du panneau Encodage (carte Filtres), désactivé par défaut, avec trois forces : Légère, Moyenne et Forte. Il accentue les contours et les textures de toutes les images, d'origine et interpolées, en dernier traitement ; le grain isolé et les aplats sont épargnés, sans halo ni dépassement des hautes lumières. CLI : `--sharpness light|medium|strong`. Moteur vidéo MVO 1.16.0 requis.
+* **Bouton « Rendu propre et net ».** Règle d'un clic le débruitage MVO-R2 (Moyen) et la Netteté (Moyenne) ; chaque réglage reste modifiable ensuite.
+* **Interpolation Qualité et Ultra plus fine.** Nouveau modèle `rife-v4.15-mvo2` : le grain et le détail fin de la source sont mieux conservés sur les images créées, y compris en mode rapide. Avec un moteur antérieur, l'ancien modèle est utilisé et le journal le signale.
+* **Mode rapide accéléré.** Le mode rapide de Qualité calcule nettement plus vite qu'avec le moteur 1.15 et utilise moins de mémoire vidéo.
+* **Changements de plan mieux reconnus.** Deux plans sombres ou de même luminosité ne sont plus mélangés par l'interpolation : le moteur compare aussi la structure des images.
+
+### Profondeur de couleur préservée d'un bout à l'autre
+
+* **Un seul arrondi.** Quand débruitage, interpolation ou Netteté se suivent, le moteur les enchaîne en 16 bits et n'arrondit qu'à l'écriture.
+* **Aucun passage en 8 bits au milieu d'une chaîne 10 bits.** Le tone mapping est écrit en 10 bits dès que la sortie ou le moteur vidéo le permet. NLMeans sur processeur, limité à 8 bits, n'est plus jamais choisi d'office sur une source de plus de 8 bits : sans GPU Vulkan utilisable, il faut le demander (« NLMeans processeur (8 bits) », CLI `nlmeans-cpu`).
+* **Avertissements sur les saisies avancées.** Une réduction à 8 bits, une plage, une matrice ou un transfert contraires à l'image sont signalés, jamais refusés.
+
 ## Correctifs
 
 * **Muxage FFmpeg : piste audio copiée et avancée commencée à l'instant demandé.** Les paquets antérieurs à la coupe étaient empilés au début de la piste au lieu d'être retirés.
@@ -39,6 +53,12 @@
 * **Synchro Studio : en-tête traduit.** La confiance et les pistes de l'en-tête restaient en français dans les autres langues.
 * **Muxage FFmpeg : réplique en cours gardée sur un sous-titre texte avancé.** Avec un décalage négatif, la réplique à cheval sur le début pouvait disparaître selon le découpage de la source ; elle commence désormais à zéro, raccourcie, comme avec le muxage natif.
 * **Synchronisation physique : silence ajouté identique d'une version de FFmpeg à l'autre.** Sa longueur est calculée en échantillons par Muxiveo (l'arrondi de FFmpeg variait d'un échantillon).
+* **Accélération TensorRT utilisée partout.** L'extension installée ne servait que dans le panneau Encodage : la ligne de commande, l'API et le Hybrid Studio restaient en Vulkan.
+* **Débruitage MVO-R2 avec TensorRT aussi précis qu'en Vulkan.** Le recalage des images voisines était approché sur les images larges.
+* **MaxCLL / MaxFALL mesurés sur l'image traitée**, aussi pour une source Dolby Vision profil 5 ou après l'abandon d'une intégration FEL.
+* **HDR10+ de la source étendu à la cadence de sortie** quand l'intégration FEL et l'interpolation sont actives ensemble.
+* **Réglages du moteur vidéo gardés** pendant un passage par le codec Copy.
+* **Muxage natif d'un TS : pistes placées comme par FFmpeg**, y compris quand une seule est décalée.
 
 ---
 ---
@@ -70,6 +90,20 @@
 * **Conversion to SRT by OCR.** Right-click a PGS / VobSub track: "Extract as SRT (OCR)…" or "Convert to SRT through OCR in the output" (remux and encode; one cue per screen state, top position as `{\an8}`, retimed like the image). CLI / API: `extract --subtitle-convert srt`, `tracks[].subtitle_convert`.
 * **Conversion review.** Doubtful cues (uncertain character) are listed in the log and images without text reported; "Review the OCR conversion…" (right-click a converted track or Sync Studio) shows the image above its text to fix or remove a cue; corrections kept in the session and the exact job (`tracks[].subtitle_corrections`, `extract --ocr-corrections`).
 
+### Sharper picture: Sharpness and finer interpolation
+
+* **Sharpness.** New filter in the Encoding panel (Filters card), off by default, with three strengths: Light, Medium and Strong. It sharpens edges and textures in every frame, original and interpolated, as the last processing step; isolated grain and flat areas are left alone, with no halos and no highlight overshoot. CLI: `--sharpness light|medium|strong`. Requires MVO video engine 1.16.0.
+* **"Clean and sharp look" button.** Sets MVO-R2 denoising (Medium) and Sharpness (Medium) in one click; each setting can still be changed afterwards.
+* **Finer Quality and Ultra interpolation.** New `rife-v4.15-mvo2` model: grain and fine detail of the source are better kept in the created frames, fast mode included. With an older engine, the previous model is used and the log says so.
+* **Faster fast mode.** The fast mode of Quality runs markedly faster than with engine 1.15 and uses less video memory.
+* **Better scene change detection.** Two dark shots, or shots of similar brightness, are no longer blended by interpolation: the engine also compares picture structure.
+
+### Color depth preserved from end to end
+
+* **A single rounding.** When denoising, interpolation or Sharpness follow one another, the engine chains them in 16 bits and only rounds on output.
+* **No 8-bit step inside a 10-bit chain.** Tone mapping is written in 10 bits whenever the output or the video engine allows it. CPU NLMeans, limited to 8 bits, is never picked automatically for a source above 8 bits: without a usable Vulkan GPU, it must be requested ("CPU NLMeans (8-bit)", CLI `nlmeans-cpu`).
+* **Warnings on advanced inputs.** An 8-bit reduction, or a range, matrix or transfer that contradicts the picture, is reported, never refused.
+
 ## Fixes
 
 * **FFmpeg muxing: a copied audio track moved earlier now starts at the requested instant.** Packets before the cut were piled up at the start of the track instead of being dropped.
@@ -77,3 +111,9 @@
 * **Sync Studio: translated header.** The confidence and track labels of the header stayed in French in other languages.
 * **FFmpeg muxing: the current cue kept on a text subtitle moved earlier.** With a negative offset, the cue straddling the start could disappear depending on how the source was split; it now starts at zero, shortened, as with native muxing.
 * **Physical synchronization: the added silence is the same whatever the FFmpeg version.** Its length is computed in samples by Muxiveo (FFmpeg's rounding varied by one sample).
+* **TensorRT acceleration used everywhere.** The installed extension was only used by the Encoding panel: the command line, the API and Hybrid Studio stayed on Vulkan.
+* **MVO-R2 denoising with TensorRT as accurate as with Vulkan.** Alignment of neighbouring frames was approximate on wide pictures.
+* **MaxCLL / MaxFALL measured on the processed picture**, also for a Dolby Vision profile 5 source or after a FEL integration is abandoned.
+* **Source HDR10+ extended to the output frame rate** when FEL integration and interpolation are both enabled.
+* **Video engine settings kept** while switching through the Copy codec.
+* **Native muxing of a TS: tracks placed as FFmpeg does**, including when only one of them is offset.

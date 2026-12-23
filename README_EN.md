@@ -161,7 +161,6 @@ When recompression, codec conversion, or size reduction is needed, the Encoding 
 * **Per-shot Auto**: strength follows the measured grain of each shot (a clean source is barely touched); Light, Medium and Strong levels, Animation setting, fast mode (automatic in UHD).
 * **Sharpness compensation**: restores part of the fine detail removed, only where it is stable from frame to frame.
 * **HDR, Dolby Vision, FEL**: 10-bit processing, MaxCLL / MaxFALL kept or measured on the denoised picture, dynamic metadata copied and checked; denoising then interpolation in a single pass.
-
 * **Sharpness** (optional, off by default): sharpens edges and textures in every frame as the last processing step, with no halos and no highlight overshoot; the "Clean and sharp look" button sets denoising and sharpness together.
 
 > 📖 See the [MVO-R2 Denoising Guide](https://github.com/Hydro74000/Muxiveo/wiki/Debruitage-MVO-R2).
@@ -171,6 +170,7 @@ When recompression, codec conversion, or size reduction is needed, the Encoding 
 
 * **Target Frame Rates**: Fixed multipliers (×2, ×3, ×4) or cinema-to-high-rate conversion (23.976/24 → 59.94/60 fps via ×2.5 factor).
 * **Hybrid Motion Engine**: Combines the RIFE v4 model, block motion compensation, and NVIDIA Optical Flow (NVOF). A trained selector chooses the best candidate per zone to prevent edge warping on repetitive patterns and fast pans.
+* **Detail kept**: the model refined by Muxiveo keeps the source's grain and fine detail in the created frames; scene changes, even between dark shots, are detected by picture structure.
 * **TensorRT Acceleration**: Optional plugin harnessing NVIDIA RTX Tensor Cores to accelerate inference (interpolation and denoising).
 
 > 📖 See the [MVO-RIFE Interpolation Guide](https://github.com/Hydro74000/Muxiveo/wiki/Plugin-MVO-RIFE) and [TensorRT Acceleration](https://github.com/Hydro74000/Muxiveo/wiki/Plugin-TensorRT).
