@@ -19,7 +19,9 @@ from core.workflows.encode.interpolation import (
     _legacy_capabilities,
     build_rife_stage,
     clear_rife_version_cache,
+    compatible_preset,
     interpolation_preset,
+    model_fallback_warning,
     rife_capabilities,
     rife_presets,
     rife_support_errors,
@@ -148,3 +150,95 @@ def test_config_prefers_installed_extension(tmp_path, monkeypatch):
     assert config.tool_commands()["muxiveo-rife"] == str(executable)
     monkeypatch.setattr(plugins, "rife_executable", lambda *_a, **_k: None)
     assert config.refresh_rife_tool() == before
+
+
+def _model(folder: Path, name: str, layers: str, weights: bytes = b"poids") -> Path:
+    model = folder / "rife-models" / name
+    model.mkdir(parents=True)
+    (model / "flownet.param").write_text("7767517\n2 2\nInput in0 0 1 in0\n" + layers, encoding="utf-8")
+    if weights:
+        (model / "flownet.bin").write_bytes(weights)
+    return model
+
+
+_MVO2 = "rife.Warp w 2 1 a b c\nmvo.Clamp k 1 1 c d\nmvo.WarpBlend f 4 1 a b c d out0 0=1\n"
+
+
+def _caps_run(version: str, **extra):
+    return patch("core.workflows.encode.interpolation.subprocess.run",
+                 side_effect=_run(version, {**_CAPS, "version": version, **extra}))
+
+
+@pytest.mark.parametrize("case, used", [
+    ("complet", "rife-v4.15-mvo2"), ("sans poids", "rife-v4.15-mvo1"), ("moteur ancien", "rife-v4.15-mvo1"),
+    ("couches mal typées", "rife-v4.15-mvo1"), ("sonde muette", "rife-v4.15-mvo1"),
+])
+def test_quality_and_ultra_use_a_model_the_engine_can_run(tmp_path, monkeypatch, case, used):
+    binary = _binary(tmp_path, {"schema": 1, "presets": {"quality": {"engine": "hybrid", "model": "rife-v4.15-mvo2"}}})
+    _model(tmp_path, "rife-v4.15-mvo1", "rife.Warp w 2 1 a b c\n")
+    _model(tmp_path, "rife-v4.15-mvo2", _MVO2, b"" if case == "sans poids" else b"poids")
+    homonym = _model(tmp_path / "cwd", "x", "").parent.parent / "rife-v4.15-mvo2"  # homonyme dans le répertoire courant
+    homonym.mkdir()
+    monkeypatch.chdir(homonym.parent)
+    layers = {"complet": ["rife.Warp", "mvo.WarpBlend", "mvo.Clamp"], "couches mal typées": "mvo.WarpBlend"}.get(case)
+    version = "1.15.1" if case == "moteur ancien" else "1.16.0"
+    with (_caps_run(version, **({"custom_layers": layers} if layers else {})) if case != "sonde muette" else
+          patch("core.workflows.encode.interpolation.subprocess.run", side_effect=OSError)):
+        for quality in ("quality", "ultra"):
+            stage = build_rife_stage(str(binary), quality=quality, source=InterpolationSource())
+            assert stage[stage.index("--model") + 1] == str(tmp_path / "rife-models" / used)
+            preset = compatible_preset(quality, str(binary))
+            assert preset.model == used and preset.ultra == (quality == "ultra")
+            assert not [e for e in rife_support_errors(rife_capabilities(str(binary)), preset, tta=1, rife_bin=str(binary))
+                        if "modèle" in e]
+            assert ("rife-v4.15-mvo1" in model_fallback_warning(quality, str(binary))) == (used == "rife-v4.15-mvo1")
+
+
+@pytest.mark.parametrize("quality, mode", [("quality", "fast"), ("quality", "normal"), ("ultra", "fast")])
+def test_same_model_in_fast_and_normal_modes(tmp_path, quality, mode):
+    binary = str(_binary(tmp_path))
+    _model(tmp_path, "rife-v4.15-mvo1", "rife.Warp w 2 1 a b c\n")
+    _model(tmp_path, "rife-v4.15-mvo2", _MVO2)
+    with _caps_run("1.16.0", custom_layers=["rife.Warp", "mvo.WarpBlend", "mvo.Clamp"]):
+        stage = build_rife_stage(binary, quality=quality, source=InterpolationSource(), mode=mode)
+    assert stage[stage.index("--model") + 1] == str(tmp_path / "rife-models" / "rife-v4.15-mvo2")
+    assert ("--uhd" in stage) == (quality == "quality" and mode == "fast")
+
+
+def test_model_without_weights_is_missing_even_when_announced(tmp_path):
+    binary = str(_binary(tmp_path))
+    _model(tmp_path, "rife-v4.15-mvo2", _MVO2, b"")
+    with _caps_run("1.16.0", models=["rife-v4.15-mvo2"], custom_layers=["rife.Warp", "mvo.WarpBlend", "mvo.Clamp"]):
+        [error] = rife_support_errors(rife_capabilities(binary), compatible_preset("quality", binary), tta=1, rife_bin=binary)
+    assert "rife-v4.15-mvo2" in error and "absent" in error
+
+
+def test_model_without_usable_fallback_reports_its_unknown_layer(tmp_path):
+    binary = str(_binary(tmp_path))
+    _model(tmp_path, "rife-v4.15-mvo2", _MVO2)
+    with _caps_run("1.15.1"):
+        preset = compatible_preset("quality", binary)
+        assert preset.model == "rife-v4.15-mvo2"
+        for caps in (rife_capabilities(binary), None):
+            errors = rife_support_errors(caps, preset, tta=1, rife_bin=binary)
+            assert len(errors) == 1 and "mvo.WarpBlend" in errors[0] and "page Extensions" in errors[0]
+
+
+def test_model_added_after_the_probe_is_available(tmp_path):
+    binary = str(_binary(tmp_path))
+    preset = InterpolationPreset("hybrid", "rife-v4.15")
+    assert rife_support_errors(_caps(), preset, tta=1, rife_bin=binary)
+    _model(tmp_path, "rife-v4.15", "rife.Warp w 2 1 a b c\n")
+    assert rife_support_errors(_caps(), preset, tta=1, rife_bin=binary) == []
+
+
+@pytest.mark.parametrize("args", [["--model", "x"], ["-m", "x"], ["--model=x"]])
+def test_preset_arguments_cannot_replace_the_model(tmp_path, args):
+    binary = _binary(tmp_path, {"schema": 1, "presets": {"quality": {"engine": "hybrid", "model": "autre", "args": args}}})
+    assert rife_presets(str(binary))["quality"] == INTERPOLATION_PRESETS["quality"]
+
+
+@pytest.mark.parametrize("field", [{"options": 3}, {"options": {"sharpen": 1}}, {"models": "rife"}, {"restore": {"models": 1}}])
+def test_mistyped_capabilities_are_treated_as_unreadable(tmp_path, field):
+    with _caps_run("1.16.0", **field):
+        assert rife_capabilities(str(_binary(tmp_path))) == _legacy_capabilities((1, 16, 0))

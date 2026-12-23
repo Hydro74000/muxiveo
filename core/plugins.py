@@ -694,14 +694,12 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
     with tempfile.TemporaryDirectory(prefix="muxiveo-trt-") as tmp:
         source = Path(tmp) / "probe.y4m"
         source.write_bytes(_probe_y4m())
-        for model in plugin.manifest.get("models") or []:
-            name = str(model)
+        for name in _warm_up_models(rife_bin, plugin, models_dir, cancel):
             uhd = name.endswith("-uhd")
             base = name[: -len("-uhd")] if uhd else name
-            if not (models_dir / base / "flownet.param").is_file():
-                continue
-            cmd = [str(rife_bin), "-i", str(source), "-o", os.devnull, "-m", base, "--factor", "2",
-                   "--matrix", "bt709", "--scene-threshold", "0", "--backend", "tensorrt", "--quiet",
+            # Chemin absolu : un nom seul désignerait d'abord un dossier du répertoire courant.
+            cmd = [str(rife_bin), "-i", str(source), "-o", os.devnull, "-m", str(models_dir / base), "--factor", "2",
+                   "--matrix", "bt709", "--scene-threshold", "0", "--backend", "tensorrt",
                    "--trt-plugin", str(plugin.path), "--trt-cache", str(cache_dir)]
             if uhd:
                 cmd.append("--uhd")
@@ -718,7 +716,30 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
             if result.returncode != 0:
                 detail = next((line for line in (result.stderr or "").splitlines() if line.startswith("error:")), "")
                 failures.append(f"{name} : {detail or f'code {result.returncode}'}")
+            elif switched := _VULKAN_INFERENCES_RE.search(result.stderr or ""):
+                # Bascule en cours de route : le moteur termine en Vulkan avec un code de sortie nul.
+                failures.append(f"{name} : bascule sur Vulkan ({switched[0]})")
     return failures
+
+
+# Bilan par réseau de muxiveo-rife ≥ 1.16.0 : au moins une inférence faite par Vulkan malgré ``--backend tensorrt``.
+_VULKAN_INFERENCES_RE = re.compile(r"\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan")
+
+
+def _warm_up_models(rife_bin: str, plugin: InstalledPlugin, models_dir: Path,
+                    cancel: threading.Event | None) -> list[str]:
+    """Modèles de l'extension à préparer : ceux que ce moteur sait lire (fichiers livrés, couches connues).
+
+    ``flow_models`` (extension ≥ 1.4.0) : graphes rendant le flux et le masque, terminés par une couche du moteur.
+    """
+    from core.workflows.encode.interpolation import rife_unknown_layers
+
+    names = [str(m) for key in ("models", "flow_models") for m in plugin.manifest.get(key) or []]
+    names = [name for name in names if (models_dir / name.removesuffix("-uhd") / "flownet.param").is_file()]
+    try:
+        return [name for name in names if not rife_unknown_layers(rife_bin, name.removesuffix("-uhd"), cancel)]
+    except ProbeCancelledError as exc:
+        raise PluginCancelled("préparation du moteur annulée") from exc
 
 
 def cleanup_orphans(spec: PluginSpec, root: Path | None = None) -> None:

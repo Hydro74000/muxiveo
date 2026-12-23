@@ -240,7 +240,7 @@ def test_rife_stage_arguments():
     assert cmd[0] == "/opt/muxiveo-rife"
     assert cmd[cmd.index("--factor") + 1] == "3"
     # ancien préréglage Max : préréglage Qualité (hybride + v4.15)
-    assert cmd[cmd.index("--model") + 1] == INTERPOLATION_MODELS["quality"] == "rife-v4.15-mvo1"
+    assert cmd[cmd.index("--model") + 1] == INTERPOLATION_MODELS["quality"] == "rife-v4.15-mvo2"
     assert cmd[cmd.index("--engine") + 1] == "hybrid"
     assert cmd[cmd.index("--matrix") + 1] == "bt2020nc"
     assert cmd[cmd.index("--chroma-loc") + 1] == "topleft"
@@ -258,7 +258,7 @@ def test_rife_stage_arguments():
 
 def test_presets_map_to_benchmarked_models():
     assert INTERPOLATION_MODELS["fast"] == INTERPOLATION_MODELS["balanced"] == "rife-v4.6"
-    assert INTERPOLATION_MODELS["quality"] == "rife-v4.15-mvo1"
+    assert INTERPOLATION_MODELS["quality"] == "rife-v4.15-mvo2"
     assert "max" not in INTERPOLATION_MODELS
     fast = build_rife_stage("r", quality="fast", source=InterpolationSource())
     assert "--engine" not in fast  # RIFE seul : commande inchangée, compatible avec les anciens binaires
@@ -274,7 +274,7 @@ def test_presets_map_to_benchmarked_models():
 
 
 def test_ultra_preset_forces_normal_mode_without_tta():
-    assert INTERPOLATION_MODELS["ultra"] == "rife-v4.15-mvo1"
+    assert INTERPOLATION_MODELS["ultra"] == "rife-v4.15-mvo2"
     ultra = build_rife_stage("r", quality="ultra", source=InterpolationSource(), mode="fast", tta=4)
     assert ultra[ultra.index("--engine") + 1] == "hybrid"
     assert "--ultra" in ultra
@@ -778,6 +778,11 @@ def _cfg(tmp_path: Path, video: VideoEncodeSettings, **kw) -> EncodeConfig:
     return EncodeConfig(source=src, output=tmp_path / "out.mkv", video=video, **kw)
 
 
+def _ship_model(folder: Path) -> None:
+    (folder / "flownet.param").write_text("")
+    (folder / "flownet.bin").write_bytes(b"poids")
+
+
 class TestWorkflowInterpolation:
     def test_single_track_routes_to_split_encode(self, interp_workflow, tmp_path):
         cfg = _cfg(tmp_path, _video())
@@ -789,6 +794,16 @@ class TestWorkflowInterpolation:
         cfg = _cfg(tmp_path, _video(copy_hdr10plus=True), copy_hdr10plus=True)
         assert interp_workflow._needs_metadata_inject(cfg)
         assert not interp_workflow._needs_split_video_encode(cfg)
+
+    def test_command_preview_shows_the_engine_on_the_inject_route(self, interp_workflow, tmp_path):
+        with patch.object(EncodeWorkflow, "_ffprobe_streams_payload", return_value=_probe_payload()), \
+                patch.object(interp_workflow, "_detect_source_dynamic_hdr_presence", return_value=(False, True)):
+            text = interp_workflow.preview_command(
+                _cfg(tmp_path, _video(copy_hdr10plus=True), copy_hdr10plus=True, allow_missing_output_dir=True))
+            plain = interp_workflow.preview_command(_cfg(
+                tmp_path, VideoEncodeSettings(copy_hdr10plus=True), copy_hdr10plus=True, allow_missing_output_dir=True))
+        assert "muxiveo-rife" in text and "--factor" in text and "yuv4mpegpipe" in text
+        assert "muxiveo-rife" not in plain
 
     def test_validation_ok(self, interp_workflow, tmp_path):
         with patch.object(EncodeWorkflow, "_ffprobe_streams_payload", return_value=_probe_payload()):
@@ -832,7 +847,7 @@ class TestWorkflowInterpolation:
                 assert len(missing) == 1 and "rife-v4.6" in missing[0] and "absent" in missing[0]
                 model = tmp_path / "rife-models" / "rife-v4.6"
                 model.mkdir(parents=True)
-                (model / "flownet.param").write_text("")
+                _ship_model(model)
                 assert interp_workflow._interpolation_validation_errors(cfg) == []
             light = _cfg(tmp_path, _video(interpolation=_interp(quality="light")))
             with patch("core.workflows.encode.workflow._rife_capabilities", return_value=_legacy_capabilities((1, 0, 0))):
@@ -844,7 +859,7 @@ class TestWorkflowInterpolation:
     def test_tta_requires_rife_1_2_and_supported_level(self, interp_workflow, tmp_path):
         model = tmp_path / "rife-models" / "rife-v4.6"
         model.mkdir(parents=True)
-        (model / "flownet.param").write_text("")
+        _ship_model(model)
         cfg = _cfg(tmp_path, _video(interpolation=_interp(tta=4, quality="fast")))
         with patch.object(EncodeWorkflow, "_ffprobe_streams_payload", return_value=_probe_payload()):
             with patch("core.workflows.encode.workflow._rife_capabilities", return_value=_legacy_capabilities((1, 1, 1))):
@@ -856,9 +871,9 @@ class TestWorkflowInterpolation:
         assert len(old) == 1 and "TTA" in old[0] and "1.2.0" in old[0] and "1.1.1" in old[0]
 
     def test_hybrid_presets_require_rife_1_3_and_their_model(self, interp_workflow, tmp_path):
-        for name in ("rife-v4.6", "rife-v4.15-mvo1"):
+        for name in ("rife-v4.6", "rife-v4.15-mvo2"):
             (tmp_path / "rife-models" / name).mkdir(parents=True)
-        (tmp_path / "rife-models" / "rife-v4.6" / "flownet.param").write_text("")
+        _ship_model(tmp_path / "rife-models" / "rife-v4.6")
         balanced = _cfg(tmp_path, _video(interpolation=_interp(quality="balanced")))
         quality = _cfg(tmp_path, _video(interpolation=_interp(quality="quality")))
         fast = _cfg(tmp_path, _video(interpolation=_interp(quality="fast")))
@@ -869,15 +884,15 @@ class TestWorkflowInterpolation:
             with patch("core.workflows.encode.workflow._rife_capabilities", return_value=_legacy_capabilities((1, 3, 0))):
                 assert interp_workflow._interpolation_validation_errors(balanced) == []
                 missing = interp_workflow._interpolation_validation_errors(quality)
-                assert len(missing) == 1 and "rife-v4.15-mvo1" in missing[0]
-                (tmp_path / "rife-models" / "rife-v4.15-mvo1" / "flownet.param").write_text("")
+                assert len(missing) == 1 and "rife-v4.15-mvo2" in missing[0]
+                _ship_model(tmp_path / "rife-models" / "rife-v4.15-mvo2")
                 assert interp_workflow._interpolation_validation_errors(quality) == []
         assert len(old) == 1 and "hybride" in old[0] and "1.3.0" in old[0] and "1.2.3" in old[0]
 
     def test_ultra_preset_requires_rife_1_6(self, interp_workflow, tmp_path):
-        model = tmp_path / "rife-models" / "rife-v4.15-mvo1"
+        model = tmp_path / "rife-models" / "rife-v4.15-mvo2"
         model.mkdir(parents=True)
-        (model / "flownet.param").write_text("")
+        _ship_model(model)
         # TTA enregistré ignoré en Ultra : pas d'erreur de version TTA
         ultra = _cfg(tmp_path, _video(interpolation=_interp(quality="ultra", tta=4)))
         with patch.object(EncodeWorkflow, "_ffprobe_streams_payload", return_value=_probe_payload()):

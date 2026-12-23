@@ -243,6 +243,35 @@ def test_warm_up_builds_each_model_with_its_rife_model(tmp_path):
     assert all(c[c.index("--backend") + 1] == "tensorrt" and c[c.index("--trt-plugin") + 1] == str(plugin.path) for c in calls)
     assert "--uhd" in calls[1] and "--uhd" not in calls[0]
     assert failures == ["rife-v4.6-uhd : error: refusé"]
+    assert calls[0][calls[0].index("-m") + 1] == str(rife_dir / "rife-models" / "rife-v4.6") and "--quiet" not in calls[0]
+
+
+def test_warm_up_covers_flow_models_and_reports_late_vulkan_switch(tmp_path, monkeypatch):
+    rife_dir = tmp_path / "rife"
+    for name in ("rife-v4.6", "rife-v4.15-mvo2"):
+        (rife_dir / "rife-models" / name).mkdir(parents=True)
+        (rife_dir / "rife-models" / name / "flownet.param").write_text("mvo.WarpBlend fin 4 1 a b c d e\n" if "mvo2" in name else "")
+        (rife_dir / "rife-models" / name / "flownet.bin").write_bytes(b"x")
+    rife = rife_dir / "muxiveo-rife"
+    rife.write_text("")
+    plugin = plugins.InstalledPlugin("1.4.0", tmp_path / "plugin", {"models": ["rife-v4.6"], "flow_models": ["rife-v4.15-mvo2"]})
+    line = "info: réseau principal : {} inférence(s) TensorRT, {} Vulkan | première 20.0 ms\n"
+    calls: list[str] = []
+
+    def fake_run(cmd, **_kw):
+        calls.append(Path(cmd[cmd.index("-m") + 1]).name)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=line.format(0, 1) if "mvo2" in calls[-1] else line.format(1, 0))
+
+    from core.workflows.encode import interpolation
+
+    caps = interpolation.RifeCapabilities((1, 16, 0), custom_layers=frozenset({"rife.Warp", "mvo.WarpBlend"}))
+    monkeypatch.setattr(interpolation, "rife_capabilities", lambda *_a: caps)
+    with patch("core.plugins.run_probe", side_effect=fake_run):
+        failures = plugins.warm_up(str(rife), plugin, tmp_path / "cache")
+        assert calls == ["rife-v4.6", "rife-v4.15-mvo2"]
+        assert failures == ["rife-v4.15-mvo2 : bascule sur Vulkan (0 inférence(s) TensorRT, 1 Vulkan)"]
+        monkeypatch.setattr(interpolation, "rife_capabilities", lambda *_a: interpolation.RifeCapabilities((1, 15, 1)))
+        assert plugins.warm_up(str(rife), plugin, tmp_path / "cache") == [] and calls[2:] == ["rife-v4.6"]  # couche inconnue
 
 
 def test_warm_up_is_cancelled_with_its_running_probe(tmp_path):

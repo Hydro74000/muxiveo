@@ -27,7 +27,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from collections import OrderedDict
@@ -66,14 +66,17 @@ class InterpolationPreset:
 # plus élevé et VRAM la plus basse ; v4.15 : meilleur résultat hybride (coût ≈ 2 × RIFE) ;
 # Light = v4.15-lite toujours en mode Fast (petites cartes) ; Ultra = hybride avec RIFE inversé en candidat
 # supplémentaire du sélecteur appris (muxiveo-rife 1.6.0).
-# Qualité / Ultra : RIFE v4.15 affiné par Muxiveo (rife-v4.15-mvo1, même architecture et même coût que v4.15).
+# Qualité / Ultra : RIFE v4.15 affiné par Muxiveo (mvo2 : déformations finales bicubiques, plus de finesse) ; moteur
+# sans ses couches ou modèle incomplet : mvo1 (``compatible_preset``).
 INTERPOLATION_PRESETS: dict[str, InterpolationPreset] = {
     "fast": InterpolationPreset("rife", "rife-v4.6"),
     "balanced": InterpolationPreset("hybrid", "rife-v4.6"),
-    "quality": InterpolationPreset("hybrid", "rife-v4.15-mvo1"),
-    "ultra": InterpolationPreset("hybrid", "rife-v4.15-mvo1", ultra=True),
+    "quality": InterpolationPreset("hybrid", "rife-v4.15-mvo2"),
+    "ultra": InterpolationPreset("hybrid", "rife-v4.15-mvo2", ultra=True),
     "light": InterpolationPreset("rife", "rife-v4.15-lite", force_fast=True),
 }
+# Modèle de repli de Qualité et Ultra, connu de tous les moteurs publiés.
+_FALLBACK_MODEL = "rife-v4.15-mvo1"
 # Ancien préréglage « max » (presets enregistrés) : remplacé par « quality ».
 INTERPOLATION_LEGACY_QUALITIES: dict[str, str] = {"max": "quality"}
 INTERPOLATION_MODELS: dict[str, str] = {name: preset.model for name, preset in INTERPOLATION_PRESETS.items()}
@@ -165,6 +168,8 @@ def _rife_presets_cached(path: str, identity: tuple[int, int, int]) -> tuple[tup
         if engine not in ("rife", "hybrid") or not isinstance(model, str) or not model:
             continue
         if not isinstance(args, list) or not all(isinstance(a, str) and a for a in args):
+            continue
+        if any(a in ("-m", "--model") or a.startswith("--model=") for a in args):  # réservé au champ « model »
             continue
         presets[name] = InterpolationPreset(engine, model, base.force_fast, base.ultra, tuple(args))
     return tuple(presets.items())
@@ -621,12 +626,12 @@ def build_rife_stage(
             if trt_cache:
                 cmd.extend(["--trt-cache", str(trt_cache)])
         return cmd
-    preset = interpolation_preset(quality, rife_bin)
+    preset = compatible_preset(quality, rife_bin, cancel_event)
     rate_args = ["--fps", str(target_fps)] if target_fps else ["--factor", str(Fraction(str(factor)))]
     cmd = [
         str(rife_bin),
         *rate_args,
-        "--model", preset.model,
+        "--model", _model_argument(rife_bin, preset.model),
         "--matrix", source.matrix,
         "--range", source.color_range,
         "--chroma-loc", source.chroma_location,
@@ -657,11 +662,73 @@ def build_rife_stage(
 
 
 def rife_model_available(rife_bin: str, model: str, capabilities: RifeCapabilities | None = None) -> bool:
-    """Vrai si le modèle est livré : liste des capacités, sinon ``<dossier du binaire>/rife-models/<model>``."""
-    if capabilities is not None and capabilities.models is not None:
-        return model in capabilities.models
-    exe_dir = _rife_dir(rife_bin)
-    return exe_dir is not None and (exe_dir / "rife-models" / model / "flownet.param").is_file()
+    """Vrai si le modèle est livré complet (graphe et poids) ; liste des capacités sans dossier de modèles lisible."""
+    if _model_layers(rife_bin, model) is not None:
+        return True
+    folder = _model_dir(rife_bin, model)
+    if folder is not None and folder.parent.is_dir():
+        return False
+    return capabilities is not None and capabilities.models is not None and model in capabilities.models
+
+
+# Couches propres au moteur connues de toutes ses versions (celles d'avant ``custom_layers``).
+_HISTORICAL_LAYERS = frozenset({"rife.Warp", "rife.AddRelu"})
+_CUSTOM_LAYER_RE = re.compile(r"^([a-z]+\.[A-Za-z0-9_]+)\s", re.MULTILINE)
+
+
+def _model_dir(rife_bin: str, model: str) -> Path | None:
+    """Dossier du modèle : chemin absolu, sinon ``<dossier du binaire>/rife-models/<model>``."""
+    folder = _rife_dir(rife_bin)
+    return Path(model) if Path(model).is_absolute() else folder / "rife-models" / model if folder else None
+
+
+def _model_layers(rife_bin: str, model: str) -> frozenset[str] | None:
+    """Couches propres du graphe (``rife.Warp``, ``mvo.WarpBlend``…) ; None si le modèle est absent ou incomplet."""
+    folder = _model_dir(rife_bin, model)
+    if folder is None:
+        return None
+    try:
+        if (folder / "flownet.bin").stat().st_size == 0:
+            return None
+        return frozenset(_CUSTOM_LAYER_RE.findall((folder / "flownet.param").read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+
+
+def rife_unknown_layers(rife_bin: str, model: str, cancel_event: threading.Event | None = None) -> frozenset[str]:
+    """Couches du modèle inconnues de ce moteur ; moteur sondé seulement si le graphe en a de nouvelles."""
+    recent = (_model_layers(rife_bin, model) or frozenset()) - _HISTORICAL_LAYERS
+    if not recent:
+        return recent
+    capabilities = rife_capabilities(rife_bin, cancel_event)
+    return recent - capabilities.custom_layers if capabilities is not None else recent
+
+
+def _model_argument(rife_bin: str, model: str) -> str:
+    """Chemin absolu d'un modèle livré (un nom seul désignerait d'abord un dossier du répertoire courant)."""
+    folder = _model_dir(rife_bin, model)
+    return str(folder) if folder is not None and (folder / "flownet.param").is_file() else model
+
+
+def compatible_preset(quality: str | None, rife_bin: str, cancel_event: threading.Event | None = None) -> InterpolationPreset:
+    """Préréglage dont le modèle est utilisable par ce moteur : ``rife-v4.15-mvo1`` à la place d'un modèle affiné par
+    Muxiveo incomplet ou dont une couche est inconnue du moteur ; inchangé si le repli ne convient pas non plus."""
+    preset = interpolation_preset(quality, rife_bin)
+    if not preset.model.startswith("rife-v4.15-mvo") or preset.model == _FALLBACK_MODEL:
+        return preset
+    for model in (preset.model, _FALLBACK_MODEL):
+        if _model_layers(rife_bin, model) is not None and not rife_unknown_layers(rife_bin, model, cancel_event):
+            return replace(preset, model=model)
+    return preset
+
+
+def model_fallback_warning(quality: str | None, rife_bin: str, cancel_event: threading.Event | None = None) -> str:
+    """Avertissement quand le modèle du préréglage est remplacé par le modèle de repli (vide sinon)."""
+    wanted, used = interpolation_preset(quality, rife_bin).model, compatible_preset(quality, rife_bin, cancel_event).model
+    if wanted == used:
+        return ""
+    return (f"interpolation avec le modèle « {used} » : « {wanted} » absent ou trop récent pour ce moteur vidéo ; "
+            f"{_RIFE_UPDATE_HINT}.")
 
 
 @dataclass(frozen=True)
@@ -674,6 +741,7 @@ class RifeCapabilities:
     models: frozenset[str] | None = None  # None : binaire sans --capabilities (contrôle par dossier)
     selector_status: str = ""             # « ok », raison d'indisponibilité, ou "" (inconnu)
     restore_models: frozenset[str] = frozenset()  # graphes de Restauration livrés (<exe>/restore-models/<nom>)
+    custom_layers: frozenset[str] = _HISTORICAL_LAYERS  # couches propres enregistrées par le moteur (≥ 1.16.0)
 
     @property
     def label(self) -> str:
@@ -709,8 +777,12 @@ def rife_support_errors(
 
     Capacités illisibles (None) : aucun blocage ici, muxiveo-rife signalera lui-même une option inconnue.
     """
+    known = capabilities.custom_layers if capabilities is not None else _HISTORICAL_LAYERS
+    unknown_layers = sorted((_model_layers(rife_bin, preset.model) or frozenset()) - known)
+    layer_errors = [f"Interpolation d'images : le modèle « {preset.model} » demande un moteur vidéo plus récent (couche "
+                    f"inconnue : {', '.join(unknown_layers)}) ; {_RIFE_UPDATE_HINT}."] if unknown_layers else []
     if capabilities is None:
-        return []
+        return layer_errors
     label = capabilities.label
     if capabilities.contract != MVO_RIFE_CONTRACT:
         return [f"Interpolation d'images : muxiveo-rife {label} (contrat {capabilities.contract}) incompatible avec "
@@ -736,6 +808,8 @@ def rife_support_errors(
         folder = _rife_dir(rife_bin)
         where = folder / "rife-models" if folder is not None else "rife-models"
         return [f"Interpolation d'images : modèle RIFE « {preset.model} » absent de {where} ; {_RIFE_UPDATE_HINT}."]
+    if layer_errors:
+        return layer_errors
     if preset.ultra and capabilities.selector_status not in ("", "ok"):
         return [f"Interpolation d'images : préréglage Ultra indisponible (poids du sélecteur : "
                 f"{capabilities.selector_status}) ; {_RIFE_UPDATE_HINT}, ou choisir le préréglage Qualité."]
@@ -922,13 +996,19 @@ def _rife_capabilities_probe(rife_bin: str, version: tuple[int, int, int] | None
     restore = data.get("restore")
     restore = restore if isinstance(restore, dict) else {}
     contract = data.get("contract")
+    options, models, restore_models = data.get("options"), data.get("models"), restore.get("models")
+    if any(value is not None and not isinstance(value, list) for value in (options, models, restore_models)):
+        return _legacy_capabilities(version)  # champ mal typé : JSON traité comme illisible
+    layers = data.get("custom_layers")
     return RifeCapabilities(
         version,
         contract if isinstance(contract, int) else 0,
-        frozenset(str(o) for o in data.get("options") or [] if isinstance(o, str)),
-        frozenset(str(m) for m in data.get("models") or [] if isinstance(m, str)),
+        frozenset(str(o) for o in options or [] if isinstance(o, str)),
+        frozenset(str(m) for m in models or [] if isinstance(m, str)),
         str(selector.get("status") or ""),
-        frozenset(str(m) for m in restore.get("models") or [] if isinstance(m, str)),
+        frozenset(str(m) for m in restore_models or [] if isinstance(m, str)),
+        _HISTORICAL_LAYERS | frozenset(x for x in layers if isinstance(x, str)) if isinstance(layers, list)
+        else _HISTORICAL_LAYERS,
     )
 
 
@@ -1399,7 +1479,10 @@ __all__ = [
     "RIFE_MIN_VERSION",
     "RIFE_TTA_MIN_VERSION",
     "RIFE_ULTRA_MIN_VERSION",
+    "compatible_preset",
     "interpolation_preset",
+    "model_fallback_warning",
+    "rife_unknown_layers",
     "INTERPOLATION_TTA_LEVELS",
     "rife_capabilities",
     "rife_support_errors",

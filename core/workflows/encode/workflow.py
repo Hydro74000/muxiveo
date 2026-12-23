@@ -127,7 +127,8 @@ from core.workflows.encode.interpolation import (
     INTERPOLATION_MODELS as _INTERPOLATION_MODELS,
     INTERPOLATION_MODES as _INTERPOLATION_MODES,
     INTERPOLATION_TTA_LEVELS as _INTERPOLATION_TTA_LEVELS,
-    interpolation_preset as _interpolation_preset,
+    compatible_preset as _compatible_preset,
+    model_fallback_warning as _model_fallback_warning,
     rife_capabilities as _rife_capabilities,
     rife_support_errors as _rife_support_errors,
     rife_supports as _rife_supports,
@@ -4355,6 +4356,11 @@ class EncodeWorkflow(QObject):
             if preset_warning:
                 messages.append(f"Piste vidéo #{index} — {preset_warning}")
             messages.extend(f"Piste vidéo #{index} — {warning}" for warning in self._manual_input_warnings(config, video))
+            if video.interpolates() and self._rife_bin:
+                fallback = _model_fallback_warning(video.interpolation.quality, str(shutil.which(self._rife_bin) or self._rife_bin),
+                                                   self._probe_cancel_event)
+                if fallback:
+                    messages.append(f"Piste vidéo #{index} — {fallback}")
             if self._nlmeans_reduces_depth(config, video):
                 # nlmeans FFmpeg n'accepte que des formats 8 bits (conversion implicite) ; sans choix explicite, refusé
                 # par ``_nlmeans_depth_errors``.
@@ -4614,7 +4620,8 @@ class EncodeWorkflow(QObject):
             else:
                 resolved = str(shutil.which(rife_bin) or rife_bin)
                 errors.extend(_rife_support_errors(
-                    _rife_capabilities(resolved, self._probe_cancel_event), _interpolation_preset(settings.quality, resolved),
+                    _rife_capabilities(resolved, self._probe_cancel_event),
+                    _compatible_preset(settings.quality, resolved, self._probe_cancel_event),
                     tta=settings.tta_passes(), rife_bin=resolved,
                 ))
             if self._video_stream_is_interlaced(source, self._video_stream_from_settings(video)) and not (
