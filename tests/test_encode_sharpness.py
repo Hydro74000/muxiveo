@@ -3,13 +3,20 @@ statistiques, refus, réglages CLI / API / presets et ligne du panneau Encodage.
 from __future__ import annotations
 
 import dataclasses
+import shlex
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from core.config import AppConfig
-from core.fel.hdr10plus import engine_filter_label, engine_image_label
+from core.fel.hdr10plus import (
+    dynamic_metadata_adequacy,
+    engine_filter_label,
+    engine_image_label,
+    light_level_statistics_path,
+    written_light_levels,
+)
 from core.pipeline_command import PipelineCommand, command_stages
 from core.workflows.encode import (
     EncodeConfig,
@@ -33,7 +40,8 @@ from core.workflows.encode.planning.track_settings import is_pure_copy
 from core.workflows.encode.workflow import _interpolation_decode_cmd
 from tests.test_encode_panel_widgets import _select_codec
 from tests.test_encode_request import _args, _resolve
-from tests.test_encode_restoration import _builder, _cfg, _payload
+from tests.test_encode_restoration import _builder, _cfg, _hdr10, _payload, _statistics, _write
+from tests.test_encode_runtime_failures import _Inject, _inject_config
 from ui.panels.encode_panel.panel import EncodePanel
 
 SHARP = SharpnessSettings(enabled=True)
@@ -196,6 +204,74 @@ def test_light_levels_measured_on_the_sharpened_image(workflow, tmp_path):
     assert any("l'image accentuée" in text for text in messages)
     both = dataclasses.replace(video, restoration=R2)
     assert engine_filter_label(both) == "MVO-R2 et Netteté" and "débruitée et accentuée" in engine_image_label(both)
+
+
+@pytest.mark.parametrize("declared", ["", "0,0", "1000,400"])
+def test_sharpened_image_is_measured_whatever_the_source_declares(workflow, tmp_path, declared):
+    """Source sans MaxCLL ou à 0 : la mesure est écrite ; valeurs déclarées : gardées si l'écart est invisible."""
+    video = _hdr10(restoration=RestoreSettings(), sharpness=SHARP, max_cll=declared)
+    with patch("core.workflows.encode.workflow._rife_supports", return_value=True):
+        prepared = workflow._prepare_restore_statistics(video, work_dir=tmp_path, index=1)
+    assert prepared.max_cll == "" and prepared.restore_source_light_levels == declared
+    measured = _statistics([900.0] * 4, [700.0] * 4)
+    _write(prepared.restore_statistics, measured), _write(prepared.restore_source_statistics, measured)
+    assert written_light_levels(prepared, measured)[0] == ("1000,400" if declared == "1000,400" else "900,40")
+
+
+@pytest.mark.parametrize("choice", ["source", "recompute"])
+def test_fel_image_sharpened_then_measured_until_the_output(workflow, tmp_path, choice):
+    """FEL intégré et HDR10+ : MaxCLL/MaxFALL de l'image accentuée, pas de celle du plugin ; métadonnées dynamiques
+    (de la source ou recalculées avant la Netteté) contrôlées face à cette image."""
+    video = _hdr10(restoration=RestoreSettings(), sharpness=SHARP, copy_hdr10plus=True, fel_hdr10plus=choice)
+    video.fel_context = SimpleNamespace(statistics=tmp_path / "fel.jsonl", original_rpu=None)  # type: ignore[assignment]
+    with patch("core.workflows.encode.workflow._rife_supports", return_value=True):
+        prepared = workflow._prepare_restore_statistics(video, work_dir=tmp_path, index=1)
+    assert light_level_statistics_path(prepared) == prepared.restore_statistics
+    _write(prepared.restore_source_statistics, _statistics([900.0] * 8, [700.0] * 8))
+    same = _write(prepared.restore_statistics, _statistics([905.0] * 8, [702.0] * 8))
+    level, text = dynamic_metadata_adequacy(prepared)
+    assert level == "INFO" and text.startswith("Netteté") and "HDR10+" in text
+    _write(same, _statistics([2400.0] * 8, [2100.0] * 8))
+    assert dynamic_metadata_adequacy(prepared)[0] == "WARN"
+
+
+def _engine_stage(words: list[str]) -> list[str]:
+    """Options du moteur dans une commande, sans les fichiers de statistiques propres au lancement."""
+    start = next(i for i, word in enumerate(words) if word.endswith("muxiveo-rife"))
+    stage = words[start + 1:]
+    stage = stage[:stage.index("|")] if "|" in stage else stage
+    for option in ("--frame-statistics", "--source-statistics"):
+        if option in stage:
+            del stage[stage.index(option):stage.index(option) + 2]
+    return stage
+
+
+@pytest.mark.parametrize("kw", [{}, {"restoration": R2, "interpolation": X2}, {"bit_depth": "8", "interpolation": X2}])
+def test_the_preview_shows_the_engine_command_of_the_launch(qt_app, tmp_path, kw):
+    """Source PQ, route avec injection : mêmes options du moteur dans l'aperçu et au lancement."""
+    run = _Inject(tmp_path)
+    rife = tmp_path / "muxiveo-rife"
+    rife.write_text("")
+    run.workflow._rife_bin = str(rife)
+    commands: list = []
+    tool = run.tool
+
+    def record(cmd, *args, **kwargs):
+        commands.append(cmd)
+        return tool(cmd, *args, **kwargs)
+
+    run.tool = record  # type: ignore[method-assign]
+    config = _inject_config(tmp_path, sharpness=SHARP, source_color_transfer="smpte2084", inject_hdr_meta=True,
+                            max_cll="1000,400", static_hdr_light_level_source="source", **kw)
+    with patch.object(EncodeWorkflow, "_ffprobe_streams_payload", return_value=_payload(color_transfer="smpte2084")), \
+            patch("core.workflows.encode.workflow._rife_capabilities", return_value=_caps()), \
+            patch("core.workflows.encode.interpolation.rife_capabilities", return_value=_caps()):
+        text = run.workflow.preview_command(config)
+        run.run(config)
+    launched = [stage for command in commands for stage in command_stages(command) if "muxiveo-rife" in stage[0]]
+    shown = next(line for line in text.replace("\\\n", " ").splitlines() if "muxiveo-rife" in line)
+    assert len(launched) == 1 and "--sharpen" in launched[0]
+    assert _engine_stage(shlex.split(shown)) == _engine_stage(launched[0])
 
 
 # --- CLI, API ---------------------------------------------------------------
