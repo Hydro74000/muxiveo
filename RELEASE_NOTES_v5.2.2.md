@@ -37,7 +37,7 @@
 * **Netteté.** Nouveau filtre du panneau Encodage (carte Filtres), désactivé par défaut, avec trois forces : Légère, Moyenne et Forte. Il accentue les contours et les textures de toutes les images, d'origine et interpolées, en dernier traitement ; le grain isolé et les aplats sont épargnés, sans halo ni dépassement des hautes lumières. CLI : `--sharpness light|medium|strong`. Moteur vidéo MVO 1.16.0 requis.
 * **Bouton « Rendu propre et net ».** Règle d'un clic le débruitage MVO-R2 (Moyen) et la Netteté (Moyenne) ; chaque réglage reste modifiable ensuite.
 * **Interpolation Qualité et Ultra plus fine.** Nouveau modèle `rife-v4.15-mvo2` : le grain et le détail fin de la source sont mieux conservés sur les images créées, y compris en mode rapide. Avec un moteur antérieur, l'ancien modèle est utilisé et le journal le signale.
-* **Mode rapide accéléré.** Le mode rapide de Qualité calcule nettement plus vite qu'avec le moteur 1.15 et utilise moins de mémoire vidéo.
+* **Ultra et mode rapide accélérés.** Ultra et le mode rapide de Qualité calculent nettement plus vite qu'avec le moteur 1.15, hors mouvements extrêmes, où le calcul reste fait sur les images entières pour ne perdre aucun objet.
 * **Changements de plan mieux reconnus.** Deux plans sombres ou de même luminosité ne sont plus mélangés par l'interpolation : le moteur compare aussi la structure des images.
 
 ### Profondeur de couleur préservée d'un bout à l'autre
@@ -95,7 +95,7 @@
 * **Sharpness.** New filter in the Encoding panel (Filters card), off by default, with three strengths: Light, Medium and Strong. It sharpens edges and textures in every frame, original and interpolated, as the last processing step; isolated grain and flat areas are left alone, with no halos and no highlight overshoot. CLI: `--sharpness light|medium|strong`. Requires MVO video engine 1.16.0.
 * **"Clean and sharp look" button.** Sets MVO-R2 denoising (Medium) and Sharpness (Medium) in one click; each setting can still be changed afterwards.
 * **Finer Quality and Ultra interpolation.** New `rife-v4.15-mvo2` model: grain and fine detail of the source are better kept in the created frames, fast mode included. With an older engine, the previous model is used and the log says so.
-* **Faster fast mode.** The fast mode of Quality runs markedly faster than with engine 1.15 and uses less video memory.
+* **Faster Ultra and fast mode.** Ultra and the fast mode of Quality run markedly faster than with engine 1.15, except on extreme motion, which is still computed on full pictures so that no object is lost.
 * **Better scene change detection.** Two dark shots, or shots of similar brightness, are no longer blended by interpolation: the engine also compares picture structure.
 
 ### Color depth preserved from end to end
