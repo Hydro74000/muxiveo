@@ -84,16 +84,20 @@ CHAINS = {
 }
 
 
+def _require_engine(video: dict) -> None:
+    if "interpolation" in video or "sharpness" in video:
+        capabilities = rife_capabilities(RIFE_BIN) if RIFE_BIN and Path(RIFE_BIN).is_file() else None
+        if capabilities is None or ("sharpness" in video and not capabilities.supports("sharpen")):
+            pytest.skip("muxiveo-rife requis")
+
+
 @pytest.mark.parametrize("codec", ["libx265", pytest.param("nvencc_hevc", marks=pytest.mark.skipif(
     "nvencc" not in os.environ.get("MUXIVEO_TEST_HW", "").split(",") or not shutil.which("nvencc"),
     reason="Activer MUXIVEO_TEST_HW=nvencc (NVEncC requis)"))])
 @pytest.mark.parametrize("chain", CHAINS)
 def test_ten_bits_survive_every_built_chain(tmp_path: Path, ramp: Path, qt_app, codec: str, chain: str) -> None:
     video = CHAINS[chain]
-    if "interpolation" in video or "sharpness" in video:
-        capabilities = rife_capabilities(RIFE_BIN) if RIFE_BIN and Path(RIFE_BIN).is_file() else None
-        if capabilities is None or ("sharpness" in video and not capabilities.supports("sharpen")):
-            pytest.skip("muxiveo-rife requis")
+    _require_engine(video)
     luma = _luma(_encode(tmp_path, ramp, codec, video))
     assert len(luma) == FRAMES * (2 if "interpolation" in video else 1)
     levels = len(np.unique(luma[0]))
@@ -114,5 +118,6 @@ def test_processor_nlmeans_is_the_only_eight_bit_stage(tmp_path: Path, ramp: Pat
 @pytest.mark.parametrize("video", [{}, {"interpolation": _X2, "sharpness": SharpnessSettings(True)}], ids=["seul", "interpolation-nettete"])
 def test_eight_bit_stage_shows_through_the_following_ones(tmp_path: Path, ramp: Path, qt_app, video: dict) -> None:
     """Contre-épreuve de la mesure : une réduction en tête reste visible après l'interpolation et la Netteté."""
+    _require_engine(video)
     luma = _luma(_encode(tmp_path, ramp, "libx265", {"filters": _NLMEANS_CPU, **video}))
     assert len(np.unique(luma[0])) <= 256

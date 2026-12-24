@@ -741,8 +741,8 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
 _VULKAN_INFERENCES_RE = re.compile(r"\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan")
 
 
-# Graphe des images entières refusé par l'extension, ou réseau absent du moteur : passe jamais faite en TensorRT.
-_LARGE_MOTION_VULKAN_RE = re.compile(r"grands mouvements : [^|\n]*(?:\(Vulkan : |indisponible \()([^|\n]*)\)")
+# Graphe des images entières refusé par l'extension : le moteur continue en Vulkan pour cette passe.
+_LARGE_MOTION_VULKAN_RE = re.compile(r"grands mouvements : [^|\n]*\(Vulkan : ([^|\n]*)\)")
 
 
 def _warm_up_models(rife_bin: str, plugin: InstalledPlugin, models_dir: Path,

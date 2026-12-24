@@ -190,7 +190,7 @@ _DENOISE_FILTER_TIPS = {
               "et le bruit en gardant le détail, dosé plan par plan. Sortie en 10 bits en profondeur Auto.",
     "nlmeans": "NLMeans : filtre FFmpeg image par image (CPU, ou GPU Vulkan en 10 bits).",
     "nlmeans-cpu": "NLMeans sur le processeur, sans GPU Vulkan : une source de plus de 8 bits est réduite à 8 bits avant "
-                   "le débruitage (dégradés moins fins, surtout en HDR).",
+                   "le débruitage (dégradés moins fins, surtout en HDR). Sans objet avec NVEncC, qui débruite lui-même.",
 }
 
 # MVO-R2 : niveaux (libellé, valeur, infobulle), dosage adapté à chaque plan (D-a).
@@ -5519,7 +5519,10 @@ class EncodePanel(QWidget):
                 ("sharpness", SharpnessSettings)))
             gpu = self._vulkan_nlmeans and (engine or (codec_id not in VAAPI_VIDEO_CODECS and not (
                 codec_id in AMF_VIDEO_CODECS and sys.platform == "win32")))
-            badges.append("NLMeans·CPU" if filters.nlmeans_on_cpu() else "NLMeans·Vulkan" if gpu else "NLMeans")
+            native = is_nvencc_codec(codec_id) and not (   # débruitage de NVEncC, sans réduction à 8 bits
+                engine or filters.deblock_enabled or filters.chroma_smooth_enabled
+                or any(item.is_active() and "percent" in (getattr(item, "unit", ""), getattr(item, "mode", "")) for item in (crop, resize)))
+            badges.append("NLMeans" if native else "NLMeans·CPU" if filters.nlmeans_on_cpu() else "NLMeans·Vulkan" if gpu else "NLMeans")
         if filters.chroma_smooth_enabled:
             badges.append("Chroma")
         restoration = RestoreSettings.from_value(state.get("restoration"))

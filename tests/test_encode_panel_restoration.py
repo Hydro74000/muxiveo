@@ -2,6 +2,7 @@
 moteur, options affichées selon le filtre, niveaux, mode rapide, animation, état par piste, profils, badges."""
 from __future__ import annotations
 
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -11,6 +12,7 @@ from core.inspector import HDRType
 from core.workflows.encode import EncodePreset, ProfileManager, RestoreSettings, VideoFilterSettings
 from core.workflows.encode.domain.codecs import resolve_output_bit_depth
 from core.workflows.encode.interpolation import RifeCapabilities
+from core.workflows.encode.vulkan import VulkanCapability
 from tests.test_encode_panel_widgets import _COLOR, _PATH_A, _file_info, _select_codec, _video_entry, _video_track
 from ui.panels.encode_panel.panel import EncodePanel
 
@@ -117,6 +119,9 @@ def test_apply_restores_the_effective_filter(panel):
     assert panel._current_filter_settings().nlmeans_on_cpu() and not panel._nlmeans_strength_combo.isHidden()
     assert not panel._current_restore_settings().enabled
     assert "NLMeans·CPU" in panel._video_filter_badges_from_state({"codec": "libx265", "filters": cpu})
+    assert "NLMeans" in panel._video_filter_badges_from_state({"codec": "nvencc_hevc", "filters": cpu})   # débruite lui-même
+    piped = replace(cpu, deblock_enabled=True)
+    assert "NLMeans·CPU" in panel._video_filter_badges_from_state({"codec": "nvencc_hevc", "filters": piped})
     # Filtre mémorisé, case décochée.
     panel._apply_denoise_settings(VideoFilterSettings(denoise_filter="nlmeans"), RestoreSettings())
     assert panel._denoise_filter() == "nlmeans" and not panel._denoise_cb.isChecked()
@@ -205,3 +210,16 @@ def test_sharpen_option_follows_the_engine(panel):
 def test_mode_defaults_to_auto(panel):
     _sync(panel, _caps())
     assert panel._restore_mode_combo.currentData() == "auto" and panel._current_restore_settings().mode == "auto"
+
+
+def test_unchanged_panel_gives_the_same_configuration_twice(panel):
+    """Un lancement qui a attendu la détection du GPU est comparé à ses réglages : seul un vrai changement le rend caduc."""
+    panel.set_output_provider(lambda: _PATH_A.with_name("sortie.mkv"))
+    panel.set_video_tracks([(_file_info(_PATH_A, [_video_track(0)]), _video_entry(0), _COLOR)])
+    _select_codec(panel, "libx265")
+    clicked = panel.collect_config()
+    assert clicked is not None
+    panel.set_vulkan_capability("ffmpeg", VulkanCapability(True, nlmeans=True))
+    assert panel.collect_config() == clicked
+    panel._crf_spin.setValue(panel._crf_spin.value() + 3)
+    assert panel.collect_config() != clicked

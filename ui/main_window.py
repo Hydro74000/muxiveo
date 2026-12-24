@@ -2691,27 +2691,18 @@ class MainWindow(QMainWindow):
             return False
         return True
 
-    @staticmethod
-    def _launch_files(remux_cfg: RemuxConfig | None, encode_cfg: EncodeConfig | None) -> tuple[object, ...]:
-        """Sources, sorties et nature d'un lancement."""
-        encode = () if encode_cfg is None else (
-            encode_cfg.source, encode_cfg.output,
-            *((track.source_path, track.stream_index, track.codec) for track in encode_cfg.video_tracks))
-        remux = () if remux_cfg is None else (remux_cfg.output, *(source.path for source in remux_cfg.sources))
-        return encode, remux
-
     def _run_media_operation(self, requested: tuple[object, ...] | None = None) -> None:
-        """Lance le traitement des panneaux ; ``requested`` : fichiers du clic, si le lancement a attendu une détection."""
+        """Lance le traitement des panneaux ; ``requested`` : réglages du clic, si le lancement a attendu une détection."""
         if not self._can_start_operation():
             return
         self._ffmpeg_version_logged = False
 
         remux_cfg  = self._remux_panel.collect_config()
         encode_cfg = self._encode_panel.collect_config()
-        launched = self._launch_files(remux_cfg, encode_cfg)
+        launched = (remux_cfg, encode_cfg)
         if requested is not None and launched != requested:
             self.log_requested.emit("WARN", translate_text(
-                "Traitement modifié pendant la détection du GPU (fichiers ou codec) : non lancé, relancer pour confirmer."))
+                "Traitement modifié pendant la détection du GPU : non lancé, relancer pour confirmer."))
             return
 
         # ── Décision du mode ────────────────────────────────────────────────

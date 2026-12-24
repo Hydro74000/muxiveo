@@ -9675,9 +9675,9 @@
     "fra": "NLMeans processeur (8 bits)",
     "eng": "CPU NLMeans (8-bit)"
   },
-  "NLMeans sur le processeur, sans GPU Vulkan : une source de plus de 8 bits est réduite à 8 bits avant le débruitage (dégradés moins fins, surtout en HDR).": {
-    "fra": "NLMeans sur le processeur, sans GPU Vulkan : une source de plus de 8 bits est réduite à 8 bits avant le débruitage (dégradés moins fins, surtout en HDR).",
-    "eng": "NLMeans on the processor, without a Vulkan GPU: a source above 8 bits is reduced to 8 bits before denoising (coarser gradients, especially in HDR)."
+  "NLMeans sur le processeur, sans GPU Vulkan : une source de plus de 8 bits est réduite à 8 bits avant le débruitage (dégradés moins fins, surtout en HDR). Sans objet avec NVEncC, qui débruite lui-même.": {
+    "fra": "NLMeans sur le processeur, sans GPU Vulkan : une source de plus de 8 bits est réduite à 8 bits avant le débruitage (dégradés moins fins, surtout en HDR). Sans objet avec NVEncC, qui débruite lui-même.",
+    "eng": "NLMeans on the processor, without a Vulkan GPU: a source above 8 bits is reduced to 8 bits before denoising (coarser gradients, especially in HDR). Not relevant with NVEncC, which denoises by itself."
   },
   "Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive.": {
     "fra": "Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive.",
@@ -9687,9 +9687,9 @@
     "fra": "Détection du GPU pour le débruitage NLMeans : l'encodage démarre ensuite.",
     "eng": "Detecting the GPU for NLMeans denoising: encoding starts afterwards."
   },
-  "Traitement modifié pendant la détection du GPU (fichiers ou codec) : non lancé, relancer pour confirmer.": {
-    "fra": "Traitement modifié pendant la détection du GPU (fichiers ou codec) : non lancé, relancer pour confirmer.",
-    "eng": "Processing changed while the GPU was being detected (files or codec): not started, launch it again to confirm."
+  "Traitement modifié pendant la détection du GPU : non lancé, relancer pour confirmer.": {
+    "fra": "Traitement modifié pendant la détection du GPU : non lancé, relancer pour confirmer.",
+    "eng": "Processing changed while the GPU was being detected: not started, launch it again to confirm."
   },
   "Netteté : Compensée": {
     "fra": "Netteté : Compensée",
