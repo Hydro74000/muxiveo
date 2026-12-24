@@ -676,12 +676,12 @@ def _probe_y4m(shift: int = 0) -> bytes:
 
 def warm_up(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path | None = None,
             log: Callable[[str], None] | None = None, timeout: float = 300.0,
-            cancel: threading.Event | None = None) -> list[str]:
+            cancel: threading.Event | None = None, warn: Callable[[str], None] | None = None) -> list[str]:
     """Prépare (et met en cache) le moteur TensorRT de chaque modèle fourni ; retourne les échecs.
 
     Sert aussi de test de bon fonctionnement juste après l'installation. Les modèles dont muxiveo-rife n'a
     pas la version ncnn (repli Vulkan) sont ignorés. ``cancel`` : préparation en cours tuée, puis
-    :class:`PluginCancelled`.
+    :class:`PluginCancelled`. ``warn`` : raison pour laquelle les seuls mouvements extrêmes restent sur Vulkan.
     """
     cache_dir = cache_dir or trt_engine_cache_dir()
     models_dir = Path(shutil.which(rife_bin) or rife_bin).resolve().parent / "rife-models"
@@ -689,7 +689,7 @@ def warm_up(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path | None = Non
     # Moteur et accélération loués pendant tout le préchauffage : jamais retirés par un nettoyage concurrent.
     leases = leases_for(shutil.which(rife_bin) or rife_bin, plugin.path)
     try:
-        return _warm_up_leased(rife_bin, plugin, cache_dir, models_dir, failures, log, timeout, cancel)
+        return _warm_up_leased(rife_bin, plugin, cache_dir, models_dir, failures, log, timeout, cancel, warn)
     finally:
         for lease in leases:
             lease.release()
@@ -697,7 +697,7 @@ def warm_up(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path | None = Non
 
 def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, models_dir: Path, failures: list[str],
                     log: Callable[[str], None] | None, timeout: float,
-                    cancel: threading.Event | None) -> list[str]:
+                    cancel: threading.Event | None, warn: Callable[[str], None] | None) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="muxiveo-trt-") as tmp:
         source = Path(tmp) / "probe.y4m"
         source.write_bytes(_probe_y4m())
@@ -731,8 +731,8 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
                 failures.append(f"{name} : {detail or f'code {result.returncode}'}")
             elif large and _MAIN_ON_TRT_RE.search(result.stderr or ""):
                 # Seule la passe des mouvements extrêmes peut rester sur Vulkan : l'accélération est utilisable.
-                if log and (refused := _LARGE_MOTION_VULKAN_RE.search(result.stderr or "")):
-                    log(f"{name} : mouvements extrêmes sur Vulkan ({refused[1]})")
+                if warn and (reason := _large_motion_problem(result.stderr or "")):
+                    warn(reason)
             elif switched := _VULKAN_INFERENCES_RE.search(result.stderr or ""):
                 # Bascule en cours de route : le moteur termine en Vulkan avec un code de sortie nul.
                 failures.append(f"{name} : bascule sur Vulkan ({switched[0]})")
@@ -741,12 +741,18 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
 
 # Bilan par réseau de muxiveo-rife ≥ 1.16.0 : au moins une inférence faite par Vulkan malgré ``--backend tensorrt``.
 _VULKAN_INFERENCES_RE = re.compile(r"\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan")
-
-
 _MAIN_ON_TRT_RE = re.compile(r"réseau principal : [1-9]\d* inférence\(s\) TensorRT, 0 Vulkan")
 
-# Graphe des images entières refusé par l'extension : le moteur continue en Vulkan pour cette passe.
-_LARGE_MOTION_VULKAN_RE = re.compile(r"grands mouvements : [^|\n]*\(Vulkan : ([^|\n]*)\)")
+# Passe des images entières : graphe refusé par l'extension ou réseau non chargé (démarrage), bascule (bilan).
+_LARGE_MOTION_PROBLEM_RES = (
+    re.compile(r"grands mouvements : [^|\n]*(?:\(Vulkan : |indisponible \()([^|\n]*)\)"),
+    re.compile(r"réseau des grands mouvements : (\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan)"),
+)
+
+
+def _large_motion_problem(stderr: str) -> str:
+    """Raison pour laquelle la passe des mouvements extrêmes n'est pas faite par TensorRT ("" sinon)."""
+    return next((found[1] for pattern in _LARGE_MOTION_PROBLEM_RES if (found := pattern.search(stderr))), "")
 
 
 def _warm_up_models(rife_bin: str, plugin: InstalledPlugin, models_dir: Path,

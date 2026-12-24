@@ -114,7 +114,9 @@ def _install(ctx: ExecutionContext, spec: plugins.PluginSpec, status: dict[str, 
     if spec is plugins.TRT:
         rife = getattr(ctx.config, "tool_muxiveo_rife", None) or ""
         failures = plugins.warm_up(rife, installed, cancel=ctx.cancel.event,
-                                   log=lambda m: ctx.events.log("info", f"Préparation du moteur {m}")) if rife else []
+                                   log=lambda m: ctx.events.log("info", f"Préparation du moteur {m}"),
+                                   warn=lambda reason: ctx.events.log(
+                                       "warning", f"TensorRT : mouvements extrêmes laissés à Vulkan ({reason}).")) if rife else []
         if failures:
             raise _fail(ctx, "Extension installée mais inutilisable ici : " + "; ".join(failures[:2]), EXIT_TOOL,
                         level="warning")

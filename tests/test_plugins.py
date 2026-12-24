@@ -274,14 +274,19 @@ def test_warm_up_covers_flow_models_and_reports_late_vulkan_switch(tmp_path, mon
         assert plugins.warm_up(str(rife), plugin, tmp_path / "cache") == [] and calls[2:] == ["rife-v4.6"]  # couche inconnue
 
 
-@pytest.mark.parametrize("status, main, told, failures", [
-    ("images entières sur les mouvements extrêmes (TensorRT)", "1 inférence(s) TensorRT, 0 Vulkan", False, []),
+_ON_TRT, _ON_VULKAN = "1 inférence(s) TensorRT, 0 Vulkan", "0 inférence(s) TensorRT, 1 Vulkan"
+
+
+@pytest.mark.parametrize("status, main, large, warned, failures", [
+    ("images entières sur les mouvements extrêmes (TensorRT)", _ON_TRT, _ON_TRT, [], []),
     # passe des mouvements extrêmes seule sur Vulkan : signalée, l'accélération reste utilisable
-    ("images entières sur les mouvements extrêmes (Vulkan : graphe refusé)", "1 inférence(s) TensorRT, 0 Vulkan", True, []),
-    ("images entières sur les mouvements extrêmes (TensorRT)", "0 inférence(s) TensorRT, 1 Vulkan", False,
-     ["rife-v4.15-mvo2-uhd : bascule sur Vulkan (0 inférence(s) TensorRT, 1 Vulkan)"]),
+    ("images entières sur les mouvements extrêmes (Vulkan : graphe refusé)", _ON_TRT, _ON_VULKAN, ["graphe refusé"], []),
+    ("images entières sur les mouvements extrêmes (TensorRT)", _ON_TRT, _ON_VULKAN, [_ON_VULKAN], []),
+    ("mouvements extrêmes : indisponible (réseau incomplet)", _ON_TRT, "", ["réseau incomplet"], []),
+    ("images entières sur les mouvements extrêmes (TensorRT)", _ON_VULKAN, _ON_TRT, [],
+     [f"rife-v4.15-mvo2-uhd : bascule sur Vulkan ({_ON_VULKAN})"]),
 ])
-def test_warm_up_opens_the_full_image_graph_of_flow_models(tmp_path, monkeypatch, status, main, told, failures):
+def test_warm_up_opens_the_full_image_graph_of_flow_models(tmp_path, monkeypatch, status, main, large, warned, failures):
     """« -uhd » d'un modèle à fin séparée : graphe des grands mouvements, ouvert par le moteur hybride seulement."""
     from core.workflows.encode import interpolation
 
@@ -293,10 +298,11 @@ def test_warm_up_opens_the_full_image_graph_of_flow_models(tmp_path, monkeypatch
     monkeypatch.setattr(interpolation, "rife_unknown_layers", lambda *_a: frozenset())
     plugin = plugins.InstalledPlugin("1.4.0", tmp_path / "plugin", {"flow_models": ["rife-v4.15-mvo2-uhd"]})
     log = f"info: moteur hybrid | flux optique NVIDIA : désactivé | grands mouvements : flux demi-résolution partout (--uhd), {status} | sélecteur : appris (v4.15 MVO2)\ninfo: réseau principal : {main}\n"
+    log += f"info: réseau des grands mouvements : {large}\n" if large else ""
     lines: list[str] = []
     with patch("core.plugins.run_probe", side_effect=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "", log)) as run:
-        assert plugins.warm_up(str(rife), plugin, tmp_path / "cache", log=lines.append) == failures
-    assert any("graphe refusé" in line for line in lines) == told
+        assert plugins.warm_up(str(rife), plugin, tmp_path / "cache", warn=lines.append) == failures
+    assert lines == warned
     command = run.call_args.args[0]
     assert "--uhd" in command and command[command.index("--engine") + 1] == "hybrid"
 
