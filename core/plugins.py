@@ -681,7 +681,7 @@ def warm_up(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path | None = Non
 
     Sert aussi de test de bon fonctionnement juste après l'installation. Les modèles dont muxiveo-rife n'a
     pas la version ncnn (repli Vulkan) sont ignorés. ``cancel`` : préparation en cours tuée, puis
-    :class:`PluginCancelled`. ``warn`` : raison pour laquelle les seuls mouvements extrêmes restent sur Vulkan.
+    :class:`PluginCancelled`. ``warn`` : raison pour laquelle les seuls mouvements extrêmes ne sont pas accélérés.
     """
     cache_dir = cache_dir or trt_engine_cache_dir()
     models_dir = Path(shutil.which(rife_bin) or rife_bin).resolve().parent / "rife-models"

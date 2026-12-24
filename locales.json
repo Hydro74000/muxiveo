@@ -9691,9 +9691,9 @@
     "fra": "Traitement modifié pendant la détection du GPU : non lancé, relancer pour confirmer.",
     "eng": "Processing changed while the GPU was being detected: not started, launch it again to confirm."
   },
-  "TensorRT : mouvements extrêmes laissés à Vulkan ({reason}).": {
-    "fra": "TensorRT : mouvements extrêmes laissés à Vulkan ({reason}).",
-    "eng": "TensorRT: extreme motion left to Vulkan ({reason})."
+  "TensorRT : mouvements extrêmes non accélérés ({reason}).": {
+    "fra": "TensorRT : mouvements extrêmes non accélérés ({reason}).",
+    "eng": "TensorRT: extreme motion not accelerated ({reason})."
   },
   "Netteté : Compensée": {
     "fra": "Netteté : Compensée",

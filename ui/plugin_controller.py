@@ -375,7 +375,7 @@ class TrtPluginController(PluginController):
         self._set_state(busy="warmup", progress=-1)
         rife = getattr(self._config, "tool_muxiveo_rife", None) or ""
         failures = plugins.warm_up(rife, installed, warn=lambda reason: self.log_message.emit("WARN", translate_text(
-            "TensorRT : mouvements extrêmes laissés à Vulkan ({reason}).", reason=reason))) if rife else []
+            "TensorRT : mouvements extrêmes non accélérés ({reason}).", reason=reason))) if rife else []
         if not failures:
             return ""
         return translate_text(
