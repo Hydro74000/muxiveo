@@ -44,6 +44,9 @@ def test_nvencc_eight_bit_output_reduces_before_its_filters():
     assert "--vpp-unsharp" in nvencc_reduction_warning(
         replace(typed, bit_depth="10", extra_params=f"{typed.extra_params} --output-depth 8"), native=True)
     assert not nvencc_reduction_warning(replace(typed, extra_params=f"{typed.extra_params} --output-depth 10"), native=True)
+    # sortie HDR : la saisie est retirée de la commande, qui reste en 10 bits
+    assert not nvencc_reduction_warning(replace(typed, bit_depth="auto", source_color_transfer="smpte2084", inject_hdr_meta=True,
+                                                extra_params=f"{typed.extra_params} --output-depth 8"), native=True)
     assert not nvencc_reduction_warning(replace(typed, source_bit_depth=8), native=True)
     assert not nvencc_reduction_warning(_video("nvencc_hevc", bit_depth="8"), native=True)
 

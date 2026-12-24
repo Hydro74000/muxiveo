@@ -356,7 +356,7 @@ def nvencc_requires_ffmpeg_prefilter(video: VideoEncodeSettings) -> bool:
     crop = video.crop
     resize = video.resize
     return bool(
-        (filters.deblock_enabled or filters.chroma_smooth_enabled or filters.nlmeans_on_cpu())
+        (filters.deblock_enabled or filters.chroma_smooth_enabled)
         or (crop.is_active() and crop.unit == "percent")
         or (resize.is_active() and str(resize.mode or "").strip().lower() == "percent")
     )

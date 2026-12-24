@@ -202,6 +202,9 @@ def test_fallback_is_announced_with_the_presets_of_the_previous_engine(tmp_path)
     with _caps_run("1.15.1"):
         for quality in ("quality", "ultra"):
             assert "« rife-v4.15-mvo2 »" in model_fallback_warning(quality, binary)
+    _model(tmp_path, "rife-v4.15-mvo2", _MVO2)
+    with _caps_run("1.16.0", custom_layers=["rife.Warp", "mvo.WarpBlend", "mvo.Clamp"]):   # mvo2 utilisable : choix des préréglages
+        assert model_fallback_warning("quality", binary) == ""
 
 
 @pytest.mark.parametrize("quality, mode", [("quality", "fast"), ("quality", "normal"), ("ultra", "fast")])

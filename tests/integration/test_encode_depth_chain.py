@@ -99,9 +99,20 @@ def test_ten_bits_survive_every_built_chain(tmp_path: Path, ramp: Path, qt_app, 
     levels = len(np.unique(luma[0]))
     print(chain, codec, _off_grid(luma), levels)
     assert _off_grid(luma) > 0.5 and levels > 256
+    if "interpolation" in video:   # image calculée entre deux images, jamais l'une des deux répétée
+        assert all((luma[1] != other).mean() > 0.5 for other in (luma[0], luma[2]))
+
+
+_NLMEANS_CPU = VideoFilterSettings(nlmeans_enabled=True, denoise_filter="nlmeans-cpu", nlmeans_strength="ultralight")
 
 
 def test_processor_nlmeans_is_the_only_eight_bit_stage(tmp_path: Path, ramp: Path, qt_app) -> None:
     """Contre-épreuve : le choix explicite « NLMeans processeur (8 bits) » réduit bien l'image."""
-    filters = VideoFilterSettings(nlmeans_enabled=True, denoise_filter="nlmeans-cpu", nlmeans_strength="ultralight")
-    assert _off_grid(_luma(_encode(tmp_path, ramp, "libx265", {"filters": filters}))) < 0.05
+    assert _off_grid(_luma(_encode(tmp_path, ramp, "libx265", {"filters": _NLMEANS_CPU}))) < 0.05
+
+
+@pytest.mark.parametrize("video", [{}, {"interpolation": _X2, "sharpness": SharpnessSettings(True)}], ids=["seul", "interpolation-nettete"])
+def test_eight_bit_stage_shows_through_the_following_ones(tmp_path: Path, ramp: Path, qt_app, video: dict) -> None:
+    """Contre-épreuve de la mesure : une réduction en tête reste visible après l'interpolation et la Netteté."""
+    luma = _luma(_encode(tmp_path, ramp, "libx265", {"filters": _NLMEANS_CPU, **video}))
+    assert len(np.unique(luma[0])) <= 256

@@ -77,7 +77,9 @@ def manual_format_warning(video: VideoEncodeSettings) -> str:
 
 
 def _nvencc_output_depth(video: VideoEncodeSettings) -> int:
-    """Profondeur demandée à NVEncC : ``--output-depth`` saisi, sinon celle de l'onglet Video."""
+    """Profondeur demandée à NVEncC : ``--output-depth`` saisi (retiré d'une sortie HDR), sinon celle de l'onglet Video."""
+    if output_hdr_transfer(video):
+        return resolve_output_bit_depth(video)
     tokens = _tokens(video.extra_params)
     typed = [value if option == "--output-depth" else option.partition("=")[2]
              for option, value in zip(tokens, [*tokens[1:], ""]) if option.split("=")[0] == "--output-depth"]

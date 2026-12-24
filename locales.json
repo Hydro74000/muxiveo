@@ -9687,9 +9687,9 @@
     "fra": "Détection du GPU pour le débruitage NLMeans : l'encodage démarre ensuite.",
     "eng": "Detecting the GPU for NLMeans denoising: encoding starts afterwards."
   },
-  "Fichier source ou de sortie changé pendant la détection du GPU : traitement non lancé, relancer pour confirmer.": {
-    "fra": "Fichier source ou de sortie changé pendant la détection du GPU : traitement non lancé, relancer pour confirmer.",
-    "eng": "Source or output file changed while the GPU was being detected: processing not started, launch it again to confirm."
+  "Traitement modifié pendant la détection du GPU (fichiers ou codec) : non lancé, relancer pour confirmer.": {
+    "fra": "Traitement modifié pendant la détection du GPU (fichiers ou codec) : non lancé, relancer pour confirmer.",
+    "eng": "Processing changed while the GPU was being detected (files or codec): not started, launch it again to confirm."
   },
   "Netteté : Compensée": {
     "fra": "Netteté : Compensée",

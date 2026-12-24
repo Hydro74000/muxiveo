@@ -28,6 +28,7 @@ elle est encore utilisée).
 from __future__ import annotations
 
 import json
+import math
 from contextlib import contextmanager
 import os
 import platform as _platform
@@ -658,12 +659,18 @@ def remove(spec: PluginSpec, root: Path | None = None, cache_dir: Path | None = 
         return complete
 
 
-def _probe_y4m() -> bytes:
-    """Deux images 64x64 différentes (y4m 4:2:0 8 bits) : une inférence RIFE, sans coupe ni image figée."""
+def _probe_y4m(shift: int = 0) -> bytes:
+    """Deux images 64x64 différentes (y4m 4:2:0 8 bits) : une inférence RIFE, sans coupe ni image figée. ``shift`` :
+    même motif lisse déplacé d'autant de pixels, soit un mouvement extrême à cette largeur."""
     w = h = 64
     size = w * h * 3 // 2
-    first = bytes(size)
-    second = bytes((i * 37) % 256 for i in range(w * h)) + bytes([128]) * (size - w * h)
+    chroma = bytes([128]) * (size - w * h)
+    if shift:
+        first, second = (bytes(int(128 + 55 * math.sin((x + dx) / 5.3) + 55 * math.sin((x + dx) / 11 + y / 4.1))
+                               for y in range(h) for x in range(w)) + chroma for dx in (0, shift))
+    else:
+        first = bytes(size)
+        second = bytes((i * 37) % 256 for i in range(w * h)) + chroma
     return f"YUV4MPEG2 W{w} H{h} F25:1 Ip A1:1 C420jpeg\n".encode() + b"FRAME\n" + first + b"FRAME\n" + second
 
 
@@ -694,6 +701,8 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
     with tempfile.TemporaryDirectory(prefix="muxiveo-trt-") as tmp:
         source = Path(tmp) / "probe.y4m"
         source.write_bytes(_probe_y4m())
+        moving = Path(tmp) / "moving.y4m"
+        moving.write_bytes(_probe_y4m(shift=8))
         for name in _warm_up_models(rife_bin, plugin, models_dir, cancel):
             uhd = name.endswith("-uhd")
             base = name[: -len("-uhd")] if uhd else name
@@ -705,6 +714,8 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
             large = uhd and name in (plugin.manifest.get("flow_models") or [])
             if uhd:
                 cmd += ["--uhd", "--engine", "hybrid", "--nvof", "off"] if large else ["--uhd"]
+            if large:
+                cmd[2] = str(moving)
             if log:
                 log(name)
             try:
@@ -730,8 +741,8 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
 _VULKAN_INFERENCES_RE = re.compile(r"\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan")
 
 
-# Graphe des images entières refusé par l'extension : le moteur continue en Vulkan pour cette passe.
-_LARGE_MOTION_VULKAN_RE = re.compile(r"grands mouvements : [^|\n]*\(Vulkan : ([^|\n]*)\)")
+# Graphe des images entières refusé par l'extension, ou réseau absent du moteur : passe jamais faite en TensorRT.
+_LARGE_MOTION_VULKAN_RE = re.compile(r"grands mouvements : [^|\n]*(?:\(Vulkan : |indisponible \()([^|\n]*)\)")
 
 
 def _warm_up_models(rife_bin: str, plugin: InstalledPlugin, models_dir: Path,

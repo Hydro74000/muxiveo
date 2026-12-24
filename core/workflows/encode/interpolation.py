@@ -727,6 +727,8 @@ def model_fallback_warning(quality: str | None, rife_bin: str, cancel_event: thr
     wanted, used = interpolation_preset(quality, rife_bin).model, compatible_preset(quality, rife_bin, cancel_event).model
     if wanted == used == _FALLBACK_MODEL:  # moteur antérieur dont les préréglages désignent encore ce modèle
         wanted = interpolation_preset(quality).model
+        if _model_layers(rife_bin, wanted) is not None and not rife_unknown_layers(rife_bin, wanted, cancel_event):
+            return ""  # modèle utilisable : choix des préréglages installés, pas un repli
     if wanted == used:
         return ""
     return (f"interpolation avec le modèle « {used} » : « {wanted} » absent ou trop récent pour ce moteur vidéo ; "

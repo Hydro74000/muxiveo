@@ -2693,10 +2693,10 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _launch_files(remux_cfg: RemuxConfig | None, encode_cfg: EncodeConfig | None) -> tuple[object, ...]:
-        """Sources et sorties d'un lancement."""
+        """Sources, sorties et nature d'un lancement."""
         encode = () if encode_cfg is None else (
             encode_cfg.source, encode_cfg.output,
-            *((track.source_path, track.stream_index) for track in encode_cfg.video_tracks))
+            *((track.source_path, track.stream_index, track.codec) for track in encode_cfg.video_tracks))
         remux = () if remux_cfg is None else (remux_cfg.output, *(source.path for source in remux_cfg.sources))
         return encode, remux
 
@@ -2711,7 +2711,7 @@ class MainWindow(QMainWindow):
         launched = self._launch_files(remux_cfg, encode_cfg)
         if requested is not None and launched != requested:
             self.log_requested.emit("WARN", translate_text(
-                "Fichier source ou de sortie changé pendant la détection du GPU : traitement non lancé, relancer pour confirmer."))
+                "Traitement modifié pendant la détection du GPU (fichiers ou codec) : non lancé, relancer pour confirmer."))
             return
 
         # ── Décision du mode ────────────────────────────────────────────────

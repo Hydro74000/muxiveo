@@ -71,11 +71,11 @@ def _wait_until(qt_app, predicate, timeout=5):
     assert predicate()
 
 
-@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("changed", ["", "fichier", "codec"])
 def test_launch_resumed_after_the_gpu_probe_keeps_its_files(window, tmp_path, monkeypatch, changed):
-    """Fichier remplacé pendant la sonde : jamais encodé sans nouveau clic."""
-    def config(name):
-        video = VideoEncodeSettings(codec="libx265")
+    """Fichier ou codec remplacé pendant la sonde : rien n'est lancé sans nouveau clic."""
+    def config(name, codec="libx265"):
+        video = VideoEncodeSettings(codec=codec)
         return EncodeConfig(source=tmp_path / f"{name}.mkv", output=tmp_path / f"{name}.out.mkv", video=video, video_tracks=[video],
                             audio_tracks=[])
 
@@ -92,10 +92,10 @@ def test_launch_resumed_after_the_gpu_probe_keeps_its_files(window, tmp_path, mo
     window._run_media_operation()
     assert len(resumed) == 1 and not reached
     if changed:
-        shown[0] = config("b")
+        shown[0] = config("b") if changed == "fichier" else config("a", "copy")
     resumed[0]()
     assert reached == ([] if changed else [tmp_path / "a.mkv"])
-    assert any(level == "WARN" and "traitement non lancé" in text for level, text in logs) == changed
+    assert any(level == "WARN" and "non lancé" in text for level, text in logs) == bool(changed)
 
 
 @pytest.mark.parametrize("terminal", ["failed", "cancelled"])

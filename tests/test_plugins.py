@@ -278,6 +278,8 @@ def test_warm_up_covers_flow_models_and_reports_late_vulkan_switch(tmp_path, mon
     ("flux demi-résolution partout (--uhd), images entières sur les mouvements extrêmes (TensorRT)", []),
     ("flux demi-résolution partout (--uhd), images entières sur les mouvements extrêmes (Vulkan : graphe refusé)",
      ["rife-v4.15-mvo2-uhd : graphe refusé"]),
+    ("flux demi-résolution partout (--uhd), mouvements extrêmes : indisponible (réseau incomplet)",
+     ["rife-v4.15-mvo2-uhd : réseau incomplet"]),
 ])
 def test_warm_up_opens_the_full_image_graph_of_flow_models(tmp_path, monkeypatch, status, failures):
     """« -uhd » d'un modèle à fin séparée : graphe des grands mouvements, ouvert par le moteur hybride seulement."""
