@@ -743,10 +743,11 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
 _VULKAN_INFERENCES_RE = re.compile(r"\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan")
 _MAIN_ON_TRT_RE = re.compile(r"réseau principal : [1-9]\d* inférence\(s\) TensorRT, 0 Vulkan")
 
-# Passe des images entières : graphe refusé par l'extension ou réseau non chargé (démarrage), bascule (bilan).
+# Passe des images entières ou réseau dédié aux mouvements extrêmes : graphe refusé par l'extension ou réseau non
+# chargé (démarrage), bascule (bilan).
 _LARGE_MOTION_PROBLEM_RES = (
-    re.compile(r"grands mouvements : [^|\n]*(?:\(Vulkan : |indisponible \()([^|\n]*)\)"),
-    re.compile(r"réseau des grands mouvements : (\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan)"),
+    re.compile(r"(?:grands mouvements|mouvements extrêmes) : [^|\n]*(?:\(Vulkan : |indisponible \()([^|\n]*)\)"),
+    re.compile(r"réseau des (?:grands mouvements|mouvements extrêmes) : (\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan)"),
 )
 
 

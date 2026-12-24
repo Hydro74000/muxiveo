@@ -283,6 +283,11 @@ _ON_TRT, _ON_VULKAN = "1 inférence(s) TensorRT, 0 Vulkan", "0 inférence(s) Ten
     ("images entières sur les mouvements extrêmes (Vulkan : graphe refusé)", _ON_TRT, _ON_VULKAN, ["graphe refusé"], []),
     ("images entières sur les mouvements extrêmes (TensorRT)", _ON_TRT, _ON_VULKAN, [_ON_VULKAN], []),
     ("mouvements extrêmes : indisponible (réseau incomplet)", _ON_TRT, "", ["réseau incomplet"], []),
+    # réseau dédié aux mouvements extrêmes seul sur Vulkan
+    ("images entières sur les mouvements extrêmes (TensorRT) | mouvements extrêmes : réseau dédié (Vulkan : graphe refusé)",
+     _ON_TRT, _ON_TRT, ["graphe refusé"], []),
+    ("images entières sur les mouvements extrêmes (TensorRT) | mouvements extrêmes : réseau dédié (TensorRT)",
+     _ON_TRT, f"{_ON_TRT}\ninfo: réseau des mouvements extrêmes : {_ON_VULKAN}", [_ON_VULKAN], []),
     ("images entières sur les mouvements extrêmes (TensorRT)", _ON_VULKAN, _ON_TRT, [],
      [f"rife-v4.15-mvo2-uhd : bascule sur Vulkan ({_ON_VULKAN})"]),
 ])
