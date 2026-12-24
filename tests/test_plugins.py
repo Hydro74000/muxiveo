@@ -274,6 +274,29 @@ def test_warm_up_covers_flow_models_and_reports_late_vulkan_switch(tmp_path, mon
         assert plugins.warm_up(str(rife), plugin, tmp_path / "cache") == [] and calls[2:] == ["rife-v4.6"]  # couche inconnue
 
 
+@pytest.mark.parametrize("status, failures", [
+    ("flux demi-résolution partout (--uhd), images entières sur les mouvements extrêmes (TensorRT)", []),
+    ("flux demi-résolution partout (--uhd), images entières sur les mouvements extrêmes (Vulkan : graphe refusé)",
+     ["rife-v4.15-mvo2-uhd : graphe refusé"]),
+])
+def test_warm_up_opens_the_full_image_graph_of_flow_models(tmp_path, monkeypatch, status, failures):
+    """« -uhd » d'un modèle à fin séparée : graphe des grands mouvements, ouvert par le moteur hybride seulement."""
+    from core.workflows.encode import interpolation
+
+    folder = tmp_path / "rife" / "rife-models" / "rife-v4.15-mvo2"
+    folder.mkdir(parents=True)
+    (folder / "flownet.param").write_text("")
+    rife = tmp_path / "rife" / "muxiveo-rife"
+    rife.write_text("")
+    monkeypatch.setattr(interpolation, "rife_unknown_layers", lambda *_a: frozenset())
+    plugin = plugins.InstalledPlugin("1.4.0", tmp_path / "plugin", {"flow_models": ["rife-v4.15-mvo2-uhd"]})
+    log = f"info: moteur hybrid | flux optique NVIDIA : désactivé | grands mouvements : {status} | sélecteur : appris (v4.15 MVO2)\n"
+    with patch("core.plugins.run_probe", side_effect=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "", log)) as run:
+        assert plugins.warm_up(str(rife), plugin, tmp_path / "cache") == failures
+    command = run.call_args.args[0]
+    assert "--uhd" in command and command[command.index("--engine") + 1] == "hybrid"
+
+
 def test_warm_up_is_cancelled_with_its_running_probe(tmp_path):
     import threading
 

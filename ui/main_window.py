@@ -2691,13 +2691,28 @@ class MainWindow(QMainWindow):
             return False
         return True
 
-    def _run_media_operation(self) -> None:
+    @staticmethod
+    def _launch_files(remux_cfg: RemuxConfig | None, encode_cfg: EncodeConfig | None) -> tuple[object, ...]:
+        """Sources et sorties d'un lancement."""
+        encode = () if encode_cfg is None else (
+            encode_cfg.source, encode_cfg.output,
+            *((track.source_path, track.stream_index) for track in encode_cfg.video_tracks))
+        remux = () if remux_cfg is None else (remux_cfg.output, *(source.path for source in remux_cfg.sources))
+        return encode, remux
+
+    def _run_media_operation(self, requested: tuple[object, ...] | None = None) -> None:
+        """Lance le traitement des panneaux ; ``requested`` : fichiers du clic, si le lancement a attendu une détection."""
         if not self._can_start_operation():
             return
         self._ffmpeg_version_logged = False
 
         remux_cfg  = self._remux_panel.collect_config()
         encode_cfg = self._encode_panel.collect_config()
+        launched = self._launch_files(remux_cfg, encode_cfg)
+        if requested is not None and launched != requested:
+            self.log_requested.emit("WARN", translate_text(
+                "Fichier source ou de sortie changé pendant la détection du GPU : traitement non lancé, relancer pour confirmer."))
+            return
 
         # ── Décision du mode ────────────────────────────────────────────────
         # Encode si une source vidéo est sélectionnée ET (codec ≠ copy ou HDR actif)
@@ -2716,7 +2731,7 @@ class MainWindow(QMainWindow):
             # Enrichir l'encode config avec les sous-titres / chapitres du remux
             if remux_cfg is not None:
                 encode_cfg = self._merge_remux_extras(encode_cfg, remux_cfg)
-            if self._encode_panel.defer_until_vulkan_known(encode_cfg, self._run_media_operation):
+            if self._encode_panel.defer_until_vulkan_known(encode_cfg, lambda: self._run_media_operation(launched)):
                 return
             errors = self._encode_panel.validate_config(encode_cfg)
             if errors:

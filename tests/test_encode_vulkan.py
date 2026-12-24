@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
@@ -248,6 +249,30 @@ def test_source_depth_read_from_the_pixel_format(pix_fmt, depth):
     from core.workflows.encode.domain.codecs import source_bit_depth_from_stream
 
     assert source_bit_depth_from_stream({"pix_fmt": pix_fmt}) == depth
+
+
+def test_failing_discrete_gpu_does_not_hide_a_working_integrated_one(monkeypatch):
+    from core.workflows.encode import vulkan
+
+    listing = ("[Vulkan @ 0x1] 0: Radeon 610M (integrated) (0x1)\n[Vulkan @ 0x1] 1: NVIDIA RTX (discrete) (0x2)\n"
+               "[Vulkan @ 0x1] 2: llvmpipe (software) (0x0)\n")
+    working: set[str] = set()
+    tried: list[str] = []
+
+    def run(cmd, _timeout, _cancel=None):
+        if "-filters" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "nlmeans_vulkan", "")
+        if "-v" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", listing)
+        tried.append(cmd[cmd.index("-init_hw_device") + 1].rpartition(":")[2])
+        return subprocess.CompletedProcess(cmd, 0 if tried[-1] in working else 1, "", f"échec {tried[-1]}")
+
+    monkeypatch.setattr(vulkan, "_run", run)
+    found = vulkan.detect_vulkan("ffmpeg")
+    assert not found.nlmeans and (found.index, found.reason) == (1, "échec 1") and tried == ["1", "0"]
+    working.add("0")
+    found = vulkan.detect_vulkan("ffmpeg")
+    assert found.nlmeans and (found.index, found.kind, found.reason) == (0, "integrated", "")
 
 
 def test_vulkan_detection_on_real_tools():

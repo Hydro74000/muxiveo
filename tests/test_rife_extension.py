@@ -194,6 +194,16 @@ def test_quality_and_ultra_use_a_model_the_engine_can_run(tmp_path, monkeypatch,
             assert ("rife-v4.15-mvo1" in model_fallback_warning(quality, str(binary))) == (used == "rife-v4.15-mvo1")
 
 
+def test_fallback_is_announced_with_the_presets_of_the_previous_engine(tmp_path):
+    """Moteur 1.15.1 : ses préréglages désignent mvo1 eux-mêmes ; le modèle attendu par Muxiveo est annoncé manquant."""
+    entry = {"engine": "hybrid", "model": "rife-v4.15-mvo1"}
+    binary = str(_binary(tmp_path, {"schema": 1, "presets": {"quality": entry, "ultra": entry}}))
+    _model(tmp_path, "rife-v4.15-mvo1", "rife.Warp w 2 1 a b c\n")
+    with _caps_run("1.15.1"):
+        for quality in ("quality", "ultra"):
+            assert "« rife-v4.15-mvo2 »" in model_fallback_warning(quality, binary)
+
+
 @pytest.mark.parametrize("quality, mode", [("quality", "fast"), ("quality", "normal"), ("ultra", "fast")])
 def test_same_model_in_fast_and_normal_modes(tmp_path, quality, mode):
     binary = str(_binary(tmp_path))

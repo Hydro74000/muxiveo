@@ -939,6 +939,15 @@ class TestBuildNvenccPipeline:
         assert remux[0] == "ffmpeg"
         assert remux[-1] == "/out.mkv"
 
+    def test_processor_nlmeans_runs_in_ffmpeg_never_in_nvencc(self):
+        """« NLMeans processeur » : le filtre choisi, pas celui de NVEncC."""
+        cpu = _video(filters=VideoFilterSettings(nlmeans_enabled=True, denoise_filter="nlmeans-cpu"))
+        assert nvencc_requires_ffmpeg_filter_pipe(cpu)
+        assert not nvencc_requires_ffmpeg_filter_pipe(_video(filters=VideoFilterSettings(nlmeans_enabled=True)))
+        decode, encode, _remux = build_nvencc_pipeline(
+            ffmpeg_bin="ffmpeg", nvencc_bin="nvencc", video=cpu, source="/in.mkv", output="/out.mkv", intermediate="/work/encoded.hevc")
+        assert "nlmeans=" in decode[decode.index("-vf") + 1] and "--vpp-nlmeans" not in encode
+
     def test_ffmpeg_prefilter_pipe_carries_deblock_chroma_and_strips_native_vpp(self):
         seq = build_nvencc_pipeline(
             ffmpeg_bin="ffmpeg",

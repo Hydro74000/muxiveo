@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QMessageBox, QScrollArea
 from core.config import AppConfig
 from core.logging import LogLevel
 from core.runner import TaskSignals
+from core.workflows.encode import EncodeConfig, VideoEncodeSettings
 from core.workflows.hybrid_matrix import MatrixEpisode
 from core.workflows.merge_dovi import DoviProfile, HdrState, WorkflowStep
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
@@ -68,6 +69,33 @@ def _wait_until(qt_app, predicate, timeout=5):
         qt_app.processEvents()
         QTest.qWait(10)
     assert predicate()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_launch_resumed_after_the_gpu_probe_keeps_its_files(window, tmp_path, monkeypatch, changed):
+    """Fichier remplacé pendant la sonde : jamais encodé sans nouveau clic."""
+    def config(name):
+        video = VideoEncodeSettings(codec="libx265")
+        return EncodeConfig(source=tmp_path / f"{name}.mkv", output=tmp_path / f"{name}.out.mkv", video=video, video_tracks=[video],
+                            audio_tracks=[])
+
+    shown, resumed, logs, reached = [config("a")], [], [], []
+    panel = window._encode_panel
+    monkeypatch.setattr(window._remux_panel, "collect_config", lambda: None)
+    monkeypatch.setattr(panel, "collect_config", lambda: shown[0])
+    monkeypatch.setattr(panel, "is_pure_copy", lambda _config: False)
+    monkeypatch.setattr(panel, "confirm_dovi_geometry_alignment_if_needed", lambda _parent: True)
+    monkeypatch.setattr(panel, "defer_until_vulkan_known", lambda _config, retry: not resumed and (resumed.append(retry) or True))
+    monkeypatch.setattr(panel, "validate_config", lambda config: reached.append(config.source) or ["arrêt du test"])
+    monkeypatch.setattr(window, "_report_blocking_errors", lambda _errors: None)
+    window.log_requested.connect(lambda level, text: logs.append((level, text)))
+    window._run_media_operation()
+    assert len(resumed) == 1 and not reached
+    if changed:
+        shown[0] = config("b")
+    resumed[0]()
+    assert reached == ([] if changed else [tmp_path / "a.mkv"])
+    assert any(level == "WARN" and "traitement non lancé" in text for level, text in logs) == changed
 
 
 @pytest.mark.parametrize("terminal", ["failed", "cancelled"])

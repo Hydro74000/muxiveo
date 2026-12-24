@@ -1,7 +1,7 @@
 """Intégration : une image 10 bits traverse chaque chaîne construite par Muxiveo sans passer par 8 bits.
 
-Rampe de luma qui parcourt tous les codes 10 bits, encodée sans perte : après un passage en 8 bits, il ne resterait que
-des codes multiples de 4. NLMeans processeur, réduit par nature, sert de contre-épreuve. Les chaînes du moteur vidéo
+Rampe de luma mobile qui parcourt tous les codes 10 bits, encodée sans perte : après un passage en 8 bits, il ne
+resterait que des codes multiples de 4, ou 219 niveaux au plus si un étage suivant les a redistribués. NLMeans processeur, réduit par nature, sert de contre-épreuve. Les chaînes du moteur vidéo
 exigent ``MUXIVEO_RIFE_BIN`` ; NVEncC, ``MUXIVEO_TEST_HW=nvencc``.
 """
 
@@ -32,18 +32,22 @@ def ramp(tmp_path_factory) -> Path:
     """Rampe horizontale PQ 10 bits de 64 à 940, un code par pixel environ."""
     path = tmp_path_factory.mktemp("rampe") / "ramp.mkv"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=black:s={W}x{H}:r=24,format=yuv420p10le,"
-                    "geq=lum='64+876*X/W':cb=512:cr=512,setparams=color_primaries=bt2020:color_trc=smpte2084:"
+                    "geq=lum='64+876*mod(X+4*N\\,W)/W':cb=512:cr=512,setparams=color_primaries=bt2020:color_trc=smpte2084:"
                     "colorspace=bt2020nc:range=tv", "-frames:v", str(FRAMES), "-c:v", "libx265", "-preset", "ultrafast",
                     "-x265-params", "lossless=1:log-level=none", str(path)], check=True, timeout=60)
     return path
 
 
-def _off_grid(path: Path) -> float:
-    """Part des échantillons de luma qui ne viennent pas d'un code 8 bits."""
+def _luma(path: Path) -> np.ndarray:
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-pix_fmt", "yuv420p10le",
                           "-f", "rawvideo", "-"], check=True, capture_output=True, timeout=60).stdout
     frames = np.frombuffer(raw, "<u2").reshape(-1, W * H * 3 // 2)
-    return float(np.mean(frames[:, :W * H] % 4 != 0))
+    return frames[:, :W * H]
+
+
+def _off_grid(luma: np.ndarray) -> float:
+    """Part des échantillons de luma qui ne viennent pas d'un code 8 bits."""
+    return float(np.mean(luma % 4 != 0))
 
 
 def _encode(tmp_path: Path, source: Path, codec: str, video: dict) -> Path:
@@ -90,10 +94,14 @@ def test_ten_bits_survive_every_built_chain(tmp_path: Path, ramp: Path, qt_app, 
         capabilities = rife_capabilities(RIFE_BIN) if RIFE_BIN and Path(RIFE_BIN).is_file() else None
         if capabilities is None or ("sharpness" in video and not capabilities.supports("sharpen")):
             pytest.skip("muxiveo-rife requis")
-    assert _off_grid(_encode(tmp_path, ramp, codec, video)) > 0.5
+    luma = _luma(_encode(tmp_path, ramp, codec, video))
+    assert len(luma) == FRAMES * (2 if "interpolation" in video else 1)
+    levels = len(np.unique(luma[0]))
+    print(chain, codec, _off_grid(luma), levels)
+    assert _off_grid(luma) > 0.5 and levels > 256
 
 
 def test_processor_nlmeans_is_the_only_eight_bit_stage(tmp_path: Path, ramp: Path, qt_app) -> None:
     """Contre-épreuve : le choix explicite « NLMeans processeur (8 bits) » réduit bien l'image."""
     filters = VideoFilterSettings(nlmeans_enabled=True, denoise_filter="nlmeans-cpu", nlmeans_strength="ultralight")
-    assert _off_grid(_encode(tmp_path, ramp, "libx265", {"filters": filters})) < 0.05
+    assert _off_grid(_luma(_encode(tmp_path, ramp, "libx265", {"filters": filters}))) < 0.05

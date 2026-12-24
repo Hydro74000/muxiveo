@@ -14,6 +14,7 @@ from core.workflows.encode.domain.codecs import (
     output_hdr_transfer,
     resolve_output_bit_depth,
     source_bit_depth_from_stream,
+    supports_output_10bit,
     transfer_kind,
 )
 from core.workflows.encode.interpolation import InterpolationSource
@@ -75,10 +76,20 @@ def manual_format_warning(video: VideoEncodeSettings) -> str:
     return ""
 
 
+def _nvencc_output_depth(video: VideoEncodeSettings) -> int:
+    """Profondeur demandée à NVEncC : ``--output-depth`` saisi, sinon celle de l'onglet Video."""
+    tokens = _tokens(video.extra_params)
+    typed = [value if option == "--output-depth" else option.partition("=")[2]
+             for option, value in zip(tokens, [*tokens[1:], ""]) if option.split("=")[0] == "--output-depth"]
+    if typed and typed[-1] in ("8", "10") and (typed[-1] == "8" or supports_output_10bit(video)):
+        return int(typed[-1])
+    return resolve_output_bit_depth(video)
+
+
 def nvencc_reduction_warning(video: VideoEncodeSettings, *, native: bool) -> str:
     """NVEncC en sortie 8 bits : il réduit l'image avant ses propres filtres (journal de NVEncC 9.36). ``native`` :
     les filtres de l'onglet Video sont les siens."""
-    if video.codec not in NVENCC_VIDEO_CODECS or not _ten_bit_frames(video) or resolve_output_bit_depth(video) != 8:
+    if video.codec not in NVENCC_VIDEO_CODECS or not _ten_bit_frames(video) or _nvencc_output_depth(video) != 8:
         return ""
     typed = [token.split("=")[0] for token in _tokens(video.extra_params) if token.startswith("--vpp-")]
     filters = video.filters

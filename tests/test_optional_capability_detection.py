@@ -158,13 +158,13 @@ _VULKAN_LISTING = (
         ("missing", False, False, "FFmpeg introuvable", 1),
         ("without-filter", False, False, "sans filtres Vulkan", 1),
         ("no-device", False, False, "aucun périphérique Vulkan", 2),
-        ("integrated-only", False, False, "aucun GPU dédié", 2),
+        ("integrated-only", True, True, "", 3),
         ("ready", True, True, "", 3),
-        ("driver-failure", True, False, "Vulkan device lost", 3),
-        ("probe-timeout", True, False, "sonde nlmeans_vulkan en échec", 3),
+        ("driver-failure", True, False, "Vulkan device lost", 4),
+        ("probe-timeout", True, False, "sonde nlmeans_vulkan en échec", 4),
     ],
 )
-def test_vulkan_detection_probes_selected_discrete_gpu(monkeypatch, state, available, nlmeans, reason, steps):
+def test_vulkan_detection_probes_gpus_in_order_of_preference(monkeypatch, state, available, nlmeans, reason, steps):
     calls = []
 
     def run(cmd, **kwargs):
@@ -181,7 +181,9 @@ def test_vulkan_detection_probes_selected_discrete_gpu(monkeypatch, state, avail
             elif state == "integrated-only":
                 listing = "\n".join(line for line in listing.splitlines() if "(discrete)" not in line)
             return _completed(cmd, stderr=listing, returncode=1 if state == "no-device" else 0)
-        assert cmd[cmd.index("-init_hw_device") + 1] == "vulkan=vk:1"
+        # GPU dédié d'abord ; en échec, l'intégré est essayé à son tour
+        index = 0 if state == "integrated-only" or len(calls) == 4 else 1
+        assert cmd[cmd.index("-init_hw_device") + 1] == f"vulkan=vk:{index}"
         assert cmd[cmd.index("-i") + 1] == "color=c=gray:s=64x64,format=p010le"
         assert cmd[cmd.index("-vf") + 1] == "hwupload,nlmeans_vulkan,hwdownload,format=p010le"
         if state == "probe-timeout":
@@ -195,7 +197,9 @@ def test_vulkan_detection_probes_selected_discrete_gpu(monkeypatch, state, avail
     assert reason in capability.reason
     assert bool(capability.reason) is (not nlmeans)
     assert len(calls) == steps
-    if available:
+    if state == "integrated-only":
+        assert (capability.index, capability.kind) == (0, "integrated")
+    elif available:
         assert (capability.device, capability.index) == ("NVIDIA RTX", 1)
     else:
         assert (capability.device, capability.index) == ("", None)

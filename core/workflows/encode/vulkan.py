@@ -84,10 +84,15 @@ def parse_vulkan_devices(output: str) -> tuple[VulkanDevice, ...]:
     )
 
 
+def preferred_vulkan_devices(devices: tuple[VulkanDevice, ...]) -> tuple[VulkanDevice, ...]:
+    """GPU dédiés, puis intégrés ou virtuels ; rendu logiciel exclu."""
+    return tuple(device for kinds in (("discrete",), ("integrated", "virtual"))
+                 for device in devices if device.kind in kinds)
+
+
 def choose_vulkan_device(devices: tuple[VulkanDevice, ...]) -> VulkanDevice | None:
-    """Premier GPU dédié, sinon premier GPU intégré ou virtuel ; rendu logiciel exclu."""
-    return next((device for kinds in (("discrete",), ("integrated", "virtual"))
-                 for device in devices if device.kind in kinds), None)
+    """GPU préféré, avant toute sonde."""
+    return next(iter(preferred_vulkan_devices(devices)), None)
 
 
 def vulkan_parallelism(width: int, height: int) -> int:
@@ -129,9 +134,18 @@ def detect_vulkan(ffmpeg_bin: str, cancel_event: threading.Event | None = None) 
     devices = parse_vulkan_devices(((listing.stdout or "") + (listing.stderr or "")) if listing else "")
     if not devices:
         return VulkanCapability(reason="aucun périphérique Vulkan")
-    chosen = choose_vulkan_device(devices)
-    if chosen is None:
+    candidates = preferred_vulkan_devices(devices)
+    if not candidates:
         return VulkanCapability(reason="aucun GPU (rendu logiciel seul)", devices=devices)
+    # Un GPU dédié en échec ne masque pas un GPU intégré qui fonctionne ; aucun : l'échec du GPU préféré est rapporté.
+    probed = (_probe_nlmeans(ffmpeg_bin, device, devices, cancel_event) for device in candidates)
+    first = next(probed)
+    return first if first.nlmeans else next((other for other in probed if other.nlmeans), first)
+
+
+def _probe_nlmeans(ffmpeg_bin: str, chosen: VulkanDevice, devices: tuple[VulkanDevice, ...],
+                   cancel_event: threading.Event | None) -> VulkanCapability:
+    """``nlmeans_vulkan`` essayé sur ce GPU."""
     probe = _run(
         [ffmpeg_bin, "-hide_banner", "-nostdin", "-loglevel", "error",
          "-init_hw_device", f"vulkan=vk:{chosen.index}", "-filter_hw_device", "vk",

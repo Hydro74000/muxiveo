@@ -701,8 +701,10 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
             cmd = [str(rife_bin), "-i", str(source), "-o", os.devnull, "-m", str(models_dir / base), "--factor", "2",
                    "--matrix", "bt709", "--scene-threshold", "0", "--backend", "tensorrt",
                    "--trt-plugin", str(plugin.path), "--trt-cache", str(cache_dir)]
+            # Modèle à fin séparée : sa variante « -uhd » sert les images entières des grands mouvements, moteur hybride.
+            large = uhd and name in (plugin.manifest.get("flow_models") or [])
             if uhd:
-                cmd.append("--uhd")
+                cmd += ["--uhd", "--engine", "hybrid", "--nvof", "off"] if large else ["--uhd"]
             if log:
                 log(name)
             try:
@@ -719,11 +721,17 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
             elif switched := _VULKAN_INFERENCES_RE.search(result.stderr or ""):
                 # Bascule en cours de route : le moteur termine en Vulkan avec un code de sortie nul.
                 failures.append(f"{name} : bascule sur Vulkan ({switched[0]})")
+            elif large and (refused := _LARGE_MOTION_VULKAN_RE.search(result.stderr or "")):
+                failures.append(f"{name} : {refused[1]}")
     return failures
 
 
 # Bilan par réseau de muxiveo-rife ≥ 1.16.0 : au moins une inférence faite par Vulkan malgré ``--backend tensorrt``.
 _VULKAN_INFERENCES_RE = re.compile(r"\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan")
+
+
+# Graphe des images entières refusé par l'extension : le moteur continue en Vulkan pour cette passe.
+_LARGE_MOTION_VULKAN_RE = re.compile(r"grands mouvements : [^|\n]*\(Vulkan : ([^|\n]*)\)")
 
 
 def _warm_up_models(rife_bin: str, plugin: InstalledPlugin, models_dir: Path,

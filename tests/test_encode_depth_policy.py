@@ -40,6 +40,10 @@ def test_nvencc_eight_bit_output_reduces_before_its_filters():
     typed = replace(video, extra_params="--vpp-unsharp radius=3")
     assert "--vpp-unsharp" in nvencc_reduction_warning(typed, native=False)
     assert not nvencc_reduction_warning(replace(typed, bit_depth="10"), native=True)
+    # profondeur saisie : elle remplace celle de l'onglet dans la commande
+    assert "--vpp-unsharp" in nvencc_reduction_warning(
+        replace(typed, bit_depth="10", extra_params=f"{typed.extra_params} --output-depth 8"), native=True)
+    assert not nvencc_reduction_warning(replace(typed, extra_params=f"{typed.extra_params} --output-depth 10"), native=True)
     assert not nvencc_reduction_warning(replace(typed, source_bit_depth=8), native=True)
     assert not nvencc_reduction_warning(_video("nvencc_hevc", bit_depth="8"), native=True)
 

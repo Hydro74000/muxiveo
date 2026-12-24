@@ -725,6 +725,8 @@ def compatible_preset(quality: str | None, rife_bin: str, cancel_event: threadin
 def model_fallback_warning(quality: str | None, rife_bin: str, cancel_event: threading.Event | None = None) -> str:
     """Avertissement quand le modèle du préréglage est remplacé par le modèle de repli (vide sinon)."""
     wanted, used = interpolation_preset(quality, rife_bin).model, compatible_preset(quality, rife_bin, cancel_event).model
+    if wanted == used == _FALLBACK_MODEL:  # moteur antérieur dont les préréglages désignent encore ce modèle
+        wanted = interpolation_preset(quality).model
     if wanted == used:
         return ""
     return (f"interpolation avec le modèle « {used} » : « {wanted} » absent ou trop récent pour ce moteur vidéo ; "
