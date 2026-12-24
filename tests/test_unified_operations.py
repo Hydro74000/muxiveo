@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -71,7 +72,7 @@ def _wait_until(qt_app, predicate, timeout=5):
     assert predicate()
 
 
-@pytest.mark.parametrize("changed", ["", "fichier", "codec", "qualité"])
+@pytest.mark.parametrize("changed", ["", "fichier", "codec", "qualité", "titre"])
 def test_launch_resumed_after_the_gpu_probe_keeps_its_files(window, tmp_path, monkeypatch, changed):
     """Traitement modifié pendant la sonde : rien n'est lancé sans nouveau clic."""
     def config(name, codec="libx265", crf=18):
@@ -81,7 +82,12 @@ def test_launch_resumed_after_the_gpu_probe_keeps_its_files(window, tmp_path, mo
 
     shown, resumed, logs, reached = [config("a")], [], [], []
     panel = window._encode_panel
-    monkeypatch.setattr(window._remux_panel, "collect_config", lambda: None)
+    # piste modifiable sur place, partagée par les deux relectures
+    subtitle = TrackEntry(mkv_tid=1, track_type="subtitle", codec="SRT", display_info="", language="fra", title="Complets")
+    source = SourceInput(path=tmp_path / "a.mkv", file_index=0, tracks=[subtitle])
+    remux = RemuxConfig(sources=[source], output=tmp_path / "a.out.mkv", track_order=[(0, 1)])
+    monkeypatch.setattr(window, "_merge_remux_extras", lambda encode, _remux: encode)
+    monkeypatch.setattr(window._remux_panel, "collect_config", lambda: replace(remux))
     monkeypatch.setattr(panel, "collect_config", lambda: shown[0])
     monkeypatch.setattr(panel, "is_pure_copy", lambda _config: False)
     monkeypatch.setattr(panel, "confirm_dovi_geometry_alignment_if_needed", lambda _parent: True)
@@ -91,7 +97,9 @@ def test_launch_resumed_after_the_gpu_probe_keeps_its_files(window, tmp_path, mo
     window.log_requested.connect(lambda level, text: logs.append((level, text)))
     window._run_media_operation()
     assert len(resumed) == 1 and not reached
-    if changed:
+    if changed == "titre":
+        subtitle.title = "Forcés"
+    elif changed:
         shown[0] = {"fichier": config("b"), "codec": config("a", "copy"), "qualité": config("a", crf=28)}[changed]
     else:
         shown[0] = config("a")   # relu à l'identique

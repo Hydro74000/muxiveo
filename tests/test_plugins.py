@@ -274,14 +274,14 @@ def test_warm_up_covers_flow_models_and_reports_late_vulkan_switch(tmp_path, mon
         assert plugins.warm_up(str(rife), plugin, tmp_path / "cache") == [] and calls[2:] == ["rife-v4.6"]  # couche inconnue
 
 
-@pytest.mark.parametrize("status, failures", [
-    ("flux demi-résolution partout (--uhd), images entières sur les mouvements extrêmes (TensorRT)", []),
-    ("flux demi-résolution partout (--uhd), images entières sur les mouvements extrêmes (Vulkan : graphe refusé)",
-     ["rife-v4.15-mvo2-uhd : graphe refusé"]),
-    ("flux demi-résolution partout (--uhd), mouvements extrêmes : indisponible (réseau incomplet)",
-     []),   # réseau propre au moteur : sans rapport avec l'extension
+@pytest.mark.parametrize("status, main, told, failures", [
+    ("images entières sur les mouvements extrêmes (TensorRT)", "1 inférence(s) TensorRT, 0 Vulkan", False, []),
+    # passe des mouvements extrêmes seule sur Vulkan : signalée, l'accélération reste utilisable
+    ("images entières sur les mouvements extrêmes (Vulkan : graphe refusé)", "1 inférence(s) TensorRT, 0 Vulkan", True, []),
+    ("images entières sur les mouvements extrêmes (TensorRT)", "0 inférence(s) TensorRT, 1 Vulkan", False,
+     ["rife-v4.15-mvo2-uhd : bascule sur Vulkan (0 inférence(s) TensorRT, 1 Vulkan)"]),
 ])
-def test_warm_up_opens_the_full_image_graph_of_flow_models(tmp_path, monkeypatch, status, failures):
+def test_warm_up_opens_the_full_image_graph_of_flow_models(tmp_path, monkeypatch, status, main, told, failures):
     """« -uhd » d'un modèle à fin séparée : graphe des grands mouvements, ouvert par le moteur hybride seulement."""
     from core.workflows.encode import interpolation
 
@@ -292,9 +292,11 @@ def test_warm_up_opens_the_full_image_graph_of_flow_models(tmp_path, monkeypatch
     rife.write_text("")
     monkeypatch.setattr(interpolation, "rife_unknown_layers", lambda *_a: frozenset())
     plugin = plugins.InstalledPlugin("1.4.0", tmp_path / "plugin", {"flow_models": ["rife-v4.15-mvo2-uhd"]})
-    log = f"info: moteur hybrid | flux optique NVIDIA : désactivé | grands mouvements : {status} | sélecteur : appris (v4.15 MVO2)\n"
+    log = f"info: moteur hybrid | flux optique NVIDIA : désactivé | grands mouvements : flux demi-résolution partout (--uhd), {status} | sélecteur : appris (v4.15 MVO2)\ninfo: réseau principal : {main}\n"
+    lines: list[str] = []
     with patch("core.plugins.run_probe", side_effect=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "", log)) as run:
-        assert plugins.warm_up(str(rife), plugin, tmp_path / "cache") == failures
+        assert plugins.warm_up(str(rife), plugin, tmp_path / "cache", log=lines.append) == failures
+    assert any("graphe refusé" in line for line in lines) == told
     command = run.call_args.args[0]
     assert "--uhd" in command and command[command.index("--engine") + 1] == "hybrid"
 

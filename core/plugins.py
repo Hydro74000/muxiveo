@@ -729,17 +729,21 @@ def _warm_up_leased(rife_bin: str, plugin: InstalledPlugin, cache_dir: Path, mod
             if result.returncode != 0:
                 detail = next((line for line in (result.stderr or "").splitlines() if line.startswith("error:")), "")
                 failures.append(f"{name} : {detail or f'code {result.returncode}'}")
+            elif large and _MAIN_ON_TRT_RE.search(result.stderr or ""):
+                # Seule la passe des mouvements extrêmes peut rester sur Vulkan : l'accélération est utilisable.
+                if log and (refused := _LARGE_MOTION_VULKAN_RE.search(result.stderr or "")):
+                    log(f"{name} : mouvements extrêmes sur Vulkan ({refused[1]})")
             elif switched := _VULKAN_INFERENCES_RE.search(result.stderr or ""):
                 # Bascule en cours de route : le moteur termine en Vulkan avec un code de sortie nul.
                 failures.append(f"{name} : bascule sur Vulkan ({switched[0]})")
-            elif large and (refused := _LARGE_MOTION_VULKAN_RE.search(result.stderr or "")):
-                failures.append(f"{name} : {refused[1]}")
     return failures
 
 
 # Bilan par réseau de muxiveo-rife ≥ 1.16.0 : au moins une inférence faite par Vulkan malgré ``--backend tensorrt``.
 _VULKAN_INFERENCES_RE = re.compile(r"\d+ inférence\(s\) TensorRT, [1-9]\d* Vulkan")
 
+
+_MAIN_ON_TRT_RE = re.compile(r"réseau principal : [1-9]\d* inférence\(s\) TensorRT, 0 Vulkan")
 
 # Graphe des images entières refusé par l'extension : le moteur continue en Vulkan pour cette passe.
 _LARGE_MOTION_VULKAN_RE = re.compile(r"grands mouvements : [^|\n]*\(Vulkan : ([^|\n]*)\)")

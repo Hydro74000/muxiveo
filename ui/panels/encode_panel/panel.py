@@ -190,7 +190,7 @@ _DENOISE_FILTER_TIPS = {
               "et le bruit en gardant le détail, dosé plan par plan. Sortie en 10 bits en profondeur Auto.",
     "nlmeans": "NLMeans : filtre FFmpeg image par image (CPU, ou GPU Vulkan en 10 bits).",
     "nlmeans-cpu": "NLMeans sur le processeur, sans GPU Vulkan : une source de plus de 8 bits est réduite à 8 bits avant "
-                   "le débruitage (dégradés moins fins, surtout en HDR). Sans objet avec NVEncC, qui débruite lui-même.",
+                   "le débruitage (dégradés moins fins, surtout en HDR). Sans objet quand NVEncC débruite lui-même.",
 }
 
 # MVO-R2 : niveaux (libellé, valeur, infobulle), dosage adapté à chaque plan (D-a).

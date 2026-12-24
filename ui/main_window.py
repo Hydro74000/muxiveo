@@ -2699,7 +2699,7 @@ class MainWindow(QMainWindow):
 
         remux_cfg  = self._remux_panel.collect_config()
         encode_cfg = self._encode_panel.collect_config()
-        launched = (remux_cfg, encode_cfg)
+        launched = copy.deepcopy((remux_cfg, encode_cfg))   # pistes modifiables sur place
         if requested is not None and launched != requested:
             self.log_requested.emit("WARN", translate_text(
                 "Traitement modifié pendant la détection du GPU : non lancé, relancer pour confirmer."))
@@ -2719,6 +2719,7 @@ class MainWindow(QMainWindow):
             # Re-collecter la configuration si le recadrage a été appliqué dans l'interface
             encode_cfg = self._encode_panel.collect_config()
             assert encode_cfg is not None
+            launched = (launched[0], copy.deepcopy(encode_cfg))
             # Enrichir l'encode config avec les sous-titres / chapitres du remux
             if remux_cfg is not None:
                 encode_cfg = self._merge_remux_extras(encode_cfg, remux_cfg)
