@@ -4377,8 +4377,9 @@ class EncodeWorkflow(QObject):
                 )
             if video.restores() and _resolve_output_bit_depth(video) == 8:
                 # Grain retiré : les dégradés ne sont plus tramés par la source (D-h).
+                name = "« Améliorer l'image »" if video.enhance else "MVO-R2"
                 messages.append(
-                    f"Piste vidéo #{index} — MVO-R2 avec une sortie 8 bits : tramage à la précision "
+                    f"Piste vidéo #{index} — {name} avec une sortie 8 bits : tramage à la précision "
                     "8 bits appliqué par le moteur ; une sortie 10 bits limite le banding des dégradés."
                 )
         messages.extend(self.size_target_warnings(config))

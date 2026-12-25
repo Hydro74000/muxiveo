@@ -83,6 +83,12 @@ def without_excluded(key: str, base: dict[str, Any], override: dict[str, Any]) -
     return {name: value for name, value in base.items() if name not in dropped}
 
 
+def drops_enhancement(base: dict[str, Any], override: dict[str, Any]) -> bool:
+    """« Améliorer l'image » de ``base`` retirée : ``override`` règle le débruitage ou la Netteté sans la redemander."""
+    return (base.get("enhance") is True and override.get("enhance") is None
+            and any(isinstance(override.get(key), dict) for key in ("restoration", "sharpness")))
+
+
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = dict(base)
     for key, value in override.items():
@@ -94,4 +100,6 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
             merged[key] = deep_merge(without_excluded(key, merged[key], value), value)
         else:
             merged[key] = value
+    if drops_enhancement(base, override):
+        merged["enhance"] = False
     return merged

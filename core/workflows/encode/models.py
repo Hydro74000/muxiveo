@@ -396,9 +396,14 @@ class SharpnessSettings:
 
 def with_enhancement(video: "VideoEncodeSettings") -> "VideoEncodeSettings":
     """« Améliorer l'image » appliquée : MVO-R2 total (grain retiré, trame des tissus gardée) et Netteté avec relief, à la
-    place du débruitage et de la Netteté de la piste ; sans effet en Copy."""
-    if not video.enhance or video.codec == "copy":
-        return replace(video, enhance=False) if video.enhance else video
+    place du débruitage et de la Netteté de la piste ; sans effet en Copy, où les réglages masqués ne s'appliquent pas
+    non plus."""
+    if not video.enhance:
+        return video
+    if video.codec == "copy":
+        return replace(video, enhance=False, restoration=replace(video.restoration, enabled=False),
+                       sharpness=replace(video.sharpness, enabled=False),
+                       filters=replace(video.filters, nlmeans_enabled=False))
     return replace(video,
                    restoration=RestoreSettings(enabled=True, level="total", mode="auto", animation="off", sharpen=True),
                    sharpness=SharpnessSettings(enabled=True, level="enhance"),

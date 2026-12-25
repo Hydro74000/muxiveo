@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,7 +11,9 @@ import pytest
 
 from core.config import AppConfig
 from core.fel.hdr10plus import engine_filter_label, engine_image_label
+from core.jobs.batch import merge_encode_block
 from core.jobs.errors import JobError
+from core.jobs.json_io import deep_merge
 from core.workflows.encode import (
     EncodePreset,
     EncodeWorkflow,
@@ -30,6 +33,7 @@ from core.workflows.encode.interpolation import (
     engine_filter_args,
     enhance_support_errors,
 )
+from core.workflows.encode.planning.track_settings import SourceVideoContext, default_video_state, propagate_state
 from tests.test_encode_panel_widgets import _select_codec
 from tests.test_encode_request import _args, _resolve
 from tests.test_encode_sharpness import _errors
@@ -70,6 +74,10 @@ def test_no_effect_when_off_or_in_copy():
     assert with_enhancement(plain) is plain
     copied = _video(codec="copy")
     assert not copied.uses_engine() and not copied.enhance
+    # réglages masqués d'un preset : ils ne refusent pas la copie
+    copied = _video(codec="copy", restoration=RestoreSettings(enabled=True, level="fort"),
+                    sharpness=SharpnessSettings(True, "strong"), filters=VideoFilterSettings(nlmeans_enabled=True))
+    assert not copied.uses_engine() and not copied.filters.is_active() and copied.restoration.level == "fort"
 
 
 @pytest.mark.parametrize("width,fast", [(3840, True), (1920, False), (720, False)])
@@ -88,8 +96,8 @@ def test_engine_command_without_interpolation_in_8_bits():
 # --- moteur installé --------------------------------------------------------
 
 @pytest.mark.parametrize("caps,word", [
-    (_caps(), ""), (None, ""), (_caps(contract=2), "contrat"), (_caps(levels=LEVELS[:-1]), "plus récent"),
-    (_caps(options=OPTIONS[:4]), "plus récent"), (_caps(models=()), "graphes")])
+    (_caps(), ""), (None, ""), (_caps(contract=2), "contrat"), (_caps(levels=LEVELS[:-1]), "(--restore total)"),
+    (_caps(options=OPTIONS[:4]), "(--relief)"), (_caps(models=()), "graphes")])
 def test_support(caps, word):
     errors = enhance_support_errors(caps)
     assert bool(errors) is bool(word) and all(word in error and "Améliorer l'image" in error for error in errors)
@@ -121,6 +129,40 @@ def test_job_block():
     video = _resolved({"enhance": True}, {"sharpness": {"level": "light"}})
     assert not video["enhance"] and video["sharpness"]["level"] == "light" and not video["restoration"]["enabled"]
     assert _resolved({"enhance": True}, {"crf": 20})["enhance"]
+
+
+def test_merged_documents_follow_the_same_rule():
+    """Modèle et job réunis avant la résolution : le réglage du document prioritaire l'emporte sur l'option."""
+    model = {"encode": {"video": {"default": {"enhance": True, "crf": 18}}}}
+
+    def merged(default: dict) -> dict:
+        return deep_merge(model, {"encode": {"video": {"default": default}}})["encode"]["video"]["default"]
+
+    assert merged({"sharpness": {"level": "light"}}) == {"enhance": False, "crf": 18, "sharpness": {"level": "light"}}
+    assert merged({"restoration": {"enabled": False}})["enhance"] is False and merged({"crf": 20})["enhance"] is True
+    assert merged({"enhance": True, "sharpness": {"level": "light"}})["enhance"] is True
+
+    def track(own: dict, default: dict) -> dict:
+        job = {"encode": {"video": {"tracks": [{"select": {"source": 0}, **own}]}}}
+        return merge_encode_block(job, {"video": {"default": default}})["encode"]["video"]["tracks"][0]
+
+    assert track({"sharpness": {"level": "light"}, "crf": 18}, {"enhance": True}) == {"select": {"source": 0}, "crf": 18}
+    assert "enhance" not in track({"enhance": True}, {"sharpness": {"level": "light"}})
+
+
+def test_applied_to_all_tracks_keeps_their_masked_settings():
+    ctx = SourceVideoContext()
+    own = {**default_video_state(ctx), "restoration": RestoreSettings(level="fort"), "sharpness": SharpnessSettings(True, "light"),
+           "filters": VideoFilterSettings(nlmeans_enabled=True, denoise_filter="nlmeans", nlmeans_strength="strong")}
+    model = {**default_video_state(ctx), "codec": "libx265", "crf": 15, "enhance": True,
+             "restoration": RestoreSettings(enabled=True), "sharpness": SharpnessSettings(True, "strong"),
+             "filters": VideoFilterSettings(deblock_enabled=True)}
+    state = propagate_state(model, own, ctx)
+    assert state["enhance"] and state["crf"] == 15
+    assert (state["restoration"], state["sharpness"]) == (own["restoration"], own["sharpness"])
+    assert state["filters"] == replace(own["filters"], deblock_enabled=True)
+    state = propagate_state({**model, "enhance": False}, own, ctx)
+    assert state["sharpness"] == model["sharpness"] and state["filters"] == model["filters"]
 
 
 def test_cli():
@@ -214,6 +256,6 @@ def test_validation_names_the_option(qt_app, tmp_path):
     workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", rife_bin=str(rife))
     assert _errors(workflow, tmp_path, _video(), _caps()) == []
     [error] = _errors(workflow, tmp_path, _video(), OLD)
-    assert error.startswith("Améliorer l'image") and "1.16.0" in error
+    assert error.startswith("Améliorer l'image") and "--relief" in error
     [vfr] = _errors(workflow, tmp_path, _video(copy_dv=True), _caps(), r_frame_rate="30/1", avg_frame_rate="29/1")
     assert "VFR" in vfr and "« Améliorer l'image »" in vfr

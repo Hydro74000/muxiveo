@@ -28,7 +28,7 @@ from core.service.errors import ErrorCode, error_code
 from core.jobs.errors import JobError
 from core.jobs.inspection import source_path_items
 from core.jobs.loader import apply_metadata_overrides
-from core.jobs.json_io import deep_merge, load_job_document, load_json, without_excluded, write_json
+from core.jobs.json_io import deep_merge, drops_enhancement, load_job_document, load_json, without_excluded, write_json
 from core.jobs.logging import JobLogger as Logger
 from core.jobs.options import call_supported, CommonOptions
 from core.service.context import CancelToken
@@ -93,7 +93,10 @@ class BatchOutcome:
 def _without(spec: dict[str, Any], overridden: dict[str, Any]) -> dict[str, Any]:
     """``spec`` sans les champs (feuilles, imbriquées comprises) que ``overridden`` fixe."""
     kept: dict[str, Any] = {}
+    enhanced, plain = overridden.get("enhance") is True, drops_enhancement(spec, overridden)
     for key, value in spec.items():
+        if (enhanced and key in ("restoration", "sharpness")) or (plain and key == "enhance"):
+            continue    # « Améliorer l'image » et les réglages qu'elle remplace : la surcharge l'emporte
         if key not in overridden or key == "select":
             kept[key] = value
         elif isinstance(value, dict) and isinstance(overridden[key], dict):

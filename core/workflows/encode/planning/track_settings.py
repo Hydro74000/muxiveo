@@ -680,6 +680,18 @@ def _option_memory(state: Mapping[str, object], option: str) -> bool:
     return restore_flags(state)[0 if option == "copy_dv" else 1]
 
 
+def _keep_masked_filters(state: dict[str, object], own: Mapping[str, object]) -> None:
+    """« Améliorer l'image » propagée : débruitage et Netteté qu'elle remplace restent ceux de la piste ``own``."""
+    for key in ("restoration", "sharpness"):
+        if key in own:
+            state[key] = own[key]
+    if "filters" in own:
+        kept = VideoFilterSettings.from_value(own["filters"])
+        state["filters"] = replace(VideoFilterSettings.from_value(state.get("filters")),
+                                   nlmeans_enabled=kept.nlmeans_enabled, nlmeans_strength=kept.nlmeans_strength,
+                                   nlmeans_profile=kept.nlmeans_profile, denoise_filter=kept.denoise_filter)
+
+
 def propagate_state(template: Mapping[str, object], own: Mapping[str, object], ctx: SourceVideoContext,
                     env: EncoderEnvironment | None = None) -> dict[str, object]:
     """Réglages communs de ``template`` appliqués à une piste ; HDR propre à sa source conservé.
@@ -694,6 +706,8 @@ def propagate_state(template: Mapping[str, object], own: Mapping[str, object], c
     state = copy_state(template)
     for key in PER_SOURCE_HDR_KEYS:
         state[key] = own.get(key, "")
+    if state.get("enhance"):
+        _keep_masked_filters(state, own)
     state.pop("hdr_common", None)
     raw_common = template.get("hdr_common")
     common: Mapping[str, object] = raw_common if isinstance(raw_common, Mapping) else {}

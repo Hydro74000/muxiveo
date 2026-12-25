@@ -896,10 +896,12 @@ def enhance_support_errors(capabilities: RifeCapabilities | None) -> list[str]:
     if capabilities.contract != MVO_RIFE_CONTRACT:
         return [f"Améliorer l'image : muxiveo-rife {label} (contrat {capabilities.contract}) incompatible avec "
                 f"cette version de Muxiveo ; {_RIFE_UPDATE_HINT}."]
-    if (not all(map(capabilities.supports, ("restore", "restore-sharpen", "sharpen", "relief")))
-            or "total" not in capabilities.restore_levels):
-        return [f"Améliorer l'image : muxiveo-rife {'.'.join(map(str, SHARPEN_MIN_VERSION))} ou plus récent requis "
-                f"(installé : {label}) ; {_RIFE_UPDATE_HINT}."]
+    missing = [f"--{name}" for name in ("restore", "restore-sharpen", "sharpen", "relief") if not capabilities.supports(name)]
+    if "total" not in capabilities.restore_levels:
+        missing.append("--restore total")
+    if missing:
+        return [f"Améliorer l'image : fonctions absentes de l'extension muxiveo-rife {label} ({', '.join(missing)}) ; "
+                f"{_RIFE_UPDATE_HINT}."]
     if "r2" not in capabilities.restore_models:
         return [f"Améliorer l'image : graphes « r2 » absents de l'extension muxiveo-rife {label} ; {_RIFE_UPDATE_HINT}."]
     return []
