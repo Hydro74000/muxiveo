@@ -98,7 +98,9 @@ def _without(spec: dict[str, Any], overridden: dict[str, Any]) -> dict[str, Any]
             kept[key] = value
         elif isinstance(value, dict) and isinstance(overridden[key], dict):
             # Choix exclusifs (``static_hdr`` : analyse ou valeurs) : la surcharge retire aussi l'autre choix.
-            rest = _without(without_excluded(key, value, overridden[key]), overridden[key])
+            # Traitement refusé (``--sharpness off``) : ses autres réglages le réactiveraient (présence = actif).
+            refused = overridden[key].get("enabled") is False
+            rest = {} if refused else _without(without_excluded(key, value, overridden[key]), overridden[key])
             if rest:
                 kept[key] = rest
     return kept

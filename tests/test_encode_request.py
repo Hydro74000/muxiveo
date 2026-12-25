@@ -449,3 +449,17 @@ def test_denoise_option_distinguishes_the_processor_filter(choice):
     block = encode_block_from_args(_args("--denoise", f"{choice}:strong"))
     filters = block["video"]["default"]["filters"]
     assert filters == {"denoise_filter": choice, "nlmeans_enabled": True, "nlmeans_strength": "strong"}
+
+
+@pytest.mark.parametrize("key,own", [
+    ("sharpness", {"level": "strong"}), ("restoration", {"level": "fort"}), ("interpolation", {"factor": 2})])
+def test_refused_treatment_is_not_revived_by_the_track_settings(key, own):
+    """``--sharpness off`` / ``--denoise off`` face à une piste du document qui ne fixe que son niveau."""
+    from core.jobs.batch import merge_encode_block
+
+    job = {"encode": {"video": {"default": {"codec": "libx265"}, "tracks": [{"select": {"source": 0}, key: own}]}}}
+    merged = merge_encode_block(job, {"video": {"default": {key: {"enabled": False}}}})
+    [video] = _resolve(merged["encode"]).video
+    assert video[key]["enabled"] is False
+    [kept] = _resolve(job["encode"]).video
+    assert kept[key]["enabled"] is True
