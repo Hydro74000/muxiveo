@@ -397,6 +397,9 @@ def test_row_follows_the_engine(panel):
     panel._sharpness_cb.setChecked(True)
     _sync(panel, ("restore",))
     assert not panel._current_sharpness_settings().enabled
+    with patch("ui.panels.encode_panel.panel.rife_capabilities", return_value=_caps(contract=2)):
+        panel._sync_interpolation_availability()
+    assert not panel._sharpness_cb.isEnabled() and not panel._current_sharpness_settings().enabled
 
 
 def test_row_is_auto_with_interpolation_until_the_user_chooses(panel):

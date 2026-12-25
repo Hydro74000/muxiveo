@@ -53,6 +53,7 @@ from core.workflows.encode.interpolation import (
     INTERPOLATION_PRESETS,
     INTERPOLATION_TTA_LEVELS,
     rife_capabilities,
+    sharpen_support_errors,
 )
 from core.workflows.encode.catalog import (
     AMF_VIDEO_CODECS,
@@ -2298,7 +2299,7 @@ class EncodePanel(QWidget):
         installed = self._interpolation_tool_available()
         rife = str(getattr(self._config, "tool_muxiveo_rife", "") or "")
         capabilities = rife_capabilities(rife) if installed else None
-        available = capabilities is not None and capabilities.supports("sharpen")
+        available = capabilities is not None and not sharpen_support_errors(capabilities)
         shown = self._chosen_sharpness()
         self._sharpness_available = available
         self._sharpness_fallback = not available and shown.enabled and not shown.automatic
@@ -5556,7 +5557,7 @@ class EncodePanel(QWidget):
             codec_id = self._video_state_target_codec(state)
             engine = any(cls.from_value(state.get(key)).is_active() for key, cls in (
                 ("interpolation", FrameInterpolationSettings), ("restoration", RestoreSettings),
-                ("sharpness", SharpnessSettings)))
+            )) or self._usable_sharpness(state.get("sharpness")).is_active()
             gpu = self._vulkan_nlmeans and (engine or (codec_id not in VAAPI_VIDEO_CODECS and not (
                 codec_id in AMF_VIDEO_CODECS and sys.platform == "win32")))
             native = is_nvencc_codec(codec_id) and not (   # débruitage de NVEncC, sans réduction à 8 bits
