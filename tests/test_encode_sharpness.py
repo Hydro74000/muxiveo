@@ -30,6 +30,7 @@ from core.workflows.encode import (
 )
 from core.workflows.encode.domain.codecs import build_vf, resolve_output_bit_depth
 from core.workflows.encode.interpolation import (
+    SHARPNESS_AUTO_MAX,
     SHARPNESS_LEVELS,
     InterpolationSource,
     RifeCapabilities,
@@ -47,7 +48,8 @@ from ui.panels.encode_panel.panel import EncodePanel
 SHARP = SharpnessSettings(enabled=True)
 R2 = RestoreSettings(enabled=True, level="moyen")
 X2 = FrameInterpolationSettings(enabled=True, factor=2)
-ALL_OPTIONS = ("restore", "restore-sharpen", "sharpen", "output-depth", "work-depth", "frame-statistics", "source-statistics")
+ALL_OPTIONS = ("restore", "restore-sharpen", "sharpen", "sharpen-max", "output-depth", "work-depth", "frame-statistics",
+               "source-statistics")
 
 
 def _video(**kw) -> VideoEncodeSettings:
@@ -86,13 +88,13 @@ def test_unknown_level_falls_back_to_medium_and_preset_roundtrip():
 
 
 def test_automatic_sharpness_follows_the_interpolation():
-    """Aucun choix : Légère avec l'interpolation si le moteur la propose ; un choix, même « désactivée », l'emporte."""
+    """Aucun choix : Auto avec l'interpolation si le moteur la propose ; un choix, même « désactivée », l'emporte."""
     auto = SharpnessSettings.from_value(None)
     assert auto.automatic and not auto.is_active()
-    assert auto.resolved(interpolates=True, supported=True) == SharpnessSettings(True, "light", automatic=True)
+    assert auto.resolved(interpolates=True, supported=True) == SharpnessSettings(True, "auto", automatic=True)
     for case in ({"interpolates": False, "supported": True}, {"interpolates": True, "supported": False}):
         assert not auto.resolved(**case).is_active()
-        assert not SharpnessSettings(True, "light", automatic=True).resolved(**case).is_active()
+        assert not SharpnessSettings(True, "auto", automatic=True).resolved(**case).is_active()
     for chosen in (SharpnessSettings(), SharpnessSettings(True, "strong")):
         assert chosen.resolved(interpolates=True, supported=True) == chosen
     assert EncodePreset(name="ancien").sharpness.automatic  # preset antérieur à la Netteté
@@ -104,7 +106,7 @@ def test_automatic_sharpness_keeps_the_output_depth(codec):
     """Posée d'office, elle ne transforme pas une sortie 8 bits en 10 bits ; choisie, si."""
     kw = {"codec": codec, "source_bit_depth": 8, "interpolation": X2, "encoder_supports_10bit": True}
     plain = resolve_output_bit_depth(VideoEncodeSettings(**kw))
-    auto = _video(sharpness=SharpnessSettings(True, "light", automatic=True), **kw)
+    auto = _video(sharpness=SharpnessSettings(True, "auto", automatic=True), **kw)
     assert plain == resolve_output_bit_depth(auto) == 8 and resolve_output_bit_depth(_video(**kw)) == 10
     args = _engine_args(auto, transfer="bt709")
     assert args[args.index("--output-depth") + 1] == "8" and "--work-depth" in args  # une seule réduction, tramée
@@ -115,7 +117,23 @@ def test_automatic_sharpness_keeps_the_output_depth(codec):
 
 def test_levels_are_increasing_and_accepted_by_the_engine():
     light, medium, strong = (SHARPNESS_LEVELS[name] for name in ("light", "medium", "strong"))
-    assert 0 < light < medium < strong <= 4
+    assert 0 < light < medium < strong < SHARPNESS_AUTO_MAX <= 4
+
+
+@pytest.mark.parametrize("kw,options,adapted", [
+    ({"interpolation": X2}, ALL_OPTIONS, True),
+    ({"interpolation": X2, "restoration": R2}, ALL_OPTIONS, True),
+    ({}, ALL_OPTIONS, False),                                   # aucune image interpolée
+    ({"interpolation": X2}, ("sharpen", "work-depth"), False),  # moteur sans force adaptée : légère constante
+])
+def test_auto_adapts_the_interpolated_frames_only(kw, options, adapted):
+    args = _engine_args(_video(sharpness=SharpnessSettings(True, "auto"), **kw), options)
+    assert args[args.index("--sharpen") + 1] == f"{SHARPNESS_LEVELS['light']:g}"
+    assert ("--sharpen-max" in args) is adapted
+    if adapted:
+        assert args[args.index("--sharpen-max") + 1] == f"{SHARPNESS_AUTO_MAX:g}"
+    for level in SHARPNESS_LEVELS:                              # niveaux choisis : force constante
+        assert "--sharpen-max" not in _engine_args(_video(sharpness=SharpnessSettings(True, level), **kw), options)
 
 
 @pytest.mark.parametrize("level", ["light", "medium", "strong"])
@@ -311,13 +329,15 @@ def test_cli_and_job_block():
         return block["video"]["default"]["sharpness"]
 
     assert spec("strong") == {"enabled": True, "level": "strong"} and spec("off") == {"enabled": False}
+    assert spec("auto") == {"enabled": True, "level": "auto"}
     [video] = _resolve({"video": {"default": {"codec": "libx265", "sharpness": {"level": "light"}}}}).video
     assert video["sharpness"] == {"enabled": True, "level": "light", "automatic": False}
     assert video["output_bit_depth"] == 10
 
 
 @pytest.mark.parametrize("default,expected", [
-    ({"interpolation": {"factor": 2}}, (True, "light", True)),
+    ({"interpolation": {"factor": 2}}, (True, "auto", True)),
+    ({"interpolation": {"factor": 2}, "sharpness": {"level": "auto"}}, (True, "auto", False)),
     ({"interpolation": {"factor": 2}, "sharpness": {"enabled": False}}, (False, "medium", False)),
     ({"interpolation": {"factor": 2}, "sharpness": {"level": "strong"}}, (True, "strong", False)),
     ({}, (False, "medium", True)),
@@ -367,10 +387,10 @@ def test_row_follows_the_engine(panel):
     assert not panel._current_sharpness_settings().enabled
 
 
-def test_row_is_light_with_interpolation_until_the_user_chooses(panel):
+def test_row_is_auto_with_interpolation_until_the_user_chooses(panel):
     _sync(panel)
     panel._interp_cb.setChecked(True)
-    auto = SharpnessSettings(True, "light", automatic=True)
+    auto = SharpnessSettings(True, "auto", automatic=True)
     assert panel._sharpness_cb.isChecked() and panel._current_video_settings().sharpness == auto
     panel._interp_cb.setChecked(False)
     assert not panel._sharpness_cb.isChecked() and panel._sharpness_level_combo.currentData() == "medium"
@@ -378,7 +398,7 @@ def test_row_is_light_with_interpolation_until_the_user_chooses(panel):
     panel._sharpness_cb.click()                       # refus explicite : gardé
     panel._interp_cb.setChecked(False)
     panel._interp_cb.setChecked(True)
-    assert panel._current_sharpness_settings() == SharpnessSettings(False, "light")
+    assert panel._current_sharpness_settings() == SharpnessSettings(False, "auto")
     panel._apply_sharpness_settings(SharpnessSettings(True, "strong"))
     panel._interp_cb.setChecked(False)
     assert panel._current_sharpness_settings() == SharpnessSettings(True, "strong")
@@ -390,7 +410,7 @@ def test_picking_the_level_already_shown_is_a_choice(panel):
     combo = panel._sharpness_level_combo
     combo.activated.emit(combo.currentIndex())
     panel._interp_cb.setChecked(False)
-    assert panel._current_sharpness_settings() == SharpnessSettings(True, "light")
+    assert panel._current_sharpness_settings() == SharpnessSettings(True, "auto")
 
 
 def test_automatic_row_with_an_older_engine(panel):
@@ -399,7 +419,7 @@ def test_automatic_row_with_an_older_engine(panel):
     panel._interp_cb.setChecked(True)
     assert not panel._current_video_settings().sharpens() and panel._encoder_environment().supports_sharpness() is False
     _sync(panel)
-    assert panel._current_sharpness_settings() == SharpnessSettings(True, "light", automatic=True)
+    assert panel._current_sharpness_settings() == SharpnessSettings(True, "auto", automatic=True)
 
 
 def test_preset_without_the_field_is_automatic(panel, tmp_path):
@@ -412,7 +432,7 @@ def test_preset_without_the_field_is_automatic(panel, tmp_path):
         panel._load_profile()
         assert panel._sharpness_cb.isChecked() is (name == "Ancien")
     badges = panel._video_filter_badges_from_state({"codec": "libx265", "interpolation": X2})
-    assert "Netteté légère" in badges
+    assert "Netteté auto" in badges
 
 
 def test_clean_and_sharp_button_sets_both_filters(panel):

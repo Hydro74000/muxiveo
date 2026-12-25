@@ -114,7 +114,7 @@ muxiveo --cli validate [-h] [--sync-mode {physical,container}] [--sync-subtitles
                        [--cq CQ] [--bitrate KBPS] [--target-size MIO] [--encoder-preset PRESET]
                        [--bit-depth {auto,8,10}] [--crop auto|HAUT,BAS,GAUCHE,DROITE] [--resize PRESET|LxH|N%]
                        [--deinterlace] [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                       [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                       [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                        [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                        [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                        [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -180,7 +180,7 @@ muxiveo --cli validate [-h] [--sync-mode {physical,container}] [--sync-subtitles
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -223,7 +223,7 @@ muxiveo --cli preview [-h] [--sync-mode {physical,container}] [--sync-subtitles 
                       [--cq CQ] [--bitrate KBPS] [--target-size MIO] [--encoder-preset PRESET]
                       [--bit-depth {auto,8,10}] [--crop auto|HAUT,BAS,GAUCHE,DROITE] [--resize PRESET|LxH|N%]
                       [--deinterlace] [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                      [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                      [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                       [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                       [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                       [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -289,7 +289,7 @@ muxiveo --cli preview [-h] [--sync-mode {physical,container}] [--sync-subtitles 
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -332,7 +332,7 @@ muxiveo --cli remux [-h] [--sync-mode {physical,container}] [--sync-subtitles {m
                     [--cq CQ] [--bitrate KBPS] [--target-size MIO] [--encoder-preset PRESET]
                     [--bit-depth {auto,8,10}] [--crop auto|HAUT,BAS,GAUCHE,DROITE] [--resize PRESET|LxH|N%]
                     [--deinterlace] [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                    [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                    [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                     [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                     [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                     [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -398,7 +398,7 @@ muxiveo --cli remux [-h] [--sync-mode {physical,container}] [--sync-subtitles {m
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -441,7 +441,7 @@ muxiveo --cli run [-h] [--sync-mode {physical,container}] [--sync-subtitles {mir
                   [--cq CQ] [--bitrate KBPS] [--target-size MIO] [--encoder-preset PRESET]
                   [--bit-depth {auto,8,10}] [--crop auto|HAUT,BAS,GAUCHE,DROITE] [--resize PRESET|LxH|N%]
                   [--deinterlace] [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                  [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                  [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                   [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                   [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                   [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -506,7 +506,7 @@ muxiveo --cli run [-h] [--sync-mode {physical,container}] [--sync-subtitles {mir
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -551,7 +551,7 @@ muxiveo --cli batch [-h] [--sync-mode {physical,container}] [--sync-subtitles {m
                     [--target-size MIO] [--encoder-preset PRESET] [--bit-depth {auto,8,10}]
                     [--crop auto|HAUT,BAS,GAUCHE,DROITE] [--resize PRESET|LxH|N%] [--deinterlace]
                     [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                    [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                    [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                     [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                     [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                     [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -624,7 +624,7 @@ muxiveo --cli batch [-h] [--sync-mode {physical,container}] [--sync-subtitles {m
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -735,7 +735,7 @@ muxiveo --cli encode [-h] [--sync-mode {physical,container}] [--sync-subtitles {
                      [--cq CQ] [--bitrate KBPS] [--target-size MIO] [--encoder-preset PRESET]
                      [--bit-depth {auto,8,10}] [--crop auto|HAUT,BAS,GAUCHE,DROITE] [--resize PRESET|LxH|N%]
                      [--deinterlace] [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                     [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                     [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                      [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                      [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                      [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -802,7 +802,7 @@ muxiveo --cli encode [-h] [--sync-mode {physical,container}] [--sync-subtitles {
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -889,7 +889,7 @@ muxiveo --cli encode-preset save [-h] [--description DESCRIPTION] [--encode-pres
                                  [--bit-depth {auto,8,10}] [--crop auto|HAUT,BAS,GAUCHE,DROITE]
                                  [--resize PRESET|LxH|N%] [--deinterlace]
                                  [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                                 [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                                 [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                                  [--interpolation-preset {fast,balanced,quality,ultra,light}]
                                  [--tonemap [ALGO]] [--dv {copy,off}] [--hdr10plus {copy,generate,off}]
                                  [--bake-fel] [--audio-codec SOURCE:FLUX=CODEC[:KBPS]]
@@ -915,7 +915,7 @@ muxiveo --cli encode-preset save [-h] [--description DESCRIPTION] [--encode-pres
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -1437,7 +1437,7 @@ muxiveo --cli hybrid [-h] [--sync-mode {physical,container}] [--sync-subtitles {
                      [--encoder-preset PRESET] [--bit-depth {auto,8,10}] [--crop auto|HAUT,BAS,GAUCHE,DROITE]
                      [--resize PRESET|LxH|N%] [--deinterlace]
                      [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                     [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                     [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                      [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                      [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                      [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -1516,7 +1516,7 @@ muxiveo --cli hybrid [-h] [--sync-mode {physical,container}] [--sync-subtitles {
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -1638,7 +1638,7 @@ muxiveo --cli profile preview [-h] [--sync-mode {physical,container}] [--sync-su
                               [--encoder-preset PRESET] [--bit-depth {auto,8,10}]
                               [--crop auto|HAUT,BAS,GAUCHE,DROITE] [--resize PRESET|LxH|N%] [--deinterlace]
                               [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                              [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                              [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                               [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                               [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                               [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -1700,7 +1700,7 @@ muxiveo --cli profile preview [-h] [--sync-mode {physical,container}] [--sync-su
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -1743,7 +1743,7 @@ muxiveo --cli profile apply [-h] [--sync-mode {physical,container}] [--sync-subt
                             [--target-size MIO] [--encoder-preset PRESET] [--bit-depth {auto,8,10}]
                             [--crop auto|HAUT,BAS,GAUCHE,DROITE] [--resize PRESET|LxH|N%] [--deinterlace]
                             [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                            [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                            [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                             [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                             [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                             [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -1806,7 +1806,7 @@ muxiveo --cli profile apply [-h] [--sync-mode {physical,container}] [--sync-subt
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |
@@ -1851,7 +1851,7 @@ muxiveo --cli profile batch [-h] [--sync-mode {physical,container}] [--sync-subt
                             [--target-size MIO] [--encoder-preset PRESET] [--bit-depth {auto,8,10}]
                             [--crop auto|HAUT,BAS,GAUCHE,DROITE] [--resize PRESET|LxH|N%] [--deinterlace]
                             [--denoise mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off]
-                            [--sharpness {off,light,medium,strong}] [--interpolate xN|CADENCE]
+                            [--sharpness {off,auto,light,medium,strong}] [--interpolate xN|CADENCE]
                             [--interpolation-preset {fast,balanced,quality,ultra,light}] [--tonemap [ALGO]]
                             [--dv {copy,off}] [--hdr10plus {copy,generate,off}] [--bake-fel]
                             [--audio-codec SOURCE:FLUX=CODEC[:KBPS]] [--video-track SOURCE:FLUX]
@@ -1920,7 +1920,7 @@ muxiveo --cli profile batch [-h] [--sync-mode {physical,container}] [--sync-subt
 | `--resize` | Redimensionnement (1080p, 1920x1080, 50%%). |
 | `--deinterlace` | Désentrelacement YADIF. |
 | `--denoise` | Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre processeur 8 bits sur une source de plus de 8 bits ; off le désactive. |
-| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (défaut : light avec l'interpolation, sinon off). — `off`, `light`, `medium`, `strong` |
+| `--sharpness` | Netteté : accentue les contours de toutes les images, après débruitage et interpolation (auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec l'interpolation, sinon off). — `off`, `auto`, `light`, `medium`, `strong` |
 | `--interpolate` | Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001). |
 | `--interpolation-preset` | Préréglage d'interpolation : fast, balanced, quality, ultra ou light. — `fast`, `balanced`, `quality`, `ultra`, `light` |
 | `--tonemap` | Tone mapping vers SDR. |

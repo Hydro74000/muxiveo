@@ -30,9 +30,10 @@ def add_encode_options(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--denoise", metavar="mvo-r2[:NIVEAU]|nlmeans[:FORCE]|nlmeans-cpu[:FORCE]|off",
                        help="Débruitage : MVO-R2 (auto, leger, moyen, fort) ou NLMeans ; nlmeans-cpu accepte le filtre "
                             "processeur 8 bits sur une source de plus de 8 bits ; off le désactive.")
-    group.add_argument("--sharpness", choices=("off", "light", "medium", "strong"),
+    group.add_argument("--sharpness", choices=("off", "auto", "light", "medium", "strong"),
                        help="Netteté : accentue les contours de toutes les images, après débruitage et interpolation "
-                            "(défaut : light avec l'interpolation, sinon off).")
+                            "(auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec "
+                            "l'interpolation, sinon off).")
     group.add_argument("--interpolate", metavar="xN|CADENCE",
                        help="Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001).")
     group.add_argument("--interpolation-preset", choices=("fast", "balanced", "quality", "ultra", "light"))

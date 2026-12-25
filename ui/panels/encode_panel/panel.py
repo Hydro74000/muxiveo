@@ -204,6 +204,7 @@ _RESTORE_LEVEL_ITEMS: tuple[tuple[str, str, str], ...] = (
 )
 # Netteté : niveaux (libellé, valeur, badge).
 _SHARPNESS_LEVEL_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("Force : Auto", "auto", "Netteté auto"),
     ("Force : Légère", "light", "Netteté légère"),
     ("Force : Moyenne", "medium", "Netteté moyenne"),
     ("Force : Forte", "strong", "Netteté forte"),
@@ -211,8 +212,9 @@ _SHARPNESS_LEVEL_ITEMS: tuple[tuple[str, str, str], ...] = (
 _SHARPNESS_TIP = (
     "Accentue les contours et les textures de toutes les images, après le débruitage et l'interpolation ; épargne les "
     "aplats et le grain isolé, sans halo ni dépassement des hautes lumières. Le grain encore présent peut ressortir : "
-    "à associer au débruitage. Sans choix de votre part : Légère avec l'interpolation, désactivée sinon. Choisie : sortie "
-    "en 10 bits en profondeur Auto."
+    "à associer au débruitage. Force Auto : légère sur les images du film, ajustée zone par zone sur les images "
+    "interpolées pour retrouver leur détail. Sans choix de votre part : Auto avec l'interpolation, désactivée sinon. "
+    "Choisie : sortie en 10 bits en profondeur Auto."
 )
 _CLEAN_SHARP_TIP = (
     "Image sans grain aux contours nets : règle le débruitage MVO-R2 (Moyen, mode Auto, netteté compensée) et la "
@@ -2196,7 +2198,7 @@ class EncodePanel(QWidget):
             self._rife_hint,
         ))
         self._sharpness_available = False
-        self._sharpness_automatic = True    # aucun choix : Légère avec l'interpolation (SharpnessSettings.resolved)
+        self._sharpness_automatic = True    # aucun choix : Auto avec l'interpolation (SharpnessSettings.resolved)
         self._sharpness_syncing = False     # case et force posées par le code : pas un choix
         self._sharpness_cb = QCheckBox("Netteté")
         self._sharpness_cb.setStyleSheet(_checkbox_style())

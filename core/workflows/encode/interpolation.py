@@ -550,6 +550,18 @@ def restore_args_for(video: VideoEncodeSettings, source: InterpolationSource, *,
 
 # Netteté (--sharpen) : force par niveau, calibrée sur banc (internal-docs/benchmarks/2026-12-22-nettete.md)
 SHARPNESS_LEVELS: dict[str, float] = {"light": 0.25, "medium": 0.5, "strong": 1.0}
+# Auto : force légère, montée par zone jusqu'à ce plafond sur les images interpolées, plus molles que le film (--sharpen-max ;
+# banc du 2026-12-25 : au-delà, rien de visible)
+SHARPNESS_AUTO_MAX = 2.0
+
+
+def sharpen_args(video: VideoEncodeSettings, rife_bin: str = "", cancel_event: threading.Event | None = None) -> list[str]:
+    """Options de la Netteté ; Auto : force constante légère sans interpolation ou avec un moteur sans force adaptée."""
+    level = video.sharpness.level
+    args = ["--sharpen", f"{SHARPNESS_LEVELS['light' if level == 'auto' else level]:g}"]
+    if level == "auto" and video.interpolates() and rife_bin and rife_supports(rife_bin, "sharpen-max", cancel_event):
+        args.extend(["--sharpen-max", f"{SHARPNESS_AUTO_MAX:g}"])
+    return args
 
 
 def engine_filter_args(video: VideoEncodeSettings, source: InterpolationSource, *, model_dir: str = "",
@@ -565,7 +577,7 @@ def engine_filter_args(video: VideoEncodeSettings, source: InterpolationSource, 
     if not args:
         args = ["--transfer", restore_transfer(source) or "sdr"]
     if video.sharpens():
-        args.extend(["--sharpen", f"{SHARPNESS_LEVELS[video.sharpness.level]:g}"])
+        args.extend(sharpen_args(video, rife_bin, cancel_event))
     if (resolve_output_bit_depth(video) == 8 and "--restore-dither" not in args and rife_bin
             and rife_supports(rife_bin, "output-depth", cancel_event)):
         args.extend(["--output-depth", "8"])  # moteur antérieur : réduction en fin de chaîne par l'encodeur
@@ -1498,6 +1510,7 @@ __all__ = [
     "restore_support_errors",
     "restore_args_for",
     "engine_filter_args",
+    "SHARPNESS_AUTO_MAX",
     "SHARPNESS_LEVELS",
     "SHARPEN_MIN_VERSION",
     "sharpen_support_errors",

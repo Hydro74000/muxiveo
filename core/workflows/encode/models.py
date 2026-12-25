@@ -363,27 +363,27 @@ class RestoreSettings:
         return _dataclass_from_value(cls, value)
 
 
-SHARPNESS_CHOICES = ("light", "medium", "strong")
+SHARPNESS_CHOICES = ("auto", "light", "medium", "strong")
 
 
 @dataclass
 class SharpnessSettings:
     """Netteté (muxiveo-rife ``--sharpen``) : accentue la luma de toutes les images produites, en dernier."""
     enabled: bool = False
-    level: str = "medium"       # light | medium | strong (interpolation.SHARPNESS_LEVELS)
-    automatic: bool = False     # aucun choix de l'utilisateur : Légère avec l'interpolation (``resolved``)
+    level: str = "medium"       # auto | light | medium | strong (interpolation.sharpen_args)
+    automatic: bool = False     # aucun choix de l'utilisateur : Auto avec l'interpolation (``resolved``)
 
     def __post_init__(self) -> None:
         if self.level not in SHARPNESS_CHOICES:
             self.level = "medium"
 
     def resolved(self, *, interpolates: bool, supported: bool) -> "SharpnessSettings":
-        """Réglage effectif : le choix de l'utilisateur, sinon Légère si la piste est interpolée et que le moteur
+        """Réglage effectif : le choix de l'utilisateur, sinon Auto si la piste est interpolée et que le moteur
         installé la propose (jamais un refus pour un réglage que personne n'a demandé)."""
         if not self.automatic:
             return self
         active = interpolates and supported
-        return SharpnessSettings(enabled=active, level="light" if active else "medium", automatic=True)
+        return SharpnessSettings(enabled=active, level="auto" if active else "medium", automatic=True)
 
     def is_active(self) -> bool:
         return bool(self.enabled)

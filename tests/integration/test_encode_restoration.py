@@ -28,6 +28,7 @@ from core.workflows.encode import (
 )
 from core.workflows.encode.interpolation import (
     RESTORE_SHARPEN_STRENGTH,
+    SHARPNESS_AUTO_MAX,
     SHARPNESS_LEVELS,
     RifeCapabilities,
     rife_capabilities,
@@ -241,15 +242,16 @@ _NVENCC = pytest.mark.skipif("nvencc" not in _HARDWARE or not shutil.which("nven
 
 @pytest.mark.parametrize("codec", ["libx265", pytest.param("hevc_nvenc", marks=_NVENC),
                                    pytest.param("nvencc_hevc", marks=_NVENCC)])
-@pytest.mark.parametrize("chain", ["sharp", "clean-sharp-x2", "sharp-8"])
+@pytest.mark.parametrize("chain", ["sharp", "clean-sharp-x2", "auto-x2", "sharp-8"])
 def test_sharpness(tmp_path: Path, codec: str, chain: str) -> None:
     """Netteté seule, avec MVO-R2 et interpolation, et en sortie 8 bits : nombre d'images, profondeur, MaxCLL/MaxFALL
     de l'image accentuée ; une seule réduction à 8 bits, demandée au moteur à l'écriture."""
-    if not {"sharpen", "output-depth"} <= (rife_capabilities(str(RIFE_BIN)) or _NO_CAPS).options:
+    if not {"sharpen", "sharpen-max", "output-depth"} <= (rife_capabilities(str(RIFE_BIN)) or _NO_CAPS).options:
         pytest.skip("muxiveo-rife sans --sharpen")
     src = tmp_path / "hdr.mkv"
     _hdr10_source(src)
-    double, eight = chain == "clean-sharp-x2", chain == "sharp-8"
+    double, eight, auto = chain.endswith("-x2"), chain == "sharp-8", chain == "auto-x2"
+    denoised = double and not auto
     out = tmp_path / f"{chain}-{codec}.mkv"
     cfg = EncodeConfig(
         source=src, output=out,
@@ -258,8 +260,8 @@ def test_sharpness(tmp_path: Path, codec: str, chain: str) -> None:
             preset={"libx265": "ultrafast", "hevc_nvenc": "p4", "nvencc_hevc": "P4"}[codec],
             source_color_transfer="smpte2084", source_bit_depth=10, bit_depth="8" if eight else "auto",
             tonemap_to_sdr=eight, inject_hdr_meta=not eight, master_display="" if eight else _MASTER_DISPLAY,
-            static_hdr_light_level_source="source", sharpness=SharpnessSettings(True, "strong"),
-            restoration=RestoreSettings(enabled=double, level="moyen"),
+            static_hdr_light_level_source="source", sharpness=SharpnessSettings(True, "auto" if auto else "strong"),
+            restoration=RestoreSettings(enabled=denoised, level="moyen"),
             interpolation=FrameInterpolationSettings(enabled=double, factor=2, quality="fast"),
         ),
         audio_tracks=[AudioTrackSettings(stream_index=1, codec="copy")],
@@ -274,7 +276,9 @@ def test_sharpness(tmp_path: Path, codec: str, chain: str) -> None:
     assert state["failed"] is None, f"Encode failed: {state['failed']}"
     # NVEncC ne journalise pas sa commande : options lues dans l'aperçu, effet contrôlé par les valeurs mesurées
     text = "\n".join([*logs, *(str(line) for line in state["progress"]), wf.preview_command(cfg)])
-    assert f"--sharpen {SHARPNESS_LEVELS['strong']:g}" in text and ("--output-depth 8" in text) is eight
+    text = " ".join(text.replace("\\\n", " ").split())      # aperçu : une option par ligne
+    options = f"{SHARPNESS_LEVELS['light']:g} --sharpen-max {SHARPNESS_AUTO_MAX:g}" if auto else f"{SHARPNESS_LEVELS['strong']:g}"
+    assert f"--sharpen {options}" in text and ("--output-depth 8" in text) is eight
     if "work-depth" in (rife_capabilities(str(RIFE_BIN)) or _NO_CAPS).options:
         assert ("--work-depth 16" in text) is double
     [video] = streams_of_type(ffprobe_json(out), "video")
@@ -282,7 +286,7 @@ def test_sharpness(tmp_path: Path, codec: str, chain: str) -> None:
     assert _frames(out) == (2 if double else 1) * _frames(src)
     if eight:
         return
-    image = "l'image débruitée et accentuée" if double else "l'image accentuée"
+    image = "l'image débruitée et accentuée" if denoised else "l'image accentuée"
     assert f"MaxCLL/MaxFALL exacts de {image}" in text
     colour, sei = _light_levels(out)
     assert colour == sei
