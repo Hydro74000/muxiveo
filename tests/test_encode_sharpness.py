@@ -347,6 +347,18 @@ def test_job_without_a_choice_gets_the_automatic_level(default, expected):
     assert tuple(video["sharpness"].values()) == expected
 
 
+@pytest.mark.parametrize("stored", [SharpnessSettings(automatic=True), SharpnessSettings(True, "light", automatic=True),
+                                    SharpnessSettings(True, "auto", automatic=True)])
+def test_enabling_over_an_automatic_level_does_not_adopt_it(stored):
+    from core.jobs.encode import apply_video_spec
+    from core.service.schemas.encode import SharpnessSpec, VideoEncodeSpec
+    from core.workflows.encode.planning.track_settings import EncoderEnvironment
+
+    state: dict[str, object] = {"codec": "libx265", "sharpness": stored}
+    apply_video_spec(state, VideoEncodeSpec(sharpness=SharpnessSpec(enabled=True)), EncoderEnvironment())
+    assert state["sharpness"] == SharpnessSettings(True, "medium")
+
+
 def test_encode_preset_save_keeps_the_field():
     from cli.encode_commands import _preset_from_args
 
@@ -411,6 +423,23 @@ def test_picking_the_level_already_shown_is_a_choice(panel):
     combo.activated.emit(combo.currentIndex())
     panel._interp_cb.setChecked(False)
     assert panel._current_sharpness_settings() == SharpnessSettings(True, "auto")
+
+
+def test_a_chosen_sharpness_survives_an_engine_without_it(panel):
+    """Choix chargé ou coché, moteur sans Netteté : désactivée sans refus au lancement, rétablie avec le moteur."""
+    _sync(panel, ("restore",))
+    panel._apply_sharpness_settings(SharpnessSettings(True, "auto"))
+    assert not panel._current_sharpness_settings().enabled
+    _sync(panel)
+    assert panel._current_sharpness_settings() == SharpnessSettings(True, "auto")
+    _sync(panel, ("restore",))
+    _sync(panel, ("restore",))
+    _sync(panel)
+    assert panel._current_sharpness_settings() == SharpnessSettings(True, "auto")
+    _sync(panel, ("restore",))
+    panel._apply_sharpness_settings(SharpnessSettings(False, "auto"))   # autre piste ou preset : son propre choix
+    _sync(panel)
+    assert not panel._current_sharpness_settings().enabled
 
 
 def test_automatic_row_with_an_older_engine(panel):

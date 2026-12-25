@@ -2200,6 +2200,7 @@ class EncodePanel(QWidget):
         self._sharpness_available = False
         self._sharpness_automatic = True    # aucun choix : Auto avec l'interpolation (SharpnessSettings.resolved)
         self._sharpness_syncing = False     # case et force posées par le code : pas un choix
+        self._sharpness_fallback = False    # choix coché, retiré faute de moteur : rétabli avec lui
         self._sharpness_cb = QCheckBox("Netteté")
         self._sharpness_cb.setStyleSheet(_checkbox_style())
         self._sharpness_cb.toggled.connect(lambda _: self._on_sharpness_changed())
@@ -2298,10 +2299,15 @@ class EncodePanel(QWidget):
         rife = str(getattr(self._config, "tool_muxiveo_rife", "") or "")
         capabilities = rife_capabilities(rife) if installed else None
         available = capabilities is not None and capabilities.supports("sharpen")
+        shown = self._current_sharpness_settings()
+        if not available:
+            self._sharpness_fallback |= shown.enabled and not shown.automatic
+        elif self._sharpness_fallback:
+            self._sharpness_fallback, shown.enabled = False, True
         self._sharpness_available = available
         reason = ("Moteur vidéo MVO non installé : page Extensions." if not installed
                   else "Netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).")
-        self._show_sharpness(self._current_sharpness_settings())
+        self._show_sharpness(shown)
         self._sharpness_cb.setEnabled(available)
         self._sharpness_cb.setToolTip(translate_text(_SHARPNESS_TIP if available else reason))
         self._sharpness_level_combo.setEnabled(available)
@@ -2342,6 +2348,7 @@ class EncodePanel(QWidget):
         if not hasattr(self, "_sharpness_cb"):
             return
         self._sharpness_automatic = sharpness.automatic
+        self._sharpness_fallback = sharpness.enabled and not sharpness.automatic and not self._sharpness_available
         self._show_sharpness(sharpness)
 
     def _apply_clean_sharp(self) -> None:

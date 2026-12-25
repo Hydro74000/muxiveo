@@ -246,8 +246,9 @@ _NVENCC = pytest.mark.skipif("nvencc" not in _HARDWARE or not shutil.which("nven
 def test_sharpness(tmp_path: Path, codec: str, chain: str) -> None:
     """Netteté seule, avec MVO-R2 et interpolation, et en sortie 8 bits : nombre d'images, profondeur, MaxCLL/MaxFALL
     de l'image accentuée ; une seule réduction à 8 bits, demandée au moteur à l'écriture."""
-    if not {"sharpen", "sharpen-max", "output-depth"} <= (rife_capabilities(str(RIFE_BIN)) or _NO_CAPS).options:
-        pytest.skip("muxiveo-rife sans --sharpen")
+    needed = {"sharpen", "output-depth"} | ({"sharpen-max"} if chain == "auto-x2" else set())
+    if not needed <= (rife_capabilities(str(RIFE_BIN)) or _NO_CAPS).options:
+        pytest.skip("muxiveo-rife sans --sharpen ou --sharpen-max")
     src = tmp_path / "hdr.mkv"
     _hdr10_source(src)
     double, eight, auto = chain.endswith("-x2"), chain == "sharp-8", chain == "auto-x2"

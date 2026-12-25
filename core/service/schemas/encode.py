@@ -95,8 +95,7 @@ class RestorationSpec(Model):
 
 @dataclass(frozen=True)
 class SharpnessSpec(Model):
-    """Netteté : accentue la luma de toutes les images produites, après débruitage et interpolation ; ``auto`` : force
-    légère, renforcée par zone sur les images interpolées."""
+    """Netteté de toutes les images produites, en dernier ; ``auto`` : légère, renforcée par zone sur les interpolées."""
 
     enabled: bool | None = None
     level: Literal["auto", "light", "medium", "strong"] | None = None

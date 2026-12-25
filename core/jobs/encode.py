@@ -210,8 +210,10 @@ def apply_video_spec(state: dict[str, object], spec: VideoEncodeSpec,
         state["restoration"] = _merge(state.get("restoration"), spec.restoration, RestoreSettings,
                                       enable_on_presence=True)
     if spec.sharpness is not None:
-        state["sharpness"] = dataclasses.replace(
-            _merge(state.get("sharpness"), spec.sharpness, SharpnessSettings, enable_on_presence=True), automatic=False)
+        # Force posée d'office dans un preset : pas un choix à compléter.
+        chosen = SharpnessSettings.from_value(state.get("sharpness"))
+        state["sharpness"] = _merge(SharpnessSettings() if chosen.automatic else chosen, spec.sharpness, SharpnessSettings,
+                                    enable_on_presence=True)
     if spec.static_hdr is not None and spec.static_hdr.estimate is not None:
         # Analyse HDR10 P5→P8.1 (règle du panneau : sur champs vides) : valeurs de la source, aucune saisie, HDR10
         # injecté. Une couche la demande ou la retire en entier (les fusions de documents l'isolent, ``json_io``).
