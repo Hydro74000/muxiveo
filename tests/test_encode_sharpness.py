@@ -437,6 +437,10 @@ def test_a_chosen_sharpness_survives_an_engine_without_it(panel):
     _sync(panel)
     assert panel._current_sharpness_settings() == SharpnessSettings(True, "auto")
     _sync(panel, ("restore",))
+    state = panel._current_video_state()                                # piste quittée puis reprise, preset enregistré
+    assert state["sharpness"] == SharpnessSettings(True, "auto") == panel._chosen_sharpness()
+    assert not panel._usable_sharpness(state["sharpness"]).enabled      # autre piste au lancement : aucun refus
+    assert not any("Netteté" in badge for badge in panel._video_filter_badges_from_state(state))
     panel._apply_sharpness_settings(SharpnessSettings(False, "auto"))   # autre piste ou preset : son propre choix
     _sync(panel)
     assert not panel._current_sharpness_settings().enabled

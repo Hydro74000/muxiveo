@@ -2299,12 +2299,9 @@ class EncodePanel(QWidget):
         rife = str(getattr(self._config, "tool_muxiveo_rife", "") or "")
         capabilities = rife_capabilities(rife) if installed else None
         available = capabilities is not None and capabilities.supports("sharpen")
-        shown = self._current_sharpness_settings()
-        if not available:
-            self._sharpness_fallback |= shown.enabled and not shown.automatic
-        elif self._sharpness_fallback:
-            self._sharpness_fallback, shown.enabled = False, True
+        shown = self._chosen_sharpness()
         self._sharpness_available = available
+        self._sharpness_fallback = not available and shown.enabled and not shown.automatic
         reason = ("Moteur vidéo MVO non installé : page Extensions." if not installed
                   else "Netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).")
         self._show_sharpness(shown)
@@ -2318,14 +2315,23 @@ class EncodePanel(QWidget):
         self._clean_sharp_btn.setEnabled(ready)
         self._clean_sharp_btn.setToolTip(translate_text(_CLEAN_SHARP_TIP if ready else reason))
 
-    def _current_sharpness_settings(self) -> SharpnessSettings:
+    def _chosen_sharpness(self) -> SharpnessSettings:
+        """Réglage gardé par la piste et les presets, même si le moteur installé n'a pas la Netteté."""
         if not hasattr(self, "_sharpness_cb"):
             return SharpnessSettings()
         return SharpnessSettings(
-            enabled=self._sharpness_cb.isChecked() and self._sharpness_available,
+            enabled=self._sharpness_cb.isChecked() or self._sharpness_fallback,
             level=str(self._sharpness_level_combo.currentData() or "medium"),
             automatic=self._sharpness_automatic,
         )
+
+    def _usable_sharpness(self, value: object) -> SharpnessSettings:
+        """Réglage appliqué par le moteur installé : désactivé, sans refus, s'il n'a pas la Netteté."""
+        sharpness = SharpnessSettings.from_value(value)
+        return sharpness if self._sharpness_available else dataclasses.replace(sharpness, enabled=False)
+
+    def _current_sharpness_settings(self) -> SharpnessSettings:
+        return self._usable_sharpness(self._chosen_sharpness())
 
     def _on_sharpness_changed(self) -> None:
         if self._sharpness_syncing:
@@ -4473,7 +4479,7 @@ class EncodePanel(QWidget):
             filters=vs.filters,
             interpolation=vs.interpolation,
             restoration=vs.restoration,
-            sharpness=vs.sharpness,
+            sharpness=self._chosen_sharpness(),
             bake_dovi_fel=vs.bake_dovi_fel,
             fel_device=vs.fel_device,
             fel_precision=vs.fel_precision,
@@ -5389,7 +5395,7 @@ class EncodePanel(QWidget):
             "filters": self._current_filter_settings(),
             "interpolation": self._current_interpolation_settings(),
             "restoration": self._current_restore_settings(),
-            "sharpness": self._current_sharpness_settings(),
+            "sharpness": self._chosen_sharpness(),
             "inject_hdr_meta": self._inject_hdr_cb.isChecked(),
             "hdr_disabled_by_codec": self._hdr_disabled_by_codec,
             "dynamic_hdr_disabled_by_codec": self._dynamic_hdr_disabled_by_codec,
@@ -5589,7 +5595,7 @@ class EncodePanel(QWidget):
             if self._trt_plugin_dir and getattr(self._trt_state, "ready", False):
                 badge += " TRT"
             badges.append(badge)
-        sharpness = SharpnessSettings.from_value(state.get("sharpness")).resolved(
+        sharpness = self._usable_sharpness(state.get("sharpness")).resolved(
             interpolates=interpolation.is_active(), supported=self._sharpness_available)
         if sharpness.is_active():
             badges.append(translate_text(
@@ -6221,7 +6227,7 @@ class EncodePanel(QWidget):
         state: dict[str, object],
     ) -> VideoEncodeSettings:
         return self._without_engine_in_copy(video_settings_from_state(
-            state,
+            {**state, "sharpness": self._usable_sharpness(state.get("sharpness"))},
             self._source_context(file_info, track),
             stream_index=int(track.mkv_tid),
             source_path=file_info.path,
