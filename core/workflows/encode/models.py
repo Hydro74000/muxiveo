@@ -11,7 +11,7 @@ Public:
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
 from pathlib import Path
@@ -328,7 +328,7 @@ class FrameInterpolationSettings:
         return _dataclass_from_value(cls, value)
 
 
-RESTORE_LEVELS = ("auto", "leger", "moyen", "fort")
+RESTORE_LEVELS = ("auto", "leger", "moyen", "fort", "total")  # total : « Améliorer l'image » seulement
 RESTORE_ANIMATION = ("auto", "on", "off")
 RESTORE_MODES = ("auto", "normal", "fast")
 
@@ -363,7 +363,7 @@ class RestoreSettings:
         return _dataclass_from_value(cls, value)
 
 
-SHARPNESS_CHOICES = ("auto", "light", "medium", "strong")
+SHARPNESS_CHOICES = ("auto", "light", "medium", "strong", "enhance")  # enhance : « Améliorer l'image » seulement
 
 
 @dataclass
@@ -392,6 +392,17 @@ class SharpnessSettings:
     def from_value(cls, value: object) -> "SharpnessSettings":
         """``None`` (réglage absent d'un preset, d'un projet) : automatique."""
         return cls(automatic=True) if value is None else _dataclass_from_value(cls, value)
+
+
+def with_enhancement(video: "VideoEncodeSettings") -> "VideoEncodeSettings":
+    """« Améliorer l'image » appliquée : MVO-R2 total (grain retiré, trame des tissus gardée) et Netteté avec relief, à la
+    place du débruitage et de la Netteté de la piste ; sans effet en Copy."""
+    if not video.enhance or video.codec == "copy":
+        return replace(video, enhance=False) if video.enhance else video
+    return replace(video,
+                   restoration=RestoreSettings(enabled=True, level="total", mode="auto", animation="off", sharpen=True),
+                   sharpness=SharpnessSettings(enabled=True, level="enhance"),
+                   filters=replace(video.filters, nlmeans_enabled=False))
 
 
 def fel_hdr10plus_choice(value: object) -> str:
@@ -442,6 +453,7 @@ class VideoEncodeSettings:
     interpolation:    FrameInterpolationSettings = field(default_factory=FrameInterpolationSettings)
     restoration:      RestoreSettings = field(default_factory=RestoreSettings)
     sharpness:        SharpnessSettings = field(default_factory=SharpnessSettings)
+    enhance:          bool         = False  # « Améliorer l'image » : remplace les deux précédents (with_enhancement)
     # HDR statique
     inject_hdr_meta:  bool         = False
     master_display:   str          = ""   # ex. "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(40000000,50)"
@@ -813,6 +825,7 @@ class EncodePreset:
     interpolation:              FrameInterpolationSettings = field(default_factory=FrameInterpolationSettings)
     restoration:                RestoreSettings = field(default_factory=RestoreSettings)
     sharpness:                  SharpnessSettings = field(default_factory=lambda: SharpnessSettings(automatic=True))
+    enhance:                    bool = False
     inject_hdr_meta:            bool = False
     fel_device: str = "auto"
     fel_precision: str = "exact"  # Profils antérieurs : Lent (recommandé).
@@ -860,6 +873,7 @@ class EncodePreset:
             interpolation=self.interpolation,
             restoration=self.restoration,
             sharpness=self.sharpness,
+            enhance=self.enhance is True,
             inject_hdr_meta=self.inject_hdr_meta,
             bake_dovi_fel=self.bake_dovi_fel,
             fel_device=self.fel_device,

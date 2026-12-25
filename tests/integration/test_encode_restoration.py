@@ -25,12 +25,14 @@ from core.workflows.encode import (
     RestoreSettings,
     SharpnessSettings,
     VideoEncodeSettings,
+    with_enhancement,
 )
 from core.workflows.encode.interpolation import (
     RESTORE_SHARPEN_STRENGTH,
     SHARPNESS_AUTO_MAX,
     SHARPNESS_LEVELS,
     RifeCapabilities,
+    enhance_support_errors,
     rife_capabilities,
 )
 from tests.integration._synth import ffprobe_json, streams_of_type, wait_task
@@ -386,3 +388,21 @@ def test_restoration_keeps_dolby_vision_and_hdr10plus(tmp_path: Path, dynamic_hd
     meta = tmp_path / "out.json"
     _media(["hdr10plus_tool", "extract", "-i", str(out), "-o", str(meta)])
     assert len(json.loads(meta.read_text())["SceneInfo"]) == 48
+
+
+@pytest.mark.skipif(RIFE_BIN is None or bool(enhance_support_errors(rife_capabilities(RIFE_BIN))),
+                    reason="moteur sans « Améliorer l'image »")
+@pytest.mark.parametrize("factor", [1, 2])
+def test_enhance(tmp_path, factor):
+    """Option appliquée en un passage : grain retiré, 10 bits en sortie, cadence attendue."""
+    src = tmp_path / "src.mkv"
+    _grainy_source(src)
+    video = with_enhancement(VideoEncodeSettings(
+        codec="libx265", enhance=True, sharpness=SharpnessSettings(automatic=True),
+        interpolation=FrameInterpolationSettings(enabled=factor > 1, factor=2, quality="fast")))
+    out, _state = _encode(tmp_path, src, "enhance.mkv", enhance=True, restoration=video.restoration,
+                          sharpness=video.sharpness, interpolation=video.interpolation)
+    [stream] = streams_of_type(ffprobe_json(out), "video")
+    assert _frames(out) == factor * _frames(src) and stream["pix_fmt"] == "yuv420p10le"
+    source, result = _luma(src), _luma(out)[::factor]
+    assert np.std(np.diff(result, axis=0)) < 0.35 * np.std(np.diff(source, axis=0))

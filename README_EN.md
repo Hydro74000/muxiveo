@@ -161,7 +161,8 @@ When recompression, codec conversion, or size reduction is needed, the Encoding 
 * **Per-shot Auto**: strength follows the measured grain of each shot (a clean source is barely touched); Light, Medium and Strong levels, Animation setting, fast mode (automatic in UHD).
 * **Sharpness compensation**: restores part of the fine detail removed, only where it is stable from frame to frame.
 * **HDR, Dolby Vision, FEL**: 10-bit processing, MaxCLL / MaxFALL kept or measured on the denoised picture, dynamic metadata copied and checked; denoising then interpolation in a single pass.
-* **Sharpness** (Auto by default with interpolation, can be unticked; Light, Medium or Strong on request): sharpens edges and textures in every frame as the last processing step, with no halos and no highlight overshoot; in Auto, the strength adapts area by area on interpolated frames to match the detail of the film's own frames; the "Clean and sharp look" button sets denoising and sharpness together.
+* **Sharpness** (Auto by default with interpolation, can be unticked; Light, Medium or Strong on request): sharpens edges and textures in every frame as the last processing step, with no halos and no highlight overshoot; in Auto, the strength adapts area by area on interpolated frames to match the detail of the film's own frames.
+* **Enhance picture** (one checkbox, off by default): sharp, contrasty, grain-free picture; removes all grain while keeping fabric weave and fine lines, then brings out edges and texture depth in every frame, with no halos. Replaces denoising and Sharpness, whose settings are kept.
 
 > 📖 See the [MVO-R2 Denoising Guide](https://github.com/Hydro74000/Muxiveo/wiki/Debruitage-MVO-R2).
 

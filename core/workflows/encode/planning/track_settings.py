@@ -30,6 +30,7 @@ from core.workflows.encode.models import (
     QualityMode,
     RestoreSettings,
     SharpnessSettings,
+    with_enhancement,
     VideoCropSettings,
     VideoEncodeSettings,
     VideoFilterSettings,
@@ -59,7 +60,7 @@ PER_SOURCE_HDR_KEYS: tuple[str, ...] = (
 PRESET_FIELDS: tuple[str, ...] = (
     "codec", "quality_mode", "rate_control", "crf", "cq", "bitrate_kbps", "target_size_mb", "preset",
     "extra_params", "bit_depth", "resize", "crop", "filters", "interpolation", "restoration",
-    "sharpness",
+    "sharpness", "enhance",
     "bake_dovi_fel", "fel_device", "fel_precision", "fel_hdr10plus", "generate_hdr10plus", "tonemap_algorithm",
 )
 
@@ -624,6 +625,7 @@ def default_video_state(ctx: SourceVideoContext, env: EncoderEnvironment | None 
         "interpolation": FrameInterpolationSettings(),
         "restoration": RestoreSettings(),
         "sharpness": SharpnessSettings(automatic=True),
+        "enhance": False,
         "inject_hdr_meta": is_hdr_source,
         "master_display": ctx.master_display,
         "max_cll": ctx.max_cll,
@@ -826,7 +828,7 @@ def video_settings_from_state(
     master_display, max_cll = effective_static_hdr_fields(state, codec=codec) if inject_hdr_meta else ("", "")
     interpolation = FrameInterpolationSettings.from_value(state.get("interpolation"))
     interpolates = codec != "copy" and interpolation.is_active()
-    return VideoEncodeSettings(
+    return with_enhancement(VideoEncodeSettings(
         stream_index=int(stream_index),
         source_path=source_path,
         track_entry_id=track_entry_id,
@@ -855,6 +857,7 @@ def video_settings_from_state(
         restoration=RestoreSettings.from_value(state.get("restoration")),
         sharpness=SharpnessSettings.from_value(state.get("sharpness")).resolved(
             interpolates=interpolates, supported=interpolates and env.supports_sharpness()),
+        enhance=state.get("enhance") is True,
         inject_hdr_meta=inject_hdr_meta,
         master_display=master_display,
         max_cll=max_cll,
@@ -878,7 +881,7 @@ def video_settings_from_state(
         source_color_transfer=ctx.transfer,
         tonemap_to_sdr=tonemap,
         tonemap_algorithm=str(state.get("tonemap_algorithm") or "hable"),
-    )
+    ))
 
 
 # ---------------------------------------------------------------------------

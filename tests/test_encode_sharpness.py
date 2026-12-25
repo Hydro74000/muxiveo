@@ -388,12 +388,8 @@ def _sync(panel: EncodePanel, options=ALL_OPTIONS) -> None:
 def test_row_follows_the_engine(panel):
     _sync(panel, ("restore", "restore-sharpen"))
     assert not panel._sharpness_cb.isEnabled() and "mettre à jour" in panel._sharpness_cb.toolTip()
-    assert not panel._clean_sharp_btn.isEnabled()
-    _sync(panel, ("restore", "sharpen"))
-    assert panel._sharpness_cb.isEnabled() and not panel._clean_sharp_btn.isEnabled()  # compensation absente
-    assert "compensation" in panel._clean_sharp_btn.toolTip()
     _sync(panel)
-    assert panel._clean_sharp_btn.isEnabled() and not panel._sharpness_cb.isChecked()
+    assert panel._sharpness_cb.isEnabled() and not panel._sharpness_cb.isChecked()
     panel._sharpness_cb.setChecked(True)
     _sync(panel, ("restore",))
     assert not panel._current_sharpness_settings().enabled
@@ -469,20 +465,6 @@ def test_preset_without_the_field_is_automatic(panel, tmp_path):
         assert panel._sharpness_cb.isChecked() is (name == "Ancien")
     badges = panel._video_filter_badges_from_state({"codec": "libx265", "interpolation": X2})
     assert "Netteté auto" in badges
-
-
-def test_clean_and_sharp_button_sets_both_filters(panel):
-    _sync(panel)
-    panel._denoise_cb.setChecked(True)
-    panel._set_combo_data(panel._denoise_filter_combo, "nlmeans")
-    panel._set_combo_data(panel._restore_sharpen_combo, False)
-    panel._clean_sharp_btn.click()
-    settings = panel._current_video_settings()
-    assert settings.restoration == RestoreSettings(enabled=True, level="moyen", mode="auto", sharpen=True)
-    assert settings.sharpness == SharpnessSettings(True, "medium") and not settings.filters.nlmeans_enabled
-    state = {"codec": "libx265", "restoration": settings.restoration, "sharpness": settings.sharpness}
-    badges = panel._video_filter_badges_from_state(state)
-    assert "MVO-R2 Moyen" in badges and "Netteté moyenne" in badges
 
 
 def test_level_is_kept_when_unchecked_and_profile_roundtrip(panel, tmp_path):

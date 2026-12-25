@@ -137,6 +137,7 @@ from core.workflows.encode.interpolation import (
     build_rife_stage as _build_rife_stage,
     decode_normalization_rate as _decode_normalization_rate,
     engine_filter_args as _engine_filter_args,
+    enhance_support_errors as _enhance_support_errors,
     sharpen_support_errors as _sharpen_support_errors,
     RESTORE_DECODE_FORMAT as _RESTORE_DECODE_FORMAT,
     parse_rife_progress as _parse_rife_progress,
@@ -4671,7 +4672,8 @@ class EncodeWorkflow(QObject):
             restores, sharpens = video.restoration.is_active(), video.sharpness.is_active()
             if not (restores or sharpens):
                 continue
-            label = "MVO-R2 et Netteté" if restores and sharpens else "MVO-R2" if restores else "Netteté"
+            label = ("Améliorer l'image" if video.enhance else "MVO-R2 et Netteté" if restores and sharpens
+                     else "MVO-R2" if restores else "Netteté")
             if video.codec == "copy":
                 errors.append(f"{label} : impossible avec le codec vidéo COPY (réencodage requis).")
                 continue
@@ -4680,9 +4682,11 @@ class EncodeWorkflow(QObject):
             if available:
                 resolved = str(shutil.which(str(rife_bin)) or rife_bin)
                 capabilities = _rife_capabilities(resolved, self._probe_cancel_event)
-                if restores:
+                if video.enhance:
+                    errors.extend(_enhance_support_errors(capabilities))
+                if restores and not video.enhance:
                     errors.extend(_restore_support_errors(capabilities, video.restoration))
-                if sharpens:
+                if sharpens and not video.enhance:
                     errors.extend(_sharpen_support_errors(capabilities))
             if video.interpolates():
                 continue
@@ -4699,7 +4703,7 @@ class EncodeWorkflow(QObject):
                     f"{label} : {source.name} est à cadence variable (VFR). La copie Dolby Vision / HDR10+ "
                     "impose de conserver chaque trame, ce qui fausserait la durée : désactiver la copie DoVi / "
                     "HDR10+ (la cadence sera alors normalisée) ou "
-                    + ("ces traitements." if restores and sharpens
+                    + ("« Améliorer l'image »." if video.enhance else "ces traitements." if restores and sharpens
                        else "le débruitage MVO-R2." if restores else "la Netteté.")
                 )
             if self._video_stream_is_interlaced(source, self._video_stream_from_settings(video)) and not (

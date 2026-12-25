@@ -82,7 +82,7 @@ _PLAN_FIELDS = (
     "codec", "rate_control", "quality_mode", "crf", "cq", "bitrate_kbps", "target_size_mb", "preset", "extra_params",
     "bit_depth", "inject_hdr_meta", "master_display", "max_cll", "static_hdr_metadata_analysis_request", "copy_dv",
     "dovi_profile", "copy_hdr10plus", "generate_hdr10plus", "bake_dovi_fel", "fel_precision", "fel_device", "fel_hdr10plus",
-    "tonemap_to_sdr", "tonemap_algorithm",
+    "tonemap_to_sdr", "tonemap_algorithm", "enhance",
 )
 
 CropDetector = Callable[..., tuple[int, int, int, int]]
@@ -214,6 +214,10 @@ def apply_video_spec(state: dict[str, object], spec: VideoEncodeSpec,
         chosen = SharpnessSettings.from_value(state.get("sharpness"))
         state["sharpness"] = _merge(SharpnessSettings() if chosen.automatic else chosen, spec.sharpness, SharpnessSettings,
                                     enable_on_presence=True)
+    if spec.enhance is not None:
+        state["enhance"] = spec.enhance
+    elif spec.restoration is not None or spec.sharpness is not None:
+        state["enhance"] = False  # couche plus précise : ses réglages priment sur l'option d'un preset
     if spec.static_hdr is not None and spec.static_hdr.estimate is not None:
         # Analyse HDR10 P5→P8.1 (règle du panneau : sur champs vides) : valeurs de la source, aucune saisie, HDR10
         # injecté. Une couche la demande ou la retire en entier (les fusions de documents l'isolent, ``json_io``).

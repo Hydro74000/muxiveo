@@ -553,13 +553,18 @@ SHARPNESS_LEVELS: dict[str, float] = {"light": 0.25, "medium": 0.5, "strong": 1.
 # Auto : force légère, montée par zone jusqu'à ce plafond sur les images interpolées, plus molles que le film (--sharpen-max ;
 # banc du 2026-12-25 : au-delà, rien de visible)
 SHARPNESS_AUTO_MAX = 2.0
+# « Améliorer l'image » : netteté forte et contraste local des textures (option --relief)
+ENHANCE_SHARPNESS, ENHANCE_RELIEF = 1.0, 0.6
 
 
 def sharpen_args(video: VideoEncodeSettings, rife_bin: str = "", cancel_event: threading.Event | None = None) -> list[str]:
     """Options de la Netteté ; Auto : force constante légère sans interpolation ou avec un moteur sans force adaptée."""
     level = video.sharpness.level
-    args = ["--sharpen", f"{SHARPNESS_LEVELS['light' if level == 'auto' else level]:g}"]
-    if level == "auto" and video.interpolates() and rife_bin and rife_supports(rife_bin, "sharpen-max", cancel_event):
+    enhance = level == "enhance"
+    args = ["--sharpen", f"{ENHANCE_SHARPNESS if enhance else SHARPNESS_LEVELS['light' if level == 'auto' else level]:g}"]
+    if enhance:
+        args.extend(["--relief", f"{ENHANCE_RELIEF:g}"])
+    if (level == "auto" or enhance) and video.interpolates() and rife_bin and rife_supports(rife_bin, "sharpen-max", cancel_event):
         args.extend(["--sharpen-max", f"{SHARPNESS_AUTO_MAX:g}"])
     return args
 
@@ -757,6 +762,7 @@ class RifeCapabilities:
     models: frozenset[str] | None = None  # None : binaire sans --capabilities (contrôle par dossier)
     selector_status: str = ""             # « ok », raison d'indisponibilité, ou "" (inconnu)
     restore_models: frozenset[str] = frozenset()  # graphes de Restauration livrés (<exe>/restore-models/<nom>)
+    restore_levels: frozenset[str] = frozenset()  # niveaux de Restauration déclarés (--restore)
     custom_layers: frozenset[str] = _HISTORICAL_LAYERS  # couches propres enregistrées par le moteur (≥ 1.16.0)
 
     @property
@@ -879,6 +885,23 @@ def sharpen_support_errors(capabilities: RifeCapabilities | None) -> list[str]:
     if not capabilities.supports("sharpen"):
         return [f"Netteté : muxiveo-rife {'.'.join(map(str, SHARPEN_MIN_VERSION))} ou plus récent requis "
                 f"(installé : {label}) ; {_RIFE_UPDATE_HINT}."]
+    return []
+
+
+def enhance_support_errors(capabilities: RifeCapabilities | None) -> list[str]:
+    """« Améliorer l'image » non prise en charge par le binaire ; capacités illisibles (None) : aucun blocage ici."""
+    if capabilities is None:
+        return []
+    label = capabilities.label
+    if capabilities.contract != MVO_RIFE_CONTRACT:
+        return [f"Améliorer l'image : muxiveo-rife {label} (contrat {capabilities.contract}) incompatible avec "
+                f"cette version de Muxiveo ; {_RIFE_UPDATE_HINT}."]
+    if (not all(map(capabilities.supports, ("restore", "restore-sharpen", "sharpen", "relief")))
+            or "total" not in capabilities.restore_levels):
+        return [f"Améliorer l'image : muxiveo-rife {'.'.join(map(str, SHARPEN_MIN_VERSION))} ou plus récent requis "
+                f"(installé : {label}) ; {_RIFE_UPDATE_HINT}."]
+    if "r2" not in capabilities.restore_models:
+        return [f"Améliorer l'image : graphes « r2 » absents de l'extension muxiveo-rife {label} ; {_RIFE_UPDATE_HINT}."]
     return []
 
 
@@ -1013,7 +1036,8 @@ def _rife_capabilities_probe(rife_bin: str, version: tuple[int, int, int] | None
     restore = restore if isinstance(restore, dict) else {}
     contract = data.get("contract")
     options, models, restore_models = data.get("options"), data.get("models"), restore.get("models")
-    if any(value is not None and not isinstance(value, list) for value in (options, models, restore_models)):
+    levels = restore.get("levels")
+    if any(value is not None and not isinstance(value, list) for value in (options, models, restore_models, levels)):
         return _legacy_capabilities(version)  # champ mal typé : JSON traité comme illisible
     layers = data.get("custom_layers")
     return RifeCapabilities(
@@ -1023,6 +1047,7 @@ def _rife_capabilities_probe(rife_bin: str, version: tuple[int, int, int] | None
         frozenset(str(m) for m in models or [] if isinstance(m, str)),
         str(selector.get("status") or ""),
         frozenset(str(m) for m in restore_models or [] if isinstance(m, str)),
+        frozenset(str(name) for name in levels or [] if isinstance(name, str)),
         _HISTORICAL_LAYERS | frozenset(x for x in layers if isinstance(x, str)) if isinstance(layers, list)
         else _HISTORICAL_LAYERS,
     )

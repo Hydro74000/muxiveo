@@ -73,7 +73,7 @@ Opérations publiées : toutes les commandes existantes du CLI, plus l'encodage 
 | Désentrelacement, NLMeans | `--deinterlace`, `--denoise nlmeans` | `media.run` | ✅ |
 | Débruitage MVO-R2 (niveau, mode, animation, netteté) | `--denoise mvo-r2`, `--video-set restoration.*` | `media.run` | ✅ |
 | Netteté (auto, légère, moyenne, forte) | `--sharpness`, `--video-set sharpness.*` | `media.run` | ✅ |
-| Bouton « Rendu propre et net » | `--denoise mvo-r2:moyen --sharpness medium` | `media.run` | ✅ |
+| Option « Améliorer l'image » | `--enhance [on\|off]`, `--video-set enhance=true` | `media.run` | ✅ |
 | Interpolation MVO-RIFE (facteur, cadence, préréglage, mode) | `--interpolate`, `--interpolation-preset` | `media.run` | ✅ |
 | Tone mapping | `--tonemap` | `media.run` | ✅ |
 | HDR10 statique (source, saisie, estimation rapide / précise) | bloc `encode.static_hdr` | `media.run` | ✅ |

@@ -798,7 +798,9 @@ bandes noires comme le bouton Auto-crop ; sinon `top` / `bottom` / `left` / `rig
 `target_fps`, `quality`, `mode`), `restoration` (débruitage MVO-R2 : `level`, `mode`, `animation`,
 `sharpen`), `sharpness` (netteté, après débruitage et interpolation : `level` `auto` / `light` / `medium` / `strong`,
 `auto` = `light`, renforcée par zone sur les images interpolées ; sans ce bloc : `auto` dès que
-`interpolation` est active, si le moteur installé la propose ; `"enabled": false` pour la refuser), `static_hdr` (`mode` `source` / `manual` / `off`, `master_display`, `max_cll`,
+`interpolation` est active, si le moteur installé la propose ; `"enabled": false` pour la refuser), `enhance`
+(`true` : « Améliorer l'image » — grain retiré, trame des tissus gardée, netteté et relief — à la place de
+`restoration`, `sharpness` et NLMeans ; une couche plus précise qui règle `restoration` ou `sharpness` la retire), `static_hdr` (`mode` `source` / `manual` / `off`, `master_display`, `max_cll`,
 `estimate` `fast` / `precise`), `dolby_vision` (`mode` `copy` / `off`, `profile`), `hdr10plus`
 (`mode` `copy` / `generate` / `off` ; `generate` : HDR10+ généré depuis le Dolby Vision de la source, mesuré sur
 l'image par l'extension mvo-fel sinon estimé depuis le L1 du RPU, remplace celui de la source, Copy compris

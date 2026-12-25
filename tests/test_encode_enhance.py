@@ -1,0 +1,219 @@
+"""« Améliorer l'image » : recette du moteur (MVO-R2 total, Netteté avec relief), réglages de la piste gardés."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from core.config import AppConfig
+from core.fel.hdr10plus import engine_filter_label, engine_image_label
+from core.jobs.errors import JobError
+from core.workflows.encode import (
+    EncodePreset,
+    EncodeWorkflow,
+    FrameInterpolationSettings,
+    ProfileManager,
+    RestoreSettings,
+    SharpnessSettings,
+    VideoEncodeSettings,
+    VideoFilterSettings,
+    with_enhancement,
+)
+from core.workflows.encode import interpolation
+from core.workflows.encode.domain.codecs import resolve_output_bit_depth
+from core.workflows.encode.interpolation import (
+    InterpolationSource,
+    RifeCapabilities,
+    engine_filter_args,
+    enhance_support_errors,
+)
+from tests.test_encode_panel_widgets import _select_codec
+from tests.test_encode_request import _args, _resolve
+from tests.test_encode_sharpness import _errors
+from ui.panels.encode_panel.panel import EncodePanel
+
+OPTIONS = ("restore", "restore-sharpen", "sharpen", "sharpen-max", "relief", "work-depth", "output-depth")
+LEVELS = ("auto", "leger", "moyen", "fort", "total")
+X2 = FrameInterpolationSettings(enabled=True, factor=2)
+
+
+def _caps(options=OPTIONS, levels=LEVELS, contract=1, models=("r2", "r2q")) -> RifeCapabilities:
+    return RifeCapabilities((1, 16, 0), contract, frozenset(options), frozenset(), "ok", frozenset(models), frozenset(levels))
+
+
+def _video(**kw) -> VideoEncodeSettings:
+    return with_enhancement(VideoEncodeSettings(**{"codec": "libx265", "enhance": True, **kw}))
+
+
+def _engine_args(video: VideoEncodeSettings, width: int = 3840) -> list[str]:
+    source = InterpolationSource(width=width, height=width * 9 // 16, transfer="smpte2084")
+    with patch("core.workflows.encode.interpolation.rife_capabilities", return_value=_caps()):
+        return engine_filter_args(video, source, rife_bin="muxiveo-rife")
+
+
+# --- recette ----------------------------------------------------------------
+
+def test_recipe_replaces_denoise_and_sharpness():
+    video = _video(restoration=RestoreSettings(enabled=True, level="fort"), sharpness=SharpnessSettings(automatic=True),
+                   filters=VideoFilterSettings(nlmeans_enabled=True, deblock_enabled=True))
+    assert video.restoration.level == "total" and video.sharpness.level == "enhance" and video.enhance
+    assert not video.filters.nlmeans_enabled and video.filters.deblock_enabled
+    assert with_enhancement(video) == video and resolve_output_bit_depth(video) == 10
+    assert (engine_filter_label(video), engine_image_label(video)) == ("Améliorer l'image", "l'image améliorée")
+
+
+def test_no_effect_when_off_or_in_copy():
+    plain = VideoEncodeSettings(codec="libx265")
+    assert with_enhancement(plain) is plain
+    copied = _video(codec="copy")
+    assert not copied.uses_engine() and not copied.enhance
+
+
+@pytest.mark.parametrize("width,fast", [(3840, True), (1920, False), (720, False)])
+def test_engine_command(width, fast):
+    args = _engine_args(_video(interpolation=X2), width)
+    expected = ["--restore", "total", "--transfer", "pq", *(["--restore-fast"] if fast else []), "--restore-sharpen", "1",
+                "--sharpen", "1", "--relief", "0.6", "--sharpen-max", "2", "--work-depth", "16"]
+    assert args == expected
+
+
+def test_engine_command_without_interpolation_in_8_bits():
+    args = _engine_args(_video(bit_depth="8"), 1920)
+    assert "--sharpen-max" not in args and args[-4:] == ["--output-depth", "8", "--work-depth", "16"]
+
+
+# --- moteur installé --------------------------------------------------------
+
+@pytest.mark.parametrize("caps,word", [
+    (_caps(), ""), (None, ""), (_caps(contract=2), "contrat"), (_caps(levels=LEVELS[:-1]), "plus récent"),
+    (_caps(options=OPTIONS[:4]), "plus récent"), (_caps(models=()), "graphes")])
+def test_support(caps, word):
+    errors = enhance_support_errors(caps)
+    assert bool(errors) is bool(word) and all(word in error and "Améliorer l'image" in error for error in errors)
+
+
+def test_levels_are_read_from_the_engine():
+    data = {"contract": 1, "options": list(OPTIONS), "restore": {"levels": list(LEVELS), "models": ["r2"]}}
+    done = SimpleNamespace(stdout=json.dumps(data), returncode=0)
+    with patch.object(interpolation, "_engine_probe", return_value=done):
+        caps = interpolation._rife_capabilities_probe("rife", (1, 16, 0))
+    assert caps is not None and caps.restore_levels == frozenset(LEVELS) and not enhance_support_errors(caps)
+
+
+# --- jobs et CLI ------------------------------------------------------------
+
+def _resolved(default: dict, track: dict | None = None) -> dict:
+    block = {"video": {"default": {"codec": "libx265", **default}}}
+    if track:
+        block["video"]["tracks"] = [{"select": {"source": 0}, **track}]
+    [video] = _resolve(block).video
+    return video
+
+
+def test_job_block():
+    video = _resolved({"enhance": True, "restoration": {"level": "leger"}})
+    assert video["enhance"] and video["restoration"]["level"] == "total" and video["sharpness"]["level"] == "enhance"
+    assert not _resolved({})["enhance"]
+    # piste plus précise que le défaut : ses réglages priment, sauf demande contraire
+    video = _resolved({"enhance": True}, {"sharpness": {"level": "light"}})
+    assert not video["enhance"] and video["sharpness"]["level"] == "light" and not video["restoration"]["enabled"]
+    assert _resolved({"enhance": True}, {"crf": 20})["enhance"]
+
+
+def test_cli():
+    from cli.encode_commands import _preset_from_args
+    from cli.encode_options import encode_block_from_args
+
+    def default(*words: str) -> dict:
+        return (encode_block_from_args(_args(*words)) or {})["video"]["default"]
+
+    assert default("--enhance") == {"enhance": True} and default("--enhance", "off") == {"enhance": False}
+    assert default("--sharpness", "light")["enhance"] is False    # l'option d'un job ne masque pas la demande
+    assert "enhance" not in default("--crf", "20")
+    with pytest.raises(JobError, match="--enhance remplace"):
+        default("--enhance", "--denoise", "mvo-r2")
+    args = _args("--video-codec", "libx265", "--enhance")
+    args.name, args.description = "p", ""
+    assert _preset_from_args(args)["enhance"] is True
+
+
+# --- panneau Encodage -------------------------------------------------------
+
+@pytest.fixture
+def panel(qt_app, monkeypatch):
+    _ = qt_app
+    monkeypatch.setattr(EncodePanel, "_detect_hw_encoders", lambda self: None)
+    widget = EncodePanel(AppConfig())
+    monkeypatch.setattr(widget, "_interpolation_tool_available", lambda: True)
+    _select_codec(widget, "libx265")
+    _sync(widget)
+    yield widget
+    widget.close()
+
+
+def _sync(panel: EncodePanel, caps: RifeCapabilities | None = None) -> None:
+    with patch("ui.panels.encode_panel.panel.rife_capabilities", return_value=caps or _caps()):
+        panel._sync_interpolation_availability()
+
+
+OLD = _caps(options=OPTIONS[:4], levels=LEVELS[:-1])
+
+
+def test_option_greys_and_keeps_the_other_settings(panel):
+    panel._apply_denoise_settings(panel._current_filter_settings(), RestoreSettings(enabled=True, level="leger"))
+    panel._apply_sharpness_settings(SharpnessSettings(True, "light"))
+    before = panel._current_video_settings()
+    assert not before.enhance
+    panel._enhance_cb.click()
+    video = panel._current_video_settings()
+    assert video.enhance and video.restoration.level == "total" and video.sharpness.level == "enhance"
+    assert not panel._denoise_row.isEnabled() and not panel._sharpness_row.isEnabled()
+    badges = panel._video_filter_badges_from_state(panel._current_video_state())
+    assert "Image améliorée" in badges and not any("Netteté" in b or "MVO-R2" in b for b in badges)
+    panel._enhance_cb.click()
+    assert panel._current_video_settings() == before and panel._denoise_row.isEnabled()
+
+
+def test_choice_survives_an_engine_without_it(panel):
+    panel._enhance_cb.click()
+    _sync(panel, OLD)
+    assert not panel._enhance_cb.isEnabled() and "mettre à jour" in panel._enhance_cb.toolTip()
+    assert not panel._current_video_settings().enhance and panel._denoise_row.isEnabled()
+    state = panel._current_video_state()
+    assert state["enhance"] is True and "Image améliorée" not in panel._video_filter_badges_from_state(state)
+    _sync(panel)
+    assert panel._current_video_settings().enhance
+
+
+def test_preset_roundtrip_keeps_the_masked_settings(panel, tmp_path):
+    panel._profiles = ProfileManager(tmp_path / "profiles")
+    panel._apply_sharpness_settings(SharpnessSettings(True, "strong"))
+    panel._set_combo_data(panel._denoise_filter_combo, "nlmeans")
+    panel._denoise_cb.setChecked(True)
+    panel._enhance_cb.click()
+    with patch("ui.panels.encode_panel.panel.QInputDialog.getText", return_value=("Net", True)):
+        panel._save_profile()
+    [saved] = [p for p in panel._profiles.load_all() if p.name == "Net"]
+    assert saved.enhance and saved.sharpness == SharpnessSettings(True, "strong") and saved.filters.nlmeans_enabled
+    panel._profiles.save(EncodePreset(name="Ancien", codec="libx265"))
+    for name in ("Ancien", "Net"):
+        panel._refresh_profiles(select=name)
+        panel._load_profile()
+        assert panel._enhance_cb.isChecked() is (name == "Net")
+    panel._enhance_cb.click()
+    video = panel._current_video_settings()
+    assert video.sharpness == SharpnessSettings(True, "strong") and video.filters.nlmeans_enabled
+
+
+def test_validation_names_the_option(qt_app, tmp_path):
+    rife = tmp_path / "muxiveo-rife"
+    rife.write_text("")
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", rife_bin=str(rife))
+    assert _errors(workflow, tmp_path, _video(), _caps()) == []
+    [error] = _errors(workflow, tmp_path, _video(), OLD)
+    assert error.startswith("Améliorer l'image") and "1.16.0" in error
+    [vfr] = _errors(workflow, tmp_path, _video(copy_dv=True), _caps(), r_frame_rate="30/1", avg_frame_rate="29/1")
+    assert "VFR" in vfr and "« Améliorer l'image »" in vfr

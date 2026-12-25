@@ -96,12 +96,16 @@ def _engine_filters(video: object) -> tuple[bool, bool]:
 def engine_filter_label(video: object) -> str:
     """Traitements du moteur qui modifient l'image, pour le journal."""
     restores, sharpens = _engine_filters(video)
+    if getattr(video, "enhance", False) is True:
+        return "Améliorer l'image"
     return "MVO-R2 et Netteté" if restores and sharpens else "Netteté" if sharpens else "MVO-R2"
 
 
 def engine_image_label(video: object) -> str:
     """Image produite par le moteur, pour le journal."""
     restores, sharpens = _engine_filters(video)
+    if getattr(video, "enhance", False) is True:
+        return "l'image améliorée"
     return "l'image débruitée et accentuée" if restores and sharpens else (
         "l'image accentuée" if sharpens else "l'image débruitée")
 

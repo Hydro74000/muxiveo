@@ -34,8 +34,8 @@
 
 ### Image plus nette : Netteté et interpolation plus fine
 
-* **Netteté.** Nouveau filtre du panneau Encodage (carte Filtres), désactivé par défaut, avec trois forces : Légère, Moyenne et Forte. Il accentue les contours et les textures de toutes les images, d'origine et interpolées, en dernier traitement ; le grain isolé et les aplats sont épargnés, sans halo ni dépassement des hautes lumières. CLI : `--sharpness light|medium|strong`. Moteur vidéo MVO 1.16.0 requis.
-* **Bouton « Rendu propre et net ».** Règle d'un clic le débruitage MVO-R2 (Moyen) et la Netteté (Moyenne) ; chaque réglage reste modifiable ensuite.
+* **Netteté.** Nouveau filtre du panneau Encodage (carte Filtres) : Auto d'office avec l'interpolation (à décocher au besoin), désactivé sinon ; forces Légère, Moyenne et Forte au choix. Il accentue les contours et les textures de toutes les images, d'origine et interpolées, en dernier traitement ; le grain isolé et les aplats sont épargnés, sans halo ni dépassement des hautes lumières. CLI : `--sharpness off|auto|light|medium|strong`. Moteur vidéo MVO 1.16.0 requis.
+* **Option « Améliorer l'image ».** Une case de la carte Filtres pour une image nette, contrastée et sans grain : tout le grain est retiré, la trame des tissus et les traits fins sont gardés, puis les contours et le relief de toutes les images sont accentués, sans halo. Elle remplace le débruitage et la Netteté, dont les réglages reviennent quand on la décoche. CLI : `--enhance`. Moteur vidéo MVO 1.16.0 requis.
 * **Interpolation Qualité et Ultra plus fine.** Nouveau modèle `rife-v4.15-mvo2` : le grain et le détail fin de la source sont mieux conservés sur les images créées, y compris en mode rapide. Avec un moteur antérieur, l'ancien modèle est utilisé et le journal le signale.
 * **Ultra et mode rapide accélérés.** Ultra et le mode rapide de Qualité calculent nettement plus vite qu'avec le moteur 1.15, hors mouvements extrêmes, où le calcul reste fait sur les images entières pour ne perdre aucun objet.
 * **Changements de plan mieux reconnus.** Deux plans sombres ou de même luminosité ne sont plus mélangés par l'interpolation : le moteur compare aussi la structure des images.
@@ -92,8 +92,8 @@
 
 ### Sharper picture: Sharpness and finer interpolation
 
-* **Sharpness.** New filter in the Encoding panel (Filters card), off by default, with three strengths: Light, Medium and Strong. It sharpens edges and textures in every frame, original and interpolated, as the last processing step; isolated grain and flat areas are left alone, with no halos and no highlight overshoot. CLI: `--sharpness light|medium|strong`. Requires MVO video engine 1.16.0.
-* **"Clean and sharp look" button.** Sets MVO-R2 denoising (Medium) and Sharpness (Medium) in one click; each setting can still be changed afterwards.
+* **Sharpness.** New filter in the Encoding panel (Filters card): Auto by default with interpolation (can be unticked), off otherwise; Light, Medium and Strong strengths on request. It sharpens edges and textures in every frame, original and interpolated, as the last processing step; isolated grain and flat areas are left alone, with no halos and no highlight overshoot. CLI: `--sharpness off|auto|light|medium|strong`. Requires MVO video engine 1.16.0.
+* **"Enhance picture" option.** One checkbox in the Filters card for a sharp, contrasty, grain-free picture: all grain is removed, fabric weave and fine lines are kept, then edges and texture depth are brought out in every frame, with no halos. It replaces denoising and Sharpness, whose settings come back when you untick it. CLI: `--enhance`. Requires MVO video engine 1.16.0.
 * **Finer Quality and Ultra interpolation.** New `rife-v4.15-mvo2` model: grain and fine detail of the source are better kept in the created frames, fast mode included. With an older engine, the previous model is used and the log says so.
 * **Faster Ultra and fast mode.** Ultra and the fast mode of Quality run markedly faster than with engine 1.15, except on extreme motion, which is still computed on full pictures so that no object is lost.
 * **Better scene change detection.** Two dark shots, or shots of similar brightness, are no longer blended by interpolation: the engine also compares picture structure.

@@ -166,6 +166,8 @@ class VideoEncodeSpec(Model):
     interpolation: InterpolationSpec | None = None
     restoration: RestorationSpec | None = None
     sharpness: SharpnessSpec | None = None
+    enhance: bool | None = field(default=None, description="« Améliorer l'image » : grain retiré, trame des tissus gardée, "
+                                                           "netteté et relief ; remplace restoration, sharpness et NLMeans.")
     static_hdr: StaticHdrSpec | None = None
     dolby_vision: DolbyVisionSpec | None = None
     hdr10plus: Hdr10PlusSpec | None = None
