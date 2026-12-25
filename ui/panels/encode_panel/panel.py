@@ -2208,6 +2208,8 @@ class EncodePanel(QWidget):
             self._sharpness_level_combo.addItem(label, value)
         self._set_combo_data(self._sharpness_level_combo, SharpnessSettings().level)
         self._sharpness_level_combo.currentIndexChanged.connect(lambda _: self._on_sharpness_changed())
+        # Force déjà affichée d'office, choisie dans la liste : aucun changement d'index, mais un choix.
+        self._sharpness_level_combo.activated.connect(lambda _: self._on_sharpness_changed())
         self._clean_sharp_btn = _secondary_button("Rendu propre et net")
         self._clean_sharp_btn.clicked.connect(lambda _=False: self._apply_clean_sharp())
         fl.addWidget(self._build_filter_row(

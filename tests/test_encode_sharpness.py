@@ -384,6 +384,15 @@ def test_row_is_light_with_interpolation_until_the_user_chooses(panel):
     assert panel._current_sharpness_settings() == SharpnessSettings(True, "strong")
 
 
+def test_picking_the_level_already_shown_is_a_choice(panel):
+    _sync(panel)
+    panel._interp_cb.setChecked(True)
+    combo = panel._sharpness_level_combo
+    combo.activated.emit(combo.currentIndex())
+    panel._interp_cb.setChecked(False)
+    assert panel._current_sharpness_settings() == SharpnessSettings(True, "light")
+
+
 def test_automatic_row_with_an_older_engine(panel):
     """Moteur sans Netteté : interpolation seule, sans refus ; rétablie d'elle-même après la mise à jour."""
     _sync(panel, ("restore",))
