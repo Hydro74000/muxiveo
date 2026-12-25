@@ -371,17 +371,27 @@ class SharpnessSettings:
     """Netteté (muxiveo-rife ``--sharpen``) : accentue la luma de toutes les images produites, en dernier."""
     enabled: bool = False
     level: str = "medium"       # light | medium | strong (interpolation.SHARPNESS_LEVELS)
+    automatic: bool = False     # aucun choix de l'utilisateur : Légère avec l'interpolation (``resolved``)
 
     def __post_init__(self) -> None:
         if self.level not in SHARPNESS_CHOICES:
             self.level = "medium"
+
+    def resolved(self, *, interpolates: bool, supported: bool) -> "SharpnessSettings":
+        """Réglage effectif : le choix de l'utilisateur, sinon Légère si la piste est interpolée et que le moteur
+        installé la propose (jamais un refus pour un réglage que personne n'a demandé)."""
+        if not self.automatic:
+            return self
+        active = interpolates and supported
+        return SharpnessSettings(enabled=active, level="light" if active else "medium", automatic=True)
 
     def is_active(self) -> bool:
         return bool(self.enabled)
 
     @classmethod
     def from_value(cls, value: object) -> "SharpnessSettings":
-        return _dataclass_from_value(cls, value)
+        """``None`` (réglage absent d'un preset, d'un projet) : automatique."""
+        return cls(automatic=True) if value is None else _dataclass_from_value(cls, value)
 
 
 def fel_hdr10plus_choice(value: object) -> str:
@@ -802,7 +812,7 @@ class EncodePreset:
     filters:                    VideoFilterSettings = field(default_factory=VideoFilterSettings)
     interpolation:              FrameInterpolationSettings = field(default_factory=FrameInterpolationSettings)
     restoration:                RestoreSettings = field(default_factory=RestoreSettings)
-    sharpness:                  SharpnessSettings = field(default_factory=SharpnessSettings)
+    sharpness:                  SharpnessSettings = field(default_factory=lambda: SharpnessSettings(automatic=True))
     inject_hdr_meta:            bool = False
     fel_device: str = "auto"
     fel_precision: str = "exact"  # Profils antérieurs : Lent (recommandé).

@@ -525,10 +525,11 @@ def apply_codec_hdr_policy(state: dict[str, object], *, source_hdr: HDRType, cod
 
 @dataclass(frozen=True)
 class EncoderEnvironment:
-    """Ce que la machine détectée impose : profondeur 10 bits, préréglage par défaut du codec."""
+    """Ce que la machine détectée impose : profondeur 10 bits, préréglage par défaut du codec, Netteté du moteur."""
 
     supports_10bit: Callable[[str], bool] = supports_10bit
     default_preset: Callable[[str], str] = field(default=lambda codec: default_preset_for_codec(codec))
+    supports_sharpness: Callable[[], bool] = lambda: True
 
 
 def resolved_tonemap(codec: str, *, source_hdr: bool, choice: bool | None) -> tuple[bool, bool]:
@@ -622,7 +623,7 @@ def default_video_state(ctx: SourceVideoContext, env: EncoderEnvironment | None 
         "filters": VideoFilterSettings(),
         "interpolation": FrameInterpolationSettings(),
         "restoration": RestoreSettings(),
-        "sharpness": SharpnessSettings(),
+        "sharpness": SharpnessSettings(automatic=True),
         "inject_hdr_meta": is_hdr_source,
         "master_display": ctx.master_display,
         "max_cll": ctx.max_cll,
@@ -823,6 +824,8 @@ def video_settings_from_state(
     copy_dv, copy_hdr10plus = copy_dv and not tonemap, copy_hdr10plus and not tonemap and not generate_hdr10plus
     inject_hdr_meta = effective_static_hdr_injection(state, ctx, codec=codec, tonemap=tonemap)
     master_display, max_cll = effective_static_hdr_fields(state, codec=codec) if inject_hdr_meta else ("", "")
+    interpolation = FrameInterpolationSettings.from_value(state.get("interpolation"))
+    interpolates = codec != "copy" and interpolation.is_active()
     return VideoEncodeSettings(
         stream_index=int(stream_index),
         source_path=source_path,
@@ -848,9 +851,10 @@ def video_settings_from_state(
         resize=VideoResizeSettings.from_value(state.get("resize")),
         crop=VideoCropSettings.from_value(state.get("crop")),
         filters=VideoFilterSettings.from_value(state.get("filters")),
-        interpolation=FrameInterpolationSettings.from_value(state.get("interpolation")),
+        interpolation=interpolation,
         restoration=RestoreSettings.from_value(state.get("restoration")),
-        sharpness=SharpnessSettings.from_value(state.get("sharpness")),
+        sharpness=SharpnessSettings.from_value(state.get("sharpness")).resolved(
+            interpolates=interpolates, supported=interpolates and env.supports_sharpness()),
         inject_hdr_meta=inject_hdr_meta,
         master_display=master_display,
         max_cll=max_cll,

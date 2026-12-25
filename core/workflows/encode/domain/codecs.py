@@ -119,8 +119,10 @@ def resolve_output_bit_depth(video: VideoEncodeSettings, source_bit_depth: int |
         return 10
     # Source > 8 bits (10, 12, 16) : 10 bits, la plus proche que les encodeurs proposent. Restauration : 10 bits
     # aussi (grain retiré, les dégradés ne sont plus tramés : marches visibles après un encodage 8 bits, D-h) ; de même
-    # pour la Netteté, calculée en 10 bits.
-    if (source > 8 or video.engine_filters()) and supports_output_10bit(video):
+    # pour la Netteté, calculée en 10 bits, si elle est choisie : posée d'office avec l'interpolation, elle ne change
+    # pas le format du fichier (réduction tramée par le moteur).
+    chosen = video.restores() or (video.sharpens() and not video.sharpness.automatic)
+    if (source > 8 or chosen) and supports_output_10bit(video):
         return 10
     return 8
 

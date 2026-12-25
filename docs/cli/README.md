@@ -796,7 +796,8 @@ ffprobe, `index` rang parmi les pistes vidéo, ou `entry_id`) → options courte
 bandes noires comme le bouton Auto-crop ; sinon `top` / `bottom` / `left` / `right` en pixels),
 `resize`, `filters` (YADIF, deblock, NLMeans…), `interpolation` (MVO-RIFE : `factor` ou
 `target_fps`, `quality`, `mode`), `restoration` (débruitage MVO-R2 : `level`, `mode`, `animation`,
-`sharpen`), `sharpness` (netteté, après débruitage et interpolation : `level` `light` / `medium` / `strong`), `static_hdr` (`mode` `source` / `manual` / `off`, `master_display`, `max_cll`,
+`sharpen`), `sharpness` (netteté, après débruitage et interpolation : `level` `light` / `medium` / `strong` ; sans ce bloc : `light` dès que
+`interpolation` est active, si le moteur installé la propose ; `"enabled": false` pour la refuser), `static_hdr` (`mode` `source` / `manual` / `off`, `master_display`, `max_cll`,
 `estimate` `fast` / `precise`), `dolby_vision` (`mode` `copy` / `off`, `profile`), `hdr10plus`
 (`mode` `copy` / `generate` / `off` ; `generate` : HDR10+ généré depuis le Dolby Vision de la source, mesuré sur
 l'image par l'extension mvo-fel sinon estimé depuis le L1 du RPU, remplace celui de la source, Copy compris

@@ -13,6 +13,7 @@ import threading
 
 import dataclasses
 import re
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -209,7 +210,8 @@ def apply_video_spec(state: dict[str, object], spec: VideoEncodeSpec,
         state["restoration"] = _merge(state.get("restoration"), spec.restoration, RestoreSettings,
                                       enable_on_presence=True)
     if spec.sharpness is not None:
-        state["sharpness"] = _merge(state.get("sharpness"), spec.sharpness, SharpnessSettings, enable_on_presence=True)
+        state["sharpness"] = dataclasses.replace(
+            _merge(state.get("sharpness"), spec.sharpness, SharpnessSettings, enable_on_presence=True), automatic=False)
     if spec.static_hdr is not None and spec.static_hdr.estimate is not None:
         # Analyse HDR10 P5→P8.1 (règle du panneau : sur champs vides) : valeurs de la source, aucune saisie, HDR10
         # injecté. Une couche la demande ou la retire en entier (les fusions de documents l'isolent, ``json_io``).
@@ -586,8 +588,16 @@ def resolve_from_job(
                                 else inspector.inspect(Path(source.path)))
              for source in remux_config.sources}
     ffmpeg = str(getattr(options, "ffmpeg", None) or config.tool_ffmpeg)
+
+    def supports_sharpness() -> bool:
+        from core.workflows.encode.interpolation import rife_supports
+
+        rife = str(getattr(config, "tool_muxiveo_rife", None) or "")
+        return bool(rife) and rife_supports(shutil.which(rife) or rife, "sharpen", cancel_event)
+
     resolved = resolve_encode(
         block, remux_config, infos=infos, config=config,
+        env=EncoderEnvironment(supports_sharpness=supports_sharpness),
         load_preset=preset_loader(Path(config.app_data_dir) / "encode_profiles",
                                   getattr(options, "base_dir", Path())),
         detect_crop=functools.partial(detect_video_crop, ffmpeg_bin=ffmpeg,

@@ -211,7 +211,8 @@ _SHARPNESS_LEVEL_ITEMS: tuple[tuple[str, str, str], ...] = (
 _SHARPNESS_TIP = (
     "Accentue les contours et les textures de toutes les images, après le débruitage et l'interpolation ; épargne les "
     "aplats et le grain isolé, sans halo ni dépassement des hautes lumières. Le grain encore présent peut ressortir : "
-    "à associer au débruitage. Sortie en 10 bits en profondeur Auto."
+    "à associer au débruitage. Sans choix de votre part : Légère avec l'interpolation, désactivée sinon. Choisie : sortie "
+    "en 10 bits en profondeur Auto."
 )
 _CLEAN_SHARP_TIP = (
     "Image sans grain aux contours nets : règle le débruitage MVO-R2 (Moyen, mode Auto, netteté compensée) et la "
@@ -2195,16 +2196,18 @@ class EncodePanel(QWidget):
             self._rife_hint,
         ))
         self._sharpness_available = False
+        self._sharpness_automatic = True    # aucun choix : Légère avec l'interpolation (SharpnessSettings.resolved)
+        self._sharpness_syncing = False     # case et force posées par le code : pas un choix
         self._sharpness_cb = QCheckBox("Netteté")
         self._sharpness_cb.setStyleSheet(_checkbox_style())
-        self._sharpness_cb.toggled.connect(lambda _: self._rebuild_preview())
+        self._sharpness_cb.toggled.connect(lambda _: self._on_sharpness_changed())
         self._sharpness_level_combo = QComboBox()
         self._sharpness_level_combo.setStyleSheet(_combo_style())
         self._sharpness_level_combo.setToolTip("Force de la netteté.")
         for label, value, _badge in _SHARPNESS_LEVEL_ITEMS:
             self._sharpness_level_combo.addItem(label, value)
         self._set_combo_data(self._sharpness_level_combo, SharpnessSettings().level)
-        self._sharpness_level_combo.currentIndexChanged.connect(lambda _: self._rebuild_preview())
+        self._sharpness_level_combo.currentIndexChanged.connect(lambda _: self._on_sharpness_changed())
         self._clean_sharp_btn = _secondary_button("Rendu propre et net")
         self._clean_sharp_btn.clicked.connect(lambda _=False: self._apply_clean_sharp())
         fl.addWidget(self._build_filter_row(
@@ -2294,8 +2297,7 @@ class EncodePanel(QWidget):
         self._sharpness_available = available
         reason = ("Moteur vidéo MVO non installé : page Extensions." if not installed
                   else "Netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).")
-        if not available and self._sharpness_cb.isChecked():
-            self._sharpness_cb.setChecked(False)
+        self._show_sharpness(self._current_sharpness_settings())
         self._sharpness_cb.setEnabled(available)
         self._sharpness_cb.setToolTip(translate_text(_SHARPNESS_TIP if available else reason))
         self._sharpness_level_combo.setEnabled(available)
@@ -2312,13 +2314,31 @@ class EncodePanel(QWidget):
         return SharpnessSettings(
             enabled=self._sharpness_cb.isChecked() and self._sharpness_available,
             level=str(self._sharpness_level_combo.currentData() or "medium"),
+            automatic=self._sharpness_automatic,
         )
+
+    def _on_sharpness_changed(self) -> None:
+        if self._sharpness_syncing:
+            return
+        self._sharpness_automatic = False
+        self._rebuild_preview()
+
+    def _show_sharpness(self, sharpness: SharpnessSettings) -> None:
+        """Case et force du réglage effectif, sans en faire un choix de l'utilisateur."""
+        shown = sharpness.resolved(interpolates=self._current_interpolation_settings().is_active(),
+                                   supported=self._sharpness_available)
+        self._sharpness_syncing = True
+        try:
+            self._set_combo_data(self._sharpness_level_combo, shown.level)
+            self._sharpness_cb.setChecked(shown.enabled and self._sharpness_available)
+        finally:
+            self._sharpness_syncing = False
 
     def _apply_sharpness_settings(self, sharpness: SharpnessSettings) -> None:
         if not hasattr(self, "_sharpness_cb"):
             return
-        self._set_combo_data(self._sharpness_level_combo, sharpness.level)
-        self._sharpness_cb.setChecked(sharpness.enabled and self._sharpness_available)
+        self._sharpness_automatic = sharpness.automatic
+        self._show_sharpness(sharpness)
 
     def _apply_clean_sharp(self) -> None:
         """Bouton « Rendu propre et net » : règle MVO-R2 et la Netteté, sans état propre."""
@@ -2487,6 +2507,8 @@ class EncodePanel(QWidget):
 
     def _on_interpolation_changed(self) -> None:
         self._sync_interpolation_controls()
+        if hasattr(self, "_sharpness_cb"):
+            self._show_sharpness(self._current_sharpness_settings())
         self._rebuild_preview()
 
     def _current_interpolation_settings(self) -> FrameInterpolationSettings:
@@ -4828,7 +4850,8 @@ class EncodePanel(QWidget):
 
     def _encoder_environment(self) -> EncoderEnvironment:
         """Capacités détectées par ce panneau : 10 bits (NVEncC sondé), préréglage par défaut (pilote VAAPI)."""
-        return EncoderEnvironment(supports_10bit=self._codec_supports_10bit, default_preset=self._default_preset)
+        return EncoderEnvironment(supports_10bit=self._codec_supports_10bit, default_preset=self._default_preset,
+                                  supports_sharpness=lambda: self._sharpness_available)
 
     def _should_propagate_global_state(self, state: dict[str, object] | None) -> bool:
         """Règle unique de « Appliquer à toutes » : réglages d'encodage, jamais Copy (passthrough par source)."""
@@ -5555,7 +5578,8 @@ class EncodePanel(QWidget):
             if self._trt_plugin_dir and getattr(self._trt_state, "ready", False):
                 badge += " TRT"
             badges.append(badge)
-        sharpness = SharpnessSettings.from_value(state.get("sharpness"))
+        sharpness = SharpnessSettings.from_value(state.get("sharpness")).resolved(
+            interpolates=interpolation.is_active(), supported=self._sharpness_available)
         if sharpness.is_active():
             badges.append(translate_text(
                 next(badge for _label, value, badge in _SHARPNESS_LEVEL_ITEMS if value == sharpness.level)))

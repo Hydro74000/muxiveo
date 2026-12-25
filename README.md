@@ -161,7 +161,7 @@ Dès qu'une recompression ou une réduction de taille est requise, le panneau En
 * **Auto par plan** : le dosage suit le grain mesuré de chaque plan (une source propre est à peine touchée) ; niveaux Léger, Moyen, Fort, réglage Animation, mode rapide (automatique en UHD).
 * **Compensation de netteté** : rend une partie du détail fin retiré, seulement là où il est stable d'une image à l'autre.
 * **HDR, Dolby Vision, FEL** : traitement en 10 bits, MaxCLL / MaxFALL conservés ou mesurés sur l'image débruitée, métadonnées dynamiques copiées et contrôlées ; débruitage puis interpolation dans le même passage.
-* **Netteté** (au choix, désactivée par défaut) : accentue les contours et les textures de toutes les images en dernier traitement, sans halo ni dépassement des hautes lumières ; le bouton « Rendu propre et net » règle débruitage et netteté ensemble.
+* **Netteté** (Légère d'office avec l'interpolation, à décocher au besoin ; Moyenne ou Forte au choix) : accentue les contours et les textures de toutes les images en dernier traitement, sans halo ni dépassement des hautes lumières ; le bouton « Rendu propre et net » règle débruitage et netteté ensemble.
 
 > 📖 Consultez le [Guide du débruitage MVO-R2](https://github.com/Hydro74000/Muxiveo/wiki/Debruitage-MVO-R2).
 
