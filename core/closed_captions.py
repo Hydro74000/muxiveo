@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
 
 from core.h26x_sei import build_sei_rbsp, iter_sei_messages, remove_emulation_prevention_bytes
 
@@ -115,63 +114,3 @@ class CaptionFilter:
             if nals:
                 arrays.append(header + len(nals).to_bytes(2, "big") + b"".join(nals))
         return data[:22] + bytes([len(arrays)]) + b"".join(arrays) + data[pos:] if changed else data
-
-
-def detect_matroska_captions(path, *, cancel_cb: Callable[[], bool] | None = None) -> set[int]:
-    """Sonde bornée des premières secondes compressées, sans réencodage/décodage."""
-    from core.matroska.reader import MatroskaReader
-    from core.subprocess_utils import ProbeCancelledError
-
-    reader = MatroskaReader(path)
-    tracks = reader.tracks()
-    filters = {track.number: CaptionFilter(track.codec_id, track.codec_private)
-               for track in tracks if track.track_type == 1 and caption_codec(track.codec_id)}
-    if not filters:
-        return set()
-    found = set()
-    counts = dict.fromkeys(filters, 0)
-    starts: dict[int, int] = {}
-    for number, filter_ in filters.items():
-        original = tracks[next(i for i, track in enumerate(tracks) if track.number == number)].codec_private
-        if filter_.private(original) != original:
-            found.add(number)
-    blocks = reader.blocks(track_numbers=set(filters))
-    try:
-        for block in blocks:
-            if cancel_cb and cancel_cb():
-                raise ProbeCancelledError("Détection des CC annulée")
-            start = starts.setdefault(block.track_number, block.timestamp_ms)
-            if counts[block.track_number] >= 120 or block.timestamp_ms - start > 10000:
-                break
-            counts[block.track_number] += 1
-            if filters[block.track_number].packet(block.payload) != block.payload:
-                found.add(block.track_number)
-            if found == set(filters):
-                break
-    finally:
-        close = getattr(blocks, "close", None)
-        if close is not None:
-            close()
-    return {index for index, track in enumerate(tracks) if track.number in found}
-
-
-def ffprobe_hex_bytes(value: str) -> bytes:
-    """Décode un champ -show_data (colonne hexadécimale, sans la colonne ASCII)."""
-    return bytes.fromhex("".join(
-        line.split(":", 1)[1].strip().split("  ", 1)[0].replace(" ", "")
-        for line in value.splitlines() if ":" in line
-    ))
-
-
-def detect_probed_captions(payload: dict) -> set[int]:
-    filters = {stream["index"]: CaptionFilter(stream.get("codec_name", ""),
-               ffprobe_hex_bytes(stream.get("extradata", "")))
-               for stream in payload.get("streams", [])}
-    found = set()
-    for packet in payload.get("packets", []):
-        index = packet.get("stream_index")
-        filter_ = filters.get(index)
-        data = ffprobe_hex_bytes(packet.get("data", ""))
-        if filter_ and filter_.packet(data) != data:
-            found.add(index)
-    return found

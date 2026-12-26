@@ -40,6 +40,7 @@ from core.profiles.decision import (
     VIDEO_FLAG_DOLBY_VISION,
     VIDEO_FLAG_HDR,
     VIDEO_FLAG_HDR10PLUS,
+    VIDEO_FLAG_HDR10PLUS_ADVANCED,
     build_video_flags_hex,
     apply_decision_profile,
     remux_config_to_decision_profile,
@@ -75,8 +76,8 @@ _VIDEO_IN_PLACE_GROUPS = frozenset({"width", "height", "resolution", "video_flag
 # Critère « Langue » : langue courante ou langue lue dans le fichier (règles capturées).
 _LANGUAGE_FIELDS = frozenset({"language", "file_language"})
 _KEYWORD_MATCH_FIELDS = frozenset({
-    "codec_atmos", "codec_dtsx", "video_hdr", "video_hdr10", "video_hdr10plus", "video_dolby_vision", "video_hlg",
-    "video_sdr",
+    "codec_atmos", "codec_dtsx", "video_hdr", "video_hdr10", "video_hdr10plus", "video_hdr10plus_advanced",
+    "video_dolby_vision", "video_hlg", "video_sdr",
 })
 
 
@@ -521,6 +522,7 @@ class DecisionProfileEditorDialog(QDialog):
         self._match_height.setSpecialValueText("—")
         self._video_hdr = QCheckBox(translate_text("HDR"))
         self._video_hdr10plus = QCheckBox(translate_text("HDR10+"))
+        self._video_hdr10plus_advanced = QCheckBox(translate_text("HDR10+ Adv"))
         self._video_dolby_vision = QCheckBox(translate_text("Dolby Vision"))
         self._match_keywords = KeywordLineEdit()
         self._match_keywords.setPlaceholderText(translate_text("{flag_visual_impaired}, {codec_atmos}"))
@@ -548,6 +550,7 @@ class DecisionProfileEditorDialog(QDialog):
         video_flags_row = QHBoxLayout()
         video_flags_row.addWidget(self._video_hdr)
         video_flags_row.addWidget(self._video_hdr10plus)
+        video_flags_row.addWidget(self._video_hdr10plus_advanced)
         video_flags_row.addWidget(self._video_dolby_vision)
         video_flags_row.addStretch()
         match_grid.addWidget(QLabel("HDR"), 6, 0)
@@ -613,6 +616,7 @@ class DecisionProfileEditorDialog(QDialog):
             self._match_height,
             self._video_hdr,
             self._video_hdr10plus,
+            self._video_hdr10plus_advanced,
             self._video_dolby_vision,
             self._match_keywords,
             self._match_preferred_keywords,
@@ -688,7 +692,9 @@ class DecisionProfileEditorDialog(QDialog):
     @classmethod
     def _is_alias_scope(cls, text: str) -> bool:
         scope = cls._alias_scope_key(text)
-        return scope == "*" or scope in KEYWORD_CATEGORIES_FLAT
+        # Graphies des noms de sortie comprises : {video-hdr10plus-advanced}, hdr10plus_advanced.
+        name = scope.replace("-", "_")
+        return scope == "*" or name in KEYWORD_CATEGORIES_FLAT or f"video_{name}" in KEYWORD_CATEGORIES_FLAT
 
     @classmethod
     def _parse_aliases(cls, text: str) -> dict[str, dict[str, str]]:
@@ -813,6 +819,7 @@ class DecisionProfileEditorDialog(QDialog):
             self._match_height,
             self._video_hdr,
             self._video_hdr10plus,
+            self._video_hdr10plus_advanced,
             self._video_dolby_vision,
             self._match_keywords,
             self._match_preferred_keywords,
@@ -842,6 +849,7 @@ class DecisionProfileEditorDialog(QDialog):
             self._match_height.setValue(0)
             self._video_hdr.setChecked(False)
             self._video_hdr10plus.setChecked(False)
+            self._video_hdr10plus_advanced.setChecked(False)
             self._video_dolby_vision.setChecked(False)
             self._match_keywords.clear()
             self._match_preferred_keywords.clear()
@@ -870,6 +878,7 @@ class DecisionProfileEditorDialog(QDialog):
             self._match_height.setValue(int(flat.get("height") or 0))
             self._video_hdr.setChecked(bool(flat.get("video_hdr")))
             self._video_hdr10plus.setChecked(bool(flat.get("video_hdr10plus")))
+            self._video_hdr10plus_advanced.setChecked(bool(flat.get("video_hdr10plus_advanced")))
             self._video_dolby_vision.setChecked(bool(flat.get("video_dolby_vision")))
             self._match_keywords.setText(", ".join(flat.get("keywords", [])))
             self._match_preferred_keywords.setText(", ".join(flat.get("preferred_keywords", [])))
@@ -909,6 +918,7 @@ class DecisionProfileEditorDialog(QDialog):
             self._match_height,
             self._video_hdr,
             self._video_hdr10plus,
+            self._video_hdr10plus_advanced,
             self._video_dolby_vision,
             self._match_keywords,
             self._match_preferred_keywords,
@@ -1097,7 +1107,8 @@ class DecisionProfileEditorDialog(QDialog):
                 }
             )
         items = by_group["video_flags"] = []
-        if self._video_hdr.isChecked() or self._video_hdr10plus.isChecked() or self._video_dolby_vision.isChecked():
+        if any(box.isChecked() for box in (self._video_hdr, self._video_hdr10plus, self._video_hdr10plus_advanced,
+                                           self._video_dolby_vision)):
             items.append(
                 {
                     "field": "video_flags_hex",
@@ -1107,6 +1118,7 @@ class DecisionProfileEditorDialog(QDialog):
                         height=height,
                         hdr=self._video_hdr.isChecked(),
                         hdr10plus=self._video_hdr10plus.isChecked(),
+                        hdr10plus_advanced=self._video_hdr10plus_advanced.isChecked(),
                         dolby_vision=self._video_dolby_vision.isChecked(),
                     ),
                     "required": False,
@@ -1202,14 +1214,16 @@ class DecisionProfileEditorDialog(QDialog):
             # Seules les cases modifiées depuis le chargement basculent leur bit (masques multiples : les autres bits
             # de chaque masque restent les siens).
             bits = self._parse_video_flags(item.get("value"))
-            loaded = self._loaded_match_groups.get("video_flags") or (None, None, None)
+            loaded = self._loaded_match_groups.get("video_flags") or (None, None, None, None)
             for flag, checked, initial in zip(
-                    (VIDEO_FLAG_HDR, VIDEO_FLAG_HDR10PLUS, VIDEO_FLAG_DOLBY_VISION),
+                    (VIDEO_FLAG_HDR, VIDEO_FLAG_HDR10PLUS, VIDEO_FLAG_HDR10PLUS_ADVANCED, VIDEO_FLAG_DOLBY_VISION),
                     (self._video_hdr.isChecked(), self._video_hdr10plus.isChecked(),
-                     self._video_dolby_vision.isChecked()),
+                     self._video_hdr10plus_advanced.isChecked(), self._video_dolby_vision.isChecked()),
                     loaded):
                 if checked != initial:
                     bits = bits | flag if checked else bits & ~flag
+            if bits & VIDEO_FLAG_HDR10PLUS_ADVANCED:  # mêmes bits qu'une règle neuve
+                bits |= VIDEO_FLAG_HDR10PLUS | VIDEO_FLAG_HDR
             if not bits:
                 return None
             edited["value"] = f"0x{bits:08X}"
@@ -1233,7 +1247,7 @@ class DecisionProfileEditorDialog(QDialog):
             "height": self._match_height.value(),
             "resolution": (self._match_width.value(), self._match_height.value()),
             "video_flags": (self._video_hdr.isChecked(), self._video_hdr10plus.isChecked(),
-                            self._video_dolby_vision.isChecked()),
+                            self._video_hdr10plus_advanced.isChecked(), self._video_dolby_vision.isChecked()),
             "keywords": self._match_keywords.text(),
             "preferred": self._match_preferred_keywords.text(),
         }
@@ -1526,6 +1540,7 @@ class DecisionProfileEditorDialog(QDialog):
                 flags = self._parse_video_flags(value)
                 flat["video_hdr"] = bool(flags & VIDEO_FLAG_HDR)
                 flat["video_hdr10plus"] = bool(flags & VIDEO_FLAG_HDR10PLUS)
+                flat["video_hdr10plus_advanced"] = bool(flags & VIDEO_FLAG_HDR10PLUS_ADVANCED)
                 flat["video_dolby_vision"] = bool(flags & VIDEO_FLAG_DOLBY_VISION)
             elif field == "flags" and item.get("op") in {"missing", "not_exists"}:
                 flat["flags"].append("{none}")
@@ -1542,6 +1557,7 @@ class DecisionProfileEditorDialog(QDialog):
                 "video_hdr",
                 "video_hdr10",
                 "video_hdr10plus",
+                "video_hdr10plus_advanced",
                 "video_dolby_vision",
                 "video_hlg",
                 "video_sdr",
@@ -1680,6 +1696,7 @@ class DecisionProfileEditorDialog(QDialog):
             "video_hdr",
             "video_hdr10",
             "video_hdr10plus",
+            "video_hdr10plus_advanced",
             "video_dolby_vision",
             "video_hlg",
             "video_sdr",

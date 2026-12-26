@@ -275,6 +275,10 @@ def audit(snapshot: HdrSnapshot, dovi: DoviAnalysis | None = None,
     if snapshot.is_pq and (snapshot.bit_depth or 10) < 10:
         findings.append(Finding(Severity.WARN, "format", translate_text("PQ en {bits} bits : postérisation probable",
                                                                        bits=snapshot.bit_depth)))
+    if snapshot.hdr10plus_advanced:
+        findings.append(Finding(Severity.INFO, "hdr10plus", translate_text(
+            "HDR10+ Advanced présent"), translate_text(
+            "Ni analysé ni modifiable : il reste dans le flux tel quel. Seul le HDR10+ classique est traité.")))
     findings.extend(_static_checks(snapshot, dovi, hdr10plus, measurement))
     if dovi is not None:
         findings.extend(_l6_checks(snapshot, dovi))

@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from core.closed_captions import CaptionFilter, caption_codec
+from .content_encoding import TrackEncodings, decoded_track_entry, track_encodings
 from .ebml import binary_element, element
 from .ids import ATTACHMENTS_ID, CHAPTERS_ID, CODEC_PRIVATE_ID, TAGS_ID
 from .mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaMuxTrack, deterministic_uid128
@@ -14,12 +15,18 @@ from .reader import MatroskaReader, _split_laces, payload_children
 
 def filter_caption_plan(plan: MatroskaMuxPlan) -> MatroskaMuxPlan:
     filters = {}
+    decoders: dict[int, TrackEncodings] = {}
     tracks = []
     for track in plan.tracks:
         source = track.source_track
         if track.remove_closed_captions and source.track_type == 1:
             if not caption_codec(source.codec_id):
                 raise ValueError(f"Retrait EIA-608/708 non pris en charge pour {source.codec_id}")
+            encodings = track_encodings(source)
+            if encodings:  # piste compressée : filtrée, donc écrite, sans compression
+                decoders[track.output_number] = encodings
+                source = replace(source, codec_private=encodings.decode_private(source.codec_private),
+                                 raw_entry=decoded_track_entry(source))
             filter_ = CaptionFilter(source.codec_id, source.codec_private)
             filters[track.output_number] = filter_
             private = filter_.private(source.codec_private)
@@ -39,6 +46,7 @@ def filter_caption_plan(plan: MatroskaMuxPlan) -> MatroskaMuxPlan:
         if filter_ is None:
             return packet
         block = packet.block
+        encodings = decoders.get(packet.output_track_number)
         codec_state = block.codec_state
         if codec_state:
             filter_ = CaptionFilter(filter_.codec, codec_state)
@@ -46,7 +54,7 @@ def filter_caption_plan(plan: MatroskaMuxPlan) -> MatroskaMuxPlan:
             codec_state = filter_.private(codec_state)
         if block.lace_count > 1 and block.encoded_frames_payload:
             frames = _split_laces(block.encoded_frames_payload, block.flags)
-            rewritten = tuple(filter_.packet(frame) for frame in frames)
+            rewritten = tuple(filter_.packet(encodings.decode_frame(frame) if encodings else frame) for frame in frames)
             if rewritten == frames and codec_state == block.codec_state:
                 return packet
             # Reconstituer un lacing Xiph, même si les tailles ont changé.
@@ -56,7 +64,7 @@ def filter_caption_plan(plan: MatroskaMuxPlan) -> MatroskaMuxPlan:
             block = replace(block, payload=rewritten[0], encoded_frames_payload=header + b"".join(rewritten),
                             flags=(block.flags & ~6) | 2, lacing_mode=1, codec_state=codec_state)
         else:
-            data = filter_.packet(block.payload)
+            data = filter_.packet(encodings.decode_frame(block.payload) if encodings else block.payload)
             if data == block.payload and codec_state == block.codec_state:
                 return packet
             block = replace(block, payload=data, codec_state=codec_state)

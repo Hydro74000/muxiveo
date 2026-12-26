@@ -13282,5 +13282,21 @@
   "Répliques à relire (caractère peu sûr, image sans texte), l'image au-dessus de son texte.": {
     "fra": "Répliques à relire (caractère peu sûr, image sans texte), l'image au-dessus de son texte.",
     "eng": "Cues to review (uncertain character, image without text), the image above its text."
+  },
+  "HDR10+ Advanced présent": {
+    "fra": "HDR10+ Advanced présent",
+    "eng": "HDR10+ Advanced present"
+  },
+  "Ni analysé ni modifiable : il reste dans le flux tel quel. Seul le HDR10+ classique est traité.": {
+    "fra": "Ni analysé ni modifiable : il reste dans le flux tel quel. Seul le HDR10+ classique est traité.",
+    "eng": "Neither analysed nor editable: it stays in the stream unchanged. Only regular HDR10+ is processed."
+  },
+  "Le HDR10+ Advanced de Film 2 n'est pas transféré (HDR10+ classique seulement).": {
+    "fra": "Le HDR10+ Advanced de Film 2 n'est pas transféré (HDR10+ classique seulement).",
+    "eng": "HDR10+ Advanced from Film 2 is not transferred (regular HDR10+ only)."
+  },
+  "HDR10+ Adv": {
+    "fra": "HDR10+ Adv",
+    "eng": "HDR10+ Adv"
   }
 }

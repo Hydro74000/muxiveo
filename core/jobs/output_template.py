@@ -292,8 +292,11 @@ def _render_generic_track_value(tracks: list[TrackEntry], keyword: str, mode: st
 
     def value_for(track: TrackEntry) -> str:
         values = keyword_registry.track_field_values(track, variables=variables)
-        rendered = _stringify_track_value(field, values.get(field, ""))
-        return keyword_registry.render_alias(field, rendered, variables)
+        if field in values:
+            return keyword_registry.render_alias(field, _stringify_track_value(field, values[field]), variables)
+        name = f"{_track_group(track)}_{field}"  # {video-hdr10plus} → video_hdr10plus
+        rendered = _stringify_track_value(name, values.get(name, ""))
+        return keyword_registry.render_alias(name, rendered, variables, synonyms=(name.replace("_", "-"), field))
 
     if mode == "all":
         return _join_unique(value_for(track) for track in tracks)
@@ -319,6 +322,7 @@ def _bool_keyword_label(field: str) -> str:
         "video_hdr": "HDR",
         "video_hdr10": "HDR",
         "video_hdr10plus": "HDR10P",
+        "video_hdr10plus_advanced": "HDR10P.Adv",
         "video_dolby_vision": "DV",
         "video_hlg": "HLG",
         "video_sdr": "SDR",
@@ -506,6 +510,8 @@ def _video_resolution_score(track: TrackEntry) -> int:
 
 def _video_hdr_score(track: TrackEntry) -> int:
     flags = keyword_registry.video_characteristic_flags(track)
+    if flags & keyword_registry.VIDEO_FLAG_HDR10PLUS_ADVANCED:
+        return 50
     if flags & keyword_registry.VIDEO_FLAG_HDR10PLUS:
         return 40
     if flags & keyword_registry.VIDEO_FLAG_HDR10:

@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from core.bluray_dovi import BluRayDolbyVision
 from core.i18n import translate_text
-from core.inspector import AttachmentInfo, FileInfo, HDRType, VideoTrack
+from core.inspector import AttachmentInfo, FileInfo, VideoTrack
 
 
 MUX_BACKENDS = frozenset({"auto", "native", "ffmpeg"})
@@ -415,7 +415,7 @@ def _native_enabled_flags(info: FileInfo) -> dict[int, bool]:
 def video_display_info(v: VideoTrack) -> str:
     """Colonne « Info » d'une piste vidéo : définition, HDR (dont FEL / MEL une fois lu), cadence."""
     parts: list[str] = [v.resolution]
-    if v.hdr_type != HDRType.NONE:
+    if v.is_hdr:
         parts.append(v.hdr_label)
     if v.frame_rate:
         fr = v.frame_rate

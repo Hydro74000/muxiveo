@@ -1522,7 +1522,7 @@ class HdrStudio(QWidget):
         snapshot = report.snapshot
         badges = QHBoxLayout()
         badges.setSpacing(scale(6))
-        palette = {"Dolby Vision": C.PURPLE, "HDR10+": C.WARN, "HDR10": C.INFO, "PQ": C.INFO, "HLG": C.OK}
+        palette = {"Dolby Vision": C.PURPLE, "HDR10+": C.WARN, "HDR10+ Adv": C.WARN, "HDR10": C.INFO, "PQ": C.INFO, "HLG": C.OK}
         for name in snapshot.formats:
             badges.addWidget(_badge(name, palette.get(name, C.TEXT_SEC)))
         badges.addStretch()

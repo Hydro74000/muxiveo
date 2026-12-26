@@ -36,7 +36,7 @@ from core.frame_count import reliable_frame_count
 from core.workflows.encode.runtime.frame_count_guard import MetadataAdjustment
 from core.workflows.merge_dovi_align.session import AlignmentMode, AlignmentOptions
 from core.workflows.merge_dovi import (
-    DoviProfile, FrameCountResult, HdrState,
+    HDR10PLUS_ADVANCED_NOT_TRANSFERRED, DoviProfile, FrameCountResult, HdrState,
     MergeDoviFailure, MergeDoviWorkflow, StepResult, WorkflowStep, probe_hdr_state,
 )
 from ui.confirm import confirm_output, ValidationOverridePrompt
@@ -532,6 +532,8 @@ class _ConfigSection(QWidget):
         if film1.has_hdr10plus and film2.has_hdr10plus:
             warn = True
             lines.append(translate_text("Le HDR10+ de Film 1 sera remplacé par celui de Film 2."))
+        if film2.has_hdr10plus_advanced:
+            lines.append(translate_text(HDR10PLUS_ADVANCED_NOT_TRANSFERRED))
         self._hdr_hint.setText("\n".join(lines))
         self._hdr_hint.setStyleSheet(
             f"color: {_C.WARN if warn else _C.TEXT_SEC}; font-size: 11px; "
@@ -865,6 +867,8 @@ class MergeDoviPanel(QWidget):
     tool_output = Signal(str, str)
     #: Alignement forcé accepté (décision DC) : relance par la barre d'exécution, même chemin que « Lancer ».
     forced_rerun_requested = Signal()
+    #: Comptes d'images et HDR lus en arrière-plan : (Film 1, Film 2, résultat).
+    _probe_ready = Signal(object, object, object)
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -877,6 +881,7 @@ class MergeDoviPanel(QWidget):
         self._build_ui()
         apply_translations(self)
         self._init_workflow()
+        self._probe_ready.connect(self._on_probe_ready, Qt.ConnectionType.QueuedConnection)
         for combo in self.findChildren(QComboBox):
             combo.currentIndexChanged.connect(self._notify_ready)
         for edit in self.findChildren(QLineEdit):
@@ -1285,7 +1290,7 @@ class MergeDoviPanel(QWidget):
     def _refresh_framecounts(self) -> None:
         """
         Lit les frame counts et l'état HDR des deux fichiers dans un thread
-        secondaire et met à jour l'UI via QTimer.singleShot (thread-safe).
+        secondaire ; résultat rendu au thread Qt par ``_probe_ready``.
         """
         film1 = self._file_section.film1
         film2 = self._file_section.film2
@@ -1308,22 +1313,24 @@ class MergeDoviPanel(QWidget):
             fc1  = fc(film1)
             fc2  = fc(film2)
             diff = abs(fc2 - fc1) if fc1 is not None and fc2 is not None else None
-            hdr1 = probe_hdr_state(film1, mediainfo_bin)
-            hdr2 = probe_hdr_state(film2, mediainfo_bin)
+            hdr1 = probe_hdr_state(film1, mediainfo_bin, ffprobe_bin)
+            hdr2 = probe_hdr_state(film2, mediainfo_bin, ffprobe_bin)
             return FrameCountResult(fc1, fc2, diff), hdr1, hdr2
 
         def _done(future) -> None:
             try:
-                result = future.result()
-                # QTimer.singleShot est thread-safe : repasse dans le thread Qt
-                QTimer.singleShot(0, lambda r=result: self._apply_probe(*r))
+                self._probe_ready.emit(film1, film2, future.result())
             except Exception:
-                pass
+                pass  # lecture impossible, ou panneau fermé entre-temps
 
         executor = ThreadPoolExecutor(max_workers=1)
         f = executor.submit(_read)
         f.add_done_callback(_done)
         executor.shutdown(wait=False)
+
+    def _on_probe_ready(self, film1: Path, film2: Path, probe: tuple[FrameCountResult, HdrState, HdrState]) -> None:
+        if (film1, film2) == (self._file_section.film1, self._file_section.film2):  # sinon : fichiers changés depuis
+            self._apply_probe(*probe)
 
     def _apply_probe(self, result: FrameCountResult, hdr1: HdrState, hdr2: HdrState) -> None:
         self._framecount_bar.set_result(result)

@@ -341,7 +341,7 @@ Keywords de renommage disponibles :
 {title} {source_title} {file_title}
 {codec} {codec_raw} {codec_name} {channels} {channel_layout} {audio_object} {atmos} {dtsx}
 {resolution} {width} {height} {hdr} {video_flags_hex}
-{video_hdr} {video_hdr10} {video_hdr10plus}
+{video_hdr} {video_hdr10} {video_hdr10plus} {video_hdr10plus_advanced}
 {video_dolby_vision} {video_hlg} {video_sdr}
 {flags} {flag_enabled} {flag_default} {flag_forced}
 {flag_hearing_impaired} {flag_visual_impaired}

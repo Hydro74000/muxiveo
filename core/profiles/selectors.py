@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from core.lang_tags import Rfc5646LanguageTags
+from core.profiles.keywords import HDR10PLUS_ADVANCED_RE
 from core.workflows.common.sync_rewrite import (
     audio_bitrate_kbps_from_display_info,
     normalized_sync_rewrite_mode,
@@ -36,6 +37,7 @@ VIDEO_FLAG_HDR10PLUS = 0x00000040
 VIDEO_FLAG_DOLBY_VISION = 0x00000080
 VIDEO_FLAG_HLG = 0x00000100
 VIDEO_FLAG_SDR = 0x00000200
+VIDEO_FLAG_HDR10PLUS_ADVANCED = 0x00000400
 VIDEO_FLAG_BIT_DEPTH_8 = 0x00001000
 VIDEO_FLAG_BIT_DEPTH_10 = 0x00002000
 VIDEO_FLAG_BIT_DEPTH_12 = 0x00004000
@@ -236,6 +238,8 @@ def _video_characteristic_flags(track: TrackEntry) -> int:
         flags |= VIDEO_FLAG_DOLBY_VISION
     if has_hdr10plus:
         flags |= VIDEO_FLAG_HDR10PLUS
+        if HDR10PLUS_ADVANCED_RE.search(text):
+            flags |= VIDEO_FLAG_HDR10PLUS_ADVANCED
     elif has_hdr10:
         flags |= VIDEO_FLAG_HDR10
     if has_hlg:

@@ -46,6 +46,7 @@ class InspectRequest(Model):
 
 #: Type HDR publié par son libellé (``HDRType.label``).
 _HDR_LABEL = {"enum": [kind.label() for kind in HDRType]}
+_HDR_DISPLAY = "HDR affiché : profil Dolby Vision, FEL / MEL, HDR10+ Advanced (« HDR10+ Adv »)."
 
 
 def _track_schema(cls: type, kind: str) -> dict[str, Any]:
@@ -53,6 +54,9 @@ def _track_schema(cls: type, kind: str) -> dict[str, Any]:
     schema = dataclass_schema(cls, exclude=("raw",), overrides={"hdr_type": _HDR_LABEL})
     schema["properties"]["type"] = {"const": kind}
     schema["required"].append("type")
+    if cls is VideoTrack:
+        schema["properties"]["hdr_label"] = {"type": "string", "description": _HDR_DISPLAY}
+        schema["required"].append("hdr_label")
     return schema
 
 
@@ -78,6 +82,7 @@ class InspectedFile(Model):
     bit_rate: int | None = field()
     title: str = field()
     hdr_type: str = field(schema=_HDR_LABEL)
+    hdr_label: str = field(description=_HDR_DISPLAY)
     frame_count: int | None = field(description="Nombre d'images validé par l'inspection, sinon null.")
     tag_count: int = field()
     global_tags: dict[str, str] = field()

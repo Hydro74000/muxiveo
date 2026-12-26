@@ -5,17 +5,19 @@ from dataclasses import replace
 import shutil
 import subprocess
 import time
+import zlib
 
 import pytest
 from PySide6.QtCore import Qt
 
-from core.closed_captions import CaptionFilter, detect_matroska_captions
+from core.closed_captions import CaptionFilter
 from core.h26x_sei import build_sei_rbsp
 from core.inspector import FileInspector
 from core.i18n import translate_text
 from core.matroska.mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaMuxTrack
 from core.matroska.reader import MatroskaReader
 from core.matroska.writer import MatroskaWriter
+from core.stream_sei_probe import probe_matroska_sei
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry, tracks_from_file_info
 
 CC = b"\xb5\x00\x31GA94\x03\x41\x00\xfc\x94\x20\xff"
@@ -153,6 +155,31 @@ def test_filter_handles_all_frames_in_laced_video_blocks(caption_source, tmp_pat
     assert rewritten.timestamp_ns == block.timestamp_ns
 
 
+def test_compressed_video_track_is_filtered_and_written_without_compression(caption_source, tmp_path):
+    from core.matroska.content_encoding import track_encodings
+    from core.matroska.ebml import element
+    from core.matroska.ids import CONTENT_COMPRESSION_ID, CONTENT_ENCODING_ID, CONTENT_ENCODINGS_ID
+    source, _ = caption_source
+    reader = MatroskaReader(source)
+    video = reader.tracks()[0]
+    step = element(CONTENT_ENCODING_ID, element(CONTENT_COMPRESSION_ID, b""))
+    compressed = replace(video, raw_entry=video.raw_entry + element(CONTENT_ENCODINGS_ID, step))
+    blocks = list(reader.blocks(track_numbers={video.number}))
+
+    def write(name, remove):
+        MatroskaWriter().write(MatroskaMuxPlan(
+            tmp_path / name, (MatroskaMuxTrack(source, compressed, 1, 1, patch_language=False, patch_name=False,
+                                               patch_flags=False, remove_closed_captions=remove),),
+            tuple(MatroskaMuxPacket(1, replace(block, payload=zlib.compress(block.payload)), index)
+                  for index, block in enumerate(blocks)), timestamp_scale_ns=reader.timestamp_scale_ns()))
+        return tmp_path / name
+    assert probe_matroska_sei(write("zlib.mkv", False)).captions == {0}
+    output = write("filtered.mkv", True)
+    assert not track_encodings(MatroskaReader(output).tracks()[0]) and not probe_matroska_sei(output).captions
+    filter_ = CaptionFilter(video.codec_id, video.codec_private)
+    assert [block.payload for block in MatroskaReader(output).blocks()] == [filter_.packet(b.payload) for b in blocks]
+
+
 def test_caption_rewrite_preserves_container_application_metadata(caption_source, tmp_path):
     from core.matroska.closed_captions import strip_candidate_captions
     source, _ = caption_source
@@ -161,7 +188,7 @@ def test_caption_rewrite_preserves_container_application_metadata(caption_source
     original_apps = MatroskaReader(candidate).segment_info_apps()
     strip_candidate_captions(candidate, {0})
     assert MatroskaReader(candidate).segment_info_apps() == original_apps
-    assert not detect_matroska_captions(candidate)
+    assert not probe_matroska_sei(candidate).captions
 
 
 def test_stopping_filtered_stream_closes_its_source(caption_source, tmp_path):
@@ -216,7 +243,7 @@ def test_real_remux_retains_or_removes_cc_without_reencoding(qt_app, caption_sou
         qt_app.processEvents()
         time.sleep(0.01)
     assert result and result[0][0], result
-    assert bool(detect_matroska_captions(config.output)) is not remove
+    assert bool(probe_matroska_sei(config.output).captions) is not remove
     before = list(MatroskaReader(source).blocks())
     after = list(MatroskaReader(config.output).blocks())
     assert len(before) == len(after)

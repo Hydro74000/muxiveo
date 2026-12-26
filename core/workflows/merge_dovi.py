@@ -44,11 +44,14 @@ from typing import Any, Callable
 from PySide6.QtCore import QObject, Signal
 from core.dovi_profile_detector import DoviProfileDetector, DoviSubProfile
 from core.frame_count import reliable_frame_count
-from core.subprocess_utils import format_returncode, kill_process_tree, run_cancellable_capture, subprocess_text_kwargs
+from core.subprocess_utils import (
+    ProbeCancelledError, format_returncode, kill_process_tree, run_cancellable_capture, subprocess_text_kwargs,
+)
 from core.workflows.common.validation_override import ValidationOverride, accept_validation_override
 from core.workflows.common.validation_override import validate_final_output
 from core.runner import TaskCancelledError
 from core.matroska.validation import validate_matroska_output
+from core.stream_sei_probe import has_hdr10plus_advanced
 from core.subtitle_codec import plan_subtitle_codec
 from core.output_commit import ExistingPolicy, OutputBusyError, OutputRefusedError, OutputReservation
 from core.workdir import ProcessWorkDir, create_process_work_dir, filesystem_type
@@ -518,12 +521,18 @@ class StaticHdrMetadata:
         return bool(self.master_display and self.max_cll)
 
 
+HDR10PLUS_ADVANCED_NOT_TRANSFERRED = (
+    "Le HDR10+ Advanced de Film 2 n'est pas transféré (HDR10+ classique seulement).")
+
+
 @dataclass(frozen=True)
 class HdrState:
     """État HDR d'une piste vidéo, lu depuis mediainfo (``HDR_Format`` + transfert)."""
     has_dovi: bool = False
     has_hdr10plus: bool = False
     transfer: str = ""
+    #: Identifié pour l'affichage : seul le HDR10+ est transféré (``hdr10plus_tool``).
+    has_hdr10plus_advanced: bool = False
 
     @classmethod
     def from_mediainfo(cls, hdr_format: str, transfer: str) -> "HdrState":
@@ -538,7 +547,9 @@ class HdrState:
     @property
     def label(self) -> str:
         parts = ["Dolby Vision"] if self.has_dovi else []
-        if self.has_hdr10plus:
+        if self.has_hdr10plus_advanced:
+            parts.append("HDR10+ Adv")
+        elif self.has_hdr10plus:
             parts.append("HDR10+")
         elif any(k in self.transfer for k in ("hlg", "arib")):
             parts.append("HLG")
@@ -549,8 +560,8 @@ class HdrState:
         return " + ".join(parts) or "?"
 
 
-def probe_hdr_state(path: Path, mediainfo_bin: str = "mediainfo") -> HdrState:
-    """Lit l'état HDR de la première piste vidéo de ``path`` (mediainfo JSON)."""
+def probe_hdr_state(path: Path, mediainfo_bin: str = "mediainfo", ffprobe_bin: str = "ffprobe") -> HdrState:
+    """Lit l'état HDR de la première piste vidéo de ``path`` (mediainfo JSON, HDR10+ Advanced dans les paquets)."""
     try:
         result = subprocess.run(
             [mediainfo_bin, "--Output=JSON", str(path)],
@@ -561,10 +572,13 @@ def probe_hdr_state(path: Path, mediainfo_bin: str = "mediainfo") -> HdrState:
         return HdrState()
     for track in (data.get("media") or {}).get("track") or []:
         if isinstance(track, dict) and track.get("@type") == "Video":
-            return HdrState.from_mediainfo(
+            state = HdrState.from_mediainfo(
                 str(track.get("HDR_Format") or ""),
                 str(track.get("transfer_characteristics") or ""),
             )
+            if has_hdr10plus_advanced(path, ffprobe_bin):
+                state = replace(state, has_hdr10plus_advanced=True)
+            return state
     return HdrState()
 
 
@@ -1298,6 +1312,16 @@ class MergeDoviWorkflow(QObject):
         if self._cancelled:
             raise _CancelledError()
 
+    def _has_hdr10plus_advanced(self, path: Path) -> bool:
+        """Sonde bornée, interrompue par l'annulation du workflow."""
+        try:
+            return has_hdr10plus_advanced(
+                path, self._bins["ffprobe"], cancel_cb=lambda: self._cancelled,
+                run=lambda command, **kwargs: self._run_probe(command, **kwargs, **subprocess_text_kwargs()))
+        except ProbeCancelledError:
+            self._check_cancel()
+            raise
+
     # ------------------------------------------------------------------
     # Étape 1 — Validation préliminaire
     # ------------------------------------------------------------------
@@ -1396,6 +1420,8 @@ class MergeDoviWorkflow(QObject):
             self.step_progress.emit(step, f"HDR avancé détecté dans Film 2 : {flags.label}")
         elif film1_needs_sdr_to_hdr10:
             self.step_progress.emit(step, "Film 2 HDR10 statique utilisé comme référence.")
+        if self._has_hdr10plus_advanced(film2):
+            self.step_progress.emit(step, translate_text(HDR10PLUS_ADVANCED_NOT_TRANSFERRED))
         if transfer1:
             if film1_is_hdr:
                 self.step_progress.emit(step, f"Film 1 — transfert HDR confirmé ({transfer1}).")

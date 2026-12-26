@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from fractions import Fraction
 
-from core.inspector import FileInfo, HDRType, VideoTrack
+from core.inspector import HDR10PLUS_ADVANCED_LABEL, FileInfo, HDRType, VideoTrack
 from core.workflows.encode.runtime.hdr_metadata import select_mediainfo_video_track
 
 #: Primaires de référence (x, y) : R, G, B, point blanc.
@@ -63,6 +63,8 @@ class HdrSnapshot:
     #: Nombre d'images de la piste ; ``frames_exact`` : validé par la durée de la piste.
     frames: int | None
     frames_exact: bool
+    #: Identifié seulement : ni ``hdr10plus_tool`` ni les corrections ne traitent le HDR10+ Advanced.
+    hdr10plus_advanced: bool = False
 
     @property
     def is_pq(self) -> bool:
@@ -78,7 +80,9 @@ class HdrSnapshot:
         names: list[str] = []
         if self.dovi is not None:
             names.append("Dolby Vision")
-        if self.hdr10plus:
+        if self.hdr10plus_advanced:
+            names.append(HDR10PLUS_ADVANCED_LABEL)
+        elif self.hdr10plus:
             names.append("HDR10+")
         if self.is_pq:
             names.append("HDR10" if self.mastering or self.max_cll else "PQ")
@@ -234,6 +238,7 @@ def build_snapshot(info: FileInfo, stream_index: int | None = None) -> HdrSnapsh
         dovi=_dovi(track, separate_el=getattr(getattr(info, "bluray_dolby_vision", None), "base_index", None)
                    == track.index),
         hdr10plus=track.hdr_type in (HDRType.HDR10PLUS, HDRType.DOLBY_VISION_HDR10PLUS) or "2094" in hdr_format,
+        hdr10plus_advanced=track.hdr10plus_advanced,
         duration_s=duration,
         frames=frames,
         frames_exact=exact,

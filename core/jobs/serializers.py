@@ -16,6 +16,7 @@ def serialize_file_info(info: FileInfo) -> dict[str, Any]:
         payload["type"] = track_type
         if hasattr(track, "hdr_type"):
             payload["hdr_type"] = track.hdr_type.label()
+            payload["hdr_label"] = track.hdr_label
         return payload
 
     return {
@@ -28,6 +29,7 @@ def serialize_file_info(info: FileInfo) -> dict[str, Any]:
         "bit_rate": info.bit_rate,
         "title": info.title,
         "hdr_type": info.hdr_type.label(),
+        "hdr_label": info.hdr_label,
         "frame_count": info.frame_count,
         "tag_count": info.tag_count,
         "global_tags": info.global_tags,

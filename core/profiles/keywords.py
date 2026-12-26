@@ -30,9 +30,14 @@ VIDEO_FLAG_HDR10PLUS = 0x00000040
 VIDEO_FLAG_DOLBY_VISION = 0x00000080
 VIDEO_FLAG_HLG = 0x00000100
 VIDEO_FLAG_SDR = 0x00000200
+#: Toujours avec ``VIDEO_FLAG_HDR10PLUS`` : une règle « HDR10+ » retient aussi le HDR10+ Advanced.
+VIDEO_FLAG_HDR10PLUS_ADVANCED = 0x00000400
 VIDEO_FLAG_BIT_DEPTH_8 = 0x00001000
 VIDEO_FLAG_BIT_DEPTH_10 = 0x00002000
 VIDEO_FLAG_BIT_DEPTH_12 = 0x00004000
+
+#: Libellé du HDR10+ Advanced dans un texte de piste déjà en minuscules (« hdr10+ adv », « hdr10plus advanced »).
+HDR10PLUS_ADVANCED_RE = re.compile(r"hdr10(?:\+|plus)[\s._-]*adv(?:anced)?\b")
 
 VIDEO_RESOLUTION_MASK = (
     VIDEO_FLAG_RES_SD
@@ -44,6 +49,7 @@ VIDEO_HDR_MASK = (
     VIDEO_FLAG_HDR
     | VIDEO_FLAG_HDR10
     | VIDEO_FLAG_HDR10PLUS
+    | VIDEO_FLAG_HDR10PLUS_ADVANCED
     | VIDEO_FLAG_DOLBY_VISION
     | VIDEO_FLAG_HLG
     | VIDEO_FLAG_SDR
@@ -79,6 +85,7 @@ DECISION_KEYWORDS = (
     "video_hdr",
     "video_hdr10",
     "video_hdr10plus",
+    "video_hdr10plus_advanced",
     "video_dolby_vision",
     "video_hlg",
     "video_sdr",
@@ -125,6 +132,7 @@ KEYWORD_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "video_hdr",
             "video_hdr10",
             "video_hdr10plus",
+            "video_hdr10plus_advanced",
             "video_dolby_vision",
             "video_hlg",
             "video_sdr",
@@ -291,6 +299,7 @@ def build_video_flags_hex(
     hdr: bool = False,
     hdr10: bool = False,
     hdr10plus: bool = False,
+    hdr10plus_advanced: bool = False,
     dolby_vision: bool = False,
     hlg: bool = False,
     sdr: bool = False,
@@ -298,6 +307,7 @@ def build_video_flags_hex(
 ) -> str:
     """Build the reusable hexadecimal signature used by video decision rules."""
     flags = 0
+    hdr10plus = hdr10plus or hdr10plus_advanced
     if width > 0 and height > 0:
         flags |= resolution_flag(width, height)
     if hdr or hdr10 or hdr10plus or dolby_vision or hlg:
@@ -306,6 +316,8 @@ def build_video_flags_hex(
         flags |= VIDEO_FLAG_HDR10
     if hdr10plus:
         flags |= VIDEO_FLAG_HDR10PLUS
+    if hdr10plus_advanced:
+        flags |= VIDEO_FLAG_HDR10PLUS_ADVANCED
     if dolby_vision:
         flags |= VIDEO_FLAG_DOLBY_VISION
     if hlg:
@@ -340,6 +352,8 @@ def video_characteristic_flags(track: TrackEntry) -> int:
         flags |= VIDEO_FLAG_DOLBY_VISION
     if has_hdr10plus:
         flags |= VIDEO_FLAG_HDR10PLUS
+        if HDR10PLUS_ADVANCED_RE.search(text):
+            flags |= VIDEO_FLAG_HDR10PLUS_ADVANCED
     elif has_hdr10:
         flags |= VIDEO_FLAG_HDR10
     if has_hlg:
@@ -377,7 +391,7 @@ def video_hdr_label(track: TrackEntry) -> str:
     if flags & VIDEO_FLAG_DOLBY_VISION:
         parts.append("Dolby Vision")
     if flags & VIDEO_FLAG_HDR10PLUS:
-        parts.append("HDR10+")
+        parts.append("HDR10+ Adv" if flags & VIDEO_FLAG_HDR10PLUS_ADVANCED else "HDR10+")
     elif flags & VIDEO_FLAG_HDR10:
         parts.append("HDR10")
     if flags & VIDEO_FLAG_HLG:
@@ -385,6 +399,15 @@ def video_hdr_label(track: TrackEntry) -> str:
     if not parts and flags & VIDEO_FLAG_SDR:
         return "SDR"
     return " + ".join(parts)
+
+
+#: Champs dont la valeur est le libellé HDR de la piste.
+HDR_LABEL_FIELDS = frozenset({"hdr", "video_hdr", "video-hdr"})
+
+
+def legacy_hdr_label(label: Any) -> str:
+    """Libellé HDR d'avant l'identification du HDR10+ Advanced (règles et alias déjà enregistrés)."""
+    return str(label or "").replace("HDR10+ Adv", "HDR10+")
 
 
 def profile_variables(variables: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -395,7 +418,9 @@ def alias_match_key(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip()).lower()
 
 
-def render_alias(keyword: str, value: Any, variables: Mapping[str, Any] | None = None) -> str:
+def render_alias(keyword: str, value: Any, variables: Mapping[str, Any] | None = None, *,
+                 synonyms: tuple[str, ...] = ()) -> str:
+    """Remplacement défini pour ``keyword`` (ou un de ses ``synonyms``), sinon pour tous les keywords."""
     text = str(value or "").strip()
     if not text:
         return ""
@@ -404,18 +429,21 @@ def render_alias(keyword: str, value: Any, variables: Mapping[str, Any] | None =
     if not isinstance(aliases, Mapping):
         return text
 
-    needle = alias_match_key(text)
-    scopes = (str(keyword or "").strip().strip("{}"), "*")
-    for scope in scopes:
+    field = str(keyword or "").strip().strip("{}")
+    needles = [alias_match_key(text)]
+    if field in HDR_LABEL_FIELDS and alias_match_key(legacy_hdr_label(text)) != needles[0]:
+        needles.append(alias_match_key(legacy_hdr_label(text)))
+    for scope in (field, *synonyms, "*"):
         section = aliases.get(scope)
         if not isinstance(section, Mapping):
             continue
-        for source, replacement in section.items():
-            if alias_match_key(source) != needle:
-                continue
-            rendered = str(replacement or "").strip()
-            if rendered:
-                return rendered
+        for needle in needles:
+            for source, replacement in section.items():
+                if alias_match_key(source) != needle:
+                    continue
+                rendered = str(replacement or "").strip()
+                if rendered:
+                    return rendered
     return text
 
 
@@ -428,6 +456,7 @@ def keyword_to_match_field(keyword: str) -> str:
         "dolby_vision": "video_dolby_vision",
         "dovi": "video_dolby_vision",
         "hdr10plus": "video_hdr10plus",
+        "hdr10plus_advanced": "video_hdr10plus_advanced",
         "atmos": "codec_atmos",
         "dtsx": "codec_dtsx",
     }
@@ -440,6 +469,7 @@ def keyword_to_match_field(keyword: str) -> str:
         "video_hdr",
         "video_hdr10",
         "video_hdr10plus",
+        "video_hdr10plus_advanced",
         "video_dolby_vision",
         "video_hlg",
         "video_sdr",
@@ -554,6 +584,7 @@ def track_field_values(
         "video_hdr": bool(video_flags & VIDEO_FLAG_HDR),
         "video_hdr10": bool(video_flags & VIDEO_FLAG_HDR10),
         "video_hdr10plus": bool(video_flags & VIDEO_FLAG_HDR10PLUS),
+        "video_hdr10plus_advanced": bool(video_flags & VIDEO_FLAG_HDR10PLUS_ADVANCED),
         "video_dolby_vision": bool(video_flags & VIDEO_FLAG_DOLBY_VISION),
         "video_hlg": bool(video_flags & VIDEO_FLAG_HLG),
         "video_sdr": bool(video_flags & VIDEO_FLAG_SDR),

@@ -80,6 +80,10 @@ _EXCLUDED_SOURCE_TAGS: frozenset[str] = frozenset({"TITLE", "ENCODER", "CREATION
 # Enum HDR
 # =============================================================================
 
+#: Dernière évolution du HDR10 : HDR10 → HDR10+ → HDR10+ Advanced.
+HDR10PLUS_ADVANCED_LABEL = "HDR10+ Adv"
+
+
 class HDRType(Enum):
     """
     Type de métadonnées HDR détecté dans le flux vidéo principal.
@@ -134,6 +138,9 @@ class VideoTrack:
     bit_rate:        int | None   = None   # bps
     raw:             dict[str, Any] = field(default_factory=dict, repr=False)
     has_closed_captions: bool = False
+    #: HDR10+ Advanced lu dans les paquets, en général à côté du HDR10+ (``hdr_type`` : HDR10+ classique seul,
+    #: celui que les outils extraient et copient). Le remplace dans les libellés, comme HDR10+ remplace HDR10.
+    hdr10plus_advanced: bool = False
 
     @property
     def resolution(self) -> str:
@@ -143,7 +150,7 @@ class VideoTrack:
 
     @property
     def is_hdr(self) -> bool:
-        return self.hdr_type != HDRType.NONE
+        return self.hdr_type != HDRType.NONE or self.hdr10plus_advanced
 
     @property
     def hdr_label(self) -> str:
@@ -156,7 +163,7 @@ class VideoTrack:
             P8.2 → SDR (BT.709)
             P8.4 → HLG
         """
-        if self.hdr_type == HDRType.NONE:
+        if not self.is_hdr:
             return "SDR"
 
         parts: list[str] = []
@@ -173,7 +180,9 @@ class VideoTrack:
                 dv += f" {self.dovi_el_type}"
             parts.append(dv)
 
-        if self.hdr_type == HDRType.DOLBY_VISION_HDR10PLUS:
+        if self.hdr10plus_advanced:
+            parts.append(HDR10PLUS_ADVANCED_LABEL)
+        elif self.hdr_type == HDRType.DOLBY_VISION_HDR10PLUS:
             parts.append("HDR10+")
         elif self.hdr_type == HDRType.HDR10PLUS:
             parts.append("HDR10+")
@@ -361,6 +370,11 @@ class FileInfo:
     @property
     def primary_video(self) -> VideoTrack | None:
         return self.video_tracks[0] if self.video_tracks else None
+
+    @property
+    def hdr_label(self) -> str:
+        """HDR du flux vidéo principal, tel qu'affiché (profil Dolby Vision, HDR10+ Advanced)."""
+        return self.primary_video.hdr_label if self.primary_video is not None else self.hdr_type.label()
 
     @property
     def size_human(self) -> str:
@@ -670,10 +684,10 @@ class FileInspector:
                 if base is info.primary_video:
                     info.hdr_type = base.hdr_type
 
-        self._detect_closed_captions(info)
+        self._probe_first_packets(info)
 
         chapter_count = info.chapters.count if info.chapters is not None else 0
-        hdr_label = info.hdr_type.label() if info.primary_video else "Aucune piste vidéo"
+        hdr_label = info.hdr_label if info.primary_video else "Aucune piste vidéo"
         frame_count = info.frame_count if info.frame_count is not None else "?"
         self._emit_verbose(
             "Inspection terminée : "
@@ -683,27 +697,40 @@ class FileInspector:
         )
         return info
 
-    def _detect_closed_captions(self, info: FileInfo) -> None:
-        """Détecte les CC sur les paquets compressés, dans le worker d'inspection."""
-        from core.closed_captions import caption_codec, detect_matroska_captions, detect_probed_captions
+    def _probe_first_packets(self, info: FileInfo) -> None:
+        """Sous-titres embarqués et HDR10+ Advanced, lus dans les paquets compressés (worker d'inspection)."""
+        from core.matroska.content_encoding import ContentEncodingError
+        from core.stream_sei_probe import (
+            StreamSei, packets_command, probe_matroska_sei, probe_packets_sei, probed_codec,
+        )
 
-        videos = [track for track in info.video_tracks if caption_codec(track.codec)]
+        videos = [track for track in info.video_tracks if probed_codec(track.codec)]
         if not videos:
             return
-        try:
-            if "matroska" in info.format or "webm" in info.format:
-                found = detect_matroska_captions(info.path, cancel_cb=self._cancel_event.is_set if self._cancel_event else None)
-            else:
-                cmd = [self._ffprobe, "-v", "error", "-select_streams", "v", "-read_intervals", "%+#32",
-                       "-show_packets", "-show_streams", "-show_data", "-show_entries",
-                       "packet=stream_index,data:stream=index,codec_name,extradata", "-of", "json"]
-                cmd.extend(ffprobe_input_args(info.path))
-                result = self._probe(cmd)
-                found = detect_probed_captions(json.loads(result.stdout)) if not result.returncode else set()
-            for track in videos:
-                track.has_closed_captions = track.index in found
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            self._emit_verbose(f"Détection des sous-titres embarqués indisponible : {exc}")
+        found = StreamSei()
+        incomplete = removable = True
+        if "matroska" in info.format or "webm" in info.format:
+            try:
+                found = probe_matroska_sei(info.path, cancel_cb=self._cancel_event.is_set if self._cancel_event else None)
+                incomplete, reason = bool(found.interrupted), found.interrupted
+            except ProbeCancelledError as exc:
+                raise InspectionCancelled(info.path, "inspection annulée") from exc
+            except (OSError, ValueError) as exc:
+                reason = str(exc)
+                removable = not isinstance(exc, ContentEncodingError)  # compression que le filtrage natif refuse
+            if incomplete:  # fichier tronqué, bloc illisible : FFprobe complète le relevé
+                self._emit_verbose(f"Lecture native des premiers paquets vidéo interrompue : {reason}")
+        for track in videos if incomplete else ():
+            try:
+                result = self._probe(packets_command(str(self._ffprobe), ffprobe_input_args(info.path),
+                                                     stream=str(track.index)))
+                found = found.merged(probe_packets_sei(json.loads(result.stdout) if not result.returncode else {}))
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                self._emit_verbose(f"Lecture des premiers paquets de la piste vidéo {track.index} impossible "
+                                   f"(sous-titres embarqués, HDR10+ Advanced) : {exc}")
+        for track in videos:
+            track.has_closed_captions = removable and track.index in found.captions
+            track.hdr10plus_advanced = track.index in found.hdr10plus_advanced
 
     @staticmethod
     def _apply_bluray_stream_languages(info: FileInfo, path: Path) -> None:

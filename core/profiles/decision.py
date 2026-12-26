@@ -33,6 +33,7 @@ VIDEO_FLAG_RES_UHD = keyword_registry.VIDEO_FLAG_RES_UHD
 VIDEO_FLAG_HDR = keyword_registry.VIDEO_FLAG_HDR
 VIDEO_FLAG_HDR10 = keyword_registry.VIDEO_FLAG_HDR10
 VIDEO_FLAG_HDR10PLUS = keyword_registry.VIDEO_FLAG_HDR10PLUS
+VIDEO_FLAG_HDR10PLUS_ADVANCED = keyword_registry.VIDEO_FLAG_HDR10PLUS_ADVANCED
 VIDEO_FLAG_DOLBY_VISION = keyword_registry.VIDEO_FLAG_DOLBY_VISION
 VIDEO_FLAG_HLG = keyword_registry.VIDEO_FLAG_HLG
 VIDEO_FLAG_SDR = keyword_registry.VIDEO_FLAG_SDR
@@ -79,6 +80,7 @@ _FIELD_WEIGHTS = {
     "video_hdr": 12,
     "video_hdr10": 10,
     "video_hdr10plus": 12,
+    "video_hdr10plus_advanced": 12,
     "video_dolby_vision": 12,
     "video_hlg": 10,
     "video_sdr": 8,
@@ -342,6 +344,7 @@ def build_video_flags_hex(
     hdr: bool = False,
     hdr10: bool = False,
     hdr10plus: bool = False,
+    hdr10plus_advanced: bool = False,
     dolby_vision: bool = False,
     hlg: bool = False,
     sdr: bool = False,
@@ -353,6 +356,7 @@ def build_video_flags_hex(
         hdr=hdr,
         hdr10=hdr10,
         hdr10plus=hdr10plus,
+        hdr10plus_advanced=hdr10plus_advanced,
         dolby_vision=dolby_vision,
         hlg=hlg,
         sdr=sdr,
@@ -484,6 +488,12 @@ def _compile_expression_condition(condition: Mapping[str, Any]) -> dict[str, Any
     return compile_criteria_expression(str(condition.get("expr") or ""), atom_builder)
 
 
+def _any_candidate_matches(candidates: set[Any], op: str, expected: Any) -> bool:
+    """Une des formes connues de la valeur convient ; opérateur négatif : toutes doivent convenir."""
+    results = [_compare_value(candidate, op, expected) for candidate in candidates]
+    return all(results) if op in {"not_is", "ne", "!=", "not_in", "not_contains"} else any(results)
+
+
 def _condition_leaf_result(
     condition: Mapping[str, Any],
     track: TrackEntry,
@@ -527,7 +537,9 @@ def _condition_leaf_result(
         )
     elif field == "video_flags_hex":
         similarity = _video_flag_similarity_bonus(track, expected)
-        matched = _compare_value(actual, op, expected) or (
+        # Masque enregistré avant l'identification du HDR10+ Advanced : la piste garde aussi son ancienne signature.
+        legacy = f"0x{_parse_video_flags(actual) & ~VIDEO_FLAG_HDR10PLUS_ADVANCED:08X}"
+        matched = _any_candidate_matches({actual, legacy}, op, expected) or (
             similarity > 0 and op not in {"not_is", "ne", "!=", "not_contains", "not_in"}
         )
     elif field == "file_title" and op in {"is", "eq", "=="}:
@@ -539,9 +551,11 @@ def _condition_leaf_result(
         # Forme d'avant la détection de « VFQ » (fr-FR) : une règle déjà enregistrée
         # (« fr-FR » + titre VFQ) s'applique toujours ; « fr-CA » ne vise que les VFQ.
         candidates = {actual, *Rfc5646LanguageTags.legacy_track_languages(track.language, track.title)}
-        results = [_compare_value(candidate, op, expected) for candidate in candidates]
-        negative = op in {"not_is", "ne", "!=", "not_in", "not_contains"}
-        matched = all(results) if negative else any(results)
+        matched = _any_candidate_matches(candidates, op, expected)
+    elif field in keyword_registry.HDR_LABEL_FIELDS:
+        similarity = 0
+        # Une règle « HDR10+ » déjà enregistrée retient toujours une piste reconnue HDR10+ Advanced.
+        matched = _any_candidate_matches({actual, keyword_registry.legacy_hdr_label(actual)}, op, expected)
     else:
         similarity = 0
         matched = _compare_value(actual, op, expected)
@@ -729,6 +743,8 @@ def _video_flag_similarity_bonus(track: TrackEntry, expected: Any) -> int:
     if (expected_flags & VIDEO_FLAG_DOLBY_VISION) and (actual & VIDEO_FLAG_DOLBY_VISION):
         score += 5
     if (expected_flags & VIDEO_FLAG_HDR10PLUS) and (actual & VIDEO_FLAG_HDR10PLUS):
+        score += 4
+    if (expected_flags & VIDEO_FLAG_HDR10PLUS_ADVANCED) and (actual & VIDEO_FLAG_HDR10PLUS_ADVANCED):
         score += 4
     if (expected_flags & VIDEO_BIT_DEPTH_MASK) and (actual & (expected_flags & VIDEO_BIT_DEPTH_MASK)):
         score += 3

@@ -4946,7 +4946,8 @@ class EncodePanel(QWidget):
 
     def _sorted_video_hdr_badges(self, badges: tuple[str, ...]) -> list[str]:
         order = {badge: idx for idx, badge in enumerate(self._VIDEO_HDR_BADGE_ORDER)}
-        unique = list(dict.fromkeys(str(badge or "").strip().upper() for badge in badges if str(badge or "").strip()))
+        names = {"10+ADV": "10+Adv"}
+        unique = {names.get(name, name) for badge in badges if (name := str(badge or "").strip().upper())}
         return sorted(unique, key=lambda badge: (order.get(badge, len(order)), badge))
 
     def _refresh_video_source_rows(self) -> None:
@@ -5517,9 +5518,12 @@ class EncodePanel(QWidget):
             state, SourceVideoContext(hdr_type=source_hdr, dovi_profile=source_dovi_profile(source_video)),
             codec=target_codec)
         if target_codec == "copy":
-            copied = (("DV", "HDR") if copy_dv and str(state.get("dovi_profile") or "0").strip() == "2"
-                      else self._source_hdr_badges(source_hdr, source_video))
-            return (*copied, "10+") if generated and "10+" not in copied else copied
+            copied = self._source_hdr_badges(source_hdr, source_video)
+            if copy_dv and str(state.get("dovi_profile") or "0").strip() == "2":
+                # P8.1 : base HDR10 ; l'image et ses SEI HDR10+ sont recopiés.
+                copied = ("DV", *([badge for badge in copied if badge.startswith("10+")] or ["HDR"]))
+            return ((*copied, "10+") if generated and not any(badge.startswith("10+") for badge in copied)
+                    else copied)
         if bool(state.get("tonemap_to_sdr")):
             return ("SDR",)
 
@@ -5538,8 +5542,16 @@ class EncodePanel(QWidget):
 
         return tuple(badges)
 
+    @classmethod
+    def _source_hdr_badges(cls, source_hdr: HDRType, source_video: VideoTrack | None) -> tuple[str, ...]:
+        """Badges d'une image recopiée : le HDR10+ Advanced remplace HDR10+ et HDR10."""
+        badges = cls._hdr_type_badges(source_hdr, source_video)
+        if source_video is not None and source_video.hdr10plus_advanced:
+            return (*(badge for badge in badges if badge not in ("10+", "HDR")), "10+Adv")
+        return badges
+
     @staticmethod
-    def _source_hdr_badges(source_hdr: HDRType, source_video: VideoTrack | None) -> tuple[str, ...]:
+    def _hdr_type_badges(source_hdr: HDRType, source_video: VideoTrack | None) -> tuple[str, ...]:
         if source_hdr == HDRType.HDR10:
             return ("HDR",)
         if source_hdr == HDRType.HDR10PLUS:

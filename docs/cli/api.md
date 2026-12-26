@@ -42,7 +42,7 @@ refusent —, noms de `variables` et tables libres) et l'admission d'une requêt
 schéma : le client et le service rendent le même verdict (seuls l'ordre croissant des segments d'une
 calibration et ses champs non publiés relèvent de son propre contrat). Les motifs publiés marquent la fin
 du texte de façon portable (`(?![\s\S])`) : même lecture en ECMA-262 et en Python. Les résultats sont typés : fiche
-d'inspection et pistes (`hdr_type` publié par son libellé), sorties d'extraction, entrées de lots,
+d'inspection et pistes (`hdr_type` publié par son libellé, `hdr_label` : HDR affiché, HDR10+ Advanced compris ; `hdr10plus_advanced` par piste), sorties d'extraction, entrées de lots,
 réglages, presets, profils, titres Blu-ray, capacités, extensions, verdicts FEL, TMDB. Restent des
 objets décrits (contenu documenté ailleurs) : plans de `media.validate/preview`, rapports HDR, plans
 Hybrid, calibrations. Chaque document publié (catalogue, `--describe`) est autonome : toute `$ref` s'y
