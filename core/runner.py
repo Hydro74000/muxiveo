@@ -48,6 +48,9 @@ from core.subprocess_utils import (
 # Sur ces binaires on alloue un pty pour récupérer la progression en temps réel.
 _PTY_PROGRESS_TOOLS: frozenset[str] = frozenset({"dovi_tool", "hdr10plus_tool"})
 
+#: Délai laissé aux étages amont pour finir d'eux-mêmes quand l'aval a échoué (leur propre erreur est la vraie cause).
+_FAILED_PIPELINE_GRACE_S = 5.0
+
 # Pourcentage à l'intérieur d'une ligne de progression (ex : "Extracting RPU... 73%")
 _PERCENT_RE = re.compile(r"(\d{1,3})\s*%")
 # Sentinel transmis via progress_cb quand aucun progress_pct_cb n'est câblé,
@@ -889,8 +892,16 @@ class ToolRunner(QObject):
             last_proc = procs[-1]
             lines = self._pump_output(last_proc, progress_cb=progress_cb, signals=signals)
             last_proc.wait()
-            for proc in procs[:-1]:
-                proc.wait()
+            stopped: set[int] = set()
+            failed = last_proc.returncode != 0
+            for index in reversed(range(len(procs) - 1)):
+                # Aval en échec : un étage amont bloqué sur sa lecture (partage réseau) ne verrait jamais le tube fermé.
+                try:
+                    procs[index].wait(timeout=_FAILED_PIPELINE_GRACE_S if failed else None)
+                except subprocess.TimeoutExpired:
+                    kill_process_tree(procs[index], timeout=0.2)
+                    stopped.add(index)
+                failed = failed or procs[index].returncode != 0
             for reader in readers:
                 reader.join(timeout=5)
 
@@ -913,8 +924,8 @@ class ToolRunner(QObject):
                 return "\n".join(final + lines if final and final[0] not in lines else lines)
 
             results = [
-                *((stage, proc.returncode, _diagnostic(tail, final))
-                  for stage, proc, tail, final in zip(stages[:-1], procs[:-1], tails, finals)),
+                *((stage, 0 if index in stopped else proc.returncode, _diagnostic(tail, final))
+                  for index, (stage, proc, tail, final) in enumerate(zip(stages[:-1], procs[:-1], tails, finals))),
                 (stages[-1], last_proc.returncode, output[-2000:]),
             ]
             root = pipeline_root_failure(results)

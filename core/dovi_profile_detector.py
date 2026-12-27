@@ -283,16 +283,18 @@ class DoviProfileDetector:
         rpu_dir = Path(tempfile.mkdtemp(prefix="dovi_detect_"))
         rpu_bin = rpu_dir / "rpu.bin"
         try:
-            # MKV dont Tracks échappe au premier SeekHead : lu par le pipe FFmpeg ci-dessous.
+            # MKV dont Tracks échappe au premier SeekHead : lu par FFmpeg ci-dessous.
             direct = ext != ".mkv" or strict_demuxer_reads_tracks(source)
-            if is_bluray_playlist(source):
+            if is_bluray_playlist(source) or stream_index is not None or not direct or ext not in {
+                    ".mkv", ".hevc", ".h265", ".265", ".x265"}:
+                # Premières images copiées en Annex B, chaque étape bornée et annulable.
                 sample = rpu_dir / "sample.hevc"
                 mapping = "0:v:0" if stream_index is None else f"0:{int(stream_index)}"
                 try:
                     for command in (
                         [self._ffmpeg, "-nostdin", "-v", "error", *ffmpeg_input_args(source),
-                         "-map", mapping, "-c:v", "copy", "-frames:v", "100", "-fs", "33554432",
-                         "-f", "hevc", str(sample)],
+                         "-map", mapping, "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-frames:v", "100",
+                         "-fs", "33554432", "-f", "hevc", str(sample)],
                         [self._dovi_tool, "extract-rpu", "-i", str(sample), "-o", str(rpu_bin)],
                         [self._dovi_tool, "info", "-i", str(rpu_bin), "--summary"],
                     ):
@@ -300,53 +302,22 @@ class DoviProfileDetector:
                         if result.returncode:
                             return self.parse_dovi_tool_output("")
                     return self.parse_dovi_tool_output((result.stdout or "") + (result.stderr or ""))
-                except subprocess.TimeoutExpired:
+                except (subprocess.TimeoutExpired, OSError):
                     return self.parse_dovi_tool_output("")
                 finally:
                     sample.unlink(missing_ok=True)
-            if stream_index is None and direct and ext in {".mkv", ".hevc", ".h265", ".265", ".x265"}:
-                # dovi_tool / FFmpeg configurés, arguments séparés, sans shell.
-                # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-                extract = self._run_tool(
-                    [self._dovi_tool, "extract-rpu", "-i", str(source), "-l", "100", "-o", str(rpu_bin)],
-                    cancel_event,
+            # dovi_tool / FFmpeg configurés, arguments séparés, sans shell.
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+            extract = self._run_tool(
+                [self._dovi_tool, "extract-rpu", "-i", str(source), "-l", "100", "-o", str(rpu_bin)],
+                cancel_event,
+            )
+            if extract is None or extract.returncode != 0 or not rpu_bin.exists():
+                return DoviDetectionResult(
+                    sub_profile=DoviSubProfile.UNKNOWN,
+                    profile=None, level=None, bl_signal_compat_id=None,
+                    raw_source="none",
                 )
-                if extract is None or extract.returncode != 0 or not rpu_bin.exists():
-                    return DoviDetectionResult(
-                        sub_profile=DoviSubProfile.UNKNOWN,
-                        profile=None, level=None, bl_signal_compat_id=None,
-                        raw_source="none",
-                    )
-            else:
-                # MP4/MOV/TS : pipe ffmpeg → dovi_tool extract-rpu via stdin.
-                # dovi_tool / FFmpeg configurés, arguments séparés, sans shell.
-                # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-                ff = subprocess.Popen(
-                    [self._ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(source),
-                     "-map", "0:v:0" if stream_index is None else f"0:{int(stream_index)}",
-                     "-c", "copy", "-bsf:v", "hevc_mp4toannexb",
-                     "-f", "hevc", "-"],
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                )
-                pipe_kwargs = subprocess_text_kwargs()
-                pipe_kwargs.pop("stdin", None)
-                # dovi_tool / FFmpeg configurés, arguments séparés, sans shell.
-                # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-                dt = subprocess.run(
-                    [self._dovi_tool, "extract-rpu", "-", "-l", "100", "-o", str(rpu_bin)],
-                    stdin=ff.stdout, capture_output=True, check=False,
-                    **pipe_kwargs,
-                )
-                if ff.stdout is not None:
-                    ff.stdout.close()
-                ff.wait()
-                if dt.returncode != 0 or not rpu_bin.exists():
-                    return DoviDetectionResult(
-                        sub_profile=DoviSubProfile.UNKNOWN,
-                        profile=None, level=None, bl_signal_compat_id=None,
-                        raw_source="none",
-                    )
-
             try:
                 # dovi_tool / FFmpeg configurés, arguments séparés, sans shell.
                 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit

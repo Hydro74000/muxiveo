@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from fractions import Fraction
 from pathlib import Path
 from typing import cast
@@ -628,6 +629,16 @@ class TestRunnerPipeline:
         with pytest.raises(CommandError) as exc:
             ToolRunner()._run_cmd(PipelineCommand(consumer, [_PRODUCER]))
         assert exc.value.returncode == 5
+
+    def test_silent_producer_never_delays_the_failure(self, qt_app, monkeypatch):
+        """Amont bloqué sur sa lecture : il ne voit pas le tube fermé, il est arrêté et l'aval reste la cause."""
+        _ = qt_app
+        monkeypatch.setattr("core.runner._FAILED_PIPELINE_GRACE_S", 0.3)
+        started = time.monotonic()
+        with pytest.raises(CommandError) as exc:
+            ToolRunner()._run_cmd(PipelineCommand([_PY, "-c", "import sys; sys.exit(5)"],
+                                                  [[_PY, "-c", "import time; time.sleep(30)"]]))
+        assert exc.value.returncode == 5 and time.monotonic() - started < 10
 
     def test_middle_failure_is_root_cause(self, qt_app):
         """RIFE en échec (VRAM) : le décodeur tué par le pipe fermé n'est qu'une conséquence."""

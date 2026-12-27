@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from core.dovi_profile_detector import DoviSubProfile
 from core.inspector import FileInspector, HDRType
+from core.subprocess_utils import ProbeCancelledError
 from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, QualityMode, VideoEncodeSettings
 from tests.integration._synth import wait_task
 
@@ -69,6 +73,11 @@ def raw(tmp_path_factory) -> dict[str, Path]:
     built["ts"] = work / "deux.ts"
     _run("ffmpeg", "-y", "-v", "error", "-i", work / "sans_b.ts", "-i", work / "p7_sans_b.ts", "-map", "0:v",
          "-map", "1:v", "-c", "copy", built["ts"])
+    # TS seul en base SDR (P8.2) : son RPU ne dit pas la compatibilité.
+    _run("dovi_tool", "inject-rpu", "-i", x265("base_sdr", _SDR + "bframes=0"), "-r", work / "p8.bin", "-o",
+         work / "p82.hevc")
+    built["ts_sdr"] = work / "p82.ts"
+    _run("ffmpeg", "-y", "-v", "error", "-r", "24000/1001", "-i", work / "p82.hevc", "-c", "copy", built["ts_sdr"])
     return built
 
 
@@ -224,3 +233,29 @@ def test_undetermined_base_layer_is_reported(raw, tmp_path):
     workflow = _workflow()
     assert any("traitée en PQ" in line
                for line in workflow.config_warnings(workflow.resolve_dovi_sources(config)))
+
+
+def test_sdr_base_of_a_transport_stream_is_p82(raw):
+    """Descripteur absent, base SDR : la compatibilité vient du transfert, jamais P8.0 supposé."""
+    assert _workflow()._dovi_sub_profile(raw["ts_sdr"], 0, allow_tool_fallback=True) is DoviSubProfile.P8_2
+
+
+def test_probe_of_a_transport_stream_is_cancellable(raw):
+    workflow, cancel = _workflow(), threading.Event()
+    cancel.set()
+    workflow.set_probe_cancel_event(cancel)
+    with pytest.raises(ProbeCancelledError):
+        workflow._dovi_sub_profile(raw["ts"], 1, allow_tool_fallback=True)
+
+
+def test_level_of_a_copied_stream_stays_decodable(raw):
+    """UHD à 120 i/s : niveau plafonné comme par l'éditeur du muxage FFmpeg, quel que soit l'assembleur."""
+    workflow = _workflow()
+    video = VideoEncodeSettings(codec="copy", copy_dv=True, stream_index=0, source_path=raw["p8_sans_b"])
+    config = EncodeConfig(source=raw["p8_sans_b"], output=raw["p8_sans_b"].with_suffix(".mkv"), video=video,
+                          video_tracks=[video])
+    stream = {**workflow._stream_info(raw["p8_sans_b"], 0), "width": 3840, "height": 2160,
+              "r_frame_rate": "120/1", "avg_frame_rate": "120/1"}
+    with patch.object(workflow, "_stream_info", return_value=stream):
+        resolved = workflow.resolve_dovi_sources(config, allow_tool_fallback=True)
+    assert resolved.video.copied_dovi_record is not None and resolved.video.copied_dovi_record.level == 9

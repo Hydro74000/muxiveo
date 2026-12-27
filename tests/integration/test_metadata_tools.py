@@ -104,13 +104,16 @@ def test_cancelled_pipe_leaves_no_process(sources, tmp_path, qt_app):
     slow = tmp_path / "ffmpeg-lent"
     pids = tmp_path / "pids"
     slow.write_text(f"#!/bin/sh\necho $$ >> {pids}\nexec sleep 60\n")
-    slow.chmod(0o755)
+    tool = tmp_path / "dovi-suivi"
+    tool.write_text(f"#!/bin/sh\necho $$ >> {pids}\nexec dovi_tool \"$@\"\n")
+    for script in (slow, tool):
+        script.chmod(0o755)
     signals = TaskSignals()
     threading.Timer(0.6, signals.cancel).start()
     started = time.monotonic()
     with pytest.raises(TaskCancelledError):
-        extract_dovi_rpu(source=sources["mp4"][0], stream_index=0, ffmpeg_bin=str(slow), dovi_tool_bin="dovi_tool",
+        extract_dovi_rpu(source=sources["mp4"][0], stream_index=0, ffmpeg_bin=str(slow), dovi_tool_bin=str(tool),
                          output_rpu=tmp_path / "tube.bin", run_cmd=_runner(tmp_path, signals))
     assert time.monotonic() - started < 10
-    [pid] = pids.read_text().split()
-    assert not Path(f"/proc/{pid}").exists()
+    assert len(pids.read_text().split()) == 2  # FFmpeg et dovi_tool
+    assert not any(Path(f"/proc/{pid}").exists() for pid in pids.read_text().split())

@@ -334,7 +334,9 @@ from core.workflows.encode.models import (
 from core.workflows.encode.output_contract import (
     build_encode_output_contract, dovi_record_video_indexes as _dovi_record_video_indexes,
 )
-from core.matroska.editors.dovi import DolbyVisionConfigRecord, MatroskaDoviBlockAdditionEditor, minimum_dovi_level
+from core.matroska.editors.dovi import (
+    DolbyVisionConfigRecord, MatroskaDoviBlockAdditionEditor, minimum_dovi_level, sanitize_dovi_level,
+)
 from core.matroska.contract import ExpectedMatroskaAttachment
 from core.workflows.common.matroska_finalize import MatroskaOutputTransaction, PostAction
 from core.workflows.common.validation_override import ValidationOverride
@@ -3464,8 +3466,9 @@ class EncodeWorkflow(QObject):
                 first = int(stream_index) == self._first_video_stream_index(Path(source))
                 found = detector.detect_from_dovi_tool(
                     Path(source), stream_index=None if first else int(stream_index),
+                    cancel_event=self._probe_cancel_event,
                 )
-                if silent:
+                if silent or transfer:  # TS en base SDR compris (P8.2)
                     found = detector.with_base_transfer(found, transfer)
                 sub_profile = found.sub_profile
         cache[key] = sub_profile
@@ -3537,8 +3540,9 @@ class EncodeWorkflow(QObject):
         }.get(self._dovi_sub_profile(source, index, allow_tool_fallback=allow_tool_fallback), (0, 0))
         record = DolbyVisionConfigRecord(
             profile=profile, rpu_present=True, el_present=profile == 7, bl_present=True, bl_signal_compat_id=compat_id,
-            level=minimum_dovi_level(int(str(stream.get("width") or 0)), int(str(stream.get("height") or 0)),
-                                     _stream_fps(stream) or 0.0),
+            level=sanitize_dovi_level(minimum_dovi_level(
+                int(str(stream.get("width") or 0)), int(str(stream.get("height") or 0)), fps := _stream_fps(stream) or 0.0),
+                fps=fps),
         ) if profile else None
         return dataclasses.replace(video, copied_dovi_record=record, copied_dovi_unsignalled=record is None)
 

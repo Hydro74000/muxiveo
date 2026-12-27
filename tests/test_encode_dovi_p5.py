@@ -653,15 +653,8 @@ def test_l5_a01_p5_detected_per_stream_without_mediainfo(tmp_path, qt_app):
     # Repli dovi_tool ciblé : le flux choisi est extrait par FFmpeg.
     commands: list[list[str]] = []
 
-    class _Proc:
-        stdout = None
-
-        def wait(self):
-            return 0
-
-    with patch("core.dovi_profile_detector.subprocess.Popen", side_effect=lambda cmd, **kw: commands.append(cmd) or _Proc()), \
-         patch("core.dovi_profile_detector.subprocess.run",
-               side_effect=lambda cmd, **kw: __import__("subprocess").CompletedProcess(cmd, 1, "", "")):
+    with patch("core.dovi_profile_detector.run_probe",
+               side_effect=lambda cmd, **kw: commands.append(cmd) or __import__("subprocess").CompletedProcess(cmd, 1, "", "")):
         DoviProfileDetector().detect_from_dovi_tool(source, stream_index=1)
     assert commands and commands[0][commands[0].index("-map") + 1] == "0:1"
 
