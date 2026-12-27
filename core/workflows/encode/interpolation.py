@@ -440,6 +440,11 @@ def _rates_differ(left: str, right: str, *, tolerance: float = 0.001) -> bool:
     return abs(a - b) / max(a, b) > tolerance
 
 
+# Décodage plus rapide que le moteur dans tous les cas ; un fil par cœur garde une image décodée chacun (1,1 Go en 4K
+# sur 32 cœurs).
+_DECODE_THREADS = 8
+
+
 def build_decode_stage(
     ffmpeg_bin: str,
     source: Path | str,
@@ -451,6 +456,7 @@ def build_decode_stage(
 ) -> list[str]:
     """Étage 1 : décodage + filtres logiciels → y4m sur stdout."""
     cmd = [str(ffmpeg_bin), "-hide_banner", "-nostdin", "-loglevel", "error"]
+    cmd.extend(["-threads", str(_DECODE_THREADS)])
     cmd.extend(pre_input_args)
     append_ffmpeg_input_args(cmd, source)
     cmd.extend(["-map", f"0:{int(stream_index)}"])
