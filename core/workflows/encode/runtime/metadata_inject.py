@@ -67,7 +67,7 @@ from core.matroska.editors.dovi import (
     sanitize_dovi_level,
 )
 from core.matroska.hevc.access_units import HevcStreamCancelled
-from core.matroska.hevc.miniature import InjectedReader, Miniature, write_injected, write_miniature
+from core.matroska.hevc.miniature import InjectedReader, write_injected, write_miniature
 from core.matroska.writer import MatroskaWriteCancelled
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 from core.workflows.common.metadata import matroska_video_tag_args
@@ -240,22 +240,24 @@ class MetadataInjectRunner:
                 enc_video_mkv, miniature_mkv = tmp / "enc_video.mkv", tmp / "miniature.mkv"
                 current_hevc = tmp / "enc.hevc"
 
-                def _copy_track(track: VideoEncodeSettings) -> None:
-                    """Piste d'origine copiée avec ses horodatages : ses blocs reçoivent ensuite les métadonnées."""
+                def _copy_track(track: VideoEncodeSettings, *, base_only: bool = False) -> None:
+                    """Piste d'origine copiée avec ses horodatages : ses blocs reçoivent ensuite les métadonnées.
+
+                    ``base_only`` : sans la couche d'amélioration (NAL 63), que la sortie P8.1 ne garde pas."""
                     signals.progress.emit("Copie de la piste vidéo source…")
                     timed_cmd = [cb.ffmpeg_bin, "-nostdin", "-y", *cb.ffmpeg_progress_args(),
                                  *raw_input_rate_args(track, selected_video_source)]
                     append_ffmpeg_input_args(timed_cmd, selected_video_source)
                     timed_cmd.extend([
                         "-map", f"0:{int(selected_video_stream)}", "-c:v", "copy", *matroska_video_tag_args(["HEVC"]),
-                        "-an", "-sn", "-dn", *matroska_output_args(cb.ffmpeg_bin, enc_video_mkv),
+                        *(["-bsf:v", "filter_units=remove_types=63"] if base_only else []), "-an", "-sn", "-dn", *matroska_output_args(cb.ffmpeg_bin, enc_video_mkv),
                         str(enc_video_mkv),
                     ])
                     with space.writing(enc_video_mkv, src_size_est, estimated=True):
                         _run(timed_cmd)
                     _check()
 
-                def _miniature() -> Miniature:
+                def _miniature() -> int:
                     """Miniature de la piste (quelques Mo) : seule lue et réécrite par les outils de métadonnées."""
                     signals.progress.emit("Lecture des en-têtes de la vidéo…")
                     try:
@@ -263,8 +265,7 @@ class MetadataInjectRunner:
                     except MatroskaWriteCancelled as exc:
                         raise TaskCancelledError() from exc
 
-                miniature: Miniature | None = None  # copie normalisée : écrite dès la conversion
-                removed_bytes = 0
+                encoded_frames: int | None = None  # copie normalisée : compté dès la conversion
                 if dv_processing:
                     p7_router = DoviP7Router()
                     # Sous-profil de la piste encodée, jamais celui de la première vidéo du fichier.
@@ -335,11 +336,10 @@ class MetadataInjectRunner:
                             f"Conversion {p7_router_decision.sub_profile.label} "
                             f"→ P8.1 (dovi_tool convert)",
                         )
-                        # Copie : la piste garde ses tranches, seule sa miniature passe par l'outil.
+                        # Copie : l'image de base garde ses tranches, seule sa miniature passe par l'outil.
                         cb.log_info("Copie de la piste vidéo source (horodatage d'origine)")
-                        _copy_track(video)
-                        miniature = _miniature()
-                        removed_bytes = miniature.enhancement_bytes  # ``convert --discard``
+                        _copy_track(video, base_only=True)
+                        encoded_frames = _miniature()
                         signals.progress.emit(
                             f"Conversion {p7_router_decision.sub_profile.label} → P8.1…"
                         )
@@ -477,7 +477,7 @@ class MetadataInjectRunner:
                         )
 
                 if copy_video:
-                    if miniature is None:
+                    if encoded_frames is None:
                         # Un Annex B n'a pas d'horodatage (images B) : la piste d'origine le fournit.
                         cb.log_step(6, "Copie de la piste vidéo source (horodatage d'origine)")
                         _copy_track(video)
@@ -508,8 +508,8 @@ class MetadataInjectRunner:
                     finally:
                         if passlog_prefix is not None:
                             cb.cleanup_two_pass_logs_for_prefix(passlog_prefix)
-                if miniature is None:
-                    miniature = _miniature()
+                if encoded_frames is None:
+                    encoded_frames = _miniature()
                     _run([
                         cb.ffmpeg_bin, "-nostdin", "-y",
                         "-i", str(miniature_mkv),
@@ -518,7 +518,7 @@ class MetadataInjectRunner:
                         "-f", "hevc", str(current_hevc),
                     ])
                     _check()
-                signals.progress.emit(f"Vidéo prête : {miniature.frames} image(s).")
+                signals.progress.emit(f"Vidéo prête : {encoded_frames} image(s).")
 
                 request_mode = str(
                     getattr(video, "static_hdr_metadata_analysis_request", "") or ""
@@ -671,7 +671,7 @@ class MetadataInjectRunner:
                         source_stream_index=cb.video_stream_index(effective_config),
                         rpu_bin=rpu_bin if (dv_processing and rpu_bin.exists()) else None,
                         hdr10p_json=hdr10p_json if (outputs_hdr10plus(video) and hdr10p_json.exists()) else None,
-                        known_encoded_frames=miniature.frames,
+                        known_encoded_frames=encoded_frames,
                         frame_ratio=frame_ratio,
                         # HDR10+ généré (mesure ou L1) : compte source exact (paquets), jamais le raccourci
                         # « métadonnées égales au flux encodé », qui suppose une extraction de la source.
@@ -824,7 +824,7 @@ class MetadataInjectRunner:
                 else:
                     signals.progress.emit("Insertion des métadonnées dans la vidéo…")
                     try:
-                        with space.writing(wrapped_video, enc_video_mkv.stat().st_size - removed_bytes):
+                        with space.writing(wrapped_video, enc_video_mkv.stat().st_size):
                             write_injected(injected, wrapped_video)
                     except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
                         raise TaskCancelledError() from exc
@@ -856,7 +856,7 @@ class MetadataInjectRunner:
                     artifact_ms = round(1000 * stream_start_time(
                         (cb.bins.get("ffprobe") or ffprobe_beside(cb.ffmpeg_bin)), current_video_input, 0,
                     ))
-                    with space.writing(config.output, current_video_input.stat().st_size - removed_bytes):
+                    with space.writing(config.output, current_video_input.stat().st_size):
                         cb.native_assemble(
                             config,
                             intermediate=current_video_input,

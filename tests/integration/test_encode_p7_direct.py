@@ -190,7 +190,7 @@ def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, monk
             converted.append(Path(cmd[-1]).stat().st_size)
         return result
 
-    # Place prévue pour la vidéo complétée : couche d'amélioration retirée, sans quoi un disque suffisant est refusé.
+    # La couche d'amélioration, absente de la sortie, n'occupe jamais le disque (copie de départ comprise).
     written: dict[str, int] = {}
     writing = WriteSpace.writing
 

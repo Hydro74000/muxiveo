@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core.matroska.hevc.miniature import Miniature
 from core.workflows.encode.runtime import metadata_inject, multi_video, nvencc_execution
 
 
@@ -23,10 +22,10 @@ class FakeInjectedReader:
 def install(monkeypatch, *, frames: int = 1) -> type[FakeInjectedReader]:
     """Remplace les trois fonctions dans chaque route d'encodage ; rend la classe du lecteur."""
 
-    def miniature(_encoded, output, **_kwargs) -> Miniature:
+    def miniature(_encoded, output, **_kwargs) -> int:
         Path(output).parent.mkdir(parents=True, exist_ok=True)
         Path(output).write_bytes(b"\0" * 4096)
-        return Miniature(frames, 0)
+        return frames
 
     def injected(_reader, output) -> None:
         Path(output).write_bytes(b"\0" * 100_000)

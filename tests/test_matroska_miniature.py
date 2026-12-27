@@ -104,7 +104,7 @@ def _both(tmp_path: Path, pictures: list[Picture], edit=lambda p: p) -> tuple[by
     MatroskaHevcPayloadRewriter().rewrite(
         encoded_mkv=encoded, injected_hevc=_tool(encoded, tmp_path / "full.hevc", edit), output=tmp_path / "full.mkv",
         dovi_record=_RECORD, light_levels=(900, 120))
-    assert write_miniature(encoded, tmp_path / "mini.mkv").frames == len(pictures)
+    assert write_miniature(encoded, tmp_path / "mini.mkv") == len(pictures)
     reader = InjectedReader(encoded, _tool(tmp_path / "mini.mkv", tmp_path / "mini.hevc", edit), dovi_record=_RECORD,
                             light_levels=(900, 120))
     write_injected(reader, tmp_path / "out.mkv")
@@ -134,13 +134,6 @@ def test_enhancement_layer_is_kept_or_removed_as_the_tool_decides(tmp_path):
     assert small == full
     full, small, _reader = _both(tmp_path, pictures, lambda ps: [[n for n in p if n[0] >> 1 != 63] for p in ps])
     assert small == full and len(small) < sum(len(_payload(p)) for p in pictures)
-
-
-def test_enhancement_layer_size_is_reported(tmp_path):
-    pictures = _pictures()
-    layer = _nal(63, _slice(1, 900, 7))
-    encoded = _write(tmp_path / "encoded.mkv", [[*picture, layer] for picture in pictures])
-    assert write_miniature(encoded, tmp_path / "mini.mkv").enhancement_bytes == len(pictures) * (4 + len(layer))
 
 
 def test_invalid_nal_is_left_out_and_reported(tmp_path):

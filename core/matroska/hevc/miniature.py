@@ -9,7 +9,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import BinaryIO, NamedTuple
+from typing import BinaryIO
 
 from ..editors.dovi import DolbyVisionConfigRecord
 from ..mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaMuxTrack
@@ -40,13 +40,6 @@ class MiniatureError(RuntimeError):
     """Piste sans miniature possible, ou miniature et piste encodée désaccordées."""
 
 
-class Miniature(NamedTuple):
-    #: Nombre exact d'images de la piste encodée.
-    frames: int
-    #: Octets de sa couche d'amélioration Dolby Vision, absents de la sortie si l'outil la retire.
-    enhancement_bytes: int
-
-
 def _nal_type(nal: bytes) -> int:
     return (nal[0] >> 1) & 0x3F
 
@@ -70,7 +63,6 @@ class _ShrinkingReader(MatroskaReader):
     """Blocs lus par sauts : en-têtes de NAL et petites NAL seulement."""
 
     length_size = 4
-    enhancement_bytes = 0
 
     def _decode_block_header_only_stream(  # type: ignore[override]
         self, fh: BinaryIO, payload_offset: int, elem_size: int, cluster_timestamp: int, *, header: bytes,
@@ -90,8 +82,6 @@ class _ShrinkingReader(MatroskaReader):
             start, cursor = cursor + size, cursor + size + length
             if length < 2 or cursor > end:
                 raise MiniatureError("NAL de taille invalide dans la piste encodée.")
-            if _nal_type(head[size:]) == _EL_NAL_TYPE:
-                self.enhancement_bytes += size + length
             if length > _KEPT + _TAIL and _reducible(_nal_type(head[size:])):
                 nal = head[size:] + _END + _trailing_zeros(fh, cursor, length - _KEPT)
             else:
@@ -128,8 +118,8 @@ def _write_track(
         timestamp_scale_ns=reader.timestamp_scale_ns(), muxing_app=app, writing_app="Muxiveo"), cancel_cb=cancel_cb)
 
 
-def write_miniature(encoded_mkv: Path, output: Path, *, cancel_cb: Callable[[], bool] | None = None) -> Miniature:
-    """MKV de mêmes piste et horodatages, tranches réduites."""
+def write_miniature(encoded_mkv: Path, output: Path, *, cancel_cb: Callable[[], bool] | None = None) -> int:
+    """MKV de mêmes piste et horodatages, tranches réduites ; rend le nombre exact d'images."""
     reader = _ShrinkingReader(encoded_mkv)
     video, reader.length_size = _single_video(reader)
     count = 0
@@ -141,7 +131,7 @@ def write_miniature(encoded_mkv: Path, output: Path, *, cancel_cb: Callable[[], 
             yield block
 
     _write_track(reader, video, blocks(), output, app="Muxiveo miniature", number=video.number, cancel_cb=cancel_cb)
-    return Miniature(count, reader.enhancement_bytes)
+    return count
 
 
 def _reducible_nals(payload: bytes, size: int) -> Iterator[bytes]:

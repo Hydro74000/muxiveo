@@ -355,8 +355,7 @@ class MultiVideoPipelineRunner:
             miniature_mkv = work_dir / f"video_{index}.miniature.mkv"
             local_cleanup.append(miniature_mkv)
             try:
-                encoded_frames = write_miniature(
-                    enc_video_mkv, miniature_mkv, cancel_cb=signals._cancel_event.is_set).frames
+                encoded_frames = write_miniature(enc_video_mkv, miniature_mkv, cancel_cb=signals._cancel_event.is_set)
             except MatroskaWriteCancelled as exc:
                 raise TaskCancelledError() from exc
             run_cmd([

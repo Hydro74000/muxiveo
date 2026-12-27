@@ -252,7 +252,7 @@ def test_miniature_gives_the_file_of_the_whole_stream(tmp_path: Path, bframes: i
     encoded = _encode_hevc_mkv(tmp_path / "encoded.mkv", bframes=bframes, vf=vf)
     reference_timeline = _packet_timeline(encoded)
     injected = _inject_prefix_sei(_extract_annexb(encoded, tmp_path / "full.hevc"), tmp_path / "full_sei.hevc")
-    assert write_miniature(encoded, tmp_path / "mini.mkv").frames == len(reference_timeline)
+    assert write_miniature(encoded, tmp_path / "mini.mkv") == len(reference_timeline)
     small = _inject_prefix_sei(_extract_annexb(tmp_path / "mini.mkv", tmp_path / "mini.hevc"),
                                tmp_path / "mini_sei.hevc")
     assert small.stat().st_size < injected.stat().st_size
