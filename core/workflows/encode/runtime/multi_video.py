@@ -24,7 +24,6 @@ from core.workflows.encode.domain import (
 )
 from core.workflows.encode.hdr10plus_output import (
     generates_hdr10plus,
-    has_hdr10plus_sei,
     hdr10plus_from_source,
     outputs_hdr10plus,
 )
@@ -465,15 +464,8 @@ class MultiVideoPipelineRunner:
                         raise RuntimeError(f"Audit frame count : {exc}") from exc
                 cb.check_cancelled(signals)
 
-            if generates_hdr10plus(video) and hdr10p_json.exists() and has_hdr10plus_sei(current_hevc):
-                # Remplacement : HDR10+ de la source (copie, ou repris par l'encodeur) retiré d'abord.
-                clean_out = work_dir / f"video_{index}.sans_hdr10plus.hevc"
-                run_cmd([cb.bins["hdr10plus_tool"], "remove", "-i", str(current_hevc), "-o", str(clean_out)],
-                        f"hdr10plus-remove-{index}")
-                local_cleanup.append(clean_out)
-                remove_path(current_hevc)
-                current_hevc = clean_out
             if outputs_hdr10plus(video) and hdr10p_json.exists():
+                # Un HDR10+ déjà présent est remplacé par l'outil, image par image.
                 hdr10_out = work_dir / f"video_{index}.hdr10plus.hevc"
                 run_cmd([
                     cb.bins["hdr10plus_tool"], "inject",

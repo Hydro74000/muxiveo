@@ -39,7 +39,6 @@ from core.workflows.hevc_static_hdr_metadata import (
 )
 from core.workflows.encode.hdr10plus_output import (
     generates_hdr10plus,
-    has_hdr10plus_sei,
     hdr10plus_from_source,
     outputs_hdr10plus,
 )
@@ -771,18 +770,11 @@ class MetadataInjectRunner:
                     effective_config = config
 
                 cb.log_step(7, "Injection des métadonnées vidéo HDR")
-                if generates_hdr10plus(video) and hdr10p_json.exists() and has_hdr10plus_sei(current_hevc):
-                    # Remplacement : HDR10+ de la source (copie, ou repris par l'encodeur) retiré d'abord.
-                    out_clean = _alloc("enc_sans_hdr10p.hevc", current_hevc.stat().st_size)
-                    signals.progress.emit("Retrait du HDR10+ de la source…")
-                    _run([cb.bins["hdr10plus_tool"], "remove", "-i", str(current_hevc), "-o", str(out_clean)])
-                    _free(current_hevc)
-                    current_hevc = out_clean
-                    _check()
                 if outputs_hdr10plus(video) and hdr10p_json.exists():
                     cur_size = current_hevc.stat().st_size
                     out_hdr10p = _alloc("enc_hdr10p.hevc", cur_size)
                     signals.progress.emit("Injection métadonnées HDR10+…")
+                    # Un HDR10+ déjà présent (copie, ou repris par l'encodeur) est remplacé par l'outil, image par image.
                     _run([
                         cb.bins["hdr10plus_tool"], "inject",
                         "-i", str(current_hevc),

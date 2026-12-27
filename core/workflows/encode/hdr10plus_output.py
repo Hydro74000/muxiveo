@@ -40,18 +40,6 @@ def hevc_output(video: object) -> bool:
 _HDR10PLUS_T35 = b"\xb5\x00\x3c\x00\x01\x04"
 
 
-def has_hdr10plus_sei(stream: Path, access_units: int = 64) -> bool:
-    """Le flux HEVC Annex B porte du HDR10+ (premières images : métadonnées présentes à chaque image)."""
-    from core.matroska.hevc.access_units import iter_hevc_access_units
-
-    for index, unit in enumerate(iter_hevc_access_units(Path(stream))):
-        if index >= access_units:
-            return False
-        if any(nal.nal_type in (39, 40) and _HDR10PLUS_T35 in nal.payload for nal in unit.nal_units):
-            return True
-    return False
-
-
 def hdr10plus_json_frames(path: Path) -> int | None:
     """Entrées ``SceneInfo`` (une par image) d'un JSON HDR10+, lues en flux ; None si illisible."""
     from core.hdr_inspection.json_stream import iter_json_array

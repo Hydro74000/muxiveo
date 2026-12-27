@@ -266,13 +266,12 @@ def test_copy_generation_injects_only_hdr10plus_and_keeps_dolby_vision(tmp_path)
     json_path = _generated(tmp_path)
     config = _inject_config(tmp_path, codec="copy", copy_dv=True, generate_hdr10plus=True,
                             generated_hdr10plus_json=json_path)
-    with patch.object(metadata_inject.DoviP7Router, "decide") as analyze, \
-            patch.object(metadata_inject, "has_hdr10plus_sei", return_value=True):
+    with patch.object(metadata_inject.DoviP7Router, "decide") as analyze:
         outcome = run.run(config)
     _assert_only_final_validation_failed(outcome)
     analyze.assert_not_called()  # RPU, EL et record de la piste copiée intacts
     tools = [cmd[:2] for cmd in run.commands if cmd[0] != "ffmpeg"]
-    assert ["hdr10plus_tool", "remove"] in tools and ["hdr10plus_tool", "inject"] in tools
+    assert tools.count(["hdr10plus_tool", "inject"]) == 1 and ["hdr10plus_tool", "remove"] not in tools
     assert not any(cmd[0] == "dovi_tool" for cmd in run.commands)
     assert not any(cmd[:2] == ["hdr10plus_tool", "extract"] for cmd in run.commands)
     inject = next(cmd for cmd in run.commands if cmd[:2] == ["hdr10plus_tool", "inject"])
@@ -283,8 +282,7 @@ def test_copy_generation_injects_only_hdr10plus_and_keeps_dolby_vision(tmp_path)
 def test_reencode_generation_only_injects_without_source_hdr10plus(tmp_path):
     run = _Inject(tmp_path)
     config = _inject_config(tmp_path, generate_hdr10plus=True, generated_hdr10plus_json=_generated(tmp_path))
-    with patch.object(metadata_inject, "has_hdr10plus_sei", return_value=False):
-        outcome = run.run(config)
+    outcome = run.run(config)
     _assert_only_final_validation_failed(outcome)
     assert any(cmd[:2] == ["hdr10plus_tool", "inject"] for cmd in run.commands)
     assert not any(cmd[:2] in (["hdr10plus_tool", "remove"], ["hdr10plus_tool", "extract"]) for cmd in run.commands)
@@ -308,8 +306,7 @@ def test_raw_hevc_source_is_never_deleted_in_copy(tmp_path):
                           video=_video(codec="copy", copy_dv=True, generate_hdr10plus=True,
                                        generated_hdr10plus_json=_generated(tmp_path)),
                           audio_tracks=[], copy_subtitles=False, duration_s=60.0, work_dir=tmp_path / "work")
-    with patch.object(metadata_inject, "has_hdr10plus_sei", return_value=True):
-        outcome = run.run(config)
+    outcome = run.run(config)
     _assert_only_final_validation_failed(outcome)
     assert source.is_file()  # jamais supprimée (avant : flux courant puis _free après injection)
     for cmd in run.commands:
@@ -368,8 +365,7 @@ def test_multi_copy_track_is_patched_with_the_generated_json(tmp_path):
 
     run = _Multi(tmp_path, stream_start_time=lambda path, stream: 0.0, offset_input_args=lambda ms: [])
     spec = run.spec(codec="copy", copy_dv=True, generate_hdr10plus=True, generated_hdr10plus_json=_generated(tmp_path))
-    with patch.object(multi_video, "has_hdr10plus_sei", return_value=False):
-        prepared, _cleanup = run.prepare(spec)
+    prepared, _cleanup = run.prepare(spec)
     labels = [label for label, _ in run.commands]
     copy = next(cmd for label, cmd in run.commands if label == "ffmpeg-video-1")
     assert copy[copy.index("-c:v") + 1] == "copy"  # jamais réencodée

@@ -228,3 +228,37 @@ def test_presence_audits_see_holes_the_extractors_hide(tmp_path: Path) -> None:
     assert scan_matroska_presence(mkv, 0, has_hdr10plus).missing == hdr_gaps.missing
     tail = _strip(full, tmp_path / "tail.hevc", {frames - 1: 62})
     assert scan_annexb_presence(tail, has_rpu).trailing
+
+
+@pytest.mark.skipif(not (_HDR10P and shutil.which("ffmpeg") and _has_x265()),
+                    reason="hdr10plus_tool ou libx265 absents")
+def test_hdr10plus_injection_replaces_what_the_stream_already_carries(tmp_path: Path) -> None:
+    """HDR10+ de la source présent partout ou seulement sur la fin : remplacé, sans retrait préalable."""
+    frames = 80
+    base = tmp_path / "base.hevc"
+    _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24",
+          "-frames:v", str(frames), "-pix_fmt", "yuv420p10le", "-c:v", "libx265",
+          "-x265-params", "log-level=error:bframes=3:keyint=24", "-f", "hevc", str(base)])
+    old, new = _marked_hdr10plus(tmp_path / "old.json", frames), tmp_path / "new.json"
+    document = json.loads(old.read_text(encoding="utf-8"))
+    for entry in document["SceneInfo"]:
+        entry["LuminanceParameters"]["AverageRGB"] += 500
+    new.write_text(json.dumps(document), encoding="utf-8")
+
+    def inject(source: Path, metadata: Path, name: str) -> Path:
+        _run(["hdr10plus_tool", "inject", "-i", str(source), "-j", str(metadata), "-o", str(tmp_path / name)])
+        return tmp_path / name
+
+    def carried(stream: Path) -> list[list[bytes]]:
+        """SEI HDR10+ de chaque image (``_strip`` retire aussi les autres SEI des images traitées)."""
+        return [[nal.payload for nal in unit.nal_units if nal.nal_type == 39 and has_hdr10plus([(39, nal.payload)])]
+                for unit in iter_hevc_access_units(stream)]
+
+    expected = carried(inject(base, new, "expected.hevc"))
+    assert [len(items) for items in expected] == [1] * frames
+    full = inject(base, old, "full.hevc")
+    late = _strip(full, tmp_path / "late.hevc", dict.fromkeys(range(70), 39))
+    assert [len(items) for items in carried(late)] == [0] * 70 + [1] * (frames - 70)
+    assert carried(full) != expected
+    assert carried(inject(full, new, "full_new.hevc")) == expected
+    assert carried(inject(late, new, "late_new.hevc")) == expected
