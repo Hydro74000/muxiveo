@@ -53,7 +53,7 @@ class MergeStorageInputs:
     film1_raw: bool           # Film 1 = HEVC brut (utilisé tel quel, pas d'extraction)
     film1_matroska: bool      # Film 1 MKV (sinon copie MKV dans le dossier de travail)
     sdr_to_hdr10: bool        # Film 1 SDR réencodé en HDR10
-    film1_frames: int = 0     # images de Film 1 (place des métadonnées)
+    film1_frames: int = 0     # images de Film 1 portant des métadonnées dynamiques (0 : HDR10 seul)
 
 
 @dataclass(frozen=True)
@@ -92,8 +92,8 @@ def merge_storage_phases(inputs: MergeStorageInputs) -> tuple[StoragePhase, ...]
                 StoragePhase("Assemblage final", canonical + metadata, output))
     extracted = 0 if inputs.film1_raw else v1     # film1.hevc, supprimé après la conversion
     return (
-        StoragePhase("Extraction HEVC", extracted),
-        StoragePhase("Conversion SDR → HDR10", extracted + v1),
+        StoragePhase("Extraction HEVC", extracted + metadata),
+        StoragePhase("Conversion SDR → HDR10", extracted + v1 + metadata),
         StoragePhase("Assemblage final", v1 + canonical + metadata, output),
     )
 

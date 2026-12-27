@@ -1087,7 +1087,8 @@ class MergeDoviWorkflow(QObject):
             self._check_cancel()
 
             # 3-bis — Espace disque (fichiers simultanés par phase et par volume)
-            self._step_check_storage(film1, paths, validation, frame_counts.fc1 or 0)
+            self._step_check_storage(
+                film1, paths, validation, (frame_counts.fc1 or 0) if flags.has_dovi or flags.has_hdr10plus else 0)
             self._check_cancel()
 
             # 3-ter — Mode Automatique : passe complète de Film 1 en arrière-plan pendant l'extraction.

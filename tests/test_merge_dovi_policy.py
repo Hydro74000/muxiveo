@@ -289,6 +289,30 @@ def test_storage_phases_follow_simultaneous_files() -> None:
     # Métadonnées d'un long métrage, au-delà de la marge fixe.
     phases = merge_storage_phases(_inputs(film1_frames=172_800))
     assert storage_requirement(phases, same_volume=False).work_bytes > 550 << 20
+    # Miniature de Film 2 déjà présente pendant la conversion SDR.
+    metadata = [with_metadata.work_bytes - without.work_bytes for with_metadata, without in zip(
+        merge_storage_phases(_inputs(sdr_to_hdr10=True, film1_frames=1000)),
+        merge_storage_phases(_inputs(sdr_to_hdr10=True)), strict=True)]
+    assert len(set(metadata)) == 1 and metadata[0] > 0
+
+
+@pytest.mark.parametrize(("flags", "frames"), [(HDRFlags(True, False), 10), (HDRFlags(False, False), 0)])
+def test_metadata_space_is_counted_only_when_metadata_are_injected(tmp_path, flags, frames):
+    film1 = tmp_path / "film1.mkv"
+    film1.write_bytes(b"film1")
+    wf, seen = MergeDoviWorkflow(), []
+    cast(Any, wf)._step_validate = lambda *_a: ValidationContext(
+        flags=flags, static_film1=StaticHdrMetadata(), static_film2=StaticHdrMetadata())
+    cast(Any, wf)._step_detect_dovi = lambda *_a: None
+    cast(Any, wf)._step_framecount = lambda *_a, **_k: FrameCountResult(10, 10, 0)
+
+    def check(_film1, _paths, _validation, film1_frames):
+        seen.append(film1_frames)
+        raise WorkflowError(WorkflowStep.STORAGE_CHECK, "arrêt")
+
+    cast(Any, wf)._step_check_storage = check
+    wf._run(film1, tmp_path / "film2.mkv", _paths(tmp_path, film1, owned=True), DoviProfile.P8_1)
+    assert seen == [frames]
 
 
 def test_storage_requirement_depends_on_volumes() -> None:
