@@ -170,3 +170,21 @@ def test_copy_with_dovi_normalized_to_p81_keeps_hdr10_entries_editable():
     normalized = ts.normalize_video_state(state, ctx)
     assert ts.state_allows_copy_static_hdr_edit(normalized, "copy")  # exception Copy + P8.1 + HDR10 injecté
     assert normalized["static_hdr_master_display_manual"] and normalized["static_hdr_max_cll_manual"]
+
+
+def test_static_hdr10_comes_from_the_track_itself():
+    """Deux vidéos HDR10 aux valeurs différentes : chacune garde les siennes ; piste sans valeurs : rien d'emprunté."""
+    tracks = [{"@type": "Video", "StreamOrder": "1", "MasteringDisplay_ColorPrimaries": "Display P3",
+               "MasteringDisplay_Luminance_Min": "0.0001", "MasteringDisplay_Luminance_Max": "4000",
+               "MaxCLL": "2000 cd/m2", "MaxFALL": "300 cd/m2"},
+              {"@type": "Video", "StreamOrder": "0", "MasteringDisplay_ColorPrimaries": "BT.2020",
+               "MasteringDisplay_Luminance_Min": "0.0050", "MasteringDisplay_Luminance_Max": "1000",
+               "MaxCLL": "900 cd/m2", "MaxFALL": "100 cd/m2"},
+              {"@type": "Video", "StreamOrder": "2"}]
+    data, streams = {"media": {"track": tracks}}, [{"index": 0}, {"index": 1}, {"index": 2}]
+    first, second, third = (ts.extract_hdr_meta_fields(raw, mediainfo_json=data, streams=streams) for raw in streams)
+    assert first[0].endswith("L(10000000,50)") and first[1] == "900,100"
+    assert second[0].endswith("L(40000000,1)") and second[1] == "2000,300"
+    assert third == ("", "")
+    only_second = {"media": {"track": tracks[:1]}}
+    assert ts.extract_hdr_meta_fields(streams[0], mediainfo_json=only_second, streams=streams) == ("", "")

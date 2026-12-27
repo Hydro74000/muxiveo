@@ -13,7 +13,7 @@ import json
 import re
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
@@ -1133,6 +1133,7 @@ class EncodePanel(QWidget):
                 info.path,
                 info.mediainfo_json,
                 probe_frames=False,
+                streams=[video.raw for video in info.video_tracks],
             )
 
         pass  # Fichier de sortie géré par RemuxPanel
@@ -2661,6 +2662,7 @@ class EncodePanel(QWidget):
         mediainfo_json: dict | None = None,
         *,
         probe_frames: bool = False,
+        streams: Sequence[dict] = (),
     ) -> None:
         """Pré-remplit master_display et max_cll sans bloquer le thread Qt."""
         master_display, max_cll = self._extract_hdr_meta_fields(
@@ -2668,6 +2670,7 @@ class EncodePanel(QWidget):
             source_path,
             mediainfo_json=mediainfo_json or {},
             include_frame_probe=False,
+            streams=streams,
         )
         self._master_display.setText(master_display)
         self._max_cll.setText(max_cll)
@@ -2680,7 +2683,7 @@ class EncodePanel(QWidget):
 
         generation = self._hdr_meta_probe_generation
         self._hdr_meta_probe_expected = (generation, master_display, max_cll)
-        self._hdr_meta_executor.submit(self._probe_hdr_meta_from_frames, generation, source_path)
+        self._hdr_meta_executor.submit(self._probe_hdr_meta_from_frames, generation, source_path, raw.get("index"))
 
     def _invalidate_hdr_meta_frame_probe(self) -> None:
         self._hdr_meta_probe_generation += 1
@@ -2709,7 +2712,7 @@ class EncodePanel(QWidget):
         try:
             master_display, max_cll = self._extract_hdr_meta_fields(
                 video.raw, info.path, mediainfo_json=info.mediainfo_json,
-                include_frame_probe=False,
+                include_frame_probe=False, streams=[track.raw for track in info.video_tracks],
             )
             if not (master_display and max_cll):
                 md, cll = self._extract_hdr_meta_from_ffprobe_frames(info.path, video.index)
@@ -2754,9 +2757,10 @@ class EncodePanel(QWidget):
             self._sync_hdr_metadata_provenance()  # libellé et « Valeurs source » d'après les valeurs complétées
         self._rebuild_preview()
 
-    def _probe_hdr_meta_from_frames(self, generation: int, source_path: Path) -> None:
+    def _probe_hdr_meta_from_frames(self, generation: int, source_path: Path,
+                                    stream_index: int | None = None) -> None:
         try:
-            master_display, max_cll = self._extract_hdr_meta_from_ffprobe_frames(source_path)
+            master_display, max_cll = self._extract_hdr_meta_from_ffprobe_frames(source_path, stream_index)
         except Exception:
             master_display, max_cll = "", ""
         self._hdr_meta_frame_probe_ready.emit(generation, master_display, max_cll)
@@ -2804,15 +2808,17 @@ class EncodePanel(QWidget):
         *,
         mediainfo_json: dict | None = None,
         include_frame_probe: bool = True,
+        streams: Sequence[dict] = (),
     ) -> tuple[str, str]:
         """HDR10 statique de la source (``track_settings.extract_hdr_meta_fields``) ; sondes de ce panneau."""
         return extract_hdr_meta_fields(
             raw,
             mediainfo_json=mediainfo_json,
-            from_mediainfo=(lambda: self._extract_hdr_meta_from_mediainfo(source_path))
+            from_mediainfo=(lambda: self._extract_hdr_meta_from_mediainfo(source_path, raw))
             if source_path is not None else None,
-            from_frames=(lambda: self._extract_hdr_meta_from_ffprobe_frames(source_path))
+            from_frames=(lambda: self._extract_hdr_meta_from_ffprobe_frames(source_path, raw.get("index")))
             if include_frame_probe and source_path is not None else None,
+            streams=streams,
         )
 
     def _extract_hdr_meta_from_ffprobe_frames(
@@ -2822,10 +2828,10 @@ class EncodePanel(QWidget):
         return hdr_meta_from_ffprobe_frames(self._config.tool_ffprobe, source_path, stream_index)
 
     def _extract_hdr_meta_from_mediainfo(
-        self, source_path: Path,
+        self, source_path: Path, stream: dict | None = None,
     ) -> tuple[str, str]:
         """(master_display, max_cll) d'après MediaInfo ; ("", "") si absent ou sans HDR10 statique."""
-        return hdr_meta_from_mediainfo(self._config.tool_mediainfo, source_path)
+        return hdr_meta_from_mediainfo(self._config.tool_mediainfo, source_path, stream)
 
     def _extract_hdr_meta_from_mediainfo_json(
         self,
@@ -4879,6 +4885,7 @@ class EncodePanel(QWidget):
             raw,
             mediainfo_json=info.mediainfo_json or {},
             include_frame_probe=False,
+            streams=[video.raw for video in info.video_tracks],
         )
         ctx = self._source_context(info, track, master_display=master_display, max_cll=max_cll)
         return default_video_state(ctx, self._encoder_environment())

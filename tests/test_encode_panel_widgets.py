@@ -777,9 +777,9 @@ class TestEncodePanelDynamicHdrDefaults:
         submit = MagicMock()
         monkeypatch.setattr(panel._hdr_meta_executor, "submit", submit)
 
-        panel._prefill_hdr_meta({}, source, probe_frames=True)
+        panel._prefill_hdr_meta({"index": 2}, source, probe_frames=True)
 
-        submit.assert_called_once_with(panel._probe_hdr_meta_from_frames, 0, source)
+        submit.assert_called_once_with(panel._probe_hdr_meta_from_frames, 0, source, 2)
         panel._master_display.setText("manual")
         panel._on_hdr_meta_frame_probe_ready(0, "auto-master", "1000,400")
 

@@ -42,6 +42,7 @@ from core.dovi_profile_detector import DoviProfileDetector
 from core.frame_count import frame_count_is_plausible, stream_duration_s, stream_fps
 from core.lang_tags import Rfc5646LanguageTags
 from core.matroska.reader import MatroskaReader
+from core.mediainfo_tracks import match_video_track
 from core.subprocess_utils import ProbeCancelledError, run_probe
 
 
@@ -578,7 +579,8 @@ class FileInspector:
         #    3 appels --Inform séparés et accélère la phase HDR.
         mi_data = self._run_mediainfo_json(mediainfo_path)
         info.mediainfo_json = mi_data
-        mi_video = self._mediainfo_video_track(mi_data) if mi_data else None
+        mi_videos = self._mediainfo_videos(info, mi_data) if mi_data else {}
+        mi_video = mi_videos.get(info.primary_video.index) if info.primary_video else None
         if mi_data is not None:
             self._merge_track_counts_from_mediainfo(info, mi_data)
 
@@ -612,8 +614,10 @@ class FileInspector:
 
         # Enrichit le profil DoVi depuis mediainfo si ffprobe ne l'a pas fourni
         # (certains builds ffprobe ne remontent pas DOVI configuration record).
-        if info.primary_video and mi_video is not None:
-            self._merge_dovi_from_mediainfo(info.primary_video, mi_video)
+        for video in info.video_tracks:
+            track_mi = mi_videos.get(video.index)
+            if track_mi is not None:
+                self._merge_dovi_from_mediainfo(video, track_mi)
 
         # Enrichissement MKV : tag count + language_ietf depuis le raw ffprobe
         # déjà parsé (évite un second appel à ffprobe).
@@ -648,10 +652,13 @@ class FileInspector:
             normalized = Rfc5646LanguageTags.regionalize_track_language(lang, title)
             track.language = normalized if normalized and normalized != "und" else None
 
-        # HDR du flux vidéo principal — réutilise raw ffprobe ET mi_video.
+        # HDR propre à chaque flux vidéo — réutilise raw ffprobe ET sa piste mediainfo.
+        for video in info.video_tracks:
+            video.hdr_type = self._detect_hdr_from_raw(
+                path, raw, mi_video=mi_videos.get(video.index), stream_index=video.index,
+            )
         if info.primary_video:
-            info.hdr_type = self._detect_hdr_from_raw(path, raw, mi_video=mi_video)
-            info.primary_video.hdr_type = info.hdr_type
+            info.hdr_type = info.primary_video.hdr_type
         if bluray_title is not None and len(info.video_tracks) > 1:
             detector = DoviProfileDetector(
                 ffmpeg_bin=str(self._ffmpeg_bin), dovi_tool_bin=str(self._dovi_tool_bin),
@@ -804,9 +811,12 @@ class FileInspector:
         raw: dict[str, Any],
         *,
         mi_video: dict[str, Any] | None = None,
+        stream_index: int | None = None,
     ) -> HDRType:
         """
-        Détecte le type HDR depuis un dict ffprobe déjà parsé.
+        Détecte le type HDR d'un flux vidéo (le premier par défaut) depuis un dict ffprobe déjà parsé.
+
+        Rien n'est repris d'un autre flux vidéo du fichier.
 
         Utilisé en interne par inspect() pour éviter un second appel ffprobe.
         Si ``mi_video`` (track Video du JSON mediainfo) est fourni, il sert de
@@ -820,7 +830,7 @@ class FileInspector:
         if not video_streams:
             return HDRType.NONE
 
-        vs = video_streams[0]
+        vs = next((s for s in video_streams if s.get("index") == stream_index), video_streams[0])
         transfer = str(vs.get("color_transfer", "") or "")
         side_data_obj = vs.get("side_data_list")
         side_data = side_data_obj if isinstance(side_data_obj, list) else []
@@ -832,22 +842,6 @@ class FileInspector:
         has_dovi         = any(sd.get("side_data_type") == "DOVI configuration record" for sd in side_data)
         has_hdr10plus    = any(sd.get("side_data_type") == "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)" for sd in side_data)
 
-        # Certains fichiers reportent les side-data dynamiques sur un autre flux
-        # vidéo que le premier (ou pas de façon stable selon ffprobe build).
-        if not has_dovi or not has_hdr10plus:
-            for stream in video_streams[1:]:
-                other_side_obj = stream.get("side_data_list")
-                other_side_data = other_side_obj if isinstance(other_side_obj, list) else []
-                if not has_dovi and any(sd.get("side_data_type") == "DOVI configuration record" for sd in other_side_data):
-                    has_dovi = True
-                if not has_hdr10plus and any(
-                    sd.get("side_data_type") == "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"
-                    for sd in other_side_data
-                ):
-                    has_hdr10plus = True
-                if has_dovi and has_hdr10plus:
-                    break
-
         # Fallback mediainfo pour DoVi/HDR10+ (très rapide quand disponible).
         # mediainfo lit les SEI/NAL units : si présent et qu'il a répondu, on
         # lui fait confiance et on évite le coûteux probe frame-level (~3-6 s).
@@ -856,15 +850,15 @@ class FileInspector:
             if mi_video is not None:
                 # Source unifiée mediainfo JSON (1 seul appel déjà effectué).
                 mi_dovi, mi_hdr10plus, mediainfo_responded = self._hdr_flags_from_mi_video(mi_video)
-            else:
+                has_dovi, has_hdr10plus = has_dovi or mi_dovi, has_hdr10plus or mi_hdr10plus
+            elif len(video_streams) == 1:  # sortie texte : pistes vidéo mêlées, sans distinction
                 mi_dovi, mi_hdr10plus, mediainfo_responded = self._mediainfo_hdr_flags(path)
-            has_dovi      = has_dovi      or mi_dovi
-            has_hdr10plus = has_hdr10plus or mi_hdr10plus
+                has_dovi, has_hdr10plus = has_dovi or mi_dovi, has_hdr10plus or mi_hdr10plus
 
         # Fallback ffprobe frame-level : uniquement quand mediainfo est absent
         # ou n'a rien retourné. Sinon le coût (240 frames) ne se justifie pas.
         if (not has_dovi or not has_hdr10plus) and not mediainfo_responded:
-            frame_flags = self._ffprobe_frame_dynamic_hdr_flags(path)
+            frame_flags = self._ffprobe_frame_dynamic_hdr_flags(path, stream_index=vs.get("index"))
             if frame_flags is not None:
                 frame_dovi, frame_hdr10plus = frame_flags
                 has_dovi      = has_dovi      or frame_dovi
@@ -943,6 +937,7 @@ class FileInspector:
         path: Path,
         *,
         max_frames: int = 240,
+        stream_index: int | None = None,
     ) -> tuple[bool, bool] | None:
         """
         Retourne (has_dovi, has_hdr10plus) via ffprobe frame-level.
@@ -956,7 +951,7 @@ class FileInspector:
             # Décodage multifil : ffprobe décode sur un seul fil par défaut.
             "-threads", "0",
             "-print_format", "json",
-            "-select_streams", "v:0",
+            "-select_streams", "v:0" if stream_index is None else str(stream_index),
             "-read_intervals", f"%+#{max(1, int(max_frames))}",
             "-show_frames",
             "-show_entries", "frame_side_data=side_data_type",
@@ -1090,12 +1085,12 @@ class FileInspector:
         return []
 
     @classmethod
-    def _mediainfo_video_track(cls, mi_data: dict[str, Any]) -> dict[str, Any] | None:
-        """Retourne le 1er track de type Video du JSON mediainfo, ou None."""
-        for track, track_type in cls._mediainfo_typed_tracks(mi_data):
-            if track_type == "Video":
-                return track
-        return None
+    def _mediainfo_videos(cls, info: FileInfo, mi_data: dict[str, Any]) -> dict[int, dict[str, Any]]:
+        """Piste mediainfo de chaque flux vidéo reconnu (index ffprobe → piste)."""
+        tracks = cls._mediainfo_tracks(mi_data, "Video")
+        streams = [{"index": video.index, **video.raw} for video in info.video_tracks]
+        found = [(stream["index"], match_video_track(tracks, stream, streams)) for stream in streams]
+        return {index: track for index, track in found if track is not None}
 
     @classmethod
     def _mediainfo_tracks(cls, mi_data: dict[str, Any], track_type: str) -> list[dict[str, Any]]:
@@ -1142,9 +1137,9 @@ class FileInspector:
         )
 
     def _merge_track_counts_from_mediainfo(self, info: FileInfo, mi_data: dict[str, Any]) -> None:
-        video_tracks = self._mediainfo_tracks(mi_data, "Video")
-        for video, mi_track in zip(info.video_tracks, video_tracks, strict=False):
-            bitrate = self._mediainfo_video_bitrate(mi_track)
+        videos = self._mediainfo_videos(info, mi_data)
+        for video in info.video_tracks:
+            bitrate = self._mediainfo_video_bitrate(videos.get(video.index) or {})
             if bitrate is not None:
                 video.bit_rate = bitrate
 

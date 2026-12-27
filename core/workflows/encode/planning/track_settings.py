@@ -18,6 +18,7 @@ from typing import Any
 
 from core.bluray import ffprobe_input_args
 from core.inspector import FileInfo, HDRType, VideoTrack
+from core.mediainfo_tracks import match_video_track
 from core.subprocess_utils import subprocess_text_kwargs
 from core.workflows.encode.backends import backend_capabilities_for_codec
 from core.workflows.encode.catalog import default_preset_for_codec, supports_10bit, supports_hdr_output
@@ -179,13 +180,15 @@ def _master_display_string(g: tuple[float, float], b: tuple[float, float], r: tu
             f"WP({c(wp[0])},{c(wp[1])})L({lum(lmax)},{lum(lmin)})")
 
 
-def hdr_meta_from_mediainfo_json(data: Mapping[str, Any]) -> tuple[str, str]:
-    """(master_display, max_cll) au format x265 depuis un JSON MediaInfo déjà chargé."""
+def hdr_meta_from_mediainfo_json(data: Mapping[str, Any], stream: Mapping[str, Any] | None = None,
+                                 streams: Sequence[Mapping[str, Any]] = ()) -> tuple[str, str]:
+    """(master_display, max_cll) au format x265 depuis un JSON MediaInfo déjà chargé.
+
+    ``stream`` = flux ffprobe de la piste (sinon la première vidéo), ``streams`` = flux vidéo du fichier.
+    """
     media = data.get("media") or {}
-    mi_video = next(
-        (t for t in (media.get("track") or []) if isinstance(t, dict) and t.get("@type") == "Video"),
-        None,
-    )
+    mi_video = match_video_track(
+        [t for t in (media.get("track") or []) if isinstance(t, dict) and t.get("@type") == "Video"], stream, streams)
     if mi_video is None:
         return "", ""
     master_display = ""
@@ -217,7 +220,8 @@ def hdr_meta_from_mediainfo_json(data: Mapping[str, Any]) -> tuple[str, str]:
     return master_display, max_cll
 
 
-def hdr_meta_from_mediainfo(mediainfo_bin: str, source_path: Path) -> tuple[str, str]:
+def hdr_meta_from_mediainfo(mediainfo_bin: str, source_path: Path, stream: Mapping[str, Any] | None = None
+                            ) -> tuple[str, str]:
     """(master_display, max_cll) d'après MediaInfo ; ('', '') si absent ou sans HDR10 statique."""
     try:
         # MediaInfo configuré, arguments séparés, sans shell.
@@ -234,7 +238,7 @@ def hdr_meta_from_mediainfo(mediainfo_bin: str, source_path: Path) -> tuple[str,
         data = json.loads(result.stdout or "{}")
     except json.JSONDecodeError:
         return "", ""
-    return hdr_meta_from_mediainfo_json(data)
+    return hdr_meta_from_mediainfo_json(data, stream)
 
 
 def hdr_meta_from_ffprobe_raw(raw: Mapping[str, Any]) -> tuple[str, str]:
@@ -326,11 +330,12 @@ def extract_hdr_meta_fields(
     mediainfo_json: Mapping[str, Any] | None = None,
     from_mediainfo: Callable[[], tuple[str, str]] | None = None,
     from_frames: Callable[[], tuple[str, str]] | None = None,
+    streams: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, str]:
-    """HDR10 statique de la source : MediaInfo (JSON ou sonde), puis side data ffprobe, puis 1ʳᵉ image."""
+    """HDR10 statique du flux ``raw`` : MediaInfo (JSON ou sonde), puis side data ffprobe, puis 1ʳᵉ image."""
     master_display, max_cll = "", ""
     if mediainfo_json is not None:
-        master_display, max_cll = hdr_meta_from_mediainfo_json(mediainfo_json)
+        master_display, max_cll = hdr_meta_from_mediainfo_json(mediainfo_json, raw, streams)
     elif from_mediainfo is not None:
         master_display, max_cll = from_mediainfo()
     if master_display and max_cll:

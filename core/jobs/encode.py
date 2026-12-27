@@ -426,7 +426,8 @@ def resolve_encode(
             raise _fail(f"source non inspectée : {source.path}")
         source_video = video_track_for(info, track.mkv_tid)
         raw = (source_video.raw or {}) if source_video is not None else {}
-        master_display, max_cll = extract_hdr_meta_fields(raw, mediainfo_json=info.mediainfo_json or {})
+        master_display, max_cll = extract_hdr_meta_fields(
+            raw, mediainfo_json=info.mediainfo_json or {}, streams=[video.raw for video in info.video_tracks])
         ctx = SourceVideoContext.from_file_info(info, track.mkv_tid, master_display=master_display, max_cll=max_cll)
         if track.bluray_base_only:
             ctx = ctx.bluray_base_layer()

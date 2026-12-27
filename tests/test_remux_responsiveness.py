@@ -159,7 +159,7 @@ def test_hdr_analysis_for_all_tracks_preserves_manual_fields(qt_app, monkeypatch
         return f"master-{stream_index}", "1000,400"
 
     monkeypatch.setattr(panel, "_extract_hdr_meta_from_ffprobe_frames", probe)
-    monkeypatch.setattr(panel, "_extract_hdr_meta_from_mediainfo", lambda path: ("", ""))
+    monkeypatch.setattr(panel, "_extract_hdr_meta_from_mediainfo", lambda path, stream=None: ("", ""))
     info = _file_info(tmp_path / "hdr.mkv", [_video_track(0, HDRType.HDR10), _video_track(2, HDRType.HDR10)])
     first, second = _video_entry(0), _video_entry(2)
     try:

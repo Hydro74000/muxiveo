@@ -53,6 +53,7 @@ from core.inspector import (
     _float_or_none,
     _int_or_none,
 )
+from core.mediainfo_tracks import match_video_track
 
 
 # ===========================================================================
@@ -681,7 +682,7 @@ class TestDetectHDRType:
         with self._patch_ffprobe(raw), self._patch_mi():
             assert self.insp.detect_hdr_type(self.path) == HDRType.DOLBY_VISION_HDR10PLUS
 
-    def test_dynamic_hdr_can_be_detected_from_secondary_video_stream(self):
+    def test_dynamic_hdr_of_a_secondary_video_stream_is_not_borrowed(self):
         raw = _make_ffprobe_output(video_streams=[
             _video_stream(
                 index=0,
@@ -694,8 +695,10 @@ class TestDetectHDRType:
                 side_data_list=[{"side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}],
             ),
         ])
-        with self._patch_ffprobe(raw), self._patch_mi():
-            assert self.insp.detect_hdr_type(self.path) == HDRType.HDR10PLUS
+        with self._patch_ffprobe(raw), self._patch_mi(), patch.object(
+            self.insp, "_ffprobe_frame_dynamic_hdr_flags", return_value=(False, False),
+        ):
+            assert self.insp.detect_hdr_type(self.path) == HDRType.HDR10
 
     def test_no_video_stream_returns_none(self):
         raw = _make_ffprobe_output(video_streams=[])
@@ -1170,3 +1173,89 @@ def test_detect_hdr_uses_mediainfo_transfer_when_container_lacks_colour():
     mi_video = {"@type": "Video", "transfer_characteristics": "HLG"}
     assert inspector._detect_hdr_from_raw(Path("x.mkv"), raw, mi_video=mi_video) == HDRType.HLG
     assert inspector._detect_hdr_from_raw(Path("x.mkv"), raw, mi_video={"@type": "Video", "HDR_Format": ""}) == HDRType.NONE
+
+
+# ===========================================================================
+# HDR propre à chaque piste vidéo
+# ===========================================================================
+
+_DOVI_RECORD = {"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_bl_signal_compatibility_id": 1}
+
+
+def _inspect_videos(inspector, path, streams: list[dict], mi_tracks: list[dict] | None, frames=None) -> FileInfo:
+    raw = _make_ffprobe_output(video_streams=streams, format_info={"format_name": "mov,mp4", "duration": "10"})
+    mi_data = None if mi_tracks is None else {"media": {"track": [{"@type": "Video", **t} for t in mi_tracks]}}
+    with (
+        patch.object(inspector, "_run_ffprobe", return_value=raw),
+        patch.object(inspector, "_run_mediainfo_json", return_value=mi_data),
+        patch.object(inspector, "get_frame_count", return_value=None),
+        patch.object(inspector, "_mediainfo_hdr_flags", side_effect=AssertionError("pistes mêlées")),
+        patch.object(inspector, "_ffprobe_frame_dynamic_hdr_flags", side_effect=frames or AssertionError("images lues")),
+        patch.object(inspector, "_probe_first_packets"),
+    ):
+        return inspector.inspect(path)
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_each_video_track_has_its_own_hdr(inspector, fake_path, order):
+    """SDR et Dolby Vision côte à côte : rien ne passe de l'une à l'autre, dans les deux ordres."""
+    sdr = (_video_stream(color_transfer="bt709"), {"HDR_Format": "", "transfer_characteristics": "BT.709"})
+    dovi = (_video_stream(side_data_list=[_DOVI_RECORD]), {
+        "HDR_Format": "Dolby Vision / SMPTE ST 2094 App 4", "HDR_Format_Profile": "dvhe.08 / ",
+        "HDR_Format_Compatibility": "HDR10 / HDR10+ Profile B"})
+    pairs = [(sdr, dovi)[i] for i in order]
+    streams = [{**stream, "index": index} for index, (stream, _mi) in enumerate(pairs)]
+    tracks = [{**mi, "StreamOrder": str(index)} for index, (_stream, mi) in enumerate(pairs)]
+    probed: list[int | None] = []
+
+    def frames(_path, *, stream_index=None):
+        probed.append(stream_index)
+        return False, False
+
+    info = _inspect_videos(inspector, fake_path, streams, tracks, frames)
+
+    expected = [(HDRType.NONE, HDRType.DOLBY_VISION_HDR10PLUS)[i] for i in order]
+    assert [track.hdr_type for track in info.video_tracks] == expected
+    assert info.hdr_type is expected[0]
+    assert [track.dovi_profile for track in info.video_tracks] == [(None, 8)[i] for i in order]
+    assert probed == [order.index(0)]  # MediaInfo muet sur la seule piste SDR
+
+
+def test_dovi_profile_read_from_the_mediainfo_of_the_track(inspector, fake_path):
+    streams = [_video_stream(index=0), _video_stream(index=1)]
+    tracks = [{"StreamOrder": "1", "HDR_Format": "Dolby Vision", "HDR_Format_Profile": "dvhe.07",
+               "HDR_Format_Compatibility": "Blu-ray"},
+              {"StreamOrder": "0", "HDR_Format": "SMPTE ST 2086", "HDR_Format_Compatibility": "HDR10"}]
+    info = _inspect_videos(inspector, fake_path, streams, tracks)
+    assert [(t.hdr_type, t.dovi_profile) for t in info.video_tracks] == [
+        (HDRType.HDR10, None), (HDRType.DOLBY_VISION, 7)]
+
+
+def test_attached_picture_does_not_shift_the_video_tracks(inspector, fake_path):
+    streams = [_video_stream(index=0, codec_name="mjpeg", color_transfer="", disposition={"attached_pic": 1}),
+               _video_stream(index=1), _video_stream(index=2, color_transfer="arib-std-b67")]
+    tracks = [{"StreamOrder": "1", "HDR_Format": "SMPTE ST 2094 App 4"}, {"StreamOrder": "2", "HDR_Format": "HLG"}]
+    info = _inspect_videos(inspector, fake_path, streams, tracks)
+    assert [t.hdr_type for t in info.video_tracks] == [HDRType.HDR10PLUS, HDRType.HLG]
+
+
+def test_without_mediainfo_each_track_reads_its_own_frames(inspector, fake_path):
+    streams = [_video_stream(index=0), _video_stream(index=1)]
+    info = _inspect_videos(inspector, fake_path, streams, None,
+                           lambda _path, *, stream_index=None: (stream_index == 1, False))
+    assert [t.hdr_type for t in info.video_tracks] == [HDRType.HDR10, HDRType.DOLBY_VISION]
+
+
+def test_mediainfo_track_matching():
+    """Identité d'abord (rang, puis PID), rang de liste à défaut, jamais la piste d'un autre flux."""
+    base, enhancement = {"index": 0, "id": "0x1011"}, {"index": 1, "id": "0x1015"}
+    streams = [base, enhancement]
+    ts = [{"StreamOrder": "0-0", "ID": "4117"}, {"StreamOrder": "0-1", "ID": "4113"}]
+    assert match_video_track(ts, base, streams) is ts[1]
+    assert match_video_track(ts, enhancement, streams) is ts[0]
+    assert match_video_track(ts[:1], base, streams) is None
+    anonymous = [{"Width": "1"}, {"Width": "2"}]
+    assert match_video_track(anonymous, enhancement, streams) is anonymous[1]
+    assert match_video_track(anonymous[:1], enhancement, streams) is None
+    assert match_video_track([{"StreamOrder": "7", "ID": "224"}], {"index": 0, "id": "0x1e0"}) is not None
+    assert match_video_track([], base) is None

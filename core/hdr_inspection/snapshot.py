@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from core.inspector import HDR10PLUS_ADVANCED_LABEL, FileInfo, HDRType, VideoTrack
-from core.workflows.encode.runtime.hdr_metadata import select_mediainfo_video_track
+from core.mediainfo_tracks import match_video_track
 
 #: Primaires de référence (x, y) : R, G, B, point blanc.
 PRIMARY_SETS = {
@@ -121,7 +121,9 @@ def _side_data(track: VideoTrack, kind: str) -> dict | None:
 def _mediainfo_track(info: FileInfo, stream_index: int) -> dict:
     media = (info.mediainfo_json or {}).get("media") or {}
     tracks = [t for t in media.get("track") or () if isinstance(t, dict) and t.get("@type") == "Video"]
-    return select_mediainfo_video_track(tracks, stream_index) or {}
+    streams = [video.raw for video in info.video_tracks]
+    stream = next((raw for raw in streams if raw.get("index") == stream_index), {"index": stream_index})
+    return match_video_track(tracks, stream, streams) or {}
 
 
 def _mastering(track: VideoTrack, mediainfo: dict) -> MasteringDisplay | None:
