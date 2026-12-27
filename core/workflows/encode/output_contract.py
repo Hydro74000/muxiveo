@@ -29,6 +29,14 @@ from core.matroska.ids import CHAPTERS_ID, TAGS_ID
 from core.matroska.reader import MatroskaReader
 
 
+def dovi_record_video_indexes(config: EncodeConfig) -> set[int]:
+    """Pistes vidéo dont la sortie doit porter un record Dolby Vision."""
+    return {
+        index for index, video in enumerate(config.video_tracks)
+        if bool(getattr(video, "copy_dv", False)) and not getattr(video, "copied_dovi_unsignalled", False)
+    }
+
+
 def build_encode_output_contract(
     config: EncodeConfig,
     plan: EncodePlan,
@@ -140,4 +148,4 @@ def build_encode_output_contract(
     )
 
 
-__all__ = ["build_encode_output_contract", "_source_track"]
+__all__ = ["build_encode_output_contract", "dovi_record_video_indexes", "_source_track"]

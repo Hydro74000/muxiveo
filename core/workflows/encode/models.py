@@ -17,6 +17,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Protocol
 from core.fel.context import FelExecution
+from core.matroska.editors.dovi import DolbyVisionConfigRecord
 
 from core.workflows.common.track_types import TrackMetaEdit, TrackTimeOffset
 
@@ -527,6 +528,11 @@ class VideoEncodeSettings:
     # complété si des images n'en portent pas (``dovi_rpu_gaps``) ; les runtimes en dérivent
     # leur RPU (P8.1, recadrage) au lieu de relire la source.
     source_rpu_path:  Path | None  = None
+    # Record Dolby Vision à écrire sur une piste copiée dont la source n'en porte pas (HEVC brut, TS sans
+    # descripteur). Posé par le workflow (``resolve_dovi_sources``).
+    copied_dovi_record: DolbyVisionConfigRecord | None = None
+    # Source sans record et sous-profil non identifié : copie intacte, non signalée dans le conteneur.
+    copied_dovi_unsignalled: bool = False
     # Recadrage absolu (gauche, haut, droite, bas) que le RPU réinjecté doit suivre
     # (offsets L5 par scène). Posé par le workflow (``resolve_ffmpeg_dovi_geometry``).
     dovi_rpu_crop:    tuple[int, int, int, int] | None = None

@@ -41,6 +41,7 @@ from .mux_plan import (
     deterministic_uid,
     deterministic_uid128,
 )
+from .editors.dovi import DolbyVisionConfigRecord, with_track_dovi_record
 from .hevc.static_hdr import StaticHdrColour, with_track_static_hdr
 from .reader import MatroskaAttachment, MatroskaBlock, MatroskaReader, MatroskaTrack
 from .validation import TRACK_TYPE_LABELS
@@ -666,6 +667,8 @@ class MatroskaAssemblyTrack:
     #: HDR10 statique du flux (SEI MDCV / CLL) posé dans l'élément Colour du TrackEntry : piste réencodée dont
     #: l'artefact ne le déclare pas (images arrivées sans métadonnées à l'encodeur).
     static_hdr: StaticHdrColour | None = None
+    #: Record Dolby Vision ajouté au TrackEntry si l'artefact n'en déclare pas (HEVC brut, TS sans descripteur).
+    dovi_record: DolbyVisionConfigRecord | None = None
 
 
 def _track_shift_ns(track: MatroskaAssemblyTrack) -> int:
@@ -977,6 +980,8 @@ def compile_assembly_plan(
         if track.static_hdr is not None and not track.static_hdr.empty:
             source_track = replace(source_track, raw_entry=with_track_static_hdr(source_track.raw_entry,
                                                                                   track.static_hdr))
+        if track.dovi_record is not None:
+            source_track = replace(source_track, raw_entry=with_track_dovi_record(source_track.raw_entry, track.dovi_record))
         origin_track = _origin_track(track, _tracks_of)
         track = _with_origin_metadata(track, origin_track)
         identity = (
@@ -1161,7 +1166,8 @@ def compile_assembly_plan(
                str(track.provenance or ""),
                None if track.origin is None else _origin_identity(track.origin, stream_keys),
                bool(track.remove_closed_captions),
-               *(() if track.static_hdr is None or track.static_hdr.empty else (track.static_hdr,)))
+               *(() if track.static_hdr is None or track.static_hdr.empty else (track.static_hdr,)),
+               *(() if track.dovi_record is None else (track.dovi_record,)))
               for track in plan.ordered_tracks),
         segment_title,
         opaque_digest,

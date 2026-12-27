@@ -49,6 +49,7 @@ from core.workflows.encode.models import (
     EncodeError,
     normalize_audio_bitrate_kbps,
 )
+from core.workflows.encode.output_contract import dovi_record_video_indexes
 from core.matroska.assembly import (
     MatroskaAssemblyPlan,
     MatroskaAssemblyTrack,
@@ -902,8 +903,9 @@ def build_encode_assembly_plan(
         *(key for key in subtitles if key not in sync_rewrites.subtitles),
     ])
     ordered: list[MatroskaAssemblyTrack] = []
-    for ref in video_artifacts:
+    for video_index, ref in enumerate(video_artifacts):
         artifact, track_index = preparation.artifact_for_track(ref.path, ref.track_index)
+        settings = config.video_tracks[video_index] if video_index < len(config.video_tracks) else None
         if ref.reencoded:
             video_shift_ns = _produced_shift_ns(ref.timeline_source) + (
                 copy_shifts_ns.get((Path(ref.timeline_source), int(ref.source_stream_index), "format"), 0)
@@ -923,6 +925,7 @@ def build_encode_assembly_plan(
             time_shift_ms=int(ref.offset_ms or 0),
             time_shift_ns=video_shift_ns,
             static_hdr=track_static_hdr(artifact, track_index) if ref.reencoded else None,
+            dovi_record=getattr(settings, "copied_dovi_record", None),
             # Vidéo copiée d'une ligne aliasée : tags de piste du fichier d'origine.
             origin=None if ref.reencoded else _line_origin(config, ref.path, ref.track_index),
         ))
@@ -1250,11 +1253,7 @@ def assemble_encode_output_native(
             ffmpeg_bin=ffmpeg_bin,
             cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
         )
-        dovi_video_indexes = {
-            index
-            for index, video in enumerate(config.video_tracks)
-            if bool(getattr(video, "copy_dv", False))
-        }
+        dovi_video_indexes = dovi_record_video_indexes(config)
         contract = assembly_output_contract(
             assembly,
             require_block_addition_mapping=dovi_video_indexes,

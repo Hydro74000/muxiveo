@@ -16,6 +16,7 @@ from tests.integration._synth import wait_task
 FRAMES = 36
 _TOOLS = ("ffmpeg", "ffprobe", "mediainfo", "dovi_tool")
 _HDR = "colorprim=bt2020:colormatrix=bt2020nc:transfer="
+_SDR = "colorprim=bt709:colormatrix=bt709:transfer=bt709:"
 
 pytestmark = pytest.mark.skipif(
     not all(shutil.which(tool) for tool in _TOOLS), reason="FFmpeg, MediaInfo et dovi_tool requis")
@@ -47,7 +48,8 @@ def raw(tmp_path_factory) -> dict[str, Path]:
     (work / "mel.json").write_text(json.dumps({"mode": 1}))
     _run("dovi_tool", "generate", "-j", work / "p8.json", "-o", work / "p8.bin")
     _run("dovi_tool", "editor", "-i", work / "p8.bin", "-j", work / "mel.json", "-o", work / "mel.bin")
-    for name, params in (("pq", _HDR + "smpte2084"), ("hlg", _HDR + "arib-std-b67"), ("inconnu", "bframes=3")):
+    for name, params in (("pq", _HDR + "smpte2084"), ("hlg", _HDR + "arib-std-b67"), ("inconnu", "bframes=3"),
+                         ("hlg_sans_b", _HDR + "arib-std-b67:bframes=0"), ("sdr", _SDR + "bframes=3")):
         built[f"p8_{name}"] = work / f"p8_{name}.hevc"
         _run("dovi_tool", "inject-rpu", "-i", x265(name, params), "-r", work / "p8.bin", "-o", built[f"p8_{name}"])
     _run("dovi_tool", "inject-rpu", "-i", x265("el", _HDR + "smpte2084", "160x96"), "-r", work / "mel.bin", "-o",
@@ -90,7 +92,7 @@ def _assert_source_cadence(path: Path, stream: str = "v:0") -> None:
 @pytest.mark.parametrize(("name", "hdr", "profile", "compat"), [
     ("sdr", HDRType.NONE, None, None), ("p7", HDRType.DOLBY_VISION, 7, None),
     ("p8_pq", HDRType.DOLBY_VISION, 8, 1), ("p8_hlg", HDRType.DOLBY_VISION, 8, 4),
-    ("p8_inconnu", HDRType.DOLBY_VISION, 8, None),
+    ("p8_inconnu", HDRType.DOLBY_VISION, 8, None), ("p8_sdr", HDRType.DOLBY_VISION, 8, 2),
 ])
 def test_dolby_vision_of_a_raw_stream_is_inspected(raw, name, hdr, profile, compat):
     video = FileInspector().inspect(raw[name]).video_tracks[0]
@@ -111,7 +113,8 @@ def test_dolby_vision_of_a_transport_stream_without_descriptor(raw, tmp_path):
 
 
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])
-@pytest.mark.parametrize(("name", "record"), [("sdr", None), ("p7", (8, 1)), ("p8_pq", (8, 1)), ("p8_hlg", (8, 4))])
+@pytest.mark.parametrize(("name", "record"), [("sdr", None), ("p7", (8, 1)), ("p8_pq", (8, 1)), ("p8_hlg", (8, 4)),
+                                              ("p8_sdr", (8, 2))])
 def test_raw_stream_reencoded_with_both_muxers(raw, tmp_path, name, record, backend):
     source = raw[name]
     video = VideoEncodeSettings(codec="libx265", quality_mode=QualityMode.CRF, crf=30, preset="ultrafast",
@@ -181,6 +184,32 @@ def test_copied_raw_dolby_vision_gets_its_container_record(raw, tmp_path, backen
     assert images[0] == images[1] and len(images[0]) == FRAMES
     _run("dovi_tool", "extract-rpu", "-i", config.output, "-o", tmp_path / "sortie.bin")
     assert (tmp_path / "sortie.bin").read_bytes() == (raw["p8_sans_b"].parent / "p8.bin").read_bytes()
+
+
+@pytest.mark.parametrize("backend", ["auto", "ffmpeg"])
+def test_copied_dolby_vision_is_signalled_next_to_another_video(raw, tmp_path, backend):
+    """P8.4 brut et P7 d'un TS sans descripteur copiés à côté d'une vidéo réencodée : chacun son record."""
+    second = FileInspector().inspect(raw["ts"]).video_tracks[1].index
+    videos = [VideoEncodeSettings(codec="libx265", quality_mode=QualityMode.CRF, crf=30, preset="ultrafast",
+                                  source_path=raw["sdr"]),
+              VideoEncodeSettings(codec="copy", copy_dv=True, source_path=raw["p8_hlg_sans_b"]),
+              VideoEncodeSettings(codec="copy", copy_dv=True, source_path=raw["ts"], stream_index=second)]
+    config = EncodeConfig(source=raw["sdr"], output=tmp_path / "sortie.mkv", video=videos[0], video_tracks=videos,
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend=backend)
+    workflow = _workflow()
+    assert workflow.validate(config) == []
+    state = wait_task(workflow.run(config), timeout=120.0)
+    assert state["failed"] is None, state["failed"]
+    streams = json.loads(_run("ffprobe", "-v", "error", "-show_streams", "-of", "json", config.output))["streams"]
+    found = [next(((side["dv_profile"], side["dv_bl_signal_compatibility_id"], side["el_present_flag"])
+                   for side in stream.get("side_data_list", ()) if "dv_profile" in side), None) for stream in streams]
+    assert found == [None, (8, 4, 0), (7, 6, 1)]
+
+
+def test_raw_stream_is_never_a_variable_rate(raw, tmp_path):
+    """FFprobe annonce 24000/1001 et 25 i/s de moyenne pour un flux sans horodatage."""
+    source = _workflow()._interpolation_source(VideoEncodeSettings(codec="libx265", copy_dv=True), raw["p8_pq"])
+    assert not source.is_vfr and source.decode_rate == "24000/1001"
 
 
 def test_copy_of_a_raw_stream_with_b_frames_is_refused_before_the_job(raw, tmp_path):

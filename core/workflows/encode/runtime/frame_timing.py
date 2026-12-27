@@ -64,13 +64,16 @@ def sampled_cadence_is_regular(
     ffprobe_bin: str, source: Path, stream: Mapping[str, Any], *, duration_s: float = 0.0,
     cancel_event: threading.Event | None = None,
 ) -> bool | None:
-    """Horodatages réels de trois passages (sans décodage) ; ``None`` s'ils sont illisibles."""
+    """Horodatages réels (sans décodage) : tous jusqu'à une minute, trois passages au-delà ; ``None`` si illisibles."""
     rate = stream_fps(dict(stream))
     if not rate:
         return None
+    whole = 0 < duration_s <= 60
+    window_size = 0 if whole else _WINDOW_PACKETS
     starts = [0.0, duration_s / 3, duration_s * 2 / 3] if duration_s > 60 else [0.0]
     intervals = ",".join(f"{start:.3f}%+#{_WINDOW_PACKETS}" if start else f"%+#{_WINDOW_PACKETS}" for start in starts)
-    command = [ffprobe_bin, "-v", "error", "-select_streams", str(stream.get("index", "v:0")), "-read_intervals", intervals,
+    command = [ffprobe_bin, "-v", "error", "-select_streams", str(stream.get("index", "v:0")),
+               *(() if whole else ("-read_intervals", intervals)),
                "-show_entries", "packet=pts_time", "-of", "json", *ffprobe_input_args(source)]
     try:
         result = run_detection(command, cancel_event=cancel_event, timeout=30, capture_output=True, check=False,
@@ -80,9 +83,9 @@ def sampled_cadence_is_regular(
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return None
     checked = 0
-    for begin in range(0, len(times), _WINDOW_PACKETS):
-        window = sorted(times[begin:begin + _WINDOW_PACKETS])
-        window = window[:-_REORDERED_PACKETS] if len(window) == _WINDOW_PACKETS else window
+    for begin in range(0, len(times), window_size or len(times) or 1):
+        window = sorted(times[begin:begin + (window_size or len(times))])
+        window = window[:-_REORDERED_PACKETS] if len(window) == window_size else window
         steps = [(after - before) * rate for before, after in zip(window, window[1:])]
         if any(abs(step - 1.0) > 0.25 for step in steps):
             return False

@@ -8,6 +8,7 @@ Public:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import math
 import os
@@ -270,6 +271,7 @@ from core.workflows.encode.hdr_policy import hdr_warnings as _hdr_warnings
 from core.workflows.encode.hdr10plus_output import generates_hdr10plus as _generates_hdr10plus
 from core.workflows.encode.hdr10plus_output import outputs_dynamic_hdr as _outputs_dynamic_hdr
 from core.bluray_dovi import BluRayDolbyVision
+from core.frame_count import stream_fps as _stream_fps
 from core.file_types import MPEGTS_SUFFIXES, RAW_ANNEXB_SUFFIXES, RAW_HEVC_SUFFIXES
 from core.inspector import SDR_TRANSFERS
 from core.dovi_profile_detector import DoviProfileDetector as _DoviProfileDetector
@@ -329,7 +331,10 @@ from core.workflows.encode.models import (
     PREVIEW_VIDEO_THUMBNAIL_COUNT, QualityMode,
     VideoEncodeSettings,
 )
-from core.workflows.encode.output_contract import build_encode_output_contract
+from core.workflows.encode.output_contract import (
+    build_encode_output_contract, dovi_record_video_indexes as _dovi_record_video_indexes,
+)
+from core.matroska.editors.dovi import DolbyVisionConfigRecord, MatroskaDoviBlockAdditionEditor, minimum_dovi_level
 from core.matroska.contract import ExpectedMatroskaAttachment
 from core.workflows.common.matroska_finalize import MatroskaOutputTransaction, PostAction
 from core.workflows.common.validation_override import ValidationOverride
@@ -971,7 +976,12 @@ class EncodeWorkflow(QObject):
         return ["-c:s", "copy", *per_index]
 
     def _ffprobe_streams_payload(self, source: Path) -> dict[str, object] | None:
-        return self._hdr_metadata_service.ffprobe_streams_payload(source)
+        payload = self._hdr_metadata_service.ffprobe_streams_payload(source)
+        if payload and Path(source).suffix.lower() in RAW_ANNEXB_SUFFIXES and (rate := self._raw_frame_rate(Path(source))):
+            # Flux brut : FFprobe annonce 25 i/s en moyenne, faute d'horodatages.
+            payload = {**payload, "streams": [{**stream, "r_frame_rate": rate, "avg_frame_rate": rate}
+                                              for stream in self._ffprobe_stream_dicts(payload)]}
+        return payload
 
     def remember_ffprobe_payload(
         self,
@@ -3478,9 +3488,10 @@ class EncodeWorkflow(QObject):
         changed = False
         for video in tracks:
             normalize = video.copy_dv and str(video.dovi_profile or "0").strip() == _NORMALIZE_P81
-            if video.codec == "copy" and video.copy_dv and not normalize and self._raw_p81(config, video):
-                video = dataclasses.replace(video, dovi_profile=_NORMALIZE_P81)
-                changed = normalize = True
+            if video.codec == "copy" and video.copy_dv and not normalize:
+                signalled = self._with_missing_dovi_record(config, video, allow_tool_fallback=allow_tool_fallback)
+                changed = changed or signalled != video
+                video = signalled
             # Copy + HDR10+ généré : sous-profil seul (refus P5 / image de base non PQ), flux jamais transformé.
             if video.bluray_base_only or (video.codec == "copy" and not normalize and not _generates_hdr10plus(video)):
                 resolved.append(video)
@@ -3507,11 +3518,29 @@ class EncodeWorkflow(QObject):
             return config
         return dataclasses.replace(config, video=resolved[0], video_tracks=resolved)
 
-    def _raw_p81(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
-        """P8.1 brut : la copie par la route de normalisation (sans effet sur lui) écrit le record DV qu'il n'a pas."""
-        source = self._video_source_from_settings(config, video)
-        return source.suffix.lower() in RAW_HEVC_SUFFIXES and self._dovi_sub_profile(
-            source, self._video_stream_from_settings(video)) is _DoviSubProfile.P8_1
+    def _with_missing_dovi_record(
+        self, config: EncodeConfig, video: VideoEncodeSettings, *, allow_tool_fallback: bool,
+    ) -> VideoEncodeSettings:
+        """Vidéo copiée que sa source ne signale pas (HEVC brut, TS sans descripteur) : record à écrire en sortie."""
+        source, index = self._video_source_from_settings(config, video), self._video_stream_from_settings(video)
+        stream = self._stream_info(source, index)
+        side_data = stream.get("side_data_list")
+        declared = any(isinstance(side, dict) and "dv_profile" in side
+                       for side in (side_data if isinstance(side_data, list) else ()))
+        if video.bluray_base_only or not stream or declared:
+            return dataclasses.replace(video, copied_dovi_record=None, copied_dovi_unsignalled=False)
+        # Sous-profil inconnu (base d'un P8 au transfert non déclaré) : aucune compatibilité supposée.
+        profile, compat_id = {
+            _DoviSubProfile.P5: (5, 0), _DoviSubProfile.P7_FEL: (7, 6), _DoviSubProfile.P7_MEL: (7, 6),
+            _DoviSubProfile.P8_0: (8, 0), _DoviSubProfile.P8_1: (8, 1), _DoviSubProfile.P8_2: (8, 2),
+            _DoviSubProfile.P8_4: (8, 4),
+        }.get(self._dovi_sub_profile(source, index, allow_tool_fallback=allow_tool_fallback), (0, 0))
+        record = DolbyVisionConfigRecord(
+            profile=profile, rpu_present=True, el_present=profile == 7, bl_present=True, bl_signal_compat_id=compat_id,
+            level=minimum_dovi_level(int(str(stream.get("width") or 0)), int(str(stream.get("height") or 0)),
+                                     _stream_fps(stream) or 0.0),
+        ) if profile else None
+        return dataclasses.replace(video, copied_dovi_record=record, copied_dovi_unsignalled=record is None)
 
     def _resolve_ffmpeg_dovi_geometry(self, config: EncodeConfig, video: VideoEncodeSettings) -> VideoEncodeSettings:
         """Recadrage Dolby Vision d'un réencodage FFmpeg et recadrage que le RPU doit suivre.
@@ -4400,6 +4429,9 @@ class EncodeWorkflow(QObject):
                     and _sub_profile_from_value(video.dovi_source_profile) is _DoviSubProfile.UNKNOWN):
                 messages.append(f"Piste vidéo #{index} — Dolby Vision profil 8 : {source.name} n'indique pas la courbe "
                                 "de son image de base (PQ ou HLG) ; image traitée en PQ, sortie en profil 8.1.")
+            if video.codec == "copy" and video.copied_dovi_unsignalled:
+                messages.append(f"Piste vidéo #{index} — Dolby Vision copié tel quel mais non signalé dans la sortie : "
+                                f"son profil n'est pas identifiable dans {source.name}.")
             _preset_error, preset_warning = _preset_problem(video)
             if preset_warning:
                 messages.append(f"Piste vidéo #{index} — {preset_warning}")
@@ -5533,11 +5565,7 @@ class EncodeWorkflow(QObject):
     ) -> str:
         """Exécute le muxage final FFmpeg dans une transaction atomique."""
         if require_dovi_video_indexes is None:
-            require_dovi_video_indexes = {
-                index
-                for index, video in enumerate(config.video_tracks)
-                if bool(getattr(video, "copy_dv", False))
-            }
+            require_dovi_video_indexes = _dovi_record_video_indexes(config)
         contract = build_encode_output_contract(
             config,
             plan,
@@ -5546,6 +5574,11 @@ class EncodeWorkflow(QObject):
             source_has_chapters=self._source_has_chapters_hint(config),
         )
         derived_statistics = self._derive_passthrough_statistics(config, plan)
+        if config.output.suffix.lower() == ".mkv":
+            extra_post_actions = (*extra_post_actions, *(
+                functools.partial(MatroskaDoviBlockAdditionEditor().patch, record=video.copied_dovi_record,
+                                  video_position=position)
+                for position, video in enumerate(self._video_tracks(config)) if video.copied_dovi_record is not None))
         transaction = MatroskaOutputTransaction(
             output=config.output,
             contract=contract,

@@ -396,7 +396,7 @@ class DoviProfileDetector:
 
     @staticmethod
     def with_base_transfer(result: DoviDetectionResult, transfer: str) -> DoviDetectionResult:
-        """Profil 8 : le RPU ne dit pas la compatibilité, le transfert de l'image de base la donne (PQ, HLG).
+        """Profil 8 : le RPU ne dit pas la compatibilité, le transfert de l'image de base la donne (PQ, HLG, SDR).
 
         Autre transfert : sous-profil indéterminé, jamais P8.1 supposé.
         """
@@ -404,6 +404,7 @@ class DoviProfileDetector:
             return result
         sub_profile, compat_id = {
             "smpte2084": (DoviSubProfile.P8_1, 1), "arib-std-b67": (DoviSubProfile.P8_4, 4),
+            "bt709": (DoviSubProfile.P8_2, 2),
         }.get(str(transfer or "").strip().lower(), (DoviSubProfile.UNKNOWN, None))
         return replace(result, sub_profile=sub_profile, bl_signal_compat_id=compat_id)
 

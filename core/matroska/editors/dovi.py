@@ -38,6 +38,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
 
+from core.matroska.reader import payload_children
+
 from .segment_info import (
     MatroskaSegmentInfoHeaderEditor,
     MatroskaSegmentInfoHeaderEditorOptions,
@@ -248,7 +250,9 @@ class MatroskaDoviBlockAdditionEditor:
         block_add_id_name: str = "Dolby Vision configuration",
         force: bool = False,
         fourcc: str | int | None = None,
+        video_position: int | None = None,
     ) -> DoviBlockAdditionPatchResult:
+        """``video_position`` : rang de la piste vidéo à patcher (défaut : première piste HEVC)."""
         if not path.is_file():
             raise ValueError(f"Fichier introuvable: {path}")
 
@@ -270,8 +274,9 @@ class MatroskaDoviBlockAdditionEditor:
 
         # 3) Trouver le 1er TrackEntry HEVC à patcher ou mettre à niveau.
         target_idx = -1
+        videos = [i for i, entry_info in enumerate(entries) if entry_info.is_video]
         for i, entry_info in enumerate(entries):
-            if not entry_info.is_hevc:
+            if not entry_info.is_hevc or (video_position is not None and videos[video_position:video_position + 1] != [i]):
                 continue
             if entry_info.has_dovi_block_addition and not force:
                 return DoviBlockAdditionPatchResult(
@@ -363,6 +368,7 @@ class MatroskaDoviBlockAdditionEditor:
         has_dovi_block_addition: bool
         max_block_addition_id: int | None = None
         dovi_config_bytes: bytes | None = None
+        is_video: bool = False
 
     def _parse_track_entries(self, tracks_payload: bytes) -> list["MatroskaDoviBlockAdditionEditor._TrackEntryInfo"]:
         out: list[MatroskaDoviBlockAdditionEditor._TrackEntryInfo] = []
@@ -389,6 +395,7 @@ class MatroskaDoviBlockAdditionEditor:
                         has_dovi_block_addition=has_bam,
                         max_block_addition_id=max_id,
                         dovi_config_bytes=dovi_bytes,
+                        is_video=(_TRACK_TYPE_ID, b"\x01") in payload_children(entry_payload),
                     )
                 )
             pos = el.end if not el.unknown_size else n
@@ -546,6 +553,17 @@ class MatroskaDoviBlockAdditionEditor:
         return _TRACK_ENTRY_ID + self._base._encode_ebml_size_prefer_length(
             len(new_payload), preferred_length=2,
         ) + new_payload
+
+
+def with_track_dovi_record(raw_entry: bytes, record: DolbyVisionConfigRecord) -> bytes:
+    """Payload TrackEntry portant ``record`` ; inchangé s'il déclare déjà le Dolby Vision."""
+    editor = MatroskaDoviBlockAdditionEditor()
+    if editor._scan_track_entry_children(raw_entry)[2]:
+        return raw_entry
+    mapping = editor._build_block_addition_mapping_element(
+        record=record, id_value=1, id_name="Dolby Vision configuration")
+    entry = editor._inject_into_track_entry(raw_entry, mapping, old_entry_header=b"")
+    return entry[editor._base._read_ebml_element_from_bytes(entry, 0).payload_offset:]
 
 
 def sanitize_dovi_mkv(

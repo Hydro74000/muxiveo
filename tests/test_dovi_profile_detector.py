@@ -297,7 +297,7 @@ class TestElTypeMarker:
 
 @pytest.mark.parametrize(("transfer", "expected"), [
     ("smpte2084", (DoviSubProfile.P8_1, 1)), ("arib-std-b67", (DoviSubProfile.P8_4, 4)),
-    ("bt709", (DoviSubProfile.UNKNOWN, None)), ("", (DoviSubProfile.UNKNOWN, None)),
+    ("bt709", (DoviSubProfile.P8_2, 2)), ("", (DoviSubProfile.UNKNOWN, None)),
 ])
 def test_profile_8_compatibility_follows_the_base_layer(transfer, expected):
     detected = DoviProfileDetector().parse_dovi_tool_output("Profile: 8\nFrames: 100\n")

@@ -54,6 +54,14 @@ def test_sampled_timestamps_ignore_rounding_and_reordering(monkeypatch, gap, reg
     assert ft.sampled_cadence_is_regular("ffprobe", Path("film.mkv"), _stream(10.0, 240)) is regular
 
 
+def test_every_timestamp_of_a_short_clip_is_read(monkeypatch):
+    """Trou d'une seconde après la première fenêtre : vu, l'extrait tient en entier dans le relevé."""
+    times = [rank / RATE + (1.0 if rank >= 143 else 0.0) for rank in range(190)]
+    commands = _packets(monkeypatch, times)
+    assert ft.sampled_cadence_is_regular("ffprobe", Path("coupe.mkv"), _stream(9.0, 190), duration_s=9.0) is False
+    assert "-read_intervals" not in commands[0]
+
+
 def test_long_films_are_sampled_in_three_places(monkeypatch):
     commands = _packets(monkeypatch, [])
     assert ft.sampled_cadence_is_regular("ffprobe", Path("film.mkv"), _stream(10.0, 240), duration_s=7200) is None
