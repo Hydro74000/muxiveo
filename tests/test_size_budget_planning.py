@@ -43,14 +43,3 @@ def test_unlimited_vbr_is_estimated_or_unknown_in_size_budget(monkeypatch, known
         assert any("estimé depuis le débit source" in warning for warning in budget.warnings)
     else:
         assert "vidéo #2" in budget.unknown
-
-
-def test_unlimited_vbr_storage_estimate_uses_source_size():
-    from core.workflows.encode.runtime.storage_guard import estimate_inject_video_bytes
-
-    video = VideoEncodeSettings(codec="nvencc_hevc", rate_control="vbr", quality_mode=QualityMode.BITRATE,
-                                bitrate_kbps=0)
-    config = EncodeConfig(source=Path("source.mkv"), output=Path("out.mkv"), video=video)
-    source_size = 2 * 1024**3
-    assert estimate_inject_video_bytes(config, duration_s=3600, source_size=source_size,
-                                      size_to_bitrate_kbps=lambda _config: 5000) == source_size

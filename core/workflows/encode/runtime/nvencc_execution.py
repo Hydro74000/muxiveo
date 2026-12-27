@@ -65,6 +65,7 @@ from core.workflows.encode.runtime.nvencc import (
 from core.workflows.encode.runtime.nvencc_routing import NvenccInputRouting
 from core.workflows.encode.domain.codecs import vulkan_filter_device_args as _vulkan_filter_device_args
 from core.workflows.encode.runtime.frame_count_guard import FrameCountAuditError
+from core.workflows.encode.runtime.storage_guard import WriteSpace, disk_full_error, produced_bytes
 from core.workflows.common.validation_override import ValidationOverride, accept_validation_override
 from core.matroska.editors.dovi import sanitize_dovi_mkv
 from core.workflows.encode.dovi_policy import dovi_output_compat_id_for, rpu_extract_mode
@@ -1012,16 +1013,18 @@ class NvenccDirectOutputRunner:
                     )
                     sanitize_dovi_mkv(intermediate, fps=effective_fps, target_compat_id=dovi_compat)
 
+                space = WriteSpace(cancelled=signals._cancel_event.is_set, warn=cb.log_warn or cb.log_info)
                 if cb.native_assemble is not None:
                     cb.log_step(7, "Assemblage final Matroska natif")
-                    cb.native_assemble(
-                        config,
-                        intermediate=intermediate,
-                        video_offset_ms=video_offset_ms,
-                        signals=signals,
-                        plan=plan,
-                        work_dir=cwd,
-                    )
+                    with space.writing(config.output, produced_bytes([intermediate])):
+                        cb.native_assemble(
+                            config,
+                            intermediate=intermediate,
+                            video_offset_ms=video_offset_ms,
+                            signals=signals,
+                            plan=plan,
+                            work_dir=cwd,
+                        )
                     if runtime_video.copy_dv and config.output.is_file():
                         sanitize_dovi_mkv(config.output, fps=effective_fps, target_compat_id=dovi_compat)
                     signals.finished.emit(str(config.output))
@@ -1029,14 +1032,15 @@ class NvenccDirectOutputRunner:
                     cb.log_step(7, "Remux final ffmpeg")
                     if remux_cmd is None:
                         raise RuntimeError("remux_cmd is unexpectedly None for final ffmpeg remux")
-                    output = cb.finalize_ffmpeg(
-                        config,
-                        remux_cmd,
-                        cwd,
-                        "ffmpeg-remux",
-                        signals,
-                        plan=plan,
-                    )
+                    with space.writing(config.output, produced_bytes([intermediate])):
+                        output = cb.finalize_ffmpeg(
+                            config,
+                            remux_cmd,
+                            cwd,
+                            "ffmpeg-remux",
+                            signals,
+                            plan=plan,
+                        )
                     if runtime_video.copy_dv and config.output.is_file():
                         sanitize_dovi_mkv(config.output, fps=effective_fps, target_compat_id=dovi_compat)
                     signals.finished.emit(output)
@@ -1072,6 +1076,7 @@ class NvenccDirectOutputRunner:
             except TaskCancelledError:
                 signals.cancelled.emit()
             except Exception as exc:
+                exc = disk_full_error(exc, cwd, config.output.parent) or exc
                 signals.failed.emit(str(exc), exc)
 
         if prep_signals is not None:

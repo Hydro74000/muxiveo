@@ -106,10 +106,6 @@ from core.workflows.encode.runtime import (
     SignalBindingServiceCallbacks as _SignalBindingServiceCallbacks,
     StaticHdrEstimateService as _StaticHdrEstimateService,
     default_attachment_filename as _default_attachment_filename,
-    ensure_inject_storage_available as _ensure_inject_storage_available_runtime,
-    estimate_duration_seconds as _estimate_duration_seconds_runtime,
-    estimate_inject_storage_requirements as _estimate_inject_storage_requirements_runtime,
-    estimate_inject_video_bytes as _estimate_inject_video_bytes_runtime,
     extract_attachment_data as _extract_attachment_data_runtime,
     extract_attached_pic as _extract_attached_pic_runtime,
     format_bytes as _format_bytes_runtime,
@@ -317,6 +313,10 @@ from core.workflows.encode.planning.size_budget import (
     stream_duration_s as _stream_duration_from_info,
     stream_pixel_rate as _stream_pixel_rate_from_info,
 )
+from core.workflows.encode.planning.storage_plan import plan_storage as _plan_storage
+from core.workflows.encode.runtime.storage_guard import WriteSpace, disk_full_error as _disk_full_error, produced_bytes
+from core.workflows.encode.runtime.storage_guard import storage_forecast as _storage_forecast_runtime
+from core.workflows.merge_dovi_storage import StoragePhase
 from core.workflows.encode.planning.validation import (
     is_dir_writable as _is_dir_writable_plan,
     validate_encode_config as _validate_encode_config_plan,
@@ -4843,34 +4843,25 @@ class EncodeWorkflow(QObject):
 
         Expose le backend d'encodage vidéo, le backend de muxage demandé et
         sélectionné, la raison du choix, les artefacts temporaires prévus,
-        une estimation grossière d'espace disque et les post-patchs prévus.
+        le pic d'espace du dossier de travail et les post-patchs prévus.
         """
         decision = self.select_mux_backend(config)
         encoder_backend = getattr(self._backend_for_config(config), "backend_id", "ffmpeg")
-        try:
-            source_size = int(config.source.stat().st_size)
-        except OSError:
-            source_size = 0
+        phases, _estimated = self._storage_phases(config)
         artifacts: list[str] = []
-        estimated_bytes = 0
         if decision.pipeline == _PIPELINE_NVENCC_DIRECT:
             artifacts.append("<work>/nvencc_intermediate.mkv")
-            estimated_bytes += source_size
         if decision.pipeline == _PIPELINE_MULTI_VIDEO or (
             decision.selected == "native" and decision.pipeline == _PIPELINE_FFMPEG_DIRECT
         ):
             for index, video in enumerate(self._video_tracks(config)):
                 if str(video.codec or "").strip().lower() != "copy" or _generates_hdr10plus(video):
                     artifacts.append(f"<work>/video_{index}.mkv")
-                    estimated_bytes += source_size
         if decision.pipeline == _PIPELINE_METADATA_INJECT:
             artifacts.extend((
                 "<work>/enc_video.mkv", "<work>/enc_timing.mkv",
                 "<work>/enc.hevc", "<work>/enc_wrapped.mkv",
             ))
-            # Pic simultané : au plus deux copies vidéo (le squelette de
-            # timing, payloads vides, est négligeable).
-            estimated_bytes += 2 * source_size
         for index, video in enumerate(self._video_tracks(config), start=1):
             if _generates_hdr10plus(video):
                 artifacts.append(f"<work>/generated_hdr10plus_{index}.json")
@@ -4889,7 +4880,7 @@ class EncodeWorkflow(QObject):
             "fallback": decision.uses_fallback,
             "native_diagnostics": list(decision.diagnostics),
             "temporary_artifacts": artifacts,
-            "estimated_temp_disk_bytes": estimated_bytes,
+            "estimated_temp_disk_bytes": max(phase.work_bytes for phase in phases),
             "post_patches": (
                 ["muxing_app", "language"] if decision.selected == "ffmpeg" else []
             ),
@@ -5149,7 +5140,7 @@ class EncodeWorkflow(QObject):
                 wants_dynamic_hdr_copy=self._wants_dynamic_hdr_copy,
                 wants_dovi_profile_normalization=self._wants_dovi_profile_normalization,
                 needs_metadata_inject=self._needs_metadata_inject,
-                ensure_inject_storage_available=self._ensure_inject_storage_available,
+                report_storage_forecast=self._report_storage_forecast,
                 build_encode_plan=self._build_encode_plan,
                 bind_output_hooks=self._bind_output_hooks,
                 run_multi_video_pipeline=self._run_multi_video_pipeline,
@@ -5292,28 +5283,32 @@ class EncodeWorkflow(QObject):
                         )
                 self._check_cancelled(signals)
                 self._log_step(6, "Assemblage final Matroska natif")
-                _assemble_encode_output_native(
-                    config,
-                    video_artifacts=video_artifacts,
-                    validation_override=self._validation_override_for(config),
-                    resolved_subtitles=self._plan_resolved_subtitles(encode_plan),
-                    track_metadata=encode_plan.track_metadata,
-                    work_dir=work_dir,
-                    signals=signals,
-                    run_cmd=lambda cmd, label: self._runner._run_cmd(
-                        cmd, signals=signals, cwd=work_dir,
-                        label=label, progress_cb=signals.progress.emit,
-                    ),
-                    log=self.log_message.emit,
-                    ffmpeg_bin=self._ffmpeg,
-                    ffprobe_bin=self._ffprobe_path(),
-                    sync_rewrite=self._native_sync_rewrite(signals),
-                    ocr_converter=self._native_ocr_converter(signals, config),
-                )
+                space = WriteSpace(cancelled=signals._cancel_event.is_set,
+                                   warn=lambda message: self.log_message.emit("WARN", message))
+                with space.writing(config.output, produced_bytes([intermediate])):
+                    _assemble_encode_output_native(
+                        config,
+                        video_artifacts=video_artifacts,
+                        validation_override=self._validation_override_for(config),
+                        resolved_subtitles=self._plan_resolved_subtitles(encode_plan),
+                        track_metadata=encode_plan.track_metadata,
+                        work_dir=work_dir,
+                        signals=signals,
+                        run_cmd=lambda cmd, label: self._runner._run_cmd(
+                            cmd, signals=signals, cwd=work_dir,
+                            label=label, progress_cb=signals.progress.emit,
+                        ),
+                        log=self.log_message.emit,
+                        ffmpeg_bin=self._ffmpeg,
+                        ffprobe_bin=self._ffprobe_path(),
+                        sync_rewrite=self._native_sync_rewrite(signals),
+                        ocr_converter=self._native_ocr_converter(signals, config),
+                    )
                 signals.finished.emit(str(config.output))
             except TaskCancelledError:
                 signals.cancelled.emit()
             except Exception as exc:
+                exc = _disk_full_error(exc, work_dir, config.output.parent) or exc
                 signals.failed.emit(str(exc), exc)
             finally:
                 if intermediate is not None:
@@ -5654,45 +5649,32 @@ class EncodeWorkflow(QObject):
         if include_nfo and self._generate_nfo:
             self._bind_nfo_write(signals, output)
 
-    def _estimate_duration_seconds(self, config: EncodeConfig) -> float:
-        return _estimate_duration_seconds_runtime(
+    def _storage_phases(self, config: EncodeConfig) -> tuple[tuple[StoragePhase, ...], bool]:
+        """Étapes du job et leurs octets, d'après la configuration (voir :mod:`planning.storage_plan`)."""
+        decision = self.select_mux_backend(config)
+        return _plan_storage(
             config,
-            probe_duration_seconds=self._postprocess_service.probe_duration_seconds,
+            probes=self._size_budget_probes(),
+            pipeline=decision.pipeline,
+            native=decision.selected == "native",
+            needs_static_hdr_injection=_needs_static_hdr_sei_reinjection_domain,
+            parallel=_normalize_max_parallel_video_encodes(self._max_parallel_video_encodes),
         )
 
-    def _estimate_inject_video_bytes(
-        self,
-        config: EncodeConfig,
-        *,
-        duration_s: float,
-        source_size: int,
-    ) -> int:
-        return _estimate_inject_video_bytes_runtime(
-            config,
-            duration_s=duration_s,
-            source_size=source_size,
-            size_to_bitrate_kbps=self._size_to_bitrate_kbps,
-        )
+    def _report_storage_forecast(self, config: EncodeConfig, *, signals: TaskSignals | None = None) -> None:
+        """Besoin d'espace de chaque volume au journal ; n'arrête jamais le job."""
+        if config.duration_s is None or config.duration_s <= 0:
+            config = dataclasses.replace(config, duration_s=self._duration_probe(signals)(config.source))
+        from core.i18n import translate_text
 
-    def _estimate_inject_storage_requirements(
-        self, config: EncodeConfig, *, signals: TaskSignals | None = None,
-    ) -> tuple[int, int]:
-        return _estimate_inject_storage_requirements_runtime(
-            config,
-            probe_duration_seconds=self._duration_probe(signals),
-            size_to_bitrate_kbps=self._size_to_bitrate_kbps,
-        )
-
-    def _ensure_inject_storage_available(self, config: EncodeConfig, *, signals: TaskSignals | None = None) -> None:
-        _ensure_inject_storage_available_runtime(
-            config,
-            estimate_requirements=lambda current: self._estimate_inject_storage_requirements(current, signals=signals),
-            log_info=lambda message: self.log_message.emit("INFO", message),
-            disk_usage=shutil.disk_usage,
-            stat=os.stat,
-            temp_dir=tempfile.gettempdir,
-            format_bytes_fn=_format_bytes_runtime,
-        )
+        try:
+            phases, estimated = self._storage_phases(config)
+            _storage_forecast_runtime(
+                phases, estimated=estimated, work_dir=Path(config.work_dir or tempfile.gettempdir()),
+                output_dir=config.output.parent,
+            ).report(self.log_message.emit)
+        except (OSError, ValueError, EncodeError) as exc:
+            self.log_message.emit("WARN", translate_text("Espace disque nécessaire non estimé : {detail}", detail=exc))
 
     def _prepare_attachment_config(
         self,

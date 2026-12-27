@@ -9711,6 +9711,70 @@
     "fra": "Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief ; remplace --denoise et --sharpness.",
     "eng": "Enhance picture: grain removed, fabric weave kept, sharpness and texture depth; replaces --denoise and --sharpness."
   },
+  "préparation du Blu-ray": {
+    "fra": "préparation du Blu-ray",
+    "eng": "Blu-ray preparation"
+  },
+  "lecture des métadonnées": {
+    "fra": "lecture des métadonnées",
+    "eng": "metadata reading"
+  },
+  "conversion en P8.1": {
+    "fra": "conversion en P8.1",
+    "eng": "conversion to P8.1"
+  },
+  "injection des métadonnées": {
+    "fra": "injection des métadonnées",
+    "eng": "metadata injection"
+  },
+  "encodage": {
+    "fra": "encodage",
+    "eng": "encoding"
+  },
+  "écriture de la sortie": {
+    "fra": "écriture de la sortie",
+    "eng": "writing the output"
+  },
+  "dossier de travail et sortie": {
+    "fra": "dossier de travail et sortie",
+    "eng": "work folder and output"
+  },
+  "dossier de travail": {
+    "fra": "dossier de travail",
+    "eng": "work folder"
+  },
+  "sortie": {
+    "fra": "sortie",
+    "eng": "output"
+  },
+  "Espace disque ({label}, {directory}) : jusqu'à ≈ {needed} estimés ({phase}), {free} libres.": {
+    "fra": "Espace disque ({label}, {directory}) : jusqu'à ≈ {needed} estimés ({phase}), {free} libres.",
+    "eng": "Disk space ({label}, {directory}): up to ≈ {needed} estimated ({phase}), {free} free."
+  },
+  "Espace disque ({label}, {directory}) : jusqu'à ≈ {needed} ({phase}), {free} libres.": {
+    "fra": "Espace disque ({label}, {directory}) : jusqu'à ≈ {needed} ({phase}), {free} libres.",
+    "eng": "Disk space ({label}, {directory}): up to ≈ {needed} ({phase}), {free} free."
+  },
+  "Place peut-être insuffisante dans {directory} : libérer de l'espace ou choisir un autre dossier. L'encodage est lancé quand même et s'arrêtera avant une écriture impossible.": {
+    "fra": "Place peut-être insuffisante dans {directory} : libérer de l'espace ou choisir un autre dossier. L'encodage est lancé quand même et s'arrêtera avant une écriture impossible.",
+    "eng": "There may not be enough space in {directory}: free some space or choose another folder. Encoding starts anyway and will stop before a write that cannot fit."
+  },
+  "Place peut-être insuffisante dans {directory} : environ {needed} à écrire pour {name}, {free} disponibles.": {
+    "fra": "Place peut-être insuffisante dans {directory} : environ {needed} à écrire pour {name}, {free} disponibles.",
+    "eng": "There may not be enough space in {directory}: about {needed} to write for {name}, {free} available."
+  },
+  "Espace disque insuffisant dans {directory} : {needed} à écrire pour {name}, {free} disponibles. Libérer de l'espace ou choisir un autre dossier.": {
+    "fra": "Espace disque insuffisant dans {directory} : {needed} à écrire pour {name}, {free} disponibles. Libérer de l'espace ou choisir un autre dossier.",
+    "eng": "Not enough disk space in {directory}: {needed} to write for {name}, {free} available. Free some space or choose another folder."
+  },
+  "Disque plein pendant l'encodage. Place libre : {places}. Libérer de l'espace ou choisir un autre dossier, puis relancer.": {
+    "fra": "Disque plein pendant l'encodage. Place libre : {places}. Libérer de l'espace ou choisir un autre dossier, puis relancer.",
+    "eng": "Disk full during encoding. Free space: {places}. Free some space or choose another folder, then start again."
+  },
+  "Espace disque nécessaire non estimé : {detail}": {
+    "fra": "Espace disque nécessaire non estimé : {detail}",
+    "eng": "Required disk space not estimated: {detail}"
+  },
   "Netteté : Compensée": {
     "fra": "Netteté : Compensée",
     "eng": "Sharpness: Compensated"

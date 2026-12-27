@@ -16,6 +16,7 @@ from core.workflows.encode.hdr10plus_output import generates_hdr10plus
 from core.workflows.encode.models import EncodeConfig, EncodeError
 from core.workflows.encode.mux_backend import PIPELINE_FFMPEG_DIRECT, PIPELINE_MULTI_VIDEO, EncodeMuxDecision
 from core.workflows.encode.planning.plan_models import EncodePlan
+from core.workflows.encode.runtime.storage_guard import disk_full_error
 from core.workflows.common.metadata import duplicate_default_track_warnings, output_track_label
 
 
@@ -39,7 +40,8 @@ class EncodePreparationRunnerCallbacks:
     wants_dynamic_hdr_copy: Callable[[EncodeConfig], bool]
     wants_dovi_profile_normalization: Callable[[EncodeConfig], bool]
     needs_metadata_inject: Callable[[EncodeConfig], bool]
-    ensure_inject_storage_available: Callable[..., None]
+    #: Prévision d'espace disque au journal, avant toute écriture (n'arrête jamais le job).
+    report_storage_forecast: Callable[..., None]
     build_encode_plan: Callable[[EncodeConfig], EncodePlan]
     bind_output_hooks: Callable[..., None]
     run_multi_video_pipeline: Callable[..., TaskSignals]
@@ -117,6 +119,7 @@ class EncodePreparationRunner:
             except TaskCancelledError:
                 signals.cancelled.emit()
             except Exception as exc:
+                exc = disk_full_error(exc, config.work_dir or Path(tempfile.gettempdir()), config.output.parent) or exc
                 signals.failed.emit(str(exc), exc)
 
         signals.watch_future(executor.submit(_task))
@@ -267,6 +270,8 @@ class EncodePreparationRunner:
             cleanup_paths.append(relocated_attachment_dir)
         cleanup_paths.append(process_work_dir)
 
+        cb.report_storage_forecast(prepared_config, signals=prep_signals)
+        cb.check_cancelled(prep_signals)
         if cb.prepare_dovi_sources is not None:
             prepared_config = cb.prepare_dovi_sources(
                 prepared_config,
@@ -404,7 +409,6 @@ class EncodePreparationRunner:
                     else "Injection HDR statique: pipeline fichier (codec sans support natif fiable)."
                 ),
             )
-            cb.ensure_inject_storage_available(prepared_config, signals=prep_signals)
         cb.check_cancelled(prep_signals)
 
         if prep_signals is not None:

@@ -9,6 +9,7 @@ from typing import Callable
 from core.runner import TaskCancelledError, TaskSignals
 from core.workflows.encode.models import EncodeConfig
 from core.workflows.encode.planning.plan_models import EncodePlan
+from core.workflows.encode.runtime.storage_guard import disk_full_error
 
 
 @dataclass(frozen=True)
@@ -182,6 +183,7 @@ class DirectOutputRunner:
             except TaskCancelledError:
                 signals.cancelled.emit()
             except Exception as exc:
+                exc = disk_full_error(exc, cwd, config.output.parent) or exc
                 signals.failed.emit(str(exc), exc)
             finally:
                 if is_two_pass:

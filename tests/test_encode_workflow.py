@@ -3139,27 +3139,32 @@ class TestInjectStorageChecks:
             work_dir=tmp_path / "work",
         )
 
-    def test_inject_path_checks_storage_before_launch(self, tmp_path):
+    def test_forecast_is_logged_before_the_preparation_and_never_stops_the_job(self, tmp_path, french_messages):
+        """Prévision estimée : place insuffisante annoncée, encodage lancé quand même (décision D1)."""
         cfg = self._make_inject_config(tmp_path)
         wf = _make_workflow()
         logs: list[tuple[str, str]] = []
         wf.log_message.connect(lambda lvl, msg: logs.append((lvl, msg)))
+        prepared_at: list[int] = []
+
+        def _prepare(config, **_kwargs):
+            prepared_at.append(len(logs))
+            return config
 
         with patch.object(wf, "_detect_source_dynamic_hdr_presence", return_value=(True, False)), \
-             patch.object(wf, "_estimate_inject_storage_requirements", return_value=(100, 200)) as mock_est, \
-             patch("core.workflows.encode.workflow.shutil.disk_usage") as mock_du, \
-             patch.object(wf, "_run_with_metadata_inject") as mock_inject:
-            mock_du.return_value = SimpleNamespace(total=10_000_000, used=1, free=9_000_000)
-            mock_inject.return_value = MagicMock()
+             patch.object(wf, "prepare_dovi_sources", side_effect=_prepare), \
+             patch("core.workflows.encode.runtime.storage_guard.shutil.disk_usage") as mock_du, \
+             patch.object(wf, "_run_with_metadata_inject", return_value=MagicMock()) as mock_inject:
+            mock_du.return_value = SimpleNamespace(total=100_000, used=99_900, free=100)
             wf.run(cfg)
 
-        assert mock_est.called
         assert mock_inject.called
-        assert any("Estimation espace injection" in msg for _lvl, msg in logs), \
-            f"Log d'estimation absent. Logs: {logs}"
+        forecast = [index for index, (_lvl, msg) in enumerate(logs) if "Espace disque (" in msg]
+        assert forecast and forecast[0] < prepared_at[0]
+        assert any(lvl == "WARN" and "Place peut-être insuffisante" in msg for lvl, msg in logs)
 
-    def test_inject_storage_estimate_stops_on_cancellation(self, tmp_path, monkeypatch):
-        """Durée inconnue : la sonde de l'estimation d'espace n'est pas lancée pour un job annulé."""
+    def test_forecast_stops_on_cancellation(self, tmp_path, monkeypatch):
+        """Durée inconnue : la sonde de la prévision n'est pas lancée pour un job annulé."""
         cfg = self._make_inject_config(tmp_path)
         cfg.duration_s = None
         wf = _make_workflow()
@@ -3170,21 +3175,7 @@ class TestInjectStorageChecks:
         signals = TaskSignals()
         signals._cancel_event.set()
         with pytest.raises(TaskCancelledError):
-            wf._ensure_inject_storage_available(cfg, signals=signals)
-
-    def test_inject_path_raises_when_storage_is_insufficient(self, tmp_path):
-        cfg = self._make_inject_config(tmp_path)
-        wf = _make_workflow()
-
-        with patch.object(wf, "_detect_source_dynamic_hdr_presence", return_value=(True, False)), \
-             patch.object(wf, "_estimate_inject_storage_requirements", return_value=(10_000, 20_000)), \
-             patch("core.workflows.encode.workflow.shutil.disk_usage") as mock_du, \
-             patch.object(wf, "_run_with_metadata_inject") as mock_inject:
-            mock_du.return_value = SimpleNamespace(total=100_000, used=99_900, free=100)
-            with pytest.raises(EncodeError, match="Espace disque insuffisant"):
-                wf.run(cfg)
-
-        assert not mock_inject.called
+            wf._report_storage_forecast(cfg, signals=signals)
 
 
 class TestDynamicHdrDetection:
