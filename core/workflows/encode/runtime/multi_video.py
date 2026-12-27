@@ -20,6 +20,7 @@ from core.workdir import remove_path
 from core.workflows.encode.domain import (
     needs_static_hdr_sei_reinjection,
     should_reinject_static_hdr_metadata,
+    uses_two_pass_video,
 )
 from core.workflows.encode.hdr10plus_output import (
     generates_hdr10plus,
@@ -27,7 +28,7 @@ from core.workflows.encode.hdr10plus_output import (
     hdr10plus_from_source,
     outputs_hdr10plus,
 )
-from core.workflows.encode.models import EncodeConfig, EncodeError, QualityMode, VideoEncodeSettings
+from core.workflows.encode.models import EncodeConfig, EncodeError, VideoEncodeSettings
 from core.workflows.encode.planning.plan_models import EncodePlan
 from core.workflows.encode.planning.subtitle_inputs import plan_isolated_subtitle_inputs
 from core.workflows.encode.planning.track_assembly import build_track_input_paths, resolve_track_assembly
@@ -329,7 +330,7 @@ class MultiVideoPipelineRunner:
             # les timestamps de la source ne sont plus réassociés au bitstream.
             passlog_prefix = (
                 cb.two_pass_log_prefix(work_dir, f"video_{index}")
-                if video.quality_mode == QualityMode.SIZE
+                if uses_two_pass_video(video)
                 else None
             )
             if copy_video:
@@ -572,7 +573,7 @@ class MultiVideoPipelineRunner:
         output_path = work_dir / f"video_{index}.mkv"
         multi_passlog_prefix = (
             cb.two_pass_log_prefix(work_dir, f"video_{index}")
-            if video.quality_mode == QualityMode.SIZE
+            if uses_two_pass_video(video)
             else None
         )
         commands = cb.build_multi_video_track_encode_commands(

@@ -319,7 +319,7 @@ class VideoOnlyCommandBuilder:
         temporelle, plus jamais réassociée aux timestamps de la source.
         """
         stream_index = self._cb.video_stream_from_settings(video)
-        if video.quality_mode == QualityMode.SIZE:
+        if uses_two_pass_video(video):
             bitrate = self._cb.size_to_bitrate_kbps_for_video(config, video)
             pass1 = self.build_video_track_base_cmd(
                 video=video, source=source, stream_index=stream_index,
@@ -344,7 +344,9 @@ class VideoOnlyCommandBuilder:
             video=video, source=source, stream_index=stream_index,
             offset_ms=offset_ms, thread_count=thread_count,
         )
-        self.append_video_codec_and_hdr_args(cmd, video)
+        # Taille cible d'un encodeur matériel : une passe VBR plafonnée au débit calculé.
+        bitrate = self._cb.size_to_bitrate_kbps_for_video(config, video) if video.quality_mode == QualityMode.SIZE else None
+        self.append_video_codec_and_hdr_args(cmd, video, bitrate_kbps=bitrate)
         cmd.extend(["-fps_mode", "passthrough", "-an", "-sn", "-dn", *matroska_output_args(cmd[0], output_mkv), str(output_mkv)])
         return [cmd]
 

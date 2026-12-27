@@ -467,6 +467,18 @@ class TestVideoOnlyBuilder:
         cmds = _builder().build_video_only_mkv_commands(cfg, video, cfg.source, tmp_path / "v.mkv")
         assert len(cmds) == 2 and all(isinstance(c, PipelineCommand) for c in cmds)
 
+    @pytest.mark.parametrize(("codec", "passes"), [("libx265", 2), ("libsvtav1", 2), ("hevc_nvenc", 1), ("hevc_qsv", 1),
+                                                   ("hevc_vaapi", 1), ("hevc_amf", 1)])
+    def test_target_size_analysis_pass_only_for_software_encoders(self, tmp_path, codec, passes):
+        """Un encodeur matériel ignore « -pass » : une passe au débit calculé, sinon l'encodage est refait deux fois."""
+        video = VideoEncodeSettings(codec=codec, quality_mode=QualityMode.SIZE, target_size_mb=100)
+        cfg = EncodeConfig(source=tmp_path / "s.mkv", output=tmp_path / "o.mkv", video=video, duration_s=100.0)
+        cmds = _builder().build_video_only_mkv_commands(cfg, video, cfg.source, tmp_path / "v.mkv",
+                                                        passlog_prefix=tmp_path / "log" if passes == 2 else None)
+        assert len(cmds) == passes and str(cmds[-1][-1]) == str(tmp_path / "v.mkv")
+        assert ("-pass" in cmds[-1]) is (passes == 2)
+        assert "-b:v" in cmds[-1]
+
     def test_missing_tool_raises(self, tmp_path):
         video = _video()
         cfg = EncodeConfig(source=tmp_path / "s.mkv", output=tmp_path / "o.mkv", video=video)
