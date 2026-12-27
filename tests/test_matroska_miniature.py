@@ -10,7 +10,15 @@ import pytest
 from core.matroska.ebml import ascii_element, binary_element, uint_element
 from core.matroska.editors.dovi import DolbyVisionConfigRecord
 from core.matroska.hevc.access_units import HevcStreamCancelled
-from core.matroska.hevc.miniature import InjectedReader, MiniatureError, write_injected, write_miniature
+from core.matroska.hevc.miniature import (
+    InjectedReader,
+    MiniatureError,
+    RestoredReader,
+    SliceSource,
+    write_annexb_miniature,
+    write_injected,
+    write_miniature,
+)
 from core.matroska.hevc.payload_rewriter import HevcPayloadAlignmentError, MatroskaHevcPayloadRewriter
 from core.matroska.ids import CODEC_ID_ID, CODEC_PRIVATE_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID
 from core.matroska.mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaMuxTrack
@@ -75,16 +83,17 @@ def _write(path: Path, pictures: list[Picture], *, tracks: tuple[MatroskaTrack, 
     return path
 
 
+def _nals(payload: bytes) -> Picture:
+    nals, cursor = [], 0
+    while cursor < len(payload):
+        size = int.from_bytes(payload[cursor:cursor + 4], "big")
+        nals.append(payload[cursor + 4:cursor + 4 + size])
+        cursor += 4 + size
+    return nals
+
+
 def _read(mkv: Path) -> list[Picture]:
-    pictures = []
-    for block in MatroskaReader(mkv).blocks():
-        nals, cursor = [], 0
-        while cursor < len(block.payload):
-            size = int.from_bytes(block.payload[cursor:cursor + 4], "big")
-            nals.append(block.payload[cursor + 4:cursor + 4 + size])
-            cursor += 4 + size
-        pictures.append(nals)
-    return pictures
+    return [_nals(block.payload) for block in MatroskaReader(mkv).blocks()]
 
 
 def _tool(mkv: Path, output: Path, edit: Callable[[list[Picture]], list[Picture]] = lambda p: p) -> Path:
@@ -125,15 +134,25 @@ def test_trailing_zeros_of_a_slice_end_as_with_the_whole_stream(tmp_path, zeros)
     assert small == full
 
 
-def test_enhancement_layer_is_kept_or_removed_as_the_tool_decides(tmp_path):
+def test_padding_of_a_small_slice_is_kept(tmp_path):
+    """Tranche de quelques octets suivie de plus de zéros que la miniature n'en garde."""
+    pictures = _pictures(3)
+    pictures[1][-1] = _nal(1, b"\x10" + b"\x55" * 20 + bytes(150))
+    full, small, _reader = _both(tmp_path, pictures)
+    assert small == full
+
+
+@pytest.mark.parametrize("kind", [63, 38], ids=["couche d'amélioration", "remplissage"])
+def test_removable_nal_is_kept_or_removed_as_the_tool_decides(tmp_path, kind):
     pictures = _pictures()
     for index, picture in enumerate(pictures):
-        picture.append(_nal(63, _slice(1, 900, 300 + index)))
+        picture.append(_nal(kind, _slice(1, 900, 300 + index)))
     (tmp_path / "kept").mkdir()
     full, small, _reader = _both(tmp_path / "kept", pictures)
     assert small == full
-    full, small, _reader = _both(tmp_path, pictures, lambda ps: [[n for n in p if n[0] >> 1 != 63] for p in ps])
+    full, small, _reader = _both(tmp_path, pictures, lambda ps: [[n for n in p if n[0] >> 1 != kind] for p in ps])
     assert small == full and len(small) < sum(len(_payload(p)) for p in pictures)
+    assert (tmp_path / "mini.mkv").stat().st_size < 3000
 
 
 def test_invalid_nal_is_left_out_and_reported(tmp_path):
@@ -205,3 +224,45 @@ def test_cancellation_leaves_nothing_behind(tmp_path):
     with pytest.raises((HevcStreamCancelled, MatroskaWriteCancelled)):
         write_injected(reader, tmp_path / "out.mkv")
     assert not (tmp_path / "out.mkv").exists() and not list(tmp_path.glob("*.partial"))
+
+
+def _annexb(path: Path, pictures: list[Picture]) -> Path:
+    path.write_bytes(b"".join(b"\0\0\0\1" + nal for picture in pictures for nal in picture))
+    return path
+
+
+def _restored_from(tmp_path: Path, slices: SliceSource, edit=lambda p: p, **kwargs) -> list[Picture]:
+    """Miniature brute passée par un outil, remise dans un MKV, relue avec les tranches de ``slices``."""
+    assert write_annexb_miniature(slices.path if slices.track_index is None else _annexb(tmp_path / "raw.hevc", _read(
+        slices.path)), tmp_path / "mini.hevc")
+    pictures: list[Picture] = []
+    for nal in (tmp_path / "mini.hevc").read_bytes().split(b"\0\0\0\1")[1:]:
+        if nal[0] >> 1 == 35:
+            pictures.append([])
+        pictures[-1].append(nal)
+    wrapped = _write(tmp_path / "wrapped.mkv", edit([[*p, _nal(62, b"\x19" * 40)] for p in pictures]))
+    assert wrapped.stat().st_size < 4000
+    return [_nals(block.payload) for block in RestoredReader(wrapped, slices, **kwargs).blocks()]
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_slices_come_back_from_a_raw_stream_or_a_track(tmp_path, raw):
+    pictures = _pictures()
+    slices = (SliceSource(_annexb(tmp_path / "film.hevc", pictures)) if raw
+              else SliceSource(_write(tmp_path / "film.mkv", pictures), 0))
+    assert _restored_from(tmp_path, slices) == [[*p, _nal(62, b"\x19" * 40)] for p in pictures]
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_missing_pictures_are_refused_unless_the_user_accepted_them(tmp_path, raw):
+    """Contrôle final ignoré : image perdue par un outil passée dans la vidéo d'origine, jamais mal associée."""
+    pictures = _pictures()
+    slices = (SliceSource(_annexb(tmp_path / "film.hevc", pictures)) if raw
+              else SliceSource(_write(tmp_path / "film.mkv", pictures), 0))
+    for lost in (0, 3, 5):
+        def edit(items, lost=lost):
+            return [p for i, p in enumerate(items) if i != lost]
+        with pytest.raises(MiniatureError, match="image|Image"):
+            _restored_from(tmp_path, slices, edit)
+        assert _restored_from(tmp_path, slices, edit, tolerant=True) == [
+            [*p, _nal(62, b"\x19" * 40)] for i, p in enumerate(pictures) if i != lost]

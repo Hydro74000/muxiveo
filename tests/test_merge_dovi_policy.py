@@ -57,10 +57,11 @@ def _completed(stdout: str = "") -> subprocess.CompletedProcess:
 def test_hdr10_only_does_not_extract_film2(tmp_path, monkeypatch):
     film1 = tmp_path / "film1.hevc"
     film2 = tmp_path / "film2.mp4"
+    film1.write_bytes(b"\0\0\0\1\x26\x01\x80" + b"\x55" * 500)
     paths = _paths(tmp_path, film1)
     wf = MergeDoviWorkflow()
     monkeypatch.setattr(wf, "_extract_hevc", lambda *_a: pytest.fail("extraction inutile"))
-    monkeypatch.setattr(wf, "_video_stream_bytes", lambda *_a: pytest.fail("Film 2 ne doit pas être compté pour l'extraction"))
+    monkeypatch.setattr(wf, "_reduce_film2", lambda *_a: pytest.fail("Film 2 ne doit pas être lu"))
     wf._step_extract_hevc(film1, film2, paths, HDRFlags(False, False), None)
     assert not paths.film2_hevc.exists()
 
@@ -270,49 +271,36 @@ def test_verify_does_not_accept_plausible_estimate_for_final_video(tmp_path, mon
 
 def _inputs(**overrides) -> MergeStorageInputs:
     base = MergeStorageInputs(
-        film1_bytes=60 * GIB, film1_video_bytes=55 * GIB, film1_raw=False, film1_matroska=True,
-        film2_video_bytes=50 * GIB, film2_extracted=False, film2_converted=False,
-        sdr_to_hdr10=False, inject_dovi=True, inject_hdr10plus=True, static_hdr_copy=False,
-    )
+        film1_bytes=60 * GIB, film1_video_bytes=55 * GIB, film1_raw=False, film1_matroska=True, sdr_to_hdr10=False)
     return replace(base, **overrides)
 
 
+def _peaks(**overrides) -> list[tuple[int, int]]:
+    """(dossier de travail, sortie) de chaque phase, en Gio."""
+    return [(p.work_bytes // GIB, p.output_bytes // GIB) for p in merge_storage_phases(_inputs(**overrides))]
+
+
 def test_storage_phases_follow_simultaneous_files() -> None:
-    phases = {p.label: p for p in merge_storage_phases(_inputs())}
-    assert phases["Extraction HEVC"].work_bytes == 55 * GIB
-    # Entrée + sortie de chaque injection, le maillon précédent étant ensuite supprimé.
-    assert phases["Injection RPU Dolby Vision"].work_bytes == 110 * GIB
-    assert phases["Injection HDR10+"].work_bytes == 110 * GIB
-    assert phases["Assemblage final"].work_bytes == 55 * GIB
-    assert phases["Assemblage final"].output_bytes == 60 * GIB
+    assert _peaks() == [(0, 0), (0, 60)]                                    # rien que la sortie
+    assert _peaks(film1_matroska=False) == [(60, 0), (60, 60)]              # copie MKV gardée jusqu'à la fin
+    assert _peaks(film1_raw=True, film1_matroska=False, film1_bytes=55 * GIB)[0] == (0, 0)
+    # SDR : extrait + flux converti, puis flux converti + sortie.
+    assert _peaks(sdr_to_hdr10=True) == [(55, 0), (110, 0), (55, 60)]
 
 
 def test_storage_requirement_depends_on_volumes() -> None:
-    phases = merge_storage_phases(_inputs())
+    phases = merge_storage_phases(_inputs(sdr_to_hdr10=True))
     same = storage_requirement(phases, same_volume=True)
     split = storage_requirement(phases, same_volume=False)
-    assert same.work_bytes == 115 * GIB + storage_margin(115 * GIB)   # encapsulée + sortie
+    assert same.work_bytes == 115 * GIB + storage_margin(115 * GIB)   # convertie + sortie
     assert same.output_bytes == 0
     assert split.work_bytes == 110 * GIB + storage_margin(110 * GIB)
     assert split.output_bytes == 60 * GIB + storage_margin(60 * GIB)
 
 
-def test_storage_raw_film1_and_p7_conversion() -> None:
-    phases = {p.label: p for p in merge_storage_phases(_inputs(
-        film1_raw=True, film1_matroska=False, film1_bytes=55 * GIB,
-        film2_extracted=True, film2_converted=True,
-    ))}
-    assert phases["Extraction HEVC"].work_bytes == 50 * GIB             # Film 2 seul
-    assert phases["Conversion Dolby Vision → P8.1"].work_bytes == 100 * GIB
-    assert phases["Injection RPU Dolby Vision"].work_bytes == 55 * GIB  # Film 1 brut lu en place
-    assert phases["Assemblage final"].work_bytes == 110 * GIB           # encapsulée + canonical
-
-
 def test_check_storage_refuses_when_free_space_is_short(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     film1 = tmp_path / "f1.mkv"
-    film2 = tmp_path / "f2.mkv"
     film1.write_bytes(b"x" * 4096)
-    film2.write_bytes(b"x" * 4096)
     paths = _paths(tmp_path, film1)
     validation = ValidationContext(
         flags=HDRFlags(has_dovi=True), static_film1=StaticHdrMetadata(), static_film2=StaticHdrMetadata(),
@@ -323,7 +311,7 @@ def test_check_storage_refuses_when_free_space_is_short(tmp_path: Path, monkeypa
     monkeypatch.setattr("core.workflows.merge_dovi.shutil.disk_usage", lambda _path: _Usage())
     wf = MergeDoviWorkflow()
     with pytest.raises(WorkflowError, match="Espace insuffisant"):
-        wf._step_check_storage(film1, film2, paths, HDRFlags(has_dovi=True), None, validation)
+        wf._step_check_storage(film1, paths, validation)
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +422,7 @@ def test_run_frees_consumed_intermediates_progressively(tmp_path: Path) -> None:
     cast(Any, wf)._step_detect_dovi = lambda *_a: None
     cast(Any, wf)._step_framecount = lambda *_a, **_k: FrameCountResult(10, 10, 0)
     cast(Any, wf)._step_check_storage = lambda *_a, **_k: None
-    cast(Any, wf)._step_extract_hevc = lambda _f1, _f2, p, *_a: p.film1_hevc.write_bytes(b"hevc")
+    cast(Any, wf)._step_extract_hevc = lambda _f1, _f2, p, *_a, **_k: p.film1_hevc.write_bytes(b"hevc")
 
     def _extract_metadata(*_a):
         paths.film2_rpu.write_bytes(b"rpu")

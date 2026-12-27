@@ -387,7 +387,7 @@ def _forced_run(tmp_path: Path, *, presence_fails: bool = False, check_fails: bo
     any_wf._stop_film1_pass = lambda _pass: True
     any_wf._release_film1_pass = lambda *_a: None
     for name in ("_step_extract_hevc", "_step_extract_metadata", "_step_convert_sdr_to_hdr10", "_step_cleanup",
-                 "_discard_consumed", "_step_inject_dovi", "_step_inject_hdr10plus"):
+                 "_discard_consumed", "_reduce_film1", "_step_inject_dovi", "_step_inject_hdr10plus"):
         setattr(wf, name, lambda *_a, **_k: None)
 
     def presence(*_a):
@@ -478,7 +478,7 @@ def test_forced_remux_never_imports_film2_chapters(tmp_path) -> None:
     cast(Any, wf)._mux_native_video = lambda _fh, _f1, p, _vp, _d, _c, **_kw: p.film1_wrapped_video.write_bytes(b"w")
     cast(Any, wf)._read_video_track_props = lambda _f: {"pixel_width": 3840, "pixel_height": 2160}
     plans: list[Any] = []
-    cast(Any, wf)._assemble_final_mkv = lambda plan, _d: plans.append(plan) or plan.output.write_bytes(b"out")
+    cast(Any, wf)._assemble_final_mkv = lambda plan, _d, **_kw: plans.append(plan) or plan.output.write_bytes(b"out")
     lines: list[str] = []
     wf.step_progress.connect(lambda _step, line: lines.append(line))
 

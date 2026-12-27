@@ -115,3 +115,10 @@ def test_packet_count_rejects_partial_stdout_when_ffprobe_fails():
     partial = subprocess.CompletedProcess([], 1, stdout="999\n", stderr="read error")
     with patch("core.frame_count.subprocess.run", return_value=partial):
         assert ffprobe_packet_count("ffprobe", Path("damaged.mkv")) is None
+
+
+@pytest.mark.parametrize(("stdout", "count"), [("48\n\n48\n", 48), ("48\n47\n", None), ("48\nN/A\n", None)])
+def test_packet_count_reads_a_transport_stream_listed_twice(stdout, count):
+    """MPEG-TS : FFprobe liste le flux seul puis dans son programme."""
+    with patch("core.frame_count.subprocess.run", return_value=_completed(stdout)):
+        assert ffprobe_packet_count("ffprobe", Path("a.ts")) == count

@@ -7,7 +7,7 @@ encodée avec leurs métadonnées et ses vraies tranches, sans copie intermédia
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import BinaryIO
 
@@ -33,7 +33,8 @@ _END = b"\x80"
 #: Fin de NAL examinée d'abord ; une NAL plus courte que ``_KEPT + _TAIL`` reste entière.
 _TAIL = 16
 _FIRST_UNIT_CHUNK = 4 << 20
-_EL_NAL_TYPE = 63  # couche d'amélioration Dolby Vision
+#: Réduites aussi, et qu'un outil peut retirer : couche d'amélioration Dolby Vision, remplissage (débit constant).
+_REMOVABLE = frozenset({63, 38})
 
 
 class MiniatureError(RuntimeError):
@@ -45,7 +46,7 @@ def _nal_type(nal: bytes) -> int:
 
 
 def _reducible(nal_type: int) -> bool:
-    return nal_type < 32 or nal_type == _EL_NAL_TYPE
+    return nal_type < 32 or nal_type in _REMOVABLE
 
 
 def _trailing_zeros(fh: BinaryIO, end: int, available: int) -> bytes:
@@ -151,38 +152,67 @@ def write_miniature(
     return count
 
 
-def _reducible_nals(payload: bytes, size: int) -> Iterator[bytes]:
-    """Tranches et couche d'amélioration d'un bloc ; NAL à en-tête invalide passées, comme au découpage en images."""
-    cursor = 0
+def write_annexb_miniature(
+    hevc: Path | BinaryIO, output: Path, *, cancel_cb: Callable[[], bool] | None = None,
+    progress_cb: Callable[[int], None] | None = None,
+) -> int:
+    """Même réduction pour un flux HEVC brut (fichier ou tube), sans ses NAL à en-tête invalide ; nombre d'images."""
+    count = 0
+    with output.open("wb") as target, _closed(
+            iter_hevc_access_units(hevc, cancel_cb=cancel_cb, progress_cb=progress_cb)) as units:
+        for count, unit in enumerate(units, 1):
+            for nal in unit.nal_units:
+                payload = nal.payload
+                if len(payload) > _KEPT + _TAIL and _reducible(nal.nal_type):
+                    zeros = len(payload) - len(payload.rstrip(b"\0"))
+                    payload = payload[:_KEPT] + _END + bytes(min(zeros, len(payload) - _KEPT))
+                target.write(b"\0\0\0\1" + payload)
+    return count
+
+
+def _length_prefixed(payload: bytes, size: int) -> list[bytes]:
+    nals, cursor = [], 0
     while cursor < len(payload):
-        length = int.from_bytes(payload[cursor:cursor + size], "big")
-        cursor += size
-        valid = not payload[cursor] & 0x80 and payload[cursor + 1] & 0x07
-        if valid and _reducible(_nal_type(payload[cursor:cursor + 1])):
-            yield payload[cursor:cursor + length]
-        cursor += length
+        start = cursor + size
+        cursor = start + int.from_bytes(payload[cursor:start], "big")
+        nals.append(payload[start:cursor])
+    return nals
 
 
-def restored_unit(unit: HevcAccessUnit, payload: bytes, size: int, index: int) -> HevcAccessUnit:
-    """Image de la miniature, tranches réduites remplacées par celles du bloc encodé, contrôlées une à une."""
-    originals = _reducible_nals(payload, size)
-    nals: list[HevcNalUnit] = []
-    for nal in unit.nal_units:
-        if _reducible(nal.nal_type):
+def _reducible_nals(payload: bytes, size: int) -> list[bytes]:
+    """NAL réduites d'un bloc ; NAL à en-tête invalide passées, comme au découpage en images."""
+    return [nal for nal in _length_prefixed(payload, size)
+            if len(nal) >= 2 and not nal[0] & 0x80 and nal[1] & 0x07 and _reducible(_nal_type(nal))]
+
+
+def _restored(nals: Iterable[bytes], slices: Iterable[bytes], index: int) -> Iterator[bytes]:
+    """NAL d'une image de la miniature, tranches réduites remplacées par ``slices``, contrôlées une à une."""
+    originals = iter(slices)
+    for nal in nals:
+        kind = _nal_type(nal)
+        if _reducible(kind):
             original = next(originals, None)
-            while original is not None and nal.nal_type != _EL_NAL_TYPE and _nal_type(original) == _EL_NAL_TYPE:
-                original = next(originals, None)  # couche d'amélioration retirée par l'outil
+            while original is not None and _nal_type(original) != kind and _nal_type(original) in _REMOVABLE:
+                original = next(originals, None)  # retirée par l'outil
             if original is None:
                 raise MiniatureError(f"Image {index + 1} : tranche en trop dans le flux injecté.")
             whole = len(original) <= _KEPT + _TAIL
-            body, written = original.rstrip(b"\0"), nal.payload.rstrip(b"\0")
+            body, written = original.rstrip(b"\0"), nal.rstrip(b"\0")
             if written != (body if whole else original[:_KEPT] + _END):
                 raise MiniatureError(f"Image {index + 1} : tranche différente de la piste encodée.")
             if not whole:
-                nal = dataclasses.replace(nal, payload=body + bytes(len(nal.payload) - len(written)))
-        nals.append(nal)
-    if any(_nal_type(left) != _EL_NAL_TYPE for left in originals):
+                kept = len(nal) - len(written)  # zéros finaux : ceux de la miniature, sauf si l'outil les a retirés
+                nal = original if kept == min(len(original) - len(body), len(original) - _KEPT) else body + bytes(kept)
+        yield nal
+    if any(_nal_type(left) not in _REMOVABLE for left in originals):
         raise MiniatureError(f"Image {index + 1} : tranche perdue par le flux injecté.")
+
+
+def restored_unit(unit: HevcAccessUnit, payload: bytes, size: int, index: int) -> HevcAccessUnit:
+    """Image de la miniature avec les vraies tranches du bloc ``payload`` (préfixes de longueur sur ``size`` octets)."""
+    restored = _restored((nal.payload for nal in unit.nal_units), _reducible_nals(payload, size), index)
+    nals: list[HevcNalUnit] = [dataclasses.replace(nal, payload=true)
+                               for nal, true in zip(unit.nal_units, restored, strict=True)]
     return dataclasses.replace(unit, nal_units=nals, payload=b"")
 
 
@@ -238,10 +268,65 @@ class InjectedReader(MatroskaReader):
                 discarded_nal_message(self.discarded) if self.discarded else None)
 
 
+@dataclasses.dataclass(frozen=True)
+class SliceSource:
+    """Vidéo d'où viennent les vraies tranches : piste ``track_index`` d'un MKV, ou flux HEVC brut (None)."""
+
+    path: Path
+    track_index: int | None = None
+
+    def pictures(self) -> Iterator[Iterable[bytes]]:
+        """Tranches de chaque image, en ordre de décodage."""
+        if self.track_index is None:
+            with _closed(iter_hevc_access_units(self.path)) as units:
+                for unit in units:
+                    yield [nal.payload for nal in unit.nal_units if _reducible(nal.nal_type)]
+            return
+        reader = MatroskaReader(self.path)
+        track, size = _video(reader, self.track_index)
+        with _closed(reader.blocks(track_numbers={track.number}, first_lace_only=True)) as blocks:
+            for block in blocks:
+                yield _reducible_nals(block.payload, size)
+
+
+class RestoredReader(MatroskaReader):
+    """MKV mono-piste ``miniature`` (déjà passé par les outils, horodaté) lu avec les vraies tranches de ``slices``.
+
+    Même nombre d'images exigé. ``tolerant`` (contrôle final ignoré par l'utilisateur) : images de ``slices`` absentes
+    de la miniature passées. Les deux fichiers doivent rester en place jusqu'à la fin de la lecture.
+    """
+
+    def __init__(self, miniature: Path, slices: SliceSource, *, tolerant: bool = False) -> None:
+        super().__init__(miniature)
+        self.slices, self.tolerant = slices, tolerant
+        self._length_size = _video(self)[1]
+
+    def blocks(self, **kwargs) -> Iterator[MatroskaBlock]:
+        size = self._length_size
+        with _closed(self.slices.pictures()) as pictures:
+            for index, block in enumerate(super().blocks(**kwargs)):
+                nals = _length_prefixed(block.payload, size)
+                for slices in pictures:
+                    try:
+                        restored = list(_restored(nals, slices, index))
+                        break
+                    except MiniatureError:
+                        if not self.tolerant:
+                            raise
+                else:
+                    raise MiniatureError(f"Image {index + 1} : absente de la vidéo d'origine.")
+                payload = b"".join(part for nal in restored for part in (len(nal).to_bytes(size, "big"), nal))
+                yield dataclasses.replace(block, payload=payload, encoded_frames_payload=payload,
+                                          payload_bytes=len(payload))
+            if not self.tolerant and next(pictures, None) is not None:
+                raise MiniatureError("La vidéo d'origine a plus d'images que le flux injecté.")
+
+
 def write_injected(reader: InjectedReader, output: Path) -> None:
     """Piste injectée écrite en MKV mono-piste (assemblage final par FFmpeg, qui ne lit que des fichiers)."""
     _write_track(reader, reader.tracks()[0], reader.blocks(), output, app="Muxiveo payload rewriter", number=1,
                  cancel_cb=reader.cancel_cb)
 
 
-__all__ = ["InjectedReader", "MiniatureError", "restored_unit", "write_injected", "write_miniature"]
+__all__ = ["InjectedReader", "MiniatureError", "RestoredReader", "SliceSource", "restored_unit", "write_annexb_miniature",
+           "write_injected", "write_miniature"]

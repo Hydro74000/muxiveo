@@ -35,17 +35,19 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable, cast
 
 from PySide6.QtCore import QObject, Signal
 from core.dovi_profile_detector import DoviProfileDetector, DoviSubProfile
 from core.frame_count import reliable_frame_count
 from core.subprocess_utils import (
     ProbeCancelledError, format_returncode, kill_process_tree, run_cancellable_capture, subprocess_text_kwargs,
+    subprocess_windows_no_window_kwargs,
 )
 from core.workflows.common.validation_override import ValidationOverride, accept_validation_override
 from core.workflows.common.validation_override import validate_final_output
@@ -54,6 +56,7 @@ from core.matroska.validation import validate_matroska_output
 from core.stream_sei_probe import has_hdr10plus_advanced
 from core.subtitle_codec import plan_subtitle_codec
 from core.output_commit import ExistingPolicy, OutputBusyError, OutputRefusedError, OutputReservation
+from core.metadata_tools import annexb_command, direct_tool_input
 from core.workdir import ProcessWorkDir, create_process_work_dir, filesystem_type
 from core.workflows.encode.runtime.dovi_p7_router import DoviP7Router, P7RoutingDecision
 from core.workflows.encode.runtime.dovi_geometry import convert_p7_rpu_to_p81
@@ -85,6 +88,13 @@ from core.matroska.editors.dovi import (
     MatroskaDoviBlockAdditionEditor,
 )
 from core.matroska.editors.video_timecodes import MatroskaVideoTimecodePatcher
+from core.matroska.hevc.miniature import (
+    MiniatureError,
+    RestoredReader,
+    SliceSource,
+    write_annexb_miniature,
+    write_miniature,
+)
 from core.matroska.ids import (
     BITS_PER_CHANNEL_ID,
     CHAPTERS_ID,
@@ -130,6 +140,7 @@ from core.matroska.reader import MatroskaReader, strict_demuxer_reads_tracks
 from core.matroska.progress import native_mux_progress_callback
 from core.matroska.writer import MatroskaWriter
 from core.workflows.common.ffmpeg_runtime import ffmpeg_version_log_line, matroska_output_args
+from core.workflows.common.metadata import matroska_video_tag_args
 from core.matroska.validation import interleave_warning_lines, mux_track_labels
 
 # Outils dont la barre de progression XX% n'est émise qu'en TTY.
@@ -667,10 +678,10 @@ class _WorkflowPaths:
     """Chemins intermédiaires utilisés pendant le workflow."""
     work_dir:         Path
     film1:            Path   # Chemin original Film 1 (MKV ou HEVC brut)
-    film1_hevc:       Path   # HEVC extrait de Film 1 (uniquement si Film 1 est MKV)
+    film1_hevc:       Path   # HEVC de Film 1 extrait en entier (conversion SDR, piste sans miniature MKV)
+    film1_miniature:  Path   # Miniature de la vidéo de Film 1 : seul flux lu et réécrit par les outils
     film1_hdr10_hevc: Path   # Film 1 SDR transcodé en HEVC HDR10
-    film2_hevc:       Path   # HEVC temporaire Film 2 (cas 2 : double extraction)
-    film2_hevc_p8:    Path   # HEVC Film 2 converti P7/P5 → P8.1 (sert de source RPU)
+    film2_hevc:       Path   # Miniature Annex B de Film 2, si les outils ne lisent pas son conteneur
     film2_rpu:        Path   # RPU DoVi extrait de Film 2
     film2_hdr10plus:  Path   # Métadonnées HDR10+ extraites de Film 2
     film1_with_dovi:  Path   # Film 1 + RPU DoVi injecté
@@ -678,6 +689,8 @@ class _WorkflowPaths:
     film1_with_static_hdr: Path  # Film 1 final + SEI HDR10 statiques injectés
     film1_wrapped_video: Path  # Encapsulation MKV de la vidéo injectée (PTS reconstruit)
     output_mkv:       Path   # Fichier de sortie final
+    #: Vidéo d'où l'assemblage reprend les vraies tranches ; None : flux d'injection complet.
+    slices:           SliceSource | None = None
     #: Dossier process créé par start() ; None = propriété non prouvée (aucune suppression récursive).
     owned_dir:        ProcessWorkDir | None = None
 
@@ -695,9 +708,9 @@ class _WorkflowPaths:
             work_dir        = work_dir,
             film1           = film1,
             film1_hevc      = work_dir / "film1.hevc",
+            film1_miniature = work_dir / "film1_miniature.hevc",
             film1_hdr10_hevc = work_dir / "film1_hdr10.hevc",
             film2_hevc      = work_dir / "film2.hevc",
-            film2_hevc_p8   = work_dir / "film2_p8.hevc",
             film2_rpu       = work_dir / "film2_rpu.bin",
             film2_hdr10plus = work_dir / "film2_hdr10plus.json",
             film1_with_dovi = work_dir / "film1_with_dovi.hevc",
@@ -707,6 +720,11 @@ class _WorkflowPaths:
             output_mkv      = output_dir / f"{basename}.mkv",
             owned_dir       = owned_dir,
         )
+
+    @property
+    def film1_canonical(self) -> Path:
+        """Copie MKV d'un Film 1 d'un autre conteneur (pistes et tranches de la sortie)."""
+        return self.work_dir / "film1_canonical.mkv"
 
     @property
     def verify_rpu(self) -> Path:
@@ -722,16 +740,17 @@ class _WorkflowPaths:
         """Fichiers que le workflow crée dans le dossier de travail (jamais Film 1 / Film 2)."""
         return (
             self.film1_hevc,
+            self.film1_miniature,
+            self.film1_miniature.with_suffix(".mkv"),
             self.film1_hdr10_hevc,
             self.film2_hevc,
-            self.film2_hevc_p8,
             self.film2_rpu,
             self.film2_hdr10plus,
             self.film1_with_dovi,
             self.film1_final,
             self.film1_with_static_hdr,
             self.film1_wrapped_video,
-            self.work_dir / "film1_canonical.mkv",
+            self.film1_canonical,
             self.verify_rpu,
             self.verify_hdr10plus,
         )
@@ -753,10 +772,11 @@ class _WorkflowPaths:
     @property
     def film1_hevc_input(self) -> Path:
         """
-        Chemin HEVC en entrée des outils d'injection.
-        Si Film 1 est un conteneur (MKV/MP4/TS/…) → film1_hevc extrait en annexB.
-        Si Film 1 est un stream HEVC brut           → film1 directement.
+        Chemin HEVC en entrée des outils d'injection : miniature une fois préparée.
+        Avant (conversion SDR) : film1_hevc extrait en annexB, ou film1 s'il est un stream HEVC brut.
         """
+        if self.slices is not None:
+            return self.film1_miniature
         if self.film1_hdr10_hevc.exists():
             return self.film1_hdr10_hevc
         return self.film1 if _is_raw_hevc(self.film1) else self.film1_hevc
@@ -773,8 +793,6 @@ class _WorkflowPaths:
             return self.film1_with_dovi
         if flags.has_hdr10plus:
             return self.film1_final
-        if self.film1_hdr10_hevc.exists():
-            return self.film1_hdr10_hevc
         return self.film1_hevc_input
 
 
@@ -859,6 +877,7 @@ class MergeDoviWorkflow(QObject):
         # à la fin) : leur arrêt effectif conditionne le nettoyage sur échec.
         self._run_procs: list[subprocess.Popen] = []
         self._procs_lock = threading.Lock()
+        self._film2_lock = threading.Lock()
         self._validation_override: ValidationOverride | None = None
 
     def set_validation_override(self, callback: ValidationOverride | None) -> None:
@@ -1067,7 +1086,7 @@ class MergeDoviWorkflow(QObject):
             self._check_cancel()
 
             # 3-bis — Espace disque (fichiers simultanés par phase et par volume)
-            self._step_check_storage(film1, film2, paths, flags, routing, validation)
+            self._step_check_storage(film1, paths, validation)
             self._check_cancel()
 
             # 3-ter — Mode Automatique : passe complète de Film 1 en arrière-plan pendant l'extraction.
@@ -1075,7 +1094,7 @@ class MergeDoviWorkflow(QObject):
                 film1_pass = self._start_film1_pass(film1)
 
             # 4 — Extractions parallèles HEVC (Film 1 et Film 2 si nécessaire)
-            self._step_extract_hevc(film1, film2, paths, flags, routing)
+            self._step_extract_hevc(film1, film2, paths, flags, routing, sdr=validation.film1_needs_sdr_to_hdr10)
             self._check_cancel()
             presence: dict = {}
             if film1_pass is not None:
@@ -1101,9 +1120,10 @@ class MergeDoviWorkflow(QObject):
                 self._step_convert_sdr_to_hdr10(paths, static_hdr_film2)
                 static_hdr_film1 = static_hdr_film2
                 self._discard_consumed(WorkflowStep.SDR_TO_HDR10, paths, paths.film1_hevc)
+                self._reduce_film1(WorkflowStep.SDR_TO_HDR10, paths, SliceSource(paths.film1_hdr10_hevc))
                 self._check_cancel()
 
-            # 5 — Conversion P7/P5 → P8.1 si Film 2 le demande, AVANT extract-rpu
+            # 5 — RPU de Film 2 converti P7/P5 → P8.1 dès son extraction, si Film 2 le demande
             if routing is not None and routing.conversion_needed:
                 self._step_convert_dovi(film2, paths, routing)
                 self._check_cancel()
@@ -1125,9 +1145,7 @@ class MergeDoviWorkflow(QObject):
                     if aligned is None:
                         flags = HDRFlags(has_dovi=False, has_hdr10plus=False)
                     self._check_cancel()
-                self._discard_consumed(
-                    WorkflowStep.EXTRACT_PARALLEL, paths, paths.film2_hevc, paths.film2_hevc_p8,
-                )
+                self._discard_consumed(WorkflowStep.EXTRACT_PARALLEL, paths, paths.film2_hevc)
                 self._check_cancel()
                 flags = self._step_check_metadata(
                     frame_counts,
@@ -1653,16 +1671,10 @@ class MergeDoviWorkflow(QObject):
             return declared, "piste déclarée"
         return size, "taille du fichier, borne haute"
 
-    def _film2_needs_extraction(self, film2: Path, routing: P7RoutingDecision | None) -> bool:
-        """Film 2 extrait en annexB : conversion DoVi requise, ou conteneur non lu par les outils."""
-        film2_is_raw = _is_raw_hevc(film2)
-        needs_conversion = bool(routing and routing.conversion_needed)
-        return (needs_conversion and not film2_is_raw) or (
-            film2.suffix.lower() != ".mkv" and not film2_is_raw
-        ) or (
-            # Tracks hors du premier SeekHead : illisible par dovi_tool / hdr10plus_tool.
-            film2.suffix.lower() == ".mkv" and not strict_demuxer_reads_tracks(film2)
-        )
+    @staticmethod
+    def _film2_needs_extraction(film2: Path) -> bool:
+        """Conteneur de Film 2 non lu par dovi_tool / hdr10plus_tool (autre que MKV, Tracks hors du premier SeekHead)."""
+        return not direct_tool_input(film2, 0)
 
     @staticmethod
     def _tmpfs_note(directory: Path) -> str:
@@ -1686,10 +1698,7 @@ class MergeDoviWorkflow(QObject):
     def _step_check_storage(
         self,
         film1: Path,
-        film2: Path,
         paths: _WorkflowPaths,
-        flags: HDRFlags,
-        routing: P7RoutingDecision | None,
         validation: ValidationContext,
     ) -> None:
         """Besoin d'espace par volume, calculé sur les fichiers présents simultanément."""
@@ -1698,22 +1707,12 @@ class MergeDoviWorkflow(QObject):
         self.step_started.emit(step)
 
         film1_video, film1_basis = self._video_stream_bytes(film1)
-        film2_video, film2_basis = self._video_stream_bytes(film2)
-        static_copy = not validation.static_film1.is_complete and (
-            validation.static_film2.has_any or validation.static_film1.has_any
-        )
         phases = merge_storage_phases(MergeStorageInputs(
             film1_bytes=film1.stat().st_size,
             film1_video_bytes=film1_video,
             film1_raw=_is_raw_hevc(film1),
             film1_matroska=film1.suffix.lower() == ".mkv",
-            film2_video_bytes=film2_video,
-            film2_extracted=bool(flags.has_dovi or flags.has_hdr10plus) and self._film2_needs_extraction(film2, routing),
-            film2_converted=bool(routing and routing.conversion_needed),
             sdr_to_hdr10=validation.film1_needs_sdr_to_hdr10,
-            inject_dovi=flags.has_dovi,
-            inject_hdr10plus=flags.has_hdr10plus,
-            static_hdr_copy=static_copy,
         ))
         work_dir = paths.work_dir
         output_dir = paths.output_mkv.parent
@@ -1725,8 +1724,7 @@ class MergeDoviWorkflow(QObject):
 
         self.step_progress.emit(
             step,
-            f"Flux vidéo estimés : Film 1 ≈ {format_bytes(film1_video)} ({film1_basis}), "
-            f"Film 2 ≈ {format_bytes(film2_video)} ({film2_basis})."
+            f"Flux vidéo de Film 1 estimé : ≈ {format_bytes(film1_video)} ({film1_basis})."
             + (" Flux HDR10 réencodé supposé de taille comparable (non garanti)."
                if validation.film1_needs_sdr_to_hdr10 else ""),
         )
@@ -1765,30 +1763,15 @@ class MergeDoviWorkflow(QObject):
         paths: _WorkflowPaths,
         flags: HDRFlags,
         routing: P7RoutingDecision | None,
+        *,
+        sdr: bool = False,
     ) -> None:
-        """Extrait les flux HEVC annexB requis avant la conversion / extraction
-        des métadonnées. Film 1 est extrait s'il n'est pas déjà raw HEVC.
-        Film 2 est extrait s'il faut le convertir P7/P5 → P8.1 (dovi_tool
-        convert n'accepte que du HEVC annexB) ou si son conteneur n'est pas
-        géré nativement par dovi_tool/hdr10plus_tool (MP4/MOV/TS/…)."""
+        """Prépare les flux lus par les outils, sans copie des images : miniature de Film 1, et miniature de
+        Film 2 si son conteneur n'est pas lu par dovi_tool / hdr10plus_tool (MP4, TS…). ``sdr`` : Film 1 extrait
+        en entier, il sera réencodé en HDR10."""
         step = WorkflowStep.EXTRACT_PARALLEL
         t0   = time.monotonic()
         self.step_started.emit(step)
-
-        film1_needs_extract = _needs_hevc_extraction(film1)
-        # Film 2 doit être extrait en annexB si :
-        #   - on doit le convertir (dovi_tool convert exige annexB) ; ou
-        #   - son conteneur n'est ni MKV ni raw HEVC (extract-rpu/hdr10plus
-        #     n'acceptent pas MP4/MOV/TS).
-        film2_needs_extract = bool(flags.has_dovi or flags.has_hdr10plus) and self._film2_needs_extraction(film2, routing)
-
-        needed = 0
-        if film1_needs_extract:
-            needed += self._video_stream_bytes(film1)[0]
-        if film2_needs_extract:
-            needed += self._video_stream_bytes(film2)[0]
-        if needed:
-            self._ensure_free_space(step, paths.work_dir, needed, "l'extraction HEVC")
 
         errors: list[str] = []
 
@@ -1796,14 +1779,17 @@ class MergeDoviWorkflow(QObject):
             self.step_progress.emit(step, msg)
 
         tasks: dict[str, Callable] = {}
-        if film1_needs_extract:
+        if not sdr:
+            tasks["HEVC Film 1"] = lambda: self._prepare_film1(film1, paths, _emit)
+        elif _needs_hevc_extraction(film1):
             tasks["HEVC Film 1"] = lambda: self._extract_hevc(film1, paths.film1_hevc, _emit)
-        if film2_needs_extract:
-            tasks["HEVC Film 2"] = lambda: self._extract_hevc(film2, paths.film2_hevc, _emit)
+        if (flags.has_dovi or flags.has_hdr10plus) and self._film2_needs_extraction(film2):
+            tasks["HEVC Film 2"] = lambda: self._reduce_film2(film2, paths.film2_hevc, _emit)
 
         if tasks:
-            _emit(f"Extraction HEVC parallèle ({', '.join(tasks)})…")
+            _emit(f"Préparation des flux HEVC ({', '.join(tasks)})…")
             self._run_pool(tasks, errors)
+            self._check_cancel()
             if errors:
                 raise WorkflowError(step, "Extraction HEVC échouée :\n" + "\n".join(errors))
         else:
@@ -1815,24 +1801,83 @@ class MergeDoviWorkflow(QObject):
             StepResult(step, True, "Extraction HEVC terminée", duration),
         )
 
-    def _film2_metadata_source(
-        self,
-        film2: Path,
-        paths: _WorkflowPaths,
-        routing: P7RoutingDecision | None,
-    ) -> Path:
-        """Source utilisée pour `extract-rpu` et `hdr10plus_tool extract`.
+    def _prepare_film1(self, film1: Path, paths: _WorkflowPaths, emit: Callable[[str], None]) -> str:
+        """Miniature de Film 1 ; autre conteneur : sa copie MKV, qui sert aussi à l'assemblage, est écrite d'abord."""
+        step = WorkflowStep.EXTRACT_PARALLEL
+        if _is_raw_hevc(film1):
+            self._reduce_film1(step, paths, SliceSource(film1))
+            return f"Vidéo préparée → {paths.film1_miniature.name}"
+        source = film1 if film1.suffix.lower() == ".mkv" else self._canonical_mkv(film1, paths, step)
+        reduced = paths.film1_miniature.with_suffix(".mkv")
+        try:
+            index = next((i for i, track in enumerate(MatroskaReader(source).tracks())
+                          if track.track_type == TRACK_TYPE_VIDEO), 0)
+            emit(f"Préparation de la vidéo de {film1.name}…")
+            write_miniature(source, reduced, track_index=index, cancel_cb=lambda: self._cancelled,
+                            progress_cb=lambda part: self.step_progress_pct.emit(step, int(100 * part)))
+            self._run_raw(annexb_command(self._bins["ffmpeg"], reduced, 0, str(paths.film1_miniature)))
+            paths.slices = SliceSource(source, index)
+        except MiniatureError as exc:
+            # Piste sans préfixes de longueur, lacée ou compressée par le conteneur : flux extrait en entier.
+            emit(f"Vidéo extraite en entier ({exc})")
+            self._ensure_free_space(step, paths.work_dir, self._video_stream_bytes(film1)[0], "l'extraction HEVC")
+            self._extract_hevc(source, paths.film1_hevc, emit)
+            self._reduce_film1(step, paths, SliceSource(paths.film1_hevc))
+        finally:
+            reduced.unlink(missing_ok=True)
+        return f"Vidéo préparée → {paths.film1_miniature.name}"
 
-        Priorité :
-          1. HEVC P8.1 converti (si routing.conversion_needed) ;
-          2. HEVC annexB extrait (si Film 2 n'est ni MKV ni raw HEVC) ;
-          3. Film 2 d'origine (MKV ou raw HEVC).
-        """
-        if routing is not None and routing.conversion_needed and paths.film2_hevc_p8.exists():
-            return paths.film2_hevc_p8
-        if paths.film2_hevc.exists():
-            return paths.film2_hevc
-        return film2
+    def _reduce_film1(self, step: WorkflowStep, paths: _WorkflowPaths, slices: SliceSource) -> None:
+        """Miniature d'un flux HEVC brut, dont l'assemblage reprendra les tranches."""
+        size = max(1, slices.path.stat().st_size)
+        write_annexb_miniature(slices.path, paths.film1_miniature, cancel_cb=lambda: self._cancelled,
+                               progress_cb=lambda read: self.step_progress_pct.emit(step, min(100, 100 * read // size)))
+        paths.slices = slices
+
+    def _reduce_film2(self, film2: Path, dest: Path, emit: Callable[[str], None]) -> str:
+        """Miniature Annex B de Film 2, reçue de FFmpeg par un tube : elle porte toutes ses métadonnées."""
+        emit(f"Lecture des métadonnées de {film2.name}…")
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            annexb_command(self._bins["ffmpeg"], film2, 0), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=errors, **subprocess_windows_no_window_kwargs(include_stdin=False),
+        ) as proc:
+            self._track_proc(proc)
+            try:
+                assert proc.stdout is not None
+                images = write_annexb_miniature(cast(BinaryIO, proc.stdout), dest, cancel_cb=lambda: self._cancelled)
+                proc.wait()
+            except BaseException:
+                kill_process_tree(proc, timeout=0.2)
+                raise
+            finally:
+                self._untrack_proc(proc)
+            errors.seek(0)
+            detail = errors.read().decode("utf-8", "replace").strip()
+        self._check_cancel()
+        if proc.returncode or not images:
+            raise RuntimeError(f"Lecture de {film2.name} échouée (code {format_returncode(proc.returncode)}) : "
+                               + detail[-500:])
+        return f"Métadonnées de Film 2 lues → {dest.name}"
+
+    @staticmethod
+    def _film2_metadata_source(film2: Path, paths: _WorkflowPaths) -> Path:
+        """Fichier lu par `extract-rpu` et `hdr10plus_tool extract` : miniature de Film 2, sinon Film 2 lui-même."""
+        return paths.film2_hevc if paths.film2_hevc.exists() else film2
+
+    def _read_film2(self, film2: Path, source: Path, paths: _WorkflowPaths, step: WorkflowStep,
+                    read: Callable[[Path], object]) -> None:
+        """``read(source)`` ; MKV que l'outil ne sait finalement pas lire : miniature reçue de FFmpeg."""
+        try:
+            read(source)
+            return
+        except Exception:
+            self._check_cancel()
+            if source != film2 or film2.suffix.lower() != ".mkv":
+                raise
+        with self._film2_lock:
+            if not paths.film2_hevc.exists():
+                self._reduce_film2(film2, paths.film2_hevc, lambda msg: self.step_progress.emit(step, msg))
+        read(paths.film2_hevc)
 
     def _step_extract_metadata(
         self,
@@ -1841,22 +1886,23 @@ class MergeDoviWorkflow(QObject):
         flags: HDRFlags,
         routing: P7RoutingDecision | None,
     ) -> None:
-        """Extrait RPU DoVi et JSON HDR10+ depuis la bonne source (P8.1
-        converti si nécessaire). Lancé après l'éventuelle conversion P7/P5."""
+        """Extrait RPU DoVi et JSON HDR10+ ; RPU déjà obtenu par la conversion P7/P5 : HDR10+ seul."""
         step = WorkflowStep.EXTRACT_PARALLEL
         t0   = time.monotonic()
 
-        source2 = self._film2_metadata_source(film2, paths, routing)
+        source2 = self._film2_metadata_source(film2, paths)
         errors: list[str] = []
 
         def _emit(msg: str) -> None:
             self.step_progress.emit(step, msg)
 
         tasks: dict[str, Callable] = {}
-        if flags.has_dovi:
-            tasks["RPU DoVi"] = lambda: self._extract_rpu(source2, paths.film2_rpu, _emit)
+        if flags.has_dovi and not (routing is not None and routing.conversion_needed):
+            tasks["RPU DoVi"] = lambda: self._read_film2(
+                film2, source2, paths, step, lambda source: self._extract_rpu(source, paths.film2_rpu, _emit))
         if flags.has_hdr10plus:
-            tasks["HDR10+"] = lambda: self._extract_hdr10plus(source2, paths.film2_hdr10plus, _emit)
+            tasks["HDR10+"] = lambda: self._read_film2(
+                film2, source2, paths, step, lambda source: self._extract_hdr10plus(source, paths.film2_hdr10plus, _emit))
 
         if not tasks:
             return
@@ -1882,44 +1928,17 @@ class MergeDoviWorkflow(QObject):
         paths: _WorkflowPaths,
         routing: P7RoutingDecision,
     ) -> None:
-        """Convertit Film 2 P7 (FEL/MEL) ou P5 vers P8.1 mono-layer via
-        ``dovi_tool convert``. Le HEVC P8.1 résultant servira de source pour
-        extract-rpu et hdr10plus_tool extract dans l'étape suivante."""
+        """RPU de Film 2 P7 (FEL/MEL) ou P5 converti en P8.1 dès son extraction : même RPU que ``dovi_tool convert``
+        suivi de ``extract-rpu``, sans réécrire la vidéo de Film 2."""
         step = WorkflowStep.CONVERT_DOVI
         t0   = time.monotonic()
         self.step_started.emit(step)
-
-        # Source pour la conversion : HEVC annexB obligatoire (dovi_tool
-        # convert ne lit pas MKV/MP4). Film 2 brut HEVC ou film2_hevc extrait.
-        source = paths.film2_hevc if paths.film2_hevc.exists() else film2
-        if not _is_raw_hevc(source):
-            raise WorkflowError(
-                step,
-                f"Conversion DV impossible : source non-HEVC annexB ({source.name}). "
-                "Vérifiez l'étape d'extraction HEVC.",
-            )
-
+        mode = routing.convert_mode or "2"
         self.step_progress.emit(
-            step,
-            f"Conversion {routing.sub_profile.label} → P8.1 "
-            f"(dovi_tool -m {routing.convert_mode} convert)…",
-        )
-
-        self._ensure_free_space(step, paths.work_dir, source.stat().st_size, "la conversion Dolby Vision")
-
-        cmd = [
-            self._bins["dovi_tool"],
-            "-m", routing.convert_mode or "2",
-            "convert",
-        ]
-        if routing.sub_profile in {DoviSubProfile.P7_FEL, DoviSubProfile.P7_MEL}:
-            cmd.append("--discard")
-        cmd.extend(["-i", str(source), "-o", str(paths.film2_hevc_p8)])
-        self._run_cmd(cmd, step)
-
-        # L'extrait annexB intermédiaire a fini son rôle (consommé par convert).
-        if paths.film2_hevc.exists():
-            paths.film2_hevc.unlink(missing_ok=True)
+            step, f"Conversion {routing.sub_profile.label} → P8.1 (dovi_tool -m {mode} extract-rpu)…")
+        self._read_film2(film2, self._film2_metadata_source(film2, paths), paths, step, lambda source: self._run_cmd([
+            self._bins["dovi_tool"], "-m", mode, "extract-rpu", "-i", str(source), "-o", str(paths.film2_rpu),
+        ], step))
 
         duration = time.monotonic() - t0
         self.step_finished.emit(
@@ -1971,7 +1990,7 @@ class MergeDoviWorkflow(QObject):
 
     def _audit_film2_presence(self, film2: Path, paths: _WorkflowPaths, flags: HDRFlags) -> dict:
         """Mode Automatique : présence du RPU / HDR10+ image par image dans Film 2, relevée juste après
-        l'extraction HEVC (avant toute conversion, qui supprime l'extrait d'un Film 2 hors MKV)."""
+        l'extraction HEVC (sur sa miniature si Film 2 n'est ni MKV ni HEVC brut)."""
         step = WorkflowStep.EXTRACT_PARALLEL
         if film2.suffix.lower() in {".mkv", ".mk3d"} or _is_raw_hevc(film2):
             film2_scan = film2
@@ -2642,13 +2661,16 @@ class MergeDoviWorkflow(QObject):
         self,
         plan: MatroskaAssemblyPlan,
         dovi_record: DolbyVisionConfigRecord | None,
+        *,
+        readers: Mapping[Path, MatroskaReader] | None = None,
     ) -> None:
+        """``readers`` : lecteurs fournis pour certains artefacts (vidéo dont les tranches viennent de Film 1)."""
         contract = assembly_output_contract(
             plan,
             require_block_addition_mapping=dovi_record is not None,
         )
         plan_with_contract = replace(plan, expected_output_contract=contract)
-        mux_plan = compile_assembly_plan(plan_with_contract)
+        mux_plan = compile_assembly_plan(plan_with_contract, readers=readers)
         if mux_plan.chapters_removed:
             self.step_progress.emit(WorkflowStep.REMUX, f"[WARN] {mux_plan.chapters_removed} chapitre(s) retiré(s) : "
                                     "toutes leurs pistes ciblées (ChapterTrack) sont absentes de la sortie.")
@@ -2681,6 +2703,35 @@ class MergeDoviWorkflow(QObject):
                 lambda msg: self.step_progress.emit(WorkflowStep.REMUX, f"[WARN] {msg}"),
             ),
         )
+
+    def _canonical_mkv(self, film1: Path, paths: _WorkflowPaths, step: WorkflowStep) -> Path:
+        """Film 1 d'un autre conteneur recopié en MKV (une fois) : horodatages d'origine conservés."""
+        canonical = paths.film1_canonical
+        if canonical.exists():
+            return canonical
+        self._ensure_free_space(step, paths.work_dir, film1.stat().st_size, "la canonicalisation MKV")
+        self.step_progress.emit(
+            step, f"Canonicalisation conteneur source ({film1.suffix}) → {canonical.name}…")
+        partial = canonical.with_suffix(".partial.mkv")
+        try:
+            self._run_cmd([
+                self._bins["ffmpeg"],
+                "-hide_banner",
+                "-y",
+                "-nostdin",
+                "-copyts",
+                "-i", str(film1),
+                "-map", "0",
+                "-c", "copy",
+                *self._subtitle_codec_args_for(film1),
+                *matroska_video_tag_args(["HEVC"]),
+                *matroska_output_args(self._bins["ffmpeg"]),
+                str(partial),
+            ], step)
+            os.replace(partial, canonical)
+        finally:
+            partial.unlink(missing_ok=True)
+        return canonical
 
     def _step_remux(
         self,
@@ -2734,7 +2785,7 @@ class MergeDoviWorkflow(QObject):
         # 1. Propriétés vidéo de film1 (résolution, format d'affichage, langue)
         video_props = self._read_video_track_props(film1)
 
-        # 2. Encapsulation native de la vidéo injectée
+        # 2. Encapsulation native de la vidéo injectée (miniature : ses vraies tranches sont reprises à l'étape 8)
         self._ensure_free_space(step, paths.work_dir, final_hevc.stat().st_size, "l'encapsulation vidéo")
         self.step_progress.emit(
             step,
@@ -2762,28 +2813,8 @@ class MergeDoviWorkflow(QObject):
         if film1.is_file() and film1.suffix.lower() == ".mkv":
             source_mkv = film1
         else:
-            canonical_mkv = paths.work_dir / "film1_canonical.mkv"
-            self._ensure_free_space(step, paths.work_dir, film1.stat().st_size, "la canonicalisation MKV")
-            self.step_progress.emit(
-                step,
-                f"Canonicalisation conteneur source ({film1.suffix}) → {canonical_mkv.name}…",
-            )
-            subs_codec_args = self._subtitle_codec_args_for(film1)
-            self._run_cmd([
-                self._bins["ffmpeg"],
-                "-hide_banner",
-                "-y",
-                "-nostdin",
-                "-copyts",
-                "-i", str(film1),
-                "-map", "0",
-                "-c", "copy",
-                *subs_codec_args,
-                *matroska_output_args(self._bins["ffmpeg"]),
-                str(canonical_mkv),
-            ], step)
-            source_mkv = canonical_mkv
-            video_shift_ms = self._canonical_shift_ms(film1, canonical_mkv)
+            source_mkv = self._canonical_mkv(film1, paths, step)
+            video_shift_ms = self._canonical_shift_ms(film1, source_mkv)
             if video_shift_ms:
                 self.step_progress.emit(
                     step, f"Origine du conteneur décalée de {video_shift_ms} ms par le muxage : vidéo recalée.",
@@ -2936,13 +2967,18 @@ class MergeDoviWorkflow(QObject):
             segment_title=segment_title,
         )
 
-        # Sortie ≈ vidéo encapsulée + pistes non vidéo de Film 1 (+ sous-titres ajoutés).
-        output_estimate = paths.film1_wrapped_video.stat().st_size + max(
-            0, film1.stat().st_size - self._video_stream_bytes(film1)[0],
-        ) + sum(Path(p).stat().st_size for p in extra_subtitle_files if Path(p).is_file())
+        # Sortie ≈ vidéo + pistes non vidéo de Film 1 (+ sous-titres ajoutés).
+        film1_video = self._video_stream_bytes(film1)[0]
+        slices = paths.slices
+        video_bytes = paths.film1_wrapped_video.stat().st_size + (
+            0 if slices is None else film1_video if slices.track_index is not None else slices.path.stat().st_size)
+        output_estimate = video_bytes + max(0, film1.stat().st_size - film1_video) + sum(Path(p).stat().st_size for p in extra_subtitle_files if Path(p).is_file())
         self._ensure_free_space(step, paths.output_mkv.parent, output_estimate, "le fichier final")
         try:
-            self._assemble_final_mkv(plan, dovi_record)
+            readers = {} if slices is None else {
+                paths.film1_wrapped_video: RestoredReader(paths.film1_wrapped_video, slices,
+                                                          tolerant=allow_frame_count_mismatch)}
+            self._assemble_final_mkv(plan, dovi_record, readers=readers)
         except Exception as exc:
             raise WorkflowError(step, f"Écriture Matroska native échouée : {exc}") from exc
 

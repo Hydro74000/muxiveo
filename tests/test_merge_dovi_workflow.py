@@ -101,7 +101,7 @@ def test_step_remux_executes_native_mux_and_assembly(tmp_path: Path) -> None:
         })
         step_paths.film1_wrapped_video.write_bytes(b"wrapped")
 
-    def _fake_assemble(plan, dovi_rec):
+    def _fake_assemble(plan, dovi_rec, **_kw):
         assemble_calls.append({
             "plan": plan,
             "dovi_record": dovi_rec,
@@ -177,7 +177,7 @@ def test_step_remux_passes_dovi_record_to_native_video_muxer(tmp_path: Path) -> 
         return p.film1_wrapped_video.write_bytes(b"wrapped")
 
     cast(Any, wf)._mux_native_video = _record_mux
-    cast(Any, wf)._assemble_final_mkv = lambda p, _d: p.output.write_bytes(b"out")
+    cast(Any, wf)._assemble_final_mkv = lambda p, _d, **_kw: p.output.write_bytes(b"out")
     cast(Any, wf)._read_video_track_props = lambda _f: {"pixel_width": 3840, "pixel_height": 2160}
 
     class _FakeReader:
@@ -208,7 +208,7 @@ def test_step_remux_incorporates_chapters_from_film2(tmp_path: Path) -> None:
     cast(Any, wf)._read_video_track_props = lambda _f: {"pixel_width": 3840, "pixel_height": 2160}
 
     captured_plans = []
-    def _capture_plan(p, _d):
+    def _capture_plan(p, _d, **_kw):
         captured_plans.append(p)
         return p.output.write_bytes(b"out")
 
@@ -458,16 +458,17 @@ def test_run_sdr_large_frame_delta_converts_without_metadata_injection(tmp_path:
     cast(Any, wf)._step_detect_dovi = lambda *_args: None
     cast(Any, wf)._step_framecount = lambda *_args, **_kwargs: FrameCountResult(1000, 1020, 20)
 
-    def _extract_hevc(_film1, _film2, step_paths, flags, routing) -> None:
+    def _extract_hevc(_film1, _film2, step_paths, flags, routing, *, sdr) -> None:
         calls.append("extract_hevc")
         assert flags.has_dovi is False
         assert flags.has_hdr10plus is False
         assert routing is None
+        assert sdr is True
         step_paths.film1_hevc.write_bytes(b"hevc")
 
     def _convert_sdr(step_paths, _static_hdr) -> None:
         calls.append("convert_sdr")
-        step_paths.film1_hdr10_hevc.write_bytes(b"hdr10")
+        step_paths.film1_hdr10_hevc.write_bytes(b"\0\0\0\1\x26\x01\x80" + b"\x55" * 500)
 
     def _extract_metadata(*_args) -> None:
         calls.append("extract_metadata")
@@ -481,6 +482,10 @@ def test_run_sdr_large_frame_delta_converts_without_metadata_injection(tmp_path:
     def _remux(_film1, _paths, flags, **_kwargs) -> None:
         calls.append("remux")
         remux_flags.append(flags)
+        # Vidéo convertie gardée pour l'assemblage, outils sur sa miniature, extrait SDR déjà supprimé.
+        assert _paths.slices is not None and _paths.slices.path == _paths.film1_hdr10_hevc
+        assert _paths.film1_hevc_input == _paths.film1_miniature
+        assert _paths.film1_miniature.stat().st_size < 100 and not _paths.film1_hevc.exists()
 
     wf._step_extract_hevc = _extract_hevc  # type: ignore[method-assign, assignment]
     wf._step_convert_sdr_to_hdr10 = _convert_sdr  # type: ignore[method-assign, assignment]
@@ -658,7 +663,8 @@ def test_cleanup_removes_wrapped_video(tmp_path: Path) -> None:
         paths.film1_hevc,
         paths.film1_hdr10_hevc,
         paths.film2_hevc,
-        paths.film2_hevc_p8,
+        paths.film1_miniature,
+        paths.film1_canonical,
         paths.film2_rpu,
         paths.film2_hdr10plus,
         paths.film1_with_dovi,
@@ -797,7 +803,7 @@ def _remux_with_preserved_film1_dovi(tmp_path: Path, wf: MergeDoviWorkflow) -> l
         records.append(d_rec)
         p.film1_wrapped_video.write_bytes(b"wrapped")
 
-    def _assemble(p, d_rec):
+    def _assemble(p, d_rec, **_kw):
         records.append(d_rec)
         p.output.write_bytes(b"out")
 
@@ -885,7 +891,7 @@ def test_run_requests_film1_dovi_preservation_without_dovi_injection(tmp_path: P
         "_step_extract_hevc", "_step_extract_metadata", "_step_inject_hdr10plus",
         "_step_cleanup",
     ):
-        setattr(wf, name, lambda *_args: None)
+        setattr(wf, name, lambda *_args, **_kwargs: None)
     cast(Any, wf)._step_inject_static_hdr = lambda *_args: False
     cast(Any, wf)._step_verify = lambda *_args, **_kwargs: None
     cast(Any, wf)._step_remux = lambda *_args, **kwargs: remux_kwargs.append(kwargs)
@@ -913,7 +919,7 @@ def test_verify_override_relaxes_native_mux_frame_count(tmp_path: Path, accepted
     cast(Any, wf)._step_check_storage = lambda *_args, **_kwargs: None
     cast(Any, wf)._step_check_metadata = lambda _counts, _paths, flags, *_a, **_k: flags
     for name in ("_step_extract_hevc", "_step_extract_metadata", "_step_inject_hdr10plus", "_step_cleanup"):
-        setattr(wf, name, lambda *_args: None)
+        setattr(wf, name, lambda *_args, **_kwargs: None)
     cast(Any, wf)._step_inject_static_hdr = lambda *_args: False
     final = paths.injection_chain_final(flags, static_hdr_applied=False)
     final.parent.mkdir(parents=True, exist_ok=True)

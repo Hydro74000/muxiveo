@@ -49,14 +49,8 @@ class MergeStorageInputs:
     film1_bytes: int          # taille du fichier Film 1
     film1_video_bytes: int    # flux vidéo de Film 1 (estimation)
     film1_raw: bool           # Film 1 = HEVC brut (utilisé tel quel, pas d'extraction)
-    film1_matroska: bool      # Film 1 MKV (sinon canonicalisation MKV au remux)
-    film2_video_bytes: int    # flux vidéo de Film 2 (estimation)
-    film2_extracted: bool     # Film 2 extrait en HEVC annexB dans le dossier de travail
-    film2_converted: bool     # conversion Dolby Vision P7/P5 → P8.1
+    film1_matroska: bool      # Film 1 MKV (sinon copie MKV dans le dossier de travail)
     sdr_to_hdr10: bool        # Film 1 SDR réencodé en HDR10
-    inject_dovi: bool
-    inject_hdr10plus: bool
-    static_hdr_copy: bool     # injection SEI statiques (nouvelle copie du flux)
 
 
 @dataclass(frozen=True)
@@ -82,39 +76,21 @@ class StorageRequirement:
 def merge_storage_phases(inputs: MergeStorageInputs) -> tuple[StoragePhase, ...]:
     """Phases du workflow et fichiers qu'elles font coexister.
 
-    Suppression progressive supposée : ``film1.hevc`` après conversion
-    SDR → HDR10, ``film2*.hevc`` après extraction des métadonnées, maillon
-    précédent après chaque injection, flux final après encapsulation.
+    Les métadonnées passent par des miniatures (quelques Mo, dans la marge) : seuls comptent la copie MKV d'un
+    Film 1 d'un autre conteneur, les flux de la conversion SDR → HDR10 et la sortie.
     """
     v1 = max(0, inputs.film1_video_bytes)
-    v2 = max(0, inputs.film2_video_bytes)
-    base = 0 if inputs.film1_raw else v1          # film1.hevc extrait
-    film2_work = v2 if inputs.film2_extracted else 0
-    phases: list[StoragePhase] = [StoragePhase("Extraction HEVC", base + film2_work)]
-
-    if inputs.sdr_to_hdr10:
-        phases.append(StoragePhase("Conversion SDR → HDR10", base + v1 + film2_work))
-        base = v1                                  # film1_hdr10.hevc ; film1.hevc supprimé
-    if inputs.film2_converted:
-        phases.append(StoragePhase("Conversion Dolby Vision → P8.1", base + film2_work + v2))
-        film2_work = v2                            # film2_p8.hevc ; film2.hevc supprimé
-    phases.append(StoragePhase("Extraction des métadonnées", base + film2_work))
-
-    chain = base                                   # flux courant présent dans le dossier de travail
-    for label, active in (
-        ("Injection RPU Dolby Vision", inputs.inject_dovi),
-        ("Injection HDR10+", inputs.inject_hdr10plus),
-        ("Injection SEI HDR10 statiques", inputs.static_hdr_copy),
-    ):
-        if active:
-            phases.append(StoragePhase(label, chain + v1))
-            chain = v1
-
-    phases.append(StoragePhase("Encapsulation vidéo MKV", chain + v1))
     canonical = 0 if inputs.film1_matroska else max(0, inputs.film1_bytes)
     output = v1 + max(0, inputs.film1_bytes - inputs.film1_video_bytes)
-    phases.append(StoragePhase("Assemblage final", v1 + canonical, output))
-    return tuple(phases)
+    if not inputs.sdr_to_hdr10:
+        prepared = 0 if inputs.film1_raw else canonical
+        return (StoragePhase("Préparation de Film 1", prepared), StoragePhase("Assemblage final", canonical, output))
+    extracted = 0 if inputs.film1_raw else v1     # film1.hevc, supprimé après la conversion
+    return (
+        StoragePhase("Extraction HEVC", extracted),
+        StoragePhase("Conversion SDR → HDR10", extracted + v1),
+        StoragePhase("Assemblage final", v1 + canonical, output),
+    )
 
 
 def storage_requirement(

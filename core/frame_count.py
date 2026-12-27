@@ -150,7 +150,8 @@ def ffprobe_packet_count(ffprobe_bin: str, path: Path, *, run_command: Callable 
         ffprobe_bin, "-v", "error", "-select_streams", "v:0" if stream_index is None else str(stream_index), "-count_packets",
         "-show_entries", "stream=nb_read_packets", "-of", "default=noprint_wrappers=1:nokey=1", str(path),
     ], run_command) or "").strip().rstrip(",")
-    return int(raw) if re.fullmatch(r"\d+", raw) else None
+    values = set(raw.split())  # MPEG-TS : même flux listé aussi dans son programme
+    return int(values.pop()) if len(values) == 1 and re.fullmatch(r"(\d+\s*)+", raw) else None
 
 
 def reliable_frame_count(
