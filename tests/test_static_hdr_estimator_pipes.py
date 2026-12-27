@@ -14,7 +14,7 @@ _FRAME = 16
 
 
 def _service() -> StaticHdrEstimateService:
-    return StaticHdrEstimateService(ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool")
+    return StaticHdrEstimateService(ffmpeg_bin="ffmpeg")
 
 
 def test_verbose_stderr_never_blocks_frame_reading():

@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-import shutil
 import sys
 import subprocess
-import tempfile
 import threading
 import time
 from array import array
@@ -16,7 +14,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-from core.bluray import append_ffmpeg_input_args
 from core.subprocess_utils import subprocess_text_kwargs, subprocess_windows_no_window_kwargs
 
 
@@ -59,7 +56,6 @@ class StaticHdrEstimateService:
 
     FAST_MODE = "fast"
     PRECISE_MODE = "precise"
-    ESTIMATOR_VERSION = "v2"
     TARGET_SAMPLES = 96
     PRECISE_DISCOVERY_SAMPLES = 160
     PRECISE_UNIFORM_SAMPLES = 128
@@ -87,84 +83,9 @@ class StaticHdrEstimateService:
         self,
         *,
         ffmpeg_bin: str,
-        dovi_tool_bin: str,
     ) -> None:
         self._ffmpeg = ffmpeg_bin
-        self._dovi_tool = dovi_tool_bin
-        self._cache: dict[tuple[object, ...], StaticHdrEstimate] = {}
         self._precise_support: bool | None = None
-
-    def estimate_p5_to_p8_static_hdr(
-        self,
-        source: Path,
-        *,
-        stream_index: int,
-        duration_s: float | None,
-        work_dir: Path | None,
-        mode: str = PRECISE_MODE,
-        progress_cb: Callable[[str], None] | None = None,
-        cancel_cb: Callable[[], bool] | None = None,
-    ) -> StaticHdrEstimate:
-        mode = self._normalize_mode(mode)
-        cache_key = self._cache_key(source, stream_index, duration_s, mode)
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
-        base_dir = Path(work_dir) if work_dir is not None else Path(tempfile.gettempdir())
-        base_dir.mkdir(parents=True, exist_ok=True)
-        tmp_dir = Path(tempfile.mkdtemp(prefix="static_hdr_p5_", dir=str(base_dir)))
-        try:
-            self._check_cancelled(cancel_cb)
-            annexb = tmp_dir / "source_annexb.hevc"
-            converted = tmp_dir / "source_p8.hevc"
-
-            self._emit(progress_cb, "Analyse HDR10 estimée : extraction HEVC P5…")
-            extract_cmd = [
-                self._ffmpeg,
-                "-hide_banner",
-                "-nostdin",
-                "-y",
-            ]
-            append_ffmpeg_input_args(extract_cmd, source)
-            extract_cmd.extend([
-                "-map",
-                f"0:{int(stream_index)}",
-                "-c",
-                "copy",
-                "-bsf:v",
-                "hevc_mp4toannexb",
-                "-f",
-                "hevc",
-                str(annexb),
-            ])
-            self._run_capture(extract_cmd, cancel_cb=cancel_cb)
-
-            self._emit(progress_cb, "Analyse HDR10 estimée : conversion P5 → P8…")
-            self._run_capture(
-                [
-                    self._dovi_tool,
-                    "-m",
-                    "3",
-                    "convert",
-                    "-i",
-                    str(annexb),
-                    "-o",
-                    str(converted),
-                ],
-                cancel_cb=cancel_cb,
-            )
-
-            estimate = self.estimate_converted_static_hdr(
-                converted,
-                duration_s=duration_s,
-                mode=mode,
-                progress_cb=progress_cb,
-                cancel_cb=cancel_cb,
-            )
-            self._cache[cache_key] = estimate
-            return estimate
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def estimate_converted_static_hdr(
         self,
@@ -952,35 +873,6 @@ class StaticHdrEstimateService:
     def _emit(progress_cb: Callable[[str], None] | None, message: str) -> None:
         if progress_cb is not None:
             progress_cb(message)
-
-    @staticmethod
-    def _cache_key(
-        source: Path,
-        stream_index: int,
-        duration_s: float | None,
-        mode: str,
-    ) -> tuple[object, ...]:
-        try:
-            stat = source.stat()
-            return (
-                str(source),
-                stat.st_size,
-                stat.st_mtime_ns,
-                int(stream_index),
-                round(float(duration_s or 0.0), 3),
-                str(mode),
-                StaticHdrEstimateService.ESTIMATOR_VERSION,
-                "p5_to_p8",
-            )
-        except OSError:
-            return (
-                str(source),
-                int(stream_index),
-                round(float(duration_s or 0.0), 3),
-                str(mode),
-                StaticHdrEstimateService.ESTIMATOR_VERSION,
-                "p5_to_p8",
-            )
 
 
 __all__ = ["StaticHdrEstimate", "StaticHdrEstimateService"]

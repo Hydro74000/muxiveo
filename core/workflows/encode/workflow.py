@@ -539,10 +539,7 @@ class EncodeWorkflow(QObject):
             tool_bin=lambda name: self._bins.get(name) or name,
             ffprobe_bin=self._ffprobe_path,
         )
-        self._static_hdr_estimator = _StaticHdrEstimateService(
-            ffmpeg_bin=self._ffmpeg,
-            dovi_tool_bin=self._bins["dovi_tool"],
-        )
+        self._static_hdr_estimator = _StaticHdrEstimateService(ffmpeg_bin=self._ffmpeg)
         self._generate_nfo = generate_nfo
         self._validation_override: ValidationOverride | None = None
         self._sync_rewrite_enabled = bool(sync_rewrite_enabled)
@@ -608,10 +605,7 @@ class EncodeWorkflow(QObject):
         if self._bins["ffprobe"] != previous_ffprobe:
             # Résultats de l'ancien FFprobe : à refaire avec le nouveau binaire.
             self._hdr_metadata_service.clear_probe_caches()
-        self._static_hdr_estimator = _StaticHdrEstimateService(
-            ffmpeg_bin=self._ffmpeg,
-            dovi_tool_bin=self._bins["dovi_tool"],
-        )
+        self._static_hdr_estimator = _StaticHdrEstimateService(ffmpeg_bin=self._ffmpeg)
 
     def set_writing_application(self, writing_application: str) -> None:
         """Met à jour la valeur du tag Multiplexing Application."""
@@ -658,10 +652,7 @@ class EncodeWorkflow(QObject):
         self._bins["hdr10plus_tool"] = hdr10plus_bin
         self._hdr_metadata_service.clear_probe_caches()
         self._forget_dovi_detection()
-        self._static_hdr_estimator = _StaticHdrEstimateService(
-            ffmpeg_bin=self._ffmpeg,
-            dovi_tool_bin=dovi_tool_bin,
-        )
+        self._static_hdr_estimator = _StaticHdrEstimateService(ffmpeg_bin=self._ffmpeg)
 
     def set_nvencc_bin(self, nvencc_bin: str | None) -> None:
         """Met à jour le chemin vers NVEncC (None = pipeline NVEncC indisponible)."""
