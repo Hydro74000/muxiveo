@@ -84,7 +84,7 @@ from core.fel.hdr10plus import (
     write_hdr10plus_json,
 )
 from core.matroska.hevc.access_units import HevcStreamCancelled
-from core.matroska.hevc.payload_rewriter import MatroskaHevcPayloadRewriter
+from core.matroska.hevc.miniature import InjectedReader, write_injected, write_miniature
 from core.matroska.writer import MatroskaWriteCancelled
 from core.workflows.hevc_static_hdr_metadata import replace_content_light_level_sei_file
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
@@ -107,6 +107,29 @@ def nvencc_needs_ffmpeg_pipe(routing: NvenccInputRouting, video: VideoEncodeSett
     )
 
 
+@dataclass(frozen=True)
+class _NvenccInjection:
+    """Miniature de la sortie NVEncC portant ses métadonnées, et MaxCLL/MaxFALL mesurés."""
+
+    hevc: Path
+    light_levels: tuple[int, int] | None
+
+    def reader(self, intermediate: Path, cancelled: Callable[[], bool]) -> InjectedReader:
+        """Sortie NVEncC lue avec ces métadonnées ; TrackEntry relu : à ouvrir après sa dernière correction."""
+        return InjectedReader(intermediate, self.hevc, light_levels=self.light_levels, cancel_cb=cancelled)
+
+
+def _log_injected(
+    injected: InjectedReader | None, info: Callable[[str], object], warn: Callable[[str], object],
+) -> None:
+    if injected is None:
+        return
+    message, warning = injected.summary()
+    info(message)
+    if warning:
+        warn(warning)
+
+
 def _apply_fel_hdr10plus(
     *,
     video: VideoEncodeSettings,
@@ -124,12 +147,12 @@ def _apply_fel_hdr10plus(
     progress: Callable[[str], None],
     light_statistics_path: Path | None = None,
     expected_frames: int | None = None,
-) -> None:
+) -> _NvenccInjection:
     """HDR10+ (image reconstruite, statistiques du plugin FEL) et MaxCLL/MaxFALL (image produite :
     ``light_statistics_path``, restaurée par le moteur ; sinon les statistiques FEL) injectés dans la sortie NVEncC.
 
-    Flux extrait en annexB, HDR10+ puis SEI CLL injectés, payloads réécrits dans le MKV de NVEncC
-    (horodatages et TrackEntry conservés, MaxCLL/MaxFALL posés dans Colour).
+    Seule la miniature de la sortie passe par les outils ; ``intermediate`` n'est pas modifié. L'appelant lit la vidéo
+    complète par le lecteur rendu (:meth:`_NvenccInjection.reader`), puis supprime la miniature injectée.
     """
     # Statistiques FEL fournies par l'appelant : HDR10+ recalculé selon le choix, ou généré (toujours l'image produite).
     recompute = statistics_path is not None and wants_recomputed_hdr10plus(video)
@@ -141,9 +164,10 @@ def _apply_fel_hdr10plus(
     except FrameStatisticsError as exc:
         raise EncodeError(str(exc)) from exc
     json_path = cwd / "fel_hdr10plus.json"
-    annexb, injected, with_cll, rewritten = (
-        cwd / name for name in ("fel_annexb.hevc", "fel_hdr10plus.hevc", "fel_cll.hevc", "nvencc_hdr10plus.mkv")
+    miniature, annexb, injected, with_cll = (
+        cwd / name for name in ("nvencc_miniature.mkv", "fel_annexb.hevc", "fel_hdr10plus.hevc", "fel_cll.hevc")
     )
+    final: Path | None = None
     try:
         if statistics is not None:
             write_hdr10plus_json(statistics, json_path)
@@ -162,15 +186,12 @@ def _apply_fel_hdr10plus(
                     f"HDR10+ recalculé : {count} trames pour {expected_frames} attendues de la source ; "
                     "injection refusée."
                 )
-        # Flux annexB puis flux injecté coexistent avec l'artefact NVEncC.
-        needed = 2.2 * intermediate.stat().st_size
-        if shutil.disk_usage(cwd).free < needed:
-            raise EncodeError(
-                f"Métadonnées de l'image reconstruite : espace insuffisant dans le dossier de travail "
-                f"({needed / 1e9:.1f} Go nécessaires)."
-            )
-        progress("Extraction du flux NVEncC (métadonnées de l'image reconstruite)…")
-        run([ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-i", str(intermediate), "-map", "0:v:0", "-c", "copy",
+        progress("Lecture des en-têtes de la vidéo (métadonnées de l'image reconstruite)…")
+        try:
+            write_miniature(intermediate, miniature, cancel_cb=cancelled)
+        except MatroskaWriteCancelled as exc:
+            raise TaskCancelledError() from exc
+        run([ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-i", str(miniature), "-map", "0:v:0", "-c", "copy",
              "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", str(annexb)], "hdr10plus-extract")
         if recompute:
             progress("Injection du HDR10+ recalculé…")
@@ -179,29 +200,22 @@ def _apply_fel_hdr10plus(
             annexb.unlink(missing_ok=True)
         else:
             annexb.replace(injected)
-        final, levels = injected, None
+        source, levels = injected, None
         if light is not None:
             exact, message = written_light_levels(video, light)
             if replace_content_light_level_sei_file(injected, with_cll, max_cll=exact).applied:
-                injected.unlink(missing_ok=True)
-                final = with_cll
+                source = with_cll
             max_cll, max_fall = (int(value) for value in exact.split(","))
             levels = (max_cll, max_fall)
             log(message)
-        progress("Réécriture du flux NVEncC avec les métadonnées recalculées…")
-        try:
-            MatroskaHevcPayloadRewriter().rewrite(
-                encoded_mkv=intermediate, injected_hevc=final, output=rewritten,
-                cancel_cb=cancelled, light_levels=levels,
-            )
-        except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
-            raise TaskCancelledError() from exc
-        os.replace(rewritten, intermediate)
+        final = source
     finally:
-        for path in (annexb, injected, with_cll, rewritten, json_path):
-            path.unlink(missing_ok=True)
+        for path in (miniature, annexb, injected, with_cll, json_path):
+            if path != final:
+                path.unlink(missing_ok=True)
     if statistics is not None:
         log(f"HDR10+ recalculé sur l'image reconstruite : {describe(statistics)}.")
+    return _NvenccInjection(final, levels)
 
 
 _MISSING_RPU_MARKER = "failed to get dovi rpu"
@@ -969,6 +983,8 @@ class NvenccDirectOutputRunner:
                     cb.log_info("Piste vidéo 1 : reconstruction FEL réussie.")
                 statistics_path = fel_statistics_path(runtime_video)
                 light_statistics = light_level_statistics_path(runtime_video)
+                space = WriteSpace(cancelled=signals._cancel_event.is_set, warn=cb.log_warn or cb.log_info)
+                injection: _NvenccInjection | None = None
                 if intermediate.is_file() and (
                         (statistics_path is not None and hdr10plus_recomputed(runtime_video))
                         or (light_statistics is not None and deferred_light_levels(runtime_video))):
@@ -990,7 +1006,7 @@ class NvenccDirectOutputRunner:
                             ):
                                 cb.check_cancelled(signals)
                                 raise EncodeError(message)
-                    _apply_fel_hdr10plus(
+                    injection = _apply_fel_hdr10plus(
                         video=runtime_video, intermediate=intermediate,
                         statistics_path=statistics_path if hdr10plus_recomputed(runtime_video) else None,
                         light_statistics_path=light_statistics, cwd=cwd,
@@ -1000,6 +1016,7 @@ class NvenccDirectOutputRunner:
                         run=lambda cmd, label: cb.run_cmd(cmd, cwd, label, lambda line: signals.progress.emit(line), signals),
                         cancelled=signals._cancel_event.is_set, log=cb.log_info, progress=signals.progress.emit,
                     )
+                    cleanup_paths.append(injection.hevc)
                     cb.check_cancelled(signals)
                 if adequacy := dynamic_metadata_adequacy(runtime_video, frame_ratio):
                     (cb.log_warn if adequacy[0] == "WARN" and cb.log_warn is not None else cb.log_info)(adequacy[1])
@@ -1012,7 +1029,20 @@ class NvenccDirectOutputRunner:
                     )
                     sanitize_dovi_mkv(intermediate, fps=effective_fps, target_compat_id=dovi_compat)
 
-                space = WriteSpace(cancelled=signals._cancel_event.is_set, warn=cb.log_warn or cb.log_info)
+                injected = (injection.reader(intermediate, signals._cancel_event.is_set)
+                            if injection is not None else None)
+                if injected is not None and cb.native_assemble is None:
+                    # Assemblage par FFmpeg : il ne lit que des fichiers.
+                    signals.progress.emit("Insertion des métadonnées dans la vidéo…")
+                    rewritten = cwd / "nvencc_hdr10plus.mkv"
+                    cleanup_paths.append(rewritten)
+                    try:
+                        with space.writing(rewritten, produced_bytes([intermediate])):
+                            write_injected(injected, rewritten)
+                    except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
+                        raise TaskCancelledError() from exc
+                    os.replace(rewritten, intermediate)
+                    _log_injected(injected, signals.progress.emit, cb.log_warn or cb.log_info)
                 if cb.native_assemble is not None:
                     cb.log_step(7, "Assemblage final Matroska natif")
                     with space.writing(config.output, produced_bytes([intermediate])):
@@ -1023,9 +1053,11 @@ class NvenccDirectOutputRunner:
                             signals=signals,
                             plan=plan,
                             work_dir=cwd,
+                            reader=injected,
                         )
                     if runtime_video.copy_dv and config.output.is_file():
                         sanitize_dovi_mkv(config.output, fps=effective_fps, target_compat_id=dovi_compat)
+                    _log_injected(injected, signals.progress.emit, cb.log_warn or cb.log_info)
                     signals.finished.emit(str(config.output))
                 else:
                     cb.log_step(7, "Remux final ffmpeg")

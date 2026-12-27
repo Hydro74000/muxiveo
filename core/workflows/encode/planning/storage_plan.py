@@ -98,20 +98,21 @@ def plan_storage(
         shared_total += encoded if id(video) in shares or f"vidéo #{number}" in budget.unknown else 0
         undeducted += encoded if f"vidéo #{number}" in budget.unknown else 0
 
+        injected = False
         if pipeline == PIPELINE_NVENCC_DIRECT:
-            route = "nvencc"
+            route, injected = "video", hdr10plus_recomputed(video) or deferred_light_levels(video)
         elif copy and not generates_hdr10plus(video):
-            route = "normalize" if pipeline == PIPELINE_METADATA_INJECT else "direct"
+            injected = pipeline == PIPELINE_METADATA_INJECT
+            route = "normalize" if injected else "direct"
         elif pipeline == PIPELINE_METADATA_INJECT or (pipeline == PIPELINE_MULTI_VIDEO and (
                 outputs_dynamic_hdr(video) or deferred_light_levels(video) or needs_static_hdr_injection(video))):
-            route = "inject"
+            route, injected = "video", True
         else:
             route = "video" if native or pipeline != PIPELINE_FFMPEG_DIRECT else "direct"
         if copy and route == "direct" and native and _recopied(source):
             assembly += source_size
         tracks.append(TrackStorage(
-            encoded=encoded, source=source_size, route=route,
-            rewritten=hdr10plus_recomputed(video) or deferred_light_levels(video),
+            encoded=encoded, source=source_size, route=route, rewritten=injected and not native,
         ))
         if is_bluray_playlist(source) and (video.copy_dv or video.bake_dovi_fel or generates_hdr10plus(video)):
             # Passe (BL et pistes, EL) puis P7 assemblée, seule gardée ensuite.

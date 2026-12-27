@@ -31,7 +31,7 @@ from core.matroska.assembly import (
 from core.matroska.editors.dovi import DolbyVisionConfigRecord
 from core.matroska.hevc.access_units import split_into_access_units
 from core.matroska.hevc.payload_rewriter import MatroskaHevcPayloadRewriter
-from core.matroska.hevc.timing_skeleton import write_timing_skeleton
+from core.matroska.hevc.miniature import InjectedReader, write_injected, write_miniature
 from core.matroska.mux_plan import deterministic_source_identity
 from core.matroska.reader import MatroskaReader
 from core.matroska.writer import MatroskaWriter
@@ -243,66 +243,30 @@ def test_suffix_rpu_stays_frame_accurate_through_rewrite(tmp_path: Path) -> None
 
 
 # =============================================================================
-# Squelette de timing : réécriture depuis le squelette == depuis le MKV complet
+# Miniature : même fichier que par le flux complet
 # =============================================================================
 
 @pytest.mark.parametrize(
-    ("name", "bframes", "vf"),
-    [
-        ("skel_cfr_no_bframes", 0, None),
-        ("skel_cfr_bframes", 4, None),
-        ("skel_vfr", 4, "select='not(mod(n\\,3))'"),
-    ],
-)
-def test_rewrite_from_timing_skeleton_matches_full_mkv(
-    tmp_path: Path, name: str, bframes: int, vf: str | None,
-) -> None:
-    """Pic disque 2× : le squelette remplace le MKV encodé sans aucune dérive."""
-    encoded = _encode_hevc_mkv(tmp_path / f"{name}.mkv", bframes=bframes, vf=vf)
+    ("bframes", "vf"), [(0, None), (4, None), (4, "select='not(mod(n\\,3))'")], ids=["sans_b", "avec_b", "vfr"])
+def test_miniature_gives_the_file_of_the_whole_stream(tmp_path: Path, bframes: int, vf: str | None) -> None:
+    encoded = _encode_hevc_mkv(tmp_path / "encoded.mkv", bframes=bframes, vf=vf)
     reference_timeline = _packet_timeline(encoded)
-    annexb = _extract_annexb(encoded, tmp_path / f"{name}.hevc")
-    injected = _inject_prefix_sei(annexb, tmp_path / f"{name}_injected.hevc")
-
-    skeleton = tmp_path / f"{name}_timing.mkv"
-    skeleton_result = write_timing_skeleton(encoded, skeleton)
-    assert skeleton_result.blocks_written == len(reference_timeline)
-    assert skeleton.stat().st_size < encoded.stat().st_size
+    injected = _inject_prefix_sei(_extract_annexb(encoded, tmp_path / "full.hevc"), tmp_path / "full_sei.hevc")
+    assert write_miniature(encoded, tmp_path / "mini.mkv") == len(reference_timeline)
+    small = _inject_prefix_sei(_extract_annexb(tmp_path / "mini.mkv", tmp_path / "mini.hevc"),
+                               tmp_path / "mini_sei.hevc")
+    assert small.stat().st_size < injected.stat().st_size
 
     record = DolbyVisionConfigRecord(
-        profile=8, level=6, rpu_present=True, el_present=False,
-        bl_present=True, bl_signal_compat_id=1,
-    )
-    from_full = tmp_path / f"{name}_from_full.mkv"
-    from_skeleton = tmp_path / f"{name}_from_skeleton.mkv"
-    result_full = MatroskaHevcPayloadRewriter().rewrite(
-        encoded_mkv=encoded, injected_hevc=injected, output=from_full,
-        dovi_record=record,
-    )
-    result_skeleton = MatroskaHevcPayloadRewriter().rewrite(
-        encoded_mkv=skeleton, injected_hevc=injected, output=from_skeleton,
-        dovi_record=record,
-    )
-    assert result_skeleton.frames_rewritten == result_full.frames_rewritten
-    assert result_skeleton.dovi_mapping_written and result_full.dovi_mapping_written
-
-    # Les deux chemins produisent strictement le même fichier final.
-    assert from_skeleton.read_bytes() == from_full.read_bytes()
-    # Timeline conforme à l'encodeur, payloads injectés intacts, DoVi signalé.
-    assert _packet_timeline(from_skeleton) == reference_timeline
-    skeleton_hashes = _normalized_au_hashes(
-        _extract_annexb(from_skeleton, tmp_path / f"{name}_skel_out.hevc")
-    )
-    assert skeleton_hashes == _normalized_au_hashes(injected)
-    track = MatroskaReader(from_skeleton).tracks()[0]
-    assert track.block_addition_mappings
-    result = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-show_entries", "format=format_name",
-            "-of", "json", str(from_skeleton),
-        ],
-        capture_output=True, text=True,
-    )
-    assert result.returncode == 0, result.stderr
+        profile=8, level=6, rpu_present=True, el_present=False, bl_present=True, bl_signal_compat_id=1)
+    MatroskaHevcPayloadRewriter().rewrite(
+        encoded_mkv=encoded, injected_hevc=injected, output=tmp_path / "from_full.mkv", dovi_record=record)
+    output = tmp_path / "from_mini.mkv"
+    write_injected(InjectedReader(encoded, small, dovi_record=record), output)
+    assert output.read_bytes() == (tmp_path / "from_full.mkv").read_bytes()
+    assert _packet_timeline(output) == reference_timeline
+    assert _normalized_au_hashes(_extract_annexb(output, tmp_path / "out.hevc")) == _normalized_au_hashes(injected)
+    assert MatroskaReader(output).tracks()[0].block_addition_mappings
 
 
 # =============================================================================

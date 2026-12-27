@@ -52,8 +52,8 @@ from core.workflows.encode.interpolation import (
 from core.matroska.editors.dovi import DolbyVisionConfigRecord
 from core.workflows.encode.dovi_policy import dovi_output_compat_id_for, rpu_extract_mode
 from core.matroska.hevc.access_units import HevcStreamCancelled
-from core.matroska.hevc.payload_rewriter import MatroskaHevcPayloadRewriter, discarded_nal_message
-from core.matroska.hevc.timing_skeleton import write_timing_skeleton
+from core.matroska.hevc.miniature import InjectedReader, write_injected, write_miniature
+from core.matroska.reader import MatroskaReader
 from core.matroska.writer import MatroskaWriteCancelled
 from core.workflows.encode.runtime.storage_guard import WriteSpace, disk_full_error, produced_bytes
 from core.workflows.encode.runtime.video_preparation import raw_input_rate_args, raw_source_rate_args
@@ -74,6 +74,8 @@ class PreparedVideoInput:
     # Départ voulu (s) d'un intermédiaire réencodé : l'assemblage ffmpeg ramène le
     # départ de chaque entrée à zéro, il le réapplique (-itsoffset).
     start_offset_s: float = 0.0
+    #: Lecteur de ``path`` pour l'assembleur natif (métadonnées insérées à la lecture) ; ``None`` : fichier seul.
+    reader: MatroskaReader | None = None
 
 
 @dataclass(frozen=True)
@@ -342,28 +344,21 @@ class MultiVideoPipelineRunner:
                 if passlog_prefix is not None:
                     cb.cleanup_two_pass_logs_for_prefix(passlog_prefix)
             local_cleanup.append(enc_video_mkv)
-            # Squelette de timing : mêmes TrackEntry/timestamps que le MKV
-            # encodé, payloads vides. Le MKV encodé complet est libéré dès
-            # l'extraction annexB — pic disque 2× vidéo au lieu de 3×.
-            timing_mkv = work_dir / f"video_{index}.timing.mkv"
-            local_cleanup.append(timing_mkv)
+            # Miniature de la piste (quelques Mo) : seule lue et réécrite par les outils de métadonnées.
+            miniature_mkv = work_dir / f"video_{index}.miniature.mkv"
+            local_cleanup.append(miniature_mkv)
             try:
-                skeleton_result = write_timing_skeleton(
-                    enc_video_mkv, timing_mkv,
-                    cancel_cb=signals._cancel_event.is_set,
-                )
+                encoded_frames = write_miniature(enc_video_mkv, miniature_mkv, cancel_cb=signals._cancel_event.is_set)
             except MatroskaWriteCancelled as exc:
                 raise TaskCancelledError() from exc
-            with space.writing(current_hevc, produced_bytes([enc_video_mkv])):
-                run_cmd([
-                    cb.ffmpeg_bin, "-nostdin", "-y",
-                    "-i", str(enc_video_mkv),
-                    "-map", "0:v:0", "-c", "copy",
-                    "-bsf:v", "hevc_mp4toannexb",
-                    "-f", "hevc", str(current_hevc),
-                ], f"annexb-from-encoded-{index}")
+            run_cmd([
+                cb.ffmpeg_bin, "-nostdin", "-y",
+                "-i", str(miniature_mkv),
+                "-map", "0:v:0", "-c", "copy",
+                "-bsf:v", "hevc_mp4toannexb",
+                "-f", "hevc", str(current_hevc),
+            ], f"annexb-from-encoded-{index}")
             local_cleanup.append(current_hevc)
-            remove_path(enc_video_mkv)
 
             light_levels: tuple[int, int] | None = None
             light_statistics = light_level_statistics_path(video)
@@ -395,8 +390,7 @@ class MultiVideoPipelineRunner:
                     light_levels = (max_cll, max_fall)
                     # SEI CLL remplacé (x265 écrit 0,0 avec master-display) ; MDCV de l'encodeur intact.
                     cll_out = work_dir / f"video_{index}.cll.hevc"
-                    with space.writing(cll_out, produced_bytes([current_hevc])):
-                        replaced = replace_content_light_level_sei_file(current_hevc, cll_out, max_cll=exact).applied
+                    replaced = replace_content_light_level_sei_file(current_hevc, cll_out, max_cll=exact).applied
                     if replaced:
                         remove_path(current_hevc)
                         local_cleanup.append(cll_out)
@@ -425,7 +419,7 @@ class MultiVideoPipelineRunner:
                     source=source, encoded=current_hevc, source_stream_index=stream_index,
                     rpu_bin=rpu_bin if dv_processing else None,
                     hdr10p_json=hdr10p_json if outputs_hdr10plus(video) else None,
-                    known_encoded_frames=skeleton_result.blocks_written,
+                    known_encoded_frames=encoded_frames,
                     frame_ratio=frame_ratio,
                     # HDR10+ généré : compte source exact (paquets), jamais le raccourci des métadonnées.
                     exact_source=generates_hdr10plus(video) and outputs_hdr10plus(video),
@@ -442,7 +436,7 @@ class MultiVideoPipelineRunner:
                 except FrameCountAuditError as exc:
                     cb.check_cancelled(signals)
                     if not accept_validation_override(
-                        cb.validation_override, current_hevc, f"Audit frame count : {exc}",
+                        cb.validation_override, enc_video_mkv, f"Audit frame count : {exc}",
                         signals._cancel_event.is_set,
                         lambda msg: signals.progress.emit(f"[WARN] {msg}"),
                     ):
@@ -453,25 +447,23 @@ class MultiVideoPipelineRunner:
             if outputs_hdr10plus(video) and hdr10p_json.exists():
                 # Un HDR10+ déjà présent est remplacé par l'outil, image par image.
                 hdr10_out = work_dir / f"video_{index}.hdr10plus.hevc"
-                with space.writing(hdr10_out, produced_bytes([current_hevc])):
-                    run_cmd([
-                        cb.bins["hdr10plus_tool"], "inject",
-                        "-i", str(current_hevc),
-                        "-j", str(hdr10p_json),
-                        "-o", str(hdr10_out),
-                    ], f"hdr10plus-inject-{index}")
+                run_cmd([
+                    cb.bins["hdr10plus_tool"], "inject",
+                    "-i", str(current_hevc),
+                    "-j", str(hdr10p_json),
+                    "-o", str(hdr10_out),
+                ], f"hdr10plus-inject-{index}")
                 local_cleanup.append(hdr10_out)
                 remove_path(current_hevc)
                 current_hevc = hdr10_out
             if dv_processing and rpu_bin.exists():
                 dovi_out = work_dir / f"video_{index}.dovi.hevc"
-                with space.writing(dovi_out, produced_bytes([current_hevc])):
-                    run_cmd([
-                        cb.bins["dovi_tool"], "inject-rpu",
-                        "-i", str(current_hevc),
-                        "-r", str(rpu_bin),
-                        "-o", str(dovi_out),
-                    ], f"dovi-inject-{index}")
+                run_cmd([
+                    cb.bins["dovi_tool"], "inject-rpu",
+                    "-i", str(current_hevc),
+                    "-r", str(rpu_bin),
+                    "-o", str(dovi_out),
+                ], f"dovi-inject-{index}")
                 local_cleanup.append(dovi_out)
                 remove_path(current_hevc)
                 current_hevc = dovi_out
@@ -486,13 +478,12 @@ class MultiVideoPipelineRunner:
                         f"P5->P8.1 (confiance {confidence}, mode {mode})."
                     )
                 cb.log_info(f"Piste video {index}: injection metadonnees HDR statiques…")
-                with space.writing(static_hdr_out, produced_bytes([current_hevc])):
-                    static_hdr_result = inject_static_hdr_sei_file(
-                        current_hevc,
-                        static_hdr_out,
-                        master_display=video.master_display,
-                        max_cll=video.max_cll,
-                    )
+                static_hdr_result = inject_static_hdr_sei_file(
+                    current_hevc,
+                    static_hdr_out,
+                    master_display=video.master_display,
+                    max_cll=video.max_cll,
+                )
                 if static_hdr_result.applied:
                     try:
                         current_hevc.unlink(missing_ok=True)
@@ -507,47 +498,40 @@ class MultiVideoPipelineRunner:
                 else:
                     static_hdr_out.unlink(missing_ok=True)
 
-            # Réécriture des payloads dans le squelette de timing : timestamps
-            # de l'encodeur conservés, signalisation DoVi portée par le
-            # TrackEntry. Aucun repli après le démarrage : un échec est fatal.
-            wrapped = work_dir / f"video_{index}.wrapped.mkv"
-            try:
-                with space.writing(wrapped, produced_bytes([current_hevc])):
-                    rewrite_result = MatroskaHevcPayloadRewriter().rewrite(
-                        encoded_mkv=timing_mkv,
-                        injected_hevc=current_hevc,
-                        output=wrapped,
-                        dovi_record=record_for_rewriter,
-                        cancel_cb=signals._cancel_event.is_set,
-                        light_levels=light_levels,
-                    )
-            except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
-                raise TaskCancelledError() from exc
-            cb.log_info(
-                f"Piste video {index}: payloads réécrits "
-                f"({rewrite_result.frames_rewritten} frame(s), timestamps encodeur)."
+            # Métadonnées reportées sur la vraie vidéo : horodatages de l'encodeur conservés, signalisation DoVi portée
+            # par le TrackEntry. Aucun repli : un échec est fatal.
+            injected = InjectedReader(
+                enc_video_mkv, current_hevc, dovi_record=record_for_rewriter, light_levels=light_levels,
+                cancel_cb=signals._cancel_event.is_set,
             )
-            if rewrite_result.discarded_nal_units:
-                (cb.log_warn or cb.log_info)(
-                    f"Piste video {index}: " + discarded_nal_message(rewrite_result.discarded_nal_units))
-            # Le squelette et le bitstream injecté ne sont plus consultés
-            # après le retour du rewriter. Les libérer ici borne le pic disque
-            # quand plusieurs pistes HDR/DoVi sont préparées en parallèle.
-            remove_path(timing_mkv)
-            remove_path(current_hevc)
-            local_cleanup.append(wrapped)
+            wrapped = enc_video_mkv
+            reader: MatroskaReader | None = injected
+            if cb.native_assemble is None:
+                wrapped, reader = work_dir / f"video_{index}.wrapped.mkv", None
+                local_cleanup.append(wrapped)
+                try:
+                    with space.writing(wrapped, produced_bytes([enc_video_mkv])):
+                        write_injected(injected, wrapped)
+                except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
+                    raise TaskCancelledError() from exc
+                self._log_injected(index, injected)
+                remove_path(enc_video_mkv)
+                remove_path(current_hevc)
+            remove_path(miniature_mkv)
             if copy_video:
                 return PreparedVideoInput(
                     input_args=self._copied_input_args(source, stream_index, wrapped, offset_ms)
                     if video.bluray_dovi_start_offset_s is None else self._bluray_copy_input_args(spec),
                     path=wrapped,
                     map_arg=f"{order}:v:0",
+                    reader=reader,
                 ), local_cleanup
             return PreparedVideoInput(
                 input_args=[],
                 path=wrapped,
                 map_arg=f"{order}:v:0",
                 start_offset_s=self._intended_start_s(spec),
+                reader=reader,
             ), local_cleanup
 
         output_path = work_dir / f"video_{index}.mkv"
@@ -583,6 +567,13 @@ class MultiVideoPipelineRunner:
             map_arg=f"{order}:v:0",
             start_offset_s=self._intended_start_s(spec),
         ), local_cleanup
+
+    def _log_injected(self, index: int, injected: InjectedReader) -> None:
+        cb = self._callbacks
+        message, warning = injected.summary()
+        cb.log_info(f"Piste vidéo {index}: {message}")
+        if warning:
+            (cb.log_warn or cb.log_info)(f"Piste vidéo {index}: {warning}")
 
     def _copied_input_args(self, source: Path, stream_index: int, wrapped: Path, offset_ms: int) -> list[str]:
         """Entrée d'une piste copiée puis patchée : mêmes décalages que la piste copiée telle quelle, départ de
@@ -799,6 +790,9 @@ class MultiVideoPipelineRunner:
                             plan=encode_plan,
                             work_dir=work_dir,
                         )
+                    for number, prepared_input in enumerate(prepared_inputs_ready, start=1):
+                        if isinstance(prepared_input.reader, InjectedReader):
+                            self._log_injected(number, prepared_input.reader)
                     signals.finished.emit(str(config.output))
                     return
 

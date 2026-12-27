@@ -12,6 +12,7 @@ Couverture :
 
 from __future__ import annotations
 
+import dataclasses
 import tracemalloc
 from pathlib import Path
 
@@ -333,3 +334,52 @@ class TestMemoryGate:
         )
         # Garde-fou absolu : jamais le flux entier en mémoire.
         assert large_peak < 48 * 1024 * 1024, f"pic mémoire {large_peak} octets"
+
+
+def test_laced_encoded_block_is_refused(tmp_path: Path, monkeypatch) -> None:
+    stream = _annexb_stream(2, payload_size=16)
+    injected = tmp_path / "injected.hevc"
+    injected.write_bytes(stream)
+    encoded = _write_encoded_mkv(tmp_path / "encoded.mkv", [au.payload for au in split_into_access_units(stream)])
+    original_blocks = MatroskaReader.blocks
+    monkeypatch.setattr(MatroskaReader, "blocks", lambda self: (
+        dataclasses.replace(block, lace_count=2) for block in original_blocks(self)))
+    with pytest.raises(HevcPayloadAlignmentError, match="lacés"):
+        MatroskaHevcPayloadRewriter(chunk_size=64 * 1024).rewrite(
+            encoded_mkv=encoded, injected_hevc=injected, output=tmp_path / "rewritten.mkv")
+    assert not list(tmp_path.rglob("*.partial"))
+
+
+def test_parameter_set_only_access_unit_is_refused(tmp_path: Path) -> None:
+    """Un AU réduit à des jeux de paramètres n'est pas une image : il ne devient jamais un bloc."""
+    encoded = _write_encoded_mkv(tmp_path / "encoded.mkv", [b"\x00" * 32])
+    injected = tmp_path / "paramsets.hevc"
+    injected.write_bytes(b"".join(b"\x00\x00\x00\x01" + bytes([kind << 1, 0x01]) + bytes(6) for kind in (32, 33, 34)))
+    with pytest.raises(HevcPayloadAlignmentError):
+        MatroskaHevcPayloadRewriter(chunk_size=64 * 1024).rewrite(
+            encoded_mkv=encoded, injected_hevc=injected, output=tmp_path / "rewritten.mkv")
+    assert not list(tmp_path.rglob("*.partial"))
+
+
+def test_rewritten_blocks_keep_parameter_sets_in_band_and_hvcc_is_deduplicated() -> None:
+    """dovi_tool / hdr10plus_tool lisent les blocs MKV sans exploiter le hvcC."""
+    from core.matroska.hevc.payload_rewriter import _au_to_block_payload
+    from core.matroska.native_muxer import _extract_hvcc_components
+
+    vps, sps, pps = (bytes([t << 1, 0x01]) + bytes([t]) * 6 for t in (32, 33, 34))
+    idr = bytes([19 << 1, 0x01, 0x80]) + bytes(8)
+    mdcv, info, cll = (bytes([39 << 1, 0x01, t, 2, 0x11, 0x22, 0x80]) for t in (137, 5, 144))
+    # Doublons tels que produits par hevc_mp4toannexb (CodecPrivate x265, SEI compris, + in-band) ;
+    # deux SEI de même type mais de contenu différent restent tous deux.
+    other_info = bytes([39 << 1, 0x01, 5, 2, 0x33, 0x44, 0x80])
+    nals = (vps, sps, pps, mdcv, info, vps, sps, pps, mdcv, info, other_info, cll, idr)
+    au = split_into_access_units(b"".join(b"\x00\x00\x00\x01" + nal for nal in nals))[0]
+    payload = _au_to_block_payload(au, 4)
+    units, pos = [], 0
+    while pos < len(payload):
+        size = int.from_bytes(payload[pos:pos + 4], "big")
+        units.append(payload[pos + 4:pos + 4 + size])
+        pos += 4 + size
+    assert units == [vps, sps, pps, mdcv, info, other_info, cll, idr]
+    components = _extract_hvcc_components(au)
+    assert (components.vps, components.sps, components.pps) == ([vps], [sps], [pps])

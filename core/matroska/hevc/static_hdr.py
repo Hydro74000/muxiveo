@@ -200,10 +200,10 @@ def _hvcc_nals(codec_private: bytes) -> list[bytes]:
     return nals
 
 
-def track_static_hdr(path: Path, track_index: int) -> StaticHdrColour:
+def track_static_hdr(path: Path, track_index: int, *, reader: MatroskaReader | None = None) -> StaticHdrColour:
     """HDR10 statique écrit dans la première image de la piste ``track_index`` (rang dans Tracks), complété
-    par les SEI du hvcC ; vide pour une piste non HEVC."""
-    reader = MatroskaReader(path)
+    par les SEI du hvcC ; vide pour une piste non HEVC. ``reader`` : lecteur de ``path`` à utiliser."""
+    reader = reader or MatroskaReader(path)
     tracks = reader.tracks()
     if not 0 <= track_index < len(tracks):
         return StaticHdrColour()

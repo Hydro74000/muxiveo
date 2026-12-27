@@ -339,6 +339,7 @@ from core.matroska.editors.dovi import (
     DolbyVisionConfigRecord, MatroskaDoviBlockAdditionEditor, minimum_dovi_level, sanitize_dovi_level,
 )
 from core.matroska.contract import ExpectedMatroskaAttachment
+from core.matroska.reader import MatroskaReader
 from core.workflows.common.matroska_finalize import MatroskaOutputTransaction, PostAction
 from core.workflows.common.validation_override import ValidationOverride
 from core.workflows.encode.planning.plan_models import (
@@ -1279,6 +1280,7 @@ class EncodeWorkflow(QObject):
         signals: TaskSignals,
         plan: _EncodePlan | None = None,
         work_dir: Path,
+        reader: MatroskaReader | None = None,
     ) -> None:
         """Adaptateur : assemble la sortie NVEncC via le contrat partagé."""
         _assemble_encode_output_native(
@@ -1286,7 +1288,7 @@ class EncodeWorkflow(QObject):
             video_artifacts=[
                 _NativeVideoArtifactRef(Path(intermediate), 0, int(video_offset_ms or 0), reencoded=True,
                                         timeline_source=self._video_source_path(config),
-                                        source_stream_index=self._video_stream_index(config)),
+                                        source_stream_index=self._video_stream_index(config), reader=reader),
             ],
             validation_override=self._validation_override_for(config),
             resolved_subtitles=self._plan_resolved_subtitles(plan),
@@ -1327,6 +1329,7 @@ class EncodeWorkflow(QObject):
                 refs.append(_NativeVideoArtifactRef(
                     Path(prepared.path), 0, int(spec.offset_ms or 0) + round(1000 * shift_s),
                     timeline_source=Path(spec.source), source_stream_index=int(spec.stream_index),
+                    reader=prepared.reader,
                 ))
             elif str(spec.video.codec or "").strip().lower() == "copy":
                 refs.append(_NativeVideoArtifactRef(
@@ -1339,7 +1342,8 @@ class EncodeWorkflow(QObject):
                 offset_ms = round(1000 * (prepared.start_offset_s - artifact_start_s))
                 refs.append(_NativeVideoArtifactRef(Path(prepared.path), 0, offset_ms, reencoded=True,
                                                     timeline_source=Path(spec.source),
-                                                    source_stream_index=int(spec.stream_index)))
+                                                    source_stream_index=int(spec.stream_index),
+                                                    reader=prepared.reader))
         _assemble_encode_output_native(
             config,
             video_artifacts=refs,
@@ -4926,10 +4930,9 @@ class EncodeWorkflow(QObject):
                 if str(video.codec or "").strip().lower() != "copy" or _generates_hdr10plus(video):
                     artifacts.append(f"<work>/video_{index}.mkv")
         if decision.pipeline == _PIPELINE_METADATA_INJECT:
-            artifacts.extend((
-                "<work>/enc_video.mkv", "<work>/enc_timing.mkv",
-                "<work>/enc.hevc", "<work>/enc_wrapped.mkv",
-            ))
+            artifacts.extend(("<work>/enc_video.mkv", "<work>/miniature.mkv", "<work>/enc.hevc"))
+            if decision.selected != "native":
+                artifacts.append("<work>/enc_wrapped.mkv")
         for index, video in enumerate(self._video_tracks(config), start=1):
             if _generates_hdr10plus(video):
                 artifacts.append(f"<work>/generated_hdr10plus_{index}.json")

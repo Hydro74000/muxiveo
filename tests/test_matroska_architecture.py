@@ -46,7 +46,7 @@ MATROSKA_MODULES = (
     "core.matroska.editors.video_timecodes",
     "core.matroska.hevc.access_units",
     "core.matroska.hevc.payload_rewriter",
-    "core.matroska.hevc.timing_skeleton",
+    "core.matroska.hevc.miniature",
 )
 
 _OLD_WORKFLOWS_PACKAGE = "core." + "workflows"

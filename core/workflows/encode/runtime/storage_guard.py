@@ -45,27 +45,22 @@ class TrackStorage:
     encoded: int
     #: Flux vidéo de la source.
     source: int
-    #: ``direct`` (aucun fichier intermédiaire), ``video`` (vidéo seule, puis assemblage), ``inject`` (vidéo, Annex B
-    #: et flux injectés), ``normalize`` (copie convertie en P8.1), ``nvencc`` (artefact, réécrit si ``rewritten``).
+    #: ``direct`` (aucun fichier intermédiaire), ``video`` (vidéo seule, puis assemblage), ``normalize`` (copie
+    #: convertie en P8.1).
     route: str
+    #: Vidéo réécrite avec ses métadonnées avant l'assemblage FFmpeg ; l'assembleur natif les insère à la lecture.
     rewritten: bool = False
 
 
 def _track_stages(track: TrackStorage) -> tuple[tuple[tuple[str, int], ...], int]:
     """Étapes d'une piste (nom, octets présents ensemble) et octets gardés jusqu'à l'assemblage."""
-    video, source = track.encoded, track.source
     if track.route == "direct":
         return (), 0
-    stages: list[tuple[str, int]] = []
-    if track.route == "normalize":
-        # Flux converti ; copie de la piste, puis flux injecté, à côté de lui.
-        stages += [("conversion en P8.1", source), ("injection des métadonnées", 2 * source)]
-        return tuple(stages), source
-    stages.append(("encodage", video))
-    if track.route == "inject":
+    normalize = track.route == "normalize"
+    video = track.source if normalize else track.encoded
+    stages = [("conversion en P8.1" if normalize else "encodage", video)]
+    if track.rewritten:
         stages.append(("injection des métadonnées", 2 * video))
-    elif track.route == "nvencc" and track.rewritten:
-        stages.append(("injection des métadonnées", 3 * video))
     return tuple(stages), video
 
 

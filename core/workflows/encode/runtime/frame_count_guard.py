@@ -286,7 +286,7 @@ class FrameCountGuard:
 
         # RPU / HDR10+ extraits de la même source (lecture complète déjà faite
         # par dovi_tool / hdr10plus_tool) et égaux au flux encodé — compté
-        # exactement (squelette de timing), jamais estimé : ils valent compte
+        # exactement (miniature), jamais estimé : ils valent compte
         # source. Évite une lecture complète de la source quand son compte
         # rapide est impossible (HEVC brut) ou inexact (estimation durée ×
         # cadence d'un conteneur sans statistiques NUMBER_OF_FRAMES).

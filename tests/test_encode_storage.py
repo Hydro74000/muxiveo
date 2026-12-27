@@ -49,16 +49,15 @@ def test_phases_of_each_route():
 
     assert peak(TrackStorage(10, 60, "direct")) == 0
     assert peak(TrackStorage(10, 60, "video")) == 10
-    assert peak(TrackStorage(10, 60, "inject")) == 20
-    assert peak(TrackStorage(60, 60, "normalize")) == 120  # flux converti et copie de la piste
-    assert peak(TrackStorage(10, 60, "nvencc")) == 10
-    assert peak(TrackStorage(10, 60, "nvencc", rewritten=True)) == 30
-    assert peak(TrackStorage(10, 60, "inject"), prepared_bytes=140, kept_bytes=70) == 140
-    assert peak(TrackStorage(50, 60, "inject"), prepared_bytes=140, kept_bytes=70) == 170
+    assert peak(TrackStorage(10, 60, "video", rewritten=True)) == 20  # vidéo réécrite pour l'assemblage FFmpeg
+    assert peak(TrackStorage(60, 60, "normalize")) == 60
+    assert peak(TrackStorage(60, 60, "normalize", rewritten=True)) == 120
+    assert peak(TrackStorage(10, 60, "video", rewritten=True), prepared_bytes=140, kept_bytes=70) == 140
+    assert peak(TrackStorage(50, 60, "video", rewritten=True), prepared_bytes=140, kept_bytes=70) == 170
 
 
 def test_parallel_tracks_add_their_peaks():
-    tracks = [TrackStorage(10, 60, "inject"), TrackStorage(30, 60, "inject")]
+    tracks = [TrackStorage(10, 60, "video", rewritten=True), TrackStorage(30, 60, "video", rewritten=True)]
     one = storage_phases(tracks, output_bytes=40)
     both = storage_phases(tracks, output_bytes=40, parallel=2)
     assert one[0].work_bytes == 10 + 30 + 30  # résultats gardés + plus gros pic
@@ -67,7 +66,7 @@ def test_parallel_tracks_add_their_peaks():
 
 
 def test_same_volume_adds_the_output_to_the_kept_files(tmp_path, monkeypatch):
-    phases = storage_phases([TrackStorage(10 * GB, 60 * GB, "inject")], output_bytes=15 * GB)
+    phases = storage_phases([TrackStorage(10 * GB, 60 * GB, "video", rewritten=True)], output_bytes=15 * GB)
     same = storage_forecast(phases, estimated=False, work_dir=tmp_path, output_dir=tmp_path).requirement
     assert same.same_volume and 25 * GB < same.work_bytes < 27 * GB
     monkeypatch.setattr(storage_guard, "volume_key", lambda path: str(path))

@@ -47,7 +47,7 @@ from ..native_muxer import (
     _extract_hvcc_components,
     _HvccComponents,
 )
-from ..reader import MatroskaBlock, MatroskaReader, payload_children
+from ..reader import MatroskaBlock, MatroskaReader, MatroskaTrack, payload_children
 from ..writer import MatroskaWriteProgress, MatroskaWriter, strip_track_statistics_tags
 from .static_hdr import MasteringColour, static_hdr_from_nals
 from .static_hdr import with_colour_static_hdr as _with_light_levels
@@ -215,6 +215,28 @@ def _patched_raw_entry(
     return b"".join(children)
 
 
+def rewritten_video_track(
+    video: MatroskaTrack, first_au: HevcAccessUnit, *, dovi_record: DolbyVisionConfigRecord | None = None,
+    light_levels: tuple[int, int] | None = None,
+) -> MatroskaTrack:
+    """TrackEntry d'une piste encodée d'après la première image injectée : jeux de paramètres du hvcC, mapping
+    Dolby Vision, Colour (SEI MDCV / CLL de cette image ; ``light_levels`` mesurés prioritaires)."""
+    components = _extract_hvcc_components(first_au)
+    # Colour du conteneur = HDR10 statique écrit dans le flux : l'encodeur ne l'a pas posé quand ses images
+    # arrivaient sans métadonnées (pipe y4m du moteur MVO).
+    static_hdr = static_hdr_from_nals(nal.payload for nal in first_au.nal_units)
+    private = video.codec_private
+    if private and components.sps:
+        private = _updated_hvcc(private, components)
+    return replace(video, codec_private=private, raw_entry=_patched_raw_entry(
+        video.raw_entry,
+        codec_private=private if private != video.codec_private else None,
+        dovi_mapping=_build_dovi_block_addition_mapping(dovi_record) if dovi_record is not None else None,
+        light_levels=light_levels or static_hdr.light_levels,
+        mastering=static_hdr.mastering,
+    ))
+
+
 class MatroskaHevcPayloadRewriter:
     """Remplace les payloads vidéo d'un MKV encodé par les AUs injectés."""
 
@@ -258,35 +280,8 @@ class MatroskaHevcPayloadRewriter:
             raise HevcPayloadAlignmentError(
                 f"Aucun access unit HEVC dans le flux injecté {injected_hevc.name}."
             )
-        components = _extract_hvcc_components(first_au)
-        # Colour du conteneur = HDR10 statique écrit dans le flux (SEI MDCV / CLL de la première image) :
-        # l'encodeur ne l'a pas posé quand ses images arrivaient sans métadonnées (pipe y4m du moteur MVO).
-        # MaxCLL/MaxFALL explicites (mesurés pendant l'encodage) prioritaires.
-        static_hdr = static_hdr_from_nals(nal.payload for nal in first_au.nal_units)
         length_size = _hvcc_length_size(video.codec_private)
-        updated_codec_private: bytes | None = None
-        if video.codec_private and components.sps:
-            updated_codec_private = _updated_hvcc(video.codec_private, components)
-            if updated_codec_private == video.codec_private:
-                updated_codec_private = None
-
-        dovi_mapping = (
-            _build_dovi_block_addition_mapping(dovi_record)
-            if dovi_record is not None
-            else None
-        )
-        new_raw_entry = _patched_raw_entry(
-            video.raw_entry,
-            codec_private=updated_codec_private,
-            dovi_mapping=dovi_mapping,
-            light_levels=light_levels or static_hdr.light_levels,
-            mastering=static_hdr.mastering,
-        )
-        rewritten_track = replace(
-            video,
-            raw_entry=new_raw_entry,
-            codec_private=updated_codec_private or video.codec_private,
-        )
+        rewritten_track = rewritten_video_track(video, first_au, dovi_record=dovi_record, light_levels=light_levels)
         mux_track = MatroskaMuxTrack(
             source=encoded_mkv,
             source_track=rewritten_track,
@@ -358,8 +353,8 @@ class MatroskaHevcPayloadRewriter:
         return HevcPayloadRewriteResult(
             output=output,
             frames_rewritten=frames["count"],
-            codec_private_updated=updated_codec_private is not None,
-            dovi_mapping_written=dovi_mapping is not None,
+            codec_private_updated=rewritten_track.codec_private != video.codec_private,
+            dovi_mapping_written=dovi_record is not None,
             discarded_nal_units=frames["discarded"],
         )
 
@@ -528,4 +523,5 @@ __all__ = [
     "HevcPayloadRewriteResult",
     "MatroskaHevcPayloadRewriter",
     "rewrite_file_video_payloads",
+    "rewritten_video_track",
 ]

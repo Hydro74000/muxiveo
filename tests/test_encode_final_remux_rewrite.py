@@ -13,7 +13,7 @@ from core.workflows.encode.line_aliases import split_duplicate_lines
 from core.workflows.encode.models import EncodeError
 from core.workflows.encode.workflow import EncodeWorkflow
 from core.workflows.remux_models import RemuxError
-from tests.test_encode_workflow import _fake_payload_rewriter, _make_video_settings, _make_workflow  # noqa: F401
+from tests.test_encode_workflow import _fake_miniature, _make_video_settings, _make_workflow  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("qt_app")
 
@@ -51,7 +51,7 @@ def test_nvencc_remux_reads_the_converted_artifact(tmp_path: Path) -> None:
     assert f"{inputs.index(str(artifact))}:0" in maps  # sous-titre lu dans l'artefact texte, jamais dans la source
 
 
-@pytest.mark.usefixtures("_fake_payload_rewriter")
+@pytest.mark.usefixtures("_fake_miniature")
 def test_hdr_injection_reconstruction_uses_the_common_rewrite(tmp_path: Path) -> None:
     calls: list[dict] = []
     original = EncodeWorkflow._resolve_track_assembly_and_offset_remap

@@ -127,7 +127,7 @@ from core.workflows.encode.runtime.dovi_p7_router import P7RoutingDecision
 from core.workflows.encode.runtime.metadata_inject import (
     _friendly_dovi_conversion_error,
 )
-from core.matroska.hevc.timing_skeleton import TimingSkeletonResult
+from tests import _miniature_stubs
 from core.workflows.encode.runtime.static_hdr_estimator import StaticHdrEstimate
 from core.dovi_profile_detector import DoviSubProfile
 
@@ -171,52 +171,10 @@ def _targets_output(cmd, name: str) -> bool:
     )
     return any(pattern.search(str(arg)) for arg in cmd)
 
-class _FakePayloadRewriteResult:
-    def __init__(self, frames: int = 1) -> None:
-        self.frames_rewritten = frames
-        self.codec_private_updated = False
-        self.dovi_mapping_written = False
-        self.discarded_nal_units = 0
-
-
 @pytest.fixture(autouse=True)
-def _fake_payload_rewriter(monkeypatch):
-    """Substitue le rewriter réel : il exige de vrais MKV, les tests du
-    workflow travaillent sur des fichiers factices (subprocess mockés)."""
-
-    class _FakeRewriter:
-        def __init__(self, **_kwargs) -> None:
-            pass
-
-        def rewrite(self, *, encoded_mkv, injected_hevc, output, **_kwargs):
-            _ = encoded_mkv, injected_hevc
-            Path(output).parent.mkdir(parents=True, exist_ok=True)
-            Path(output).write_bytes(b"\x00" * 100_000)
-            return _FakePayloadRewriteResult()
-
-    monkeypatch.setattr(
-        "core.workflows.encode.runtime.metadata_inject.MatroskaHevcPayloadRewriter",
-        _FakeRewriter,
-    )
-    monkeypatch.setattr(
-        "core.workflows.encode.runtime.multi_video.MatroskaHevcPayloadRewriter",
-        _FakeRewriter,
-    )
-
-    def _fake_write_timing_skeleton(encoded_mkv, output, **_kwargs):
-        _ = encoded_mkv
-        Path(output).parent.mkdir(parents=True, exist_ok=True)
-        Path(output).write_bytes(b"\x00" * 4_096)
-        return TimingSkeletonResult(output=Path(output), blocks_written=1)
-
-    monkeypatch.setattr(
-        "core.workflows.encode.runtime.metadata_inject.write_timing_skeleton",
-        _fake_write_timing_skeleton,
-    )
-    monkeypatch.setattr(
-        "core.workflows.encode.runtime.multi_video.write_timing_skeleton",
-        _fake_write_timing_skeleton,
-    )
+def _fake_miniature(monkeypatch):
+    """Les tests du workflow travaillent sur des fichiers factices (sous-processus simulés)."""
+    _miniature_stubs.install(monkeypatch)
 
 
 def _make_workflow(
@@ -1026,40 +984,16 @@ class TestMetadataInjectFileManagement:
     @pytest.mark.parametrize("copy_dv,copy_hdr10plus", [
         (True, False), (False, True), (True, True)
     ])
-    def test_max_two_video_copies_at_any_time(self, tmp_path, copy_dv, copy_hdr10plus):
-        """Jamais plus de 2 copies vidéo simultanées sur disque (pic 2×).
+    def test_a_single_whole_video_until_the_final_file(self, tmp_path, copy_dv, copy_hdr10plus):
+        """Une seule vidéo complète : les outils n'écrivent que la miniature et ses flux (quelques Mo en réel) ;
+        assemblage FFmpeg : la vidéo réécrite la remplace."""
+        small = {"miniature.mkv", "enc.hevc", "enc_hdr10p.hevc", "enc_dv.hevc"}
+        snapshots = [[p.name for p in snap] for snap in self._run_inject(tmp_path, copy_dv, copy_hdr10plus)]
+        assert any("miniature.mkv" in names or "enc.hevc" in names for names in snapshots)
+        for names in snapshots:
+            assert len(set(names) - small) <= 1, names
+        assert snapshots[-1] == ["enc_wrapped.mkv"]
 
-        Le squelette de timing (payloads vides, quelques Mo en réel) n'est
-        pas une copie vidéo : il est exclu du comptage.
-        """
-        snapshots = self._run_inject(tmp_path, copy_dv, copy_hdr10plus)
-        for i, snap in enumerate(snapshots):
-            large = [p for p in snap if p.exists() and p.name != "enc_timing.mkv"]
-            assert len(large) <= 2, (
-                f"Snapshot {i} : {len(large)} copies vidéo > 2 : {[p.name for p in snap]}"
-            )
-
-    def test_enc_video_mkv_freed_before_injections(self, tmp_path):
-        """Le MKV encodé complet disparaît dès l'extraction annexB terminée ;
-        le squelette de timing survit jusqu'à la réécriture, puis disparaît."""
-        snapshots = self._run_inject(tmp_path, copy_dv=True, copy_hdr10plus=True)
-        first_injected = next(
-            (i for i, snap in enumerate(snapshots)
-             if any("enc_hdr10p.hevc" in str(p) for p in snap)), None
-        )
-        assert first_injected is not None, "enc_hdr10p.hevc jamais créé"
-        for snap in snapshots[first_injected:]:
-            names = [p.name for p in snap]
-            assert "enc_video.mkv" not in names, \
-                f"enc_video.mkv encore présent pendant les injections : {names}"
-        assert any(
-            "enc_timing.mkv" in [p.name for p in snap]
-            for snap in snapshots[first_injected:]
-        ), "le squelette de timing doit survivre pendant les injections"
-        final_names = [p.name for p in snapshots[-1]]
-        assert "enc_wrapped.mkv" in final_names
-        assert "enc_timing.mkv" not in final_names, \
-            "le squelette doit être libéré après la réécriture des payloads"
 
 class TestMetadataInjectDoviProfileRouting:
 
@@ -2462,7 +2396,7 @@ class TestMetadataInjectCopyCodec:
         assert "-init_hw_device" not in encode_cmd and "-filter_hw_device" not in encode_cmd
         assert "libx265" in encode_cmd
         assert "apply_dolbyvision=true" in encode_cmd[encode_cmd.index("-vf") + 1]
-        assert Path(estimate_mock.call_args.args[0]).name == "enc.hevc"
+        assert Path(estimate_mock.call_args.args[0]).name == "enc_video.mkv"  # vraies images, pas la miniature
         assert ready == [("video-p5", estimate)]
 
     @pytest.mark.parametrize("override, analysed", [(None, True), ({"mode": "manual", "max_cll": "2000,500"}, False),
@@ -2577,7 +2511,7 @@ class TestMetadataInjectCopyCodec:
         )
         module = "core.workflows.encode.runtime.metadata_inject"
         with patch(f"{module}.DoviP7Router.decide", return_value=decision), \
-                patch(f"{module}.write_timing_skeleton", return_value=MagicMock(blocks_written=10)), \
+                patch(f"{module}.write_miniature", return_value=10), \
                 patch(f"{module}.FrameCountGuard"), \
                 patch.object(wf._runner, "_run_cmd", side_effect=_fake_run):
             _collect_signals(wf._run_with_metadata_inject(config))
@@ -3891,17 +3825,13 @@ class TestInjectPathIntegratedPostproc:
         assert recon[chap_idx + 1] == "2"
 
     def test_recon_consumes_rewritten_artifact_before_final_mux(self, tmp_path):
-        """Lot 3 : plus aucun wrap ffmpeg depuis les timestamps de la source.
-
-        L'annexB est extrait de l'artefact MKV encodé (source de vérité
-        temporelle), puis le rewriter produit enc_wrapped.mkv consommé par
-        la reconstitution finale.
-        """
+        """Les outils partent de la miniature ; la vidéo complétée (enc_wrapped.mkv, écrite sans FFmpeg, horodatages
+        de l'encodeur) alimente la reconstitution finale."""
         cmds = self._run_inject(tmp_path)
         extract_cmds = [
             c for c in cmds
             if c[0] == "ffmpeg"
-            and any(str(arg).endswith("enc_video.mkv") for arg in c)
+            and any(str(arg).endswith("miniature.mkv") for arg in c)
             and str(c[-1]).endswith("enc.hevc")
         ]
         assert len(extract_cmds) == 1, f"Extraction annexB introuvable. Cmds: {cmds}"

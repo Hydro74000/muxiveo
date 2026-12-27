@@ -26,7 +26,6 @@ from core.i18n import translate_text
 from core.fel.engine import FelError
 from core.fel.hdr10plus import FrameStatisticsError
 from core.matroska.hevc.access_units import HevcStreamCancelled
-from core.matroska.hevc.timing_skeleton import TimingSkeletonResult
 from core.matroska.writer import MatroskaWriteCancelled
 from core.runner import TaskCancelledError, TaskSignals
 from core.workflows.encode import EncodeConfig, EncodeError, EncodeWorkflow, QualityMode, VideoEncodeSettings
@@ -38,6 +37,7 @@ from core.workflows.encode.runtime.frame_count_guard import FrameCountAuditError
 from core.workflows.encode.runtime.multi_video import MultiVideoPipelineRunner, MultiVideoPipelineRunnerCallbacks
 from core.workflows.encode.runtime.static_hdr_estimator import StaticHdrEstimate
 from core.workflows.encode.runtime_helpers import VideoTrackPrepSpec
+from tests import _miniature_stubs
 
 _TOOL_OUTPUTS = (".hevc", ".mkv", ".bin", ".json")
 
@@ -49,20 +49,8 @@ def _ensure_qt_app(qt_app):
 
 @pytest.fixture(autouse=True)
 def _matroska_stubs(monkeypatch):
-    """Squelette de timing et réécriture des payloads simulés : les entrées sont des fichiers factices."""
-
-    def skeleton(encoded_mkv, output, **_kwargs):
-        Path(output).write_bytes(b"\x00" * 64)
-        return TimingSkeletonResult(output=Path(output), blocks_written=1)
-
-    class Rewriter:
-        def rewrite(self, *, output, **_kwargs):
-            Path(output).write_bytes(b"\x00" * 64)
-            return SimpleNamespace(frames_rewritten=1, discarded_nal_units=0)
-
-    for module in (metadata_inject, multi_video):
-        monkeypatch.setattr(module, "write_timing_skeleton", skeleton)
-        monkeypatch.setattr(module, "MatroskaHevcPayloadRewriter", Rewriter)
+    """Miniature et insertion des métadonnées simulées : les entrées sont des fichiers factices."""
+    _miniature_stubs.install(monkeypatch)
 
 
 def _create_output(cmd: list[str]) -> None:
@@ -188,18 +176,18 @@ def test_p7_conversion_failure_names_the_quota_and_reports_the_pending_hdr10_ana
     run.assert_work_dir_removed()
 
 
-def test_timing_skeleton_cancellation_ends_cancelled(tmp_path):
+def test_miniature_cancellation_ends_cancelled(tmp_path):
     run = _Inject(tmp_path)
-    with patch.object(metadata_inject, "write_timing_skeleton", side_effect=MatroskaWriteCancelled()):
+    with patch.object(metadata_inject, "write_miniature", side_effect=MatroskaWriteCancelled()):
         outcome = run.run(_inject_config(tmp_path, copy_hdr10plus=True))
     assert outcome.cancelled == 1 and not outcome.failed and not outcome.finished
     run.assert_work_dir_removed()
 
 
-def test_payload_rewrite_cancellation_ends_cancelled(tmp_path):
+def test_injection_cancellation_ends_cancelled(tmp_path):
     run = _Inject(tmp_path)
     with patch.object(metadata_inject, "FrameCountGuard", Mock()), \
-            patch.object(metadata_inject.MatroskaHevcPayloadRewriter, "rewrite", side_effect=HevcStreamCancelled()):
+            patch.object(metadata_inject, "write_injected", side_effect=HevcStreamCancelled()):
         outcome = run.run(_inject_config(tmp_path, copy_hdr10plus=True))
     assert outcome.cancelled == 1 and not outcome.failed and not outcome.finished
     run.assert_work_dir_removed()
@@ -438,17 +426,17 @@ def test_multi_native_assembly_refuses_a_missing_dolby_vision_record(tmp_path):
     assert not any(label.startswith("ffmpeg-video") for label, _ in run.commands)
 
 
-def test_multi_timing_skeleton_cancellation_is_a_cancellation(tmp_path):
+def test_multi_miniature_cancellation_is_a_cancellation(tmp_path):
     run = _Multi(tmp_path)
-    with patch.object(multi_video, "write_timing_skeleton", side_effect=MatroskaWriteCancelled()), \
+    with patch.object(multi_video, "write_miniature", side_effect=MatroskaWriteCancelled()), \
             pytest.raises(TaskCancelledError):
         run.prepare(run.spec(copy_hdr10plus=True))
 
 
-def test_multi_payload_rewrite_cancellation_is_a_cancellation(tmp_path):
+def test_multi_injection_cancellation_is_a_cancellation(tmp_path):
     run = _Multi(tmp_path)
     with patch.object(multi_video, "FrameCountGuard", Mock()), \
-            patch.object(multi_video.MatroskaHevcPayloadRewriter, "rewrite", side_effect=HevcStreamCancelled()), \
+            patch.object(multi_video, "write_injected", side_effect=HevcStreamCancelled()), \
             pytest.raises(TaskCancelledError):
         run.prepare(run.spec(copy_hdr10plus=True))
 

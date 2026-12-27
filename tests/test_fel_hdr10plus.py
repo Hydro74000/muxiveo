@@ -15,6 +15,7 @@ from core.fel.hdr10plus import (
 )
 from core.fel.preparation import prepare_fel
 from core.workflows.encode.models import EncodePreset, VideoEncodeSettings, fel_hdr10plus_choice
+from tests import _miniature_stubs
 
 
 def write_statistics(path: Path, frames: list[dict], scenes: list[tuple[int, int, list[list[int]]]]) -> Path:
@@ -208,42 +209,44 @@ def run_nvencc_step(tmp_path, monkeypatch, *, encoded_frames, deferred=True, hdr
     def run(cmd, _label):
         commands.append(cmd)
         Path(cmd[-1]).write_bytes(b"hevc")
-    rewrite = Mock(side_effect=lambda **kw: kw["output"].write_bytes(b"new"))
-    monkeypatch.setattr(execution.MatroskaHevcPayloadRewriter, "rewrite", lambda self, **kw: rewrite(**kw))
+    reader = _miniature_stubs.install(monkeypatch)
     sei = Mock(side_effect=lambda src, dst, **kw: (dst.write_bytes(b"cll"), SimpleNamespace(applied=True))[1])
     monkeypatch.setattr(execution, "replace_content_light_level_sei_file", sei)
     video = VideoEncodeSettings(inject_hdr_meta=True, copy_hdr10plus=hdr10plus,
                                 static_hdr_light_level_source="fel_frame_statistics" if deferred else "manual")
     log = Mock()
-    execution._apply_fel_hdr10plus(
+    injection = execution._apply_fel_hdr10plus(
         video=video, intermediate=intermediate, statistics_path=statistics, cwd=tmp_path, frame_ratio=Fraction(1),
         encoded_frames=encoded_frames, ffmpeg_bin="ffmpeg", hdr10plus_bin="hdr10plus_tool", dovi_bin="dovi_tool",
         run=run, cancelled=lambda: False, log=log, progress=Mock(),
     )
-    return commands, rewrite, sei, intermediate
+    assert intermediate.read_bytes() == b"mkv"  # la sortie NVEncC n'est jamais modifiée ici
+    injection.reader(intermediate, lambda: False)
+    return commands, reader.opened[-1], sei
 
 
 def test_nvencc_output_receives_the_recomputed_metadata(tmp_path, monkeypatch):
-    commands, rewrite, sei, intermediate = run_nvencc_step(tmp_path, monkeypatch, encoded_frames=2)
+    commands, opened, sei = run_nvencc_step(tmp_path, monkeypatch, encoded_frames=2)
     assert commands[0][:3] == ["ffmpeg", "-nostdin", "-y"] and "hevc_mp4toannexb" in commands[0]
     assert commands[1][:2] == ["hdr10plus_tool", "inject"] and "-j" in commands[1]
     assert sei.call_args.kwargs == {"max_cll": "1500,70"}
-    assert rewrite.call_args.kwargs["light_levels"] == (1500, 70)
-    assert rewrite.call_args.kwargs["encoded_mkv"] == intermediate and intermediate.read_bytes() == b"new"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["nvencc.mkv", "s.jsonl"]   # intermédiaires retirés
+    assert "nvencc_miniature.mkv" in commands[0][commands[0].index("-i") + 1]  # jamais la vidéo complète
+    assert opened["light_levels"] == (1500, 70) and opened["injected_hevc"].read_bytes() == b"cll"
+    # Seul le flux injecté reste, jusqu'à l'assemblage.
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["fel_cll.hevc", "nvencc.mkv", "s.jsonl"]
 
 
 def test_nvencc_manual_light_levels_are_not_replaced(tmp_path, monkeypatch):
-    _, rewrite, sei, _ = run_nvencc_step(tmp_path, monkeypatch, encoded_frames=None, deferred=False)
+    _, opened, sei = run_nvencc_step(tmp_path, monkeypatch, encoded_frames=None, deferred=False)
     sei.assert_not_called()
-    assert rewrite.call_args.kwargs["light_levels"] is None
+    assert opened["light_levels"] is None
 
 
 def test_nvencc_exact_light_levels_without_hdr10plus(tmp_path, monkeypatch):
     """Copie HDR10+ abandonnée (source sans HDR10+) : MaxCLL/MaxFALL différés tout de même insérés."""
-    commands, rewrite, sei, _ = run_nvencc_step(tmp_path, monkeypatch, encoded_frames=2, hdr10plus=False)
+    commands, opened, sei = run_nvencc_step(tmp_path, monkeypatch, encoded_frames=2, hdr10plus=False)
     assert len(commands) == 1 and "hevc_mp4toannexb" in commands[0]
-    assert sei.call_args.kwargs == {"max_cll": "1500,70"} and rewrite.call_args.kwargs["light_levels"] == (1500, 70)
+    assert sei.call_args.kwargs == {"max_cll": "1500,70"} and opened["light_levels"] == (1500, 70)
 
 
 def test_nvencc_frame_count_mismatch_is_refused(tmp_path, monkeypatch):

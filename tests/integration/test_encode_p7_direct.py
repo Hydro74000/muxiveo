@@ -14,7 +14,9 @@ from pathlib import Path
 import pytest
 
 from core.matroska.editors.dovi import DolbyVisionConfigRecord
+from core.matroska.hevc.access_units import iter_hevc_access_units
 from core.matroska.hevc.payload_rewriter import rewrite_file_video_payloads
+from core.matroska.reader import MatroskaReader
 from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, QualityMode, VideoEncodeSettings
 from tests.integration._synth import wait_task
 
@@ -72,6 +74,13 @@ def sources(tmp_path_factory) -> dict[str, Path]:
             dovi_record=DolbyVisionConfigRecord(profile=7, level=6, rpu_present=True, el_present=True,
                                                 bl_present=True, bl_signal_compat_id=6))
         built[name] = output
+        # Même image de base en P8.1.
+        _run("dovi_tool", "inject-rpu", "-i", work / "bl.hevc", "-r", work / "p8.bin", "-o", layers)
+        built[f"p8_{name}"] = work / f"p8_{name}.mkv"
+        rewrite_file_video_payloads(
+            source=base, track_index=0, injected_hevc=layers, output=built[f"p8_{name}"],
+            dovi_record=DolbyVisionConfigRecord(profile=8, level=6, rpu_present=True, el_present=False,
+                                                bl_present=True, bl_signal_compat_id=1))
     built["audio_premier"] = work / "audio_premier.mkv"
     _run("ffmpeg", "-y", "-v", "error", "-i", built["trou"], "-map", "0:a", "-map", "0:v", "-c", "copy",
          built["audio_premier"])
@@ -90,6 +99,26 @@ def _times(path: Path, stream: str) -> list[float]:
 
 def _streams(path: Path) -> list[dict]:
     return json.loads(_run("ffprobe", "-v", "error", "-show_streams", "-of", "json", path))["streams"]
+
+
+def _is_picture(nal: bytes) -> bool:
+    """Tranche, RPU ou couche d'amélioration : hors jeux de paramètres et SEI, que FFmpeg répète."""
+    return nal[0] >> 1 < 32 or nal[0] >> 1 in (62, 63)
+
+
+def _picture_nals(mkv: Path, index: int) -> list[list[bytes]]:
+    """Tranches et RPU de chaque image de la piste vidéo ``index``."""
+    reader = MatroskaReader(mkv)
+    number = [track.number for track in reader.tracks() if track.track_type == 1][index]
+    pictures = []
+    for block in reader.blocks(track_numbers={number}):
+        nals, cursor = [], 0
+        while cursor < len(block.payload):
+            size = int.from_bytes(block.payload[cursor:cursor + 4], "big")
+            nals.append(block.payload[cursor + 4:cursor + 4 + size])
+            cursor += 4 + size
+        pictures.append([nal for nal in nals if _is_picture(nal)])
+    return pictures
 
 
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])
@@ -135,7 +164,7 @@ def test_p7_reencode_follows_the_source_clock(sources, tmp_path, name, backend):
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])
 @pytest.mark.parametrize("name", ["trou", "audio_premier", "mp4"])
 def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, name, backend):
-    """Copie en P8.1 : même flux que par l'ancien fichier Annex B, horodatages de la source."""
+    """Copie en P8.1 : même flux que ``dovi_tool convert`` sur la vidéo entière, jamais écrite ; horodatages gardés."""
     source = sources[name]
     index = {stream["codec_type"]: int(stream["index"]) for stream in _streams(source)}
     _run("ffmpeg", "-y", "-v", "error", "-i", source, "-map", f"0:{index['video']}", "-c", "copy", "-bsf:v",
@@ -149,7 +178,7 @@ def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, name
         copy_subtitles=False, duration_s=6.0, work_dir=tmp_path / "work", mux_backend=backend)
     workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool", hdr10plus_bin="hdr10plus_tool",
                               mediainfo_bin="mediainfo", generate_nfo=False)
-    converted: list[bytes] = []
+    converted: list[int] = []
     commands: list[list[str]] = []
     run_cmd = workflow._runner._run_cmd
 
@@ -157,14 +186,17 @@ def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, name
         result = run_cmd(cmd, *args, **kwargs)
         commands.append([str(part) for part in cmd])
         if "convert" in cmd:
-            converted.append(Path(cmd[-1]).read_bytes())
+            converted.append(Path(cmd[-1]).stat().st_size)
         return result
 
     workflow._runner._run_cmd = record  # type: ignore[method-assign]
     state = wait_task(workflow.run(config), timeout=120.0)
     assert state["failed"] is None, state["failed"]
 
-    assert converted == [(tmp_path / "attendu.hevc").read_bytes()]
+    assert len(converted) == 1 and converted[0] < (tmp_path / "attendu.hevc").stat().st_size
+    assert _picture_nals(config.output, 0) == [
+        [nal.payload for nal in unit.nal_units if _is_picture(nal.payload)]
+        for unit in iter_hevc_access_units(tmp_path / "attendu.hevc")]
     assert not any("source_annexb" in part for cmd in commands for part in cmd)
     before, after = _times(source, f"{index['video']}"), _times(config.output, "v:0")
     assert len(before) == len(after) == FRAMES
@@ -175,6 +207,31 @@ def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, name
     # Image de base intacte.
     assert _run("ffmpeg", "-v", "error", "-i", source, "-map", f"0:{index['video']}", "-f", "md5", "-") == _run(
         "ffmpeg", "-v", "error", "-i", config.output, "-map", "0:v:0", "-f", "md5", "-")
+
+
+@pytest.mark.parametrize("backend", ["native", "ffmpeg"])
+def test_two_dolby_vision_tracks_keep_their_own_clock_and_metadata(sources, tmp_path, backend):
+    names = ("p8_trou", "p8_variable")
+    videos = [VideoEncodeSettings(codec="libx265", quality_mode=QualityMode.CRF, crf=30, preset="ultrafast",
+                                  copy_dv=True, stream_index=0, source_path=sources[name]) for name in names]
+    config = EncodeConfig(
+        source=sources[names[0]], output=tmp_path / "sortie.mkv", video=videos[0], video_tracks=videos,
+        copy_subtitles=False, duration_s=6.0, work_dir=tmp_path / "work", mux_backend=backend)
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool", hdr10plus_bin="hdr10plus_tool",
+                              mediainfo_bin="mediainfo", generate_nfo=False)
+    state = wait_task(workflow.run(config), timeout=120.0)
+    assert state["failed"] is None, state["failed"]
+    videos_out = [s for s in _streams(config.output) if s["codec_type"] == "video"]
+    assert len(videos_out) == 2
+    for number, (name, stream) in enumerate(zip(names, videos_out)):
+        before, after = _times(sources[name], "v:0"), _times(config.output, f"v:{number}")
+        assert len(before) == len(after) == FRAMES
+        assert max(abs(a - b) for a, b in zip(before, after)) <= 0.045
+        dovi = next(side for side in stream["side_data_list"] if side["side_data_type"] == "DOVI configuration record")
+        assert (dovi["dv_profile"], dovi["el_present_flag"]) == (8, 0)
+        # Un RPU par image, aucune couche d'amélioration.
+        assert [[nal[0] >> 1 for nal in picture if nal[0] >> 1 > 31] for picture in _picture_nals(
+            config.output, number)] == [[62]] * FRAMES
 
 
 @pytest.mark.parametrize("backend", ["auto", "ffmpeg"])

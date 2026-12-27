@@ -49,6 +49,7 @@ from core.workflows.encode.runtime.video_preparation import (
     VideoOnlyCommandBuilderCallbacks,
 )
 from core.workflows.encode.workflow import _interpolation_decode_cmd
+from tests import _miniature_stubs
 
 
 def _restore(**kw) -> RestoreSettings:
@@ -489,20 +490,19 @@ class TestLightLevels:
         def run(cmd, _label):
             commands.append(cmd)
             Path(cmd[-1]).write_bytes(b"hevc")
-        rewrite = Mock(side_effect=lambda **kw: kw["output"].write_bytes(b"new"))
-        monkeypatch.setattr(execution.MatroskaHevcPayloadRewriter, "rewrite", lambda self, **kw: rewrite(**kw))
+        _miniature_stubs.install(monkeypatch)
         sei = Mock(side_effect=lambda src, dst, **kw: (dst.write_bytes(b"cll"), SimpleNamespace(applied=True))[1])
         monkeypatch.setattr(execution, "replace_content_light_level_sei_file", sei)
         log = Mock()
         video = _hdr10(codec="nvencc_hevc", copy_hdr10plus=True, static_hdr_light_level_source="restore_frame_statistics",
                        restore_statistics=statistics)
-        execution._apply_fel_hdr10plus(
+        injection = execution._apply_fel_hdr10plus(
             video=video, intermediate=intermediate, statistics_path=None, light_statistics_path=statistics, cwd=tmp_path,
             frame_ratio=Fraction(1), encoded_frames=2, ffmpeg_bin="ffmpeg", hdr10plus_bin="hdr10plus_tool",
             dovi_bin="dovi_tool", run=run, cancelled=lambda: False, log=log, progress=Mock(),
         )
         assert len(commands) == 1 and "hevc_mp4toannexb" in commands[0]  # HDR10+ de la source intact
-        assert sei.call_args.kwargs == {"max_cll": "812,42"} and rewrite.call_args.kwargs["light_levels"] == (812, 42)
+        assert sei.call_args.kwargs == {"max_cll": "812,42"} and injection.light_levels == (812, 42)
         assert any("l'image débruitée" in str(call) for call in log.call_args_list)
 
 

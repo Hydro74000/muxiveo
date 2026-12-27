@@ -57,6 +57,7 @@ from core.matroska.assembly import (
     assembly_output_contract,
     compile_assembly_plan,
 )
+from core.matroska.hevc.access_units import HevcStreamCancelled
 from core.matroska.hevc.static_hdr import track_static_hdr
 from core.matroska.mux_plan import deterministic_source_identity
 from core.matroska.validation import MatroskaPacketValidation, validate_matroska_output
@@ -108,6 +109,8 @@ class NativeVideoArtifactRef:
     timeline_source: Path | None = None
     #: Flux de la vidéo (réencodée ou copie patchée) dans ``timeline_source`` : placement comme la commande FFmpeg directe.
     source_stream_index: int | None = None
+    #: Lecteur de ``path`` à la place du fichier seul (:class:`InjectedReader` : métadonnées insérées à la lecture).
+    reader: MatroskaReader | None = None
 
 
 @dataclass(frozen=True)
@@ -924,7 +927,7 @@ def build_encode_assembly_plan(
             source_identity=_identity(ref.path),
             time_shift_ms=int(ref.offset_ms or 0),
             time_shift_ns=video_shift_ns,
-            static_hdr=track_static_hdr(artifact, track_index) if ref.reencoded else None,
+            static_hdr=track_static_hdr(artifact, track_index, reader=ref.reader) if ref.reencoded else None,
             dovi_record=getattr(settings, "copied_dovi_record", None),
             # Vidéo copiée d'une ligne aliasée : tags de piste du fichier d'origine.
             origin=None if ref.reencoded else _line_origin(config, ref.path, ref.track_index),
@@ -1259,7 +1262,8 @@ def assemble_encode_output_native(
             require_block_addition_mapping=dovi_video_indexes,
         )
         assembly = replace(assembly, expected_output_contract=contract)
-        mux_plan = compile_assembly_plan(assembly, readers=streams.readers, reopen=streams.reopen,
+        injected = {Path(ref.path): ref.reader for ref in video_artifacts if ref.reader is not None}
+        mux_plan = compile_assembly_plan(assembly, readers={**streams.readers, **injected}, reopen=streams.reopen,
                                          stream_keys=streams.stream_keys)
         if mux_plan.chapters_removed and signals is not None:
             signals.progress.emit(f"[WARN] {mux_plan.chapters_removed} chapitre(s) retiré(s) : toutes leurs pistes "
@@ -1299,7 +1303,7 @@ def assemble_encode_output_native(
                 cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
                 progress_cb=native_mux_progress_callback(signals.progress.emit) if signals is not None else None,
             )
-        except MatroskaWriteCancelled as exc:
+        except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
             # Annulation coopérative : convertie vers le contrat des runners
             # (qui n'interceptent que TaskCancelledError).
             raise TaskCancelledError() from exc
