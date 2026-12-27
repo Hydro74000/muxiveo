@@ -9,8 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from core.inspector import FileInfo, HDRType, VideoTrack
+from core.mediainfo_tracks import mastering_luminance
 from core.workflows.encode.models import EncodePreset, QualityMode, RestoreSettings, VideoCropSettings
 from core.workflows.encode.planning import track_settings as ts
+from core.workflows.encode.runtime.hdr_metadata import HdrMetadataProbeService
 
 MD = "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)"
 
@@ -130,6 +132,18 @@ def test_hdr_meta_extraction_prefers_mediainfo_then_side_data():
     md, cll = ts.extract_hdr_meta_fields(raw, mediainfo_json={}, from_frames=lambda: frames_called.append(1)
                                          or ("G(1,1)B(1,1)R(1,1)WP(1,1)L(1,1)", ""))
     assert cll == "800,200" and md.startswith("G(1,1)") and frames_called
+
+
+def test_mediainfo_2401_mastering_luminance_and_units_are_read(monkeypatch):
+    """MediaInfo 24.01 (Ubuntu 24.04) : luminance en un seul texte, « cd/m2 » accolé aux niveaux."""
+    track = {"@type": "Video", "MasteringDisplay_ColorPrimaries": "BT.2020", "MaxCLL": "600 cd/m2",
+             "MasteringDisplay_Luminance": "min: 0.0050 cd/m2, max: 1000 cd/m2", "MaxFALL": "100 cd/m2"}
+    expected = ("G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50)", "600,100")
+    assert ts.extract_hdr_meta_fields({}, mediainfo_json={"media": {"track": [track]}}) == expected
+    assert mastering_luminance(track) == (0.005, 1000.0) and mastering_luminance({}) == (None, None)
+    probe = HdrMetadataProbeService.__new__(HdrMetadataProbeService)
+    monkeypatch.setattr(probe, "load_mediainfo_video_track", lambda *_args: track)
+    assert probe.extract_static_hdr_metadata(Path("film.mkv")) == expected
 
 
 def test_pure_copy_rules():

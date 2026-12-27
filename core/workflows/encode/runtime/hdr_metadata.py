@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import random
-import re
 import subprocess
 import time
 from collections import OrderedDict
@@ -964,41 +963,7 @@ class HdrMetadataProbeService:
         return hdr_meta_from_ffprobe_frames(self._ffprobe_bin(), source, stream_index)
 
     def extract_static_hdr_metadata(self, source: Path, stream_index: int | None = None) -> tuple[str, str]:
+        from core.workflows.encode.planning.track_settings import hdr_meta_from_mediainfo_track
+
         mi_video = self.load_mediainfo_video_track(source, stream_index)
-        if mi_video is None:
-            return "", ""
-
-        master_display = ""
-        primaries_label = str(mi_video.get("MasteringDisplay_ColorPrimaries") or "").strip().lower()
-        primaries = self._MASTER_DISPLAY_PRIMARIES.get(primaries_label)
-        try:
-            lmin = float(mi_video.get("MasteringDisplay_Luminance_Min") or 0)
-            lmax = float(mi_video.get("MasteringDisplay_Luminance_Max") or 0)
-        except (TypeError, ValueError):
-            lmin = lmax = 0.0
-        if primaries and lmax > 0:
-            (gx, gy), (bx, by), (rx, ry), (wx, wy) = primaries
-
-            def c(value: float) -> int:
-                return int(round(value * 50000))
-
-            def l_(value: float) -> int:
-                return int(round(value * 10000))
-
-            master_display = (
-                f"G({c(gx)},{c(gy)})"
-                f"B({c(bx)},{c(by)})"
-                f"R({c(rx)},{c(ry)})"
-                f"WP({c(wx)},{c(wy)})"
-                f"L({l_(lmax)},{l_(lmin)})"
-            )
-
-        max_cll = ""
-        try:
-            max_content = int(re.sub(r"[^\d]", "", str(mi_video.get("MaxCLL") or "")) or 0)
-            max_average = int(re.sub(r"[^\d]", "", str(mi_video.get("MaxFALL") or "")) or 0)
-        except (TypeError, ValueError):
-            max_content = max_average = 0
-        if max_content > 0:
-            max_cll = f"{max_content},{max_average}"
-        return master_display, max_cll
+        return ("", "") if mi_video is None else hdr_meta_from_mediainfo_track(mi_video)

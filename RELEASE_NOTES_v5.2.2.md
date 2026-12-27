@@ -71,6 +71,7 @@
 * **HDR10+ de la source étendu à la cadence de sortie** quand l'intégration FEL et l'interpolation sont actives ensemble.
 * **Réglages du moteur vidéo gardés** pendant un passage par le codec Copy.
 * **HDR propre à chaque piste vidéo.** Dans un fichier à plusieurs vidéos, le type HDR, le profil Dolby Vision et les valeurs HDR10 d'une piste ne sont plus empruntés à une autre.
+* **HDR10 statique lu avec le MediaInfo d'Ubuntu 24.04.** L'écran de mastering y était ignoré, et les MaxCLL / MaxFALL suivis de leur unité pouvaient être mal lus.
 * **HEVC brut et TS Dolby Vision reconnus.** Le Dolby Vision est lu dans les images quand le conteneur ne l'annonce pas, et la copie vers MKV est toujours signalée Dolby Vision. Un HEVC brut s'encode avec sa cadence exacte.
 * **MP4 Dolby Vision étiqueté `dvh1` plus refusé** en copie, en copie normalisée P8.1 ni dans la fusion Dolby Vision / HDR10+, qui accepte aussi les films TS.
 * **Cadence jugée sur les vrais horodatages.** Un fichier coupé n'est plus pris à tort pour une cadence variable, et une cadence variable non annoncée est vue avant l'interpolation.
@@ -147,6 +148,7 @@
 * **Source HDR10+ extended to the output frame rate** when FEL integration and interpolation are both enabled.
 * **Video engine settings kept** while switching through the Copy codec.
 * **HDR specific to each video track.** In a file with several videos, the HDR type, Dolby Vision profile and HDR10 values of a track are no longer borrowed from another one.
+* **Static HDR10 read with the MediaInfo of Ubuntu 24.04.** The mastering display was ignored, and MaxCLL / MaxFALL values followed by their unit could be misread.
 * **Raw HEVC and TS Dolby Vision recognized.** Dolby Vision is read from the frames when the container does not announce it, and a copy to MKV is always flagged as Dolby Vision. A raw HEVC file is encoded at its exact frame rate.
 * **Dolby Vision MP4 tagged `dvh1` no longer refused** when copied, when copied as normalized P8.1, nor in the Dolby Vision / HDR10+ merge, which also accepts TS movies.
 * **Frame rate judged on the real timestamps.** A trimmed file is no longer mistaken for variable frame rate, and an unannounced variable frame rate is detected before interpolation.

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from core.inspector import HDR10PLUS_ADVANCED_LABEL, FileInfo, HDRType, VideoTrack
-from core.mediainfo_tracks import match_video_track
+from core.mediainfo_tracks import mastering_luminance, match_video_track
 
 #: Primaires de référence (x, y) : R, G, B, point blanc.
 PRIMARY_SETS = {
@@ -142,8 +142,7 @@ def _mastering(track: VideoTrack, mediainfo: dict) -> MasteringDisplay | None:
         return None
     return MasteringDisplay(
         str(mediainfo.get("MasteringDisplay_ColorPrimaries") or "?"),
-        _number(mediainfo.get("MasteringDisplay_Luminance_Min")),
-        _number(mediainfo.get("MasteringDisplay_Luminance_Max")),
+        *mastering_luminance(mediainfo),
     )
 
 

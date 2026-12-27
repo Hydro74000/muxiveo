@@ -18,7 +18,7 @@ from typing import Any
 
 from core.bluray import ffprobe_input_args
 from core.inspector import FileInfo, HDRType, VideoTrack
-from core.mediainfo_tracks import match_video_track
+from core.mediainfo_tracks import mastering_luminance, match_video_track
 from core.subprocess_utils import subprocess_text_kwargs
 from core.workflows.encode.backends import backend_capabilities_for_codec
 from core.workflows.encode.catalog import default_preset_for_codec, supports_10bit, supports_hdr_output
@@ -190,19 +190,18 @@ def hdr_meta_from_mediainfo_json(data: Mapping[str, Any], stream: Mapping[str, A
     media = data.get("media") or {}
     mi_video = match_video_track(
         [t for t in (media.get("track") or []) if isinstance(t, dict) and t.get("@type") == "Video"], stream, streams)
-    if mi_video is None:
-        return "", ""
+    return ("", "") if mi_video is None else hdr_meta_from_mediainfo_track(mi_video)
+
+
+def hdr_meta_from_mediainfo_track(mi_video: Mapping[str, Any]) -> tuple[str, str]:
+    """(master_display, max_cll) au format x265 d'une piste vidéo MediaInfo."""
     master_display = ""
     primaries_label = str(mi_video.get("MasteringDisplay_ColorPrimaries") or "").lower()
     primaries = MASTER_DISPLAY_PRIMARIES.get(primaries_label.strip())
-    try:
-        lmin = float(mi_video.get("MasteringDisplay_Luminance_Min") or 0)
-        lmax = float(mi_video.get("MasteringDisplay_Luminance_Max") or 0)
-    except (TypeError, ValueError):
-        lmin = lmax = 0.0
-    if primaries and lmax > 0:
+    lmin, lmax = mastering_luminance(mi_video)
+    if primaries and lmax:
         g, b, r, wp = primaries
-        master_display = _master_display_string(g, b, r, wp, lmax, lmin)
+        master_display = _master_display_string(g, b, r, wp, lmax, lmin or 0.0)
 
     def first_int(value: object) -> int:
         match = re.search(r"\d+(?:[   _]\d{3})*", str(value or ""))

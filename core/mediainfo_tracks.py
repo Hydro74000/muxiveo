@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -37,3 +38,15 @@ def match_video_track(tracks: Sequence[dict[str, Any]], stream: Mapping[str, Any
         return tracks[0] if len(tracks) == 1 else None
     rank = sum(1 for other in others if int(other.get("index") or 0) < int(stream.get("index") or 0))
     return tracks[rank] if len(tracks) == len(others) + 1 else None
+
+
+def mastering_luminance(track: Mapping[str, Any]) -> tuple[float | None, float | None]:
+    """(min, max) en nits de l'écran de mastering : champs séparés, sinon texte seul (MediaInfo 24.01, Ubuntu 24.04)."""
+    text = str(track.get("MasteringDisplay_Luminance") or "")
+
+    def read(bound: str) -> float | None:
+        value = str(track.get(f"MasteringDisplay_Luminance_{bound.capitalize()}") or "")
+        match = re.search(r"\d+(?:\.\d+)?", value) or re.search(rf"(?<={bound}: )\d+(?:\.\d+)?", text)
+        return float(match.group(0)) if match else None
+
+    return read("min"), read("max")
