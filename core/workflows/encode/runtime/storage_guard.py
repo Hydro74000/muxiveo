@@ -23,9 +23,10 @@ from core.workflows.merge_dovi_storage import (
     StoragePhase, StorageRequirement, format_bytes, storage_margin, storage_requirement,
 )
 
-#: Part d'un fichier produit qui peut manquer face à sa source (en-têtes de blocs, codes de début) : jamais de refus
-#: pour une écriture qui tiendrait de justesse.
+#: Part d'un fichier produit qui peut manquer face à sa source (en-têtes de blocs, codes de début ; plancher : l'habillage
+#: Matroska pèse plus sur une vidéo légère) : jamais de refus pour une écriture qui tiendrait de justesse.
 _KNOWN_SIZE_TOLERANCE = 0.01
+_KNOWN_SIZE_TOLERANCE_BYTES = 16 * 1024 ** 2
 #: Attente de l'espace rendu par une suppression (btrfs) avant un refus.
 RELEASE_WAIT_S = 30.0
 _DISK_FULL = re.compile(
@@ -228,7 +229,7 @@ class WriteSpace:
         return total
 
     def _admit(self, target: Path, needed: int, volume: object, *, estimated: bool) -> None:
-        required = needed if estimated else int(needed * (1 - _KNOWN_SIZE_TOLERANCE))
+        required = needed if estimated else needed - max(int(needed * _KNOWN_SIZE_TOLERANCE), _KNOWN_SIZE_TOLERANCE_BYTES)
         deadline = time.monotonic() + RELEASE_WAIT_S
         while True:
             if self._cancelled():
@@ -236,6 +237,8 @@ class WriteSpace:
             with self._lock:
                 free = free_bytes(target.parent) - self._others(volume, estimated=estimated)
                 if free >= required or estimated:
+                    # Écritures estimées en cours : elles n'arrêtent rien, mais comptent dans l'avertissement.
+                    free = free_bytes(target.parent) - self._others(volume, estimated=True)
                     self._pending[target] = _Pending(volume, needed, estimated)
                     break
             if time.monotonic() >= deadline:
@@ -265,7 +268,8 @@ def produced_bytes(artifacts: Iterable[Path | str | None]) -> int:
 
 def disk_full_error(exc: BaseException, *directories: Path | None) -> Exception | None:
     """Erreur claire si ``exc`` vient d'un disque plein (message d'outil ou ``OSError``), sinon ``None``."""
-    if not _DISK_FULL.search(str(exc)):
+    # Sortie de l'outil seule : la commande contient des noms de fichiers.
+    if not _DISK_FULL.search(str(getattr(exc, "stderr", None) or exc)):
         return None
     seen: dict[object, tuple[Path, int]] = {}
     for directory in directories:

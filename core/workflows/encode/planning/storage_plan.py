@@ -75,7 +75,7 @@ def plan_storage(
     estimated = bool(budget.unknown) and not sized
     tracks: list[TrackStorage] = []
     encoded_total = shared_total = prepared = kept = assembly = 0
-    for video in videos:
+    for number, video in enumerate(videos, start=1):
         source, index = probes.video_source(config, video), probes.video_stream(video)
         stream = probes.stream_info(source, index)
         source_size = stream_bytes(stream, source, duration)
@@ -94,8 +94,8 @@ def plan_storage(
         else:
             encoded, estimated = source_size, True
         encoded_total += encoded
-        # Postes déjà comptés par le budget : tout sauf les pistes qu'il répartit.
-        shared_total += encoded if id(video) in shares else 0
+        # Postes déjà comptés par le budget : tout sauf les pistes qu'il répartit et celles dont il ignore le débit.
+        shared_total += encoded if id(video) in shares or f"vidéo #{number}" in budget.unknown else 0
 
         if pipeline == PIPELINE_NVENCC_DIRECT:
             route = "nvencc"

@@ -165,6 +165,23 @@ def test_space_given_back_late_is_waited_for(tmp_path, monkeypatch):
         pass
 
 
+def test_known_write_counts_running_estimates_in_its_warning(tmp_path, monkeypatch):
+    _free(monkeypatch, [10 * GB])
+    warnings: list[str] = []
+    space = _space(warnings)
+    with space.writing(tmp_path / "a.mkv", 8 * GB, estimated=True):
+        assert not warnings
+        with space.writing(tmp_path / "b.hevc", 6 * GB):
+            assert len(warnings) == 1  # admise : l'autre taille n'est qu'estimée
+
+
+def test_container_overhead_of_a_light_video_never_refuses(tmp_path, monkeypatch):
+    """Annex B tiré d'un petit MKV : plus léger que lui de plus de 1 %."""
+    _free(monkeypatch, [34_148])
+    with _space().writing(tmp_path / "enc.hevc", 39_238):
+        pass
+
+
 def test_waiting_for_space_is_cancellable(tmp_path, monkeypatch):
     _free(monkeypatch, [1 * GB])
     with pytest.raises(TaskCancelledError):
@@ -244,6 +261,19 @@ def test_full_disk_gets_a_clear_error(exc, tmp_path):
     error = disk_full_error(exc, tmp_path, None)
     assert isinstance(error, EncodeError) and "Disque plein" in str(error) and str(tmp_path) in str(error)
     assert error.__cause__ is exc
+
+
+def test_file_names_never_look_like_a_full_disk(tmp_path):
+    error = CommandError(["ffmpeg", "-i", "/films/No Space Left on Device/a.mkv"], 254, "No such file or directory")
+    assert disk_full_error(error, tmp_path) is None
+
+
+def test_copied_video_of_unknown_rate_adds_to_the_audio(tmp_path, monkeypatch):
+    video, sound = _source(tmp_path, 4 * GB), _source(tmp_path, GB, "son.mkv")
+    config = EncodeConfig(source=video, output=tmp_path / "o.mkv", video=VideoEncodeSettings(codec="copy"), duration_s=1000.0,
+                          copy_subtitles=False, audio_tracks=[AudioTrackSettings(stream_index=1, codec="copy", source_path=sound)])
+    phases, estimated = _phases(config, {1: {"bit_rate": "8000000"}}, monkeypatch)
+    assert estimated and phases[-1].output_bytes == pytest.approx(5 * GB, rel=0.02)
 
 
 def test_other_errors_are_left_alone(tmp_path):
