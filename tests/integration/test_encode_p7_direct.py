@@ -17,6 +17,7 @@ from core.matroska.editors.dovi import DolbyVisionConfigRecord
 from core.matroska.hevc.access_units import iter_hevc_access_units
 from core.matroska.hevc.payload_rewriter import rewrite_file_video_payloads
 from core.matroska.reader import MatroskaReader
+from core.workflows.encode.runtime.storage_guard import WriteSpace
 from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, QualityMode, VideoEncodeSettings
 from tests.integration._synth import wait_task
 
@@ -163,7 +164,7 @@ def test_p7_reencode_follows_the_source_clock(sources, tmp_path, name, backend):
 
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])
 @pytest.mark.parametrize("name", ["trou", "audio_premier", "mp4"])
-def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, name, backend):
+def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, monkeypatch, name, backend):
     """Copie en P8.1 : même flux que ``dovi_tool convert`` sur la vidéo entière, jamais écrite ; horodatages gardés."""
     source = sources[name]
     index = {stream["codec_type"]: int(stream["index"]) for stream in _streams(source)}
@@ -189,10 +190,22 @@ def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, name
             converted.append(Path(cmd[-1]).stat().st_size)
         return result
 
+    # Place prévue pour la vidéo complétée : couche d'amélioration retirée, sans quoi un disque suffisant est refusé.
+    written: dict[str, int] = {}
+    writing = WriteSpace.writing
+
+    def watch(self, target, size, *, estimated=False):
+        if not estimated:
+            written[Path(target).name] = size
+        return writing(self, target, size, estimated=estimated)
+
+    monkeypatch.setattr(WriteSpace, "writing", watch)
     workflow._runner._run_cmd = record  # type: ignore[method-assign]
     state = wait_task(workflow.run(config), timeout=120.0)
     assert state["failed"] is None, state["failed"]
 
+    expected_size = (tmp_path / "attendu.hevc").stat().st_size
+    assert written["sortie.mkv" if backend == "native" else "enc_wrapped.mkv"] == pytest.approx(expected_size, rel=0.05)
     assert len(converted) == 1 and converted[0] < (tmp_path / "attendu.hevc").stat().st_size
     assert _picture_nals(config.output, 0) == [
         [nal.payload for nal in unit.nal_units if _is_picture(nal.payload)]

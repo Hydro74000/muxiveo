@@ -1291,24 +1291,23 @@ def assemble_encode_output_native(
             ):
                 log("WARN", message)
 
-        try:
-            MatroskaWriter().write(
-                mux_plan,
-                external_validator=_validate,
-                validation_error_handler=lambda path, message: accept_validation_override(
-                    validation_override, path, message,
-                    signals._cancel_event.is_set if signals is not None else lambda: False,
-                    lambda msg: log("WARN", msg),
-                ),
-                cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
-                progress_cb=native_mux_progress_callback(signals.progress.emit) if signals is not None else None,
-            )
-        except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
-            # Annulation coopérative : convertie vers le contrat des runners
-            # (qui n'interceptent que TaskCancelledError).
-            raise TaskCancelledError() from exc
+        MatroskaWriter().write(
+            mux_plan,
+            external_validator=_validate,
+            validation_error_handler=lambda path, message: accept_validation_override(
+                validation_override, path, message,
+                signals._cancel_event.is_set if signals is not None else lambda: False,
+                lambda msg: log("WARN", msg),
+            ),
+            cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
+            progress_cb=native_mux_progress_callback(signals.progress.emit) if signals is not None else None,
+        )
         log("INFO", "Assemblage Matroska natif terminé (aucun post-patch conteneur).")
         return config.output
+    except (HevcStreamCancelled, MatroskaWriteCancelled) as exc:
+        # Annulation coopérative, dès la lecture des artefacts : convertie vers le contrat des runners
+        # (qui n'interceptent que TaskCancelledError).
+        raise TaskCancelledError() from exc
     finally:
         stream_inputs.close()
         for path in (*audio_cleanup_paths, *preparation_cleanup_paths):

@@ -164,21 +164,28 @@ class MultiVideoPipelineRunner:
             return self._prepare_multi_video_track(config=config, spec=spec, work_dir=work_dir,
                 total_tracks=total_tracks, thread_count=thread_count, signals=signals, run_cmd=run_cmd)
         # Dossier possédé par cette tentative uniquement ; les autres pistes restent intactes.
-        with tempfile.TemporaryDirectory(prefix=f"fel_{spec.order}_", dir=work_dir) as folder:
-            attempt = Path(folder)
-            try:
-                result, cleanup = self._prepare_multi_video_track(config=config, spec=spec, work_dir=attempt,
-                    total_tracks=total_tracks, thread_count=thread_count, signals=signals, run_cmd=run_cmd)
-                path = Path(result.path)
-                destination = work_dir / path.name
-                path.replace(destination)
-                self._callbacks.log_info(f"Piste vidéo {spec.order+1} : reconstruction FEL réussie.")
-                return replace(result, path=destination), [destination]
-            except FelError as exc:
-                self._callbacks.check_cancelled(signals)
-                if spec.video.bluray_dovi_el_type == "FEL":
-                    raise
-                signals.progress.emit(f"[WARN] Piste vidéo {spec.order+1} : {exc} ; reprise complète sur le BL.")
+        attempt = Path(tempfile.mkdtemp(prefix=f"fel_{spec.order}_", dir=work_dir))
+        try:
+            result, _cleanup = self._prepare_multi_video_track(config=config, spec=spec, work_dir=attempt,
+                total_tracks=total_tracks, thread_count=thread_count, signals=signals, run_cmd=run_cmd)
+        except BaseException as exc:
+            remove_path(attempt)
+            if not isinstance(exc, FelError):
+                raise
+            self._callbacks.check_cancelled(signals)
+            if spec.video.bluray_dovi_el_type == "FEL":
+                raise
+            signals.progress.emit(f"[WARN] Piste vidéo {spec.order+1} : {exc} ; reprise complète sur le BL.")
+        else:
+            # Gardés jusqu'à l'assemblage : la vidéo et le flux que lit son lecteur.
+            kept = {Path(result.path)}
+            if isinstance(result.reader, InjectedReader):
+                kept.add(result.reader.injected_hevc)
+            for path in attempt.iterdir():
+                if path not in kept:
+                    remove_path(path)
+            self._callbacks.log_info(f"Piste vidéo {spec.order+1} : reconstruction FEL réussie.")
+            return result, [attempt]
         fallback = fallback_video(spec.video)
         if generates_hdr10plus(fallback) and fallback.generated_hdr10plus_json is None:
             if self._callbacks.regenerate_hdr10plus is None:
@@ -348,7 +355,8 @@ class MultiVideoPipelineRunner:
             miniature_mkv = work_dir / f"video_{index}.miniature.mkv"
             local_cleanup.append(miniature_mkv)
             try:
-                encoded_frames = write_miniature(enc_video_mkv, miniature_mkv, cancel_cb=signals._cancel_event.is_set)
+                encoded_frames = write_miniature(
+                    enc_video_mkv, miniature_mkv, cancel_cb=signals._cancel_event.is_set).frames
             except MatroskaWriteCancelled as exc:
                 raise TaskCancelledError() from exc
             run_cmd([

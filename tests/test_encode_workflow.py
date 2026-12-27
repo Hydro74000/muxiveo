@@ -127,6 +127,7 @@ from core.workflows.encode.runtime.dovi_p7_router import P7RoutingDecision
 from core.workflows.encode.runtime.metadata_inject import (
     _friendly_dovi_conversion_error,
 )
+from core.matroska.hevc.miniature import Miniature
 from tests import _miniature_stubs
 from core.workflows.encode.runtime.static_hdr_estimator import StaticHdrEstimate
 from core.dovi_profile_detector import DoviSubProfile
@@ -2511,7 +2512,7 @@ class TestMetadataInjectCopyCodec:
         )
         module = "core.workflows.encode.runtime.metadata_inject"
         with patch(f"{module}.DoviP7Router.decide", return_value=decision), \
-                patch(f"{module}.write_miniature", return_value=10), \
+                patch(f"{module}.write_miniature", return_value=Miniature(10, 0)), \
                 patch(f"{module}.FrameCountGuard"), \
                 patch.object(wf._runner, "_run_cmd", side_effect=_fake_run):
             _collect_signals(wf._run_with_metadata_inject(config))

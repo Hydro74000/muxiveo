@@ -441,6 +441,28 @@ def test_multi_injection_cancellation_is_a_cancellation(tmp_path):
         run.prepare(run.spec(copy_hdr10plus=True))
 
 
+@pytest.mark.parametrize("native", [True, False])
+def test_multi_fel_track_keeps_the_files_read_at_assembly(tmp_path, monkeypatch, native):
+    """Reconstruction FEL : la vidéo et son flux injecté restent lisibles après la préparation, le reste est libéré."""
+    reader = _miniature_stubs.install(monkeypatch)
+    monkeypatch.setattr(multi_video, "FrameCountGuard", Mock())
+    monkeypatch.setattr(multi_video, "InjectedReader", reader)
+    run = _Multi(tmp_path, **({"native_assemble": lambda *args, **kwargs: None} if native else {}))
+    original = tmp_path / "original.rpu.bin"
+    original.write_bytes(b"\x00" * 64)
+    fel = FelExecution(source=Mock(statistics_path=None), original_rpu=original, original_max_cll="1000,400",
+                       original_light_source="")
+    prepared, cleanup = run.prepare(run.spec(copy_dv=True, fel_context=fel), public=True)
+    kept = {Path(prepared.path)}
+    if native:
+        assert isinstance(prepared.reader, reader) and prepared.reader.path == prepared.path
+        kept.add(prepared.reader.injected_hevc)
+    else:
+        assert prepared.reader is None
+    assert {path for path in run.work.rglob("*") if path.is_file()} == kept
+    assert cleanup == [Path(prepared.path).parent] != [run.work]
+
+
 def test_multi_unreadable_light_level_statistics_fail(tmp_path):
     run = _Multi(tmp_path)
     with patch.object(multi_video, "light_level_statistics_path", return_value=tmp_path / "stats.bin"), \
@@ -497,21 +519,22 @@ def test_multi_fel_failure_retries_the_track_on_the_base_layer(tmp_path):
     assert any("reprise complète sur le BL" in line for line in run.outcome.progress)
 
 
-def test_multi_fel_success_moves_the_track_out_of_its_attempt_folder(tmp_path):
+def test_multi_fel_success_leaves_only_the_track_in_its_attempt_folder(tmp_path):
     run = _Multi(tmp_path)
     fel = FelExecution(source=Mock(), original_rpu=tmp_path / "absent.bin", original_max_cll="",
                        original_light_source="")
 
     def prepare(**kwargs):
         output = kwargs["work_dir"] / "video_1.wrapped.mkv"
-        output.write_bytes(b"\x00")
+        for path in (output, kwargs["work_dir"] / "video_1.rpu.bin"):
+            path.write_bytes(b"\x00")
         return multi_video.PreparedVideoInput(input_args=[], path=output, map_arg="0:v:0"), [output]
 
     with patch.object(run.runner, "_prepare_multi_video_track", side_effect=prepare):
         prepared, cleanup = run.prepare(run.spec(fel_context=fel), public=True)
-    assert Path(prepared.path) == run.work / "video_1.wrapped.mkv" and Path(prepared.path).is_file()
-    assert cleanup == [run.work / "video_1.wrapped.mkv"]
-    assert sorted(item.name for item in run.work.iterdir()) == ["video_1.wrapped.mkv"]
+    folder, = run.work.iterdir()
+    assert Path(prepared.path) == folder / "video_1.wrapped.mkv" and cleanup == [folder]
+    assert [item.name for item in folder.iterdir()] == ["video_1.wrapped.mkv"]
     assert "Piste vidéo 1 : reconstruction FEL réussie." in run.logs
 
 

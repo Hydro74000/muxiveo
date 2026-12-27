@@ -19,7 +19,7 @@ import os
 import subprocess
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
@@ -1458,6 +1458,17 @@ class TestExternalAuditFixes:
         with pytest.raises(TaskCancelledError):
             self._run_assembly(config, artifact, tmp_path, signals=signals)
         assert not list(tmp_path.rglob("*.partial"))
+
+    def test_cancellation_while_reading_the_video_raises_task_cancelled(self, tmp_path: Path, monkeypatch) -> None:
+        """Annulation dès la lecture de la première image (HDR10 statique du plan) : jamais un échec."""
+        from core.matroska.hevc.access_units import HevcStreamCancelled
+        from core.workflows.encode.runtime import native_mux
+
+        primary, _secondary, artifact = self._dual_sources(tmp_path)
+        config = _encode_config(tmp_path, source=primary, copy_subtitles=False, work_dir=tmp_path)
+        monkeypatch.setattr(native_mux, "build_encode_assembly_plan", Mock(side_effect=HevcStreamCancelled()))
+        with pytest.raises(TaskCancelledError):
+            self._run_assembly(config, artifact, tmp_path, signals=TaskSignals())
 
     def test_reencoded_audio_from_non_mkv_does_not_block_native(self, tmp_path: Path) -> None:
         """Audio réencodé depuis un conteneur non-MKV : matérialisé, aucun blocage."""
