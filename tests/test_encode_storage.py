@@ -50,7 +50,7 @@ def test_phases_of_each_route():
     assert peak(TrackStorage(10, 60, "direct")) == 0
     assert peak(TrackStorage(10, 60, "video")) == 10
     assert peak(TrackStorage(10, 60, "inject")) == 20
-    assert peak(TrackStorage(60, 60, "normalize")) == 120
+    assert peak(TrackStorage(60, 60, "normalize")) == 120  # flux converti et copie de la piste
     assert peak(TrackStorage(10, 60, "nvencc")) == 10
     assert peak(TrackStorage(10, 60, "nvencc", rewritten=True)) == 30
     assert peak(TrackStorage(10, 60, "inject"), prepared_bytes=140, kept_bytes=70) == 140

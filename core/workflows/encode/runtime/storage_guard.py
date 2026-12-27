@@ -58,8 +58,8 @@ def _track_stages(track: TrackStorage) -> tuple[tuple[tuple[str, int], ...], int
         return (), 0
     stages: list[tuple[str, int]] = []
     if track.route == "normalize":
-        # Annex B puis flux converti ; copie de la piste à côté du flux converti.
-        stages += [("conversion en P8.1", 2 * source), ("injection des métadonnées", 2 * source)]
+        # Flux converti ; copie de la piste, puis flux injecté, à côté de lui.
+        stages += [("conversion en P8.1", source), ("injection des métadonnées", 2 * source)]
         return tuple(stages), source
     stages.append(("encodage", video))
     if track.route == "inject":

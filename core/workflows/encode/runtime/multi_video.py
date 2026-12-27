@@ -63,6 +63,7 @@ from core.workflows.encode.runtime_helpers import (
     VideoTrackPrepTask,
 )
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
+from core.workflows.common.metadata import matroska_video_tag_args
 
 
 @dataclass(frozen=True)
@@ -318,7 +319,8 @@ class MultiVideoPipelineRunner:
                 copy_cmd = [cb.ffmpeg_bin, "-nostdin", "-y"]
                 copy_cmd.extend(raw_input_rate_args(video, source))
                 append_ffmpeg_input_args(copy_cmd, source)
-                copy_cmd.extend(["-map", f"0:{stream_index}", "-c:v", "copy", "-an", "-sn", "-dn",
+                copy_cmd.extend(["-map", f"0:{stream_index}", "-c:v", "copy", *matroska_video_tag_args(["HEVC"]),
+                                 "-an", "-sn", "-dn",
                                  *matroska_output_args(cb.ffmpeg_bin, enc_video_mkv), str(enc_video_mkv)])
                 commands = [copy_cmd]
             else:

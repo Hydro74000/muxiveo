@@ -1,4 +1,4 @@
-"""Intégration : réencodage Dolby Vision P7 lu dans la source, sans flux converti sur le disque.
+"""Intégration : réencodage et copie normalisée d'un Dolby Vision P7 lus dans la source, sans copie intermédiaire.
 
 Horodatages de la source gardés (trou, cadence variable, piste vidéo non première), sortie P8.1 sans couche
 d'amélioration, avec les deux assembleurs.
@@ -75,6 +75,10 @@ def sources(tmp_path_factory) -> dict[str, Path]:
     built["audio_premier"] = work / "audio_premier.mkv"
     _run("ffmpeg", "-y", "-v", "error", "-i", built["trou"], "-map", "0:a", "-map", "0:v", "-c", "copy",
          built["audio_premier"])
+    # Étiquette Dolby Vision des MP4, refusée telle quelle en Matroska.
+    built["mp4"] = work / "p7.mp4"
+    _run("ffmpeg", "-y", "-v", "error", "-i", built["regulier"], "-map", "0", "-c", "copy", "-tag:v", "dvh1", "-strict",
+         "unofficial", built["mp4"])
     return built
 
 
@@ -126,3 +130,48 @@ def test_p7_reencode_follows_the_source_clock(sources, tmp_path, name, backend):
     _run("dovi_tool", "extract-rpu", "-i", config.output, "-o", tmp_path / "sortie.bin")
     summary = _run("dovi_tool", "info", "-i", tmp_path / "sortie.bin", "--summary")
     assert f"Frames: {FRAMES}" in summary and "Profile: 8" in summary
+
+
+@pytest.mark.parametrize("backend", ["native", "ffmpeg"])
+@pytest.mark.parametrize("name", ["trou", "audio_premier", "mp4"])
+def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, name, backend):
+    """Copie en P8.1 : même flux que par l'ancien fichier Annex B, horodatages de la source."""
+    source = sources[name]
+    index = {stream["codec_type"]: int(stream["index"]) for stream in _streams(source)}
+    _run("ffmpeg", "-y", "-v", "error", "-i", source, "-map", f"0:{index['video']}", "-c", "copy", "-bsf:v",
+         "hevc_mp4toannexb", "-f", "hevc", tmp_path / "avant.hevc")
+    _run("dovi_tool", "-m", "2", "convert", "--discard", "-i", tmp_path / "avant.hevc", "-o", tmp_path / "attendu.hevc")
+    video = VideoEncodeSettings(codec="copy", copy_dv=True, dovi_profile="2", stream_index=index["video"],
+                                source_path=source)
+    config = EncodeConfig(
+        source=source, output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+        audio_tracks=[AudioTrackSettings(stream_index=index["audio"], codec="copy", source_path=source)],
+        copy_subtitles=False, duration_s=6.0, work_dir=tmp_path / "work", mux_backend=backend)
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool", hdr10plus_bin="hdr10plus_tool",
+                              mediainfo_bin="mediainfo", generate_nfo=False)
+    converted: list[bytes] = []
+    commands: list[list[str]] = []
+    run_cmd = workflow._runner._run_cmd
+
+    def record(cmd, *args, **kwargs):
+        result = run_cmd(cmd, *args, **kwargs)
+        commands.append([str(part) for part in cmd])
+        if "convert" in cmd:
+            converted.append(Path(cmd[-1]).read_bytes())
+        return result
+
+    workflow._runner._run_cmd = record  # type: ignore[method-assign]
+    state = wait_task(workflow.run(config), timeout=120.0)
+    assert state["failed"] is None, state["failed"]
+
+    assert converted == [(tmp_path / "attendu.hevc").read_bytes()]
+    assert not any("source_annexb" in part for cmd in commands for part in cmd)
+    before, after = _times(source, f"{index['video']}"), _times(config.output, "v:0")
+    assert len(before) == len(after) == FRAMES
+    assert max(abs(a - b) for a, b in zip(before, after)) <= 0.0021
+    out = next(s for s in _streams(config.output) if s["codec_type"] == "video")
+    dovi = next(side for side in out["side_data_list"] if side["side_data_type"] == "DOVI configuration record")
+    assert (dovi["dv_profile"], dovi["dv_bl_signal_compatibility_id"], dovi["el_present_flag"]) == (8, 1, 0)
+    # Image de base intacte.
+    assert _run("ffmpeg", "-v", "error", "-i", source, "-map", f"0:{index['video']}", "-f", "md5", "-") == _run(
+        "ffmpeg", "-v", "error", "-i", config.output, "-map", "0:v:0", "-f", "md5", "-")

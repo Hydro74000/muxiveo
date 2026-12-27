@@ -26,6 +26,8 @@ from core.dovi_profile_detector import (
     DoviProfileDetector,
     DoviSubProfile,
 )
+from core.metadata_tools import annexb_command
+from core.pipeline_command import PipelineCommand
 
 
 @dataclass(frozen=True)
@@ -129,22 +131,16 @@ class DoviP7Router:
         self,
         *,
         source: Path,
+        stream_index: int,
         output_dir: Path,
         run_cmd: Callable[[list[str]], object],
+        ffmpeg_bin: str,
         dovi_tool_bin: str,
         decision: P7RoutingDecision,
     ) -> Path:
-        """
-        Lance ``dovi_tool convert`` et renvoie le chemin du HEVC P8.1
-        produit. ``run_cmd`` est l'helper d'exécution du pipeline (qui
-        gère la cancellation, le logging et les signaux Qt).
+        """Piste ``stream_index`` convertie en HEVC P8.1 (``source_p8.hevc`` dans ``output_dir``).
 
-        ``source`` doit être un HEVC annexB (``.hevc``/``.h265``/``.265``).
-        ``dovi_tool convert`` ne lit pas les conteneurs MKV/MP4 :
-        l'appelant est responsable de l'extraction annexB préalable
-        (voir ``metadata_inject._ensure_hevc_annexb``).
-
-        Le HEVC produit est nommé ``source_p8.hevc`` dans ``output_dir``.
+        ``dovi_tool convert`` ne lit que l'Annex B : FFmpeg le lui donne par un tube, sans fichier intermédiaire.
         """
         if not decision.conversion_needed:
             raise ValueError(
@@ -152,25 +148,14 @@ class DoviP7Router:
             )
         if decision.convert_mode is None:
             raise ValueError("convert_mode manquant dans la décision.")
-        if source.suffix.lower() not in {".hevc", ".h265", ".265", ".x265"}:
-            raise ValueError(
-                "execute_conversion() exige un HEVC annexB en entrée "
-                f"(reçu : {source.suffix})."
-            )
 
         out_path = output_dir / "source_p8.hevc"
-        cmd = [
-            dovi_tool_bin,
-            "-m", decision.convert_mode,
-            "convert",
-        ]
-        # Le flag --discard est requis pour P7 FEL/MEL (jette la EL après
-        # conversion). Pour P5, le résultat sert uniquement à extraire le
-        # RPU P8.1 ; le base layer HDR10 est produit séparément par libplacebo.
+        cmd = [dovi_tool_bin, "-m", decision.convert_mode, "convert"]
+        # Couche d'amélioration jetée : elle n'a plus de sens avec un RPU P8.1.
         if decision.sub_profile in {DoviSubProfile.P7_FEL, DoviSubProfile.P7_MEL}:
             cmd.append("--discard")
-        cmd.extend(["-i", str(source), "-o", str(out_path)])
-        run_cmd(cmd)
+        cmd.extend(["-", "-o", str(out_path)])
+        run_cmd(PipelineCommand(cmd, [annexb_command(ffmpeg_bin, source, stream_index)]))
         return out_path
 
 

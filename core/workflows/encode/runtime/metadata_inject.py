@@ -72,6 +72,7 @@ from core.matroska.hevc.payload_rewriter import MatroskaHevcPayloadRewriter, dis
 from core.matroska.hevc.timing_skeleton import write_timing_skeleton
 from core.matroska.writer import MatroskaWriteCancelled
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
+from core.workflows.common.metadata import matroska_video_tag_args
 
 import dataclasses
 
@@ -308,30 +309,19 @@ class MetadataInjectRunner:
                             f"Conversion {p7_router_decision.sub_profile.label} "
                             f"→ P8.1 (dovi_tool convert)",
                         )
-                        # Copie : le flux converti remplace celui de la piste. `dovi_tool convert` n'accepte que
-                        # du HEVC annexB brut, extrait en intermédiaire supprimé dès la conversion terminée.
-                        annexb_for_convert = tmp / "source_annexb.hevc"
-                        signals.progress.emit("Extraction HEVC annexB pour conversion DoVi…")
-                        annexb_cmd = [cb.ffmpeg_bin, "-nostdin", "-y"]
-                        append_ffmpeg_input_args(annexb_cmd, selected_video_source)
-                        annexb_cmd.extend([
-                            "-map", f"0:{int(selected_video_stream)}", "-c", "copy",
-                            "-bsf:v", "hevc_mp4toannexb",
-                            "-f", "hevc", str(annexb_for_convert),
-                        ])
-                        with space.writing(annexb_for_convert, src_size_est, estimated=True):
-                            _run(annexb_cmd)
-                        _check()
+                        # Copie : le flux converti remplace celui de la piste.
                         signals.progress.emit(
                             f"Conversion {p7_router_decision.sub_profile.label} → P8.1…"
                         )
                         try:
-                            with space.writing(tmp / "source_p8.hevc", annexb_for_convert.stat().st_size,
+                            with space.writing(tmp / "source_p8.hevc", src_size_est,
                                                estimated=True):  # couche EL retirée : taille inconnue
                                 converted = p7_router.execute_conversion(
-                                    source=annexb_for_convert,
+                                    source=selected_video_source,
+                                    stream_index=int(selected_video_stream),
                                     output_dir=tmp,
                                     run_cmd=lambda c: _run(c),
+                                    ffmpeg_bin=cb.ffmpeg_bin,
                                     dovi_tool_bin=cb.bins["dovi_tool"],
                                     decision=p7_router_decision,
                                 )
@@ -340,11 +330,6 @@ class MetadataInjectRunner:
                             if str(getattr(video, "static_hdr_metadata_analysis_request", "") or "").strip():
                                 cb.report_static_hdr_failure(str(getattr(video, "track_entry_id", "") or ""), message)
                             raise EncodeError(message) from exc
-                        # Annexb extrait n'est plus utile (consommé par convert).
-                        try:
-                            annexb_for_convert.unlink(missing_ok=True)
-                        except OSError:
-                            pass
                         ext_files.append(converted)
                         # Flux converti : métadonnées, audit et injection le lisent (piste unique, index 0).
                         # `config` reste intact pour le timing, le départ, l'audio et le conteneur.
@@ -473,7 +458,7 @@ class MetadataInjectRunner:
                     timed_cmd = [cb.ffmpeg_bin, "-nostdin", "-y", *raw_input_rate_args(video, selected_video_source)]
                     append_ffmpeg_input_args(timed_cmd, selected_video_source)
                     timed_cmd.extend([
-                        "-map", f"0:{int(selected_video_stream)}", "-c:v", "copy",
+                        "-map", f"0:{int(selected_video_stream)}", "-c:v", "copy", *matroska_video_tag_args(["HEVC"]),
                         "-an", "-sn", "-dn", *matroska_output_args(cb.ffmpeg_bin, enc_video_mkv),
                         str(enc_video_mkv),
                     ])

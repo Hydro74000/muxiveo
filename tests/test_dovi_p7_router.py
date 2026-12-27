@@ -6,6 +6,7 @@ from __future__ import annotations
 import pytest
 
 from core.dovi_profile_detector import DoviSubProfile
+from core.pipeline_command import command_stages
 from core.workflows.encode.runtime.dovi_p7_router import (
     DoviP7Router,
     P7RoutingDecision,
@@ -117,11 +118,13 @@ class TestDoviP7RouterExecuteConversion:
         captured: list[list[str]] = []
 
         def _fake_run(cmd):
-            captured.append(list(cmd))
+            captured.extend(command_stages(cmd))
             return ""
 
         out_path = router.execute_conversion(
-            source=tmp_path / "src.hevc",
+            source=tmp_path / "src.mkv",
+            stream_index=1,
+            ffmpeg_bin="ffmpeg",
             output_dir=tmp_path,
             run_cmd=_fake_run,
             dovi_tool_bin="/usr/bin/dovi_tool",
@@ -129,11 +132,11 @@ class TestDoviP7RouterExecuteConversion:
         )
 
         assert out_path == tmp_path / "source_p8.hevc"
-        assert len(captured) == 1
-        cmd = captured[0]
-        assert cmd[:5] == ["/usr/bin/dovi_tool", "-m", "2", "convert", "--discard"]
-        assert "-i" in cmd and str(tmp_path / "src.hevc") in cmd
-        assert "-o" in cmd and str(out_path) in cmd
+        # Aucun fichier intermédiaire : FFmpeg écrit la piste choisie dans le tube, dovi_tool la lit.
+        extract, cmd = captured
+        assert extract[extract.index("-i") + 1] == str(tmp_path / "src.mkv")
+        assert extract[extract.index("-map") + 1] == "0:1" and extract[-1] == "-"
+        assert cmd == ["/usr/bin/dovi_tool", "-m", "2", "convert", "--discard", "-", "-o", str(out_path)]
 
     def test_p7_mel_also_uses_discard(self, tmp_path):
         router = DoviP7Router()
@@ -146,7 +149,9 @@ class TestDoviP7RouterExecuteConversion:
         captured: list[list[str]] = []
 
         router.execute_conversion(
-            source=tmp_path / "src.hevc",
+            source=tmp_path / "src.mkv",
+            stream_index=1,
+            ffmpeg_bin="ffmpeg",
             output_dir=tmp_path,
             run_cmd=lambda cmd: captured.append(list(cmd)),
             dovi_tool_bin="dovi_tool",
@@ -164,7 +169,9 @@ class TestDoviP7RouterExecuteConversion:
         )
         captured: list[list[str]] = []
         router.execute_conversion(
-            source=tmp_path / "src.hevc",
+            source=tmp_path / "src.mkv",
+            stream_index=1,
+            ffmpeg_bin="ffmpeg",
             output_dir=tmp_path,
             run_cmd=lambda cmd: captured.append(list(cmd)),
             dovi_tool_bin="dovi_tool",
@@ -183,7 +190,9 @@ class TestDoviP7RouterExecuteConversion:
         )
         with pytest.raises(ValueError, match="conversion_needed=False"):
             router.execute_conversion(
-                source=tmp_path / "src.hevc",
+                source=tmp_path / "src.mkv",
+                stream_index=1,
+                ffmpeg_bin="ffmpeg",
                 output_dir=tmp_path,
                 run_cmd=lambda cmd: None,
                 dovi_tool_bin="dovi_tool",
@@ -200,7 +209,9 @@ class TestDoviP7RouterExecuteConversion:
         )
         with pytest.raises(ValueError, match="convert_mode"):
             router.execute_conversion(
-                source=tmp_path / "src.hevc",
+                source=tmp_path / "src.mkv",
+                stream_index=1,
+                ffmpeg_bin="ffmpeg",
                 output_dir=tmp_path,
                 run_cmd=lambda cmd: None,
                 dovi_tool_bin="dovi_tool",
