@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 import shutil
 import subprocess
@@ -25,7 +24,6 @@ from core.workflows.encode.planning.offsets import track_offset_ms
 from core.workflows.encode.interpolation import (
     expand_dynamic_hdr_metadata,
     ffprobe_beside,
-    probe_frame_rate,
     required_dovi_level,
     resolve_frame_ratio,
     stream_start_offset,
@@ -100,14 +98,14 @@ def _friendly_dovi_conversion_error(exc: Exception, work_dir: Path) -> str:
         and "os error 122" not in lowered
         and "os error 28" not in lowered
     ):
-        return f"Conversion Dolby Vision P5→P8.1 impossible : {raw}"
+        return f"Conversion Dolby Vision P7→P8.1 impossible : {raw}"
     try:
         free = shutil.disk_usage(work_dir).free
         free_label = _format_bytes(free)
     except OSError:
         free_label = "inconnu"
     return (
-        "Conversion Dolby Vision P5→P8.1 impossible : quota ou espace temporaire "
+        "Conversion Dolby Vision P7→P8.1 impossible : quota ou espace temporaire "
         f"insuffisant dans {work_dir} (libre : {free_label}). "
         "Libérez de l’espace ou choisissez un dossier de travail disposant d’un quota suffisant."
     )
@@ -123,6 +121,8 @@ class MetadataInjectRunnerCallbacks:
     check_cancelled: Callable[[TaskSignals | None], None]
     video_source_path: Callable[[EncodeConfig], Path]
     video_stream_index: Callable[[EncodeConfig], int]
+    #: Sous-profil Dolby Vision d'une piste (source, index FFmpeg).
+    dovi_sub_profile: Callable[[Path, int], DoviSubProfile]
     build_video_track_encode_commands: Callable[..., list[list[str]]]
     two_pass_log_prefix: Callable[[Path, str], Path]
     cleanup_two_pass_logs_for_prefix: Callable[[Path], None]
@@ -240,15 +240,9 @@ class MetadataInjectRunner:
                 p7_router_decision = None
                 if dv_processing:
                     p7_router = DoviP7Router()
-                    mi_video = _load_mediainfo_video(
-                        cb.bins.get("mediainfo", "mediainfo"),
-                        selected_video_source,
-                    )
-                    p7_router_decision = p7_router.analyze(
-                        source=selected_video_source,
-                        mi_video=mi_video,
-                        fallback_to_dovi_tool=True,
-                    )
+                    # Sous-profil de la piste encodée, jamais celui de la première vidéo du fichier.
+                    p7_router_decision = p7_router.decide(
+                        cb.dovi_sub_profile(selected_video_source, int(selected_video_stream)))
                     cb.log_info(
                         f"Routage DV : {p7_router_decision.reason}"
                     )
@@ -305,17 +299,19 @@ class MetadataInjectRunner:
                             "Conversion colorimétrique P5 IPT→HDR10 BT.2020/PQ "
                             "activée via libplacebo."
                         )
+                    elif p7_router_decision.conversion_needed and not copy_video:
+                        # Réencodage : FFmpeg décode l'image de base dans la source (couche d'amélioration ignorée),
+                        # avec ses horodatages ; seul le RPU passe en P8.1.
+                        cb.log_step(4, f"{p7_router_decision.sub_profile.label} : image lue dans la source, "
+                                       "RPU converti en P8.1")
                     elif p7_router_decision.conversion_needed:
                         cb.log_step(
                             4,
                             f"Conversion {p7_router_decision.sub_profile.label} "
                             f"→ P8.1 (dovi_tool convert)",
                         )
-                        # `dovi_tool convert` n'accepte que du HEVC annexB
-                        # brut. On extrait depuis le MKV/MP4 source en
-                        # intermédiaire jetable, qui sera supprimé dès la
-                        # conversion terminée pour respecter la contrainte
-                        # « max 2 fichiers vidéo en parallèle ».
+                        # Copie : le flux converti remplace celui de la piste. `dovi_tool convert` n'accepte que
+                        # du HEVC annexB brut, extrait en intermédiaire supprimé dès la conversion terminée.
                         annexb_for_convert = tmp / "source_annexb.hevc"
                         signals.progress.emit("Extraction HEVC annexB pour conversion DoVi…")
                         annexb_cmd = [cb.ffmpeg_bin, "-nostdin", "-y"]
@@ -340,14 +336,8 @@ class MetadataInjectRunner:
                             )
                         except Exception as exc:
                             message = _friendly_dovi_conversion_error(exc, tmp)
-                            request_mode = str(
-                                getattr(video, "static_hdr_metadata_analysis_request", "") or ""
-                            ).strip()
-                            if request_mode:
-                                cb.report_static_hdr_failure(
-                                    str(getattr(video, "track_entry_id", "") or ""),
-                                    message,
-                                )
+                            if str(getattr(video, "static_hdr_metadata_analysis_request", "") or "").strip():
+                                cb.report_static_hdr_failure(str(getattr(video, "track_entry_id", "") or ""), message)
                             raise EncodeError(message) from exc
                         # Annexb extrait n'est plus utile (consommé par convert).
                         try:
@@ -355,42 +345,18 @@ class MetadataInjectRunner:
                         except OSError:
                             pass
                         ext_files.append(converted)
-                        continue_rebound = True
-                        # On clone EncodeConfig en redirigeant `source` ET
-                        # `video_tracks[*].source_path` vers le HEVC P8.1.
-                        # `_video_source_path` lit `video.source_path` en
-                        # priorité (config.source n'est utilisé qu'en
-                        # fallback) — sans rebind du source_path, le STEP 5
-                        # ré-extrait le RPU depuis la MKV P7 d'origine et
-                        # injecte un RPU P7 dans un BL P8 → DV cassé en
-                        # lecture (Plex/TV).
-                        # `config` original reste intact pour STEP 8/9
-                        # (timestamps source, audio, subs, chapitres).
-                        if continue_rebound:
-                            # annexB brut sans horodatage : cadence de la source d'origine
-                            source_rate = probe_frame_rate(
-                                (cb.bins.get("ffprobe") or ffprobe_beside(cb.ffmpeg_bin)), selected_video_source, selected_video_stream,
-                            ) or ""
-                            video = dataclasses.replace(video, input_frame_rate=source_rate)
-                            rebound_tracks = [
-                                dataclasses.replace(
-                                    track, source_path=converted, stream_index=0, input_frame_rate=source_rate,
-                                )
-                                for track in config.video_tracks
-                            ]
-                            rebound_video = (
-                                dataclasses.replace(
-                                    config.video, source_path=converted, stream_index=0, input_frame_rate=source_rate,
-                                )
-                                if config.video is not None
-                                else None
-                            )
-                            effective_config = dataclasses.replace(
-                                config,
-                                source=converted,
-                                video=rebound_video,
-                                video_tracks=rebound_tracks,
-                            )
+                        # Flux converti : métadonnées, audit et injection le lisent (piste unique, index 0).
+                        # `config` reste intact pour le timing, le départ, l'audio et le conteneur.
+                        rebound_tracks = [
+                            dataclasses.replace(track, source_path=converted, stream_index=0)
+                            for track in config.video_tracks
+                        ]
+                        effective_config = dataclasses.replace(
+                            config,
+                            source=converted,
+                            video=dataclasses.replace(config.video or video, source_path=converted, stream_index=0),
+                            video_tracks=rebound_tracks,
+                        )
                         _check()
 
                 if dv_processing or outputs_hdr10plus(video):
@@ -447,15 +413,16 @@ class MetadataInjectRunner:
                             "-i", str(meta_input), "-o", str(rpu_bin),
                         ])
                     _check()
-                    # Vidéo injectée toujours sans couche d'amélioration (P7 converti
-                    # en amont) : un RPU P7 restant (record P8 d'un fichier mal
-                    # étiqueté) est converti en P8.1.
+                    # Vidéo injectée toujours sans couche d'amélioration : le RPU d'une source P7 (ou d'un record P8
+                    # mal étiqueté) est converti en P8.1. RPU complété à la préparation : converti tel quel.
                     rpu_p81 = tmp / "rpu.p81.bin"
+                    p7_source = p7_router_decision is not None and p7_router_decision.conversion_needed
                     if convert_p7_rpu_to_p81(
                         dovi_tool_bin=cb.bins["dovi_tool"], rpu_bin=rpu_bin,
-                        output_rpu=rpu_p81, run_cmd=_run,
+                        output_rpu=rpu_p81, run_cmd=_run, assume_p7=p7_source and not copy_video,
                     ):
-                        cb.log_info("Dolby Vision : RPU P7 sur une vidéo sans couche d'amélioration, converti en P8.1.")
+                        cb.log_info("Dolby Vision : RPU P7 converti en P8.1." if p7_source else
+                                    "Dolby Vision : RPU P7 sur une vidéo sans couche d'amélioration, converti en P8.1.")
                         rpu_bin = rpu_p81
                     _check()
                 if dv_processing:
@@ -798,19 +765,8 @@ class MetadataInjectRunner:
                             raise RuntimeError(f"Audit frame count : {exc}") from exc
                     _check()
 
-                # Si on avait converti P7/P5 → P8.1 en amont, le HEVC
-                # converti a fini son rôle (il a servi d'input à l'extract
-                # RPU/HDR10+ et à l'encode, et l'audit frame count est
-                # passé). On le supprime pour respecter la contrainte
-                # « max 2 fichiers vidéo intermédiaires en parallèle ».
-                if (
-                    p7_router_decision is not None
-                    and p7_router_decision.conversion_needed
-                    and effective_config.source != config.source
-                ):
-                    # Copie : le flux converti est le flux en cours, libéré par l'injection.
-                    if effective_config.source != current_hevc:
-                        _free(effective_config.source)
+                if effective_config.source != config.source:
+                    # Copie normalisée : le flux converti est le flux en cours, libéré par l'injection.
                     effective_config = config
 
                 cb.log_step(7, "Injection des métadonnées vidéo HDR")
@@ -841,8 +797,7 @@ class MetadataInjectRunner:
                     out_dv = _alloc("enc_dv.hevc", cur_size)
                     signals.progress.emit("Injection RPU Dolby Vision…")
                     # `-m` est sans effet sur `inject-rpu` (dovi_tool 2.3) : le RPU
-                    # est déjà P8.1 (extraction du flux converti ou conversion P7
-                    # ci-dessus) ; compat id porté par le record Matroska.
+                    # est déjà P8.1 (flux converti ou RPU converti ci-dessus) ; compat id porté par le record Matroska.
                     inject_mode = video.dovi_profile
                     if (
                         p7_router_decision is not None
@@ -961,8 +916,7 @@ class MetadataInjectRunner:
                 _check()
 
                 # Départ voulu de la vidéo : départ du flux dans la source d'origine
-                # (perdu par une conversion P7/P5 en annexB brut, ou par la remise à
-                # zéro des entrées FFmpeg) + décalage configuré.
+                # (perdu par la remise à zéro des entrées FFmpeg) + décalage configuré.
                 encode_plan = plan or cb.build_encode_plan(config)
                 video_source = cb.video_source_path(config)
                 video_stream = cb.video_stream_index(config)
@@ -1180,31 +1134,6 @@ class MetadataInjectRunner:
 # ----------------------------------------------------------------------------
 # Helpers de bas niveau
 # ----------------------------------------------------------------------------
-
-
-def _load_mediainfo_video(mediainfo_bin: str, path: Path) -> dict | None:
-    """Charge le track Video du JSON mediainfo, ou None si indisponible."""
-    try:
-        # MediaInfo configuré, arguments séparés, sans shell.
-        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-        result = subprocess.run(
-            [mediainfo_bin, "--Output=JSON", str(path)],
-            capture_output=True, check=False,
-            **subprocess_text_kwargs(),
-        )
-    except (FileNotFoundError, OSError):
-        return None
-    if result.returncode != 0:
-        return None
-    try:
-        data = json.loads(result.stdout or "{}")
-    except json.JSONDecodeError:
-        return None
-    media = data.get("media") or {}
-    for track in media.get("track") or []:
-        if isinstance(track, dict) and track.get("@type") == "Video":
-            return track
-    return None
 
 
 def _build_dovi_record_from_rpu(

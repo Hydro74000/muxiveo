@@ -157,29 +157,16 @@ def _decision(sub_profile: DoviSubProfile) -> P7RoutingDecision:
 
 def test_friendly_conversion_error_keeps_the_tool_message_or_names_the_free_space(tmp_path):
     assert metadata_inject._friendly_dovi_conversion_error(RuntimeError("RPU invalide"), tmp_path) == (
-        "Conversion Dolby Vision P5→P8.1 impossible : RPU invalide")
+        "Conversion Dolby Vision P7→P8.1 impossible : RPU invalide")
     with patch.object(metadata_inject.shutil, "disk_usage", side_effect=OSError("indisponible")):
         message = metadata_inject._friendly_dovi_conversion_error(
             RuntimeError("Disk quota exceeded (os error 122)"), tmp_path)
     assert "quota ou espace temporaire insuffisant" in message and "libre : inconnu" in message
 
 
-@pytest.mark.parametrize("result", [
-    OSError("mediainfo absent"),
-    subprocess.CompletedProcess([], 1, stdout="", stderr="erreur"),
-    subprocess.CompletedProcess([], 0, stdout="{pas du json", stderr=""),
-    subprocess.CompletedProcess([], 0, stdout='{"media": {"track": [{"@type": "Audio"}]}}', stderr=""),
-])
-def test_unreadable_mediainfo_gives_no_video_track(tmp_path, result):
-    side_effect = result if isinstance(result, Exception) else None
-    with patch.object(metadata_inject.subprocess, "run", side_effect=side_effect, return_value=result):
-        assert metadata_inject._load_mediainfo_video("mediainfo", tmp_path / "f.mkv") is None
-
-
 def test_p5_copy_is_refused_before_any_tool(tmp_path):
     run = _Inject(tmp_path)
-    with patch.object(metadata_inject, "_load_mediainfo_video", return_value=None), \
-            patch.object(metadata_inject.DoviP7Router, "analyze", return_value=_decision(DoviSubProfile.P5)):
+    with patch.object(metadata_inject.DoviP7Router, "decide", return_value=_decision(DoviSubProfile.P5)):
         outcome = run.run(_inject_config(tmp_path, codec="copy", copy_dv=True, dovi_profile="2"))
     assert [message for message, _ in outcome.failed] == [P5_COPY_NORMALIZE_ERROR]
     assert run.commands == [] and not outcome.finished
@@ -188,9 +175,9 @@ def test_p5_copy_is_refused_before_any_tool(tmp_path):
 
 def test_p7_conversion_failure_names_the_quota_and_reports_the_pending_hdr10_analysis(tmp_path):
     run = _Inject(tmp_path)
-    config = _inject_config(tmp_path, copy_dv=True, track_entry_id="v1", static_hdr_metadata_analysis_request="fast")
-    with patch.object(metadata_inject, "_load_mediainfo_video", return_value=None), \
-            patch.object(metadata_inject.DoviP7Router, "analyze", return_value=_decision(DoviSubProfile.P7_FEL)), \
+    config = _inject_config(tmp_path, codec="copy", copy_dv=True, dovi_profile="2", track_entry_id="v1",
+                            static_hdr_metadata_analysis_request="fast")
+    with patch.object(metadata_inject.DoviP7Router, "decide", return_value=_decision(DoviSubProfile.P7_FEL)), \
             patch.object(metadata_inject.DoviP7Router, "execute_conversion",
                          side_effect=RuntimeError("No space left on device (os error 28)")):
         outcome = run.run(config)
@@ -319,8 +306,7 @@ def test_frame_count_refusal_overridden_by_the_user_continues_with_a_warning(tmp
 
 def test_native_assembly_refuses_a_missing_dolby_vision_record(tmp_path):
     run = _Inject(tmp_path)
-    with patch.object(metadata_inject, "_load_mediainfo_video", return_value=None), \
-            patch.object(metadata_inject.DoviP7Router, "analyze",
+    with patch.object(metadata_inject.DoviP7Router, "decide",
                          return_value=P7RoutingDecision(False, DoviSubProfile.P8_1, None, "P8.1")), \
             patch.object(metadata_inject, "convert_p7_rpu_to_p81", return_value=False), \
             patch.object(metadata_inject, "_build_dovi_record_from_rpu", return_value=None):
@@ -335,8 +321,7 @@ def _dovi_post_action(tmp_path: Path) -> tuple[_Inject, Any]:
     """Action de signalisation DoVi passée à la finalisation FFmpeg (fichier candidat)."""
     run = _Inject(tmp_path)
     finalize = Mock(return_value="sortie.mkv")
-    with patch.object(metadata_inject, "_load_mediainfo_video", return_value=None), \
-            patch.object(metadata_inject.DoviP7Router, "analyze",
+    with patch.object(metadata_inject.DoviP7Router, "decide",
                          return_value=P7RoutingDecision(False, DoviSubProfile.P8_1, None, "P8.1")), \
             patch.object(metadata_inject, "convert_p7_rpu_to_p81", return_value=False), \
             patch.object(metadata_inject, "_build_dovi_record_from_rpu", return_value=None), \

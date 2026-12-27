@@ -266,7 +266,7 @@ def test_copy_generation_injects_only_hdr10plus_and_keeps_dolby_vision(tmp_path)
     json_path = _generated(tmp_path)
     config = _inject_config(tmp_path, codec="copy", copy_dv=True, generate_hdr10plus=True,
                             generated_hdr10plus_json=json_path)
-    with patch.object(metadata_inject.DoviP7Router, "analyze") as analyze, \
+    with patch.object(metadata_inject.DoviP7Router, "decide") as analyze, \
             patch.object(metadata_inject, "has_hdr10plus_sei", return_value=True):
         outcome = run.run(config)
     _assert_only_final_validation_failed(outcome)

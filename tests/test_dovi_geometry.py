@@ -711,6 +711,20 @@ def test_convert_p7_rpu_to_p81_uses_editor_mode_2(tmp_path: Path, summary: str, 
         assert calls == []
 
 
+@pytest.mark.parametrize(("summary", "converted"), [("Profile: 7", True), ("illisible", True), ("Profile: 8", False)])
+def test_known_p7_source_never_keeps_an_unreadable_rpu_as_is(tmp_path: Path, summary, converted):
+    from core.workflows.encode.runtime.dovi_geometry import convert_p7_rpu_to_p81
+
+    rpu = tmp_path / "rpu.bin"
+    rpu.write_bytes(b"rpu")
+    run = MagicMock(return_value="")
+    with patch("core.workflows.encode.runtime.dovi_geometry.subprocess.run",
+               return_value=MagicMock(stdout=summary, stderr="")):
+        assert convert_p7_rpu_to_p81(dovi_tool_bin="dovi_tool", rpu_bin=rpu, output_rpu=tmp_path / "p81.bin",
+                                     run_cmd=run, assume_p7=True) is converted
+    assert run.called is converted
+
+
 @pytest.mark.parametrize("presets", [[], [{"id": 0, "left": 0, "top": 0, "right": 0, "bottom": 0}]])
 def test_resize_without_l5_offsets_copies_the_rpu(tmp_path: Path, presets):
     """Redimensionnement seul, L5 absent ou nul : RPU copié tel quel, ni comptage ni éditeur

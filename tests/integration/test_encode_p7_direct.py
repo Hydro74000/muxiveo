@@ -1,0 +1,128 @@
+"""Intégration : réencodage Dolby Vision P7 lu dans la source, sans flux converti sur le disque.
+
+Horodatages de la source gardés (trou, cadence variable, piste vidéo non première), sortie P8.1 sans couche
+d'amélioration, avec les deux assembleurs.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from core.matroska.editors.dovi import DolbyVisionConfigRecord
+from core.matroska.hevc.payload_rewriter import rewrite_file_video_payloads
+from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, QualityMode, VideoEncodeSettings
+from tests.integration._synth import wait_task
+
+FRAMES = 48
+_TOOLS = ("ffmpeg", "ffprobe", "mediainfo", "dovi_tool")
+
+pytestmark = pytest.mark.skipif(
+    not all(shutil.which(tool) for tool in _TOOLS), reason="FFmpeg, MediaInfo et dovi_tool requis")
+
+_TIMES = {
+    "regulier": "PTS",
+    "trou": "PTS+gte(N\\,24)/TB",
+    "variable": "PTS+pow(N/40\\,2)/TB",
+}
+
+
+@pytest.fixture(autouse=True)
+def _qt_app(qt_app):
+    return qt_app
+
+
+def _run(*cmd: object) -> str:
+    return subprocess.run([str(part) for part in cmd], check=True, capture_output=True, text=True).stdout
+
+
+def _x265(source: list[str], filters: str, output: Path) -> None:
+    _run("ffmpeg", "-y", "-v", "error", *source, "-vf", filters, "-fps_mode", "passthrough", "-enc_time_base", "1:1000",
+         "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+         "log-level=0:keyint=12:min-keyint=12:scenecut=0:bframes=2:open-gop=0:colorprim=bt2020:transfer=smpte2084:"
+         "colormatrix=bt2020nc", output)
+
+
+@pytest.fixture(scope="module")
+def sources(tmp_path_factory) -> dict[str, Path]:
+    """MKV P7 (image de base, couche d'amélioration, RPU MEL) à trois chronologies, et une variante audio d'abord."""
+    work = tmp_path_factory.mktemp("p7")
+    (work / "p8.json").write_text(json.dumps({"cm_version": "V40", "profile": "8.1", "length": FRAMES}))
+    (work / "mel.json").write_text(json.dumps({"mode": 1}))
+    _run("dovi_tool", "generate", "-j", work / "p8.json", "-o", work / "p8.bin")
+    _run("dovi_tool", "editor", "-i", work / "p8.bin", "-j", work / "mel.json", "-o", work / "mel.bin")
+    picture = ["-f", "lavfi", "-i", "testsrc2=s=320x192:r=24000/1001", "-frames:v", str(FRAMES)]
+    _x265([*picture, "-an"], "scale=160:96", work / "el.hevc")
+    _run("dovi_tool", "inject-rpu", "-i", work / "el.hevc", "-r", work / "mel.bin", "-o", work / "el_rpu.hevc")
+    built: dict[str, Path] = {}
+    for name, expression in _TIMES.items():
+        base, layers, output = work / f"{name}_bl.mkv", work / f"{name}.hevc", work / f"{name}.mkv"
+        _x265([*picture], f"setpts={expression}", work / f"{name}_v.mkv")
+        _run("ffmpeg", "-y", "-v", "error", "-i", work / f"{name}_v.mkv", "-f", "lavfi", "-i", "sine=r=48000", "-t", "6",
+             "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "flac", base)
+        _run("ffmpeg", "-y", "-v", "error", "-i", base, "-map", "0:v", "-c", "copy", "-bsf:v", "hevc_mp4toannexb",
+             "-f", "hevc", work / "bl.hevc")
+        _run("dovi_tool", "mux", "--bl", work / "bl.hevc", "--el", work / "el_rpu.hevc", "-o", layers)
+        rewrite_file_video_payloads(
+            source=base, track_index=0, injected_hevc=layers, output=output,
+            dovi_record=DolbyVisionConfigRecord(profile=7, level=6, rpu_present=True, el_present=True,
+                                                bl_present=True, bl_signal_compat_id=6))
+        built[name] = output
+    built["audio_premier"] = work / "audio_premier.mkv"
+    _run("ffmpeg", "-y", "-v", "error", "-i", built["trou"], "-map", "0:a", "-map", "0:v", "-c", "copy",
+         built["audio_premier"])
+    return built
+
+
+def _times(path: Path, stream: str) -> list[float]:
+    out = _run("ffprobe", "-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+               path)
+    return sorted(float(line.strip(",")) for line in out.splitlines() if line.strip(","))
+
+
+def _streams(path: Path) -> list[dict]:
+    return json.loads(_run("ffprobe", "-v", "error", "-show_streams", "-of", "json", path))["streams"]
+
+
+@pytest.mark.parametrize("backend", ["native", "ffmpeg"])
+@pytest.mark.parametrize("name", ["regulier", "trou", "variable", "audio_premier"])
+def test_p7_reencode_follows_the_source_clock(sources, tmp_path, name, backend):
+    source = sources[name]
+    index = {stream["codec_type"]: int(stream["index"]) for stream in _streams(source)}
+    video = VideoEncodeSettings(codec="libx265", quality_mode=QualityMode.CRF, crf=30, preset="ultrafast",
+                                copy_dv=True, stream_index=index["video"], source_path=source)
+    config = EncodeConfig(
+        source=source, output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+        audio_tracks=[AudioTrackSettings(stream_index=index["audio"], codec="copy", source_path=source)],
+        copy_subtitles=False, duration_s=6.0, work_dir=tmp_path / "work", mux_backend=backend)
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool", hdr10plus_bin="hdr10plus_tool",
+                              mediainfo_bin="mediainfo", generate_nfo=False)
+    commands: list[list[str]] = []
+    run_cmd = workflow._runner._run_cmd
+
+    def record(cmd, *args, **kwargs):
+        commands.append([str(part) for part in cmd])
+        return run_cmd(cmd, *args, **kwargs)
+
+    workflow._runner._run_cmd = record  # type: ignore[method-assign]
+    state = wait_task(workflow.run(config), timeout=120.0)
+    assert state["failed"] is None, state["failed"]
+
+    assert not any(name in part for cmd in commands for part in cmd for name in ("source_annexb", "source_p8"))
+    before, after = _times(source, f"{index['video']}"), _times(config.output, "v:0")
+    assert len(before) == len(after) == FRAMES
+    allowed = 0.045 if name == "variable" else 0.0021  # cadence variable : grille d'une image de l'encodeur
+    assert max(abs(a - b) for a, b in zip(before, after)) <= allowed
+    assert _times(config.output, "a:0")[0] == pytest.approx(_times(source, "a:0")[0], abs=0.002)
+    record_out = next(side for side in next(s for s in _streams(config.output) if s["codec_type"] == "video")
+                      ["side_data_list"] if side["side_data_type"] == "DOVI configuration record")
+    assert (record_out["dv_profile"], record_out["dv_bl_signal_compatibility_id"], record_out["el_present_flag"]) == (
+        8, 1, 0)
+    # RPU de sortie : une entrée P8 par image.
+    _run("dovi_tool", "extract-rpu", "-i", config.output, "-o", tmp_path / "sortie.bin")
+    summary = _run("dovi_tool", "info", "-i", tmp_path / "sortie.bin", "--summary")
+    assert f"Frames: {FRAMES}" in summary and "Profile: 8" in summary

@@ -6005,6 +6005,7 @@ class EncodeWorkflow(QObject):
                 check_cancelled=self._check_cancelled,
                 video_source_path=self._video_source_path,
                 video_stream_index=self._video_stream_index,
+                dovi_sub_profile=lambda source, stream: self._dovi_sub_profile(source, stream, allow_tool_fallback=True),
                 build_video_track_encode_commands=self._build_video_only_mkv_commands,
                 two_pass_log_prefix=self._two_pass_log_prefix,
                 cleanup_two_pass_logs_for_prefix=self._cleanup_two_pass_logs_for_prefix,

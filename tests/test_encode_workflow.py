@@ -1094,6 +1094,20 @@ class TestMetadataInjectDoviProfileRouting:
             _collect_signals(sigs)
         return cmds_run
 
+    @staticmethod
+    def _assert_p7_read_from_source(cmds_run: list[list[str]], src: Path) -> None:
+        """Réencodage P7 : image et RPU lus dans la source, RPU seul converti en P8.1, aucun flux converti."""
+        assert not any("convert" in cmd for cmd in cmds_run)
+        assert not any(name in str(arg) for cmd in cmds_run for arg in cmd
+                       for name in ("source_annexb.hevc", "source_p8.hevc"))
+        extract, = (cmd for cmd in cmds_run if cmd[:2] == ["dovi_tool", "extract-rpu"])
+        assert extract[extract.index("-i") + 1] == str(src)
+        editor, = (cmd for cmd in cmds_run if cmd[:2] == ["dovi_tool", "editor"])
+        encode = next(cmd for cmd in cmds_run if str(cmd[-1]).endswith("enc_video.mkv"))
+        assert encode[encode.index("-i") + 1] == str(src) and "-r" not in encode[:encode.index("-i")]
+        inject, = (cmd for cmd in cmds_run if "inject-rpu" in cmd)
+        assert inject[inject.index("-r") + 1] == editor[editor.index("-o") + 1]
+
     def test_p7_source_auto_converts_even_when_user_profile_is_0(self, tmp_path):
         src = tmp_path / "source.mkv"
         src.write_bytes(b"\x00" * 200_000)
@@ -1107,11 +1121,6 @@ class TestMetadataInjectDoviProfileRouting:
         )
         wf = _make_workflow()
         cmds_run: list[list[str]] = []
-        mi_p7_fel = {
-            "HDR_Format": "Dolby Vision, Version 1.0, dvhe.07.06, BL+EL+RPU",
-            "HDR_Format_Profile": "dvhe.07 / 06",
-            "HDR_Format_Settings": "BL+EL+RPU",
-        }
 
         def _fake_run(cmd, signals=None, cwd=None, progress_cb=None):
             cmds_run.append(list(cmd))
@@ -1125,29 +1134,45 @@ class TestMetadataInjectDoviProfileRouting:
             return ""
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run):
-            with patch(
-                "core.workflows.encode.runtime.metadata_inject._load_mediainfo_video",
-                return_value=mi_p7_fel,
-            ):
+            with patch.object(wf, "_dovi_sub_profile", return_value=DoviSubProfile.P7_FEL):
                 sigs = wf._run_with_metadata_inject(config)
                 _collect_signals(sigs)
 
-        convert_cmds = [
-            cmd for cmd in cmds_run
-            if len(cmd) >= 4 and cmd[:4] == ["dovi_tool", "-m", "2", "convert"]
-        ]
-        assert len(convert_cmds) == 1
-        assert "--discard" in convert_cmds[0]
+        self._assert_p7_read_from_source(cmds_run, src)
 
-        extract_cmds = [cmd for cmd in cmds_run if cmd[:2] == ["dovi_tool", "extract-rpu"]]
-        assert len(extract_cmds) == 1
-        assert extract_cmds[0][extract_cmds[0].index("-i") + 1].endswith("source_p8.hevc")
+    def test_completed_rpu_is_converted_and_the_selected_track_decides(self, tmp_path):
+        """RPU complété à la préparation : converti tel quel ; sous-profil demandé pour la piste choisie."""
+        src = tmp_path / "source.mkv"
+        src.write_bytes(b"\x00" * 200_000)
+        prepared = tmp_path / "complet.bin"
+        prepared.write_bytes(b"complet")
+        video = _make_video_settings(codec="libx265", copy_dv=True, stream_index=2, source_rpu_path=prepared)
+        config = _make_config(source=src, output=tmp_path / "output.mkv", video=video, video_tracks=[video],
+                              work_dir=tmp_path / "work")
+        wf = _make_workflow()
+        commands: list[list[str]] = []
+        converted: list[bytes] = []
 
-        inject_cmds = [cmd for cmd in cmds_run if "inject-rpu" in cmd]
-        assert len(inject_cmds) == 1
-        assert inject_cmds[0][:3] == ["dovi_tool", "-m", "2"]
+        def _fake_run(cmd, signals=None, cwd=None, progress_cb=None):
+            commands.append([str(part) for part in cmd])
+            if "editor" in cmd:
+                converted.append(Path(cmd[cmd.index("-i") + 1]).read_bytes())
+            path = Path(str(cmd[-1]))
+            if path.suffix in {".hevc", ".mkv", ".bin"}:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"\x00" * 100_000)
+            return ""
 
-    def test_normalize_p8_1_converts_p7_source_before_extract_and_encode(self, tmp_path):
+        with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run), \
+                patch.object(wf, "_dovi_sub_profile", return_value=DoviSubProfile.P7_MEL) as profile:
+            _collect_signals(wf._run_with_metadata_inject(config))
+        assert all(call.args == (src, 2) for call in profile.call_args_list) and profile.called
+        assert converted == [b"complet"]
+        assert not any("extract-rpu" in cmd for cmd in commands)
+        encode = next(cmd for cmd in commands if cmd[-1].endswith("enc_video.mkv"))
+        assert "0:2" in encode and str(src) in encode
+
+    def test_normalize_p8_1_reads_the_p7_source_and_converts_its_rpu(self, tmp_path):
         src = tmp_path / "source.mkv"
         src.write_bytes(b"\x00" * 200_000)
         config = _make_config(
@@ -1160,11 +1185,6 @@ class TestMetadataInjectDoviProfileRouting:
         )
         wf = _make_workflow()
         cmds_run: list[list[str]] = []
-        mi_p7_fel = {
-            "HDR_Format": "Dolby Vision, Version 1.0, dvhe.07.06, BL+EL+RPU",
-            "HDR_Format_Profile": "dvhe.07 / 06",
-            "HDR_Format_Settings": "BL+EL+RPU",
-        }
 
         def _fake_run(cmd, signals=None, cwd=None, progress_cb=None):
             cmds_run.append(list(cmd))
@@ -1178,27 +1198,11 @@ class TestMetadataInjectDoviProfileRouting:
             return ""
 
         with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run):
-            with patch(
-                "core.workflows.encode.runtime.metadata_inject._load_mediainfo_video",
-                return_value=mi_p7_fel,
-            ):
+            with patch.object(wf, "_dovi_sub_profile", return_value=DoviSubProfile.P7_FEL):
                 sigs = wf._run_with_metadata_inject(config)
                 _collect_signals(sigs)
 
-        convert_cmds = [
-            cmd for cmd in cmds_run
-            if len(cmd) >= 4 and cmd[:4] == ["dovi_tool", "-m", "2", "convert"]
-        ]
-        assert len(convert_cmds) == 1
-        assert "--discard" in convert_cmds[0]
-
-        extract_cmds = [cmd for cmd in cmds_run if cmd[:2] == ["dovi_tool", "extract-rpu"]]
-        assert len(extract_cmds) == 1
-        assert extract_cmds[0][extract_cmds[0].index("-i") + 1].endswith("source_p8.hevc")
-
-        inject_cmds = [cmd for cmd in cmds_run if "inject-rpu" in cmd]
-        assert len(inject_cmds) == 1
-        assert inject_cmds[0][:3] == ["dovi_tool", "-m", "2"]
+        self._assert_p7_read_from_source(cmds_run, src)
 
     def test_dynamic_hdr_copy_reinjects_static_hdr_even_on_libx265(self, tmp_path):
         src = tmp_path / "source.mkv"
@@ -2432,7 +2436,7 @@ class TestMetadataInjectCopyCodec:
             reason="Source P5 détectée.",
         )
         with patch(
-            "core.workflows.encode.runtime.metadata_inject.DoviP7Router.analyze",
+            "core.workflows.encode.runtime.metadata_inject.DoviP7Router.decide",
             return_value=decision,
         ):
             with patch.object(wf._runner, "_run_cmd", side_effect=_fake_run):
@@ -2519,7 +2523,7 @@ class TestMetadataInjectCopyCodec:
                                      reason="Source P5 détectée.")
         module = "core.workflows.encode.runtime.metadata_inject"
         finalize = "core.workflows.common.matroska_finalize"
-        with patch(f"{module}.DoviP7Router.analyze", return_value=decision), \
+        with patch(f"{module}.DoviP7Router.decide", return_value=decision), \
                 patch.object(wf._runner, "_run_cmd", side_effect=_fake_run), \
                 patch.object(wf._static_hdr_estimator, "estimate_converted_static_hdr",
                              return_value=estimate) as estimate_mock, \
@@ -2572,7 +2576,7 @@ class TestMetadataInjectCopyCodec:
             conversion_needed=True, sub_profile=DoviSubProfile.P7_FEL, convert_mode="2", reason="Source P7 FEL.",
         )
         module = "core.workflows.encode.runtime.metadata_inject"
-        with patch(f"{module}.DoviP7Router.analyze", return_value=decision), \
+        with patch(f"{module}.DoviP7Router.decide", return_value=decision), \
                 patch(f"{module}.write_timing_skeleton", return_value=MagicMock(blocks_written=10)), \
                 patch(f"{module}.FrameCountGuard"), \
                 patch.object(wf._runner, "_run_cmd", side_effect=_fake_run):

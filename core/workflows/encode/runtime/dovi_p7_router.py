@@ -3,10 +3,10 @@ core/workflows/encode/runtime/dovi_p7_router.py
 
 Routeur P7 / P5 pour le pipeline d'encode DoVi.
 
-Quand la source est en Dolby Vision Profile 7 (FEL/MEL), ``dovi_tool
-convert`` peut normaliser le flux en P8.1 avant le reste du pipeline :
+Source en Dolby Vision Profile 7 (FEL/MEL) :
 
-  - P7 FEL/MEL : ``dovi_tool -m 2 convert --discard``
+  - copie normalisée : flux converti par ``dovi_tool -m 2 convert --discard`` ;
+  - réencodage : image lue dans la source, seul le RPU est converti en P8.1.
 
 Pour P5, le mode 3 ne convertit que le RPU. Le base layer IPT doit être
 réencodé vers BT.2020/PQ par un traitement Dolby Vision conscient avant
@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Callable
 
 from core.dovi_profile_detector import (
-    DoviDetectionResult,
     DoviProfileDetector,
     DoviSubProfile,
 )
@@ -34,9 +33,8 @@ class P7RoutingDecision:
     """
     Résultat de l'analyse de routage pour une source donnée.
 
-    ``conversion_needed`` indique si on doit lancer ``dovi_tool convert``
-    avant le reste du pipeline. Si False, le pipeline utilise la source
-    telle quelle.
+    ``conversion_needed`` : la sortie doit passer en P8.1. Seule une copie convertit le flux
+    (``execute_conversion``) ; un réencodage lit la source et ne convertit que le RPU.
     """
     conversion_needed: bool
     sub_profile: DoviSubProfile
@@ -51,9 +49,9 @@ class DoviP7Router:
 
     Utilisation typique dans STEP 4-bis de ``metadata_inject.py`` :
 
-        router = DoviP7Router(detector=DoviProfileDetector(...))
-        decision = router.analyze(source=config.source, mi_video=...)
-        if decision.conversion_needed:
+        router = DoviP7Router()
+        decision = router.decide(sous_profil_de_la_piste)
+        if decision.conversion_needed and copie:
             converted = router.execute_conversion(
                 source=config.source,
                 output_dir=tmp,
@@ -87,11 +85,11 @@ class DoviP7Router:
         result = self._detector.detect_from_mediainfo(mi_video)
         if result.sub_profile == DoviSubProfile.UNKNOWN and fallback_to_dovi_tool:
             result = self._detector.detect_from_dovi_tool(source)
-        return self._decision_from_result(result)
+        return self.decide(result.sub_profile)
 
     @staticmethod
-    def _decision_from_result(result: DoviDetectionResult) -> P7RoutingDecision:
-        sp = result.sub_profile
+    def decide(sp: DoviSubProfile) -> P7RoutingDecision:
+        """Décision pour un sous-profil déjà connu (celui de la piste traitée)."""
         if sp == DoviSubProfile.UNKNOWN:
             return P7RoutingDecision(
                 conversion_needed=False,
@@ -112,10 +110,7 @@ class DoviP7Router:
                 "couleurs IPT converties en HDR10 au réencodage."
             )
         else:
-            reason = (
-                f"Source {sp.label} détectée → conversion vers P8.1 via "
-                f"`dovi_tool -m {sp.convert_mode} convert`."
-            )
+            reason = f"Source {sp.label} détectée → sortie en P8.1 (`dovi_tool -m {sp.convert_mode}`)."
         return P7RoutingDecision(
             conversion_needed=True,
             sub_profile=sp,

@@ -279,15 +279,18 @@ def rpu_dovi_profile(dovi_tool_bin: str, rpu_path: Path) -> int | None:
 
 def convert_p7_rpu_to_p81(
     *, dovi_tool_bin: str, rpu_bin: Path, output_rpu: Path,
-    run_cmd: Callable[[list[str]], object],
+    run_cmd: Callable[[list[str]], object], assume_p7: bool = False,
 ) -> bool:
     """RPU P7 (FEL/MEL) converti en P8.1 (mode 2) ; False si le RPU n'est pas P7.
+
+    ``assume_p7`` : source connue P7, RPU converti aussi quand son profil est illisible (jamais injecté tel quel).
 
     Pour une vidéo sans couche d'amélioration. ``-m`` est ignoré par ``inject-rpu`` :
     un RPU déjà extrait passe par l'éditeur (``{"mode": 2}``), résultat identique
     octet pour octet à ``-m 2 extract-rpu``.
     """
-    if rpu_dovi_profile(dovi_tool_bin, rpu_bin) != 7:
+    profile = rpu_dovi_profile(dovi_tool_bin, rpu_bin)
+    if profile != 7 and not (assume_p7 and profile is None):
         return False
     edit_json = output_rpu.with_suffix(".mode2.json")
     edit_json.write_text(json.dumps({"mode": 2}), encoding="utf-8")
