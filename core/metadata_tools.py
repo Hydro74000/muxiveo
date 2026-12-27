@@ -25,9 +25,9 @@ def direct_tool_input(path: Path, stream_index: int) -> bool:
 
 
 def annexb_command(
-    ffmpeg_bin: str, source: Path, stream_index: int, output: str = "-", *, progress: bool = False,
+    ffmpeg_bin: str, source: Path, stream_index: int | str, output: str = "-", *, progress: bool = False,
 ) -> list[str]:
-    """Flux HEVC choisi, copié en Annex B vers ``output`` (défaut : sortie standard).
+    """Flux HEVC choisi (index FFprobe, ou « v:0 » : première vidéo), copié en Annex B vers ``output`` (défaut : sortie standard).
 
     ``progress`` : avancement écrit sur stderr ; derrière un tube, l'outil ne connaît pas la taille et n'en donne aucun.
     """

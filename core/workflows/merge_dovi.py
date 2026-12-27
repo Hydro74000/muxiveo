@@ -744,6 +744,7 @@ class _WorkflowPaths:
             self.film1_miniature.with_suffix(".mkv"),
             self.film1_hdr10_hevc,
             self.film2_hevc,
+            self.film2_hevc.with_suffix(".partial.hevc"),
             self.film2_rpu,
             self.film2_hdr10plus,
             self.film1_with_dovi,
@@ -1086,7 +1087,7 @@ class MergeDoviWorkflow(QObject):
             self._check_cancel()
 
             # 3-bis — Espace disque (fichiers simultanés par phase et par volume)
-            self._step_check_storage(film1, paths, validation)
+            self._step_check_storage(film1, paths, validation, frame_counts.fc1 or 0)
             self._check_cancel()
 
             # 3-ter — Mode Automatique : passe complète de Film 1 en arrière-plan pendant l'extraction.
@@ -1700,6 +1701,7 @@ class MergeDoviWorkflow(QObject):
         film1: Path,
         paths: _WorkflowPaths,
         validation: ValidationContext,
+        film1_frames: int = 0,
     ) -> None:
         """Besoin d'espace par volume, calculé sur les fichiers présents simultanément."""
         step = WorkflowStep.STORAGE_CHECK
@@ -1713,6 +1715,7 @@ class MergeDoviWorkflow(QObject):
             film1_raw=_is_raw_hevc(film1),
             film1_matroska=film1.suffix.lower() == ".mkv",
             sdr_to_hdr10=validation.film1_needs_sdr_to_hdr10,
+            film1_frames=film1_frames,
         ))
         work_dir = paths.work_dir
         output_dir = paths.output_mkv.parent
@@ -1837,14 +1840,15 @@ class MergeDoviWorkflow(QObject):
     def _reduce_film2(self, film2: Path, dest: Path, emit: Callable[[str], None]) -> str:
         """Miniature Annex B de Film 2, reçue de FFmpeg par un tube : elle porte toutes ses métadonnées."""
         emit(f"Lecture des métadonnées de {film2.name}…")
+        partial = dest.with_suffix(".partial.hevc")  # deux extracteurs : jamais une miniature incomplète sous son nom
         with tempfile.TemporaryFile() as errors, subprocess.Popen(
-            annexb_command(self._bins["ffmpeg"], film2, 0), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            annexb_command(self._bins["ffmpeg"], film2, "v:0"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=errors, **subprocess_windows_no_window_kwargs(include_stdin=False),
         ) as proc:
             self._track_proc(proc)
             try:
                 assert proc.stdout is not None
-                images = write_annexb_miniature(cast(BinaryIO, proc.stdout), dest, cancel_cb=lambda: self._cancelled)
+                images = write_annexb_miniature(cast(BinaryIO, proc.stdout), partial, cancel_cb=lambda: self._cancelled)
                 proc.wait()
             except BaseException:
                 kill_process_tree(proc, timeout=0.2)
@@ -1857,6 +1861,7 @@ class MergeDoviWorkflow(QObject):
         if proc.returncode or not images:
             raise RuntimeError(f"Lecture de {film2.name} échouée (code {format_returncode(proc.returncode)}) : "
                                + detail[-500:])
+        os.replace(partial, dest)
         return f"Métadonnées de Film 2 lues → {dest.name}"
 
     @staticmethod

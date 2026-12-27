@@ -132,10 +132,13 @@ def test_track_without_length_prefixes_is_extracted_in_full(tmp_path):
 
 def _reduced(monkeypatch, tmp_path: Path, pictures: list[Picture], *, code: int = 0) -> None:
     """FFmpeg simulé par ``cat`` : la vidéo de Film 2 passe par un tube."""
-    stream = tmp_path / "stream.bin"
-    stream.write_bytes(_annexb(pictures))
-    monkeypatch.setattr(merge_module, "annexb_command",
-                        lambda *_a: ["sh", "-c", 'cat "$1"; exit "$2"', "sh", str(stream), str(code)])
+    raw = tmp_path / "stream.bin"
+    raw.write_bytes(_annexb(pictures))
+    def command(_ffmpeg, _source, stream, *_a):
+        assert stream == "v:0"  # première vidéo, même rangée après l'audio
+        return ["sh", "-c", 'cat "$1"; exit "$2"', "sh", str(raw), str(code)]
+
+    monkeypatch.setattr(merge_module, "annexb_command", command)
 
 
 @pytest.mark.parametrize("flags", [DOVI, BOTH])
@@ -165,6 +168,7 @@ def test_unreadable_film2_is_refused(tmp_path, monkeypatch, pictures, code):
     _reduced(monkeypatch, tmp_path, pictures, code=code)
     with pytest.raises(WorkflowError, match="Lecture de film2.mp4 échouée"):
         wf._step_extract_hevc(film2, film2, paths, DOVI, None)
+    assert not paths.film2_hevc.exists()  # le second extracteur ne lit jamais une miniature incomplète
 
 
 @pytest.mark.parametrize("converted", [True, False])

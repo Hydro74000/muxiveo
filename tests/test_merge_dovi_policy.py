@@ -286,6 +286,9 @@ def test_storage_phases_follow_simultaneous_files() -> None:
     assert _peaks(film1_raw=True, film1_matroska=False, film1_bytes=55 * GIB)[0] == (0, 0)
     # SDR : extrait + flux converti, puis flux converti + sortie.
     assert _peaks(sdr_to_hdr10=True) == [(55, 0), (110, 0), (55, 60)]
+    # Métadonnées d'un long métrage, au-delà de la marge fixe.
+    phases = merge_storage_phases(_inputs(film1_frames=172_800))
+    assert storage_requirement(phases, same_volume=False).work_bytes > 550 << 20
 
 
 def test_storage_requirement_depends_on_volumes() -> None:

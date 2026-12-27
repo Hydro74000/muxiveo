@@ -24,6 +24,8 @@ from dataclasses import dataclass
 _MARGIN_FIXED_BYTES = 256 * 1024 * 1024
 #: Marge proportionnelle : croissance d'un flux par injection de métadonnées.
 _MARGIN_RATIO = 50  # 2 %
+#: Miniatures, RPU et JSON HDR10+ (extrait puis relu au contrôle final) : au plus 1,6 Kio par image mesurés.
+_METADATA_BYTES_PER_FRAME = 2048
 
 
 def storage_margin(size: int) -> int:
@@ -51,6 +53,7 @@ class MergeStorageInputs:
     film1_raw: bool           # Film 1 = HEVC brut (utilisé tel quel, pas d'extraction)
     film1_matroska: bool      # Film 1 MKV (sinon copie MKV dans le dossier de travail)
     sdr_to_hdr10: bool        # Film 1 SDR réencodé en HDR10
+    film1_frames: int = 0     # images de Film 1 (place des métadonnées)
 
 
 @dataclass(frozen=True)
@@ -76,20 +79,22 @@ class StorageRequirement:
 def merge_storage_phases(inputs: MergeStorageInputs) -> tuple[StoragePhase, ...]:
     """Phases du workflow et fichiers qu'elles font coexister.
 
-    Les métadonnées passent par des miniatures (quelques Mo, dans la marge) : seuls comptent la copie MKV d'un
-    Film 1 d'un autre conteneur, les flux de la conversion SDR → HDR10 et la sortie.
+    Les outils travaillent sur des miniatures, comptées par image avec les métadonnées ; s'y ajoutent la copie MKV
+    d'un Film 1 d'un autre conteneur, les flux de la conversion SDR → HDR10 et la sortie.
     """
     v1 = max(0, inputs.film1_video_bytes)
+    metadata = max(0, inputs.film1_frames) * _METADATA_BYTES_PER_FRAME
     canonical = 0 if inputs.film1_matroska else max(0, inputs.film1_bytes)
     output = v1 + max(0, inputs.film1_bytes - inputs.film1_video_bytes)
     if not inputs.sdr_to_hdr10:
         prepared = 0 if inputs.film1_raw else canonical
-        return (StoragePhase("Préparation de Film 1", prepared), StoragePhase("Assemblage final", canonical, output))
+        return (StoragePhase("Préparation de Film 1", prepared + metadata),
+                StoragePhase("Assemblage final", canonical + metadata, output))
     extracted = 0 if inputs.film1_raw else v1     # film1.hevc, supprimé après la conversion
     return (
         StoragePhase("Extraction HEVC", extracted),
         StoragePhase("Conversion SDR → HDR10", extracted + v1),
-        StoragePhase("Assemblage final", v1 + canonical, output),
+        StoragePhase("Assemblage final", v1 + canonical + metadata, output),
     )
 
 
