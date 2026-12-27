@@ -46,6 +46,18 @@
 * **Aucun passage en 8 bits au milieu d'une chaîne 10 bits.** Le tone mapping est écrit en 10 bits dès que la sortie ou le moteur vidéo le permet. NLMeans sur processeur, limité à 8 bits, n'est plus jamais choisi d'office sur une source de plus de 8 bits : sans GPU Vulkan utilisable, il faut le demander (« NLMeans processeur (8 bits) », CLI `nlmeans-cpu`).
 * **Avertissements sur les saisies avancées.** Une réduction à 8 bits, une plage, une matrice ou un transfert contraires à l'image sont signalés, jamais refusés.
 
+### Moins de copies, moins d'espace disque
+
+* **Métadonnées insérées à l'assemblage final.** Dolby Vision, HDR10+ et HDR10 statique ne font plus réécrire la vidéo entière à chaque outil : ils sont préparés sur une copie réduite de quelques Mo, puis insérés en écrivant le fichier de sortie, chaque image étant contrôlée. Cela vaut pour l'encodage, la fusion Dolby Vision / HDR10+ et la correction de fichiers du HDR Studio.
+* **Lecture directe de la source.** Les métadonnées d'un MP4, d'un TS ou d'une piste secondaire sont lues sans copier la vidéo sur le disque ; un Dolby Vision P7 est réencodé, ou copié en P8.1, sans fichier intermédiaire de la source.
+* **Espace disque annoncé avant l'encodage.** La place nécessaire est calculée pour chaque disque : une écriture impossible est arrêtée avant de commencer, une simple estimation donne un avertissement, et un disque plein est désigné clairement.
+* **Taille cible des encodeurs matériels en une seule passe.** L'encodage était fait deux fois.
+* **Moins de mémoire vive avec le moteur vidéo**, environ 0,4 Go de moins en 4K.
+
+### HDR10+ Advanced identifié
+
+* **Un marquage par piste.** Les fichiers qui portent du HDR10+ Advanced à côté du HDR10+ sont reconnus et affichés « HDR10+ Adv » dans les panneaux, les profils et les noms de sortie. Il reste tel quel en copie ; seul le HDR10+ est repris lors d'un réencodage.
+
 ## Correctifs
 
 * **Muxage FFmpeg : piste audio copiée et avancée commencée à l'instant demandé.** Les paquets antérieurs à la coupe étaient empilés au début de la piste au lieu d'être retirés.
@@ -58,6 +70,12 @@
 * **MaxCLL / MaxFALL mesurés sur l'image traitée**, aussi pour une source Dolby Vision profil 5 ou après l'abandon d'une intégration FEL.
 * **HDR10+ de la source étendu à la cadence de sortie** quand l'intégration FEL et l'interpolation sont actives ensemble.
 * **Réglages du moteur vidéo gardés** pendant un passage par le codec Copy.
+* **HDR propre à chaque piste vidéo.** Dans un fichier à plusieurs vidéos, le type HDR, le profil Dolby Vision et les valeurs HDR10 d'une piste ne sont plus empruntés à une autre.
+* **HEVC brut et TS Dolby Vision reconnus.** Le Dolby Vision est lu dans les images quand le conteneur ne l'annonce pas, et la copie vers MKV est toujours signalée Dolby Vision. Un HEVC brut s'encode avec sa cadence exacte.
+* **MP4 Dolby Vision étiqueté `dvh1` plus refusé** en copie, en copie normalisée P8.1 ni dans la fusion Dolby Vision / HDR10+, qui accepte aussi les films TS.
+* **Cadence jugée sur les vrais horodatages.** Un fichier coupé n'est plus pris à tort pour une cadence variable, et une cadence variable non annoncée est vue avant l'interpolation.
+* **MEL plus annoncé FEL**, et couche d'amélioration d'un HEVC brut analysable.
+* **Un traitement refusé en ligne de commande le reste.** `--sharpness off` et `--denoise off` ne sont plus réactivés par les réglages d'une piste du document.
 * **Muxage natif d'un TS : pistes placées comme par FFmpeg**, y compris quand une seule est décalée.
 
 ---
@@ -104,6 +122,18 @@
 * **No 8-bit step inside a 10-bit chain.** Tone mapping is written in 10 bits whenever the output or the video engine allows it. CPU NLMeans, limited to 8 bits, is never picked automatically for a source above 8 bits: without a usable Vulkan GPU, it must be requested ("CPU NLMeans (8-bit)", CLI `nlmeans-cpu`).
 * **Warnings on advanced inputs.** An 8-bit reduction, or a range, matrix or transfer that contradicts the picture, is reported, never refused.
 
+### Fewer copies, less disk space
+
+* **Metadata inserted during final assembly.** Dolby Vision, HDR10+ and static HDR10 no longer make every tool rewrite the whole video: they are prepared on a reduced copy of a few MB, then inserted while the output file is written, with every frame checked. This applies to encoding, to the Dolby Vision / HDR10+ merge and to files corrected in HDR Studio.
+* **Direct reading of the source.** Metadata from an MP4, a TS or a secondary track is read without copying the video to disk; Dolby Vision P7 is re-encoded, or copied as P8.1, without an intermediate file of the source.
+* **Disk space announced before encoding.** The space needed is computed for each disk: a write that cannot fit is stopped before it starts, a mere estimate gives a warning, and a full disk is clearly reported.
+* **Target size on hardware encoders in a single pass.** The video used to be encoded twice.
+* **Less memory used with the video engine**, about 0.4 GB less in 4K.
+
+### HDR10+ Advanced identified
+
+* **Flagged per track.** Files carrying HDR10+ Advanced next to HDR10+ are recognized and shown as "HDR10+ Adv" in the panels, the profiles and the output names. It is left untouched when copying; only HDR10+ is carried over when re-encoding.
+
 ## Fixes
 
 * **FFmpeg muxing: a copied audio track moved earlier now starts at the requested instant.** Packets before the cut were piled up at the start of the track instead of being dropped.
@@ -116,4 +146,10 @@
 * **MaxCLL / MaxFALL measured on the processed picture**, also for a Dolby Vision profile 5 source or after a FEL integration is abandoned.
 * **Source HDR10+ extended to the output frame rate** when FEL integration and interpolation are both enabled.
 * **Video engine settings kept** while switching through the Copy codec.
+* **HDR specific to each video track.** In a file with several videos, the HDR type, Dolby Vision profile and HDR10 values of a track are no longer borrowed from another one.
+* **Raw HEVC and TS Dolby Vision recognized.** Dolby Vision is read from the frames when the container does not announce it, and a copy to MKV is always flagged as Dolby Vision. A raw HEVC file is encoded at its exact frame rate.
+* **Dolby Vision MP4 tagged `dvh1` no longer refused** when copied, when copied as normalized P8.1, nor in the Dolby Vision / HDR10+ merge, which also accepts TS movies.
+* **Frame rate judged on the real timestamps.** A trimmed file is no longer mistaken for variable frame rate, and an unannounced variable frame rate is detected before interpolation.
+* **MEL no longer reported as FEL**, and the enhancement layer of a raw HEVC file can be analysed.
+* **A processing step turned off on the command line stays off.** `--sharpness off` and `--denoise off` are no longer re-enabled by the settings of a track in the document.
 * **Native muxing of a TS: tracks placed as FFmpeg does**, including when only one of them is offset.
