@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import argparse
 import json
 import time
@@ -97,6 +98,13 @@ def test_template_encode_block_mirrors_source_hdr():
     block = encode_template_from_info(info)
     assert block["video"]["default"] == {"codec": "copy", "dolby_vision": {"mode": "copy"},
                                          "hdr10plus": {"mode": "copy"}, "static_hdr": {"mode": "source"}}
+    EncodeBlock.from_dict(block)
+    # Seconde piste SDR : les demandes HDR restent à la première.
+    info.video_tracks.append(dataclasses.replace(video, index=1, color_transfer="bt709", hdr_type=HDRType.NONE))
+    block = encode_template_from_info(info)
+    assert block["video"] == {"default": {"codec": "copy"}, "tracks": [
+        {"select": {"stream": 0}, "dolby_vision": {"mode": "copy"}, "hdr10plus": {"mode": "copy"},
+         "static_hdr": {"mode": "source"}}]}
     EncodeBlock.from_dict(block)
 
 

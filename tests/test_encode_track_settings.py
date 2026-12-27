@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -188,3 +191,29 @@ def test_static_hdr10_comes_from_the_track_itself():
     assert third == ("", "")
     only_second = {"media": {"track": tracks[:1]}}
     assert ts.extract_hdr_meta_fields(streams[0], mediainfo_json=only_second, streams=streams) == ("", "")
+
+
+def test_first_frame_static_values_keep_the_scale_of_each_codec(monkeypatch):
+    """AV1 : fractions sur 65536 / 256, HEVC : sur 50000 / 10000 ; même écran, mêmes valeurs."""
+    from core.workflows.encode.planning import track_settings
+
+    def frame(chroma: int, high: int, low: int) -> str:
+        points = {"red": (0.708, 0.292), "green": (0.17, 0.797), "blue": (0.131, 0.046), "white_point": (0.3127, 0.329)}
+        side = {f"{name}_{axis}": f"{round(value * chroma)}/{chroma}"
+                for name, point in points.items() for axis, value in zip("xy", point, strict=True)}
+        side |= {"side_data_type": "Mastering display metadata", "max_luminance": f"{4000 * high}/{high}",
+                 "min_luminance": f"{round(0.005 * low)}/{low}"}
+        light = {"side_data_type": "Content light level metadata", "max_content": 3000, "max_average": 400}
+        return json.dumps({"frames": [{"side_data_list": [side, light]}]})
+
+    def read(payload: str) -> tuple[str, str]:
+        monkeypatch.setattr(track_settings.subprocess, "run",
+                            lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout=payload, stderr=""))
+        return track_settings.hdr_meta_from_ffprobe_frames("ffprobe", Path("film.avi"), 1)
+
+    numbers = [[int(part) for part in re.findall(r"\d+", read(payload)[0])]
+               for payload in (frame(50000, 10000, 10000), frame(65536, 256, 16384))]
+    assert numbers[0] == [8500, 39850, 6550, 2300, 35400, 14600, 15635, 16450, 40000000, 50]
+    assert all(abs(a - b) <= 1 for a, b in zip(*numbers, strict=True))
+    assert read(json.dumps({"frames": [{"side_data_list": [
+        {"side_data_type": "Content light level metadata", "max_content": 0, "max_average": 0}]}]})) == ("", "")

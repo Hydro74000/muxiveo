@@ -57,6 +57,7 @@ SUPPORTED_FILE_TYPES: list[tuple[str, str]] = [
 #: Flux élémentaires vidéo : ni chapitres, ni balises ; HEVC et H.264 (Annex B) sans horodatage non plus.
 RAW_HEVC_SUFFIXES = frozenset({".hevc", ".h265", ".265", ".x265"})
 RAW_ANNEXB_SUFFIXES = RAW_HEVC_SUFFIXES | {".264", ".avc", ".h264", ".x264"}
+MPEGTS_SUFFIXES = frozenset({".ts", ".m2ts", ".mts"})
 RAW_VIDEO_SUFFIXES = RAW_ANNEXB_SUFFIXES | {".av1", ".obu", ".ivf", ".vc1", ".m1v", ".m2v", ".mpv"}
 
 

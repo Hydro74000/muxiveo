@@ -425,7 +425,7 @@ def test_lot3_n1_nvencc_hdr_output_without_static_metadata_stays_10bit_tagged():
 
 
 def test_lot3_v17_dynamic_hdr_detection_is_per_stream():
-    from core.workflows.encode.runtime.hdr_metadata import HdrMetadataProbeService, select_mediainfo_video_track
+    from core.workflows.encode.runtime.hdr_metadata import HdrMetadataProbeService
 
     payload = {"streams": [
         {"index": 0, "codec_type": "video", "side_data_list": [{"side_data_type": "DOVI configuration record"}]},
@@ -441,8 +441,14 @@ def test_lot3_v17_dynamic_hdr_detection_is_per_stream():
     assert service.detect_source_dynamic_hdr_presence(Path("/x.mkv"), stream_index=0, **common) == (True, False)
     assert service.detect_source_dynamic_hdr_presence(Path("/x.mkv"), stream_index=1, **common) == (False, False)
     tracks = [{"StreamOrder": "0", "HDR_Format": "Dolby Vision"}, {"StreamOrder": "1", "HDR_Format": ""}]
-    assert select_mediainfo_video_track(tracks, 1) is tracks[1]
-    assert select_mediainfo_video_track(tracks, 5) is None
+    service.load_mediainfo_video_tracks = lambda _source: tracks  # type: ignore[method-assign]
+    service.ffprobe_streams_payload = lambda _source: payload  # type: ignore[method-assign]
+    assert service.load_mediainfo_video_track(Path("/x.mkv"), 1) is tracks[1]
+    assert service.load_mediainfo_video_track(Path("/x.mkv"), 5) is None
+    # TS : rang MediaInfo d'une autre forme (« 0-1 »), piste retrouvée par son PID.
+    payload["streams"] = [{"index": 0, "codec_type": "video", "id": "0x100"}, {"index": 1, "codec_type": "video", "id": "0x101"}]
+    tracks[:] = [{"StreamOrder": "0-0", "ID": "256"}, {"StreamOrder": "0-1", "ID": "257"}]
+    assert service.load_mediainfo_video_track(Path("/x.ts"), 1) is tracks[1]
 
 
 def test_lot3_hdr_policy_defaults_and_warnings():

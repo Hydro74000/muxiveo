@@ -54,6 +54,16 @@ def raw(tmp_path_factory) -> dict[str, Path]:
          work / "el_rpu.hevc")
     built["p7"] = work / "p7.hevc"
     _run("dovi_tool", "mux", "--bl", work / "pq.hevc", "--el", work / "el_rpu.hevc", "-o", built["p7"])
+    # TS sans descripteur Dolby Vision, en seconde piste (sans images B, FFmpeg n'écrit pas l'autre) : MediaInfo n'y
+    # voit que le HDR10.
+    _run("dovi_tool", "mux", "--bl", x265("pq_sans_b", _HDR + "smpte2084:bframes=0"), "--el", work / "el_rpu.hevc",
+         "-o", work / "p7_sans_b.hevc")
+    for name in ("sans_b", "p7_sans_b"):
+        _run("ffmpeg", "-y", "-v", "error", "-r", "24000/1001", "-i", work / f"{name}.hevc", "-c", "copy",
+             work / f"{name}.ts")
+    built["ts"] = work / "deux.ts"
+    _run("ffmpeg", "-y", "-v", "error", "-i", work / "sans_b.ts", "-i", work / "p7_sans_b.ts", "-map", "0:v",
+         "-map", "1:v", "-c", "copy", built["ts"])
     return built
 
 
@@ -83,6 +93,18 @@ def test_dolby_vision_of_a_raw_stream_is_inspected(raw, name, hdr, profile, comp
     video = FileInspector().inspect(raw[name]).video_tracks[0]
     assert (video.hdr_type, video.dovi_profile, video.dovi_compat_id) == (hdr, profile, compat)
     assert video.dovi_el_type == ("MEL" if name == "p7" else None)
+
+
+def test_dolby_vision_of_a_transport_stream_without_descriptor(raw, tmp_path):
+    tracks = FileInspector().inspect(raw["ts"]).video_tracks
+    assert [(t.hdr_type, t.dovi_profile) for t in tracks] == [(HDRType.NONE, None), (HDRType.DOLBY_VISION, 7)]
+    video = VideoEncodeSettings(codec="libx265", quality_mode=QualityMode.CRF, crf=30, preset="ultrafast", copy_dv=True,
+                                source_path=raw["ts"], stream_index=tracks[1].index)
+    config = EncodeConfig(source=raw["ts"], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend="auto")
+    state = wait_task(_workflow().run(config), timeout=120.0)
+    assert state["failed"] is None, state["failed"]
+    assert '"dv_profile": 8' in _run("ffprobe", "-v", "error", "-show_streams", "-of", "json", config.output)
 
 
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])

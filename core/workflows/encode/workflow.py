@@ -274,7 +274,8 @@ from core.workflows.encode.hdr_policy import hdr_warnings as _hdr_warnings
 from core.workflows.encode.hdr10plus_output import generates_hdr10plus as _generates_hdr10plus
 from core.workflows.encode.hdr10plus_output import outputs_dynamic_hdr as _outputs_dynamic_hdr
 from core.bluray_dovi import BluRayDolbyVision
-from core.file_types import RAW_ANNEXB_SUFFIXES, RAW_HEVC_SUFFIXES
+from core.file_types import MPEGTS_SUFFIXES, RAW_ANNEXB_SUFFIXES, RAW_HEVC_SUFFIXES
+from core.inspector import SDR_TRANSFERS
 from core.dovi_profile_detector import DoviProfileDetector as _DoviProfileDetector
 from core.dovi_profile_detector import DoviSubProfile as _DoviSubProfile
 from core.workflows.encode.dovi_policy import (
@@ -3428,8 +3429,14 @@ class EncodeWorkflow(QObject):
         self, source: Path, stream_index: int, *, allow_tool_fallback: bool = False,
     ) -> _DoviSubProfile:
         """Sous-profil DV d'un flux : mediainfo par flux (mis en cache), repli dovi_tool borné sur demande."""
-        raw = Path(source).suffix.lower() in RAW_HEVC_SUFFIXES  # flux brut : seuls ses RPU signalent le Dolby Vision
-        allow_tool_fallback = allow_tool_fallback or raw
+        # Flux brut, TS sans descripteur : seuls les RPU signalent le Dolby Vision.
+        silent = Path(source).suffix.lower() in RAW_HEVC_SUFFIXES
+        transfer = ""
+        if silent or Path(source).suffix.lower() in MPEGTS_SUFFIXES:
+            stream = self._stream_info(Path(source), int(stream_index))
+            transfer = str(stream.get("color_transfer") or "")
+            silent = silent or (stream.get("codec_name") == "hevc" and transfer not in SDR_TRANSFERS)
+        allow_tool_fallback = allow_tool_fallback or silent
         cache: dict[tuple, _DoviSubProfile] = self.__dict__.setdefault("_dovi_sub_profile_cache", {})
         try:
             stat = Path(source).stat()
@@ -3457,16 +3464,15 @@ class EncodeWorkflow(QObject):
             ).sub_profile
         if sub_profile is _DoviSubProfile.UNKNOWN and allow_tool_fallback and key not in tried:
             tried.add(key)
-            presence = None if raw else self._detect_source_dynamic_hdr_presence(Path(source), int(stream_index))
+            presence = None if silent else self._detect_source_dynamic_hdr_presence(Path(source), int(stream_index))
             if presence is None or presence[0]:
                 # Extraction ciblée du flux choisi (première piste lue directement).
                 first = int(stream_index) == self._first_video_stream_index(Path(source))
                 found = detector.detect_from_dovi_tool(
                     Path(source), stream_index=None if first else int(stream_index),
                 )
-                if raw:
-                    transfer = self._stream_info(Path(source), int(stream_index)).get("color_transfer")
-                    found = detector.with_base_transfer(found, str(transfer or ""))
+                if silent:
+                    found = detector.with_base_transfer(found, transfer)
                 sub_profile = found.sub_profile
         cache[key] = sub_profile
         return sub_profile

@@ -16,6 +16,7 @@ import re
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,7 @@ from core.workflows.encode.planning.track_settings import (
     default_video_state,
     effective_hdr10plus_generation,
     extract_hdr_meta_fields,
+    hdr_meta_from_ffprobe_frames,
     is_pure_copy,
     normalize_video_state,
     preset_problem,
@@ -426,8 +428,11 @@ def resolve_encode(
             raise _fail(f"source non inspectée : {source.path}")
         source_video = video_track_for(info, track.mkv_tid)
         raw = (source_video.raw or {}) if source_video is not None else {}
+        # Valeurs absentes des en-têtes : première image, comme le panneau Encodage.
         master_display, max_cll = extract_hdr_meta_fields(
-            raw, mediainfo_json=info.mediainfo_json or {}, streams=[video.raw for video in info.video_tracks])
+            raw, mediainfo_json=info.mediainfo_json or {}, streams=[video.raw for video in info.video_tracks],
+            from_frames=partial(hdr_meta_from_ffprobe_frames, str(getattr(config, "tool_ffprobe", None) or "ffprobe"),
+                                info.path, track.mkv_tid) if raw.get("color_transfer") == "smpte2084" else None)
         ctx = SourceVideoContext.from_file_info(info, track.mkv_tid, master_display=master_display, max_cll=max_cll)
         if track.bluray_base_only:
             ctx = ctx.bluray_base_layer()

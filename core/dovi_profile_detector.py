@@ -386,11 +386,13 @@ class DoviProfileDetector:
         except subprocess.TimeoutExpired:
             return None
 
-    def detect_raw_hevc(
-        self, source: Path, transfer: str, *, cancel_event: threading.Event | None = None,
+    def detect_from_rpu(
+        self, source: Path, transfer: str, *, stream_index: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> DoviDetectionResult:
-        """Dolby Vision d'un HEVC brut, lu dans ses premiers RPU : ni record, ni MediaInfo ne le signalent."""
-        return self.with_base_transfer(self.detect_from_dovi_tool(source, cancel_event=cancel_event), transfer)
+        """Dolby Vision lu dans les premiers RPU, pour un flux que ni record ni MediaInfo ne signalent."""
+        return self.with_base_transfer(
+            self.detect_from_dovi_tool(source, stream_index=stream_index, cancel_event=cancel_event), transfer)
 
     @staticmethod
     def with_base_transfer(result: DoviDetectionResult, transfer: str) -> DoviDetectionResult:

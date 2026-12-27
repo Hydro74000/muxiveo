@@ -345,8 +345,10 @@ class VideoOnlyCommandBuilder:
             offset_ms=offset_ms, thread_count=thread_count,
         )
         # Taille cible d'un encodeur matériel : une passe VBR plafonnée au débit calculé.
-        bitrate = self._cb.size_to_bitrate_kbps_for_video(config, video) if video.quality_mode == QualityMode.SIZE else None
-        self.append_video_codec_and_hdr_args(cmd, video, bitrate_kbps=bitrate)
+        self.append_video_codec_and_hdr_args(
+            cmd, video, bitrate_kbps=self._cb.size_to_bitrate_kbps_for_video(config, video)
+            if video.quality_mode == QualityMode.SIZE else None,
+        )
         cmd.extend(["-fps_mode", "passthrough", "-an", "-sn", "-dn", *matroska_output_args(cmd[0], output_mkv), str(output_mkv)])
         return [cmd]
 

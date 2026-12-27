@@ -15,27 +15,13 @@ from typing import Callable, cast
 
 from core.bluray import ffprobe_input_args
 from core.inspector import frame_dynamic_hdr_flags
+from core.mediainfo_tracks import match_video_track
 from core.subprocess_utils import run_detection, subprocess_text_kwargs
 
 
 def stream_selector(stream_index: int | None) -> str:
     """Valeur ``-select_streams`` ffprobe : index absolu du flux, sinon premier flux vidéo."""
     return str(int(stream_index)) if stream_index is not None else "v:0"
-
-
-def select_mediainfo_video_track(tracks: list[dict], stream_index: int | None) -> dict | None:
-    """Track mediainfo dont ``StreamOrder`` vaut l'index ffprobe du flux.
-
-    Sans correspondance, seule une source à flux vidéo unique est acceptée.
-    """
-    if not tracks:
-        return None
-    if stream_index is None:
-        return tracks[0]
-    for track in tracks:
-        if str(track.get("StreamOrder") or "").strip() == str(int(stream_index)):
-            return track
-    return tracks[0] if len(tracks) == 1 else None
 
 
 class _LRUCache(OrderedDict):
@@ -138,7 +124,16 @@ class HdrMetadataProbeService:
 
     def load_mediainfo_video_track(self, path: Path, stream_index: int | None = None) -> dict | None:
         """Track Video mediainfo du flux ``stream_index`` (premier flux vidéo si None)."""
-        return select_mediainfo_video_track(self.load_mediainfo_video_tracks(path), stream_index)
+        tracks = self.load_mediainfo_video_tracks(path)
+        if stream_index is None or not tracks:
+            return tracks[0] if tracks else None
+        streams = [
+            stream for stream in self.ffprobe_stream_dicts(self.ffprobe_streams_payload(path) or {})
+            if stream.get("codec_type") == "video"
+            and not cast(dict, stream.get("disposition") or {}).get("attached_pic")
+        ]
+        stream = next((one for one in streams if one.get("index") == int(stream_index)), {"index": int(stream_index)})
+        return match_video_track(tracks, stream, streams)
 
     def load_mediainfo_video_tracks(self, path: Path) -> list[dict]:
         mediainfo_bin = self._tool_bin("mediainfo")
@@ -963,67 +958,10 @@ class HdrMetadataProbeService:
         return (result.stdout or "").strip().lower()
 
     def extract_static_hdr_via_ffprobe(self, source: Path, stream_index: int | None = None) -> tuple[str, str]:
-        cmd = [
-            self._ffprobe_bin(),
-            "-v", "error",
-            "-select_streams", stream_selector(stream_index),
-            "-show_frames",
-            "-read_intervals", "%+#1",
-            "-print_format", "json",
-        ]
-        cmd.extend(ffprobe_input_args(source))
-        try:
-            # Outil configuré, arguments séparés, sans shell.
-            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-            result = subprocess.run(
-                cmd,
-                capture_output=True, check=False, timeout=20,
-                **subprocess_text_kwargs(),
-            )
-        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-            return "", ""
-        if result.returncode != 0:
-            return "", ""
-        try:
-            data = json.loads(result.stdout or "{}")
-        except json.JSONDecodeError:
-            return "", ""
-        frames = data.get("frames") or []
-        if not frames:
-            return "", ""
-        side_data_list = frames[0].get("side_data_list") or []
+        """(master_display, max_cll) lus dans la première image du flux."""
+        from core.workflows.encode.planning.track_settings import hdr_meta_from_ffprobe_frames
 
-        def _num(rat: str) -> int:
-            try:
-                return int(str(rat).split("/", 1)[0])
-            except (ValueError, AttributeError):
-                return 0
-
-        master_display = ""
-        max_cll = ""
-        for sd in side_data_list:
-            stype = sd.get("side_data_type") or ""
-            if stype == "Mastering display metadata":
-                gx, gy = _num(sd.get("green_x")), _num(sd.get("green_y"))
-                bx, by = _num(sd.get("blue_x")), _num(sd.get("blue_y"))
-                rx, ry = _num(sd.get("red_x")), _num(sd.get("red_y"))
-                wx, wy = _num(sd.get("white_point_x")), _num(sd.get("white_point_y"))
-                lmin = _num(sd.get("min_luminance"))
-                lmax = _num(sd.get("max_luminance"))
-                if lmax > 0 and (rx > 0 or gx > 0 or bx > 0):
-                    master_display = (
-                        f"G({gx},{gy})B({bx},{by})R({rx},{ry})"
-                        f"WP({wx},{wy})L({lmax},{lmin})"
-                    )
-            elif stype == "Content light level metadata":
-                try:
-                    mc = int(sd.get("max_content") or 0)
-                    ma = int(sd.get("max_average") or 0)
-                except (TypeError, ValueError):
-                    mc = ma = 0
-                if mc > 0:
-                    max_cll = f"{mc},{ma}"
-        return master_display, max_cll
+        return hdr_meta_from_ffprobe_frames(self._ffprobe_bin(), source, stream_index)
 
     def extract_static_hdr_metadata(self, source: Path, stream_index: int | None = None) -> tuple[str, str]:
         mi_video = self.load_mediainfo_video_track(source, stream_index)

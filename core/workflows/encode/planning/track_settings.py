@@ -295,33 +295,11 @@ def hdr_meta_from_ffprobe_frames(ffprobe_bin: str, source_path: Path, stream_ind
     if not frames:
         return "", ""
 
-    def num(rat: object) -> int:
-        try:
-            return int(str(rat).split("/", 1)[0])
-        except (ValueError, AttributeError):
-            return 0
-
-    master_display = ""
-    max_cll = ""
-    for sd in frames[0].get("side_data_list") or []:
-        stype = sd.get("side_data_type") or ""
-        if stype == "Mastering display metadata":
-            gx, gy = num(sd.get("green_x")), num(sd.get("green_y"))
-            bx, by = num(sd.get("blue_x")), num(sd.get("blue_y"))
-            rx, ry = num(sd.get("red_x")), num(sd.get("red_y"))
-            wx, wy = num(sd.get("white_point_x")), num(sd.get("white_point_y"))
-            lmin, lmax = num(sd.get("min_luminance")), num(sd.get("max_luminance"))
-            if lmax > 0 and (rx > 0 or gx > 0 or bx > 0):
-                master_display = f"G({gx},{gy})B({bx},{by})R({rx},{ry})WP({wx},{wy})L({lmax},{lmin})"
-        elif stype == "Content light level metadata":
-            try:
-                mc = int(sd.get("max_content") or 0)
-                ma = int(sd.get("max_average") or 0)
-            except (TypeError, ValueError):
-                mc = ma = 0
-            if mc > 0:
-                max_cll = f"{mc},{ma}"
-    return master_display, max_cll
+    # Échelle propre à chaque codec (HEVC : 1/50000 et 1/10000, AV1 : 1/65536 et 1/256).
+    master_display, max_cll = hdr_meta_from_ffprobe_raw(frames[0])
+    if "L(0," in master_display or master_display.startswith("G(0,0)B(0,0)R(0,0)"):
+        master_display = ""
+    return master_display, "" if max_cll.startswith("0,") else max_cll
 
 
 def extract_hdr_meta_fields(

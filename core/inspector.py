@@ -112,6 +112,7 @@ class HDRType(Enum):
         }[self]
 
 
+SDR_TRANSFERS = ("bt709", "smpte170m", "bt470m", "bt470bg", "iec61966-2-1")
 _HDR10PLUS_TYPES = (HDRType.HDR10PLUS, HDRType.DOLBY_VISION_HDR10PLUS)
 
 
@@ -656,19 +657,13 @@ class FileInspector:
             normalized = Rfc5646LanguageTags.regionalize_track_language(lang, title)
             track.language = normalized if normalized and normalized != "und" else None
 
-        raw_dovi = self._detect_raw_dolby_vision(path, info)
-
         # HDR propre à chaque flux vidéo — réutilise raw ffprobe ET sa piste mediainfo.
         for video in info.video_tracks:
             video.hdr_type = self._detect_hdr_from_raw(
                 path, raw, mi_video=mi_videos.get(video.index), stream_index=video.index,
             )
+            self._detect_unsignalled_dolby_vision(path, info, video)
         if info.primary_video:
-            if raw_dovi:
-                info.primary_video.hdr_type = (
-                    HDRType.DOLBY_VISION_HDR10PLUS if info.primary_video.hdr_type in _HDR10PLUS_TYPES
-                    else HDRType.DOLBY_VISION
-                )
             info.hdr_type = info.primary_video.hdr_type
         if bluray_title is not None and len(info.video_tracks) > 1:
             detector = DoviProfileDetector(
@@ -713,21 +708,31 @@ class FileInspector:
         )
         return info
 
-    def _detect_raw_dolby_vision(self, path: Path, info: FileInfo) -> bool:
-        """Profil Dolby Vision d'un HEVC brut, absent des sondes : lu dans les premiers RPU (quelques ms)."""
-        video = info.primary_video
-        if video is None or video.codec != "hevc" or path.suffix.lower() not in RAW_HEVC_SUFFIXES:
-            return False
+    def _detect_unsignalled_dolby_vision(self, path: Path, info: FileInfo, video: VideoTrack) -> None:
+        """Profil Dolby Vision lu dans les premiers RPU quand aucune sonde ne le donne.
+
+        HEVC brut et flux TS sans descripteur : rien ne le signale (MediaInfo peut n'annoncer que le HDR10). Autres
+        conteneurs : seulement si les images portent un RPU sans record.
+        """
+        if video.codec != "hevc" or video.dovi_profile is not None or is_bluray_playlist(path):
+            return
+        known = video.hdr_type in (HDRType.DOLBY_VISION, HDRType.DOLBY_VISION_HDR10PLUS)
+        raw_stream = path.suffix.lower() in RAW_HEVC_SUFFIXES
+        silent_ts = "mpegts" in info.format and video.color_transfer not in SDR_TRANSFERS
+        if not (known or raw_stream or silent_ts):
+            return
         detector = DoviProfileDetector(ffmpeg_bin=str(self._ffmpeg_bin), dovi_tool_bin=str(self._dovi_tool_bin))
         try:
-            found = detector.detect_raw_hevc(path, video.color_transfer or "", cancel_event=self._cancel_event)
+            found = detector.detect_from_rpu(path, video.color_transfer or "", cancel_event=self._cancel_event,
+                                             stream_index=video.index if len(info.video_tracks) > 1 else None)
         except ProbeCancelledError as exc:
             raise InspectionCancelled(path, "inspection annulée") from exc
         if found.profile is None:
-            return False
+            return
         video.dovi_profile, video.dovi_compat_id = found.profile, found.bl_signal_compat_id
         video.dovi_el_type = found.el_type
-        return True
+        video.hdr_type = (HDRType.DOLBY_VISION_HDR10PLUS if video.hdr_type in _HDR10PLUS_TYPES
+                          else HDRType.DOLBY_VISION)
 
     def _probe_first_packets(self, info: FileInfo) -> None:
         """Sous-titres embarqués et HDR10+ Advanced, lus dans les paquets compressés (worker d'inspection)."""

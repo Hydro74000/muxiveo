@@ -8,7 +8,7 @@ from typing import Any
 
 from core.bluray import discover_titles, playlist_path_for
 from core.config import AppConfig
-from core.inspector import AttachmentInfo, FileInfo, FileInspector
+from core.inspector import AttachmentInfo, FileInfo, FileInspector, HDRType
 from core.workflows.preparation_cache import PreparationCache
 from core.workflows.remux_models import SourceInput, TrackEntry, tracks_from_file_info
 
@@ -139,16 +139,26 @@ def config_template_from_info(info: FileInfo, *, output: str = "") -> dict[str, 
 
 
 def encode_template_from_info(info: FileInfo) -> dict[str, Any]:
-    """Bloc ``encode`` de départ : copie, HDR de la source explicite (à modifier : codec, qualité…)."""
-    from core.inspector import HDRType
+    """Bloc ``encode`` de départ : copie, HDR de la source explicite (à modifier : codec, qualité…).
 
-    video = info.primary_video
-    hdr = video.hdr_type if video is not None else info.hdr_type
-    spec: dict[str, Any] = {"codec": "copy"}
+    Pistes vidéo au HDR différent : réglages HDR propres à chaque piste.
+    """
+    specs = [_hdr_copy_spec(video.hdr_type, video.color_transfer) for video in info.video_tracks]
+    if not specs:
+        specs = [_hdr_copy_spec(info.hdr_type, None)]
+    if all(spec == specs[0] for spec in specs):
+        return {"video": {"default": {"codec": "copy", **specs[0]}}, "audio": []}
+    tracks = [{"select": {"stream": video.index}, **spec} for video, spec in zip(info.video_tracks, specs) if spec]
+    return {"video": {"default": {"codec": "copy"}, "tracks": tracks}, "audio": []}
+
+
+def _hdr_copy_spec(hdr: HDRType, transfer: str | None) -> dict[str, Any]:
+    """Métadonnées HDR à copier d'une piste."""
+    spec: dict[str, Any] = {}
     if hdr in (HDRType.DOLBY_VISION, HDRType.DOLBY_VISION_HDR10PLUS):
         spec["dolby_vision"] = {"mode": "copy"}
     if hdr in (HDRType.HDR10PLUS, HDRType.DOLBY_VISION_HDR10PLUS):
         spec["hdr10plus"] = {"mode": "copy"}
-    if str(getattr(video, "color_transfer", "") or "").lower() == "smpte2084":
+    if str(transfer or "").lower() == "smpte2084":
         spec["static_hdr"] = {"mode": "source"}
-    return {"video": {"default": spec}, "audio": []}
+    return spec
