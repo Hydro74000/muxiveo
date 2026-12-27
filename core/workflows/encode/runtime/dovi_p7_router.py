@@ -155,7 +155,7 @@ class DoviP7Router:
         if decision.sub_profile in {DoviSubProfile.P7_FEL, DoviSubProfile.P7_MEL}:
             cmd.append("--discard")
         cmd.extend(["-", "-o", str(out_path)])
-        run_cmd(PipelineCommand(cmd, [annexb_command(ffmpeg_bin, source, stream_index)]))
+        run_cmd(PipelineCommand(cmd, [annexb_command(ffmpeg_bin, source, stream_index, progress=True)]))
         return out_path
 
 

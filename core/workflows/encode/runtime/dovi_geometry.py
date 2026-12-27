@@ -218,7 +218,7 @@ def extract_dovi_rpu(
     tool = [dovi_tool_bin, *(["-m", str(mode)] if mode else []), "extract-rpu"]
     output_rpu.unlink(missing_ok=True)
     run_metadata_tool([*tool, "-i", str(source), "-o", str(output_rpu)], [*tool, "-", "-o", str(output_rpu)],
-                      source=source, stream_index=stream_index, ffmpeg_bin=ffmpeg_bin, run_cmd=run_cmd)
+                      source=source, stream_index=stream_index, ffmpeg_bin=ffmpeg_bin, run_cmd=run_cmd, progress=True)
     if output_rpu.is_file() and output_rpu.stat().st_size == 0:
         raise EncodeError(f"Dolby Vision : l'extraction du RPU depuis '{source.name}' a produit un fichier vide.")
     return output_rpu

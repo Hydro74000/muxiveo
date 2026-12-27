@@ -1481,7 +1481,7 @@ def extract_hdr10plus_metadata(
     output_json.unlink(missing_ok=True)
     run_metadata_tool([hdr10plus_bin, "extract", str(source), "-o", str(output_json)],
                       [hdr10plus_bin, "extract", "-o", str(output_json), "-"],
-                      source=source, stream_index=stream_index, ffmpeg_bin=ffmpeg_bin, run_cmd=run_cmd)
+                      source=source, stream_index=stream_index, ffmpeg_bin=ffmpeg_bin, run_cmd=run_cmd, progress=True)
     return output_json
 
 

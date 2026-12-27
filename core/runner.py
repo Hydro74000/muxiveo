@@ -26,7 +26,7 @@ import time
 from collections import deque
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import IO, Callable, Iterator, Sequence
 
 from PySide6.QtCore import QCoreApplication, QObject, Signal, Slot, Qt
 from core.pipeline_command import (
@@ -48,6 +48,9 @@ from core.subprocess_utils import (
 # Sur ces binaires on alloue un pty pour récupérer la progression en temps réel.
 _PTY_PROGRESS_TOOLS: frozenset[str] = frozenset({"dovi_tool", "hdr10plus_tool"})
 
+#: Ligne d'avancement de FFmpeg (``-stats``).
+_FFMPEG_STATS_RE = re.compile(r"(?:frame|size)=.*\btime=")
+
 #: Délai laissé aux étages amont pour finir d'eux-mêmes quand l'aval a échoué (leur propre erreur est la vraie cause).
 _FAILED_PIPELINE_GRACE_S = 5.0
 
@@ -68,6 +71,17 @@ _NOISE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\[hevc @ 0x[0-9a-f]+\]\s*Skipping NAL unit \d+"),
     re.compile(r"Last message repeated \d+ times"),
 )
+
+
+def _stream_lines(stream: IO[bytes]) -> Iterator[str]:
+    """Lignes non vides d'un flux d'outil dès qu'elles arrivent, ``\r`` compris (avancement réécrit sur place)."""
+    pending = b""
+    read = getattr(stream, "read1", stream.read)
+    while chunk := read(4096):
+        *complete, pending = (pending + chunk.replace(b"\r", b"\n")).split(b"\n")
+        yield from filter(None, (decode_subprocess_output(raw).rstrip() for raw in complete))
+    if line := decode_subprocess_output(pending).rstrip():
+        yield line
 
 
 def _is_noise_line(line: str) -> bool:
@@ -833,9 +847,11 @@ class ToolRunner(QObject):
         producer = None
 
         def _relay(stream, label: str, tail: deque[str], final: list[str]) -> None:
-            for raw in iter(stream.readline, b""):
-                line = decode_subprocess_output(raw).rstrip()
-                if not line:
+            for line in _stream_lines(stream):
+                if _FFMPEG_STATS_RE.match(line):
+                    # Avancement de FFmpeg (`-stats`) : jamais dans le diagnostic d'un échec.
+                    if progress_cb:
+                        progress_cb(line)
                     continue
                 tail.append(line)
                 if line.startswith("done "):

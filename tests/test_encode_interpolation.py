@@ -630,6 +630,20 @@ class TestRunnerPipeline:
             ToolRunner()._run_cmd(PipelineCommand(consumer, [_PRODUCER]))
         assert exc.value.returncode == 5
 
+    def test_upstream_progress_arrives_live_and_stays_out_of_the_error(self, qt_app):
+        """Avancement de FFmpeg réécrit sur place (retour chariot seul) : relayé au fil de l'eau, sans préfixe."""
+        _ = qt_app
+        seen: list[tuple[float, str]] = []
+        producer = [_PY, "-c", "import sys, time\nfor i in range(3):\n"
+                    " sys.stderr.write('size=  %dKiB time=00:00:0%d.00 bitrate=1kbits/s \\r' % (i, i)); sys.stderr.flush()\n"
+                    " time.sleep(0.3)\nsys.stderr.write('panne\\n')\nsys.exit(4)"]
+        with pytest.raises(CommandError) as exc:
+            ToolRunner()._run_cmd(PipelineCommand(_CONSUMER, [producer]),
+                                  progress_cb=lambda line: seen.append((time.monotonic(), line)))
+        stats = [(when, line) for when, line in seen if "time=" in line and not line.startswith("$")]
+        assert [line[:5] for _, line in stats] == ["size="] * 3 and stats[-1][0] - stats[0][0] > 0.3
+        assert exc.value.returncode == 4 and "panne" in exc.value.stderr and "time=" not in exc.value.stderr
+
     def test_silent_producer_never_delays_the_failure(self, qt_app, monkeypatch):
         """Amont bloqué sur sa lecture : il ne voit pas le tube fermé, il est arrêté et l'aval reste la cause."""
         _ = qt_app
