@@ -293,3 +293,19 @@ class TestElTypeMarker:
 
     def test_el_type_only_for_profile_7(self):
         assert DoviProfileDetector().parse_dovi_tool_output("Profile: 8.1\nFEL\n").el_type is None
+
+
+@pytest.mark.parametrize(("transfer", "expected"), [
+    ("smpte2084", (DoviSubProfile.P8_1, 1)), ("arib-std-b67", (DoviSubProfile.P8_4, 4)),
+    ("bt709", (DoviSubProfile.UNKNOWN, None)), ("", (DoviSubProfile.UNKNOWN, None)),
+])
+def test_profile_8_compatibility_follows_the_base_layer(transfer, expected):
+    detected = DoviProfileDetector().parse_dovi_tool_output("Profile: 8\nFrames: 100\n")
+    assert detected.bl_signal_compat_id is None
+    result = DoviProfileDetector.with_base_transfer(detected, transfer)
+    assert (result.sub_profile, result.bl_signal_compat_id, result.profile) == (*expected, 8)
+
+
+def test_other_profiles_ignore_the_base_transfer():
+    detected = DoviProfileDetector().parse_dovi_tool_output("Profile: 7 (FEL)\nFrames: 100\n")
+    assert DoviProfileDetector.with_base_transfer(detected, "smpte2084") is detected

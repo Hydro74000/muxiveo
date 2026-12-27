@@ -42,6 +42,7 @@ from core.matroska.contract import (
     ExpectedTrackFlags,
     MatroskaOutputContract,
 )
+from core.file_types import RAW_VIDEO_SUFFIXES
 from core.matroska.reader import MatroskaReader
 from core.workdir import normalized_tmdb_cover_filename
 from core.workflows.remux_mapping import (
@@ -68,12 +69,6 @@ if TYPE_CHECKING:
     from core.workflows.remux_sync_rewrite import SyncRewriteSettings
 
 MATROSKA_EXTENSIONS = frozenset({".mkv", ".webm", ".mka", ".mks", ".mk3d"})
-
-#: Extensions vidéo brutes nécessitant un ``-r`` explicite à la canonicalisation.
-RAW_VIDEO_SUFFIXES = frozenset({
-    ".264", ".avc", ".h264", ".x264", ".265", ".hevc", ".h265", ".x265",
-    ".av1", ".obu", ".ivf", ".vc1", ".m1v", ".m2v", ".mpv",
-})
 
 #: Codecs audio dont les variantes sont matérialisées par le backend natif.
 NATIVE_AUDIO_VARIANT_ENCODERS: dict[str, str] = {

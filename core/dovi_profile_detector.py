@@ -43,7 +43,7 @@ import re
 import subprocess
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 
@@ -385,6 +385,25 @@ class DoviProfileDetector:
             return run_probe(command, timeout=_TOOL_PROBE_TIMEOUT_S, cancel_event=cancel_event)
         except subprocess.TimeoutExpired:
             return None
+
+    def detect_raw_hevc(
+        self, source: Path, transfer: str, *, cancel_event: threading.Event | None = None,
+    ) -> DoviDetectionResult:
+        """Dolby Vision d'un HEVC brut, lu dans ses premiers RPU : ni record, ni MediaInfo ne le signalent."""
+        return self.with_base_transfer(self.detect_from_dovi_tool(source, cancel_event=cancel_event), transfer)
+
+    @staticmethod
+    def with_base_transfer(result: DoviDetectionResult, transfer: str) -> DoviDetectionResult:
+        """Profil 8 : le RPU ne dit pas la compatibilité, le transfert de l'image de base la donne (PQ, HLG).
+
+        Autre transfert : sous-profil indéterminé, jamais P8.1 supposé.
+        """
+        if result.profile != 8 or result.bl_signal_compat_id is not None:
+            return result
+        sub_profile, compat_id = {
+            "smpte2084": (DoviSubProfile.P8_1, 1), "arib-std-b67": (DoviSubProfile.P8_4, 4),
+        }.get(str(transfer or "").strip().lower(), (DoviSubProfile.UNKNOWN, None))
+        return replace(result, sub_profile=sub_profile, bl_signal_compat_id=compat_id)
 
     def parse_dovi_tool_output(self, text: str) -> DoviDetectionResult:
         """Parse une sortie texte ``dovi_tool info`` (testable sans subprocess)."""

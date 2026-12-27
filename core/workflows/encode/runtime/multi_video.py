@@ -54,6 +54,7 @@ from core.matroska.hevc.access_units import HevcStreamCancelled
 from core.matroska.hevc.payload_rewriter import MatroskaHevcPayloadRewriter, discarded_nal_message
 from core.matroska.hevc.timing_skeleton import write_timing_skeleton
 from core.matroska.writer import MatroskaWriteCancelled
+from core.workflows.encode.runtime.video_preparation import raw_input_rate_args, raw_source_rate_args
 from core.workflows.encode.runtime_helpers import (
     VideoTrackPreparationOrchestrator,
     VideoTrackPrepSpec,
@@ -334,6 +335,7 @@ class MultiVideoPipelineRunner:
             if copy_video:
                 # Copie : la piste d'origine fournit le timing, ses blocs sont remplacés un pour un.
                 copy_cmd = [cb.ffmpeg_bin, "-nostdin", "-y"]
+                copy_cmd.extend(raw_input_rate_args(video, source))
                 append_ffmpeg_input_args(copy_cmd, source)
                 copy_cmd.extend(["-map", f"0:{stream_index}", "-c:v", "copy", "-an", "-sn", "-dn",
                                  *matroska_output_args(cb.ffmpeg_bin, enc_video_mkv), str(enc_video_mkv)])
@@ -824,6 +826,7 @@ class MultiVideoPipelineRunner:
                     final_cmd.extend(prepared_input.input_args)
                     if not prepared_input.input_args and prepared_input.start_offset_s > 0.0005:
                         final_cmd.extend(["-itsoffset", f"{prepared_input.start_offset_s:.6f}"])
+                    final_cmd.extend(raw_source_rate_args(config, prepared_input.path))
                     append_ffmpeg_input_args(final_cmd, prepared_input.path)
                 for src in all_sources:
                     append_ffmpeg_input_args(final_cmd, src)

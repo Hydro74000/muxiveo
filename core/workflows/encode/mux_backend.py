@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.file_types import RAW_VIDEO_SUFFIXES
 from core.workflows.encode.models import EncodeConfig
 from core.workflows.remux_models import normalize_mux_backend
 from core.workflows.remux_plan import MATROSKA_EXTENSIONS
@@ -67,6 +68,8 @@ def _copied_container_sources(config: EncodeConfig, pipeline: str) -> set[Path]:
         sources.update(Path(source) for source in resolve_source_layout(config).sources)
     if config.keep_chapters and config.chapter_overrides is None:
         sources.add(Path(config.source))
+    # Un flux vidéo brut ne porte ni sous-titres ni chapitres.
+    sources = {source for source in sources if source.suffix.lower() not in RAW_VIDEO_SUFFIXES}
     if pipeline == PIPELINE_MULTI_VIDEO:
         for video in config.video_tracks or []:
             if str(video.codec or "").strip().lower() == "copy":

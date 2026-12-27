@@ -24,6 +24,7 @@ from core.workflows.encode.planning.plan_models import (
     ResolvedTrackAssembly as _ResolvedTrackAssembly,
 )
 from core.workflows.encode.planning.track_assembly import build_track_input_paths as _build_track_input_paths_plan
+from core.workflows.encode.runtime.video_preparation import raw_source_rate_args
 
 
 @dataclass(frozen=True)
@@ -120,6 +121,7 @@ def build_single_pass(
     cmd.extend(callbacks.ffmpeg_progress_args())
     cmd.extend(_hardware_input_args_domain(video, callbacks=callbacks.codec_domain_callbacks()))
     for src in all_sources:
+        cmd.extend(raw_source_rate_args(config, src))
         append_ffmpeg_input_args(cmd, src)
     subtitles = _isolate_subtitles(
         cmd, config, plan, source_idx=source_idx, start_input_index=len(all_sources),
@@ -288,6 +290,7 @@ def build_runtime_single_pass_with_sync(
     cmd.extend(callbacks.ffmpeg_progress_args())
     cmd.extend(_hardware_input_args_domain(video, callbacks=callbacks.codec_domain_callbacks()))
     for src in all_sources:
+        cmd.extend(raw_source_rate_args(config, src))
         append_ffmpeg_input_args(cmd, src)
     subtitles = _isolate_subtitles(
         cmd, config, plan, source_idx=source_idx, start_input_index=len(all_sources),

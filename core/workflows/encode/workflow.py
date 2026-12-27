@@ -36,6 +36,7 @@ from core.workflows.common.audio_timestamps import (
 from core.runner import CommandError, TaskCancelledError, TaskSignals, ToolRunner
 from core.subprocess_utils import (
     run_cancellable_capture,
+    run_detection,
     subprocess_text_kwargs,
 )
 from core.subtitle_codec import plan_subtitle_codec
@@ -273,6 +274,7 @@ from core.workflows.encode.hdr_policy import hdr_warnings as _hdr_warnings
 from core.workflows.encode.hdr10plus_output import generates_hdr10plus as _generates_hdr10plus
 from core.workflows.encode.hdr10plus_output import outputs_dynamic_hdr as _outputs_dynamic_hdr
 from core.bluray_dovi import BluRayDolbyVision
+from core.file_types import RAW_ANNEXB_SUFFIXES, RAW_HEVC_SUFFIXES
 from core.dovi_profile_detector import DoviProfileDetector as _DoviProfileDetector
 from core.dovi_profile_detector import DoviSubProfile as _DoviSubProfile
 from core.workflows.encode.dovi_policy import (
@@ -3238,6 +3240,7 @@ class EncodeWorkflow(QObject):
         errors.extend(self._dovi_multi_track_errors(config))
         errors.extend(error for error in self._dovi_policy_errors(config) if error not in errors)
         errors.extend(error for error in self._hdr10plus_generation_errors(config) if error not in errors)
+        errors.extend(self._raw_copy_errors(config))
         errors.extend(self.size_target_errors(config))
         errors.extend(self._interpolation_validation_errors(config))
         errors.extend(self._restoration_validation_errors(config))
@@ -3425,6 +3428,8 @@ class EncodeWorkflow(QObject):
         self, source: Path, stream_index: int, *, allow_tool_fallback: bool = False,
     ) -> _DoviSubProfile:
         """Sous-profil DV d'un flux : mediainfo par flux (mis en cache), repli dovi_tool borné sur demande."""
+        raw = Path(source).suffix.lower() in RAW_HEVC_SUFFIXES  # flux brut : seuls ses RPU signalent le Dolby Vision
+        allow_tool_fallback = allow_tool_fallback or raw
         cache: dict[tuple, _DoviSubProfile] = self.__dict__.setdefault("_dovi_sub_profile_cache", {})
         try:
             stat = Path(source).stat()
@@ -3452,13 +3457,17 @@ class EncodeWorkflow(QObject):
             ).sub_profile
         if sub_profile is _DoviSubProfile.UNKNOWN and allow_tool_fallback and key not in tried:
             tried.add(key)
-            presence = self._detect_source_dynamic_hdr_presence(Path(source), int(stream_index))
+            presence = None if raw else self._detect_source_dynamic_hdr_presence(Path(source), int(stream_index))
             if presence is None or presence[0]:
                 # Extraction ciblée du flux choisi (première piste lue directement).
                 first = int(stream_index) == self._first_video_stream_index(Path(source))
-                sub_profile = detector.detect_from_dovi_tool(
+                found = detector.detect_from_dovi_tool(
                     Path(source), stream_index=None if first else int(stream_index),
-                ).sub_profile
+                )
+                if raw:
+                    transfer = self._stream_info(Path(source), int(stream_index)).get("color_transfer")
+                    found = detector.with_base_transfer(found, str(transfer or ""))
+                sub_profile = found.sub_profile
         cache[key] = sub_profile
         return sub_profile
 
@@ -3576,11 +3585,23 @@ class EncodeWorkflow(QObject):
             elif sub_profile is _DoviSubProfile.P5 and video.codec == "copy":
                 errors.append(f"Piste vidéo #{index} — HDR10+ généré : en copie, l'image de base d'une source "
                               "Dolby Vision P5 (IPT) ne peut pas porter de HDR10+ ; réencoder la piste.")
-            elif video.codec == "copy" and self._video_source_from_settings(config, video).suffix.lower() in {
-                    ".hevc", ".h265", ".265", ".x265"}:
+            elif (video.codec == "copy"
+                  and self._video_source_from_settings(config, video).suffix.lower() in RAW_HEVC_SUFFIXES):
                 # Flux brut sans horodatage (images B réordonnées) : aucune piste Matroska à patcher.
                 errors.append(f"Piste vidéo #{index} — HDR10+ généré : en copie, un flux HEVC brut n'a pas "
-                              "d'horodatage à conserver ; le remuxer d'abord en MKV (Conteneur) ou réencoder.")
+                              "d'horodatage à conserver ; réencoder la piste.")
+        return errors
+
+    def _raw_copy_errors(self, config: EncodeConfig) -> list[str]:
+        """Copie d'un flux HEVC / H.264 brut à images B : sans horodatage, FFmpeg ne peut pas l'écrire en Matroska."""
+        errors: list[str] = []
+        for index, video in enumerate(self._video_tracks(config), start=1):
+            source = self._video_source_from_settings(config, video)
+            if video.codec != "copy" or source.suffix.lower() not in RAW_ANNEXB_SUFFIXES:
+                continue
+            if self._stream_info(source, self._video_stream_from_settings(video)).get("has_b_frames"):
+                errors.append(f"Piste vidéo #{index} — copie impossible : {source.name} est un flux brut sans "
+                              "horodatage et ses images B sont réordonnées ; choisissez un encodeur.")
         return errors
 
     def _p5_conversion_available(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
@@ -4353,6 +4374,11 @@ class EncodeWorkflow(QObject):
         messages = self.extra_params_warnings(config)
         for index, video in enumerate(self._video_tracks(config), start=1):
             messages.extend(f"Piste vidéo #{index} — {warning}" for warning in _hdr_warnings(video))
+            source = self._video_source_from_settings(config, video)
+            if (video.copy_dv and video.codec != "copy" and source.suffix.lower() in RAW_HEVC_SUFFIXES
+                    and _sub_profile_from_value(video.dovi_source_profile) is _DoviSubProfile.UNKNOWN):
+                messages.append(f"Piste vidéo #{index} — Dolby Vision profil 8 : {source.name} n'indique pas la courbe "
+                                "de son image de base (PQ ou HLG), compatibilité indéterminée.")
             _preset_error, preset_warning = _preset_problem(video)
             if preset_warning:
                 messages.append(f"Piste vidéo #{index} — {preset_warning}")
@@ -4457,6 +4483,26 @@ class EncodeWorkflow(QObject):
             return any(str(k).upper() == "GENRE" and is_animation_genre(str(v)) for k, v in source_tags.items())
         return False
 
+    def _raw_frame_rate(self, source: Path) -> str:
+        """Cadence exacte d'un flux brut, d'après la durée de son premier paquet (« N/D ») ; "" si inconnue."""
+        cache: dict[tuple, str] = self.__dict__.setdefault("_raw_frame_rate_cache", {})
+        key = self._source_cache_key(source)
+        if key is not None and key in cache:
+            return cache[key]
+        try:
+            result = run_detection(
+                [self._ffprobe_path(), "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+                 "-show_entries", "packet=duration:stream=time_base", "-of", "json", str(source)],
+                cancel_event=self._probe_cancel_event, timeout=20, capture_output=True, check=False,
+                **subprocess_text_kwargs())
+            payload = json.loads(result.stdout or "{}")
+            rate = 1 / (Fraction(payload["streams"][0]["time_base"]) * int(payload["packets"][0]["duration"]))
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
+            return ""
+        if key is not None:
+            cache[key] = f"{rate.numerator}/{rate.denominator}"
+        return f"{rate.numerator}/{rate.denominator}"
+
     def resolve_source_color_transfer(self, config: EncodeConfig) -> EncodeConfig:
         """Renseigne transfert, profondeur et capacité matérielle depuis les sondes en cache."""
         from core.workflows.encode.domain.codecs import source_bit_depth_from_stream
@@ -4466,6 +4512,12 @@ class EncodeWorkflow(QObject):
         resolved: list[VideoEncodeSettings] = []
         changed = False
         for video in tracks:
+            if video.codec == "copy" and not video.input_frame_rate:
+                source = self._video_source_from_settings(config, video)
+                rate = self._raw_frame_rate(source) if source.suffix.lower() in RAW_ANNEXB_SUFFIXES else ""
+                if rate:
+                    video = dataclasses.replace(video, input_frame_rate=rate)
+                    changed = True
             if video.codec != "copy":
                 updates: dict = {}
                 if (

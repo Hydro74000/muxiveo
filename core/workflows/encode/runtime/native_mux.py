@@ -17,6 +17,7 @@ from collections.abc import Iterable
 from typing import Callable, Literal, Mapping
 
 from core.bluray import append_ffmpeg_input_args, ffprobe_input_args
+from core.file_types import RAW_VIDEO_SUFFIXES
 from core.runner import TaskCancelledError, TaskSignals
 from core.workflows.common.validation_override import ValidationOverride, accept_validation_override, validate_final_output
 from core.subprocess_utils import subprocess_text_kwargs
@@ -73,6 +74,7 @@ from core.workflows.encode.planning.offsets import (
 from core.workflows.encode.planning.sources import resolve_source_layout
 from core.workflows.encode.planning.plan_models import PlannedTrackMetadata
 from core.workflows.encode.planning.track_metadata import looks_like_matroska, resolve_track_metadata
+from core.workflows.encode.runtime.video_preparation import raw_source_rate_args
 from core.workflows.remux_plan import MATROSKA_EXTENSIONS
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 from core.matroska.validation import interleave_warning_lines, mux_track_labels
@@ -199,6 +201,11 @@ class ProbedStream:
 
 def _is_matroska(path: Path) -> bool:
     return path.suffix.lower() in MATROSKA_EXTENSIONS
+
+
+def _is_raw_video(path: Path) -> bool:
+    """Flux élémentaire : ni chapitres ni balises à reprendre, jamais source de contexte."""
+    return path.suffix.lower() in RAW_VIDEO_SUFFIXES
 
 
 def _offset_ms(config: EncodeConfig, track_type: str, source: Path, stream_index: int) -> int:
@@ -426,6 +433,7 @@ def prepare_native_encode_inputs(
             context_sources.add(Path(config.source))
         if config.tag_overrides is None:
             context_sources.update(Path(path) for path in config.tag_sources)
+        context_sources = {source for source in context_sources if not _is_raw_video(source)}
 
         if resolved_subtitles is not None:
             subtitles = [(Path(path), int(index)) for path, index in resolved_subtitles]
@@ -511,6 +519,7 @@ def prepare_native_encode_inputs(
                 *ffmpeg_progress_args(),
             ]
             # Playlist Blu-ray : forme libbluray (« -playlist N -i bluray:racine »).
+            command.extend(raw_source_rate_args(config, source))
             append_ffmpeg_input_args(command, source)
             for index in indexes:
                 command.extend(["-map", f"0:{index}"])
@@ -1065,6 +1074,7 @@ def build_encode_assembly_plan(
         tag_overrides=dict(config.tag_overrides) if config.tag_overrides is not None else None,
         tag_copy_sources=tuple(
             preparation.artifact_for_container(Path(path)) for path in config.tag_sources
+            if not _is_raw_video(Path(path))
         ) if config.tag_overrides is None else (),
         track_tag_sources=tuple(
             artifact for path in config.tag_sources
