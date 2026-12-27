@@ -110,6 +110,18 @@ def test_mp4_metadata_need_no_copy_and_target_size_bounds_the_output(tmp_path, m
     assert phases[-1].output_bytes == pytest.approx(4096 * 1024 ** 2, rel=0.011)
 
 
+def test_target_size_leaves_out_a_copy_of_unknown_rate(tmp_path, monkeypatch):
+    """La piste copiée au débit inconnu n'est pas déduite de la cible : elle s'y ajoute, en estimation."""
+    source, second = _source(tmp_path, 20 * GB), _source(tmp_path, 6 * GB, "copie.mkv")
+    first = VideoEncodeSettings(codec="libx265", quality_mode=QualityMode.SIZE, target_size_mb=4096, source_path=source)
+    copied = VideoEncodeSettings(codec="copy", source_path=second)
+    config = EncodeConfig(source=source, output=tmp_path / "o.mkv", video=first, video_tracks=[first, copied],
+                          target_size_mb=4096, duration_s=8000.0, copy_subtitles=False)
+    phases, estimated = _phases(config, {0: {}}, monkeypatch)
+    assert estimated
+    assert phases[-1].output_bytes == pytest.approx(4096 * 1024 ** 2 + 6 * GB, rel=0.011)
+
+
 def test_unknown_duration_never_invents_a_size(tmp_path, monkeypatch):
     """HEVC brut sans durée : un débit ne donne aucune taille, celle de la source sert d'estimation."""
     source = _source(tmp_path, 1_000_000, "film.hevc")
@@ -180,6 +192,14 @@ def test_container_overhead_of_a_light_video_never_refuses(tmp_path, monkeypatch
     _free(monkeypatch, [34_148])
     with _space().writing(tmp_path / "enc.hevc", 39_238):
         pass
+
+
+def test_tolerance_never_admits_a_write_on_a_full_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage_guard, "RELEASE_WAIT_S", 0.0)
+    _free(monkeypatch, [0])
+    with pytest.raises(EncodeError, match="Espace disque insuffisant"):
+        with _space().writing(tmp_path / "enc.hevc", 8 * 1024 ** 2):
+            pass
 
 
 def test_waiting_for_space_is_cancellable(tmp_path, monkeypatch):

@@ -229,14 +229,14 @@ class WriteSpace:
         return total
 
     def _admit(self, target: Path, needed: int, volume: object, *, estimated: bool) -> None:
-        required = needed if estimated else needed - max(int(needed * _KNOWN_SIZE_TOLERANCE), _KNOWN_SIZE_TOLERANCE_BYTES)
+        tolerance = 0 if estimated else max(int(needed * _KNOWN_SIZE_TOLERANCE), _KNOWN_SIZE_TOLERANCE_BYTES)
         deadline = time.monotonic() + RELEASE_WAIT_S
         while True:
             if self._cancelled():
                 raise TaskCancelledError()
             with self._lock:
                 free = free_bytes(target.parent) - self._others(volume, estimated=estimated)
-                if free >= required or estimated:
+                if free + min(tolerance, max(0, free)) >= needed or estimated:
                     # Écritures estimées en cours : elles n'arrêtent rien, mais comptent dans l'avertissement.
                     free = free_bytes(target.parent) - self._others(volume, estimated=True)
                     self._pending[target] = _Pending(volume, needed, estimated)
@@ -248,7 +248,7 @@ class WriteSpace:
                     directory=target.parent, needed=format_bytes(needed), name=target.name,
                     free=format_bytes(max(0, free))))
             time.sleep(0.5)
-        if free < required:
+        if free + min(tolerance, max(0, free)) < needed:
             self._warn(translate_text(
                 "Place peut-être insuffisante dans {directory} : environ {needed} à écrire pour {name}, {free} "
                 "disponibles.", directory=target.parent, needed=format_bytes(needed), name=target.name,

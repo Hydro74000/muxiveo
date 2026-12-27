@@ -175,3 +175,25 @@ def test_p7_copy_normalized_without_an_intermediate_copy(sources, tmp_path, name
     # Image de base intacte.
     assert _run("ffmpeg", "-v", "error", "-i", source, "-map", f"0:{index['video']}", "-f", "md5", "-") == _run(
         "ffmpeg", "-v", "error", "-i", config.output, "-map", "0:v:0", "-f", "md5", "-")
+
+
+@pytest.mark.parametrize("backend", ["auto", "ffmpeg"])
+@pytest.mark.parametrize("tracks", [1, 2])
+def test_dolby_vision_mp4_tag_never_blocks_a_plain_copy(sources, tmp_path, tracks, backend):
+    """MP4 étiqueté ``dvh1`` copié tel quel : étiquette refusée par le muxer Matroska de FFmpeg."""
+    source = sources["mp4"]
+    copied = VideoEncodeSettings(codec="copy", copy_dv=True, stream_index=0, source_path=source)
+    encoded = VideoEncodeSettings(codec="libx265", quality_mode=QualityMode.CRF, crf=40, preset="ultrafast",
+                                  stream_index=0, source_path=source)
+    videos = [encoded, copied][-tracks:]
+    config = EncodeConfig(
+        source=source, output=tmp_path / "sortie.mkv", video=videos[0], video_tracks=videos, copy_subtitles=False,
+        duration_s=6.0, work_dir=tmp_path / "work", mux_backend=backend)
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool", hdr10plus_bin="hdr10plus_tool",
+                              mediainfo_bin="mediainfo", generate_nfo=False)
+    state = wait_task(workflow.run(config), timeout=120.0)
+    assert state["failed"] is None, state["failed"]
+    assert sum(s["codec_type"] == "video" for s in _streams(config.output)) == tracks
+    assert _run("ffmpeg", "-v", "error", "-i", source, "-map", "0:v:0", "-c", "copy", "-bsf:v", "hevc_mp4toannexb",
+                "-f", "md5", "-") == _run("ffmpeg", "-v", "error", "-i", config.output, "-map", f"0:v:{tracks - 1}",
+                                          "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "md5", "-")

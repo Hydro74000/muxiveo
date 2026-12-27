@@ -146,6 +146,8 @@ class EncodeFinalMuxBuilderCallbacks:
     prepare_container_metadata_inputs: Callable[..., tuple[int, int | None, int | None]]
     append_stream_maps_and_attachments: Callable[..., None]
     append_container_metadata_args: Callable[..., None]
+    #: Étiquettes des pistes copiées d'un MP4 / MOV : ``(fichier, -map)`` dans l'ordre de sortie.
+    copied_video_tag_args: Callable[[list[tuple[Path | str, str]]], list[str]] | None = None
 
 
 class EncodeFinalMuxBuilder:
@@ -220,6 +222,9 @@ class EncodeFinalMuxBuilder:
         for out_idx, spec in enumerate(video_inputs):
             cmd.extend(["-map", str(spec["map_arg"])])
             cmd.extend([f"-c:v:{out_idx}", "copy"])
+        if cb.copied_video_tag_args is not None:
+            cmd.extend(cb.copied_video_tag_args(
+                [(Path(str(spec["path"])), str(spec["map_arg"])) for spec in video_inputs]))
 
         cb.append_stream_maps_and_attachments(
             cmd,

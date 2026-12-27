@@ -13,6 +13,7 @@ import pytest
 
 from core.dovi_profile_detector import DoviSubProfile
 from core.inspector import FileInspector, HDRType
+from core.runner import TaskCancelledError, TaskSignals
 from core.subprocess_utils import ProbeCancelledError
 from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, QualityMode, VideoEncodeSettings
 from tests.integration._synth import wait_task
@@ -246,6 +247,18 @@ def test_probe_of_a_transport_stream_is_cancellable(raw):
     workflow.set_probe_cancel_event(cancel)
     with pytest.raises(ProbeCancelledError):
         workflow._dovi_sub_profile(raw["ts"], 1, allow_tool_fallback=True)
+
+
+def test_cancelling_the_job_stops_the_probe_without_freezing_its_result(raw):
+    """Jeton du job (interface : aucun jeton de sonde posé) ; une sonde annulée est refaite au lancement suivant."""
+    workflow, signals = _workflow(), TaskSignals()
+    video = VideoEncodeSettings(codec="copy", copy_dv=True, stream_index=1, source_path=raw["ts"])
+    config = EncodeConfig(source=raw["ts"], output=raw["ts"].with_suffix(".mkv"), video=video, video_tracks=[video])
+    signals._cancel_event.set()
+    with pytest.raises(TaskCancelledError):
+        workflow.resolve_dovi_sources(config, allow_tool_fallback=True, signals=signals)
+    resolved = workflow.resolve_dovi_sources(config, allow_tool_fallback=True, signals=TaskSignals())
+    assert resolved.video.copied_dovi_record is not None
 
 
 def test_level_of_a_copied_stream_stays_decodable(raw):

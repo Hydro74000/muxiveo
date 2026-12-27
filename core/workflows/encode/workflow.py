@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, Qt, Signal
@@ -63,6 +63,7 @@ from core.workflows.common.ffmpeg_runtime import (
     normalize_x265_frame_threads as _normalize_x265_frame_threads,
 )
 from core.workflows.common.metadata import (
+    matroska_video_tag_args as _matroska_video_tag_args,
     resolve_global_tags as _common_resolve_global_tags,
 )
 from core.workflows.common.sync_rewrite import (
@@ -1841,6 +1842,16 @@ class EncodeWorkflow(QObject):
             bitrate_kbps=bitrate_kbps,
             include_hdr_meta=include_hdr_meta,
         )
+        if video.codec == "copy":
+            cmd.extend(self._copied_video_tag_args([(plan.video_source, f"0:{int(plan.video_key[1])}")]))
+
+    def _copied_video_tag_args(self, inputs: Sequence[tuple[Path | str, str]]) -> list[str]:
+        """Étiquettes des pistes vidéo de sortie, ``(fichier, -map)`` dans l'ordre : ``dvh1`` et ses variantes,
+        recopiées telles quelles d'un MP4 / MOV, font échouer le muxer Matroska. Autres fichiers : rien."""
+        return _matroska_video_tag_args([
+            str(self._stream_info(Path(path), int(mapping.rsplit(":", 1)[1])).get("codec_name") or "")
+            if is_streamable_source(Path(path)) else "" for path, mapping in inputs
+        ])
 
     def _append_common_streams_and_metadata(
         self,
@@ -3423,8 +3434,11 @@ class EncodeWorkflow(QObject):
 
     def _dovi_sub_profile(
         self, source: Path, stream_index: int, *, allow_tool_fallback: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> _DoviSubProfile:
-        """Sous-profil DV d'un flux : mediainfo par flux (mis en cache), repli dovi_tool borné sur demande."""
+        """Sous-profil DV d'un flux : mediainfo par flux (mis en cache), repli dovi_tool borné sur demande.
+
+        ``cancel_event`` : jeton du job (défaut : celui des sondes internes) ; :class:`ProbeCancelledError`."""
         # Flux brut, TS sans descripteur : seuls les RPU signalent le Dolby Vision.
         silent = Path(source).suffix.lower() in RAW_HEVC_SUFFIXES
         transfer = ""
@@ -3459,18 +3473,18 @@ class EncodeWorkflow(QObject):
                 self._stream_info(Path(source), int(stream_index))
             ).sub_profile
         if sub_profile is _DoviSubProfile.UNKNOWN and allow_tool_fallback and key not in tried:
-            tried.add(key)
             presence = None if silent else self._detect_source_dynamic_hdr_presence(Path(source), int(stream_index))
             if presence is None or presence[0]:
                 # Extraction ciblée du flux choisi (première piste lue directement).
                 first = int(stream_index) == self._first_video_stream_index(Path(source))
                 found = detector.detect_from_dovi_tool(
                     Path(source), stream_index=None if first else int(stream_index),
-                    cancel_event=self._probe_cancel_event,
+                    cancel_event=cancel_event or self._probe_cancel_event,
                 )
                 if silent or transfer:  # TS en base SDR compris (P8.2)
                     found = detector.with_base_transfer(found, transfer)
                 sub_profile = found.sub_profile
+            tried.add(key)  # sonde menée à son terme : une annulation ne fige rien
         cache[key] = sub_profile
         return sub_profile
 
@@ -3481,18 +3495,36 @@ class EncodeWorkflow(QObject):
                 return index
         return 0
 
-    def resolve_dovi_sources(self, config: EncodeConfig, *, allow_tool_fallback: bool = False) -> EncodeConfig:
+    def resolve_dovi_sources(
+        self, config: EncodeConfig, *, allow_tool_fallback: bool = False, signals: TaskSignals | None = None,
+    ) -> EncodeConfig:
         """Sous-profil DV et conversion P5 des pistes vidéo (avant validation, aperçu et exécution).
 
-        Une piste en Copy sans « Normaliser » n'est ni analysée ni transformée.
+        Une piste en Copy sans « Normaliser » n'est ni analysée ni transformée. ``signals`` : job en préparation,
+        dont l'annulation arrête la sonde en cours.
         """
+        from core.subprocess_utils import ProbeCancelledError
+
+        try:
+            return self._resolved_dovi_sources(
+                config, allow_tool_fallback=allow_tool_fallback,
+                cancel_event=signals._cancel_event if signals is not None else None)
+        except ProbeCancelledError:
+            if signals is not None and signals._cancel_event.is_set():
+                raise TaskCancelledError() from None
+            raise
+
+    def _resolved_dovi_sources(
+        self, config: EncodeConfig, *, allow_tool_fallback: bool, cancel_event: threading.Event | None,
+    ) -> EncodeConfig:
         tracks = self._video_tracks(config)
         resolved: list[VideoEncodeSettings] = []
         changed = False
         for video in tracks:
             normalize = video.copy_dv and str(video.dovi_profile or "0").strip() == _NORMALIZE_P81
             if video.codec == "copy" and video.copy_dv and not normalize:
-                signalled = self._with_missing_dovi_record(config, video, allow_tool_fallback=allow_tool_fallback)
+                signalled = self._with_missing_dovi_record(
+                    config, video, allow_tool_fallback=allow_tool_fallback, cancel_event=cancel_event)
                 changed = changed or signalled != video
                 video = signalled
             # Copy + HDR10+ généré : sous-profil seul (refus P5 / image de base non PQ), flux jamais transformé.
@@ -3505,7 +3537,7 @@ class EncodeWorkflow(QObject):
                 sub_profile = self._dovi_sub_profile(
                     self._video_source_from_settings(config, video),
                     self._video_stream_from_settings(video),
-                    allow_tool_fallback=allow_tool_fallback,
+                    allow_tool_fallback=allow_tool_fallback, cancel_event=cancel_event,
                 )
             value = sub_profile.value if sub_profile is not _DoviSubProfile.UNKNOWN else video.dovi_source_profile
             p5 = video.codec != "copy" and (
@@ -3523,6 +3555,7 @@ class EncodeWorkflow(QObject):
 
     def _with_missing_dovi_record(
         self, config: EncodeConfig, video: VideoEncodeSettings, *, allow_tool_fallback: bool,
+        cancel_event: threading.Event | None = None,
     ) -> VideoEncodeSettings:
         """Vidéo copiée que sa source ne signale pas (HEVC brut, TS sans descripteur) : record à écrire en sortie."""
         source, index = self._video_source_from_settings(config, video), self._video_stream_from_settings(video)
@@ -3537,7 +3570,8 @@ class EncodeWorkflow(QObject):
             _DoviSubProfile.P5: (5, 0), _DoviSubProfile.P7_FEL: (7, 6), _DoviSubProfile.P7_MEL: (7, 6),
             _DoviSubProfile.P8_0: (8, 0), _DoviSubProfile.P8_1: (8, 1), _DoviSubProfile.P8_2: (8, 2),
             _DoviSubProfile.P8_4: (8, 4),
-        }.get(self._dovi_sub_profile(source, index, allow_tool_fallback=allow_tool_fallback), (0, 0))
+        }.get(self._dovi_sub_profile(source, index, allow_tool_fallback=allow_tool_fallback,
+                                     cancel_event=cancel_event), (0, 0))
         record = DolbyVisionConfigRecord(
             profile=profile, rpu_present=True, el_present=profile == 7, bl_present=True, bl_signal_compat_id=compat_id,
             level=sanitize_dovi_level(minimum_dovi_level(
@@ -3949,7 +3983,7 @@ class EncodeWorkflow(QObject):
                 config = dataclasses.replace(config, subtitle_tracks=subtitles)
         config = split_duplicate_lines(config, work_dir_alias(
             work_dir, warn=lambda message: self.log_message.emit("WARN", message)))
-        config = self.resolve_dovi_sources(config, allow_tool_fallback=True)
+        config = self.resolve_dovi_sources(config, allow_tool_fallback=True, signals=signals)
         primary = self._primary_video_settings(config)
         if primary.p5_to_hdr10 and _is_nvencc_codec_runtime(primary.codec):
             self._ensure_nvencc_p5_probe(work_dir)
@@ -5464,6 +5498,7 @@ class EncodeWorkflow(QObject):
                 track_offset_ms=lambda lookup, **kwargs: _track_offset_ms_plan(lookup, **kwargs),
                 offset_input_args=self._offset_input_args,
                 parallel_video_worker_thread_count=self._parallel_video_worker_thread_count,
+                copied_video_tag_args=self._copied_video_tag_args,
                 video_encode_resource_key=self._video_encode_resource_key,
                 parallel_video_min_available_ram_bytes=self._parallel_video_min_available_ram_bytes,
                 video_prep_estimated_ram_bytes=self._video_prep_estimated_ram_bytes,
@@ -6051,6 +6086,7 @@ class EncodeWorkflow(QObject):
                 prepare_container_metadata_inputs=self._prepare_container_metadata_inputs,
                 append_stream_maps_and_attachments=self._append_stream_maps_and_attachments,
                 append_container_metadata_args=self._append_container_metadata_args,
+                copied_video_tag_args=self._copied_video_tag_args,
             )
         ).build(
             config,

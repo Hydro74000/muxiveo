@@ -125,6 +125,8 @@ class MultiVideoPipelineRunnerCallbacks:
     regenerate_hdr10plus: Callable[..., VideoEncodeSettings] | None = None
     #: Départ (s) d'un flux tel que lu par FFmpeg (``stream_start_time``) : compensation des pistes copiées.
     stream_start_time: Callable[[Path, int], float] | None = None
+    #: Étiquettes des pistes copiées d'un MP4 / MOV : ``(fichier, -map)`` dans l'ordre de sortie.
+    copied_video_tag_args: Callable[[list[tuple[Path | str, str]]], list[str]] | None = None
 
 
 class MultiVideoPipelineRunner:
@@ -878,6 +880,9 @@ class MultiVideoPipelineRunner:
                 for out_idx, prepared_input in enumerate(prepared_inputs_ready):
                     final_cmd.extend(["-map", str(prepared_input.map_arg)])
                     final_cmd.extend([f"-c:v:{out_idx}", "copy"])
+                if cb.copied_video_tag_args is not None:
+                    final_cmd.extend(cb.copied_video_tag_args(
+                        [(prepared.path, str(prepared.map_arg)) for prepared in prepared_inputs_ready]))
 
                 cb.append_stream_maps_and_attachments(
                     final_cmd,

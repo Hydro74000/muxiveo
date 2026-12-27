@@ -71,10 +71,10 @@ def plan_storage(
     duration = budget.duration_s
     shares = {id(video): bps for video, bps in budget.video_shares_bps}
     sized = bool(sized_videos(videos))
-    # Mode taille : total fixé, quel que soit le partage.
-    estimated = bool(budget.unknown) and not sized
+    # Mode taille : total fixé, quel que soit le partage, sauf les postes que le budget n'a pas pu déduire.
+    estimated = bool(budget.unknown)
     tracks: list[TrackStorage] = []
-    encoded_total = shared_total = prepared = kept = assembly = 0
+    encoded_total = shared_total = undeducted = prepared = kept = assembly = 0
     for number, video in enumerate(videos, start=1):
         source, index = probes.video_source(config, video), probes.video_stream(video)
         stream = probes.stream_info(source, index)
@@ -96,6 +96,7 @@ def plan_storage(
         encoded_total += encoded
         # Postes déjà comptés par le budget : tout sauf les pistes qu'il répartit et celles dont il ignore le débit.
         shared_total += encoded if id(video) in shares or f"vidéo #{number}" in budget.unknown else 0
+        undeducted += encoded if f"vidéo #{number}" in budget.unknown else 0
 
         if pipeline == PIPELINE_NVENCC_DIRECT:
             route = "nvencc"
@@ -119,7 +120,8 @@ def plan_storage(
 
     unknown_audio = sum(1 for name in budget.unknown if name.startswith("audio"))
     reserved = int((budget.reserved_bps + unknown_audio * _UNKNOWN_AUDIO_BPS) * duration / 8)
-    output = budget.target_size_mb * 1024 * 1024 if sized else reserved + shared_total
+    output = (budget.target_size_mb * 1024 * 1024 + undeducted
+              + int(unknown_audio * _UNKNOWN_AUDIO_BPS * duration / 8) if sized else reserved + shared_total)
     if not (config.duration_s or 0) > 0 and not sized:
         # Durée du job inconnue : les débits du budget ne donnent aucune taille.
         output = encoded_total + sum(

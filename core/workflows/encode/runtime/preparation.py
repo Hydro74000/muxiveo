@@ -57,7 +57,7 @@ class EncodePreparationRunnerCallbacks:
     #: Renseigne le transfert couleur source des pistes vidéo (sortie HDR, VUI).
     resolve_source_color_transfer: Callable[[EncodeConfig], EncodeConfig] | None = None
     #: Sous-profil Dolby Vision et conversion P5 (avant validation, matrice V30).
-    resolve_dovi_sources: Callable[[EncodeConfig], EncodeConfig] | None = None
+    resolve_dovi_sources: Callable[..., EncodeConfig] | None = None
     #: Préparation Dolby Vision au lancement (repli dovi_tool, RPU P5, sonde NVEncC).
     prepare_dovi_sources: Callable[..., EncodeConfig] | None = None
     #: GUI : dossier de travail à garder en cas d'échec, jusqu'à la décision de l'utilisateur.
@@ -137,7 +137,7 @@ class EncodePreparationRunner:
         cb = self._cb
         cb.check_cancelled(prep_signals)
         if cb.resolve_dovi_sources is not None:
-            config = cb.resolve_dovi_sources(config)
+            config = cb.resolve_dovi_sources(config, signals=prep_signals)
         if cb.resolve_source_color_transfer is not None:
             config = cb.resolve_source_color_transfer(config)
         if validate:
