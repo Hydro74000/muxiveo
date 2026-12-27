@@ -3487,6 +3487,9 @@ class EncodeWorkflow(QObject):
         changed = False
         for video in tracks:
             normalize = video.copy_dv and str(video.dovi_profile or "0").strip() == _NORMALIZE_P81
+            if video.codec == "copy" and video.copy_dv and not normalize and self._raw_p81(config, video):
+                video = dataclasses.replace(video, dovi_profile=_NORMALIZE_P81)
+                changed = normalize = True
             # Copy + HDR10+ généré : sous-profil seul (refus P5 / image de base non PQ), flux jamais transformé.
             if video.bluray_base_only or (video.codec == "copy" and not normalize and not _generates_hdr10plus(video)):
                 resolved.append(video)
@@ -3512,6 +3515,12 @@ class EncodeWorkflow(QObject):
         if not changed:
             return config
         return dataclasses.replace(config, video=resolved[0], video_tracks=resolved)
+
+    def _raw_p81(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
+        """P8.1 brut : la copie par la route de normalisation (sans effet sur lui) écrit le record DV qu'il n'a pas."""
+        source = self._video_source_from_settings(config, video)
+        return source.suffix.lower() in RAW_HEVC_SUFFIXES and self._dovi_sub_profile(
+            source, self._video_stream_from_settings(video)) is _DoviSubProfile.P8_1
 
     def _resolve_ffmpeg_dovi_geometry(self, config: EncodeConfig, video: VideoEncodeSettings) -> VideoEncodeSettings:
         """Recadrage Dolby Vision d'un réencodage FFmpeg et recadrage que le RPU doit suivre.
@@ -4399,7 +4408,7 @@ class EncodeWorkflow(QObject):
             if (video.copy_dv and video.codec != "copy" and source.suffix.lower() in RAW_HEVC_SUFFIXES
                     and _sub_profile_from_value(video.dovi_source_profile) is _DoviSubProfile.UNKNOWN):
                 messages.append(f"Piste vidéo #{index} — Dolby Vision profil 8 : {source.name} n'indique pas la courbe "
-                                "de son image de base (PQ ou HLG), compatibilité indéterminée.")
+                                "de son image de base (PQ ou HLG) ; image traitée en PQ, sortie en profil 8.1.")
             _preset_error, preset_warning = _preset_problem(video)
             if preset_warning:
                 messages.append(f"Piste vidéo #{index} — {preset_warning}")
@@ -4513,11 +4522,16 @@ class EncodeWorkflow(QObject):
         try:
             result = run_detection(
                 [self._ffprobe_path(), "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
-                 "-show_entries", "packet=duration:stream=time_base", "-of", "json", str(source)],
+                 "-show_entries", "packet=duration:stream=time_base,r_frame_rate", "-of", "json", str(source)],
                 cancel_event=self._probe_cancel_event, timeout=20, capture_output=True, check=False,
                 **subprocess_text_kwargs())
             payload = json.loads(result.stdout or "{}")
-            rate = 1 / (Fraction(payload["streams"][0]["time_base"]) * int(payload["packets"][0]["duration"]))
+            stream, ticks = payload["streams"][0], int(payload["packets"][0]["duration"])
+            rate = 1 / (Fraction(stream["time_base"]) * ticks)
+            declared = Fraction(str(stream.get("r_frame_rate") or "0").replace("/0", "/1"))
+            # Durée arrondie au tick (144 i/s) : cadence déclarée, ou sa moitié (H.264 l'annonce par champ).
+            rate = next((exact for exact in (declared, declared / 2) if exact and abs(exact / rate - 1) <= Fraction(1, ticks)),
+                        rate)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
             return ""
         if key is not None:

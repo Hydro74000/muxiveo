@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from core.inspector import FileInspector, HDRType
-from core.workflows.encode import EncodeConfig, EncodeWorkflow, QualityMode, VideoEncodeSettings
+from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, QualityMode, VideoEncodeSettings
 from tests.integration._synth import wait_task
 
 FRAMES = 36
@@ -52,6 +52,9 @@ def raw(tmp_path_factory) -> dict[str, Path]:
         _run("dovi_tool", "inject-rpu", "-i", x265(name, params), "-r", work / "p8.bin", "-o", built[f"p8_{name}"])
     _run("dovi_tool", "inject-rpu", "-i", x265("el", _HDR + "smpte2084", "160x96"), "-r", work / "mel.bin", "-o",
          work / "el_rpu.hevc")
+    built["p8_sans_b"] = work / "p8_sans_b.hevc"
+    _run("dovi_tool", "inject-rpu", "-i", x265("base_sans_b", _HDR + "smpte2084:bframes=0"), "-r", work / "p8.bin", "-o",
+         built["p8_sans_b"])
     built["p7"] = work / "p7.hevc"
     _run("dovi_tool", "mux", "--bl", work / "pq.hevc", "--el", work / "el_rpu.hevc", "-o", built["p7"])
     # TS sans descripteur Dolby Vision, en seconde piste (sans images B, FFmpeg n'écrit pas l'autre) : MediaInfo n'y
@@ -154,6 +157,32 @@ def test_raw_stream_without_b_frames_is_copied_at_its_own_rate(raw, tmp_path, ba
                                 "stream=r_frame_rate", "-of", "csv=p=0", config.output)
 
 
+@pytest.mark.parametrize("backend", ["native", "ffmpeg"])
+def test_copied_raw_dolby_vision_gets_its_container_record(raw, tmp_path, backend):
+    """Audio réencodé à côté : la copie d'un P8.1 brut écrit le record absent du flux, image et RPU inchangés."""
+    _run("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=d=1.5", "-c:a", "flac", tmp_path / "son.mkv")
+    video = VideoEncodeSettings(codec="copy", copy_dv=True, source_path=raw["p8_sans_b"])
+    config = EncodeConfig(source=raw["p8_sans_b"], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+                          audio_tracks=[AudioTrackSettings(stream_index=0, codec="aac", bitrate_kbps=96,
+                                                           source_path=tmp_path / "son.mkv")],
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend=backend)
+    workflow = _workflow()
+    assert workflow.validate(config) == []
+    state = wait_task(workflow.run(config), timeout=120.0)
+    assert state["failed"] is None, state["failed"]
+    _assert_source_cadence(config.output)
+    stream = json.loads(_run("ffprobe", "-v", "error", "-show_streams", "-of", "json", config.output))["streams"][0]
+    found = next(side for side in stream["side_data_list"] if "dv_profile" in side)
+    assert (found["dv_profile"], found["dv_bl_signal_compatibility_id"]) == (8, 1)
+
+    images = [[line.split(",")[-1] for line in _run("ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-f",
+                                                    "framemd5", "-").splitlines() if not line.startswith("#")]
+              for path in (raw["p8_sans_b"], config.output)]
+    assert images[0] == images[1] and len(images[0]) == FRAMES
+    _run("dovi_tool", "extract-rpu", "-i", config.output, "-o", tmp_path / "sortie.bin")
+    assert (tmp_path / "sortie.bin").read_bytes() == (raw["p8_sans_b"].parent / "p8.bin").read_bytes()
+
+
 def test_copy_of_a_raw_stream_with_b_frames_is_refused_before_the_job(raw, tmp_path):
     video = VideoEncodeSettings(codec="copy", source_path=raw["p7"])
     config = EncodeConfig(source=raw["p7"], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video])
@@ -164,5 +193,5 @@ def test_undetermined_base_layer_is_reported(raw, tmp_path):
     video = VideoEncodeSettings(codec="libx265", copy_dv=True, source_path=raw["p8_inconnu"])
     config = EncodeConfig(source=raw["p8_inconnu"], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video])
     workflow = _workflow()
-    assert any("compatibilité indéterminée" in line
+    assert any("traitée en PQ" in line
                for line in workflow.config_warnings(workflow.resolve_dovi_sources(config)))

@@ -138,7 +138,8 @@ def video_source_pix_fmt(video: VideoTrack | None) -> str:
 
 def source_dovi_profile(video: VideoTrack | None) -> str:
     """Sous-profil Dolby Vision inspecté (P8.2 SDR…) ; "" inconnu."""
-    profile = sub_profile_from_track(getattr(video, "dovi_profile", None), getattr(video, "dovi_compat_id", None))
+    profile = sub_profile_from_track(getattr(video, "dovi_profile", None), getattr(video, "dovi_compat_id", None),
+                                     getattr(video, "dovi_el_type", None))
     return "" if profile.value == "unknown" else profile.value
 
 

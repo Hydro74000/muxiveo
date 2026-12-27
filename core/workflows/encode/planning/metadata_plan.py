@@ -4,6 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from core.bluray import append_ffmpeg_input_args
+from core.file_types import RAW_VIDEO_SUFFIXES
 from core.workflows.encode.models import ChapterEntryLike, EncodeConfig
 
 from .plan_models import (
@@ -20,8 +21,10 @@ def build_container_metadata_plan(
     resolve_global_tags: Callable[[EncodeConfig], dict[str, str]],
 ) -> ContainerMetadataPlan:
     tag_source: Path | None = None
-    if config.tag_overrides is None and config.tag_sources:
-        tag_source = Path(config.tag_sources[-1])
+    if config.tag_overrides is None:
+        # Un flux vidéo brut n'a aucune balise : il ne remplace pas celles d'un conteneur.
+        tag_source = next((path for path in map(Path, reversed(config.tag_sources))
+                           if path.suffix.lower() not in RAW_VIDEO_SUFFIXES), None)
     return ContainerMetadataPlan(
         tag_source=tag_source,
         tag_overrides_defined=config.tag_overrides is not None,

@@ -176,3 +176,15 @@ def test_build_qt_filter_no_duplicate_extensions() -> None:
     import re
     globs = re.findall(r"\*\.[a-z0-9\-+]+", all_group)
     assert len(globs) == len(set(globs)), f"Doublons : {[g for g in globs if globs.count(g) > 1]}"
+
+
+def test_raw_stream_never_replaces_the_tags_of_a_container(tmp_path):
+    from core.workflows.encode import EncodeConfig, VideoEncodeSettings
+    from core.workflows.encode.planning.metadata_plan import build_container_metadata_plan
+
+    film, raw = tmp_path / "film.mp4", tmp_path / "flux.hevc"
+    config = EncodeConfig(source=film, output=tmp_path / "s.mkv", video=VideoEncodeSettings(codec="libx265"),
+                          tag_sources=[film, raw])
+    assert build_container_metadata_plan(config, resolve_global_tags=lambda _config: {}).tag_source == film
+    config.tag_sources = [raw]
+    assert build_container_metadata_plan(config, resolve_global_tags=lambda _config: {}).tag_source is None

@@ -169,7 +169,8 @@ def _dovi(track: VideoTrack, *, separate_el: bool = False) -> DoviRecord | None:
             rpu=bool(data.get("rpu_present_flag", 1)),
         )
     if track.dovi_profile is not None:
-        return DoviRecord(track.dovi_profile, None, track.dovi_compat_id, True, separate_el, True)
+        el = separate_el or bool(track.dovi_el_type)  # type FEL / MEL lu dans les RPU d'un flux sans record
+        return DoviRecord(track.dovi_profile, None, track.dovi_compat_id, True, el, True)
     return None
 
 

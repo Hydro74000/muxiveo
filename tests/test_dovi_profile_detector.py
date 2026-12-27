@@ -309,3 +309,22 @@ def test_profile_8_compatibility_follows_the_base_layer(transfer, expected):
 def test_other_profiles_ignore_the_base_transfer():
     detected = DoviProfileDetector().parse_dovi_tool_output("Profile: 7 (FEL)\nFrames: 100\n")
     assert DoviProfileDetector.with_base_transfer(detected, "smpte2084") is detected
+
+
+def test_merge_router_reads_the_base_curve_of_an_unsignalled_profile_8():
+    """Donneur brut P8.4 : jamais pris pour un P8 sans exigence d'image de base."""
+    from core.workflows.encode.runtime.dovi_p7_router import DoviP7Router
+
+    detector = DoviProfileDetector()
+    with patch.object(detector, "detect_from_dovi_tool",
+                      return_value=detector.parse_dovi_tool_output("Profile: 8\nFrames: 100\n")):
+        found = {curve: DoviP7Router(detector=detector).analyze(
+            source=Path("film2.hevc"), mi_video={"transfer_characteristics": curve}).sub_profile for curve in ("PQ", "HLG")}
+    assert found == {"PQ": DoviSubProfile.P8_1, "HLG": DoviSubProfile.P8_4}
+
+
+def test_mel_read_in_the_rpu_is_not_shown_as_fel():
+    from core.workflows.encode.dovi_policy import sub_profile_from_track
+
+    assert sub_profile_from_track(7, None, "MEL") is DoviSubProfile.P7_MEL
+    assert sub_profile_from_track(7, 6) is DoviSubProfile.P7_FEL

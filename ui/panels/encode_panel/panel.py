@@ -5216,6 +5216,7 @@ class EncodePanel(QWidget):
         source = self._selected_video_track()
         sub_profile = sub_profile_from_track(
             getattr(source, "dovi_profile", None), getattr(source, "dovi_compat_id", None),
+            getattr(source, "dovi_el_type", None),
         )
         codec = str(self._codec_combo.currentData() or "libx265")
         from core.workflows.encode.dovi_policy import wants_fel_bake

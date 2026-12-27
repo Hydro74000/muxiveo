@@ -64,7 +64,7 @@ def sub_profile_from_value(value: str | None) -> DoviSubProfile:
         return DoviSubProfile.UNKNOWN
 
 
-def sub_profile_from_track(profile: int | None, compat_id: int | None) -> DoviSubProfile:
+def sub_profile_from_track(profile: int | None, compat_id: int | None, el_type: str | None = None) -> DoviSubProfile:
     """Sous-profil depuis le profil / compat id d'une piste inspectée (``VideoTrack``)."""
     try:
         number = int(profile or 0)
@@ -73,7 +73,7 @@ def sub_profile_from_track(profile: int | None, compat_id: int | None) -> DoviSu
     if number == 5:
         return DoviSubProfile.P5
     if number == 7:
-        return DoviSubProfile.P7_FEL
+        return DoviSubProfile.P7_MEL if el_type == "MEL" else DoviSubProfile.P7_FEL
     if number == 8:
         return {
             0: DoviSubProfile.P8_0,

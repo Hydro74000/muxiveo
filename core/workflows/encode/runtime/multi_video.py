@@ -487,9 +487,7 @@ class MultiVideoPipelineRunner:
             if dv_processing and rpu_bin.exists():
                 dovi_out = work_dir / f"video_{index}.dovi.hevc"
                 run_cmd([
-                    cb.bins["dovi_tool"],
-                    "-m", video.dovi_profile,
-                    "inject-rpu",
+                    cb.bins["dovi_tool"], "inject-rpu",
                     "-i", str(current_hevc),
                     "-r", str(rpu_bin),
                     "-o", str(dovi_out),

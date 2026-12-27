@@ -84,7 +84,10 @@ class DoviP7Router:
         """
         result = self._detector.detect_from_mediainfo(mi_video)
         if result.sub_profile == DoviSubProfile.UNKNOWN and fallback_to_dovi_tool:
-            result = self._detector.detect_from_dovi_tool(source)
+            # Le RPU d'un profil 8 ne dit pas sa compatibilité : courbe de l'image de base (P8.4 sur HLG).
+            transfer = str((mi_video or {}).get("transfer_characteristics") or "").strip().upper()
+            result = DoviProfileDetector.with_base_transfer(
+                self._detector.detect_from_dovi_tool(source), {"PQ": "smpte2084", "HLG": "arib-std-b67"}.get(transfer, ""))
         return self.decide(result.sub_profile)
 
     @staticmethod

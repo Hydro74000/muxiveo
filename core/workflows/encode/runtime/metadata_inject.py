@@ -60,6 +60,7 @@ from core.workflows.encode.runtime.hevc_sei_normalizer import (
     strip_pic_timing_from_annexb_file,
 )
 from core.workflows.encode.runtime.static_hdr_estimator import StaticHdrEstimate
+from core.workflows.encode.runtime.video_preparation import raw_input_rate_args
 from core.matroska.editors.dovi import (
     DolbyVisionConfigRecord,
     MatroskaDoviBlockAdditionEditor,
@@ -508,7 +509,7 @@ class MetadataInjectRunner:
                     # d'origine fournit le timing, ses blocs sont remplacés un pour un.
                     cb.log_step(6, "Copie de la piste vidéo source (horodatage d'origine)")
                     signals.progress.emit("Copie de la piste vidéo source…")
-                    timed_cmd = [cb.ffmpeg_bin, "-nostdin", "-y"]
+                    timed_cmd = [cb.ffmpeg_bin, "-nostdin", "-y", *raw_input_rate_args(video, selected_video_source)]
                     append_ffmpeg_input_args(timed_cmd, selected_video_source)
                     timed_cmd.extend([
                         "-map", f"0:{int(selected_video_stream)}", "-c:v", "copy",
@@ -796,18 +797,9 @@ class MetadataInjectRunner:
                     cur_size = current_hevc.stat().st_size
                     out_dv = _alloc("enc_dv.hevc", cur_size)
                     signals.progress.emit("Injection RPU Dolby Vision…")
-                    # `-m` est sans effet sur `inject-rpu` (dovi_tool 2.3) : le RPU
-                    # est déjà P8.1 (flux converti ou RPU converti ci-dessus) ; compat id porté par le record Matroska.
-                    inject_mode = video.dovi_profile
-                    if (
-                        p7_router_decision is not None
-                        and p7_router_decision.conversion_needed
-                        and inject_mode == "0"
-                    ):
-                        inject_mode = "2"
+                    # RPU déjà P8.1 (flux converti ou RPU converti ci-dessus) ; compat id porté par le record Matroska.
                     inject_cmd = [
                         cb.bins["dovi_tool"],
-                        "-m", inject_mode,
                         "inject-rpu",
                         "-i", str(current_hevc),
                         "-r", str(rpu_bin),
