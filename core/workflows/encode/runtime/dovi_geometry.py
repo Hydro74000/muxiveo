@@ -24,10 +24,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
-from core.bluray import append_ffmpeg_input_args
-from core.matroska.reader import strict_demuxer_reads_tracks
-from core.pipeline_command import PipelineCommand
-from core.runner import TaskCancelledError
+from core.metadata_tools import run_metadata_tool
 from core.subprocess_utils import subprocess_text_kwargs
 
 from core.workflows.encode.models import EncodeError, VideoCropSettings, VideoEncodeSettings, VideoResizeSettings
@@ -211,52 +208,17 @@ def _probe_rpu_frame_count(
 
 def extract_dovi_rpu(
     *, source: Path, stream_index: int, ffmpeg_bin: str, dovi_tool_bin: str,
-    output_rpu: Path, work_dir: Path, run_cmd: Callable[[list[str]], object],
-    cleanup_paths: list[Path], mode: str | None = None,
+    output_rpu: Path, run_cmd: Callable[[list[str]], object], mode: str | None = None,
 ) -> Path:
-    """Follow the standard metadata workflow: container -> Annex B -> RPU.
+    """RPU de la piste choisie, lu dans la source ou par un tube FFmpeg (aucun fichier HEVC intermédiaire).
 
-    dovi_tool accepts MKV for extraction only (first video on older versions).
-    Other containers and explicitly selected streams go through FFmpeg first.
     ``mode`` : mode RPU de dovi_tool (``"3"`` : P5 converti en P8.1 à l'extraction,
     identique octet pour octet à ``-m 3 convert`` puis extraction).
     """
-    mode_args = ["-m", str(mode)] if mode else []
+    tool = [dovi_tool_bin, *(["-m", str(mode)] if mode else []), "extract-rpu"]
     output_rpu.unlink(missing_ok=True)
-
-    def piped() -> None:
-        # Flux Annex B par FFmpeg, en pipe (aucun fichier HEVC intermédiaire).
-        decode = [ffmpeg_bin, "-nostdin", "-loglevel", "error"]
-        append_ffmpeg_input_args(decode, source)
-        decode.extend(["-map", f"0:{stream_index}", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "-"])
-        output_rpu.unlink(missing_ok=True)
-        run_cmd(PipelineCommand([dovi_tool_bin, *mode_args, "extract-rpu", "-", "-o", str(output_rpu)], [decode]))
-
-    suffix = source.suffix.lower()
-    if suffix == ".mkv" and stream_index == 0 and not strict_demuxer_reads_tracks(source):
-        # Lecteur Matroska de dovi_tool (matroska-demuxer) : seul le premier
-        # SeekHead est suivi. Second SeekHead non chaîné (RFC 9559 §6.3 non
-        # respectée : anciens Muxiveo, autres outils) → « can't find Element: Tracks ».
-        piped()
-    elif suffix in {".mkv", ".hevc", ".h265", ".265", ".x265"} and stream_index == 0:
-        try:
-            run_cmd([dovi_tool_bin, *mode_args, "extract-rpu", "-i", str(source), "-o", str(output_rpu)])
-        except TaskCancelledError:
-            raise
-        except Exception:
-            if suffix != ".mkv":
-                raise
-            piped()  # autre limite du lecteur Matroska de dovi_tool
-    else:
-        meta_input = work_dir / "source_meta.hevc"
-        cleanup_paths.append(meta_input)
-        cmd = [ffmpeg_bin, "-nostdin", "-y"]
-        append_ffmpeg_input_args(cmd, source)
-        cmd.extend(["-map", f"0:{stream_index}", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb",
-                    "-f", "hevc", str(meta_input)])
-        run_cmd(cmd)
-        run_cmd([dovi_tool_bin, *mode_args, "extract-rpu", "-i", str(meta_input), "-o", str(output_rpu)])
-        meta_input.unlink(missing_ok=True)
+    run_metadata_tool([*tool, "-i", str(source), "-o", str(output_rpu)], [*tool, "-", "-o", str(output_rpu)],
+                      source=source, stream_index=stream_index, ffmpeg_bin=ffmpeg_bin, run_cmd=run_cmd)
     if output_rpu.is_file() and output_rpu.stat().st_size == 0:
         raise EncodeError(f"Dolby Vision : l'extraction du RPU depuis '{source.name}' a produit un fichier vide.")
     return output_rpu

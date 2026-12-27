@@ -47,8 +47,6 @@ class TrackStorage:
     #: ``direct`` (aucun fichier intermédiaire), ``video`` (vidéo seule, puis assemblage), ``inject`` (vidéo, Annex B
     #: et flux injectés), ``normalize`` (copie convertie en P8.1), ``nvencc`` (artefact, réécrit si ``rewritten``).
     route: str
-    #: Flux source écrit en Annex B pour y lire RPU ou HDR10+.
-    metadata_copy: bool = False
     rewritten: bool = False
 
 
@@ -57,7 +55,7 @@ def _track_stages(track: TrackStorage) -> tuple[tuple[tuple[str, int], ...], int
     video, source = track.encoded, track.source
     if track.route == "direct":
         return (), 0
-    stages: list[tuple[str, int]] = [("lecture des métadonnées", source)] if track.metadata_copy else []
+    stages: list[tuple[str, int]] = []
     if track.route == "normalize":
         # Annex B puis flux converti ; copie de la piste à côté du flux converti.
         stages += [("conversion en P8.1", 2 * source), ("injection des métadonnées", 2 * source)]

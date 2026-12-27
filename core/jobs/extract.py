@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from core.bluray import append_ffmpeg_input_args, ffmpeg_input_args
+from core.bluray import ffmpeg_input_args
 from core.bluray_dovi import BluRayDolbyVision
 from core.extractor import ExtractPlan, TrackExtractor
 from core.inspector import FileInfo, HDRType
@@ -30,6 +30,7 @@ from core.output_commit import (
     OutputReservation,
     reserve_candidate,
 )
+from core.metadata_tools import annexb_command
 from core.pipeline_command import PipelineCommand
 from core.service.context import CancelToken
 from core.service.errors import ApiError, ErrorCode
@@ -308,12 +309,6 @@ def skip_reasons(info: FileInfo, plans: Sequence[ExtractionPlan]) -> list[tuple[
 # ---------------------------------------------------------------------------
 
 
-def _annexb(ffmpeg: str, path: Path, stream_index: int, output: str = "-") -> list[str]:
-    decode = [ffmpeg, "-nostdin", "-y", "-loglevel", "error"]
-    append_ffmpeg_input_args(decode, path)
-    return decode + ["-map", f"0:{stream_index}", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", output]
-
-
 def layer_commands(layer: str, tools: ExtractTools, path: Path, stream_index: int, output: Path,
                    scratch: Path, *, physical_layer_index: int | None = None) -> list[Any]:
     """Commandes d'une couche HDR à essayer dans l'ordre : lecture directe par l'outil, puis flux Annex B.
@@ -324,9 +319,9 @@ def layer_commands(layer: str, tools: ExtractTools, path: Path, stream_index: in
 
     if layer in ("el", "bl"):
         if physical_layer_index is not None:
-            return [_annexb(tools.ffmpeg, path, physical_layer_index, str(output))]
+            return [annexb_command(tools.ffmpeg, path, physical_layer_index, str(output))]
         args = ["--el-only", "-e", str(output)] if layer == "el" else ["-b", str(output), "-e", str(scratch)]
-        return [PipelineCommand([tools.dovi_tool, "demux", "-", *args], [_annexb(tools.ffmpeg, path, stream_index)])]
+        return [PipelineCommand([tools.dovi_tool, "demux", "-", *args], [annexb_command(tools.ffmpeg, path, stream_index)])]
     if layer == "rpu":
         direct = [tools.dovi_tool, "extract-rpu", "-i", str(path), "-o", str(output)]
         piped: list[str] = [tools.dovi_tool, "extract-rpu", "-", "-o", str(output)]
@@ -334,7 +329,7 @@ def layer_commands(layer: str, tools: ExtractTools, path: Path, stream_index: in
         direct = [tools.hdr10plus_tool, "extract", str(path), "-o", str(output)]
         piped = [tools.hdr10plus_tool, "extract", "-o", str(output), "-"]
     input_index = stream_index if physical_layer_index is None else physical_layer_index
-    pipe = PipelineCommand(piped, [_annexb(tools.ffmpeg, path, input_index)])
+    pipe = PipelineCommand(piped, [annexb_command(tools.ffmpeg, path, input_index)])
     if physical_layer_index is not None or not direct_tool_input(path, stream_index):
         return [pipe]
     # MKV : le lecteur Matroska des outils peut encore refuser le fichier → repli en pipe.

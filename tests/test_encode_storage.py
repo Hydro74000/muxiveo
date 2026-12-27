@@ -50,7 +50,6 @@ def test_phases_of_each_route():
     assert peak(TrackStorage(10, 60, "direct")) == 0
     assert peak(TrackStorage(10, 60, "video")) == 10
     assert peak(TrackStorage(10, 60, "inject")) == 20
-    assert peak(TrackStorage(10, 60, "inject", metadata_copy=True)) == 60
     assert peak(TrackStorage(60, 60, "normalize")) == 120
     assert peak(TrackStorage(10, 60, "nvencc")) == 10
     assert peak(TrackStorage(10, 60, "nvencc", rewritten=True)) == 30
@@ -100,14 +99,14 @@ def test_bitrate_and_source_statistics_give_the_sizes(tmp_path, monkeypatch):
     assert estimated and phases[0].work_bytes == 2 * 60 * GB  # sans débit cible : flux source
 
 
-def test_mp4_metadata_copy_is_counted_and_target_size_bounds_the_output(tmp_path, monkeypatch):
+def test_mp4_metadata_need_no_copy_and_target_size_bounds_the_output(tmp_path, monkeypatch):
     source = _source(tmp_path, 20 * GB, "film.mp4")
     video = VideoEncodeSettings(codec="libx265", copy_dv=True, quality_mode=QualityMode.SIZE, target_size_mb=4096)
     config = EncodeConfig(source=source, output=tmp_path / "o.mkv", video=video, duration_s=8000.0,
                           copy_subtitles=False)
     phases, estimated = _phases(config, {0: {"bit_rate": "19000000"}}, monkeypatch)
     assert not estimated
-    assert phases[0].work_bytes == 19 * GB  # Annex B de la source, plus gros que l'encodage
+    assert phases[0].work_bytes == pytest.approx(2 * 4096 * 1024 ** 2, rel=0.011)  # rien de la source sur disque
     assert phases[-1].output_bytes == pytest.approx(4096 * 1024 ** 2, rel=0.011)
 
 

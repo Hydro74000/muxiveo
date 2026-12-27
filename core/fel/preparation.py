@@ -104,8 +104,8 @@ def prepare_fel(
         else:
             rpu = work_dir / f"fel_original_{index}.bin"
             extract_dovi_rpu(source=source, stream_index=video.stream_index, ffmpeg_bin=ffmpeg,
-                             dovi_tool_bin=dovi, output_rpu=rpu, work_dir=work_dir,
-                             run_cmd=run, cleanup_paths=[], mode="0")
+                             dovi_tool_bin=dovi, output_rpu=rpu,
+                             run_cmd=run, mode="0")
         kind = engine.classify(rpu, cancelled)
         if kind != "fel":
             if video.bluray_dovi_el_type == "FEL":

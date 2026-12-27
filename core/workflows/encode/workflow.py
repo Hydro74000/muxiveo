@@ -4034,9 +4034,7 @@ class EncodeWorkflow(QObject):
                 ffmpeg_bin=self._ffmpeg,
                 dovi_tool_bin=dovi_bin,
                 output_rpu=rpu,
-                work_dir=work_dir,
                 run_cmd=run,
-                cleanup_paths=[],
                 mode="3",
             )
             if complete_rpu and video.copy_dv:
@@ -4220,8 +4218,8 @@ class EncodeWorkflow(QObject):
         self.log_message.emit("INFO", f"Piste vidéo #{index} — extraction du RPU Dolby Vision (L1 du HDR10+)…")
         extract_dovi_rpu(
             source=source, stream_index=self._video_stream_from_settings(video), ffmpeg_bin=self._ffmpeg,
-            dovi_tool_bin=self._bins.get("dovi_tool") or "dovi_tool", output_rpu=rpu, work_dir=work_dir,
-            run_cmd=run, cleanup_paths=[], mode="0",
+            dovi_tool_bin=self._bins.get("dovi_tool") or "dovi_tool", output_rpu=rpu,
+            run_cmd=run, mode="0",
         )
         return self._complete_source_rpu(config, video, rpu, index=index, run=run, signals=signals, source=source)
 
@@ -4243,8 +4241,8 @@ class EncodeWorkflow(QObject):
         self.log_message.emit("INFO", f"Piste vidéo #{index} — extraction du RPU Dolby Vision de la source…")
         extract_dovi_rpu(
             source=source, stream_index=self._video_stream_from_settings(video), ffmpeg_bin=self._ffmpeg,
-            dovi_tool_bin=self._bins.get("dovi_tool") or "dovi_tool", output_rpu=rpu, work_dir=work_dir,
-            run_cmd=run, cleanup_paths=[], mode="0",
+            dovi_tool_bin=self._bins.get("dovi_tool") or "dovi_tool", output_rpu=rpu,
+            run_cmd=run, mode="0",
         )
         rpu = self._complete_source_rpu(config, video, rpu, index=index, run=run, signals=signals, source=source)
         return dataclasses.replace(video, source_rpu_path=rpu)

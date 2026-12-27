@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from core.bluray import append_ffmpeg_input_args, ffprobe_input_args
 from core.matroska.editors.dovi import minimum_dovi_level
-from core.matroska.reader import strict_demuxer_reads_tracks
+from core.metadata_tools import run_metadata_tool
 from core.subprocess_utils import ProbeCancelledError, run_detection, subprocess_text_kwargs
 from core.pipeline_command import PipelineCommand, command_stages
 from core.version import MVO_RIFE_CONTRACT
@@ -1474,36 +1474,14 @@ def required_dovi_level(ffprobe_bin: str, source: Path, stream_index: int, ratio
 
 
 def extract_hdr10plus_metadata(
-    *,
-    source: Path,
-    stream_index: int,
-    ffmpeg_bin: str,
-    hdr10plus_bin: str,
-    output_json: Path,
-    work_dir: Path,
+    *, source: Path, stream_index: int, ffmpeg_bin: str, hdr10plus_bin: str, output_json: Path,
     run_cmd: Callable[[list[str]], object],
-    cleanup_paths: list[Path],
 ) -> Path:
-    """Extrait le JSON HDR10+ (MKV/HEVC direct, autres conteneurs via Annex B).
-
-    MKV dont Tracks échappe au premier SeekHead (lecteur strict de hdr10plus_tool) : Annex B.
-    """
-    meta_input = source
-    if (
-        source.suffix.lower() not in {".mkv", ".hevc", ".h265", ".265", ".x265"} or stream_index != 0
-        or (source.suffix.lower() == ".mkv" and not strict_demuxer_reads_tracks(source))
-    ):
-        meta_input = work_dir / "source_hdr10plus.hevc"
-        cleanup_paths.append(meta_input)
-        cmd = [ffmpeg_bin, "-nostdin", "-y"]
-        append_ffmpeg_input_args(cmd, source)
-        cmd.extend(["-map", f"0:{stream_index}", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb",
-                    "-f", "hevc", str(meta_input)])
-        run_cmd(cmd)
+    """JSON HDR10+ de la piste choisie, lu dans la source ou par un tube FFmpeg (aucun fichier HEVC intermédiaire)."""
     output_json.unlink(missing_ok=True)
-    run_cmd([hdr10plus_bin, "extract", str(meta_input), "-o", str(output_json)])
-    if meta_input != source:
-        meta_input.unlink(missing_ok=True)
+    run_metadata_tool([hdr10plus_bin, "extract", str(source), "-o", str(output_json)],
+                      [hdr10plus_bin, "extract", "-o", str(output_json), "-"],
+                      source=source, stream_index=stream_index, ffmpeg_bin=ffmpeg_bin, run_cmd=run_cmd)
     return output_json
 
 

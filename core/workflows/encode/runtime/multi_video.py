@@ -14,7 +14,7 @@ from core.runner import TaskCancelledError, TaskSignals
 from core.subprocess_utils import run_cancellable_capture
 from core.workflows.common.validation_override import ValidationOverride, accept_validation_override
 from core.workflows.encode.runtime.dovi_geometry import (
-    convert_p7_rpu_to_p81, crop_dovi_rpu, dovi_geometry_edit_json, prepared_source_rpu,
+    convert_p7_rpu_to_p81, crop_dovi_rpu, dovi_geometry_edit_json, extract_dovi_rpu, prepared_source_rpu,
 )
 from core.workflows.encode.runtime.frame_count_guard import FrameCountGuard, FrameCountAuditError, MetadataAdjustment
 from core.workdir import remove_path
@@ -43,13 +43,13 @@ from core.fel.hdr10plus import (
 )
 from core.workflows.encode.interpolation import (
     expand_dynamic_hdr_metadata,
+    extract_hdr10plus_metadata,
     ffprobe_beside,
     required_dovi_level,
     resolve_frame_ratio,
     stream_start_offset,
 )
 from core.matroska.editors.dovi import DolbyVisionConfigRecord
-from core.matroska.reader import strict_demuxer_reads_tracks
 from core.workflows.encode.dovi_policy import dovi_output_compat_id_for, rpu_extract_mode
 from core.matroska.hevc.access_units import HevcStreamCancelled
 from core.matroska.hevc.payload_rewriter import MatroskaHevcPayloadRewriter, discarded_nal_message
@@ -220,39 +220,10 @@ class MultiVideoPipelineRunner:
             hdr10p_json = work_dir / f"video_{index}.hdr10plus.json"
             enc_video_mkv = work_dir / f"video_{index}.enc.mkv"
             current_hevc = work_dir / f"video_{index}.enc.hevc"
-            # dovi_tool / hdr10plus_tool n'acceptent que MKV ou HEVC annexB et lisent
-            # la première piste vidéo : pré-extraction du flux sélectionné pour
-            # MP4/MOV/TS/... (BSF hevc_mp4toannexb) ou une autre piste que la première.
-            _RAW_HEVC_EXT = {".hevc", ".h265", ".265", ".x265"}
-            src_ext = source.suffix.lower()
             stream_index = int(spec.stream_index)
-            needs_annexb = (
-                (src_ext not in _RAW_HEVC_EXT and src_ext != ".mkv") or stream_index != 0
-                # MKV dont Tracks échappe au premier SeekHead : illisible par dovi_tool / hdr10plus_tool.
-                or (src_ext == ".mkv" and not strict_demuxer_reads_tracks(source))
-            )
             # FEL : le RPU original extrait à la préparation évite une relecture complète de la source.
             fel_rpu = video.fel_context.original_rpu if video.fel_context is not None else None
             reuse_fel_rpu = bool(dv_processing and fel_rpu is not None and fel_rpu.is_file())
-            # RPU de la source extrait (et complété) à la préparation : dérivé sans relecture.
-            prepared_rpu = bool(dv_processing and video.source_rpu_path is not None and video.source_rpu_path.is_file())
-            # HDR10+ généré : JSON préparé, aucune lecture HDR10+ de la source.
-            if needs_annexb and ((dv_processing and not reuse_fel_rpu and not prepared_rpu)
-                                 or hdr10plus_from_source(video)):
-                annexb_src = work_dir / f"video_{index}.source.hevc"
-                annexb_cmd = [cb.ffmpeg_bin, "-nostdin", "-y"]
-                append_ffmpeg_input_args(annexb_cmd, source)
-                annexb_cmd.extend([
-                    "-map", f"0:{stream_index}", "-c", "copy",
-                    "-bsf:v", "hevc_mp4toannexb",
-                    "-f", "hevc", str(annexb_src),
-                ])
-                with space.writing(annexb_src, produced_bytes([source]), estimated=True):
-                    run_cmd(annexb_cmd, f"annexb-extract-{index}")
-                local_cleanup.append(annexb_src)
-                meta_input = annexb_src
-            else:
-                meta_input = source
             if dv_processing:
                 if reuse_fel_rpu and fel_rpu is not None and convert_p7_rpu_to_p81(
                     dovi_tool_bin=cb.bins["dovi_tool"], rpu_bin=fel_rpu, output_rpu=rpu_bin,
@@ -261,17 +232,14 @@ class MultiVideoPipelineRunner:
                     # Mode 2 par l'éditeur : octet pour octet identique à « -m 2 extract-rpu ».
                     local_cleanup.append(rpu_bin)
                 else:
-                    if reuse_fel_rpu and needs_annexb:
-                        raise EncodeError("Dolby Vision : RPU FEL original inattendu (profil autre que 7).")
                     mode = rpu_extract_mode(video)
                     if prepared_source_rpu(
                         video, dovi_tool_bin=cb.bins["dovi_tool"], target=rpu_bin, mode=mode,
                         run_cmd=lambda cmd: run_cmd(cmd, f"dovi-source-rpu-{index}"),
                     ) is None:
-                        run_cmd([
-                            cb.bins["dovi_tool"], *(["-m", mode] if mode else []), "extract-rpu",
-                            "-i", str(meta_input), "-o", str(rpu_bin),
-                        ], f"dovi-extract-{index}")
+                        extract_dovi_rpu(source=source, stream_index=stream_index, ffmpeg_bin=cb.ffmpeg_bin,
+                                         dovi_tool_bin=cb.bins["dovi_tool"], output_rpu=rpu_bin, mode=mode,
+                                         run_cmd=lambda cmd: run_cmd(cmd, f"dovi-extract-{index}"))
                     local_cleanup.append(rpu_bin)
                     rpu_p81 = rpu_bin.with_name(f"{rpu_bin.stem}.p81.bin")
                     # Source au record P8 portant un RPU P7 : image réencodée sans couche d'amélioration.
@@ -293,10 +261,9 @@ class MultiVideoPipelineRunner:
             # FEL intégré avec HDR10+ recalculé : JSON généré après l'encodage (statistiques du plugin).
             fel_statistics = fel_statistics_path(video)
             if hdr10plus_from_source(video) and not hdr10plus_recomputed(video):
-                run_cmd([
-                    cb.bins["hdr10plus_tool"], "extract",
-                    str(meta_input), "-o", str(hdr10p_json),
-                ], f"hdr10plus-extract-{index}")
+                extract_hdr10plus_metadata(source=source, stream_index=stream_index, ffmpeg_bin=cb.ffmpeg_bin,
+                                           hdr10plus_bin=cb.bins["hdr10plus_tool"], output_json=hdr10p_json,
+                                           run_cmd=lambda cmd: run_cmd(cmd, f"hdr10plus-extract-{index}"))
                 local_cleanup.append(hdr10p_json)
             elif generates_hdr10plus(video) and not hdr10plus_recomputed(video):
                 # HDR10+ généré à la préparation (indexé sur la source) : copie étendue ci-dessous.
@@ -451,9 +418,7 @@ class MultiVideoPipelineRunner:
                     ),
                 )
                 audit = guard.audit(
-                    source=meta_input, encoded=current_hevc,
-                    # Source lue directement (génération seule) : flux sélectionné, pas le premier.
-                    source_stream_index=None if meta_input != source else stream_index,
+                    source=source, encoded=current_hevc, source_stream_index=stream_index,
                     rpu_bin=rpu_bin if dv_processing else None,
                     hdr10p_json=hdr10p_json if outputs_hdr10plus(video) else None,
                     known_encoded_frames=skeleton_result.blocks_written,

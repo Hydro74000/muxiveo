@@ -5,7 +5,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.bluray import append_ffmpeg_input_args
 from core.hdr_inspection.audit import Finding, audit
 from core.hdr_inspection.cache import InspectionCache
 from core.hdr_inspection.dovi import DoviAnalysis, parse_dovi_export
@@ -13,16 +12,13 @@ from core.hdr_inspection.hdr10p import Hdr10PlusAnalysis, parse_hdr10plus_json
 from core.hdr_inspection.snapshot import HdrSnapshot, build_snapshot
 from core.i18n import translate_text
 from core.inspector import FileInfo
-from core.matroska.reader import strict_demuxer_reads_tracks
-from core.pipeline_command import PipelineCommand
+from core.metadata_tools import direct_tool_input as direct_tool_input, run_metadata_tool
 from core.runner import TaskCancelledError
 
 #: Lance une commande (liste ou ``PipelineCommand``), lève en cas d'échec ou d'annulation.
 RunCommand = Callable[[object], object]
 #: Début d'étape : libellé, début et part de la progression globale (0–1).
 StepCallback = Callable[[str, float, float], None]
-#: Conteneurs lus directement par dovi_tool / hdr10plus_tool (premier flux seulement).
-_DIRECT_SUFFIXES = {".mkv", ".hevc", ".h265", ".265", ".x265"}
 
 
 class InspectionCancelled(Exception):
@@ -45,15 +41,6 @@ def snapshot_report(info: FileInfo, stream_index: int | None = None) -> Inspecti
     """Niveau 1 : en-têtes seuls, instantané."""
     snapshot = build_snapshot(info, stream_index)
     return InspectionReport(snapshot, findings=audit(snapshot))
-
-
-def direct_tool_input(path: Path, stream_index: int) -> bool:
-    """Vrai si dovi_tool / hdr10plus_tool peuvent lire ``path`` eux-mêmes (premier flux HEVC brut ou MKV lisible).
-
-    Un MKV lu directement peut encore échouer (limites du lecteur Matroska des outils) : repli en pipe Annex B.
-    """
-    suffix = path.suffix.lower()
-    return stream_index == 0 and suffix in _DIRECT_SUFFIXES and (suffix != ".mkv" or strict_demuxer_reads_tracks(path))
 
 
 class DynamicInspector:
@@ -130,17 +117,7 @@ class DynamicInspector:
 
     def _extract(self, path: Path, stream_index: int, direct: list[str], piped: list[str]) -> None:
         """Lecture directe par l'outil si possible, sinon flux Annex B de FFmpeg en pipe (aucun fichier HEVC)."""
-        if direct_tool_input(path, stream_index):
-            try:
-                self._run(direct)
-                return
-            except Exception:
-                if path.suffix.lower() != ".mkv":
-                    raise  # autre limite du lecteur Matroska des outils : repli en pipe
-        decode = [self._ffmpeg, "-nostdin", "-loglevel", "error"]
-        append_ffmpeg_input_args(decode, path)
-        decode += ["-map", f"0:{stream_index}", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "-"]
-        self._run(PipelineCommand(piped, [decode]))
+        run_metadata_tool(direct, piped, source=path, stream_index=stream_index, ffmpeg_bin=self._ffmpeg, run_cmd=self._run)
 
     def _dovi(self, path: Path, stream_index: int, start: float, span: float) -> DoviAnalysis:
         rpu = self._work / "inspection.rpu"

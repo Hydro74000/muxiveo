@@ -420,15 +420,14 @@ class _Multi:
                           signals=self.signals, run_cmd=self.tool)
 
 
-def test_multi_unexpected_fel_rpu_on_a_non_first_stream_is_refused(tmp_path):
+def test_multi_unexpected_fel_rpu_is_read_again_from_the_selected_stream(tmp_path):
     run = _Multi(tmp_path)
     original = tmp_path / "original.rpu.bin"
     original.write_bytes(b"\x00" * 64)
     fel = FelExecution(source=Mock(), original_rpu=original, original_max_cll="1000,400", original_light_source="")
     spec = dataclasses.replace(run.spec(copy_dv=True, fel_context=fel), stream_index=1)
-    with pytest.raises(EncodeError, match="RPU FEL original inattendu"):
-        run.prepare(spec)
-    assert not any("dovi_tool" in cmd for _, cmd in run.commands)
+    run.prepare(spec)
+    assert [Path(cmd[-1]).name for label, cmd in run.commands if label.startswith("dovi-extract")] == ["video_1.rpu.bin"]
 
 
 def test_multi_native_assembly_refuses_a_missing_dolby_vision_record(tmp_path):

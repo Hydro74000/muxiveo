@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from core.dovi_profile_detector import DoviProfileDetector
+from core.pipeline_command import PipelineCommand
 from core.workflows.encode.runtime.crop_detector import detect_black_bars_ffmpeg
 from core.workflows.encode.runtime.dovi_geometry import align_dovi_rpu_geometry, extract_dovi_rpu
 
@@ -19,6 +20,10 @@ pytestmark = pytest.mark.skipif(
 
 
 def run(cmd):
+    if isinstance(cmd, PipelineCommand):
+        [decode] = cmd.upstream
+        stream = subprocess.run(decode, check=True, capture_output=True, timeout=45).stdout
+        return subprocess.run(list(cmd), check=True, capture_output=True, input=stream, timeout=45)
     return subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=45)
 
 
@@ -97,12 +102,10 @@ def variable_mp4(tmp_path, variable_rpu):
 
 def test_real_mp4_extraction_and_seek_sampling(tmp_path, variable_rpu, variable_mp4):
     mp4 = variable_mp4
-    cleanup = []
     raw = extract_dovi_rpu(source=mp4, stream_index=0, ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool",
-                           output_rpu=tmp_path / "extracted.bin", work_dir=tmp_path,
-                           cleanup_paths=cleanup, run_cmd=run)
+                           output_rpu=tmp_path / "extracted.bin", run_cmd=run)
     assert export_all(raw, tmp_path / "mp4_rpu.json") == export_all(variable_rpu, tmp_path / "original.json")
-    assert not (tmp_path / "source_meta.hevc").exists()
+    assert not list(tmp_path.glob("source*.hevc"))
     assert DoviProfileDetector().probe_l5_offsets(mp4) == (0, 0, 0, 0)
 
 
@@ -133,8 +136,7 @@ def test_real_nvencc_preserves_rpu_after_geometry(tmp_path, variable_mp4, operat
     rpu = None
     if geometry.needs_rpu_alignment:
         raw = extract_dovi_rpu(source=variable_mp4, stream_index=0, ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool",
-                               output_rpu=tmp_path / "extracted.bin", work_dir=tmp_path,
-                               cleanup_paths=[], run_cmd=run)
+                               output_rpu=tmp_path / "extracted.bin", run_cmd=run)
         rpu = align_dovi_rpu_geometry(
             dovi_tool_bin="dovi_tool", rpu_input=raw, output_rpu=tmp_path / "aligned.bin",
             crop_offsets=geometry.crop_offsets or (0, 0, 0, 0),
@@ -158,4 +160,4 @@ def test_real_nvencc_preserves_rpu_after_geometry(tmp_path, variable_mp4, operat
 
 def variable_mp4_rpu(source: Path, tmp_path: Path) -> Path:
     return extract_dovi_rpu(source=source, stream_index=0, ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool",
-                            output_rpu=tmp_path / "source.bin", work_dir=tmp_path, cleanup_paths=[], run_cmd=run)
+                            output_rpu=tmp_path / "source.bin", run_cmd=run)

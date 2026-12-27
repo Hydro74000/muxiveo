@@ -685,8 +685,7 @@ class NvenccDirectOutputRunner:
                         rpu = extract_dovi_rpu(
                             source=routing.input_path, stream_index=routing.stream_index,
                             ffmpeg_bin=cb.ffmpeg_bin, dovi_tool_bin=dovi_bin,
-                            output_rpu=target, work_dir=cwd, run_cmd=run_metadata,
-                            cleanup_paths=cleanup_paths,
+                            output_rpu=target, run_cmd=run_metadata,
                             mode=mode,
                         )
                     # Source au record P8 portant un RPU P7 (fichier mal étiqueté).
@@ -781,8 +780,8 @@ class NvenccDirectOutputRunner:
                         _extract_hdr10plus_metadata(
                             source=routing.input_path, stream_index=routing.stream_index,
                             ffmpeg_bin=cb.ffmpeg_bin, hdr10plus_bin=hdr10plus_bin,
-                            output_json=hdr10plus_json_path, work_dir=cwd,
-                            run_cmd=run_interp_metadata, cleanup_paths=cleanup_paths,
+                            output_json=hdr10plus_json_path,
+                            run_cmd=run_interp_metadata,
                         )
                     _expand_dynamic_hdr_metadata(
                         ratio=frame_ratio,

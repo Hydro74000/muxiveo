@@ -314,17 +314,16 @@ def test_rpu_extraction_uses_standard_annexb_workflow(tmp_path, suffix, stream_i
     from core.workflows.encode.runtime.dovi_geometry import extract_dovi_rpu
     calls = []
     source = tmp_path / ("source" + suffix)
-    cleanup = []
     extract_dovi_rpu(source=source, stream_index=stream_index, ffmpeg_bin="configured_ffmpeg",
                      dovi_tool_bin="configured_dovi", output_rpu=tmp_path / "out.bin",
-                     work_dir=tmp_path, cleanup_paths=cleanup, run_cmd=calls.append)
-    assert len(calls) == (2 if annexb else 1)
+                     run_cmd=calls.append)
+    assert len(calls) == 1
     if annexb:
-        assert calls[0][0] == "configured_ffmpeg"
-        assert calls[0][calls[0].index("-map") + 1] == f"0:{stream_index}"
-        assert "hevc_mp4toannexb" in calls[0]
-        assert calls[-1][calls[-1].index("-i") + 1].endswith(".hevc")
-        assert cleanup
+        [decode] = calls[0].upstream
+        assert decode[0] == "configured_ffmpeg"
+        assert decode[decode.index("-map") + 1] == f"0:{stream_index}"
+        assert "hevc_mp4toannexb" in decode and decode[-1] == "-"
+        assert "-" in calls[0] and "-i" not in calls[0]
     else:
         assert str(source) in calls[0]
     assert calls[-1][0] == "configured_dovi"
@@ -371,7 +370,7 @@ def test_direct_runner_edits_rpu_before_encode_and_does_not_zero_it(tmp_path, qt
     assert failures == []
     assert "Extraction RPU Dolby Vision…" in progress_events
     assert "Réalignement RPU Dolby Vision…" in progress_events
-    assert [cmd[0] for cmd in commands] == ["ffmpeg", "dovi_tool", "dovi_tool", "dovi_tool", "nvencc"]
+    assert [cmd[0] for cmd in commands] == ["dovi_tool", "dovi_tool", "dovi_tool", "nvencc"]
     encode = commands[-1]
     assert geometry.crop_offsets is not None
     assert encode[encode.index("--dolby-vision-rpu") + 1].endswith("rpu_aligned.bin")

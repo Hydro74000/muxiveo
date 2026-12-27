@@ -21,8 +21,10 @@ from core.workflows.encode.planning.track_assembly import build_track_input_path
 from core.workflows.encode.planning.plan_models import EncodePlan
 from core.workflows.encode.planning.subtitle_inputs import plan_isolated_subtitle_inputs
 from core.workflows.encode.planning.offsets import track_offset_ms
+from core.file_types import RAW_HEVC_SUFFIXES
 from core.workflows.encode.interpolation import (
     expand_dynamic_hdr_metadata,
+    extract_hdr10plus_metadata,
     ffprobe_beside,
     required_dovi_level,
     resolve_frame_ratio,
@@ -53,7 +55,6 @@ from core.workflows.encode.runtime.dovi_p7_router import DoviP7Router
 from core.workflows.encode.runtime.dovi_geometry import (
     convert_p7_rpu_to_p81, crop_dovi_rpu, extract_dovi_rpu, prepared_source_rpu,
 )
-from core.matroska.reader import strict_demuxer_reads_tracks
 from core.workflows.encode.dovi_policy import P5_COPY_NORMALIZE_ERROR, dovi_output_compat_id_for
 from core.workflows.encode.runtime.hevc_sei_normalizer import (
     strip_pic_timing_from_annexb_file,
@@ -264,9 +265,7 @@ class MetadataInjectRunner:
                                 ffmpeg_bin=cb.ffmpeg_bin,
                                 dovi_tool_bin=cb.bins["dovi_tool"],
                                 output_rpu=rpu_bin,
-                                work_dir=tmp,
                                 run_cmd=lambda c: _run(c),
-                                cleanup_paths=[],
                                 mode="3",
                             )
                         _check()
@@ -365,56 +364,20 @@ class MetadataInjectRunner:
                     cb.log_step(5, "Extraction des métadonnées dynamiques (DoVi/HDR10+)")
                 else:
                     cb.log_step(5, "Préparation de l'injection HDR statique")
-                # dovi_tool / hdr10plus_tool n'acceptent nativement que MKV ou
-                # HEVC annexB brut. Pour MP4/MOV/TS/..., il faut extraire d'abord
-                # en HEVC annexB via ffmpeg + bsf hevc_mp4toannexb, sinon le
-                # parser HEVC panique sur le VPS.
-                # Les outils lisent la première piste vidéo : une autre piste est
-                # extraite en annexB, comme les conteneurs non MKV.
-                _RAW_HEVC_EXT = {".hevc", ".h265", ".265", ".x265"}
                 meta_src = cb.video_source_path(effective_config)
                 meta_stream = int(cb.video_stream_index(effective_config))
-                meta_src_ext = meta_src.suffix.lower()
-                needs_annexb = (
-                    (meta_src_ext not in _RAW_HEVC_EXT and meta_src_ext != ".mkv") or meta_stream != 0
-                    # MKV dont Tracks échappe au premier SeekHead (RFC 9559 §6.3
-                    # non respectée) : illisible par dovi_tool / hdr10plus_tool.
-                    or (meta_src_ext == ".mkv" and not strict_demuxer_reads_tracks(meta_src))
-                )
                 # RPU de la source extrait (et complété) à la préparation : dérivé sans relecture.
                 prepared_rpu = bool(
                     dv_processing and not rpu_preextracted and video.source_rpu_path is not None
                     and video.source_rpu_path.is_file()
                 )
-                # HDR10+ généré : JSON préparé, aucune lecture HDR10+ de la source.
-                extract_annexb = needs_annexb and ((dv_processing and not prepared_rpu)
-                                                   or hdr10plus_from_source(video))
-                if extract_annexb:
-                    annexb_src = tmp / "source.hevc"
-                    signals.progress.emit("Extraction HEVC annexB pour outillage DoVi/HDR10+…")
-                    annexb_cmd = [cb.ffmpeg_bin, "-nostdin", "-y"]
-                    append_ffmpeg_input_args(annexb_cmd, meta_src)
-                    annexb_cmd.extend([
-                        "-map", f"0:{meta_stream}", "-c", "copy",
-                        "-bsf:v", "hevc_mp4toannexb",
-                        "-f", "hevc", str(annexb_src),
-                    ])
-                    with space.writing(annexb_src, src_size_est, estimated=True):
-                        _run(annexb_cmd)
-                    _check()
-                    meta_input = annexb_src
-                else:
-                    meta_input = meta_src
-
                 if dv_processing and not rpu_preextracted:
                     if not prepared_rpu or prepared_source_rpu(
                         video, dovi_tool_bin=cb.bins["dovi_tool"], target=rpu_bin, mode=None, run_cmd=lambda c: _run(c),
                     ) is None:
                         signals.progress.emit("Extraction RPU Dolby Vision…")
-                        _run([
-                            cb.bins["dovi_tool"], "extract-rpu",
-                            "-i", str(meta_input), "-o", str(rpu_bin),
-                        ])
+                        extract_dovi_rpu(source=meta_src, stream_index=meta_stream, ffmpeg_bin=cb.ffmpeg_bin,
+                                         dovi_tool_bin=cb.bins["dovi_tool"], output_rpu=rpu_bin, run_cmd=_run)
                     _check()
                     # Vidéo injectée toujours sans couche d'amélioration : le RPU d'une source P7 (ou d'un record P8
                     # mal étiqueté) est converti en P8.1. RPU complété à la préparation : converti tel quel.
@@ -441,19 +404,15 @@ class MetadataInjectRunner:
                 fel_statistics = fel_statistics_path(video)
                 if hdr10plus_from_source(video) and not hdr10plus_recomputed(video):
                     signals.progress.emit("Extraction métadonnées HDR10+…")
-                    _run([
-                        cb.bins["hdr10plus_tool"], "extract",
-                        str(meta_input), "-o", str(hdr10p_json),
-                    ])
+                    extract_hdr10plus_metadata(source=meta_src, stream_index=meta_stream, ffmpeg_bin=cb.ffmpeg_bin,
+                                               hdr10plus_bin=cb.bins["hdr10plus_tool"], output_json=hdr10p_json,
+                                               run_cmd=_run)
                     _check()
                 elif generates_hdr10plus(video) and not hdr10plus_recomputed(video):
                     # HDR10+ généré à la préparation (indexé sur la source) : copie étendue ci-dessous.
                     if generated_json is None or not Path(generated_json).is_file():
                         raise EncodeError("HDR10+ généré absent : préparation incomplète.")
                     shutil.copyfile(generated_json, hdr10p_json)
-
-                if extract_annexb:
-                    _free(meta_input)
 
                 # Interpolation RIFE : une trame source -> ``factor`` trames
                 # encodées ; chaque trame interpolée hérite des métadonnées
@@ -570,7 +529,7 @@ class MetadataInjectRunner:
                 converted_hevc = cb.video_source_path(effective_config)
                 # Seul le flux converti du dossier jetable (P7 → P8.1) sert tel quel : une source HEVC brute
                 # serait modifiée puis supprimée par les injections.
-                if copy_video and converted_hevc.suffix.lower() in _RAW_HEVC_EXT and _owned(converted_hevc):
+                if copy_video and converted_hevc.suffix.lower() in RAW_HEVC_SUFFIXES and _owned(converted_hevc):
                     # Flux converti (P7 → P8.1) : déjà en annexB, mêmes access units que la piste copiée.
                     _free(enc_video_mkv)
                     current_hevc = converted_hevc

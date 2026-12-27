@@ -88,9 +88,8 @@ def test_orphan_seekhead_breaks_dovi_tool_but_not_muxiveo(orphan_mkv, tmp_path, 
     runner, signals = ToolRunner(), TaskSignals()
     rpu = extract_dovi_rpu(
         source=orphan_mkv, stream_index=0, ffmpeg_bin="ffmpeg", dovi_tool_bin="dovi_tool",
-        output_rpu=tmp_path / "rpu.bin", work_dir=tmp_path,
+        output_rpu=tmp_path / "rpu.bin",
         run_cmd=lambda cmd: runner._run_cmd(cmd, cwd=tmp_path, label="t", signals=signals),
-        cleanup_paths=[],
     )
     summary = subprocess.run(["dovi_tool", "info", "-i", str(rpu), "--summary"], capture_output=True, text=True).stdout
     assert "Frames: 12" in summary

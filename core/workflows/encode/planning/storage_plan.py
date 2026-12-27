@@ -10,10 +10,9 @@ from pathlib import Path
 from core.bluray import is_bluray_playlist, title_for_playlist
 from core.file_types import RAW_VIDEO_SUFFIXES
 from core.fel.hdr10plus import deferred_light_levels, hdr10plus_recomputed
-from core.hdr_inspection.inspector import direct_tool_input
 from core.workflows.common.native_stream_inputs import is_streamable_source
 from core.workflows.encode.catalog import resolve_rate_control
-from core.workflows.encode.hdr10plus_output import generates_hdr10plus, hdr10plus_from_source, outputs_dynamic_hdr
+from core.workflows.encode.hdr10plus_output import generates_hdr10plus, outputs_dynamic_hdr
 from core.workflows.encode.models import EncodeConfig, QualityMode, VideoEncodeSettings
 from core.workflows.encode.mux_backend import (
     PIPELINE_FFMPEG_DIRECT, PIPELINE_METADATA_INJECT, PIPELINE_MULTI_VIDEO, PIPELINE_NVENCC_DIRECT,
@@ -109,12 +108,8 @@ def plan_storage(
             route = "video" if native or pipeline != PIPELINE_FFMPEG_DIRECT else "direct"
         if copy and route == "direct" and native and _recopied(source):
             assembly += source_size
-        reads_metadata = (route in ("inject", "nvencc") and not copy
-                          and (video.copy_dv or video.bake_dovi_fel or generates_hdr10plus(video)
-                               or hdr10plus_from_source(video)))
         tracks.append(TrackStorage(
             encoded=encoded, source=source_size, route=route,
-            metadata_copy=reads_metadata and not direct_tool_input(source, index),
             rewritten=hdr10plus_recomputed(video) or deferred_light_levels(video),
         ))
         if is_bluray_playlist(source) and (video.copy_dv or video.bake_dovi_fel or generates_hdr10plus(video)):
