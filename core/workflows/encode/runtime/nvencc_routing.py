@@ -261,11 +261,12 @@ def source_is_vfr(
     ffprobe_stream_dicts: Callable[[dict[str, object]], list[dict[str, object]]],
     mediainfo_is_vfr: Callable[[Path], bool | None],
     tolerance: float = 0.01,
+    stream_index: int | None = None,
 ) -> bool:
     payload = ffprobe_streams_payload(source)
     if payload is not None:
         for stream in ffprobe_stream_dicts(payload):
-            if stream.get("codec_type") != "video":
+            if stream.get("codec_type") != "video" or stream_index not in (None, stream.get("index")):
                 continue
             r = fps_expr_to_float(stream.get("r_frame_rate"))
             a = fps_expr_to_float(stream.get("avg_frame_rate"))

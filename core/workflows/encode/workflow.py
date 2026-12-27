@@ -292,6 +292,11 @@ from core.workflows.encode.domain.codecs import vulkan_filters_compatible as _vu
 from core.workflows.encode.vulkan import VulkanCapability as _VulkanCapability
 from core.workflows.encode.vulkan import detect_vulkan as _detect_vulkan
 from core.workflows.encode.vulkan import vulkan_parallelism as _vulkan_parallelism
+from core.workflows.encode.runtime.frame_timing import (
+    frame_count_is_measured as _frame_count_is_measured,
+    frames_are_missing as _frames_are_missing,
+    sampled_cadence_is_regular as _sampled_cadence_is_regular,
+)
 from core.workflows.encode.runtime.frame_count_guard import FrameCountGuard as _FrameCountGuard
 from core.workflows.encode.runtime.dovi_static_hdr import (
     estimate_static_hdr_from_rpu as _estimate_static_hdr_from_rpu,
@@ -2131,8 +2136,7 @@ class EncodeWorkflow(QObject):
             tonemap_to_sdr=bool(video.tonemap_to_sdr),
             p5_to_hdr10=bool(video.p5_to_hdr10),
         )
-        if not info.is_vfr and self._mediainfo_frame_rate_mode(source) == "vfr":
-            # Les écarts r/avg ffprobe ne voient pas toujours le VFR des smartphones.
+        if not info.is_vfr and self._stream_is_vfr(source, stream_index):
             rate = str(stream.get("r_frame_rate") or stream.get("avg_frame_rate") or "")
             info = dataclasses.replace(info, is_vfr=True, cfr_rate=rate)
         if info.cfr_rate and _outputs_dynamic_hdr(video):
@@ -2140,17 +2144,6 @@ class EncodeWorkflow(QObject):
             # être ajoutée ou retirée, la normalisation CFR est désactivée.
             info = dataclasses.replace(info, cfr_rate="")
         return info
-
-    def _mediainfo_frame_rate_mode(self, source: Path) -> str:
-        """``FrameRate_Mode`` MediaInfo du flux (``cfr``/``vfr``/``""``).
-
-        ``FrameRate_Mode_Original`` est ignoré : en Matroska il vaut souvent
-        VFR (horodatage conteneur) pour un flux réellement CFR.
-        """
-        track = self._load_mediainfo_video_track(source)
-        if not isinstance(track, dict):
-            return ""
-        return str(track.get("FrameRate_Mode") or "").strip().lower()
 
     def _build_video_track_base_cmd(
         self,
@@ -4300,20 +4293,42 @@ class EncodeWorkflow(QObject):
         raise EncodeError(prefix + message)
 
     def _stream_is_vfr(self, source: Path, stream_index: int) -> bool:
-        """Cadence variable du flux ``stream_index`` : ffprobe (r ≠ avg) ou mediainfo (FrameRate_Mode)."""
-        stream = self._stream_info(Path(source), int(stream_index))
+        """Cadence variable ou trou du flux ``stream_index``.
+
+        FFprobe (r ≠ avg), puis compte d'images face à la durée. « VFR » de MediaInfo (à tort sur des statistiques
+        recopiées d'un fichier coupé) ou compte non mesuré : vrais horodatages de trois passages.
+        """
+        source, stream_index = Path(source), int(stream_index)
+        stream = self._stream_info(source, stream_index)
         rates = []
-        for key in ("r_frame_rate", "avg_frame_rate"):
+        for name in ("r_frame_rate", "avg_frame_rate"):
             try:
-                value = float(Fraction(str(stream.get(key) or "0")))
+                value = float(Fraction(str(stream.get(name) or "0")))
             except (ValueError, ZeroDivisionError):
                 value = 0.0
             rates.append(value)
         if all(rate > 0 for rate in rates) and abs(rates[0] - rates[1]) / max(rates) > 0.001:
             return True
-        track = self._load_mediainfo_video_track(Path(source), int(stream_index)) or {}
-        mode = str(track.get("FrameRate_Mode") or track.get("FrameRate_Mode_Original") or "").strip().lower()
-        return mode in {"vfr", "variable"}
+        cache: dict[tuple, bool] = self.__dict__.setdefault("_stream_is_vfr_cache", {})
+        signature = self._source_cache_key(source)
+        key = (signature, stream_index, self._ffprobe_path(), self._bins.get("mediainfo"))
+        if signature is not None and key in cache:
+            return cache[key]
+        track = self._load_mediainfo_video_track(source, stream_index) or {}
+        count = str(track.get("FrameCount") or "")
+        measured = _frame_count_is_measured(source, stream)
+        irregular = measured and _frames_are_missing(stream, int(count) if count.isdigit() else None)
+        # ``FrameRate_Mode_Original`` ignoré : VFR (horodatage du conteneur) sur bien des flux Matroska réguliers.
+        declared = str(track.get("FrameRate_Mode") or "").strip().lower() in {"vfr", "variable"}
+        if not irregular and (declared or not measured):
+            regular = _sampled_cadence_is_regular(
+                self._ffprobe_path(), source, stream, duration_s=self._stream_duration_s(source, stream_index, 0.0),
+                cancel_event=self._probe_cancel_event,
+            )
+            irregular = declared if regular is None else not regular
+        if signature is not None:
+            cache[key] = irregular
+        return irregular
 
     def _frame_count_guard(self, signals: TaskSignals | None = None) -> _FrameCountGuard:
         """Garde de comptage ; ``signals`` : sondes enregistrées auprès du job, arrêtées par « Annuler »."""
@@ -4629,7 +4644,7 @@ class EncodeWorkflow(QObject):
             info = self._interpolation_source(video, source)
             if info.is_vfr and _outputs_dynamic_hdr(video):
                 errors.append(
-                    f"Interpolation d'images : {source.name} est à cadence variable (VFR). La copie "
+                    f"Interpolation d'images : {source.name} est à cadence variable (VFR) ou a des images manquantes. La copie "
                     "Dolby Vision / HDR10+ impose de conserver chaque trame, ce qui fausserait la durée : "
                     "désactiver la copie DoVi / HDR10+ (la cadence sera alors normalisée) ou l'interpolation."
                 )
@@ -4759,7 +4774,7 @@ class EncodeWorkflow(QObject):
             # dynamiques indexées par trame.
             if _outputs_dynamic_hdr(video) and self._interpolation_source(video, source).is_vfr:
                 errors.append(
-                    f"{label} : {source.name} est à cadence variable (VFR). La copie Dolby Vision / HDR10+ "
+                    f"{label} : {source.name} est à cadence variable (VFR) ou a des images manquantes. La copie Dolby Vision / HDR10+ "
                     "impose de conserver chaque trame, ce qui fausserait la durée : désactiver la copie DoVi / "
                     "HDR10+ (la cadence sera alors normalisée) ou "
                     + ("« Améliorer l'image »." if video.enhance else "ces traitements." if restores and sharpens
@@ -5921,7 +5936,8 @@ class EncodeWorkflow(QObject):
             video_codec_of=self._video_codec_of,
             source_video_fps_expr=(self._source_video_fps_expr if stream_index == 0 else
                 lambda source: self._source_video_fps_expr(source, stream_index=stream_index)),
-            source_is_vfr=self._source_is_vfr,
+            source_is_vfr=(self._source_is_vfr if stream_index == 0 else
+                lambda source: self._source_is_vfr(source, stream_index=stream_index)),
             nvencc_input_fps_hint=lambda source_for_fps, input_path: self._nvencc_input_fps_hint(
                 source_for_fps=source_for_fps,
                 input_path=input_path,
@@ -5974,13 +5990,14 @@ class EncodeWorkflow(QObject):
             ffprobe_stream_dicts=self._ffprobe_stream_dicts,
         )
 
-    def _source_is_vfr(self, source: Path, *, tolerance: float = 0.01) -> bool:
+    def _source_is_vfr(self, source: Path, *, tolerance: float = 0.01, stream_index: int | None = None) -> bool:
         return _source_is_vfr_runtime(
             source,
             ffprobe_streams_payload=self._ffprobe_streams_payload,
             ffprobe_stream_dicts=self._ffprobe_stream_dicts,
             mediainfo_is_vfr=self._mediainfo_video_is_vfr,
             tolerance=tolerance,
+            stream_index=stream_index,
         )
 
     @staticmethod
