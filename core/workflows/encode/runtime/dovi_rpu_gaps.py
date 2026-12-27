@@ -51,6 +51,7 @@ def _nal_kinds(payload: bytes, length_size: int) -> set[int]:
 def scan_rpu_gaps(path: Path, track_index: int, *, cancelled: Callable[[], bool] | None = None,
                   progress: Callable[[float], None] | None = None) -> RpuGaps:
     """Lit tous les blocs vidéo d'un MKV (sans décodage) : images sans RPU et leur rang d'affichage."""
+    from core.matroska.content_encoding import track_encodings
     from core.matroska.reader import MatroskaReader
 
     reader = MatroskaReader(Path(path))
@@ -59,7 +60,8 @@ def scan_rpu_gaps(path: Path, track_index: int, *, cancelled: Callable[[], bool]
     if not 0 <= track_index < len(tracks) or tracks[track_index].track_type != 1:
         raise ValueError(f"Piste vidéo #{track_index} absente.")
     track = tracks[track_index]
-    private = track.codec_private
+    encodings = track_encodings(track)
+    private = encodings.decode_private(track.codec_private)
     length_size = (private[21] & 0x03) + 1 if len(private) >= 23 and private[0] == 1 else 4
     total = max(1, Path(path).stat().st_size)
     stamps: list[int] = []
@@ -70,7 +72,7 @@ def scan_rpu_gaps(path: Path, track_index: int, *, cancelled: Callable[[], bool]
         if cancelled is not None and decode_index % 2048 == 0 and cancelled():
             raise InterruptedError
         stamps.append(block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000)
-        kinds = _nal_kinds(block.payload, length_size)
+        kinds = _nal_kinds(encodings.decode_frame(block.payload), length_size)
         if _RPU_NAL not in kinds:
             gaps.append((decode_index, _EL_NAL in kinds))
         consumed += len(block.payload)

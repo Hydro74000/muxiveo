@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, TypeVar
 
+from ..content_encoding import decoded_track_entry, track_encodings
 from ..editors.dovi import DolbyVisionConfigRecord
 from ..ids import (
     ATTACHMENTS_ID,
@@ -388,6 +389,7 @@ def rewrite_file_video_payloads(
     compose: Callable[[MatroskaBlock], HevcAccessUnit] | None = None,
     first_access_unit: HevcAccessUnit | None = None,
     written: Callable[[MatroskaBlock], None] | None = None,
+    restore: Callable[[HevcAccessUnit, bytes, int, int], HevcAccessUnit] | None = None,
 ) -> HevcPayloadRewriteResult:
     """Fichier complet : payloads de la piste vidéo ``track_index`` (rang dans Tracks) remplacés.
 
@@ -401,7 +403,8 @@ def rewrite_file_video_payloads(
     ``shift_ms`` : avance retirée à tous les blocs (avant ``transform``) ; ``leading`` : blocs écrits avant eux.
     ``compose`` (à la place de ``injected_hevc``) : access unit de chaque bloc vidéo, composé à partir du bloc lu
     (avance retirée) ; ``first_access_unit`` : celui du premier bloc (jeux de paramètres du ``hvcC``). ``written`` :
-    chaque bloc transmis à l'écriture, dans l'ordre du fichier.
+    chaque bloc transmis à l'écriture, dans l'ordre du fichier. ``restore`` (``miniature.restored_unit``) :
+    ``injected_hevc`` est une miniature, ses tranches sont reprises du bloc lu.
     """
     if (injected_hevc is None) == (compose is None) or (compose is not None and first_access_unit is None):
         raise ValueError("rewrite_file_video_payloads : injected_hevc, ou compose avec first_access_unit")
@@ -411,6 +414,11 @@ def rewrite_file_video_payloads(
     tracks = reader.tracks()
     if not 0 <= track_index < len(tracks) or tracks[track_index].track_type != _TRACK_TYPE_VIDEO:
         raise HevcPayloadAlignmentError(f"Piste vidéo #{track_index} absente du fichier source.")
+    encodings = track_encodings(tracks[track_index])
+    if encodings:  # piste compressée par le conteneur : réécrite en clair
+        source_track = tracks[track_index]
+        tracks[track_index] = replace(source_track, raw_entry=decoded_track_entry(source_track),
+                                      codec_private=encodings.decode_private(source_track.codec_private))
     video = tracks[track_index]
     first_au = (first_access_unit if injected_hevc is None
                 else _first_access_unit(injected_hevc, max(64 * 1024, int(chunk_size))))
@@ -419,6 +427,8 @@ def rewrite_file_video_payloads(
             f"Aucun access unit HEVC dans le flux injecté {getattr(injected_hevc, 'name', '')}.")
     components = _extract_hvcc_components(first_au)
     length_size = _hvcc_length_size(video.codec_private)
+    if restore is not None and length_size is None:
+        raise ValueError("rewrite_file_video_payloads : miniature d'une piste sans hvcC")
     codec_private: bytes | None = None
     if video.codec_private and components.sps:
         codec_private = _updated_hvcc(video.codec_private, components)
@@ -473,11 +483,15 @@ def rewrite_file_video_payloads(
             if block.track_number == video.number:
                 if block.lace_count > 1 or block.lacing_mode:
                     raise HevcPayloadAlignmentError(f"Bloc vidéo lacé non pris en charge (bloc #{frames['count'] + 1}).")
+                if encodings:
+                    block = replace(block, payload=encodings.decode_frame(block.payload))
                 access_unit = compose(block) if compose is not None else next(au_iter, None)
                 if access_unit is None:
                     raise HevcPayloadAlignmentError(
                         f"Désalignement : plus de blocs vidéo que d'access units injectés (bloc #{frames['count'] + 1}).")
                 frames["discarded"] += access_unit.discarded_nal_units
+                if restore is not None and length_size is not None:
+                    access_unit = restore(access_unit, block.payload, length_size, frames["count"])
                 payload = _au_to_block_payload(access_unit, length_size)
                 if not payload:
                     raise HevcPayloadAlignmentError(

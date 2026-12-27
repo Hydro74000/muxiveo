@@ -93,16 +93,23 @@ class _ShrinkingReader(MatroskaReader):
                                     payload_bytes=len(payload)),)
 
 
-def _single_video(reader: MatroskaReader) -> tuple[MatroskaTrack, int]:
-    """Piste d'un MKV encodé et taille de ses préfixes de longueur."""
+def _video(reader: MatroskaReader, track_index: int | None = None) -> tuple[MatroskaTrack, int]:
+    """Piste vidéo de rang ``track_index`` (défaut : MKV mono-piste) et taille de ses préfixes de longueur."""
     reader.segment()
     tracks = reader.tracks()
-    if len(tracks) != 1 or tracks[0].track_type != 1:
+    if track_index is None and len(tracks) != 1:
         raise MiniatureError("MKV encodé mono-piste vidéo attendu.")
-    size = _hvcc_length_size(tracks[0].codec_private)
+    index = track_index or 0
+    if not 0 <= index < len(tracks) or tracks[index].track_type != 1:
+        raise MiniatureError(f"Piste vidéo #{index} absente.")
+    if tracks[index].codec_id != "V_MPEGH/ISO/HEVC":
+        raise MiniatureError("Piste vidéo non HEVC.")
+    size = _hvcc_length_size(tracks[index].codec_private)
     if size is None:
         raise MiniatureError("Piste HEVC sans hvcC.")
-    return tracks[0], size
+    if track_index is not None and any(reader.content_encodings_by_track()[index]):
+        raise MiniatureError("Piste vidéo compressée ou chiffrée par le conteneur.")
+    return tracks[index], size
 
 
 def _write_track(
@@ -118,16 +125,26 @@ def _write_track(
         timestamp_scale_ns=reader.timestamp_scale_ns(), muxing_app=app, writing_app="Muxiveo"), cancel_cb=cancel_cb)
 
 
-def write_miniature(encoded_mkv: Path, output: Path, *, cancel_cb: Callable[[], bool] | None = None) -> int:
-    """MKV de mêmes piste et horodatages, tranches réduites ; rend le nombre exact d'images."""
+def write_miniature(
+    encoded_mkv: Path, output: Path, *, track_index: int | None = None, cancel_cb: Callable[[], bool] | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+) -> int:
+    """MKV mono-piste de mêmes TrackEntry et horodatages, tranches réduites ; rend le nombre exact d'images.
+
+    ``track_index`` : rang de la piste vidéo dans un fichier quelconque (défaut : ``encoded_mkv`` mono-piste).
+    ``progress_cb`` : part lue (0–1), d'après les horodatages.
+    """
     reader = _ShrinkingReader(encoded_mkv)
-    video, reader.length_size = _single_video(reader)
+    video, reader.length_size = _video(reader, track_index)
+    duration_ms = (reader.segment_duration_ns() or 0) / 1e6
     count = 0
 
     def blocks() -> Iterator[MatroskaBlock]:
         nonlocal count
         for block in reader.blocks(track_numbers={video.number}, read_payload=False):
             count += 1
+            if progress_cb is not None and duration_ms and not count % 500:
+                progress_cb(max(0.0, min(1.0, block.timestamp_ms / duration_ms)))
             yield block
 
     _write_track(reader, video, blocks(), output, app="Muxiveo miniature", number=video.number, cancel_cb=cancel_cb)
@@ -146,7 +163,7 @@ def _reducible_nals(payload: bytes, size: int) -> Iterator[bytes]:
         cursor += length
 
 
-def _restored(unit: HevcAccessUnit, payload: bytes, size: int, index: int) -> HevcAccessUnit:
+def restored_unit(unit: HevcAccessUnit, payload: bytes, size: int, index: int) -> HevcAccessUnit:
     """Image de la miniature, tranches réduites remplacées par celles du bloc encodé, contrôlées une à une."""
     originals = _reducible_nals(payload, size)
     nals: list[HevcNalUnit] = []
@@ -186,7 +203,7 @@ class InjectedReader(MatroskaReader):
         self.cancel_cb = cancel_cb
         self.frames = self.discarded = 0
         self._entry: MatroskaTrack | None = None
-        video, self._length_size = _single_video(self)
+        video, self._length_size = _video(self)
         first = _first_access_unit(injected_hevc, _FIRST_UNIT_CHUNK)
         if first is None:
             raise HevcPayloadAlignmentError(f"Aucune image HEVC dans le flux injecté {injected_hevc.name}.")
@@ -205,7 +222,7 @@ class InjectedReader(MatroskaReader):
                         f"Désalignement strict : plus d'images encodées qu'injectées (image {self.frames + 1}).")
                 self.discarded += unit.discarded_nal_units
                 payload = _au_to_block_payload(
-                    _restored(unit, block.payload, self._length_size, self.frames), self._length_size)
+                    restored_unit(unit, block.payload, self._length_size, self.frames), self._length_size)
                 if not payload:
                     raise HevcPayloadAlignmentError(f"Image injectée sans contenu (image {self.frames + 1}).")
                 self.frames += 1
@@ -227,4 +244,4 @@ def write_injected(reader: InjectedReader, output: Path) -> None:
                  cancel_cb=reader.cancel_cb)
 
 
-__all__ = ["InjectedReader", "MiniatureError", "write_injected", "write_miniature"]
+__all__ = ["InjectedReader", "MiniatureError", "restored_unit", "write_injected", "write_miniature"]

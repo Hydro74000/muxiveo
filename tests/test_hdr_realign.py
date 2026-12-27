@@ -131,7 +131,7 @@ def test_patcher_injects_hdr10plus_recomputed_from_measurement(tmp_path):
     assert not edit.is_empty()
     patcher.run(PatchPlan(source, 0, tmp_path / "out.hevc", hdr10plus=edit))
     verbs = [(Path(c[0]).name, c[1]) for c in tools.commands]
-    assert verbs == [("hdr10plus_tool", "remove"), ("hdr10plus_tool", "inject")]  # aucune extraction
+    assert verbs == [("hdr10plus_tool", "inject")]  # aucune extraction
     assert tools.injected is not None and tools.injected["JSONInfo"]["HDR10plusProfile"] == "A"
     assert tools.injected["SceneInfoSummary"]["SceneFrameNumbers"] == [2, 2]
     assert {i["TargetedSystemDisplayMaximumLuminance"] for i in tools.injected["SceneInfo"]} == {0}

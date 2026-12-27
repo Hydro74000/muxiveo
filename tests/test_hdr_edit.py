@@ -422,9 +422,9 @@ def test_patcher_raw_hevc_flow_and_publication(tmp_path):
     assert output.read_bytes() == source.read_bytes()
     verbs = [(Path(c[0]).name, c[1]) for c in tools.commands]
     assert verbs == [("dovi_tool", "extract-rpu"), ("dovi_tool", "editor"), ("dovi_tool", "inject-rpu"),
-                     ("hdr10plus_tool", "extract"), ("hdr10plus_tool", "remove"), ("hdr10plus_tool", "inject")]
+                     ("hdr10plus_tool", "extract"), ("hdr10plus_tool", "inject")]  # inject remplace, sans remove
     assert len({label for label, _, _ in steps}) == 3 and not list((tmp_path / "work").iterdir())
-    # Une fenêtre par balayage outil : extract-rpu, inject-rpu ×2 | extract, remove, inject ×2 | écriture.
+    # Une fenêtre par balayage outil : extract-rpu, inject-rpu ×2 | extract, inject ×2 | écriture.
     starts = [round(start, 6) for _, start, _ in steps]
     assert starts == sorted(starts) and steps[-1][1] + steps[-1][2] == pytest.approx(1.0)
     assert steps[2][1] + 2 * steps[2][2] == pytest.approx(steps[3][1])

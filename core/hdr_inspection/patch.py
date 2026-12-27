@@ -16,11 +16,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from core.bluray import append_ffmpeg_input_args
 from core.hdr_inspection.json_stream import iter_json_array, read_json_head
 from core.hdr_inspection.pq import nits_to_pq
 from core.hdr_inspection.snapshot import PRIMARY_SETS
 from core.i18n import translate_text
+from core.metadata_tools import annexb_command
 from core.output_commit import ExistingPolicy, OutputCommitError, OutputReservation, reserve_candidate
 from core.runner import TaskCancelledError
 
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 #: Lance une commande (liste), lève en cas d'échec ou d'annulation.
 RunCommand = Callable[[list[str]], object]
 StepCallback = Callable[[str, float, float], None]
+#: Place gardée pour les fichiers de travail tirés de la miniature, en plus de 2 % de la source.
+_MINIATURE_MARGIN = 64 << 20
 #: Avertissement d'exécution : (code stable, message, champs structurés).
 WarnCallback = Callable[[str, str, dict], None]
 #: Avertissement des outils quand le RPU ou le JSON HDR10+ n'a pas le nombre d'images du flux.
@@ -420,11 +422,12 @@ class MetadataPatcher:
         self._emit_warning("dovi_rpu_completed", message, **fields)
         return completed
 
-    def _check_space(self, plan: PatchPlan) -> None:
+    def _check_space(self, plan: PatchPlan, *, miniature: bool = False) -> None:
         size = plan.source.stat().st_size
-        # Flux Annex B courant + suivant dans le dossier de travail ; copie complète à côté de la sortie
-        # (les deux sur le même volume : somme des besoins).
-        work_need = 2.1 * size + (1.05 * size if _same_volume(self._work, plan.output.parent) else 0)
+        # Flux Annex B courant + suivant dans le dossier de travail (miniature : quelques Mo) ; copie complète à
+        # côté de la sortie (les deux sur le même volume : somme des besoins).
+        work_need = (0.02 * size + _MINIATURE_MARGIN if miniature else 2.1 * size) + (
+            1.05 * size if _same_volume(self._work, plan.output.parent) else 0)
         if _free_bytes(self._work) < work_need:
             raise PatchError(translate_text(
                 "Espace insuffisant dans le dossier de travail : {needed} Go nécessaires.",
@@ -432,6 +435,18 @@ class MetadataPatcher:
         if _free_bytes(plan.output.parent) < 1.05 * size:
             raise PatchError(translate_text(
                 "Espace insuffisant à côté de la sortie : {needed} Go nécessaires.", needed=round(1.05 * size / 1e9, 1)))
+
+    def _miniature(self, plan: PatchPlan, output: Path, start: float, span: float) -> bool:
+        """Miniature de la piste corrigée (:mod:`core.matroska.hevc.miniature`) ; False si elle n'en admet pas."""
+        from core.matroska.hevc.miniature import MiniatureError, write_miniature
+
+        try:
+            write_miniature(plan.source, output, track_index=plan.stream_index, cancel_cb=self._cancelled,
+                            progress_cb=lambda fraction: self._report(start + span * fraction))
+            return True
+        except MiniatureError:
+            output.unlink(missing_ok=True)
+            return False
 
     def run(self, plan: PatchPlan) -> Path:
         """Corrige ``plan.source`` vers ``plan.output`` ; renvoie la sortie publiée."""
@@ -443,7 +458,7 @@ class MetadataPatcher:
         suffix = source.suffix.lower()
         if suffix not in {".mkv", ".hevc", ".h265", ".265"}:
             raise PatchError(translate_text("Correction réservée aux fichiers MKV et HEVC bruts."))
-        self._check_space(plan)
+        self._check_space(plan, miniature=suffix == ".mkv")
         steps = ["extract"] if suffix == ".mkv" else []
         if plan.rpu is not None and not plan.rpu.is_empty():
             steps.append("rpu")
@@ -452,11 +467,19 @@ class MetadataPatcher:
         if plan.static is not None and not plan.static.is_empty():
             steps.append("static")
         steps.append("write")
-        # Poids ≈ volume lu/écrit : extraction 2, RPU/HDR10+ 3 à 4 passes outil, SEI et écriture 2.
-        weights = {"extract": 2.0, "rpu": 4.0, "hdr10plus": 4.0, "static": 2.0, "write": 2.0}
+        # Poids ≈ volume lu/écrit. HEVC brut : RPU/HDR10+ 3 à 4 passes outil, SEI et écriture 2. MKV : les outils ne
+        # lisent que la miniature de la piste, le fichier n'est réécrit qu'une fois.
+        weights = ({"extract": 1.0, "rpu": 0.6, "hdr10plus": 0.4, "static": 0.1, "write": 4.0} if suffix == ".mkv"
+                   else {"rpu": 4.0, "hdr10plus": 4.0, "static": 2.0, "write": 2.0})
         total_weight = sum(weights[step] for step in steps)
         position = 0.0
         current = source
+        miniature = False
+        from core.matroska.hevc.access_units import HevcStreamCancelled, write_valid_nal_units
+        from core.matroska.hevc.miniature import MiniatureError, restored_unit
+        from core.matroska.hevc.payload_rewriter import HevcPayloadAlignmentError, rewrite_file_video_payloads
+        from core.matroska.writer import MatroskaWriteCancelled
+
         temporaries: list[Path] = []
 
         def advance(produced: Path) -> Path:
@@ -464,7 +487,6 @@ class MetadataPatcher:
             if current != source:
                 current.unlink(missing_ok=True)
             current = produced
-            temporaries.append(produced)
             return produced
 
         try:
@@ -472,12 +494,14 @@ class MetadataPatcher:
                 if "extract" in steps:
                     span = weights["extract"] / total_weight
                     self._step(translate_text("Extraction du flux vidéo…"), position, span, "extract_video")
-                    target = self._work / "video.hevc"
-                    command = [self._ffmpeg, "-nostdin", "-y", "-loglevel", "error"]
-                    append_ffmpeg_input_args(command, source)
-                    command += ["-map", f"0:{plan.stream_index}", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb",
-                                "-f", "hevc", str(target)]
-                    self._run(command)
+                    target, reduced = self._work / "video.hevc", self._work / "miniature.mkv"
+                    temporaries += [reduced, target]
+                    miniature = self._miniature(plan, reduced, position, span)
+                    if not miniature:
+                        self._check_space(plan)
+                    self._run(annexb_command(self._ffmpeg, reduced if miniature else source,
+                                             0 if miniature else plan.stream_index, str(target)))
+                    reduced.unlink(missing_ok=True)
                     advance(target)
                     position += span
                 if "rpu" in steps:
@@ -496,6 +520,7 @@ class MetadataPatcher:
                     if completed != edited:
                         temporaries.append(completed)
                     target = self._work / "video_rpu.hevc"
+                    temporaries.append(target)
                     self._step(label, position + window, window, "edit_rpu")
                     self._tool([self._dovi, "inject-rpu", "-i", str(current), "-r", str(completed), "-o", str(target)])
                     advance(target)
@@ -505,11 +530,10 @@ class MetadataPatcher:
                     span = weights["hdr10plus"] / total_weight
                     label = translate_text("Édition du HDR10+…")
                     extract_json = plan.hdr10plus.recompute is None and not plan.hdr10plus.remove
-                    # Balayages outil : extract 1, remove 1, inject 2.
-                    window = span / ((1 if extract_json else 0) + 1 + (0 if plan.hdr10plus.remove else 2))
+                    # Balayages outil : extract 1, inject 2 (il remplace tout HDR10+ présent), remove 1 seul.
+                    window = span if plan.hdr10plus.remove else span / (3 if extract_json else 2)
                     sub = position
                     self._step(label, sub, window, "edit_hdr10plus")
-                    stripped = self._work / "video_sans_hdr10plus.hevc"
                     extracted, edited_json = self._work / "hdr10plus.json", self._work / "hdr10plus_edit.json"
                     temporaries += [extracted, edited_json]
                     if plan.hdr10plus.recompute is not None and not plan.hdr10plus.remove:
@@ -529,14 +553,14 @@ class MetadataPatcher:
                         extracted.unlink(missing_ok=True)
                         sub += window
                         self._step(label, sub, window, "edit_hdr10plus")
-                    self._run([self._hdr10plus, "remove", "-i", str(current), "-o", str(stripped)])
-                    advance(stripped)
-                    if not plan.hdr10plus.remove:
-                        target = self._work / "video_hdr10plus.hevc"
-                        self._step(label, sub + window, window, "edit_hdr10plus")
+                    target = self._work / "video_hdr10plus.hevc"
+                    temporaries.append(target)
+                    if plan.hdr10plus.remove:
+                        self._run([self._hdr10plus, "remove", "-i", str(current), "-o", str(target)])
+                    else:
                         self._tool([self._hdr10plus, "inject", "-i", str(current), "-j", str(edited_json),
                                     "-o", str(target)], strict=plan.writes_per_frame)
-                        advance(target)
+                    advance(target)
                     position += span
                 if "static" in steps:
                     assert plan.static is not None
@@ -545,6 +569,7 @@ class MetadataPatcher:
                     from core.workflows.hevc_static_hdr_metadata import replace_static_hdr_sei_file
 
                     target = self._work / "video_static.hevc"
+                    temporaries.append(target)
                     levels, mastering = plan.static.light_levels, plan.static.mastering
                     start, part = position, span
                     result = replace_static_hdr_sei_file(
@@ -566,10 +591,9 @@ class MetadataPatcher:
                 start = position
                 try:
                     if suffix == ".mkv":
-                        from core.matroska.hevc.payload_rewriter import rewrite_file_video_payloads
-
                         removed = rewrite_file_video_payloads(
                             source=source, track_index=plan.stream_index, injected_hevc=current, output=candidate,
+                            restore=restored_unit if miniature else None,
                             light_levels=plan.static.light_levels if plan.static else None,
                             mastering=plan.static.mastering.colour() if plan.static and plan.static.mastering else None,
                             cancel_cb=self._cancelled,
@@ -577,16 +601,11 @@ class MetadataPatcher:
                             if report is not None else None).discarded_nal_units
                     else:
                         # HEVC brut : copie du flux corrigé sans ses NAL invalides (comme la sortie Matroska).
-                        from core.matroska.hevc.access_units import HevcStreamCancelled, write_valid_nal_units
-
                         size = max(1, current.stat().st_size)
-                        try:
-                            removed = write_valid_nal_units(
-                                current, candidate, cancel_cb=self._cancelled,
-                                progress_cb=(lambda read: report(start + span * min(1.0, read / size)))
-                                if report is not None else None)
-                        except HevcStreamCancelled as exc:
-                            raise PatchCancelled from exc
+                        removed = write_valid_nal_units(
+                            current, candidate, cancel_cb=self._cancelled,
+                            progress_cb=(lambda read: report(start + span * min(1.0, read / size)))
+                            if report is not None else None)
                     if removed:
                         self._emit_warning("invalid_nal_removed", translate_text(
                             "Flux vidéo : {count} NAL à en-tête invalide retirée(s) (ignorées par les "
@@ -605,8 +624,10 @@ class MetadataPatcher:
                         candidate.unlink(missing_ok=True)
                     raise
             return output
-        except TaskCancelledError as exc:
+        except (TaskCancelledError, MatroskaWriteCancelled, HevcStreamCancelled) as exc:
             raise PatchCancelled from exc
+        except (HevcPayloadAlignmentError, MiniatureError) as exc:  # image perdue, déplacée ou changée par un outil
+            raise PatchError(str(exc)) from exc
         finally:
             for item in temporaries:
                 if item != source:

@@ -82,6 +82,7 @@ def scan_matroska_presences(path: Path, track_index: int, predicates: dict[str, 
 
     Horodatages égaux avec un trou : :class:`PresenceError`. ``InterruptedError`` si ``cancelled``.
     """
+    from core.matroska.content_encoding import track_encodings
     from core.matroska.reader import MatroskaReader
 
     reader = MatroskaReader(Path(path))
@@ -90,7 +91,8 @@ def scan_matroska_presences(path: Path, track_index: int, predicates: dict[str, 
     if not 0 <= track_index < len(tracks) or tracks[track_index].track_type != 1:
         raise ValueError(f"Piste vidéo #{track_index} absente.")
     track = tracks[track_index]
-    private = track.codec_private
+    encodings = track_encodings(track)
+    private = encodings.decode_private(track.codec_private)
     length_size = (private[21] & 0x03) + 1 if len(private) >= 23 and private[0] == 1 else 4
     stamps: list[int] = []
     missing: dict[str, list[int]] = {name: [] for name in predicates}
@@ -99,7 +101,7 @@ def scan_matroska_presences(path: Path, track_index: int, predicates: dict[str, 
         if cancelled is not None and index % 2048 == 0 and cancelled():
             raise InterruptedError
         stamps.append(block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000)
-        nals = _length_prefixed_nals(block.payload, length_size)
+        nals = _length_prefixed_nals(encodings.decode_frame(block.payload), length_size)
         for name, present in predicates.items():
             if not present(nals):
                 missing[name].append(index)

@@ -23,7 +23,7 @@ def _nal(kind: int, body: bytes = b"\x01\x02") -> bytes:
 
 def _fake_reader(monkeypatch, frames: list[tuple[int, tuple[int, ...]]]) -> None:
     """Lecteur Matroska simulé : (horodatage ms, types de NAL) par bloc, en ordre de décodage."""
-    track = SimpleNamespace(number=1, track_type=1, codec_private=b"")
+    track = SimpleNamespace(number=1, track_type=1, codec_private=b"", raw_entry=b"")
 
     class Reader:
         def __init__(self, _path: Path) -> None:
