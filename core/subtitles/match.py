@@ -1248,15 +1248,18 @@ def _side_median(reference: list[_Item], target: list[_Item], blocks: Sequence[l
 
 def _segment_level(reference: list[_Item], target: list[_Item], blocks: Sequence[list[_Edge]]) -> tuple[float, bool]:
     """Décalage propre d'un segment et s'il est confirmé. Un bloc : médiane des débuts, confirmée si celle des fins
-    concorde (à une demi-image : durées inchangées). Segment joint par des démentis : niveau des débuts du bloc que
-    confirme son repère resté en place (:func:`_steady_side`, à une demi-image, le plus proche) — débuts qui hésitent
-    sur la plupart des blocs, fins en place partout : le décalage des blocs où débuts et fins concordent ; aucun bloc
-    confirmé (fins prolongées d'une valeur constante, toutes les répliques raccourcies) : médiane des débuts, non
-    confirmée."""
+    concorde (à une demi-image : durées inchangées). Segment joint par des démentis, d'après son repère resté en place
+    (:func:`_steady_side`) : centres (durées changées en sens contraires d'un bloc à l'autre, centres prouvés) → leur
+    médiane, confirmée ; fins (débuts qui hésitent) → niveau des débuts du bloc qu'elles confirment (à une demi-image,
+    le plus proche : le décalage des blocs où débuts et fins concordent), sinon (fins prolongées d'une valeur
+    constante, toutes les répliques raccourcies) médiane des débuts, non confirmée."""
     starts = _side_median(reference, target, blocks, _pair_offset)
     if len(blocks) < 2:
         return starts, abs(starts - _side_median(reference, target, blocks, _pair_end_offset)) <= _JUMP_FLOOR_MS / 2
-    steady = _side_median(reference, target, blocks, _steady_side(reference, target, blocks))
+    side = _steady_side(reference, target, blocks)
+    steady = _side_median(reference, target, blocks, side)
+    if side is _pair_center_offset:
+        return steady, True
     levels = [level for level in _block_medians(reference, target, blocks, _pair_offset)
               if abs(level - steady) <= _JUMP_FLOOR_MS / 2]
     return (min(levels, key=lambda level: abs(level - steady)), True) if levels else (starts, False)
@@ -1279,14 +1282,21 @@ def _segment_offsets(reference: list[_Item], target: list[_Item], parts: Sequenc
     ou après une coupure gardent leur écart, la coupure garde son sens ; aucun confirmé : depuis le premier. Segment
     confirmé, ou isolé : décalage propre."""
     own = [_segment_level(reference, target, blocks) for blocks in parts]
-    joint = [False] + [_joint_jump(reference, target, parts[index - 1][-1], parts[index][0])
-                       for index in range(1, len(parts))]
+    sides = [_steady_side(reference, target, blocks) for blocks in parts]
 
     def step(index: int, measured_on: int) -> float:
-        side = _steady_side(reference, target, parts[measured_on])
+        side = sides[measured_on]
         return (_side_median(reference, target, [parts[index][0]], side)
                 - _side_median(reference, target, [parts[index - 1][-1]], side))
 
+    # Sauts cumulés depuis le premier segment : vers l'avant (repère du segment qui précède chaque jonction) et vers
+    # l'arrière (repère de celui qui la suit) ; zéro aux jonctions qui ne relient pas.
+    joint = [False] + [_joint_jump(reference, target, parts[index - 1][-1], parts[index][0])
+                       for index in range(1, len(parts))]
+    forward, backward = [0.0], [0.0]
+    for index in range(1, len(parts)):
+        forward.append(forward[-1] + (step(index, index - 1) if joint[index] else 0.0))
+        backward.append(backward[-1] + (step(index, index) if joint[index] else 0.0))
     offsets = [level for level, _confirmed in own]
     first = 0
     for stop in range(1, len(parts) + 1):
@@ -1295,10 +1305,8 @@ def _segment_offsets(reference: list[_Item], target: list[_Item], parts: Sequenc
         anchors = [index for index in range(first, stop) if own[index][1]] or [first]
         for index in range(first, stop):
             anchor = min(anchors, key=lambda candidate: (abs(candidate - index), candidate > index))
-            value = own[anchor][0]
-            value += sum(step(junction, junction - 1) for junction in range(anchor + 1, index + 1))
-            value -= sum(step(junction, junction) for junction in range(index + 1, anchor + 1))
-            offsets[index] = value
+            offsets[index] = own[anchor][0] + (forward[index] - forward[anchor] if anchor <= index
+                                               else backward[index] - backward[anchor])
         first = stop
     return offsets
 
