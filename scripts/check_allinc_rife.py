@@ -32,12 +32,13 @@ sys.path.insert(0, str(ROOT))
 from core.version import MVO_RIFE_CONTRACT, MVO_RIFE_VERSION  # noqa: E402
 
 _TOOLS_MEMBER = re.compile(
-    r"(^|/)(tools/(muxiveo-rife(\.exe)?$|rife-models/|restore-models/|manifest\.json$|presets\.json$"
+    r"(^|/)(tools/(muxiveo-rife(\.exe)?$|rife-models/|restore-models/|face-models/|manifest\.json$|presets\.json$"
     r"|tools-manifest\.json$|nvencc$|NVEncC64\.exe$)|_ALLINC_NOVIDIA$)"
 )
-# Membres facultatifs selon la variante (NVEncC, marqueur NoVidia) : extraction sans échec s'ils manquent.
-_APPIMAGE_VARIANT_MEMBERS = ("usr/bin/tools/tools-manifest.json", "usr/bin/tools/nvencc", "usr/bin/_ALLINC_NOVIDIA")
-_NSIS_VARIANT_MEMBERS = ("tools/tools-manifest.json", "tools/NVEncC64.exe", "_ALLINC_NOVIDIA")
+# Membres facultatifs (NVEncC, marqueur NoVidia, réseaux des visages) : extraction sans échec s'ils manquent ; le manifeste
+# de l'extension dit ensuite si les réseaux des visages devaient y être.
+_APPIMAGE_VARIANT_MEMBERS = ("usr/bin/tools/face-models/*", "usr/bin/tools/tools-manifest.json", "usr/bin/tools/nvencc", "usr/bin/_ALLINC_NOVIDIA")
+_NSIS_VARIANT_MEMBERS = ("tools/face-models", "tools/tools-manifest.json", "tools/NVEncC64.exe", "_ALLINC_NOVIDIA")
 
 
 def _extract(package: Path, dest: Path) -> None:
@@ -205,7 +206,7 @@ def check(package: Path) -> list[str]:
             errors.append(f"contrat {manifest.get('contract')} au lieu de {MVO_RIFE_CONTRACT}")
         checked = 0
         for rel, digest in (manifest.get("files") or {}).items():
-            if not (rel.startswith(("rife-models/", "restore-models/")) or rel in (exe.name, "presets.json")):
+            if not (rel.startswith(("rife-models/", "restore-models/", "face-models/")) or rel in (exe.name, "presets.json")):
                 continue
             path = exe.parent / rel
             if not path.is_file():

@@ -2987,7 +2987,8 @@ def _dl_windows_muxiveo_rife(tools_dir: Path) -> None:
             return
         # tools/ réutilisé d'un build précédent : binaire et modèles remplacés
         _warn(f"muxiveo-rife.exe présent mais différent de {MVO_RIFE_VERSION} — remplacement.")
-        shutil.rmtree(tools_dir / "rife-models", ignore_errors=True)
+        for models in ("rife-models", "restore-models", "face-models"):
+            shutil.rmtree(tools_dir / models, ignore_errors=True)
     _step(f"muxiveo-rife Windows ({MVO_RIFE_RELEASE_TAG})")
     with tempfile.TemporaryDirectory() as tmp:
         local = os.environ.get("MUXIVEO_RIFE_ARCHIVE")
