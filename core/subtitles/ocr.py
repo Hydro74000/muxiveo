@@ -70,14 +70,15 @@ def state_lines(rgba: np.ndarray, engine: OcrEngine) -> list[np.ndarray]:
         columns = np.flatnonzero(mask[top:bottom].any(axis=0))
         if not columns.size:
             continue
+        first, last = int(columns[0]), int(columns[-1])
         pad = max(1, round((bottom - top) * _MARGIN))
-        crop = np.zeros((bottom - top + 2 * pad, columns[-1] - columns[0] + 1 + 2 * pad), dtype=np.float32)
+        crop = np.zeros((bottom - top + 2 * pad, last - first + 1 + 2 * pad), dtype=np.float32)
         # Marge recopiée jusqu'à l'encre des lignes voisines seulement (le reste reste noir).
         previous = bands[rank - 1][1] if rank else 0
         following = bands[rank + 1][0] if rank + 1 < len(bands) else gray.shape[0]
         low, high = max(0, previous, top - pad), min(gray.shape[0], following, bottom + pad)
-        left, right = max(0, columns[0] - pad), min(gray.shape[1], columns[-1] + 1 + pad)
-        crop[low - (top - pad):high - (top - pad), left - (columns[0] - pad):right - (columns[0] - pad)] = \
+        left, right = max(0, first - pad), min(gray.shape[1], last + 1 + pad)
+        crop[low - (top - pad):high - (top - pad), left - (first - pad):right - (first - pad)] = \
             gray[low:high, left:right]
         line = _resized(crop, engine.line_height)
         width = min(MAX_WIDTH, max(engine.min_width, line.shape[1] + engine.right_margin))
