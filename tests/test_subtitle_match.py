@@ -907,6 +907,28 @@ def test_a_cut_after_centered_duration_changes_is_kept() -> None:
     assert shifts == [pytest.approx(1_000, abs=6), pytest.approx(875, abs=6)]
 
 
+@pytest.mark.parametrize("sigma", [0, 8])
+def test_a_common_cut_between_approximate_confirmations_is_kept(sigma) -> None:
+    # Fins à 1 000 puis 1 100 ms, débuts à 35 et −35 ms d'elles sur un bloc de chaque côté : la coupure commune de
+    # 100 ms (débuts et fins) n'est ni rapprochée ni fusionnée.
+    offsets = [(1_035, 1_000)] * 40 + [(1_250, 1_000)] * 80 + [(1_350, 1_100)] * 80 + [(1_065, 1_100)] * 40
+    reference, target = _noisy(240, 1, lambda i, rng: tuple(value + rng.gauss(0, sigma) for value in offsets[i]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=6), pytest.approx(1_100, abs=6)]
+
+
+@pytest.mark.parametrize("sigma", [0, 8])
+def test_starts_wavering_around_steady_ends_keep_the_ends(sigma) -> None:
+    # Débuts de part et d'autre de fins fixes (1 125 / 875 autour de 1 000, 1 000 / 1 250 autour de 1 125) : les fins
+    # fixent le décalage de chaque segment, la coupure commune de 125 ms reste.
+    offsets = [(1_125, 1_000)] * 80 + [(875, 1_000)] * 40 + [(1_000, 1_125)] * 40 + [(1_250, 1_125)] * 80
+    reference, target = _noisy(240, 1, lambda i, rng: tuple(value + rng.gauss(0, sigma) for value in offsets[i]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=6), pytest.approx(1_125, abs=6)]
+
+
 def test_a_final_run_confirmed_by_noisier_ends_falls_back() -> None:
     # Suite terminale de 24 répliques à +450 ms, débuts σ 180 ms, fins σ 300 ms : décelée aux débuts, confirmée par les
     # fins sans qu'elles la prouvent seules ; le décalage unique n'est pas accepté.
