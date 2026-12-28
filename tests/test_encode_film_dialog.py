@@ -29,6 +29,7 @@ def panel(qt_app, monkeypatch):
     _select_codec(widget, "libx265")
     _sync(widget)
     yield widget
+    widget._film_dialog.close()     # fenêtre modale : laissée ouverte, elle bloquerait les popups des tests suivants
     widget.close()
 
 

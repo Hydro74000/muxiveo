@@ -670,6 +670,7 @@ def test_encode_hint_shown_once_on_compatible_machine(qt_app, tmp_path):
     assert panel._trt_hint.isHidden()
     panel.set_trt_state(_state(capability=TrtCapability(compatible=True, device="RTX")))
     assert panel._trt_hint.isHidden()  # déjà montrée une fois
+    panel._film_dialog.close()
     panel.close()
 
 

@@ -2095,6 +2095,7 @@ def test_studio_warnings_of_a_discarded_result_are_not_shown(studio_env, tmp_pat
 
 
 def test_right_click_review_still_logs_the_other_warnings(mirror, monkeypatch):
+    from PySide6.QtCore import QCoreApplication
     from PySide6.QtWidgets import QDialog
 
     panel, tracks, logs, _finished = mirror
@@ -2106,12 +2107,15 @@ def test_right_click_review_still_logs_the_other_warnings(mirror, monkeypatch):
     monkeypatch.setattr(SubtitleSyncScanner, "measure",
                         lambda *_a, **_k: (_ for _ in ()).throw(SubtitleSyncReviewRequired(measurement)))
     monkeypatch.setattr(panel._executor, "submit", lambda callback: callback())
-    monkeypatch.setattr(panel, "_on_subtitle_sync_review", lambda *_a, **_k: None)
+    asked = []
+    monkeypatch.setattr(panel, "_confirm_coherent_sync", lambda *_a, **_k: asked.append(1))
     monkeypatch.setattr("ui.panels.remux_panel.panel._AudioSyncReferenceDialog",
                         lambda choices, **_k: SimpleNamespace(exec=lambda: QDialog.DialogCode.Accepted,
                                                               selected_entry=lambda: tracks["A"][1]))
     panel._on_subtitle_sync_requested(srt)
     assert any(level == "WARN" and "conflit" in text for level, text in logs)
+    QCoreApplication.processEvents()     # demande de relecture traitée ici, pas pendant le test suivant
+    assert asked
 
 
 # ── Relecture n° 21 ─────────────────────────────────────────────────────────────────────────────────────────────
