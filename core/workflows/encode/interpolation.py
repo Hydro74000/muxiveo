@@ -531,6 +531,11 @@ def restore_fast(video: VideoEncodeSettings, source: InterpolationSource, capabi
     return restore_engine_width(video, source) > RESTORE_FAST_AUTO_WIDTH
 
 
+def _animated(settings: RestoreSettings, animation: bool) -> bool:
+    """Contenu animé : réglage « on », ou « auto » avec ``animation`` (genre)."""
+    return settings.animation == "on" or (settings.animation == "auto" and animation)
+
+
 def restore_args_for(video: VideoEncodeSettings, source: InterpolationSource, *, model_dir: str = "",
                      animation: bool = False, rife_bin: str = "",
                      cancel_event: threading.Event | None = None) -> list[str]:
@@ -541,7 +546,7 @@ def restore_args_for(video: VideoEncodeSettings, source: InterpolationSource, *,
         return []
     from core.workflows.encode.domain.codecs import resolve_output_bit_depth
     settings = video.restoration
-    animated = settings.animation == "on" or (settings.animation == "auto" and animation)
+    animated = _animated(settings, animation)
     # Tramage 8 bits seulement si le débruitage est le dernier traitement ; sinon il quantifierait au milieu de la
     # chaîne (la réduction vient alors à l'écriture, ``engine_filter_args``, ou de l'encodeur).
     last = not video.sharpens() and not video.interpolates()
@@ -587,7 +592,8 @@ def engine_filter_args(video: VideoEncodeSettings, source: InterpolationSource, 
                             cancel_event=cancel_event)
     if not args:
         args = ["--transfer", restore_transfer(source) or "sdr"]
-    elif video.enhance and rife_bin and rebuilds_faces(rife_capabilities(rife_bin, cancel_event)):
+    elif (video.enhance and not _animated(video.restoration, animation) and rife_bin
+            and rebuilds_faces(rife_capabilities(rife_bin, cancel_event))):  # réseau appris sur de vrais visages
         args.append("--faces")
     if video.sharpens():
         args.extend(sharpen_args(video, rife_bin, cancel_event))

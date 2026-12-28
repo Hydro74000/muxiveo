@@ -225,7 +225,8 @@ _ENHANCE_TIP = (
     "dont les réglages sont gardés. Sortie en 10 bits en profondeur Auto."
 )
 _ENHANCE_FACES_TIP = (
-    "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets restent tels quels."
+    "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets et ceux des films "
+    "d'animation restent tels quels."
 )
 _RESTORE_LEVEL_BADGES = {"auto": "Auto", "leger": "Léger", "moyen": "Moyen", "fort": "Fort"}
 

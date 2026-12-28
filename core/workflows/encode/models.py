@@ -398,7 +398,7 @@ class SharpnessSettings:
 def with_enhancement(video: "VideoEncodeSettings") -> "VideoEncodeSettings":
     """« Améliorer l'image » appliquée : MVO-R2 total (grain retiré, trame des tissus gardée) et Netteté avec relief, à la
     place du débruitage et de la Netteté de la piste ; sans effet en Copy, où les réglages masqués ne s'appliquent pas
-    non plus."""
+    non plus. Contenu animé (genre) : visages jamais reconstruits (``interpolation.engine_filter_args``)."""
     if not video.enhance:
         return video
     if video.codec == "copy":
@@ -406,7 +406,7 @@ def with_enhancement(video: "VideoEncodeSettings") -> "VideoEncodeSettings":
                        sharpness=replace(video.sharpness, enabled=False),
                        filters=replace(video.filters, nlmeans_enabled=False))
     return replace(video,
-                   restoration=RestoreSettings(enabled=True, level="total", mode="auto", animation="off", sharpen=True),
+                   restoration=RestoreSettings(enabled=True, level="total", mode="auto", animation="auto", sharpen=True),
                    sharpness=SharpnessSettings(enabled=True, level="enhance"),
                    filters=replace(video.filters, nlmeans_enabled=False))
 

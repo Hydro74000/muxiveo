@@ -15,6 +15,7 @@ from core.jobs.batch import merge_encode_block
 from core.jobs.errors import JobError
 from core.jobs.json_io import deep_merge
 from core.workflows.encode import (
+    EncodeConfig,
     EncodePreset,
     EncodeWorkflow,
     FrameInterpolationSettings,
@@ -102,6 +103,29 @@ def test_engine_command_without_interpolation_in_8_bits():
 def test_faces_are_only_added_to_the_recipe(extra):
     plain, faces = _engine_args(_video(**extra)), _engine_args(_video(**extra), caps=_with_faces())
     assert faces.count("--faces") == 1 and [a for a in faces if a != "--faces"] == plain
+
+
+def test_faces_of_animated_content_are_left_alone():
+    """Réseau appris sur de vrais visages : genre « Animation » → recette sans ``--faces``, inchangée pour le reste."""
+    source = InterpolationSource(width=3840, height=2160, transfer="smpte2084")
+    with patch("core.workflows.encode.interpolation.rife_capabilities", return_value=_with_faces()):
+        by_genre = engine_filter_args(_video(), source, rife_bin="muxiveo-rife", animation=True)
+    video = _video()
+    resolved = replace(video, restoration=replace(video.restoration, animation="on"))
+    assert video.restoration.animation == "auto"
+    assert by_genre == _engine_args(resolved, caps=_with_faces()) == _engine_args(video)
+
+
+@pytest.mark.parametrize("genre,animated", [("Animation, Familial", True), ("Drame", False), (None, False)])
+def test_genre_is_resolved_for_the_recipe(tmp_path, genre, animated):
+    source = tmp_path / "film.mkv"
+    source.touch()
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg")
+    video = _video(source_path=source, source_color_transfer="bt709", source_bit_depth=8, source_codec="h264", source_pix_fmt="yuv420p")
+    config = EncodeConfig(source=source, output=tmp_path / "sortie.mkv", video=video, tag_overrides={"GENRE": genre} if genre else None)
+    with patch.object(workflow, "_ffprobe_streams_payload", return_value={}):
+        resolved = workflow.resolve_source_color_transfer(config)
+    assert workflow._video_tracks(resolved)[0].restoration.animation == ("on" if animated else "off")
 
 
 def test_faces_need_the_option_and_every_model():
