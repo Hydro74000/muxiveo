@@ -8,7 +8,7 @@ from typing import Any, Callable, Mapping
 
 from core.bluray import append_ffmpeg_input_args
 from core.workflows.common.audio_timestamps import (
-    common_timestamp_origin, input_timestamp_offset_args, preroll_input_offset,
+    audio_source_origin, common_timestamp_origin, input_timestamp_offset_args, preroll_input_offset,
     matroska_input_origin, probe_origin_payload, probe_timestamp_payload, subtitle_extraction_base,
     timestamp_seconds,
 )
@@ -249,7 +249,7 @@ class PhysicalNativeStep:
 _NATIVE_OFFSET_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "pgs", "s_hdmv/pgs"})
 
 
-def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, float] | None = None,
+def preparation_commands(config, root, ffmpeg, *, audio_origins: Mapping[tuple[Path, int], float] | None = None,
                          sample_rates: Mapping[tuple[Path, int], int] | None = None,
                          subtitle_bases: Mapping[tuple[Path, int], float] | None = None,
                          restore_origins: Mapping[Path, Mapping[str, float]] | None = None,
@@ -258,6 +258,8 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
                          only: int | None = None):
     """Décrit chaque piste transformée ; le même contrat sert à la preview.
 
+    ``audio_origins`` : origine (s) retirée de chaque piste audio (source, index), celle de l'axe de sa mesure
+    (:func:`~core.workflows.common.audio_timestamps.audio_source_origin`), connue après la sonde du lancement.
     ``sample_rates`` : débits des pistes audio (source, index), connus après la sonde du lancement.
     ``subtitle_bases`` : base (s) d'extraction des sous-titres texte (source, index), :func:`subtitle_extraction_base`.
     ``restore_origins`` : origine (ms, par type de piste) retirée à l'extraction et à rendre à la
@@ -317,7 +319,7 @@ def preparation_commands(config, root, ffmpeg, *, source_origins: Mapping[Path, 
         # Sous-titre extrait en -copyts sur sa base (reste de l'origine retiré par le recalage, :func:`prepare_physical`) :
         # FFmpeg décalerait sinon toute la piste pour ramener à zéro une réplique antérieure au départ de la source.
         timestamp_args = ["-copyts", *input_timestamp_offset_args(
-            -(source_origins or {}).get(Path(mapped.source_path), 0.0),
+            -(audio_origins or {}).get((Path(mapped.source_path), int(mapped.stream_index)), 0.0),
         )] if track.track_type == "audio" else ["-copyts", *input_timestamp_offset_args(
             -(subtitle_bases or {}).get((Path(mapped.source_path), int(mapped.stream_index)), 0.0))]
         base = [str(ffmpeg), "-y", "-nostdin", "-v", "error", *timestamp_args]
@@ -438,7 +440,8 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
     """Pistes à réécrire préparées une à une (piste préparée = nouvelle source).
 
     `restore_matroska_origin` : assemblage natif, qui lit un Matroska avec ses horodatages bruts ;
-    l'origine retirée à la préparation (audio : origine commune, sous-titre : départ du conteneur)
+    l'origine retirée à la préparation (audio : origine de sa mesure, commune pour un Matroska ; sous-titre : départ
+    du conteneur)
     est rendue à la piste préparée d'une source Matroska, moins le départ que l'assemblage retire lui-même de
     cette source (`native_origins`, ns : `SourceInput.native_origin_ns`). Le muxage FFmpeg ramène toutes les entrées
     à leur départ et les sources TS sont rebasées par la canonicalisation : rien à rendre.
@@ -460,12 +463,17 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
         if offset:
             timestamp_offsets.setdefault(path, offset)
     sample_rates: dict[tuple[Path, int], int] = {}
+    # Audio : recalé sur l'axe de sa mesure (TS : départ de la piste, comme la piste lue seule ; un décalage simple la
+    # place de même), jamais sur le départ du fichier.
+    audio_origins: dict[tuple[Path, int], float] = {}
     for path, payload in payloads.items():
         streams = payload.get("streams")
         for stream in streams if isinstance(streams, list) else []:
             if (isinstance(stream, dict) and str(stream.get("index", "")).isdigit()
                     and str(stream.get("sample_rate", "")).isdigit()):
                 sample_rates[(path, int(stream["index"]))] = int(stream["sample_rate"])
+                audio_origins[(path, int(stream["index"]))] = audio_source_origin(
+                    path, payload, int(stream["index"]), ffmpeg=ffmpeg)
     restore_origins: dict[Path, dict[str, float]] = {}
     if restore_matroska_origin:
         for path, payload in payloads.items():
@@ -499,7 +507,7 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
                     payload, index, None if early is None else early / 1_000_000_000, signed_text=is_signed,
                     ffmpeg=ffmpeg)
     for mapped, output, command, calibration in preparation_commands(
-            config, root, ffmpeg, source_origins=origins, sample_rates=sample_rates,
+            config, root, ffmpeg, audio_origins=audio_origins, sample_rates=sample_rates,
             subtitle_bases={key: base for key, (base, _origin) in subtitle_origins.items()},
             restore_origins=restore_origins, restored=restored, kept_offsets=kept,
             native=restore_matroska_origin):

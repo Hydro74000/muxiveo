@@ -42,11 +42,13 @@ class BitmapArtifact:
 def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, destination: Path, *,
                          ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                          cancel_event: threading.Event | None = None,
-                         check: Callable[[], None] | None = None, keep_origin: bool = False) -> BitmapArtifact:
+                         check: Callable[[], None] | None = None, keep_origin: bool = False,
+                         origin_ns: int | None = None) -> BitmapArtifact:
     """Piste image de ``source`` recalée par ``calibration`` (axe source de la piste → sortie) dans ``destination``
     (Matroska, ou ``.sup`` si la destination l'est) ; ``keep_origin`` : fichier autonome, origine
-    ``BitmapTrack.standalone_origin_ns`` ajoutée avant tout écrêtage (instants relatifs au départ du média). Refus du recalage (image
-    incomplète…) : exception du moteur ; annulation : ``SubtitleSyncError``."""
+    ``BitmapTrack.standalone_origin_ns`` ajoutée avant tout écrêtage (instants relatifs au départ du média) ;
+    ``origin_ns`` : origine de l'axe de la mesure quand ``source`` ne la porte pas (copie Matroska d'un TS). Refus du
+    recalage (image incomplète…) : exception du moteur ; annulation : ``SubtitleSyncError``."""
     store = shared_store()
     bitmap = load_bitmap_track(Path(source), stream, store=store, pin=True, cancel_event=cancel_event,
                                ffmpeg=ffmpeg, ffprobe=ffprobe)
@@ -54,7 +56,8 @@ def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, de
         if keep_origin and bitmap.standalone_origin_ns:
             calibration = calibration.with_start_offset(calibration.segments[0].shift_ms
                                                         + bitmap.standalone_origin_ns / 1_000_000)
-        return _write(Path(source), bitmap, calibration, Path(destination), check, cancel_event)
+        placed = bitmap if origin_ns is None else replace(bitmap, origin_ns=int(origin_ns))
+        return _write(Path(source), placed, calibration, Path(destination), check, cancel_event)
     finally:
         if bitmap.key is not None:
             store.unpin(bitmap.key)

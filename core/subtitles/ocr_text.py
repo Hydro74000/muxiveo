@@ -175,14 +175,14 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
                    language: str, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                    observation_end_ms: float | None = None, cancel_event: threading.Event | None = None,
                    keep_origin: bool = False, srt: bool | None = None, entry_language: str = "",
-                   corrections: Corrections | None = None) -> TextArtifact:
+                   corrections: Corrections | None = None, origin_ns: int | None = None) -> TextArtifact:
     """Piste image de ``source`` reconnue par OCR et écrite dans ``destination`` : Matroska ``S_TEXT/UTF8`` placé
     comme l'artefact image recalé (axe source de la piste → sortie par ``calibration``), ou SRT (``srt``, défaut :
     extension ``.srt``). ``keep_origin`` : fichier autonome, comme
     :func:`core.subtitles.bitmap_artifact.write_retimed_bitmap` (instants relatifs au départ du média ;
     ``observation_end_ms`` sur ce même axe) ;
-    ``entry_language`` : langue imposée à la piste écrite ; ``corrections`` : textes relus (:func:`ocr_track_text`).
-    OCR indisponible : :class:`OcrUnavailable` ; annulation : ``SubtitleSyncError``."""
+    ``entry_language`` : langue imposée à la piste écrite ; ``corrections`` : textes relus (:func:`ocr_track_text`) ;
+    ``origin_ns`` : comme pour :func:`~core.subtitles.bitmap_artifact.write_retimed_bitmap`. OCR indisponible : :class:`OcrUnavailable` ; annulation : ``SubtitleSyncError``."""
     from core.workflows.sync_calibration import SyncCalibration
 
     from .bitmap_artifact import source_track
@@ -190,6 +190,9 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
     store = shared_store()
     bitmap = load_bitmap_track(Path(source), stream, store=store, pin=True, cancel_event=cancel_event,
                                ffmpeg=ffmpeg, ffprobe=ffprobe)
+    pinned = bitmap.key
+    if origin_ns is not None:
+        bitmap = replace(bitmap, origin_ns=int(origin_ns))
     try:
         if keep_origin and bitmap.standalone_origin_ns:
             base = calibration or SyncCalibration.linear(0.0)
@@ -214,8 +217,8 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
         _write_matroska(Path(source), bitmap, placed, destination, cancel_event, source_track, override)
         return TextArtifact(destination, text, text.warnings)
     finally:
-        if bitmap.key is not None:
-            store.unpin(bitmap.key)
+        if pinned is not None:
+            store.unpin(pinned)
 
 
 def _write_matroska(source: Path, bitmap: BitmapTrack, placed: list[tuple[int, int, OcrCue]], destination: Path,

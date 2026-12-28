@@ -26,7 +26,8 @@ _SAME_INPUT_GAP_S = 20
 
 @dataclass(frozen=True)
 class WindowTrack:
-    """Piste audio lue : ``origin_s`` = origine que la préparation physique retire (``common_timestamp_origin``)."""
+    """Piste audio lue : ``origin_s`` = origine que la préparation physique retire, celle de l'axe de sa mesure
+    (``audio_source_origin``)."""
 
     path: Path
     stream_index: int

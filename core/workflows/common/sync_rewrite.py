@@ -25,7 +25,7 @@ from core.subtitle_codec import CONVERT_TO_SRT
 from core.workflows.remux_models import RemuxError
 from core.workflows.audio_sync import SYNC_AUDIO_ORIGIN_FILTER  # noqa: F401  (réexport)
 from core.workflows.common.audio_timestamps import (
-    common_timestamp_origin, input_timestamp_offset_args, preroll_input_offset,
+    audio_source_origin, input_timestamp_offset_args, preroll_input_offset,
     matroska_early_cue_s, probe_origin_payload, probe_timestamp_payload, subtitle_extraction_base,
     timestamp_seconds,
 )
@@ -315,7 +315,8 @@ _COPY_TRIM_KINDS = frozenset({"eac3_joc", "dts", "dts_object", "truehd_object"})
 
 
 def _starts_late(probe: Mapping[str, object]) -> bool:
-    """Flux qui commence plus d'une milliseconde après le départ de sa source."""
+    """Flux qui commence plus d'une milliseconde après l'origine de son axe (playlist Blu-ray : départ de la playlist ;
+    TS : son propre départ, jamais en retard)."""
     stream_start = timestamp_seconds(probe.get("start_time"))
     return stream_start - timestamp_seconds(probe.get("_timestamp_origin_s")) > 0.001
 
@@ -659,17 +660,19 @@ class SyncRewriteService:
         convert: str = "",
         language: str = "",
         corrections: Mapping[str, str] | tuple[tuple[str, str], ...] = (),
+        axis_origin_s: float | None = None,
     ) -> SyncRewritePreparedInput | None:
         """Piste recalée réécrite dans ``tmp_dir``, ou ``None`` (décalage conteneur) : décision :meth:`decide`, puis
         exécution. ``native`` : assemblage natif, qui garde les horodatages d'un Matroska et écarte lui-même les blocs
-        passés sous zéro (la copie avec coupe n'y sert jamais : décalage simple, exact)."""
+        passés sous zéro (la copie avec coupe n'y sert jamais : décalage simple, exact). ``axis_origin_s`` : origine de
+        l'axe de la mesure dans ``source_path`` quand elle ne s'y lit pas (copie Matroska d'une source TS)."""
         from core.workflows.sync_calibration import SyncCalibration, resolve_track_sync
 
         decision = self.decide(
             source_path=source_path, stream_index=stream_index, track_type=track_type, codec=codec, title=title,
             display_info=display_info, offset_ms=offset_ms, preserve_source_audio_params=preserve_source_audio_params,
             audio_target_codec=audio_target_codec, cancel_cb=cancel_cb, calibration=calibration, native=native,
-            convert=convert, language=language)
+            convert=convert, language=language, axis_origin_s=axis_origin_s)
         if decision is None:
             return None
         offset_ms, calib = resolve_track_sync(calibration, int(offset_ms or 0), str(track_type or ""))
@@ -693,6 +696,7 @@ class SyncRewriteService:
                 token=token,
                 cancel_cb=cancel_cb,
                 calibration=calib,
+                axis_origin_s=axis_origin_s,
             )
             self._log(
                 "Sync réelle sous-titre: timestamps réécrits "
@@ -709,7 +713,8 @@ class SyncRewriteService:
         if decision.strategy == REWRITE_OCR:
             out = self.convert_bitmap(source=source, stream_index=int(stream_index), tmp_dir=tmp_dir, token=token,
                                       cancel_cb=cancel_cb, language=language, corrections=corrections,
-                                      calibration=calib or SyncCalibration.linear(int(offset_ms)))
+                                      calibration=calib or SyncCalibration.linear(int(offset_ms)),
+                                      axis_origin_s=axis_origin_s)
             self._log(f"Sous-titre image converti en texte par OCR (stream={stream_index}, "
                       f"{self._calibration_label(calib, offset_ms)}).")
             # Placé comme l'artefact image : FFmpeg ramène un Matroska à son premier bloc, départ rendu par l'entrée.
@@ -720,7 +725,8 @@ class SyncRewriteService:
         if decision.strategy == REWRITE_BITMAP:
             out = self._rewrite_bitmap_subtitle(source=source, stream_index=int(stream_index), tmp_dir=tmp_dir,
                                                 token=token, cancel_cb=cancel_cb,
-                                                calibration=calib or SyncCalibration.linear(int(offset_ms)))
+                                                calibration=calib or SyncCalibration.linear(int(offset_ms)),
+                                                axis_origin_s=axis_origin_s)
             self._log(f"Sync réelle sous-titre image : images recalées (stream={stream_index}, "
                       f"{self._calibration_label(calib, offset_ms)}).")
             # FFmpeg ramène un Matroska image à son premier bloc : départ rendu par l'entrée (comme l'audio).
@@ -891,10 +897,12 @@ class SyncRewriteService:
         native: bool = False,
         convert: str = "",
         language: str = "",
+        axis_origin_s: float | None = None,
     ) -> RewriteDecision | None:
         """Stratégie retenue pour une piste recalée, après sonde et sans rien écrire (partagée par la réécriture et
         l'écoute du Synchro Studio) ; ``None`` : décalage conteneur. Calibration à coupures ou cadence sans stratégie :
-        ``RemuxError``. ``convert`` : piste image convertie en texte par OCR, recalée ou non."""
+        ``RemuxError``. ``convert`` : piste image convertie en texte par OCR, recalée ou non. ``axis_origin_s`` : voir
+        :meth:`maybe_materialize`."""
         from core.workflows.sync_calibration import resolve_track_sync
         if convert and str(track_type or "").strip().lower() == "subtitle":
             if normalized_rewrite_codec(codec) not in BITMAP_REWRITE_SUBTITLE_CODECS:
@@ -928,6 +936,8 @@ class SyncRewriteService:
 
         source = Path(str(source_path))
         probe = self._probe_stream(source, int(stream_index), cancel_cb=cancel_cb)
+        if probe and axis_origin_s is not None:
+            probe = {**probe, "_timestamp_origin_s": float(axis_origin_s)}
         source_codec_key = normalized_rewrite_codec(str(probe.get("codec_name") or codec_key))
         object_audio = self._audio_probe_has_object_metadata(
             codec_key=source_codec_key,
@@ -1016,7 +1026,7 @@ class SyncRewriteService:
             self._ffprobe,
             "-v", "error",
             "-show_entries",
-            "format=start_time:stream=index,codec_name,codec_long_name,profile,channels,channel_layout,bit_rate,sample_rate,initial_padding,start_time:stream_tags=title",
+            "format=start_time,format_name:stream=index,codec_name,codec_long_name,profile,channels,channel_layout,bit_rate,sample_rate,initial_padding,start_time:stream_tags=title",
             "-of", "json",
         ]
         cmd.extend(ffprobe_input_args(source))
@@ -1035,7 +1045,9 @@ class SyncRewriteService:
         for stream in payload.get("streams") or []:
             try:
                 if int(stream.get("index", -1)) == int(stream_index):
-                    return {**stream, "_timestamp_origin_s": common_timestamp_origin(payload),
+                    # Axe de la mesure de la piste (TS : son propre départ), où son recalage s'applique.
+                    return {**stream, "_timestamp_origin_s": audio_source_origin(source, payload, int(stream_index),
+                                                                                 ffmpeg=self._ffmpeg),
                             "_preroll_input_offset_s": preroll_input_offset(payload)}
             except (TypeError, ValueError):
                 continue
@@ -1291,6 +1303,7 @@ class SyncRewriteService:
         token: str,
         cancel_cb: Callable[[], bool] | None = None,
         calibration: SyncCalibration | None = None,
+        axis_origin_s: float | None = None,
     ) -> Path:
         text_kind, ext, codec_arg = self._subtitle_text_plan(codec_key)
         extracted = self._unique_path(tmp_dir, f"sync_rewrite_{token}_raw{ext}")
@@ -1310,6 +1323,9 @@ class SyncRewriteService:
         base_s, origin_s = subtitle_extraction_base(
             probe_origin_payload(source, self._ffprobe, cancel_cb=cancel_cb), stream_index, early,
             signed_text=signed, ffmpeg=self._ffmpeg)
+        if axis_origin_s is not None:  # axe de la mesure absent de l'entrée lue (copie Matroska d'un TS)
+            origin_s = float(axis_origin_s)
+            base_s = origin_s if signed else min(base_s, origin_s)
         origin_ms = (origin_s - base_s) * 1000
         extract_cmd = [
             self._ffmpeg,
@@ -1358,11 +1374,13 @@ class SyncRewriteService:
 
     def convert_bitmap(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
                        cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration, language: str,
-                       corrections: Mapping[str, str] | tuple[tuple[str, str], ...] = ()) -> Path:
-        """Piste image convertie en texte par OCR et placée sous ``calibration`` (:func:`write_ocr_artifact`)."""
+                       corrections: Mapping[str, str] | tuple[tuple[str, str], ...] = (),
+                       axis_origin_s: float | None = None) -> Path:
+        """Piste image convertie en texte par OCR et placée sous ``calibration`` (:func:`write_ocr_artifact`) ;
+        ``axis_origin_s`` : voir :meth:`maybe_materialize`."""
         return write_ocr_artifact(source, stream_index, calibration, self._unique_path(tmp_dir, f"ocr_{token}.mks"),
                                   language=language, ffmpeg=self._ffmpeg, ffprobe=self._ffprobe, cancel_cb=cancel_cb,
-                                  log=self._warn, corrections=corrections)
+                                  log=self._warn, corrections=corrections, axis_origin_s=axis_origin_s)
 
     def rewrite_bitmap(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
                        cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration) -> Path:
@@ -1371,9 +1389,10 @@ class SyncRewriteService:
                                              cancel_cb=cancel_cb, calibration=calibration)
 
     def _rewrite_bitmap_subtitle(self, *, source: Path, stream_index: int, tmp_dir: Path, token: str,
-                                 cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration) -> Path:
+                                 cancel_cb: Callable[[], bool] | None, calibration: SyncCalibration,
+                                 axis_origin_s: float | None = None) -> Path:
         """Piste image recalée (:mod:`core.subtitles.bitmap_artifact`) ; plus aucune image : ``EmptySubtitleRewrite``,
-        refus du recalage : ``RemuxError``."""
+        refus du recalage : ``RemuxError`` ; ``axis_origin_s`` : voir :meth:`maybe_materialize`."""
         from core.subtitles.bitmap_artifact import write_retimed_bitmap
         from core.subtitles.cues import SubtitleSyncError
 
@@ -1386,8 +1405,8 @@ class SyncRewriteService:
         destination = self._unique_path(tmp_dir, f"sync_rewrite_{token}.mks")
         try:
             artifact = write_retimed_bitmap(source, stream_index, calibration, destination, ffmpeg=self._ffmpeg,
-                                            ffprobe=self._ffprobe, cancel_event=cancel_event,
-                                            check=check)
+                                            ffprobe=self._ffprobe, cancel_event=cancel_event, check=check,
+                                            origin_ns=_origin_ns(axis_origin_s))
         except SubtitleSyncError as exc:
             check()
             raise RemuxError(f"Sync réelle sous-titre image impossible (stream={stream_index}) : {exc}") from exc
@@ -1770,10 +1789,16 @@ class SyncRewriteService:
             index += 1
 
 
+def _origin_ns(axis_origin_s: float | None) -> int | None:
+    """Origine de l'axe de la mesure (s) en ns pour les lecteurs de pistes image ; ``None`` : la leur."""
+    return None if axis_origin_s is None else round(float(axis_origin_s) * 1_000_000_000)
+
+
 def write_ocr_artifact(source: Path, stream_index: int, calibration: SyncCalibration, destination: Path, *,
                        language: str, ffmpeg: str, ffprobe: str, cancel_cb: Callable[[], bool] | None = None,
                        log: Callable[[str], None] | None = None,
-                       corrections: Mapping[str, str] | tuple[tuple[str, str], ...] = ()) -> Path:
+                       corrections: Mapping[str, str] | tuple[tuple[str, str], ...] = (),
+                       axis_origin_s: float | None = None) -> Path:
     """Piste image convertie en texte par OCR (:mod:`core.subtitles.ocr_text`), placée sous ``calibration`` dans
     l'artefact Matroska ``S_TEXT/UTF8`` ``destination`` ; session OCR propre à la conversion ; ``corrections`` : textes
     relus (clé d'image → texte). OCR indisponible, aucun texte reconnu : ``RemuxError`` (jamais une copie de l'image)."""
@@ -1785,7 +1810,7 @@ def write_ocr_artifact(source: Path, stream_index: int, calibration: SyncCalibra
     try:
         artifact = write_ocr_text(source, stream_index, calibration, destination, session=session, language=language,
                                   ffmpeg=ffmpeg, ffprobe=ffprobe, cancel_event=CallbackEvent(cancel_cb), srt=False,
-                                  corrections=corrections)
+                                  corrections=corrections, origin_ns=_origin_ns(axis_origin_s))
     except ocr_engine.OcrUnavailable as exc:
         raise RemuxError(f"Conversion OCR impossible (stream={stream_index}) : {exc.reason}.") from exc
     except ocr_engine.OcrError as exc:

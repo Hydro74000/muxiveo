@@ -27,7 +27,9 @@ from core.workflows.common.ffmpeg_runtime import ffmpeg_progress_args
 from core.workflows.common.audio_timestamps import (
     DiscontinuousCopy,
     MatroskaInputOrigin,
+    audio_source_origin,
     discontinuous_copy,
+    ffmpeg_input_origin,
     file_identity,
     is_discontinuous_format,
     matroska_input_origin,
@@ -666,12 +668,37 @@ def rewrite_native_sync_tracks(
     if service is None and not conversions:
         return result
     probed: dict[Path, dict[int, ProbedStream] | None] = {}
+    copies: dict[tuple[Path, Path], tuple[DiscontinuousCopy, dict[str, object]] | None] = {}
 
     def _codec(path: Path, index: int) -> str:
         if path not in probed:
             probed[path] = probe_source_streams(path, ffprobe_bin)
         stream = (probed[path] or {}).get(int(index))
         return stream.codec_name if stream is not None else ""
+
+    def _axis_origin_s(source: Path, stream_index: int, artifact: Path, rewriter: SyncRewriteService,
+                       track_type: str) -> float | None:
+        """Piste lue dans la copie Matroska d'une source à discontinuités : origine de l'axe de sa mesure (départ de la
+        piste dans le TS : son :func:`audio_source_origin`, sous-titre :func:`ffmpeg_input_origin` de ce seul flux) sur
+        l'axe de la copie ; ``None`` : celle de l'entrée lue."""
+        if Path(artifact) == Path(source):
+            return None
+        ffmpeg_bin = rewriter.ffmpeg_bin
+        key = (Path(source), Path(artifact))
+        if key not in copies:
+            payload = probe_origin_payload(source, ffprobe_bin, cancel_cb=cancel_cb)
+            index_map = {int(index): int(position) for (path, index), (copied, position)
+                         in preparation.track_artifacts.items() if Path(path) == key[0] and Path(copied) == key[1]}
+            copy = discontinuous_copy(source, artifact, index_map, (), ffmpeg=ffmpeg_bin, ffprobe=ffprobe_bin,
+                                      cancel_cb=cancel_cb, payload=payload) if index_map else None
+            copies[key] = (copy, payload) if copy is not None else None
+        placed = copies[key]
+        if placed is None:
+            return None
+        copy, payload = placed
+        origin = (audio_source_origin(source, payload, int(stream_index), ffmpeg=ffmpeg_bin) if track_type == "audio"
+                  else ffmpeg_input_origin(payload, [int(stream_index)], ffmpeg=ffmpeg_bin))
+        return origin - copy.copy_origin_s
 
     def _rewrite(
         track_type: str,
@@ -720,6 +747,7 @@ def rewrite_native_sync_tracks(
                 convert=convert,
                 language=language,
                 corrections=corrections,
+                axis_origin_s=_axis_origin_s(Path(source), int(stream_index), artifact, rewriter, track_type),
                 **audio_kwargs,
             )
         except EmptySubtitleRewrite:

@@ -171,11 +171,11 @@ def refreshed(listening: Listening, resolver: ListenResolver, plan: ListenPlan, 
 
 
 def _placed_alike(first: ListenPlacement | None, second: ListenPlacement | None) -> bool:
-    """Même rendu : synchro appliquée identique (pas la confiance d'une mesure), même piste, même axe, même fondu."""
+    """Même rendu : synchro appliquée identique (pas la confiance d'une mesure), même piste, même fondu."""
     if first is None or second is None:
         return first is second
     return (same_applied_sync(first.calibration, second.calibration)
-            and (first.axis_ms, first.audio, first.crossfade_ms) == (second.axis_ms, second.audio, second.crossfade_ms))
+            and (first.audio, first.crossfade_ms) == (second.audio, second.crossfade_ms))
 
 
 def sound_moved(before: Listening, after: Listening) -> bool:

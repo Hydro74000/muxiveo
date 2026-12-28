@@ -13,10 +13,11 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
-from core.bluray import analysis_title, ffprobe_input_args
+from core.bluray import ffprobe_input_args
 from core.runner import TaskCancelledError
 from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwargs
 from core.workflows.common.audio_timestamps import (
+    audio_source_origin,
     common_timestamp_origin,
     ffmpeg_input_origin,
     file_identity,
@@ -120,15 +121,11 @@ class ListenPlan:
 
 @dataclass(frozen=True)
 class ListenPlacement:
-    """Place d'une piste dans la sortie : ``calibration`` de son axe de lecture vers la sortie (ms).
-
-    ``axis_ms`` : axe de lecture = axe du studio + ``axis_ms`` (piste audio d'un format à discontinuités : le studio
-    part du premier paquet de la piste, la réécriture du départ du fichier). ``audio`` : piste à décoder.
-    ``draft`` : motif du refus au lancement. ``drops_before_zero`` : un sous-titre commencé avant zéro est écarté en
+    """Place d'une piste dans la sortie : ``calibration`` de son axe de lecture (celui du studio et de sa mesure) vers
+    la sortie (ms). ``audio`` : piste à décoder. ``draft`` : motif du refus au lancement. ``drops_before_zero`` : un sous-titre commencé avant zéro est écarté en
     entier par la route (image recopiée : VobSub, ou PGS hors assemblage natif)."""
 
     calibration: SyncCalibration
-    axis_ms: float = 0.0
     audio: WindowTrack | None = None
     crossfade_ms: float = 80
     draft: str = ""
@@ -136,11 +133,10 @@ class ListenPlacement:
 
     def output_ms(self, view_ms: float) -> tuple[float, bool]:
         """(instant de sortie d'un instant de la piste, vrai s'il est joué) ; retiré : reprise qui suit, faux."""
-        axis = view_ms + self.axis_ms
-        piece = next(iter(self.calibration.source_intervals(axis, math.inf)), None)
+        piece = next(iter(self.calibration.source_intervals(view_ms, math.inf)), None)
         if piece is None:
             return 0.0, False
-        return piece[0], abs(piece[2] - axis) < 0.5
+        return piece[0], abs(piece[2] - view_ms) < 0.5
 
     def view_ms(self, output_ms: float) -> float:
         """Instant de la piste entendu à ``output_ms`` ; dans un silence, dernier instant joué (0 avant le premier)."""
@@ -150,14 +146,14 @@ class ListenPlacement:
             if output_ms < start:
                 break
             shift = self.calibration.segments[index].shift_ms
-            heard = (min(output_ms, stop) - shift) / ratio - self.axis_ms
+            heard = (min(output_ms, stop) - shift) / ratio
         return max(0.0, heard)
 
     def shown(self, start_ms: float, end_ms: float) -> list[tuple[float, float]]:
         """Plages de sortie où une réplique (axe du studio) est affichée ; commencée avant zéro sur une route qui
         l'écarte : aucune."""
-        pieces = list(self.calibration.source_intervals(start_ms + self.axis_ms, end_ms + self.axis_ms))
-        if self.drops_before_zero and pieces and pieces[0][2] > start_ms + self.axis_ms + 1e-6:
+        pieces = list(self.calibration.source_intervals(start_ms, end_ms))
+        if self.drops_before_zero and pieces and pieces[0][2] > start_ms + 1e-6:
             return []
         return [(low, high) for low, high, _source in pieces]
 
@@ -228,18 +224,16 @@ class ListenResolver:
             return ffmpeg_input_origin(payload, streams, ffmpeg=self._ffmpeg)
         return common_timestamp_origin(payload)
 
-    def _audio(self, path: Path, stream: int, payload: Mapping[str, object]) -> tuple[WindowTrack, float]:
-        """Piste à décoder sur l'axe de la réécriture (origine commune du fichier) et écart (ms) de l'axe du studio."""
+    def _audio(self, path: Path, stream: int, payload: Mapping[str, object]) -> WindowTrack:
+        """Piste à décoder sur l'axe de sa mesure, celui de la réécriture et de la préparation physique
+        (:func:`audio_source_origin`)."""
         streams = payload.get("streams")
         rate = next((int(item["sample_rate"]) for item in (streams if isinstance(streams, list) else [])
                      if isinstance(item, dict) and str(item.get("index")) == str(stream)
                      and str(item.get("sample_rate") or "").isdigit()), 0)
         if rate <= 0:
             raise RemuxError(f"Débit d'échantillonnage inconnu : piste #{stream} de {path.name}.")
-        origin_s = common_timestamp_origin(payload)
-        # Playlist Blu-ray : l'analyse rend déjà à la piste son retard sur le départ de la playlist.
-        own_s = origin_s if analysis_title(path) is not None else self._origin_s(payload, [stream])
-        return WindowTrack(path, stream, rate, origin_s), (own_s - origin_s) * 1000
+        return WindowTrack(path, stream, rate, audio_source_origin(path, payload, stream, ffmpeg=self._ffmpeg))
 
     # ----- placement -----
 
@@ -273,7 +267,7 @@ class ListenResolver:
                              if (item.source_file_index, item.track.entry_id) == key)
         path, stream = Path(mapped.source_path), int(mapped.stream_index)
         payload = self._payload(path, cancel_cb)
-        audio, axis_ms = self._audio(path, stream, payload) if mapped.track.track_type == "audio" else (None, 0.0)
+        audio = self._audio(path, stream, payload) if mapped.track.track_type == "audio" else None
         native = self._native(config)
         try:
             rewritten, offset_ms, trimmed = (
@@ -281,9 +275,9 @@ class ListenResolver:
                 else self._container(config, mapped, plan.settings, native, cancel_cb))
         except RemuxError as exc:
             # Brouillon : rendu directement depuis la calibration, aucune route de sortie ne l'accepte.
-            return ListenPlacement(track_calibration(config, mapped), axis_ms, audio, config.crossfade_ms, str(exc))
+            return ListenPlacement(track_calibration(config, mapped), audio, config.crossfade_ms, str(exc))
         if rewritten is not None:
-            return ListenPlacement(rewritten, axis_ms, audio, config.crossfade_ms)
+            return ListenPlacement(rewritten, audio, config.crossfade_ms)
         calibration = self._copied(config, mapped_tracks, mapped, payload, offset_ms, native=native, trimmed=trimmed,
                                    apart=lambda item: self._apart(config, mapped_tracks, item, plan.settings, native,
                                                                   cancel_cb),
@@ -292,7 +286,7 @@ class ListenResolver:
         # Image recopiée : l'assemblage natif reprend à zéro un PGS commencé avant ; tout autre cas l'écarte.
         drops = (mapped.track.track_type == "subtitle" and codec in BITMAP_REWRITE_SUBTITLE_CODECS
                  and not (native and codec == "hdmv_pgs_subtitle"))
-        return ListenPlacement(calibration, axis_ms, audio, 0, drops_before_zero=drops)
+        return ListenPlacement(calibration, audio, 0, drops_before_zero=drops)
 
     def video(self, plan: ListenPlan, *, cancel_cb: Callable[[], bool] | None = None) -> Any:
         """Première vidéo de la sortie prévue (:class:`core.workflows.listen_video.ListenVideo`), placée comme le muxage
@@ -402,7 +396,8 @@ class ListenResolver:
         """Piste copiée : décalage vers la sortie depuis son axe de lecture."""
         path, stream = Path(mapped.source_path), int(mapped.stream_index)
         audio = mapped.track.track_type == "audio"
-        axis_s = common_timestamp_origin(payload) if audio else self._origin_s(payload, [stream])
+        axis_s = (audio_source_origin(path, payload, stream, ffmpeg=self._ffmpeg) if audio
+                  else self._origin_s(payload, [stream]))
         if trimmed:
             # Coupe demandée sur la piste lue seule (son propre départ retiré), premier paquet gardé remis à zéro.
             wanted_s = self._origin_s(payload, [stream]) - offset_ms / 1000

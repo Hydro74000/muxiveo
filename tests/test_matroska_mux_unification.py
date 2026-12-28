@@ -1646,6 +1646,10 @@ class TestNativeSyncRewrite:
     def test_rewritten_mp4_subtitle_keeps_canonical_metadata(self, tmp_path: Path, monkeypatch) -> None:
         # Chemin fichier (canonicalisation), conservé pour les conteneurs non lus en flux.
         monkeypatch.setattr("core.workflows.encode.runtime.native_mux.is_streamable_source", lambda _path: False)
+        # Sonde du faux MP4 (format sans discontinuités : axe de la copie inchangé).
+        monkeypatch.setattr("core.workflows.encode.runtime.native_mux.probe_origin_payload",
+                            lambda *_args, **_kwargs: {"format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+                                                                  "start_time": "0.000000"}})
         """Sous-titre MP4 réécrit : langue, nom et flags repris de l'artefact canonique."""
         from core.matroska.ids import FLAG_DEFAULT_ID, FLAG_FORCED_ID, LANGUAGE_ID, NAME_ID
 

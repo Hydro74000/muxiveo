@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, NamedTuple
 
-from core.bluray import ffprobe_input_args
+from core.bluray import ffprobe_input_args, is_bluray_playlist
 from core.runner import TaskCancelledError
 from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwargs
 from core.workflows.remux_models import RemuxError
@@ -151,7 +151,7 @@ def probe_timestamp_payload(
 
     command = [
         ffprobe, "-v", "error", "-show_entries",
-        "format=start_time:stream=index,initial_padding,sample_rate", "-of", "json",
+        "format=start_time,format_name:stream=index,start_time,initial_padding,sample_rate", "-of", "json",
         *ffprobe_input_args(source),
     ]
     try:
@@ -407,6 +407,17 @@ def ffmpeg_input_origin(payload: Mapping[str, object], retained_streams: Sequenc
     from .ffmpeg_runtime import ffmpeg_origin_follows_retained_streams
 
     return min(starts) if ffmpeg is not None and ffmpeg_origin_follows_retained_streams(ffmpeg) else start
+
+
+def audio_source_origin(path: Path | str, payload: Mapping[str, object], stream: int, *,
+                        ffmpeg: str | Path | None = None) -> float:
+    """Origine (s) de l'axe source d'une piste audio, celui de sa mesure (piste lue seule par FFmpeg), où la réécriture,
+    la préparation physique et l'écoute appliquent son recalage. Format à discontinuités (TS) : départ de la piste
+    (:func:`ffmpeg_input_origin`) ; playlist Blu-ray (analysée sur la chronologie de la playlist) et autres formats :
+    origine commune (:func:`common_timestamp_origin`, pré-roll exclu)."""
+    if is_discontinuous_format(payload) and not is_bluray_playlist(path):
+        return ffmpeg_input_origin(payload, [int(stream)], ffmpeg=ffmpeg)
+    return common_timestamp_origin(payload)
 
 
 def offset_seek_corrections(

@@ -76,7 +76,7 @@ def _full(track: WindowTrack, calibration: SyncCalibration, start_s: float, dura
     config = RemuxConfig(sources=[SourceInput(track.path, 0, [entry])], track_order=[(0, track.stream_index)],
                          output=Path("sortie.mkv"), sync_mode="physical", crossfade_ms=_CROSSFADE_MS)
     ((_mapped, _output, command, _calibration),) = preparation_commands(
-        config, Path("prep"), "ffmpeg", source_origins={track.path: track.origin_s},
+        config, Path("prep"), "ffmpeg", audio_origins={(track.path, track.stream_index): track.origin_s},
         sample_rates={(track.path, track.stream_index): rate})
     position = command.index("-filter_complex") + 1
     first = round(start_s * rate)

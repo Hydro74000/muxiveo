@@ -114,7 +114,7 @@ def test_physical_normalization_keeps_the_bluray_playlist_input(tmp_path):
     root, playlist = _make_bluray_tree(tmp_path, playlist_id=12)
     track = TrackEntry(1, "audio", "AC3", "", "fra", "", time_shift_ms=125)
     config = RemuxConfig([SourceInput(playlist, 0, [track])], tmp_path / "out.mkv", [(0, 1)], sync_mode="physical")
-    _, _, command, _ = preparation_commands(config, tmp_path, "ffmpeg", source_origins={playlist: 600})[0]
+    _, _, command, _ = preparation_commands(config, tmp_path, "ffmpeg", audio_origins={(playlist, 1): 600})[0]
     assert command[command.index("-i")+1] == f"bluray:{root}"
     assert command[command.index("-playlist")+1] == "12"
     assert command[command.index("-itsoffset")+1] == "-600.000000000"
