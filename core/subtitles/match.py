@@ -1197,28 +1197,34 @@ def _robust_sigma(values: np.ndarray, bound: float) -> float:
     return max(1.4826 * float(np.median(deviations)), 1.2533 * float(np.mean(np.minimum(deviations, bound))))
 
 
-def _end_jump(reference: list[_Item], target: list[_Item], left: list[_Edge], right: list[_Edge],
-              floor: float) -> tuple[float, float]:
-    """Saut des fins entre deux segments voisins (différence des médianes) et son écart type, dispersion propre à
-    chaque côté ; ``floor`` borne la dispersion d'une fin isolée."""
-    ends = [np.array([_pair_end_offset(reference, target, edge) for edge in side]) for side in (left, right)]
-    error = 1.25 * math.sqrt(sum(_robust_sigma(side, floor) ** 2 / len(side) for side in ends))
-    return float(np.median(ends[1]) - np.median(ends[0])), error
+def _pair_center_offset(reference: list[_Item], target: list[_Item], edge: _Edge) -> float:
+    return (_pair_offset(reference, target, edge) + _pair_end_offset(reference, target, edge)) / 2
+
+
+def _side_jump(reference: list[_Item], target: list[_Item], left: list[_Edge], right: list[_Edge], floor: float,
+               offset: Callable[[list[_Item], list[_Item], _Edge], float] = _pair_end_offset) -> tuple[float, float]:
+    """Saut d'un repère des couples (fins par défaut) entre deux segments voisins (différence des médianes) et son
+    écart type, dispersion propre à chaque côté ; ``floor`` borne la dispersion d'une valeur isolée."""
+    values = [np.array([offset(reference, target, edge) for edge in side]) for side in (left, right)]
+    error = 1.25 * math.sqrt(sum(_robust_sigma(side, floor) ** 2 / len(side) for side in values))
+    return float(np.median(values[1]) - np.median(values[0])), error
 
 
 def _ends_refute(reference: list[_Item], target: list[_Item], left: list[_Edge], right: list[_Edge],
                  floor: float) -> bool:
-    """Saut des débuts entre deux segments voisins démenti par les fins : une coupure déplace débuts et fins dans le
-    même sens, un repérage des débuts qui hésite (deux images d'écart sur une partie des répliques, fins stables) ne
-    déplace que les débuts. Démenti seulement si les fins sont **prouvées** restées en deçà de la moitié du saut des
-    débuts et du saut minimal fixe (:data:`_JUMP_FLOOR_MS`) : leur mouvement vers la coupure, augmenté de trois écarts
-    types, y reste (des fins bruitées gardent la jonction, une durée allongée ne les rapproche pas d'une coupure), et
-    il s'écarte significativement de celui des débuts."""
+    """Saut des débuts entre deux segments voisins démenti par les fins : une coupure déplace débuts et fins ensemble,
+    dans le même sens. Deux motifs, chacun prouvé : repérage des débuts qui hésite, fins restées à moins d'une image
+    (moitié de :data:`_JUMP_FLOOR_MS`) et de la moitié du saut des débuts, trois écarts types compris, et
+    significativement loin du saut des débuts (des fins bruitées gardent la jonction, des fins exactes déplacées de deux
+    images font une coupure) ; durée changée (répliques allongées ou raccourcies), fins significativement déplacées en
+    sens inverse des débuts, centre des répliques resté à moins d'une image."""
     starts = [np.array([_pair_offset(reference, target, edge) for edge in side]) for side in (left, right)]
     step = float(np.median(starts[1]) - np.median(starts[0]))
-    end_step, error = _end_jump(reference, target, left, right, floor)
-    toward = math.copysign(end_step, end_step * step)  # mouvement des fins dans le sens du saut des débuts
-    return toward + 3 * error <= min(abs(step) / 2, _JUMP_FLOOR_MS) and abs(step - end_step) > 3 * error
+    end_step, error = _side_jump(reference, target, left, right, floor)
+    if abs(end_step) + 3 * error <= min(abs(step) / 2, _JUMP_FLOOR_MS / 2) and abs(step - end_step) > 3 * error:
+        return True
+    center_step, _error = _side_jump(reference, target, left, right, floor, _pair_center_offset)
+    return end_step * step < 0 and abs(end_step) > 3 * error and abs(center_step) <= _JUMP_FLOOR_MS / 2
 
 
 #: Bruit gaussien indépendant d'écart type σ : 1,4826 × médiane |écart − médiane de 5 voisins| ≈ 0,733 σ et 90ᵉ centile
@@ -1263,7 +1269,9 @@ def _structured_spread(reference: list[_Item], target: list[_Item], groups: list
         sigma = 1.4826 * float(np.median(deviations)) / _MEDIAN5_RESIDUAL
         # Écart type de la dérive (pente × demi-longueur) d'un bruit σ, moindres carrés ; Theil-Sen ≈ 10 % de plus.
         error = sigma * math.sqrt(3 * (count - 1) / (count * (count + 1))) if count > 1 else 0.0
-        drift = max(drift, abs(_trend(sample)) * (count - 1) / 2 - 3.3 * error)
+        amplitude = abs(_trend(sample)) * (count - 1) / 2
+        if amplitude > 3.3 * error:  # dérive significative : comptée entière, comme une suite décalée
+            drift = max(drift, amplitude)
     if not local:
         return math.inf
     noise = _MEDIAN5_P90 * 1.4826 * float(np.median(np.concatenate(residual))) / _MEDIAN5_RESIDUAL
@@ -1429,19 +1437,22 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
             merged[-1] = merged[-1] + last
     # Jonctions démenties par les fins, chacune jugée entre les deux segments qui la bordent, jamais après une fusion
     # (le segment fusionné prend la médiane de son plus grand côté et masquerait la coupure suivante) ; une suite de
-    # démentis n'est gardée que si les fins de tous ses segments restent à :data:`_JUMP_FLOOR_MS` les unes des autres
-    # (deux petits sauts des fins, admis chacun, peuvent faire une coupure).
-    ends = [float(np.median([_pair_end_offset(reference, target, edge) for edge in group])) for group in merged]
+    # démentis n'est gardée que si aucun de ses segments ne fait de coupure avec le suivant joint (débuts à plus d'une
+    # image et fins qui ne le démentent pas : deux petits sauts des fins, admis chacun, peuvent faire une coupure ; une
+    # durée allongée puis rendue, non).
+    def no_cut(first: list[_Edge], last: list[_Edge]) -> bool:
+        return (abs(group_median(last) - group_median(first)) <= _JUMP_FLOOR_MS / 2
+                or _ends_refute(reference, target, first, last, floor))
+
     joined = merged[:1]
-    run_ends = ends[:1]
-    for left, right, end in zip(merged, merged[1:], ends[1:]):
-        if (_ends_refute(reference, target, left, right, floor)
-                and max(*run_ends, end) - min(*run_ends, end) <= _JUMP_FLOOR_MS):
+    run = merged[:1]
+    for left, right in zip(merged, merged[1:]):
+        if _ends_refute(reference, target, left, right, floor) and all(no_cut(block, right) for block in run[:-1]):
             joined[-1] = joined[-1] + right
-            run_ends.append(end)
+            run.append(right)
         else:
             joined.append(right)
-            run_ends = [end]
+            run = [right]
     # Segments voisins de même décalage après un démenti (débuts à moins d'une image ; la segmentation ne sépare que
     # des sauts d'au moins :data:`_JUMP_FLOOR_MS`) : aucune jonction, elle ne déplacerait les répliques que de ce
     # reste.

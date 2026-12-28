@@ -741,14 +741,38 @@ def test_a_two_frame_cut_with_noisy_ends_is_kept(seed) -> None:
     assert len(shifts) == 2 and shifts[1] - shifts[0] > 120
 
 
-def test_lengthened_cues_are_not_a_cut() -> None:
-    # 20 répliques avancées de 125 ms aux débuts et retardées de 60 ms aux fins (durée allongée) : les fins s'éloignent
-    # de la coupure au lieu de la suivre, un seul segment.
-    reference, target = _noisy(200, 1, lambda i, rng: (1_000 + (125 if 60 <= i < 80 else 0) + rng.gauss(0, 8),
-                                                       1_000 - (60 if 60 <= i < 80 else 0) + rng.gauss(0, 12)))
+@pytest.mark.parametrize("end_jump", [80, 79])
+def test_exact_ends_moved_by_two_frames_keep_the_cut(end_jump) -> None:
+    # Coupure de deux images à 25 i/s (fins exactes, 80 ms ou presque) et débuts déplacés de trois de plus : des fins
+    # qui ont bougé de deux images ne démentent pas la coupure.
+    reference, target = _noisy(200, 0, lambda i, rng: (1_000 + (200 if i >= 120 else 0) + rng.gauss(0, 8),
+                                                       1_000 + (end_jump if i >= 120 else 0)))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=5), pytest.approx(1_200, abs=5)]
+
+
+@pytest.mark.parametrize("lengthening", [60, 125])
+def test_lengthened_cues_are_not_a_cut(lengthening) -> None:
+    # 20 répliques avancées de 125 ms aux débuts et retardées aux fins (durée allongée) : les fins s'éloignent de la
+    # coupure au lieu de la suivre, et reviennent ensuite ; un seul segment.
+    reference, target = _noisy(200, 1, lambda i, rng: (
+        1_000 + (125 if 60 <= i < 80 else 0) + rng.gauss(0, 8),
+        1_000 - (lengthening if 60 <= i < 80 else 0) + rng.gauss(0, 12)))
     shifts = [segment.shift_ms for segment in measure_subtitle_sync(
         reference, target, reference_language="eng", target_language="eng").calibration.segments]
     assert shifts == [pytest.approx(1_000, abs=5)]
+
+
+def test_a_slow_drift_hidden_by_spotting_noise_falls_back() -> None:
+    # Dérive de 0,1 % (24 ↔ 23,976 i/s sans conversion) sous un bruit de 110 ms : le décalage unique se tromperait de
+    # ±290 ms aux extrémités ; la dérive significative compte entière.
+    reference = _track(110)
+    reference, target = _noisy(110, 7, lambda i, rng: tuple(
+        1_000 + 0.001 * (reference[i].start_ms - 5_000) + rng.gauss(0, 110) for _side in range(2)))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
+                                        fallback=lambda ratio: (SyncCalibration.linear(0), 0.9))
+    assert measurement.method == "correlation"
 
 
 def test_a_final_run_confirmed_by_noisier_ends_falls_back() -> None:
