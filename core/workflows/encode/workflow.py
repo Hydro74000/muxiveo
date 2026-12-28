@@ -4561,20 +4561,22 @@ class EncodeWorkflow(QObject):
         return errors
 
     def _is_animation(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
-        """Genre « Animation » : balise GENRE écrite en sortie (TMDB), sinon celle de la source de la piste."""
+        """Genre « Animation » : balise GENRE écrite en sortie (explicite, sinon du fichier dont les balises sont recopiées),
+        sinon celle de la source de la piste. Une balise vide n'est pas écrite : elle ne décide rien."""
         from core.media_info_fetcher import is_animation_genre
+        from core.workflows.encode.planning.metadata_plan import container_tag_source
 
-        tags = config.tag_overrides if isinstance(config.tag_overrides, dict) else None
-        if tags is not None:
-            genre = next((str(v) for k, v in tags.items() if str(k).upper() == "GENRE"), None)
-            if genre is not None:
-                return is_animation_genre(genre)
-        payload = self._ffprobe_streams_payload(self._video_source_from_settings(config, video)) or {}
-        fmt = payload.get("format")
-        source_tags = fmt.get("tags") if isinstance(fmt, dict) else None
-        if isinstance(source_tags, dict):
-            return any(str(k).upper() == "GENRE" and is_animation_genre(str(v)) for k, v in source_tags.items())
-        return False
+        def genre(tags: object) -> str:
+            pairs = tags.items() if isinstance(tags, dict) else ()
+            return next((str(v).strip() for k, v in pairs if str(k).strip().upper() == "GENRE" and str(v).strip()), "")
+
+        def file_genre(path: Path) -> str:
+            fmt = (self._ffprobe_streams_payload(path) or {}).get("format")
+            return genre(fmt.get("tags") if isinstance(fmt, dict) else None)
+
+        donor = container_tag_source(config)
+        return is_animation_genre(genre(config.tag_overrides) or (file_genre(donor) if donor is not None else "")
+                                  or file_genre(self._video_source_from_settings(config, video)))
 
     def _raw_frame_rate(self, source: Path) -> str:
         """Cadence exacte d'un flux brut, d'après la durée de son premier paquet (« N/D ») ; "" si inconnue."""

@@ -393,6 +393,7 @@ class EncodePanel(QWidget):
         self._tmdb_cover_provider: "Callable[[], tuple[str, str] | None]" = lambda: None
         # Callable fourni par MainWindow pour récupérer les tag_overrides depuis RemuxPanel.
         self._tag_overrides_provider: Callable[[], "dict | None"] = lambda: None
+        self._command_genre = ""  # genre de sortie de la dernière commande construite
         # Callable fourni par MainWindow pour récupérer les chapter_overrides depuis RemuxPanel.
         self._chapters_provider: Callable[[], "list | None"] = lambda: None
         # Callable fourni par MainWindow pour le backend de muxage final du job.
@@ -4354,9 +4355,22 @@ class EncodePanel(QWidget):
             file_title="",
             extra_attachments=[],
             tmdb_cover=None,
-            tag_overrides={},
+            # genre de la sortie : il décide des réglages « animation » du moteur, comme au lancement
+            tag_overrides={"GENRE": genre} if (genre := self._output_genre()) else {},
             chapter_overrides=[],
         )
+
+    def _output_genre(self) -> str:
+        """Balise GENRE que le Conteneur écrira dans la sortie (« » : aucune, celle de la source décide)."""
+        tags = self._tag_overrides_provider() or {}
+        return next((str(v).strip() for k, v in tags.items() if str(k).strip().upper() == "GENRE" and str(v).strip()), "")
+
+    def follow_output_genre(self) -> None:
+        """Genre modifié dans le Conteneur : commande affichée et copiée reconstruite."""
+        if self._closing or (genre := self._output_genre()) == self._command_genre:
+            return
+        self._command_genre = genre
+        self.refresh_command_preview()
 
     @staticmethod
     def _parse_preview_timecode(text: str) -> float:

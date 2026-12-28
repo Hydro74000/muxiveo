@@ -36,7 +36,8 @@ def add_encode_options(parser: argparse.ArgumentParser) -> None:
                             "l'interpolation, sinon off).")
     group.add_argument("--enhance", nargs="?", const="on", choices=("on", "off"),
                        help="Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief, visages "
-                            "flous reconstruits si le moteur le propose ; remplace --denoise et --sharpness.")
+                            "flous reconstruits si le moteur le propose (jamais pour un film d'animation) ; remplace "
+                            "--denoise et --sharpness.")
     group.add_argument("--interpolate", metavar="xN|CADENCE",
                        help="Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001).")
     group.add_argument("--interpolation-preset", choices=("fast", "balanced", "quality", "ultra", "light"))

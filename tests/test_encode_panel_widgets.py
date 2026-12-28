@@ -3280,6 +3280,29 @@ def test_preview_and_launch_give_the_displayed_track_the_same_hdr_settings(
         panel.close()
 
 
+def test_preview_and_command_follow_the_output_genre(qt_app, monkeypatch):
+    """Genre de la fiche TMDB : même recette à l'aperçu qu'au lancement, commande reconstruite quand il change."""
+    monkeypatch.setattr(EncodePanel, "_detect_hw_encoders", lambda self: None)
+    panel = EncodePanel(AppConfig())
+    tags: dict[str, str] = {}
+    panel.set_tag_overrides_provider(lambda: tags or None)
+    panel.set_output_provider(lambda: Path("/tmp/out.mkv"))
+    panel.set_video_tracks([_hdr_entry(0, Path("/tmp/film.mkv"), HDRType.NONE, "bt709")])
+    rebuilt: list[int] = []
+    monkeypatch.setattr(panel, "refresh_command_preview", lambda: rebuilt.append(1))
+    try:
+        assert panel._current_preview_config().tag_overrides == {}
+        panel.follow_output_genre()
+        assert not rebuilt
+        tags.update(TITLE="Film", GENRE="Animation, Familial")
+        assert panel._current_preview_config().tag_overrides == {"GENRE": "Animation, Familial"}
+        panel.follow_output_genre()
+        panel.follow_output_genre()
+        assert rebuilt == [1]
+    finally:
+        panel.close()
+
+
 def _hdr_panel(monkeypatch, *entries):
     monkeypatch.setattr(EncodePanel, "_detect_hw_encoders", lambda self: None)
     panel = EncodePanel(AppConfig())

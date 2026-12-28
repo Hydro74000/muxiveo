@@ -128,6 +128,32 @@ def test_genre_is_resolved_for_the_recipe(tmp_path, genre, animated):
     assert workflow._video_tracks(resolved)[0].restoration.animation == ("on" if animated else "off")
 
 
+@pytest.mark.parametrize("fields,animated", [
+    ({"tag_sources": ["donneur.mkv"]}, True),                                  # balises recopiées d'un donneur
+    ({"tag_sources": ["donneur.mkv", "piste.hevc"]}, True),                    # flux brut : aucune balise
+    ({"tag_sources": ["donneur.mkv"], "tag_overrides": {"TITLE": "x"}}, False),  # balises explicites : donneur ignoré
+    ({"tag_sources": ["donneur.mkv"], "tag_overrides": {"GENRE": " "}}, False),
+    ({"tag_sources": ["donneur.mkv"], "tag_overrides": {"GENRE": "Drame"}}, False),
+])
+def test_genre_follows_the_written_tags(tmp_path, fields, animated):
+    fields = dict(fields, tag_sources=[tmp_path / name for name in fields["tag_sources"]])
+    video = _video(source_path=tmp_path / "film.mkv")
+    config = EncodeConfig(source=tmp_path / "film.mkv", output=tmp_path / "sortie.mkv", video=video, **fields)
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg")
+    genres = {"donneur.mkv": "Animation", "film.mkv": "Drame"}
+    with patch.object(workflow, "_ffprobe_streams_payload",
+                      side_effect=lambda path: {"format": {"tags": {"genre": genres[path.name]}}}):
+        assert workflow._is_animation(config, video) is animated
+
+
+def test_empty_genre_leaves_the_source_decide(tmp_path):
+    video = _video(source_path=tmp_path / "film.mkv")
+    config = EncodeConfig(source=tmp_path / "film.mkv", output=tmp_path / "sortie.mkv", video=video, tag_overrides={"GENRE": ""})
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg")
+    with patch.object(workflow, "_ffprobe_streams_payload", return_value={"format": {"tags": {"GENRE": "Animation"}}}):
+        assert workflow._is_animation(config, video)
+
+
 def test_faces_need_the_option_and_every_model():
     for caps in (_with_faces(models=("yunet", "face-encoder")), _with_faces(options=OPTIONS)):
         assert not rebuilds_faces(caps) and "--faces" not in _engine_args(_video(), caps=caps)

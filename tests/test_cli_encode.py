@@ -90,6 +90,17 @@ def test_run_encode_returns_summary_and_forwards_progress(qapp, tmp_path):
     assert any(message.startswith("ffmpeg …") for _l, message, _f in logger.records)
 
 
+def test_engine_warning_is_always_reported(qapp, tmp_path):
+    """Repli du moteur vidéo pendant l'encodage : signalé sans le mode verbeux, une seule fois avec."""
+    def falling(signals):
+        signals.progress.emit("[muxiveo-rife] warning: visages abandonnés en cours de film : panne")
+        signals.finished.emit("encoded 25 frames")
+
+    for options in ({}, {"verbose": True}):
+        _result, logger, _events = _run(tmp_path, _FakeWorkflow(falling), options=options)
+        assert [level for level, message, _f in logger.records if "visages abandonnés" in message] == ["warning"]
+
+
 def test_run_encode_refusals(qapp, tmp_path):
     (tmp_path / "out.mkv").write_bytes(b"x")
     result, _l, _e = _run(tmp_path, _FakeWorkflow())

@@ -2121,6 +2121,7 @@ class MainWindow(QMainWindow):
         self._hybrid_panel.op_progress_pct.connect(self._on_hybrid_progress_pct)
         self._encode_panel.operation_changed.connect(self._request_operation_refresh)
         self._remux_panel.operation_changed.connect(self._request_operation_refresh)
+        self._remux_panel.operation_changed.connect(self._encode_panel.follow_output_genre)
         self.log_requested.connect(self._on_log_requested)
         # Migrations de la configuration : écrites et journalisées une fois, au démarrage.
         persist_migrations = getattr(self._config, "persist_load_migrations", None)

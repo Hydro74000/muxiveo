@@ -34,6 +34,9 @@ from core.workflows.encode.progress_tracking import (
 )
 from core.workflows.encode.workflow import EncodeWorkflow
 
+#: Avertissement de l'étage ``muxiveo-rife`` d'un pipeline (préfixe posé par le lanceur).
+ENGINE_WARNING = "[muxiveo-rife] warning: "
+
 #: Encodeurs Dolby Vision sans débordement du canevas UHD (alternatives proposées).
 DOVI_FULL_FRAME_ENCODERS = ("libx265", "hevc_qsv", "hevc_vaapi", "hevc_amf")
 
@@ -251,7 +254,9 @@ def _run_checked_encode(wf: EncodeWorkflow, encode_config: EncodeConfig, *, opti
             progress(**fields)
 
     def on_line(line: str) -> None:
-        if options.verbose:
+        if line.startswith(ENGINE_WARNING):  # repli du moteur vidéo : signalé même hors mode verbeux, comme dans l'interface
+            logger.emit("warning", "Moteur vidéo MVO : " + line.removeprefix(ENGINE_WARNING))
+        elif options.verbose:
             logger.emit("info", line)
         if tracker is None or progress is None:
             return
