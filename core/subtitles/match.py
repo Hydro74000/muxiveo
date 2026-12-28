@@ -1201,40 +1201,56 @@ def _ends_refute(reference: list[_Item], target: list[_Item], left: list[_Edge],
                  floor: float) -> bool:
     """Saut des débuts entre deux segments voisins démenti par les fins : une coupure déplace débuts et fins, un
     repérage des débuts qui hésite (deux images d'écart sur une partie des répliques, fins stables) ne déplace que
-    les débuts. Démenti si les fins sautent de moins de la moitié des débuts et du saut minimal ``floor``, écart
-    significatif (3 écarts types de la différence des médianes des fins, dispersion propre à chaque côté)."""
+    les débuts. Démenti si les fins sautent de moins de la moitié des débuts et du saut minimal fixe
+    (:data:`_JUMP_FLOOR_MS`, jamais le seuil élargi par le bruit des débuts : des fins précises qui bougent de plus
+    font une coupure), écart significatif (3 écarts types de la différence des médianes des fins, dispersion propre à
+    chaque côté). ``floor`` borne la dispersion d'une fin isolée."""
     starts = [np.array([_pair_offset(reference, target, edge) for edge in side]) for side in (left, right)]
     ends = [np.array([_pair_end_offset(reference, target, edge) for edge in side]) for side in (left, right)]
     step = float(np.median(starts[1]) - np.median(starts[0]))
     end_step = float(np.median(ends[1]) - np.median(ends[0]))
     error = 1.25 * math.sqrt(sum(_robust_sigma(side, floor) ** 2 / len(side) for side in ends))
-    return abs(end_step) <= min(abs(step) / 2, floor) and abs(step - end_step) > 3 * error
+    return abs(end_step) <= min(abs(step) / 2, _JUMP_FLOOR_MS) and abs(step - end_step) > 3 * error
+
+
+#: Bruit gaussien indépendant d'écart type σ : 1,4826 × médiane |écart − médiane de 5 voisins| ≈ 0,733 σ et 90ᵉ centile
+#: |médiane de 5| ≈ 0,876 σ (simulation, 400 × 400 tirages).
+_MEDIAN5_RESIDUAL = 0.733
+_MEDIAN5_P90 = 0.876
 
 
 def _structured_spread(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]],
                        shifts: Sequence[float]) -> float:
-    """Écart résiduel structuré autour des décalages retenus : 90ᵉ centile des écarts des couples, diminué du bruit
-    propre au repérage (écart d'un couple au suivant : deux sous-titrages repérés séparément l'ont indépendant d'une
-    réplique à l'autre), et dérive d'un bout à l'autre de chaque segment (pente de Theil-Sen). Une jonction manquée,
-    une suite de couples décalés ou une dérive restent entières."""
-    residuals: list[np.ndarray] = []
-    steps: list[np.ndarray] = []
+    """Écart résiduel structuré autour des décalages retenus. Le bruit propre à chaque réplique (deux sous-titrages
+    repérés séparément) s'efface dans la médiane de 5 couples consécutifs (fenêtre gardée entière aux bords) ; une
+    suite de couples décalés, une coupure absorbée, une dérive ou une ondulation y restent. Bruit estimé par l'écart
+    de chaque couple à cette médiane (une suite décalée n'y compte pas) ; retenu : 90ᵉ centile des médianes, diminué
+    de ce qu'y laisserait ce bruit, et dérive de chaque segment (pente de Theil-Sen) au-delà de son incertitude."""
+    local: list[np.ndarray] = []
+    residual: list[np.ndarray] = []
     drift = 0.0
     for group, shift in zip(groups, shifts):
         values = np.array([_pair_offset(reference, target, edge) for edge in group])
-        if not len(values):
-            continue
-        residuals.append(np.abs(values - shift))
-        steps.append(np.abs(np.diff(values)))
         size = len(values)
+        if not size:
+            continue
+        width = min(5, size)
+        medians = np.median(np.lib.stride_tricks.sliding_window_view(values - shift, width), axis=1)
+        smoothed = medians[np.clip(np.arange(size) - width // 2, 0, size - width)]
+        deviations = np.abs(values - shift - smoothed)
+        local.append(np.abs(smoothed))
+        residual.append(deviations)
         sample = values[np.linspace(0, size - 1, min(size, 400)).round().astype(int)] if size > 400 else values
-        drift = max(drift, abs(_trend(sample)) * (len(sample) - 1) / 2)
-    if not residuals:
+        count = len(sample)
+        sigma = 1.4826 * float(np.median(deviations)) / _MEDIAN5_RESIDUAL
+        # Écart type de la dérive (pente × demi-longueur) d'un bruit σ, moindres carrés ; Theil-Sen ≈ 10 % de plus.
+        error = sigma * math.sqrt(3 * (count - 1) / (count * (count + 1))) if count > 1 else 0.0
+        drift = max(drift, abs(_trend(sample)) * (count - 1) / 2 - 3.3 * error)
+    if not local:
         return math.inf
-    pooled = np.concatenate(steps)
-    noise = 1.4826 * float(np.median(pooled)) / math.sqrt(2) if len(pooled) else 0.0
-    spread = float(np.percentile(np.concatenate(residuals), 90))
-    return max(math.sqrt(max(0.0, spread ** 2 - (1.645 * noise) ** 2)), drift)
+    noise = _MEDIAN5_P90 * 1.4826 * float(np.median(np.concatenate(residual))) / _MEDIAN5_RESIDUAL
+    smoothed_p90 = float(np.percentile(np.concatenate(local), 90))
+    return max(math.sqrt(max(0.0, smoothed_p90 ** 2 - noise ** 2)), drift)
 
 
 def _split_steps(values: np.ndarray, floor: float) -> list[int]:
@@ -1357,14 +1373,28 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
             last = merged.pop()
             merged[-1] = merged[-1] + last
     # Jonctions démenties par les fins, chacune jugée entre les deux segments qui la bordent, jamais après une fusion
-    # (le segment fusionné prend la médiane de son plus grand côté et masquerait la coupure suivante).
+    # (le segment fusionné prend la médiane de son plus grand côté et masquerait la coupure suivante) ; une suite de
+    # démentis n'est gardée que si les fins de tous ses segments restent à :data:`_JUMP_FLOOR_MS` les unes des autres
+    # (deux petits sauts des fins, admis chacun, peuvent faire une coupure).
+    ends = [float(np.median([_pair_end_offset(reference, target, edge) for edge in group])) for group in merged]
     joined = merged[:1]
-    for left, right in zip(merged, merged[1:]):
-        if _ends_refute(reference, target, left, right, floor):
+    run_ends = ends[:1]
+    for left, right, end in zip(merged, merged[1:], ends[1:]):
+        if (_ends_refute(reference, target, left, right, floor)
+                and max(*run_ends, end) - min(*run_ends, end) <= _JUMP_FLOOR_MS):
             joined[-1] = joined[-1] + right
+            run_ends.append(end)
         else:
             joined.append(right)
-    return joined, dropped
+            run_ends = [end]
+    # Segments voisins de même décalage (médianes égales après un démenti) : aucune jonction.
+    result = joined[:1]
+    for group in joined[1:]:
+        if round(group_median(result[-1]), 1) == round(group_median(group), 1):
+            result[-1] = result[-1] + group
+        else:
+            result.append(group)
+    return result, dropped
 
 
 def _readmit(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]],

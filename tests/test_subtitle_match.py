@@ -631,6 +631,81 @@ def test_a_terminal_run_off_by_400_ms_still_falls_back() -> None:
     assert called and measurement.method == "correlation"
 
 
+def test_a_terminal_run_after_an_alternating_spotting_still_falls_back() -> None:
+    # Débuts et fins alternant 840 / 1 000 / 1 160 ms (bruit anticorrélé), puis six couples à 1 400 ms.
+    reference = _track(33)
+    offsets = [1_000.0, 1_080.0, 920.0] + [840.0, 1_000.0, 1_160.0] * 8 + [1_400.0] * 6
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]], c.end_ms - offsets[c.cue_id[1]]))
+    called: list[float] = []
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
+                                        fallback=lambda ratio: called.append(ratio) or (SyncCalibration.linear(0), 0.9))
+    assert called and measurement.method == "correlation"
+
+
+@pytest.mark.parametrize("sizes", [(60, 8, 32), (10, 60, 32)])
+def test_two_refuted_junctions_do_not_absorb_a_cut_between_their_outer_blocks(sizes) -> None:
+    # (début, fin) : (1 000, 1 000), (1 252, 1 042), (1 084, 1 084) : chaque jonction est démentie seule, les blocs
+    # extérieurs diffèrent pourtant de deux images sur les débuts et les fins.
+    reference = _track(100)
+    first, second, _third = sizes
+    offsets = [(1_000.0, 1_000.0)] * first + [(1_252.0, 1_042.0)] * second + [(1_084.0, 1_084.0)] * _third
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]][0], c.end_ms - offsets[c.cue_id[1]][1]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert len(shifts) >= 2 and shifts[-1] == pytest.approx(1_084, abs=1)
+
+
+def test_neighbour_segments_with_the_same_shift_are_one() -> None:
+    # Jonction démentie puis bloc aux fins dispersées de même décalage des débuts : aucune jonction sans saut.
+    reference = _track(100)
+    offsets = [(1_000.0, 1_000.0)] * 60 + [(1_084.0, 1_000.0)] * 12 + [(1_000.0, 850.0), (1_000.0, 1_150.0)] * 14
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]][0], c.end_ms - offsets[c.cue_id[1]][1]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=1)]
+
+
+def _noisy(count: int, seed: int, place) -> tuple[list[SubtitleCue], list[SubtitleCue]]:
+    """Paire dont chaque réplique ``i`` reçoit les écarts (début, fin) ``place(i, rng)``."""
+    rng = random.Random(seed)
+    reference = _track(count)
+    offsets = [place(index, rng) for index in range(count)]
+    return reference, _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]][0],
+                                                    c.end_ms - offsets[c.cue_id[1]][1]))
+
+
+@pytest.mark.parametrize("seed", [1, 2, 6, 8])
+def test_a_cut_absorbed_by_independent_spotting_noise_falls_back(seed) -> None:
+    # Bruit gaussien σ 180 ms sur débuts et fins, coupure de 450 ms sur les 40 dernières répliques, absorbée par la
+    # segmentation (seuil élargi par le bruit) : le décalage unique n'est pas accepté.
+    reference, target = _noisy(200, seed, lambda i, rng: tuple(
+        1_000 + (450 if i >= 160 else 0) + rng.gauss(0, 180) for _side in range(2)))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
+                                        fallback=lambda ratio: (SyncCalibration.linear(0), 0.9))
+    shifts = [segment.shift_ms for segment in measurement.calibration.segments]
+    assert measurement.method == "correlation" or len(shifts) >= 2
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_precise_ends_keep_a_cut_with_noisy_starts(seed) -> None:
+    # Coupure de 125 ms (fins précises, σ 15 ms) et repérage des débuts déplacé de 175 ms de plus (σ 65 ms) : le seuil
+    # élargi par le bruit des débuts ne fait pas passer ces fins pour stables.
+    reference, target = _noisy(200, seed, lambda i, rng: (1_000 + (300 if i >= 120 else 0) + rng.gauss(0, 65),
+                                                          1_000 + (125 if i >= 120 else 0) + rng.gauss(0, 15)))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert len(shifts) == 2 and shifts[1] - shifts[0] > 250
+
+
+def test_a_chance_slope_on_a_five_pair_segment_is_not_a_drift() -> None:
+    # 95 couples exacts, puis cinq à ≈ 3 000 ms bruités (σ 180 ms) : leur pente fortuite reste dans son incertitude.
+    reference, target = _noisy(100, 212, lambda i, rng: (1_000.0, 1_000.0) if i < 95 else (
+        3_000 + rng.gauss(0, 180), 3_000 + rng.gauss(0, 180)))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
+                                        fallback=lambda ratio: pytest.fail("repli sur une mesure juste"))
+    assert [round(segment.shift_ms, -2) for segment in measurement.calibration.segments] == [1_000, 3_000]
+
+
 def test_a_cut_after_a_refuted_junction_is_kept() -> None:
     # (début, fin) : 60 couples à (1 000, 1 000), 12 à (1 084, 1 000), 28 à (930, 846). La première jonction est
     # démentie par les fins, la seconde (−154 ms sur les débuts et les fins) reste malgré la fusion des deux premiers.
