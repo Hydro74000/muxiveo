@@ -15,7 +15,7 @@ from core.workflows.common.metadata import (
 )
 from core.workflows.encode.domain import audio_codec_args as _audio_codec_args_domain
 from core.workflows.encode.models import EncodeConfig, VideoEncodeSettings
-from core.workflows.encode.planning.plan_models import EncodePlan
+from core.workflows.encode.planning.plan_models import EncodePlan, FinalTrackInput
 from core.workflows.encode.planning.subtitle_inputs import plan_isolated_subtitle_inputs
 from core.workflows.encode.planning.track_metadata import resolve_track_metadata
 from core.workflows.encode.planning.sources import source_input_index_map as _source_input_index_map_plan
@@ -64,7 +64,9 @@ class EncodeStreamMappingService:
                 mapped_audio_inp_idx = source_audio_inp_idx if source_audio_inp_idx is not None else 0
                 stream_idx = int(audio.stream_index)
             cmd.extend(["-map", f"{mapped_audio_inp_idx}:{stream_idx}"])
-            cmd.extend(_audio_codec_args_domain(i, audio))
+            # Artefact de la réécriture déjà au format de sortie : copié, jamais réencodé.
+            cmd.extend([f"-c:a:{i}", "copy"] if isinstance(remapped, FinalTrackInput)
+                       else _audio_codec_args_domain(i, audio))
             if key in offset_remap and audio.codec == "copy":
                 cmd.extend(copied_audio_cut_args(cmd, mapped_audio_inp_idx, i))
 

@@ -116,6 +116,11 @@ class SyncAnalysisPlan:
     probe_remux_config: RemuxConfig | None
 
 
+class FinalTrackInput(tuple[int, int]):
+    """Entrée (rang, flux) d'une piste déjà au format de sortie (artefact de la réécriture de synchro) : copiée telle
+    quelle par l'assemblage, jamais réencodée."""
+
+
 @dataclass(frozen=True)
 class ResolvedTrackAssembly:
     track_mappings: tuple[TrackMapping, ...]

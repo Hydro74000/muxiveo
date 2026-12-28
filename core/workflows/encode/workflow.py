@@ -192,6 +192,8 @@ from core.workflows.encode.mux_backend import (
 from core.workflows.encode.runtime.native_mux import (
     NativeVideoArtifactRef as _NativeVideoArtifactRef,
     assemble_encode_output_native as _assemble_encode_output_native,
+    audio_rewrite_is_final,
+    audio_rewrite_target,
 )
 from core.workflows.encode.runtime.nvencc_routing import (
     NvenccInputRouter as _NvenccInputRouter,
@@ -347,6 +349,7 @@ from core.workflows.common.matroska_finalize import MatroskaOutputTransaction, P
 from core.workflows.common.validation_override import ValidationOverride
 from core.workflows.encode.planning.plan_models import (
     EncodePlan as _EncodePlan,
+    FinalTrackInput,
     MaterializedContainerMetadataPlan as _MaterializedContainerMetadataPlan,
     ResolvedTrackAssembly as _ResolvedTrackAssembly,
 )
@@ -1754,13 +1757,10 @@ class EncodeWorkflow(QObject):
                     codec = self._stream_codec_of(input_path_obj, int(input_stream_index), track_type)
                 if not codec and track_type == "subtitle":
                     codec = self._subtitle_codec_of(Path(source_path), int(source_stream_index))
+                # Même règle que l'assemblage natif : artefact au format de sortie, alors copié par l'assemblage
+                # (un seul encodage avec perte), sinon aux paramètres de la source, encodé ensuite.
                 audio_settings = audio_settings_by_key.get(map_key) if track_type == "audio" else None
-                audio_target_codec = str(getattr(audio_settings, "codec", "") or "")
-                audio_has_manual_encoding = bool(
-                    audio_settings is not None
-                    and audio_target_codec.strip().lower()
-                    and audio_target_codec.strip().lower() != "copy"
-                )
+                audio_target_codec, audio_target_bitrate = audio_rewrite_target(audio_settings)
                 prepared = rewrite_service.maybe_materialize(
                     source_path=input_path,
                     stream_index=int(input_stream_index),
@@ -1770,13 +1770,9 @@ class EncodeWorkflow(QObject):
                     tmp_dir=Path(work_dir),
                     input_idx=next_input_index,
                     token=sync_rewrite_output_token(source_path, int(source_stream_index), track_type),
-                    preserve_source_audio_params=not audio_has_manual_encoding,
+                    preserve_source_audio_params=not audio_target_codec,
                     audio_target_codec=audio_target_codec,
-                    audio_target_bitrate_kbps=(
-                        int(getattr(audio_settings, "bitrate_kbps", 0) or 0)
-                        if audio_has_manual_encoding
-                        else None
-                    ),
+                    audio_target_bitrate_kbps=audio_target_bitrate,
                     cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
                     calibration=calibration,
                     convert=convert,
@@ -1799,7 +1795,9 @@ class EncodeWorkflow(QObject):
                     adjusted_sources.add(input_path_obj)
                     timestamp_offsets[input_path_obj] = prepared.source_timestamp_offset_s
                 cmd.extend(prepared.ffmpeg_input_args())
-                rewrite_remap[map_key] = (next_input_index, 0)
+                rewrite_remap[map_key] = (FinalTrackInput((next_input_index, 0))
+                                          if audio_settings is not None and audio_rewrite_is_final(audio_settings)
+                                          else (next_input_index, 0))
                 offset_lookup.pop((track_type, Path(source_path), int(source_stream_index)), None)
                 next_input_index += 1
             remapped = {(Path(path), int(index), kind) for path, index, kind in rewrite_remap}

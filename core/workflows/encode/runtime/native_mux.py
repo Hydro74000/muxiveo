@@ -590,8 +590,8 @@ def resolve_native_subtitle_tracks(config: EncodeConfig) -> list[tuple[Path, int
     return resolved
 
 
-def _audio_rewrite_is_final(audio: AudioTrackSettings) -> bool:
-    """Réécriture produite directement au format de sortie (aucun encodage après).
+def audio_rewrite_is_final(audio: AudioTrackSettings) -> bool:
+    """Réécriture produite directement au format de sortie (aucun encodage après), pour les deux assemblages.
 
     Copie sans BSF, ou codec cible réécrivable sans downmix : mêmes codec et
     débit normalisé qu'``audio_codec_args``. Sinon la réécriture garde les
@@ -601,6 +601,16 @@ def _audio_rewrite_is_final(audio: AudioTrackSettings) -> bool:
     if codec == "copy":
         return not audio.extract_truehd_core
     return codec in REWRITE_AUDIO_CODECS and not needs_ac3_51_downmix(audio)
+
+
+def audio_rewrite_target(audio: AudioTrackSettings | None) -> tuple[str, int | None]:
+    """Codec et débit demandés à la réécriture d'une piste audio : ceux de la sortie si la réécriture la produit
+    directement (:func:`audio_rewrite_is_final`, codec réencodé), sinon codec vide (paramètres de la source)."""
+    codec = str(getattr(audio, "codec", "") or "copy").strip().lower()
+    if audio is None or codec == "copy" or not audio_rewrite_is_final(audio):
+        return "", None
+    return codec, normalize_audio_bitrate_kbps(codec, audio.bitrate_kbps, audio.input_channels, None,
+                                               audio.input_channel_layout)
 
 
 def _matroska_origin(preparation: NativeEncodePreparation, source: Path, stream_index: int) -> tuple[Path, int] | None:
@@ -786,17 +796,14 @@ def rewrite_native_sync_tracks(
         return prepared.path
 
     for audio_index, audio in enumerate(config.audio_tracks):
-        target_codec = str(audio.codec or "copy").strip().lower()
-        direct = target_codec != "copy" and _audio_rewrite_is_final(audio)
+        target_codec, target_bitrate = audio_rewrite_target(audio)
         path = _rewrite(
             "audio",
             Path(audio.source_path or config.source),
             int(audio.stream_index),
-            preserve_source_audio_params=not direct,
-            audio_target_codec=target_codec if direct else "",
-            audio_target_bitrate_kbps=normalize_audio_bitrate_kbps(
-                target_codec, audio.bitrate_kbps, audio.input_channels, None, audio.input_channel_layout,
-            ) if direct else None,
+            preserve_source_audio_params=not target_codec,
+            audio_target_codec=target_codec,
+            audio_target_bitrate_kbps=target_bitrate,
         )
         if path is not None:
             result.audio[audio_index] = path
@@ -1161,7 +1168,7 @@ def materialize_audio_artifacts(
     for audio_index, audio in enumerate(config.audio_tracks):
         codec = str(audio.codec or "copy").strip().lower()
         rewritten_path = rewritten.get(audio_index)
-        if rewritten_path is not None and _audio_rewrite_is_final(audio):
+        if rewritten_path is not None and audio_rewrite_is_final(audio):
             artifacts[audio_index] = rewritten_path
             continue
         if codec == "copy" and not audio.extract_truehd_core:

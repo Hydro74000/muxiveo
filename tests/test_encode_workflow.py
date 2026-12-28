@@ -4219,6 +4219,53 @@ class TestEncodeRuntimeMultiSourceSync:
         if calibrated:
             assert rewrite_kwargs["calibration"] == cfg.track_time_offsets[0].calibration
 
+    @pytest.mark.parametrize(("audio", "final"), [
+        (AudioTrackSettings(stream_index=1, codec="aac", bitrate_kbps=384), True),
+        (AudioTrackSettings(stream_index=1, codec="ac3", bitrate_kbps=640, input_channels=8), False),
+    ])
+    def test_runtime_single_pass_sync_rewrite_encodes_the_audio_once(self, tmp_path, monkeypatch, audio, final):
+        """Piste réencodée et recalée : la réécriture produit le format de sortie, que l'assemblage copie (règle de
+        l'assemblage natif) ; downmix AC-3 : réécriture aux paramètres de la source, encodée une fois ensuite."""
+        import dataclasses
+
+        from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+
+        src = tmp_path / "main.mkv"
+        rewritten = tmp_path / "rewritten.mka"
+        src.touch()
+        wf = _make_workflow()
+        wf.set_sync_rewrite_enabled(True)
+        cfg = _make_config(
+            src, tmp_path / "out.mkv", video=_make_video_settings(codec="libx265"),
+            audio_tracks=[dataclasses.replace(audio, source_path=src)], copy_subtitles=False,
+            track_time_offsets=[TrackTimeOffset(track_type="audio", source_path=src, stream_index=1, offset_ms=125)],
+        )
+        cfg.track_time_offsets[0].calibration = SyncCalibration((SyncSegment(0, 125), SyncSegment(1500, 0))).to_dict()
+        captured: dict[str, object] = {}
+
+        class FakeSyncRewriteService:
+            def __init__(self, **_kwargs):
+                pass
+
+            def maybe_materialize(self, **kwargs):
+                rewritten.write_bytes(b"audio")
+                captured.update(kwargs)
+                return SyncRewritePreparedInput(path=rewritten, input_idx=int(kwargs["input_idx"]), track_type="audio",
+                                                codec="aac", mode_label="Sync réelle · audio réencodé")
+
+        monkeypatch.setattr("core.workflows.encode.workflow.SyncRewriteService", FakeSyncRewriteService)
+        with patch.object(wf, "_strict_interleave", return_value=False), \
+             patch.object(wf, "_stream_codec_of", return_value="truehd"):
+            cmd = wf._build_runtime_single_pass_with_sync(cfg)
+
+        codec = cmd[cmd.index("-c:a:0") + 1]
+        if final:
+            assert (captured["preserve_source_audio_params"], captured["audio_target_codec"]) == (False, "aac")
+            assert captured["audio_target_bitrate_kbps"] == 384 and codec == "copy"
+        else:
+            assert (captured["preserve_source_audio_params"], captured["audio_target_codec"]) == (True, "")
+            assert codec == "ac3" and cmd[cmd.index("-ac:a:0") + 1] == "6"
+
     def test_runtime_single_pass_sync_rewrite_respects_forced_standard_offset(self, tmp_path, monkeypatch):
         src = tmp_path / "main.mkv"
         out = tmp_path / "out.mkv"
