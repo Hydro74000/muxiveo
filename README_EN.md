@@ -67,17 +67,22 @@ Standalone packages bundling all required external tools (`ffmpeg`, `mediainfo`,
 
 | Use | Minimum | Recommended |
 |---|---|---|
-| Container (remux), sync, metadata, subtitles | 64-bit processor, 8 GB of RAM | 16 GB of RAM |
-| 1080p encoding | 8 GB of RAM | 16 GB of RAM, GPU with an HEVC or AV1 encoder |
-| 4K, HDR, Dolby Vision encoding | 16 GB of RAM | 32 GB of RAM, GPU with a 10-bit HEVC encoder |
-| MVO-Film Enhancements, 1080p film | Vulkan GPU with 4 GB of video memory, 16 GB of RAM | 6 GB of video memory or more |
-| MVO-Film Enhancements, 4K film, one treatment | Vulkan GPU with 6 GB of video memory, 16 GB of RAM | 8 GB of video memory, 32 GB of RAM |
-| MVO-Film Enhancements, 4K film: picture, faces and interpolation | Vulkan GPU with 8 GB of video memory, 32 GB of RAM | 12 GB of video memory or more |
-| TensorRT acceleration (optional) | GeForce RTX 20 or GTX 16, driver 575; 6 GB of video memory (8 GB in 4K) | GeForce RTX with 12 GB of video memory or more |
-| Dolby Vision FEL reconstruction (Merge FEL) | Processor only (slow), 16 GB of RAM | Vulkan 1.3 GPU with 4 GB of video memory or more |
+| Assembling or sorting tracks without re-encoding, sync, subtitles | 8 GB of RAM, no graphics card needed | 16 GB of RAM |
+| Re-encoding a 1080p film | 8 GB of RAM | 16 GB of RAM, recent graphics card |
+| Re-encoding a 4K, HDR or Dolby Vision film | 16 GB of RAM | 32 GB of RAM, recent graphics card |
+| MVO-Film Enhancements, 1080p film | 6 GB graphics card, 16 GB of RAM | 8 GB graphics card |
+| MVO-Film Enhancements, 4K film, one treatment (denoising or smoothness) | 8 GB graphics card, 16 GB of RAM | 12 GB graphics card, 32 GB of RAM |
+| MVO-Film Enhancements, 4K film, everything enabled (picture, faces and smoothness) | 8 GB graphics card, 32 GB of RAM | 16 GB graphics card, 32 GB of RAM |
+| Dolby Vision FEL reconstruction (Merge FEL) | 16 GB of RAM, no graphics card (slow) | 6 GB graphics card |
 
-* **Systems**: Linux x86-64, Windows 10 or 11 (64-bit), macOS. On a Mac, extensions require Apple Silicon and macOS 12 (macOS 14 for Merge FEL).
-* **GPU**: NVIDIA, AMD or Intel, with an up-to-date driver. An integrated GPU works for MVO-Film Enhancements, but much more slowly. Without a GPU, everything else in Muxiveo works.
+Graphics card sizes refer to the card's own memory, including encoding on the same card.
+
+* **Which cards?** NVIDIA GeForce, AMD Radeon or Intel Arc from roughly the last ten years, with an up-to-date driver. For example: GeForce GTX 1660 or RTX 2060 (6 GB), GeForce RTX 3070 or RTX 4060, Radeon RX 7600 (8 GB), GeForce RTX 4070 (12 GB), GeForce RTX 4070 Ti SUPER, Radeon RX 7800 XT (16 GB).
+* **Finding your card's memory**: on Windows, Task Manager → Performance → GPU, "Dedicated GPU memory" line.
+* **4K film, everything enabled, with 8 GB**: close games, the browser and other software using the card, turn off TensorRT acceleration (Extensions page) and keep ordinary encoding settings. With the most demanding NVEncC settings, the memory is not sufficient.
+* **NVIDIA acceleration (TensorRT, optional)**: GeForce RTX, or GTX 16, with driver 575 or later. Card memory: 6 GB in 1080p, 8 GB in 4K for one treatment, 12 GB in 4K with everything enabled (16 GB recommended).
+* **No separate graphics card**: the graphics chip built into the processor works for MVO-Film Enhancements, but much more slowly.
+* **Systems**: 64-bit Linux and Windows 10 or 11, macOS. On a Mac, extensions require an Apple chip (M1 or later) and macOS 12 (macOS 14 for Merge FEL).
 * **Disk space**: allow for the size of the output file, plus that of the encoded video during processing; Muxiveo checks available space before starting.
 
 ---
