@@ -131,6 +131,7 @@ def test_genre_is_resolved_for_the_recipe(tmp_path, genre, animated):
 @pytest.mark.parametrize("fields,animated", [
     ({"tag_sources": ["donneur.mkv"]}, True),                                  # balises recopiées d'un donneur
     ({"tag_sources": ["donneur.mkv", "piste.hevc"]}, True),                    # flux brut : aucune balise
+    ({"tag_sources": ["donneur.mkv", "titre.mkv"]}, True),                     # deux donneurs : le second sans genre
     ({"tag_sources": ["donneur.mkv"], "tag_overrides": {"TITLE": "x"}}, False),  # balises explicites : donneur ignoré
     ({"tag_sources": ["donneur.mkv"], "tag_overrides": {"GENRE": " "}}, False),
     ({"tag_sources": ["donneur.mkv"], "tag_overrides": {"GENRE": "Drame"}}, False),
@@ -142,7 +143,7 @@ def test_genre_follows_the_written_tags(tmp_path, fields, animated):
     workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg")
     genres = {"donneur.mkv": "Animation", "film.mkv": "Drame"}
     with patch.object(workflow, "_ffprobe_streams_payload",
-                      side_effect=lambda path: {"format": {"tags": {"genre": genres[path.name]}}}):
+                      side_effect=lambda path: {"format": {"tags": {"genre": genres.get(path.name, "")}}}):
         assert workflow._is_animation(config, video) is animated
 
 

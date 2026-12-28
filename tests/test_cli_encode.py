@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,6 +22,7 @@ from core.workflows.encode.backends.models import ProgressEvent
 from core.service import ApiError, CancelToken, ErrorCode, ExecutionContext, ListSink, call
 from core.service.catalog import CATALOG
 from core.workflows.encode.models import EncodeConfig, VideoCropSettings, VideoEncodeSettings
+from core.workflows.encode.runtime_helpers import ui_encode_progress_message
 
 
 class _Logger:
@@ -92,11 +94,13 @@ def test_run_encode_returns_summary_and_forwards_progress(qapp, tmp_path):
 
 def test_engine_warning_is_always_reported(qapp, tmp_path):
     """Repli du moteur vidéo pendant l'encodage : signalé sans le mode verbeux, une seule fois avec."""
-    def falling(signals):
-        signals.progress.emit("[muxiveo-rife] warning: visages abandonnés en cours de film : panne")
-        signals.finished.emit("encoded 25 frames")
+    warning = "[muxiveo-rife] warning: visages abandonnés en cours de film : panne"
+    wrapped = ui_encode_progress_message(label="ffmpeg-video-1", event="line", line=warning)  # encodage séparé
+    for line, options in itertools.product((warning, wrapped), ({}, {"verbose": True})):
+        def falling(signals, line=line):
+            signals.progress.emit(line)
+            signals.finished.emit("encoded 25 frames")
 
-    for options in ({}, {"verbose": True}):
         _result, logger, _events = _run(tmp_path, _FakeWorkflow(falling), options=options)
         assert [level for level, message, _f in logger.records if "visages abandonnés" in message] == ["warning"]
 

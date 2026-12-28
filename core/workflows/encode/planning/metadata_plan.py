@@ -15,13 +15,13 @@ from .plan_models import (
 )
 
 
-def container_tag_source(config: EncodeConfig) -> Path | None:
-    """Fichier dont les balises sont recopiées dans la sortie ; aucun si des balises explicites sont écrites."""
+def container_tag_sources(config: EncodeConfig) -> list[Path]:
+    """Fichiers dont les balises sont recopiées dans la sortie, prioritaire (dernier déclaré) d'abord ; aucun si des balises
+    explicites sont écrites. FFmpeg ne recopie que le premier, l'assembleur natif tous."""
     if config.tag_overrides is not None:
-        return None
+        return []
     # Un flux vidéo brut n'a aucune balise : il ne remplace pas celles d'un conteneur.
-    return next((path for path in map(Path, reversed(config.tag_sources))
-                 if path.suffix.lower() not in RAW_VIDEO_SUFFIXES), None)
+    return [path for path in map(Path, reversed(config.tag_sources)) if path.suffix.lower() not in RAW_VIDEO_SUFFIXES]
 
 
 def build_container_metadata_plan(
@@ -30,7 +30,7 @@ def build_container_metadata_plan(
     resolve_global_tags: Callable[[EncodeConfig], dict[str, str]],
 ) -> ContainerMetadataPlan:
     return ContainerMetadataPlan(
-        tag_source=container_tag_source(config),
+        tag_source=next(iter(container_tag_sources(config)), None),
         tag_overrides_defined=config.tag_overrides is not None,
         chapter_overrides_defined=config.chapter_overrides is not None,
         chapter_overrides_nonempty=bool(config.chapter_overrides),

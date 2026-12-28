@@ -254,8 +254,10 @@ def _run_checked_encode(wf: EncodeWorkflow, encode_config: EncodeConfig, *, opti
             progress(**fields)
 
     def on_line(line: str) -> None:
-        if line.startswith(ENGINE_WARNING):  # repli du moteur vidéo : signalé même hors mode verbeux, comme dans l'interface
-            logger.emit("warning", "Moteur vidéo MVO : " + line.removeprefix(ENGINE_WARNING))
+        inner = parse_encode_internal_progress(line)  # encodage vidéo séparé : ligne de l'outil dans une enveloppe
+        text = str(inner.get("line") or "") if inner is not None else line
+        if text.startswith(ENGINE_WARNING):  # repli du moteur vidéo : signalé même hors mode verbeux
+            logger.emit("warning", "Moteur vidéo MVO : " + text.removeprefix(ENGINE_WARNING))
         elif options.verbose:
             logger.emit("info", line)
         if tracker is None or progress is None:

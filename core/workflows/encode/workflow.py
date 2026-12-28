@@ -4561,10 +4561,10 @@ class EncodeWorkflow(QObject):
         return errors
 
     def _is_animation(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
-        """Genre « Animation » : balise GENRE écrite en sortie (explicite, sinon du fichier dont les balises sont recopiées),
+        """Genre « Animation » : balise GENRE écrite en sortie (explicite, sinon des fichiers dont les balises sont recopiées),
         sinon celle de la source de la piste. Une balise vide n'est pas écrite : elle ne décide rien."""
         from core.media_info_fetcher import is_animation_genre
-        from core.workflows.encode.planning.metadata_plan import container_tag_source
+        from core.workflows.encode.planning.metadata_plan import container_tag_sources
 
         def genre(tags: object) -> str:
             pairs = tags.items() if isinstance(tags, dict) else ()
@@ -4574,9 +4574,8 @@ class EncodeWorkflow(QObject):
             fmt = (self._ffprobe_streams_payload(path) or {}).get("format")
             return genre(fmt.get("tags") if isinstance(fmt, dict) else None)
 
-        donor = container_tag_source(config)
-        return is_animation_genre(genre(config.tag_overrides) or (file_genre(donor) if donor is not None else "")
-                                  or file_genre(self._video_source_from_settings(config, video)))
+        files = [*container_tag_sources(config), self._video_source_from_settings(config, video)]
+        return is_animation_genre(genre(config.tag_overrides) or next(filter(None, map(file_genre, files)), ""))
 
     def _raw_frame_rate(self, source: Path) -> str:
         """Cadence exacte d'un flux brut, d'après la durée de son premier paquet (« N/D ») ; "" si inconnue."""
