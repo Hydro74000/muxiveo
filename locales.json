@@ -9731,6 +9731,10 @@
     "fra": "Piste vidéo #{index} — « Améliorer les visages » sans effet : film d'animation, dont les visages sont laissés tels quels.",
     "eng": "Video track #{index} — “Enhance faces” has no effect: animated film, whose faces are left as they are."
   },
+  "Activée par défaut avec l'interpolation, peut être décochée": {
+    "fra": "Activée par défaut avec l'interpolation, peut être décochée",
+    "eng": "On by default with interpolation, can be unticked"
+  },
   "Force : Légère": {
     "fra": "Force : Légère",
     "eng": "Strength: Light"

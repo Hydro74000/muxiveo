@@ -2235,7 +2235,9 @@ class EncodePanel(QWidget):
         self._sharpness_automatic = True    # force posée à la construction : pas un choix
         # Force déjà affichée d'office, choisie dans la liste : aucun changement d'index, mais un choix.
         self._sharpness_level_combo.activated.connect(lambda _: self._on_sharpness_changed())
-        self._sharpness_row = self._build_filter_row(self._sharpness_cb, self._sharpness_level_combo)
+        self._sharpness_hint = QLabel()
+        self._sharpness_hint.setStyleSheet(f"color:{_C.TEXT_SEC};background:transparent;border:none;")
+        self._sharpness_row = self._build_filter_row(self._sharpness_cb, self._sharpness_level_combo, self._sharpness_hint)
 
         interpolation = self._build_filter_row(
             self._interp_cb, self._filter_tech_label("MVO-RIFE"), self._interp_factor_combo, self._interp_quality_combo,
@@ -2428,7 +2430,15 @@ class EncodePanel(QWidget):
             if manual else _FILM_MASKED_TIP))
         if self._sharpness_available:
             self._sharpness_cb.setToolTip(translate_text(_SHARPNESS_TIP if manual else _FILM_MASKED_TIP))
+        self._sync_sharpness_hint()
         self._sync_faces()
+
+    def _sync_sharpness_hint(self) -> None:
+        """Netteté cochée d'elle-même par l'interpolation : dit pourquoi, et que l'utilisateur peut la retirer."""
+        shown = (self._film_mode() == "manual" and self._sharpness_available
+                 and self._current_interpolation_settings().is_active())
+        self._sharpness_hint.setText(translate_text(
+            "Activée par défaut avec l'interpolation, peut être décochée") if shown else "")
 
     def _sync_faces(self) -> None:
         """« Améliorer les visages » : proposée avec « Améliorer l'image » ; barrée si elle est impossible ici."""
@@ -2627,6 +2637,7 @@ class EncodePanel(QWidget):
             self._sharpness_level_combo.setEnabled(self._sharpness_cb.isChecked())
         finally:
             self._sharpness_syncing = False
+        self._sync_sharpness_hint()
 
     def _apply_sharpness_settings(self, sharpness: SharpnessSettings) -> None:
         if not hasattr(self, "_sharpness_cb"):

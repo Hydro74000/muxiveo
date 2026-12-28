@@ -130,6 +130,33 @@ def test_automatic_sharpness_shows_as_manual_until_refused(panel):
     assert video.interpolates() and not video.engine_filters() and panel._film_summary.text() == "×2 Qualité"
 
 
+def test_sharpness_added_by_the_interpolation_is_explained_and_optional(panel):
+    _open(panel)
+    panel._film_manual_rb.click()
+    assert not panel._sharpness_hint.text()
+    panel._interp_cb.click()
+    assert panel._sharpness_cb.isChecked() and panel._sharpness_level_combo.currentData() == "auto"
+    assert "par défaut avec l'interpolation" in panel._sharpness_hint.text()
+    panel._sharpness_cb.click()                     # refusée : l'interpolation reste seule
+    video = panel._current_video_settings()
+    assert video.interpolates() and not video.sharpens()
+    panel._interp_cb.click()
+    assert not panel._sharpness_hint.text()
+
+
+@pytest.mark.parametrize("first", ["_interp_cb", "_enhance_rb"])
+def test_enhancement_can_replace_the_automatic_sharpness(panel, first):
+    _open(panel)
+    for name in (first, "_enhance_rb" if first == "_interp_cb" else "_interp_cb"):
+        assert getattr(panel, name).isEnabled()
+        getattr(panel, name).click()
+    video = panel._current_video_settings()
+    assert panel._enhance_rb.isChecked() and video.interpolates() and video.sharpness.level == "enhance"
+    assert not panel._sharpness_hint.text()
+    panel._film_manual_rb.click()                   # retour : netteté par défaut de l'interpolation
+    assert panel._current_video_settings().sharpness == SharpnessSettings(True, "auto", automatic=True)
+
+
 def test_unchecked_settings_are_greyed_not_struck(panel):
     _open(panel)
     panel._film_manual_rb.click()
