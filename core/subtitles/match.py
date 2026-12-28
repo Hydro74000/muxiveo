@@ -1186,6 +1186,57 @@ def _chain_noise(reference: list[_Item], target: list[_Item], chain: list[_Edge]
     return float(np.median(kept)) if kept else 0.0
 
 
+def _pair_end_offset(reference: list[_Item], target: list[_Item], edge: _Edge) -> float:
+    return reference[edge.i1].end - target[edge.j1].end
+
+
+def _robust_sigma(values: np.ndarray, bound: float) -> float:
+    """Écart type robuste d'une suite d'écarts, jamais nul sur un petit échantillon quantifié : MAD, ou écart absolu
+    moyen à la médiane, chaque écart borné à ``bound`` (une valeur isolée compte sans peser plus qu'un saut minimal)."""
+    deviations = np.abs(values - np.median(values))
+    return max(1.4826 * float(np.median(deviations)), 1.2533 * float(np.mean(np.minimum(deviations, bound))))
+
+
+def _ends_refute(reference: list[_Item], target: list[_Item], left: list[_Edge], right: list[_Edge],
+                 floor: float) -> bool:
+    """Saut des débuts entre deux segments voisins démenti par les fins : une coupure déplace débuts et fins, un
+    repérage des débuts qui hésite (deux images d'écart sur une partie des répliques, fins stables) ne déplace que
+    les débuts. Démenti si les fins sautent de moins de la moitié des débuts et du saut minimal ``floor``, écart
+    significatif (3 écarts types de la différence des médianes des fins, dispersion propre à chaque côté)."""
+    starts = [np.array([_pair_offset(reference, target, edge) for edge in side]) for side in (left, right)]
+    ends = [np.array([_pair_end_offset(reference, target, edge) for edge in side]) for side in (left, right)]
+    step = float(np.median(starts[1]) - np.median(starts[0]))
+    end_step = float(np.median(ends[1]) - np.median(ends[0]))
+    error = 1.25 * math.sqrt(sum(_robust_sigma(side, floor) ** 2 / len(side) for side in ends))
+    return abs(end_step) <= min(abs(step) / 2, floor) and abs(step - end_step) > 3 * error
+
+
+def _structured_spread(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]],
+                       shifts: Sequence[float]) -> float:
+    """Écart résiduel structuré autour des décalages retenus : 90ᵉ centile des écarts des couples, diminué du bruit
+    propre au repérage (écart d'un couple au suivant : deux sous-titrages repérés séparément l'ont indépendant d'une
+    réplique à l'autre), et dérive d'un bout à l'autre de chaque segment (pente de Theil-Sen). Une jonction manquée,
+    une suite de couples décalés ou une dérive restent entières."""
+    residuals: list[np.ndarray] = []
+    steps: list[np.ndarray] = []
+    drift = 0.0
+    for group, shift in zip(groups, shifts):
+        values = np.array([_pair_offset(reference, target, edge) for edge in group])
+        if not len(values):
+            continue
+        residuals.append(np.abs(values - shift))
+        steps.append(np.abs(np.diff(values)))
+        size = len(values)
+        sample = values[np.linspace(0, size - 1, min(size, 400)).round().astype(int)] if size > 400 else values
+        drift = max(drift, abs(_trend(sample)) * (len(sample) - 1) / 2)
+    if not residuals:
+        return math.inf
+    pooled = np.concatenate(steps)
+    noise = 1.4826 * float(np.median(pooled)) / math.sqrt(2) if len(pooled) else 0.0
+    spread = float(np.percentile(np.concatenate(residuals), 90))
+    return max(math.sqrt(max(0.0, spread ** 2 - (1.645 * noise) ** 2)), drift)
+
+
 def _split_steps(values: np.ndarray, floor: float) -> list[int]:
     """Ruptures d'un segment absorbées par une bande large : situées entre les 15 couples de part et d'autre, puis
     retenues si l'écart des médianes de 15 ou de 60 couples de chaque côté dépasse ``floor``, le bruit et la pente de
@@ -1305,7 +1356,15 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
         while len(merged) > 1 and abs(group_median(merged[-2]) - group_median(merged[-1])) <= floor:
             last = merged.pop()
             merged[-1] = merged[-1] + last
-    return merged, dropped
+    # Jonctions démenties par les fins, chacune jugée entre les deux segments qui la bordent, jamais après une fusion
+    # (le segment fusionné prend la médiane de son plus grand côté et masquerait la coupure suivante).
+    joined = merged[:1]
+    for left, right in zip(merged, merged[1:]):
+        if _ends_refute(reference, target, left, right, floor):
+            joined[-1] = joined[-1] + right
+        else:
+            joined.append(right)
+    return joined, dropped
 
 
 def _readmit(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]],
@@ -2095,10 +2154,8 @@ def measure_subtitle_sync(
         matched_ref = {position for edge in kept for position in range(edge.i0, edge.i1 + 1)}
         matched_tgt = {position for edge in kept for position in range(edge.j0, edge.j1 + 1)}
 
-    # Confiance mesurée : scores, part appariée et écart résiduel autour des décalages constants retenus.
-    residuals = [abs(_pair_offset(ref_items, tgt_items, edge) - shifts[index])
-                 for index, group in enumerate(groups) for edge in group]
-    spread = float(np.percentile(residuals, 90)) if residuals else math.inf
+    # Confiance mesurée : scores, part appariée et écart résiduel structuré autour des décalages retenus.
+    spread = _structured_spread(ref_items, tgt_items, groups, shifts)
     # Part appariée de la piste la plus courte (ses propres répliques : un groupe 2↔1 n'en apparie qu'une) ;
     # longueurs égales : la plus faible des deux parts.
     shares = [len(matched) / len(cues) for matched, cues in ((matched_ref, reference), (matched_tgt, target))

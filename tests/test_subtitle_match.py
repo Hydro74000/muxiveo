@@ -553,6 +553,112 @@ def test_drifting_offsets_lower_the_confidence_and_fall_back() -> None:
     assert fallen.method == "correlation"
 
 
+def test_independent_spotting_keeps_the_text_measure_without_fallback() -> None:
+    # Deux sous-titrages de la même langue repérés séparément (Star Wars III, Blu-ray face à Disney+) : chaque début
+    # varie de ±4 images autour d'un décalage constant ; la mesure reste celle du texte, jamais la corrélation.
+    # Traductions différentes : textes reformulés, un quart des répliques sans équivalent.
+    rng = random.Random(7)
+    reference = _track(400)
+    target = _target(reference, lambda c: None if c.cue_id[1] % 4 == 3 else (
+        c.start_ms - 1_600 + rng.gauss(0, 180), c.end_ms - 1_600 + rng.gauss(0, 180)),
+        text=lambda i, c: " ".join(c.plain.split()[1:] + [WORDS[i % len(WORDS)]]))
+    called: list[float] = []
+    measurement = measure_subtitle_sync(reference, target, reference_language="fre", target_language="fre",
+                                        fallback=lambda ratio: called.append(ratio) or (SyncCalibration.linear(0), 0.9))
+    assert not called and measurement.method == "text" and measurement.confidence >= 0.5
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [pytest.approx(1_600, abs=30)]
+
+
+def test_start_spotting_two_frames_apart_with_steady_ends_is_not_a_cut() -> None:
+    # Un tiers des débuts avancés de deux images par suites de 12 répliques, fins inchangées (Star Wars III, anglais) :
+    # les fins démentent chaque saut, un seul segment.
+    reference = _track(400)
+    lead = 2 * 1001 / 24
+    target = _target(reference, lambda c: (c.start_ms - 1_000 - (lead if c.cue_id[1] // 12 % 3 == 1 else 0.0),
+                                           c.end_ms - 1_000))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng")
+    assert len(measurement.calibration.segments) == 1 and not measurement.review_junctions
+    # Débuts et fins sautent ensemble : vraie coupure de deux images, gardée.
+    moved = _target(reference, lambda c: (c.start_ms - 1_000 - (lead if c.cue_id[1] >= 200 else 0.0),
+                                          c.end_ms - 1_000 - (lead if c.cue_id[1] >= 200 else 0.0)))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, moved, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=1), pytest.approx(1_000 + lead, abs=1)]
+
+
+def test_a_short_two_frame_cut_with_noisy_ends_is_kept() -> None:
+    # Cinq derniers couples décalés de deux images, fins bruitées : leur dispersion propre empêche le démenti.
+    reference = _track(100)
+    lead, noise = 2 * 1001 / 24, (-180.0, -80.0, 60.0, 150.0, 240.0)
+    target = _target(reference, lambda c: (
+        (c.start_ms - 1_000, c.end_ms - 1_000) if c.cue_id[1] < 95
+        else (c.start_ms - 1_000 - lead, c.end_ms - 1_000 - lead + noise[c.cue_id[1] - 95])))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=1), pytest.approx(1_000 + lead, abs=1)]
+
+
+def test_an_end_jump_above_the_jump_floor_is_never_refuted() -> None:
+    # Débuts +200 ms, fins +90 ms : les fins sautent au-delà du saut minimal, la coupure reste.
+    reference = _track(100)
+    target = _target(reference, lambda c: (c.start_ms - 1_000 - (200.0 if c.cue_id[1] >= 60 else 0.0),
+                                           c.end_ms - 1_000 - (90.0 if c.cue_id[1] >= 60 else 0.0)))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=1), pytest.approx(1_200, abs=1)]
+
+
+@pytest.mark.parametrize("detect_cuts", [True, False])
+def test_a_drift_on_a_short_track_still_falls_back(detect_cuts) -> None:
+    # 30 répliques dérivant de +1 000 à +1 700 ms : la pente est vue même là où les médianes locales la lissent.
+    reference = _track(30)
+    target = _target(reference, lambda c: (c.start_ms - 1_000 - 700 * c.cue_id[1] / 29,
+                                           c.end_ms - 1_000 - 700 * c.cue_id[1] / 29))
+    called: list[float] = []
+    measurement = measure_subtitle_sync(reference, target, detect_cuts=detect_cuts,
+                                        fallback=lambda ratio: called.append(ratio) or (SyncCalibration.linear(0), 0.9))
+    assert called and measurement.method == "correlation"
+
+
+def test_a_terminal_run_off_by_400_ms_still_falls_back() -> None:
+    # 24 couples alternant 925 / 1 000 / 1 075 ms puis six à 1 400 ms, segment unique : la suite décalée reste vue.
+    reference = _track(30)
+    offsets = [(925.0, 1_000.0, 1_075.0)[i % 3] if i < 24 else 1_400.0 for i in range(30)]
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]], c.end_ms - offsets[c.cue_id[1]]))
+    called: list[float] = []
+    measurement = measure_subtitle_sync(reference, target, detect_cuts=False,
+                                        fallback=lambda ratio: called.append(ratio) or (SyncCalibration.linear(0), 0.9))
+    assert called and measurement.method == "correlation"
+
+
+def test_a_cut_after_a_refuted_junction_is_kept() -> None:
+    # (début, fin) : 60 couples à (1 000, 1 000), 12 à (1 084, 1 000), 28 à (930, 846). La première jonction est
+    # démentie par les fins, la seconde (−154 ms sur les débuts et les fins) reste malgré la fusion des deux premiers.
+    reference = _track(100)
+
+    def place(cue):
+        start, end = (1_000.0, 1_000.0) if cue.cue_id[1] < 60 else (1_084.0, 1_000.0) if cue.cue_id[1] < 72 \
+            else (930.0, 846.0)
+        return cue.start_ms - start, cue.end_ms - end
+
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, _target(reference, place), reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=1), pytest.approx(930, abs=1)]
+
+
+def test_quantized_small_side_ends_do_not_refute_a_cut() -> None:
+    # 95 couples à 1 000 ms, puis cinq débuts à 1 084 ms dont les fins valent 1 252, 1 040 × 3, 916 ms : trois fins
+    # égales n'annulent pas la dispersion des deux autres, la coupure reste.
+    reference = _track(100)
+    ends = (1_252.0, 1_040.0, 1_040.0, 1_040.0, 916.0)
+    target = _target(reference, lambda c: (
+        (c.start_ms - 1_000, c.end_ms - 1_000) if c.cue_id[1] < 95
+        else (c.start_ms - 1_084, c.end_ms - ends[c.cue_id[1] - 95])))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=1), pytest.approx(1_084, abs=1)]
+
+
 def test_historic_fallback_is_not_called_beyond_the_bounded_memory() -> None:
     reference = [_cue(i * 5_000_000.0, i * 5_000_000.0 + 2_000, f"Carton numéro {i} unique", cue_id=("r", i))
                  for i in range(40)]
