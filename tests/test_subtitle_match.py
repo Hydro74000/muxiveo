@@ -850,7 +850,40 @@ def test_five_shifted_starts_do_not_move_prolonged_cues() -> None:
     reference, target = _noisy(120, 1, lambda i, rng: tuple(value + rng.gauss(0, 8) for value in offsets[i]))
     shifts = [segment.shift_ms for segment in measure_subtitle_sync(
         reference, target, reference_language="eng", target_language="eng").calibration.segments]
-    assert shifts[0] == pytest.approx(1_000, abs=6)
+    assert shifts == [pytest.approx(1_000, abs=6)]
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_a_cut_before_changed_durations_is_set_from_the_later_cues(seed) -> None:
+    # Miroir du précédent : (1 125, 625) × 70, (1 250, 750) × 30, (1 000, 1 000) × 100. Les répliques du début, toutes
+    # raccourcies, n'établissent aucun repère ; la coupure est recalée depuis la fin, où débuts et fins concordent.
+    offsets = [(1_125, 625)] * 70 + [(1_250, 750)] * 30 + [(1_000, 1_000)] * 100
+    reference, target = _noisy(200, seed, lambda i, rng: tuple(value + rng.gauss(0, 8) for value in offsets[i]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(875, abs=6), pytest.approx(1_000, abs=6)]
+
+
+def test_opposite_start_and_end_jumps_are_not_a_common_cut() -> None:
+    # Débuts +125 ms à la seconde jonction, fins éparses de médiane −100 ms : rien ne prouve un déplacement commun, le
+    # dernier segment garde ses débuts exacts.
+    offsets = [(1_000, 1_000)] * 60 + [(1_125, 1_000)] * 12 + [(1_250, 1_000 + d) for d in (-300, -200, -100, 550, 675)]
+    reference = _track(77)
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]][0], c.end_ms - offsets[c.cue_id[1]][1]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=1), pytest.approx(1_250, abs=1)]
+
+
+def test_neighbour_segments_of_equal_offset_are_merged() -> None:
+    # (1 000, 1 000) × 30, (1 250, 1 000) × 100, (1 000, 1 100) × 50 : repères différents de part et d'autre, même
+    # décalage final ; aucune jonction.
+    offsets = [(1_000, 1_000)] * 30 + [(1_250, 1_000)] * 100 + [(1_000, 1_100)] * 50
+    reference = _track(180)
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]][0], c.end_ms - offsets[c.cue_id[1]][1]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=1)]
 
 
 def test_a_final_run_confirmed_by_noisier_ends_falls_back() -> None:

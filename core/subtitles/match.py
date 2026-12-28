@@ -1246,38 +1246,75 @@ def _side_median(reference: list[_Item], target: list[_Item], blocks: Sequence[l
     return float(np.median([side(reference, target, edge) for block in blocks for edge in block]))
 
 
-def _segment_level(reference: list[_Item], target: list[_Item], blocks: Sequence[list[_Edge]]) -> float:
-    """Décalage propre d'un segment : médiane des débuts ; segment joint par des démentis, niveau des débuts du bloc que
+def _segment_level(reference: list[_Item], target: list[_Item], blocks: Sequence[list[_Edge]]) -> tuple[float, bool]:
+    """Décalage propre d'un segment et s'il est confirmé. Un bloc : médiane des débuts, confirmée si celle des fins
+    concorde (à une demi-image : durées inchangées). Segment joint par des démentis : niveau des débuts du bloc que
     confirme son repère resté en place (:func:`_steady_side`, à une demi-image, le plus proche) — débuts qui hésitent
     sur la plupart des blocs, fins en place partout : le décalage des blocs où débuts et fins concordent ; aucun bloc
-    confirmé (fins prolongées d'une valeur constante, toutes les répliques raccourcies) : médiane des débuts."""
+    confirmé (fins prolongées d'une valeur constante, toutes les répliques raccourcies) : médiane des débuts, non
+    confirmée."""
     starts = _side_median(reference, target, blocks, _pair_offset)
     if len(blocks) < 2:
-        return starts
+        return starts, abs(starts - _side_median(reference, target, blocks, _pair_end_offset)) <= _JUMP_FLOOR_MS / 2
     steady = _side_median(reference, target, blocks, _steady_side(reference, target, blocks))
     levels = [level for level in _block_medians(reference, target, blocks, _pair_offset)
               if abs(level - steady) <= _JUMP_FLOOR_MS / 2]
-    return min(levels, key=lambda level: abs(level - steady)) if levels else starts
+    return (min(levels, key=lambda level: abs(level - steady)), True) if levels else (starts, False)
+
+
+def _joint_jump(reference: list[_Item], target: list[_Item], left: list[_Edge], right: list[_Edge]) -> bool:
+    """Coupure sans changement du repérage entre deux blocs voisins : débuts et fins prouvés déplacés (trois écarts
+    types), dans le même sens et d'autant (trois écarts types, au moins une demi-image)."""
+    start_step, start_error = _side_jump(reference, target, left, right, _JUMP_FLOOR_MS, _pair_offset)
+    end_step, end_error = _side_jump(reference, target, left, right, _JUMP_FLOOR_MS)
+    return (start_step * end_step > 0 and abs(start_step) > 3 * start_error and abs(end_step) > 3 * end_error
+            and abs(start_step - end_step) <= max(_JUMP_FLOOR_MS / 2, 3 * math.hypot(start_error, end_error)))
 
 
 def _segment_offsets(reference: list[_Item], target: list[_Item], parts: Sequence[Sequence[list[_Edge]]]) -> list[float]:
-    """Décalage de chaque segment (``parts`` : blocs de chacun). Jonction dont débuts et fins des deux blocs qui la
-    bordent sautent ensemble (trois écarts types, au moins une demi-image) : coupure sans changement du repérage,
-    décalage précédent plus le saut mesuré sur le repère resté en place du segment précédent (des répliques raccourcies
-    de part et d'autre gardent leur écart, la coupure garde son sens) ; sinon, décalage propre (:func:`_segment_level`)."""
-    offsets: list[float] = []
-    for index, blocks in enumerate(parts):
-        if offsets:
-            left, right = parts[index - 1][-1], blocks[0]
-            start_step, start_error = _side_jump(reference, target, left, right, _JUMP_FLOOR_MS, _pair_offset)
-            end_step, end_error = _side_jump(reference, target, left, right, _JUMP_FLOOR_MS)
-            if abs(start_step - end_step) <= max(_JUMP_FLOOR_MS / 2, 3 * math.hypot(start_error, end_error)):
-                side = _steady_side(reference, target, parts[index - 1])
-                offsets.append(offsets[-1] + _side_median(reference, target, [right], side)
-                               - _side_median(reference, target, [left], side))
-                continue
-        offsets.append(_segment_level(reference, target, blocks))
+    """Décalage de chaque segment (``parts`` : blocs de chacun). Segments reliés par des coupures sans changement du
+    repérage (:func:`_joint_jump`) : écarts entre eux fixés par les sauts, mesurés sur le repère resté en place du
+    segment le plus proche du repère établi ; chacun recalé depuis le segment confirmé le plus proche
+    (:func:`_segment_level`, le précédent à égalité), dans un sens ou dans l'autre — des répliques raccourcies avant
+    ou après une coupure gardent leur écart, la coupure garde son sens ; aucun confirmé : depuis le premier. Segment
+    confirmé, ou isolé : décalage propre."""
+    own = [_segment_level(reference, target, blocks) for blocks in parts]
+    joint = [False] + [_joint_jump(reference, target, parts[index - 1][-1], parts[index][0])
+                       for index in range(1, len(parts))]
+
+    def step(index: int, measured_on: int) -> float:
+        side = _steady_side(reference, target, parts[measured_on])
+        return (_side_median(reference, target, [parts[index][0]], side)
+                - _side_median(reference, target, [parts[index - 1][-1]], side))
+
+    offsets = [level for level, _confirmed in own]
+    first = 0
+    for stop in range(1, len(parts) + 1):
+        if stop < len(parts) and joint[stop]:
+            continue
+        anchors = [index for index in range(first, stop) if own[index][1]] or [first]
+        for index in range(first, stop):
+            anchor = min(anchors, key=lambda candidate: (abs(candidate - index), candidate > index))
+            value = own[anchor][0]
+            value += sum(step(junction, junction - 1) for junction in range(anchor + 1, index + 1))
+            value -= sum(step(junction, junction) for junction in range(index + 1, anchor + 1))
+            offsets[index] = value
+        first = stop
     return offsets
+
+
+def _consolidated(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]],
+                  parts: list[list[list[_Edge]]]) -> tuple[list[list[_Edge]], list[list[list[_Edge]]], list[float]]:
+    """Segments et leurs décalages (:func:`_segment_offsets`), voisins de même décalage (à une demi-image) fusionnés :
+    deux repères différents de part et d'autre d'une jonction peuvent donner le même décalage."""
+    while True:
+        offsets = _segment_offsets(reference, target, parts)
+        index = next((index for index in range(1, len(parts))
+                      if abs(offsets[index] - offsets[index - 1]) <= _JUMP_FLOOR_MS / 2), None)
+        if index is None:
+            return groups, parts, offsets
+        groups = [*groups[:index - 1], groups[index - 1] + groups[index], *groups[index + 1:]]
+        parts = [*parts[:index - 1], parts[index - 1] + parts[index], *parts[index + 1:]]
 
 
 def _covering(blocks: Sequence[list[_Edge]], edges: Sequence[_Edge]) -> list[int]:
@@ -2289,7 +2326,8 @@ def measure_subtitle_sync(
         groups, dropped, parts = new_groups, new_dropped, new_parts
 
     # 4. Segments, calibration et jonctions (d'après les segments d'origine).
-    shifts = [round(offset, 1) for offset in _segment_offsets(ref_items, tgt_items, parts)]
+    groups, parts, offsets = _consolidated(ref_items, tgt_items, groups, parts)
+    shifts = [round(offset, 1) for offset in offsets]
     kept = [edge for group in groups for edge in group]
     matched_ref = {position for edge in kept for position in range(edge.i0, edge.i1 + 1)}
     matched_tgt = {position for edge in kept for position in range(edge.j0, edge.j1 + 1)}
