@@ -104,6 +104,8 @@ def same_applied_sync(first: SyncCalibration, second: SyncCalibration) -> bool:
         return round(first.segments[0].shift_ms) == round(second.segments[0].shift_ms)
     return (first_stored is not None and second_stored is not None
             and first_stored.segments == second_stored.segments
+            and (None in (first_stored.axis_lead_ms, second_stored.axis_lead_ms)
+                 or first_stored.axis_lead_ms == second_stored.axis_lead_ms)
             and first_stored.cadence_mismatch == second_stored.cadence_mismatch
             and first_stored.cadence_audio_method == second_stored.cadence_audio_method
             and first_stored.cadence_pitch_factor == second_stored.cadence_pitch_factor

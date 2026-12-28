@@ -39,6 +39,9 @@ class SyncCalibration:
     # Hauteur ajoutée à celle de la méthode : conversions de méthodes différentes composées
     # (atempo puis asetrate), que la vitesse résultante ne décrit plus. 1 = méthode seule.
     cadence_pitch_factor: float = 1.0
+    # Piste d'un TS : avance (ms) du départ de la piste mesurée sur celui de son fichier, origine de l'axe des
+    # segments ; `on_axis` les transpose pour une autre piste de la source. None : axe propre de chaque piste.
+    axis_lead_ms: float | None = None
 
     def __post_init__(self):
         if not self.segments or self.segments[0].start_ms != 0:
@@ -53,6 +56,8 @@ class SyncCalibration:
             raise ValueError("Confiance invalide.")
         if not math.isfinite(self.cadence_pitch_factor) or self.cadence_pitch_factor <= 0:
             raise ValueError("Hauteur invalide.")
+        if self.axis_lead_ms is not None and not math.isfinite(self.axis_lead_ms):
+            raise ValueError("Axe de mesure invalide.")
 
     @classmethod
     def linear(cls, offset_ms: float):
@@ -117,6 +122,8 @@ class SyncCalibration:
             data["cadence_method_auto"] = True
         if self.cadence_pitch_factor != 1.0:
             data["cadence_pitch_factor"] = self.cadence_pitch_factor
+        if self.axis_lead_ms is not None:
+            data["axis_lead_ms"] = self.axis_lead_ms
         if self.cadence_pitch_analysis is not None:
             if hasattr(self.cadence_pitch_analysis, "to_dict"):
                 data["cadence_pitch_analysis"] = self.cadence_pitch_analysis.to_dict()
@@ -155,6 +162,7 @@ class SyncCalibration:
                 cadence_pitch_analysis=pitch_analysis,
                 cadence_method_auto=payload.get("cadence_method_auto") is True,
                 cadence_pitch_factor=float(payload.get("cadence_pitch_factor", 1.0)),
+                axis_lead_ms=None if payload.get("axis_lead_ms") is None else float(payload["axis_lead_ms"]),
             )
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError("Calibration invalide.") from exc
@@ -172,6 +180,22 @@ class SyncCalibration:
                                      segment.shift_ms + output_ms - donor_ms * ratio)
                          for index, segment in enumerate(self.segments))
         return replace(self, segments=segments)
+
+    def on_axis(self, lead_ms: float | None) -> SyncCalibration:
+        """Même synchro lue par une piste de la même source qui démarre ``lead_ms`` après son fichier : instants
+        communs du fichier placés au même endroit que ceux de la piste mesurée. Décalage constant : inchangé (chaque
+        piste placée depuis son propre départ, comme FFmpeg) ; axe inconnu : celui de la piste est retenu."""
+        if lead_ms is None or self.axis_lead_ms == lead_ms or not self.changes_timeline:
+            return self
+        if self.axis_lead_ms is None:
+            return replace(self, axis_lead_ms=float(lead_ms))
+        delta = lead_ms - self.axis_lead_ms
+        # Jonctions antérieures au départ de la piste : seul le segment en cours y compte encore.
+        current = max(index for index, segment in enumerate(self.segments) if index == 0 or segment.start_ms <= delta)
+        segments = tuple(SyncSegment(0.0 if index == 0 else segment.start_ms - delta,
+                                     segment.shift_ms + delta * self._stretch_ratio())
+                         for index, segment in enumerate(self.segments[current:]))
+        return replace(self, segments=segments, axis_lead_ms=float(lead_ms))
 
     @property
     def cuts_count(self) -> int:
@@ -538,6 +562,7 @@ def compose_calibrations(inner: SyncCalibration, outer: SyncCalibration) -> Sync
         cadence_pitch_analysis=analysis,
         cadence_method_auto=method_auto,
         cadence_pitch_factor=pitch,
+        axis_lead_ms=inner.axis_lead_ms,
     )
 
 

@@ -193,7 +193,7 @@ from core.workflows.encode.runtime.native_mux import (
     NativeVideoArtifactRef as _NativeVideoArtifactRef,
     assemble_encode_output_native as _assemble_encode_output_native,
     audio_rewrite_is_final,
-    audio_rewrite_target,
+    audio_rewrite_request,
 )
 from core.workflows.encode.runtime.nvencc_routing import (
     NvenccInputRouter as _NvenccInputRouter,
@@ -1758,9 +1758,8 @@ class EncodeWorkflow(QObject):
                 if not codec and track_type == "subtitle":
                     codec = self._subtitle_codec_of(Path(source_path), int(source_stream_index))
                 # Même règle que l'assemblage natif : artefact au format de sortie, alors copié par l'assemblage
-                # (un seul encodage avec perte), sinon aux paramètres de la source, encodé ensuite.
+                # (un seul encodage avec perte), sinon intermédiaire sans perte, encodé ensuite.
                 audio_settings = audio_settings_by_key.get(map_key) if track_type == "audio" else None
-                audio_target_codec, audio_target_bitrate = audio_rewrite_target(audio_settings)
                 prepared = rewrite_service.maybe_materialize(
                     source_path=input_path,
                     stream_index=int(input_stream_index),
@@ -1770,14 +1769,12 @@ class EncodeWorkflow(QObject):
                     tmp_dir=Path(work_dir),
                     input_idx=next_input_index,
                     token=sync_rewrite_output_token(source_path, int(source_stream_index), track_type),
-                    preserve_source_audio_params=not audio_target_codec,
-                    audio_target_codec=audio_target_codec,
-                    audio_target_bitrate_kbps=audio_target_bitrate,
                     cancel_cb=(signals._cancel_event.is_set if signals is not None else None),
                     calibration=calibration,
                     convert=convert,
                     language=language,
                     corrections=corrections,
+                    **(audio_rewrite_request(audio_settings) if audio_settings is not None else {}),
                 )
                 if prepared is None:
                     if calibration is not None:

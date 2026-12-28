@@ -62,9 +62,9 @@ def track_sync_active(entry: TrackEntry) -> bool:
 
 
 def track_calibration(entry: TrackEntry) -> SyncCalibration:
-    """Synchro appliquée à une piste : sa calibration (propre ou héritée), sinon son décalage."""
+    """Synchro appliquée à une piste : sa calibration (propre ou héritée), sinon son décalage ; axe de la piste."""
     return (projected_calibration(entry.sync_calibration, entry.track_type)
-            or SyncCalibration.linear(int(entry.time_shift_ms or 0)))
+            or SyncCalibration.linear(int(entry.time_shift_ms or 0))).on_axis(entry.axis_lead_ms)
 
 
 def type_inherits_source_sync(entry: TrackEntry, sync_subtitles: Any) -> bool:
@@ -648,7 +648,7 @@ class SyncView:
             # Autre piste de la référence, à la même position (non recalée dans son fichier).
             or same_applied_sync(self.reference_calibration(link), self.output_calibration(reference))
         ):
-            return link.relative
+            return link.relative.on_axis(entry.axis_lead_ms)  # mesurée peut-être sur une autre piste de la source
         position = self.output_calibration(reference)
         if effective_calibration(position) is None and not position.segments[0].shift_ms:
             return current

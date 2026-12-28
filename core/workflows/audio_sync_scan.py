@@ -15,6 +15,7 @@ from core.workflows.audio_sync import (
     SYNC_AUDIO_ORIGIN_FILTER, AudioSyncError, AudioSyncReviewRequired, AudioSyncTrack, format_sync_ranges,
 )
 from core.workflows.cadence import active_cadence
+from core.workflows.common.audio_timestamps import measured_axis_lead_ms
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
 if TYPE_CHECKING:
@@ -803,7 +804,23 @@ class AudioSyncScanner:
               zones=_zones(whole.output_ranges_ms()), windows=[len(samples), total], spread_ms=round(spread, 1))
         return calibration
 
-    def scan(self, reference: AudioSyncTrack, donor: AudioSyncTrack, *, detect_cuts=False,
+    def scan(self, reference: AudioSyncTrack, donor: AudioSyncTrack, **options):
+        """Synchro de ``donor`` sur ``reference`` (options : :meth:`_scan`) ; à coupes ou cadence, axe de la piste
+        mesurée consigné (``SyncCalibration.axis_lead_ms``) pour les autres pistes d'un TS."""
+        try:
+            return self._on_measured_axis(self._scan(reference, donor, **options), donor)
+        except AudioSyncReviewRequired as exc:
+            exc.calibration = self._on_measured_axis(exc.calibration, donor)
+            raise
+
+    def _on_measured_axis(self, calibration: SyncCalibration, donor: AudioSyncTrack) -> SyncCalibration:
+        if not isinstance(calibration, SyncCalibration) or not calibration.changes_timeline:
+            return calibration
+        lead = self._probed(("axis", str(donor.source_path), str(donor.stream_index)), lambda: measured_axis_lead_ms(
+            donor.source_path, donor.stream_index, self.ffprobe))
+        return calibration if lead is None else replace(calibration, axis_lead_ms=lead)
+
+    def _scan(self, reference: AudioSyncTrack, donor: AudioSyncTrack, *, detect_cuts=False,
              drift_threshold_ms=25, cadence_mismatch=None, cadence_audio_method="auto",
              log=lambda message: None, warn=None, _downmixes: tuple[str, str] | None = None,
              acoustic_cadence: bool = True):

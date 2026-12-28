@@ -25,6 +25,7 @@ from core.subtitles.cues import (  # noqa: F401  (réexportés : API historique 
     SubtitleSyncError,
     read_subtitle_cues,
 )
+from core.workflows.common.audio_timestamps import measured_axis_lead_ms
 from core.workflows.subtitle_sync import parse_time, _TIMING
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 
@@ -1047,7 +1048,8 @@ class SubtitleSyncScanner:
                 log=_log)
             if explicit is not None:
                 calibration = replace(calibration, cadence_mismatch=explicit)
-            measurement = _unpaired(calibration, "acoustic", confidence)
+            measurement = self._on_measured_axis(_unpaired(calibration, "acoustic", confidence), target_source,
+                                                 target_stream_index)
             _log(measurement_summary(measurement))
             return measurement
         reference = reference or SubtitleTrackInfo()
@@ -1080,12 +1082,24 @@ class SubtitleSyncScanner:
             cancel=(self.cancel_event.is_set if self.cancel_event is not None else None), excluded=excluded,
             signatures=signatures,
         )
+        measurement = self._on_measured_axis(measurement, target_source, target_stream_index)
         if warnings:
             measurement = replace(measurement, warnings=tuple(dict.fromkeys((*measurement.warnings, *warnings))))
         _log(measurement_summary(measurement))
         if measurement.review_junctions and not accept_review:
             raise SubtitleSyncReviewRequired(measurement)
         return measurement
+
+    def _on_measured_axis(self, measurement: SubtitleSyncMeasurement, source: Path,
+                          stream: int | str | None) -> SubtitleSyncMeasurement:
+        """Synchro à coupes ou cadence : axe de la piste mesurée consigné pour les autres pistes d'un TS (jamais un
+        fichier de sous-titres seul)."""
+        if (stream is None or not measurement.calibration.changes_timeline
+                or source.suffix.lower() in TEXT_FILE_SUFFIXES | IMAGE_FILE_SUFFIXES):
+            return measurement
+        lead = measured_axis_lead_ms(source, stream, self.ffprobe)
+        return measurement if lead is None else replace(measurement, calibration=replace(measurement.calibration,
+                                                                                         axis_lead_ms=lead))
 
     def _read_pair(self, reference_source: Path, reference_stream_index: int | str | None,
                    reference: SubtitleTrackInfo, target_source: Path, target_stream_index: int | str | None,

@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import dataclass, field, is_dataclass, replace
 from pathlib import Path
 from collections.abc import Iterable
-from typing import Callable, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 from core.bluray import append_ffmpeg_input_args, ffprobe_input_args
 from core.file_types import RAW_VIDEO_SUFFIXES
@@ -594,8 +594,8 @@ def audio_rewrite_is_final(audio: AudioTrackSettings) -> bool:
     """Réécriture produite directement au format de sortie (aucun encodage après), pour les deux assemblages.
 
     Copie sans BSF, ou codec cible réécrivable sans downmix : mêmes codec et
-    débit normalisé qu'``audio_codec_args``. Sinon la réécriture garde les
-    paramètres source et l'encodage habituel s'applique à son artefact.
+    débit normalisé qu'``audio_codec_args``. Sinon l'encodage habituel
+    s'applique à l'artefact de la réécriture (:func:`audio_rewrite_request`).
     """
     codec = str(audio.codec or "copy").strip().lower()
     if codec == "copy":
@@ -603,14 +603,18 @@ def audio_rewrite_is_final(audio: AudioTrackSettings) -> bool:
     return codec in REWRITE_AUDIO_CODECS and not needs_ac3_51_downmix(audio)
 
 
-def audio_rewrite_target(audio: AudioTrackSettings | None) -> tuple[str, int | None]:
-    """Codec et débit demandés à la réécriture d'une piste audio : ceux de la sortie si la réécriture la produit
-    directement (:func:`audio_rewrite_is_final`, codec réencodé), sinon codec vide (paramètres de la source)."""
-    codec = str(getattr(audio, "codec", "") or "copy").strip().lower()
-    if audio is None or codec == "copy" or not audio_rewrite_is_final(audio):
-        return "", None
-    return codec, normalize_audio_bitrate_kbps(codec, audio.bitrate_kbps, audio.input_channels, None,
-                                               audio.input_channel_layout)
+def audio_rewrite_request(audio: AudioTrackSettings) -> dict[str, Any]:
+    """Réglages audio demandés à la réécriture d'une piste (``SyncRewriteService.maybe_materialize``), pour un seul
+    encodage avec perte : copie → paramètres de la source ; réécriture au format de sortie
+    (:func:`audio_rewrite_is_final`) → son codec et son débit ; piste encore encodée ensuite → intermédiaire sans perte."""
+    codec = str(audio.codec or "copy").strip().lower()
+    if codec == "copy":
+        return {"preserve_source_audio_params": True}
+    if not audio_rewrite_is_final(audio):
+        return {"preserve_source_audio_params": False, "lossless_intermediate": True}
+    return {"preserve_source_audio_params": False, "audio_target_codec": codec,
+            "audio_target_bitrate_kbps": normalize_audio_bitrate_kbps(
+                codec, audio.bitrate_kbps, audio.input_channels, None, audio.input_channel_layout)}
 
 
 def _matroska_origin(preparation: NativeEncodePreparation, source: Path, stream_index: int) -> tuple[Path, int] | None:
@@ -796,15 +800,8 @@ def rewrite_native_sync_tracks(
         return prepared.path
 
     for audio_index, audio in enumerate(config.audio_tracks):
-        target_codec, target_bitrate = audio_rewrite_target(audio)
-        path = _rewrite(
-            "audio",
-            Path(audio.source_path or config.source),
-            int(audio.stream_index),
-            preserve_source_audio_params=not target_codec,
-            audio_target_codec=target_codec,
-            audio_target_bitrate_kbps=target_bitrate,
-        )
+        path = _rewrite("audio", Path(audio.source_path or config.source), int(audio.stream_index),
+                        **audio_rewrite_request(audio))
         if path is not None:
             result.audio[audio_index] = path
     for subtitle_path, subtitle_index in _assembly_subtitles(config, resolved_subtitles, preparation):

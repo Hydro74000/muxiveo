@@ -14,6 +14,7 @@ import pytest
 
 from core.inspector import FileInspector
 from core.matroska.reader import MatroskaReader
+from core.workflows.common.audio_timestamps import measured_axis_lead_ms
 from core.workflows.remux import RemuxWorkflow
 from core.workflows.remux_models import RemuxConfig, SourceInput, tracks_from_file_info
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
@@ -69,9 +70,9 @@ def _first_block_ms(path: Path, track_type: int) -> float:
     return (block.timestamp_ns if block.timestamp_ns is not None else block.timestamp_ms * 1_000_000) / 1e6
 
 
-def _sound_onset_ms(path: Path, rank: int) -> float:
-    """Début du son de la piste audio de rang ``rank`` : instant de sa première trame décodée plus le rang du premier
-    échantillon sonore ; axe de sortie d'un MKV, axe source (celui de la mesure : départ propre du flux retiré) d'un TS.
+def _sound(path: Path, rank: int) -> tuple[float, np.ndarray]:
+    """Piste audio de rang ``rank`` : instant (ms) de sa première trame décodée et rangs de ses échantillons sonores
+    (48 kHz) ; axe de sortie d'un MKV, axe source (celui de la mesure : départ propre du flux retiré) d'un TS.
     Un délai d'encodeur (amorce d'un son réencodé) compte ainsi de même pour chaque version de FFmpeg : 6.1 décode
     l'amorce depuis un instant négatif et recule tout le fichier d'autant, les suivantes la retirent."""
     probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", f"a:{rank}", "-show_frames",
@@ -81,7 +82,20 @@ def _sound_onset_ms(path: Path, rank: int) -> float:
     pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", f"0:a:{rank}", "-ac", "1", "-ar", "48000",
                           "-f", "s16le", "-"], check=True, capture_output=True).stdout
     samples = np.abs(np.frombuffer(pcm, dtype="<i2").astype(np.int32))
-    return (float(probe["frames"][0]["pts_time"]) - origin) * 1000 + float(np.argmax(samples > 1000)) / 48
+    return (float(probe["frames"][0]["pts_time"]) - origin) * 1000, np.flatnonzero(samples > 1000)
+
+
+def _sound_onset_ms(path: Path, rank: int) -> float:
+    start, heard = _sound(path, rank)
+    return start + float(heard[0]) / 48
+
+
+def _silence_ms(path: Path, rank: int) -> tuple[float, float]:
+    """Milieu et durée (ms) du plus long silence entre le premier et le dernier son de la piste."""
+    start, heard = _sound(path, rank)
+    longest = int(np.argmax(np.diff(heard)))
+    first, last = float(heard[longest]) / 48, float(heard[longest + 1]) / 48
+    return start + (first + last) / 2, last - first
 
 
 def _assert_placed(source: Path, output: Path, offsets: dict[int, int], *, shifted_sound: bool = True) -> None:
@@ -148,16 +162,38 @@ _CUT = SyncCalibration(segments=(SyncSegment(0.0, 250.0), SyncSegment(3_000.0, 7
 
 def _assert_cut_placed(source: Path, output: Path) -> None:
     """Chaque son recalé depuis son propre départ (axe de sa mesure, comme un décalage simple), jamais depuis celui du
-    fichier ; silence ajouté à la jonction (3 s de la piste) ; images recalées de même."""
+    fichier ; silence de 500 ms ajouté à la jonction (3 s de la piste, fondus de 80 ms compris) ; images de même."""
     for rank in range(len(SOUNDS)):
         assert _sound_onset_ms(output, rank) == pytest.approx(_sound_onset_ms(source, rank) + 250, abs=2), rank
+        middle, length = _silence_ms(output, rank)
+        assert middle == pytest.approx(3_500, abs=15) and 480 <= length <= 620, rank
     assert [start for start, _end, _key in _states(output, "pgs")] == pytest.approx([250, 2250], abs=1)
 
 
+def _assert_inherited_cut_placed(source: Path, output: Path) -> None:
+    """Calibration mesurée sur le son A (départ à 1 s du fichier) : le son B (2 s) et les images (2 s) gardent leur
+    écart de départ avec lui, jonction comprise (3 s du son A)."""
+    lead = {stream: _lead_ms(source, stream) - _lead_ms(source, SOUNDS[0]) for stream in (*SOUNDS, IMAGE)}
+    for rank, stream in enumerate(SOUNDS):
+        assert _sound_onset_ms(output, rank) == pytest.approx(_sound_onset_ms(source, rank) + lead[stream] + 250,
+                                                              abs=2), rank
+        middle, length = _silence_ms(output, rank)
+        assert middle == pytest.approx(3_500, abs=15) and 480 <= length <= 620, rank
+    assert [start for start, _end, _key in _states(output, "pgs")] == pytest.approx(
+        [lead[IMAGE] + 250, lead[IMAGE] + 2_750], abs=1)
+
+
+def _measured_on_sound_a(source: Path) -> dict:
+    lead = measured_axis_lead_ms(source, SOUNDS[0], "ffprobe")
+    assert lead == pytest.approx(_lead_ms(source, SOUNDS[0]), abs=0.01)
+    return replace(_CUT, axis_lead_ms=lead).to_dict()
+
+
+@pytest.mark.parametrize("inherited", [False, True])
 @pytest.mark.parametrize("sync_mode", ["container", "physical"])
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
 def test_a_cut_calibration_places_transport_stream_sounds_on_their_source_axis(tmp_path, source, backend,
-                                                                                sync_mode) -> None:
+                                                                                sync_mode, inherited) -> None:
     tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="ts")
     output = tmp_path / f"cut_{backend}_{sync_mode}.mkv"
     workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True)
@@ -165,22 +201,24 @@ def test_a_cut_calibration_places_transport_stream_sounds_on_their_source_axis(t
         sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
         track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
         mux_backend=backend, work_dir=tmp_path / "work", sync_mode=sync_mode,
-        sync_calibrations={"0": _CUT.to_dict()})), timeout=180.0)
+        sync_calibrations={"0": _measured_on_sound_a(source) if inherited else _CUT.to_dict()})), timeout=180.0)
     assert state["failed"] is None, state["failed"]
-    _assert_cut_placed(source, output)
+    (_assert_inherited_cut_placed if inherited else _assert_cut_placed)(source, output)
 
 
+@pytest.mark.parametrize("codec", ["aac", "flac"])
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
-def test_a_cut_calibration_places_transport_stream_sounds_on_their_source_axis_in_encode(tmp_path, source,
-                                                                                         backend) -> None:
-    """Son A réencodé en AAC, son B gardé en AC-3 (réencodé par la réécriture), images recalées."""
+def test_a_cut_calibration_places_transport_stream_sounds_on_their_source_axis_in_encode(tmp_path, source, backend,
+                                                                                         codec) -> None:
+    """Son A réencodé (AAC : produit par la réécriture ; FLAC : intermédiaire sans perte encodé ensuite), son B gardé
+    en AC-3 (réencodé par la réécriture), images recalées."""
     from core.workflows.common.track_types import TrackOffset
     from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, VideoEncodeSettings
 
     config = EncodeConfig(
         source=source, output=tmp_path / f"cut_encode_{backend}.mkv", work_dir=tmp_path / "work",
         video=VideoEncodeSettings(codec="copy"),
-        audio_tracks=[AudioTrackSettings(stream, codec="aac" if stream == SOUNDS[0] else "copy") for stream in SOUNDS],
+        audio_tracks=[AudioTrackSettings(stream, codec=codec if stream == SOUNDS[0] else "copy") for stream in SOUNDS],
         copy_subtitles=False, subtitle_tracks=[(source, IMAGE)], keep_chapters=False, mux_backend=backend,
         track_time_offsets=[TrackOffset("subtitle" if stream == IMAGE else "audio", source, stream, offset_ms=250,
                                         calibration=_CUT.to_dict()) for stream in (*SOUNDS, IMAGE)])

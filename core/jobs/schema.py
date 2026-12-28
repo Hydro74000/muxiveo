@@ -135,6 +135,9 @@ def calibration_schema() -> dict[str, Any]:
                          "description": "Segments à temps de début strictement croissants, le premier à 0 ms."},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "cadence_pitch_factor": {"type": "number", "exclusiveMinimum": 0},
+            "axis_lead_ms": {"type": ["number", "null"], "description":
+                             "Source TS : avance (ms) du départ de la piste mesurée sur celui de son fichier ; une "
+                             "autre piste de la source y transpose les segments."},
             "samples": {"type": "array", "description": "Mesures ponctuelles (informatif)."},
             "cadence_mismatch": {"type": ["object", "null"], "additionalProperties": free, "properties": {
                 "cadence_type": {"enum": [kind.value for kind in CadenceType]},

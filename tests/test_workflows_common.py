@@ -376,6 +376,39 @@ class TestCommonSyncRewrite:
         assert cmd[cmd.index("-b:a") + 1] == "384k"
         assert cmd[cmd.index("-f") + 1] == "matroska"
 
+    def test_audio_encoded_afterwards_goes_through_a_lossless_intermediate(self, tmp_path, monkeypatch):
+        """Piste encodée après la réécriture (downmix, FLAC…) : un seul encodage avec perte, décalage seul au conteneur."""
+        from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+
+        service = SyncRewriteService(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+        seen: dict[str, object] = {}
+
+        def fake_run(cmd, destination, _error_prefix, **_kwargs):
+            seen["cmd"] = cmd
+            destination.write_bytes(b"audio")
+
+        monkeypatch.setattr(service, "_run_checked", fake_run)
+        monkeypatch.setattr(service, "_probe_stream", lambda *_args, **_kwargs: pytest.fail("sonde inutile"))
+
+        def rewrite(**sync):
+            return service.maybe_materialize(
+                source_path=tmp_path / "in.mkv", stream_index=1, track_type="audio", codec="aac", tmp_dir=tmp_path,
+                input_idx=2, preserve_source_audio_params=False, lossless_intermediate=True, **sync)
+
+        assert rewrite(offset_ms=250) is None
+        assert rewrite(offset_ms=0, calibration=SyncCalibration.linear(250).to_dict()) is None
+        assert not seen
+
+        monkeypatch.setattr(service, "_probe_stream", lambda *_args, **_kwargs: {
+            "codec_name": "aac", "codec_long_name": "AAC", "profile": "LC", "channels": 8, "bit_rate": "640000",
+            "tags": {}})
+        prepared = rewrite(offset_ms=0, calibration=SyncCalibration(
+            (SyncSegment(0, 0), SyncSegment(4_000, 500))).to_dict())
+        assert prepared is not None and prepared.codec == "flac"
+        cmd = cast(list[str], seen["cmd"])
+        assert cmd[cmd.index("-c:a") + 1] == "flac"
+        assert not {"-b:a", "-ac"} & set(cmd)  # disposition d'origine : le downmix revient à l'encodage
+
     def test_subtitle_rewrite_forces_matroska_muxer_for_mks(self, tmp_path, monkeypatch):
         source = tmp_path / "in.mkv"
         source.touch()

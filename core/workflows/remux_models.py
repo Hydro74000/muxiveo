@@ -91,6 +91,9 @@ class TrackEntry:
     #: Décalage (ns) ajouté par l'assemblage natif à une piste lue dans la copie Matroska d'une source à
     #: discontinuités : placée comme le muxage FFmpeg (``remux_backend.placed_like_ffmpeg``) ; état runtime.
     native_shift_ns: int = field(default=0, repr=False)
+    #: Avance (ms) du départ de la piste sur celui de son fichier TS, lue à l'inspection (None : axe commun) : axe où
+    #: elle lit une calibration mesurée sur une autre piste (``SyncCalibration.on_axis``).
+    axis_lead_ms: float | None = field(default=None, repr=False)
 
     # Flags MKV éditables (transmis à FFmpeg si modifiés)
     flag_enabled:          bool = field(default=True,  repr=False)  # --track-enabled-flag
@@ -439,6 +442,8 @@ def tracks_from_file_info(info: FileInfo, file_id: str = "") -> list[TrackEntry]
     L'ordre est : pistes vidéo, puis audio, puis sous-titres.
     file_id permet d'associer chaque piste à un SourceFile de l'UI.
     """
+    from core.workflows.common.audio_timestamps import stream_axis_lead_ms
+
     entries: list[TrackEntry] = []
     # FlagEnabled n'est exposé ni par ffprobe ni par ses dispositions : il est
     # lu directement dans le TrackEntry Matroska pour que l'UI montre — et
@@ -448,12 +453,14 @@ def tracks_from_file_info(info: FileInfo, file_id: str = "") -> list[TrackEntry]
     def _flags_from_disp(raw: dict, stream_index: int) -> dict:
         disp = raw.get("disposition", {})
         enabled = enabled_by_index.get(int(stream_index), True)
+        payload = getattr(info, "ffprobe_json", None)
         try:
             pid: int | None = int(str(raw.get("id")), 0) if raw.get("id") is not None else None
         except ValueError:
             pid = None
         return dict(
             stream_pid            = pid,
+            axis_lead_ms          = stream_axis_lead_ms(info.path, payload, int(stream_index)) if payload else None,
             flag_enabled          = enabled,
             flag_default          = bool(disp.get("default",          0)),
             flag_forced           = bool(disp.get("forced",           0)),

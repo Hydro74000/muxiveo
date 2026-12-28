@@ -661,18 +661,22 @@ class SyncRewriteService:
         language: str = "",
         corrections: Mapping[str, str] | tuple[tuple[str, str], ...] = (),
         axis_origin_s: float | None = None,
+        lossless_intermediate: bool = False,
     ) -> SyncRewritePreparedInput | None:
         """Piste recalée réécrite dans ``tmp_dir``, ou ``None`` (décalage conteneur) : décision :meth:`decide`, puis
         exécution. ``native`` : assemblage natif, qui garde les horodatages d'un Matroska et écarte lui-même les blocs
         passés sous zéro (la copie avec coupe n'y sert jamais : décalage simple, exact). ``axis_origin_s`` : origine de
-        l'axe de la mesure dans ``source_path`` quand elle ne s'y lit pas (copie Matroska d'une source TS)."""
+        l'axe de la mesure dans ``source_path`` quand elle ne s'y lit pas (copie Matroska d'une source TS).
+        ``lossless_intermediate`` : piste audio encore encodée après la réécriture, artefact FLAC (un seul encodage avec
+        perte) ; un décalage constant est alors laissé au conteneur."""
         from core.workflows.sync_calibration import SyncCalibration, resolve_track_sync
 
         decision = self.decide(
             source_path=source_path, stream_index=stream_index, track_type=track_type, codec=codec, title=title,
             display_info=display_info, offset_ms=offset_ms, preserve_source_audio_params=preserve_source_audio_params,
             audio_target_codec=audio_target_codec, cancel_cb=cancel_cb, calibration=calibration, native=native,
-            convert=convert, language=language, axis_origin_s=axis_origin_s)
+            convert=convert, language=language, axis_origin_s=axis_origin_s,
+            lossless_intermediate=lossless_intermediate)
         if decision is None:
             return None
         offset_ms, calib = resolve_track_sync(calibration, int(offset_ms or 0), str(track_type or ""))
@@ -739,7 +743,9 @@ class SyncRewriteService:
         if decision.strategy == REWRITE_AUDIO:
             rewrite_codec_key = codec_key
             rewrite_bitrate_kbps: int | None = None
-            if preserve_source_audio_params:
+            if lossless_intermediate:
+                rewrite_codec_key = "flac"
+            elif preserve_source_audio_params:
                 rewrite_bitrate_kbps = self._source_audio_bitrate_kbps(
                     codec_key=codec_key,
                     probe=probe,
@@ -773,7 +779,7 @@ class SyncRewriteService:
                 source_origin_s=timestamp_seconds(probe.get("_timestamp_origin_s")),
                 sample_rate=_positive_int(probe.get("sample_rate")),
                 downmix_51=(
-                    not preserve_source_audio_params
+                    not preserve_source_audio_params and not lossless_intermediate
                     and _variant_channels(rewrite_codec_key, channels_count) != channels_count
                 ),
             )
@@ -898,11 +904,12 @@ class SyncRewriteService:
         convert: str = "",
         language: str = "",
         axis_origin_s: float | None = None,
+        lossless_intermediate: bool = False,
     ) -> RewriteDecision | None:
         """Stratégie retenue pour une piste recalée, après sonde et sans rien écrire (partagée par la réécriture et
         l'écoute du Synchro Studio) ; ``None`` : décalage conteneur. Calibration à coupures ou cadence sans stratégie :
-        ``RemuxError``. ``convert`` : piste image convertie en texte par OCR, recalée ou non. ``axis_origin_s`` : voir
-        :meth:`maybe_materialize`."""
+        ``RemuxError``. ``convert`` : piste image convertie en texte par OCR, recalée ou non. ``axis_origin_s``,
+        ``lossless_intermediate`` : voir :meth:`maybe_materialize`."""
         from core.workflows.sync_calibration import resolve_track_sync
         if convert and str(track_type or "").strip().lower() == "subtitle":
             if normalized_rewrite_codec(codec) not in BITMAP_REWRITE_SUBTITLE_CODECS:
@@ -933,6 +940,10 @@ class SyncRewriteService:
             return RewriteDecision(REWRITE_SUBTITLE, codec_key)
         if track_type != "audio":
             return None
+        if lossless_intermediate and calib is None:
+            self._log("Sync réelle ignorée: piste encodée ensuite, décalage constant porté par le conteneur "
+                      f"(stream={stream_index}).")
+            return None
 
         source = Path(str(source_path))
         probe = self._probe_stream(source, int(stream_index), cancel_cb=cancel_cb)
@@ -961,7 +972,8 @@ class SyncRewriteService:
                 )
                 return None
             requested_codec = normalized_rewrite_codec(audio_target_codec or codec_key)
-            if not preserve_source_audio_params and requested_codec not in REWRITE_AUDIO_CODECS:
+            if (not preserve_source_audio_params and not lossless_intermediate
+                    and requested_codec not in REWRITE_AUDIO_CODECS):
                 self._log(
                     "Sync réelle ignorée: codec audio cible non éligible "
                     f"(codec={requested_codec or 'inconnu'}, stream={stream_index}); fallback offset."
@@ -1116,9 +1128,6 @@ class SyncRewriteService:
         downmix_51: bool = False,
     ) -> Path:
         destination = self._unique_path(tmp_dir, f"sync_rewrite_{token}.mka")
-        bitrate = bitrate_kbps if bitrate_kbps and bitrate_kbps > 0 else self._audio_bitrate_kbps(
-            codec_key, 6 if downmix_51 else channels,
-        )
         cmd = [
             self._ffmpeg,
             "-hide_banner", "-y",
@@ -1144,11 +1153,13 @@ class SyncRewriteService:
                 *self._thread_args,
                 "-af", f"{SYNC_AUDIO_ORIGIN_FILTER},{audio_filter}",
             ])
-        cmd.extend([
-            "-c:a", codec_key,
-            "-b:a", f"{bitrate}k",
-            *(_DOWNMIX_51_ARGS if downmix_51 else ()),
-        ])
+        if codec_key == "flac":  # intermédiaire sans perte d'une piste encodée ensuite
+            cmd.extend(["-c:a", "flac", "-sample_fmt", "s32"])
+        else:
+            bitrate = bitrate_kbps if bitrate_kbps and bitrate_kbps > 0 else self._audio_bitrate_kbps(
+                codec_key, 6 if downmix_51 else channels,
+            )
+            cmd.extend(["-c:a", codec_key, "-b:a", f"{bitrate}k", *(_DOWNMIX_51_ARGS if downmix_51 else ())])
         # Le PCM est déjà recalé par asetpts ; préserver le pré-roll encodeur
         # pour que le CodecDelay Matroska ne crée pas un retard supplémentaire.
         cmd.extend([

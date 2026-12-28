@@ -4222,10 +4222,11 @@ class TestEncodeRuntimeMultiSourceSync:
     @pytest.mark.parametrize(("audio", "final"), [
         (AudioTrackSettings(stream_index=1, codec="aac", bitrate_kbps=384), True),
         (AudioTrackSettings(stream_index=1, codec="ac3", bitrate_kbps=640, input_channels=8), False),
+        (AudioTrackSettings(stream_index=1, codec="flac"), False),
     ])
     def test_runtime_single_pass_sync_rewrite_encodes_the_audio_once(self, tmp_path, monkeypatch, audio, final):
         """Piste réencodée et recalée : la réécriture produit le format de sortie, que l'assemblage copie (règle de
-        l'assemblage natif) ; downmix AC-3 : réécriture aux paramètres de la source, encodée une fois ensuite."""
+        l'assemblage natif) ; downmix AC-3, FLAC : intermédiaire sans perte, encodé une fois ensuite."""
         import dataclasses
 
         from core.workflows.sync_calibration import SyncCalibration, SyncSegment
@@ -4263,8 +4264,8 @@ class TestEncodeRuntimeMultiSourceSync:
             assert (captured["preserve_source_audio_params"], captured["audio_target_codec"]) == (False, "aac")
             assert captured["audio_target_bitrate_kbps"] == 384 and codec == "copy"
         else:
-            assert (captured["preserve_source_audio_params"], captured["audio_target_codec"]) == (True, "")
-            assert codec == "ac3" and cmd[cmd.index("-ac:a:0") + 1] == "6"
+            assert captured["lossless_intermediate"] is True and "audio_target_codec" not in captured
+            assert codec == audio.codec and ("-ac:a:0" in cmd) == (audio.codec == "ac3")
 
     def test_runtime_single_pass_sync_rewrite_respects_forced_standard_offset(self, tmp_path, monkeypatch):
         src = tmp_path / "main.mkv"

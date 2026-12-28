@@ -1,0 +1,168 @@
+"""Axe de la piste mesurée d'un TS (``SyncCalibration.axis_lead_ms``) : consigné par les mesures, transposé pour les
+autres pistes de la source, sans effet ailleurs."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
+from core.workflows.audio_sync_scan import AudioSyncScanner
+from core.workflows.cadence import CadenceMismatch, CadenceType
+from core.workflows.common.audio_timestamps import measured_axis_lead_ms, stream_axis_lead_ms
+from core.workflows.remux_mapping import track_sync_payload
+from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
+from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment, compose_calibrations
+from core.workflows.sync_links import SyncLink, same_applied_sync
+from core.workflows.sync_panel_state import SyncPanelState, SyncView, track_calibration
+from tests.test_subtitle_sync_callers import _film, _srt
+
+CUTS = SyncCalibration((SyncSegment(0, 400), SyncSegment(60_000, -1_600), SyncSegment(90_000, 300)), axis_lead_ms=120.0)
+_PAL = CadenceMismatch(CadenceType.PAL_TO_FILM_23976, 25.0, 23.976, 24000.0 / 25025.0, speed_ratio="24000/25025")
+TS = {"format": {"format_name": "mpegts", "start_time": "1.400000"},
+      "streams": [{"index": 0, "start_time": "1.400000"}, {"index": 1, "start_time": "2.394000"}]}
+
+
+@pytest.mark.parametrize("calibration", [CUTS, replace(CUTS, cadence_mismatch=_PAL)])
+@pytest.mark.parametrize("lead", [0.0, 994.0, 5_120.0])
+def test_a_transposed_calibration_places_the_same_file_instants(calibration, lead):
+    moved = calibration.on_axis(lead)
+    assert moved.axis_lead_ms == lead
+    for instant in (5_200, 59_000, 61_000, 70_000, 89_000, 95_500, 200_000):  # instants du fichier
+        assert moved.output_time_ms(instant - lead) == pytest.approx(calibration.output_time_ms(instant - 120))
+    back = moved.on_axis(120.0)
+    assert [segment.shift_ms for segment in back.segments] == pytest.approx([s.shift_ms for s in calibration.segments])
+    assert [segment.start_ms for segment in back.segments] == pytest.approx([s.start_ms for s in calibration.segments])
+
+
+def test_junctions_before_the_track_start_leave_the_segment_in_progress():
+    moved = CUTS.on_axis(75_120.0)  # la piste démarre à 75 s de l'axe mesuré, dans le deuxième segment
+    assert [(s.start_ms, s.shift_ms) for s in moved.segments] == [(0, 73_400), (15_000, 75_300)]
+
+
+def test_an_unknown_axis_changes_nothing_and_the_field_stays_optional():
+    plain = replace(CUTS, axis_lead_ms=None)
+    assert "axis_lead_ms" not in plain.to_dict()
+    assert SyncCalibration.from_dict(plain.to_dict()) == plain
+    assert SyncCalibration.from_dict(json.loads(json.dumps(CUTS.to_dict()))) == CUTS
+    assert CUTS.on_axis(None) is CUTS
+    assert plain.on_axis(994.0).segments == plain.segments
+    with pytest.raises(ValueError, match="Axe"):
+        replace(CUTS, axis_lead_ms=float("nan"))
+
+
+def test_the_axis_follows_the_composition_and_the_track_projection():
+    reference = SyncCalibration((SyncSegment(0, 0), SyncSegment(30_000, 500)))
+    assert compose_calibrations(CUTS, reference).axis_lead_ms == 120.0
+    assert CUTS.for_track("subtitle").axis_lead_ms == 120.0
+
+
+def test_a_constant_offset_starts_from_each_track_own_start():
+    """Contrat FFmpeg (une entrée par piste) : décalage constant jamais transposé d'une piste à l'autre."""
+    constant = replace(SyncCalibration.linear(500), axis_lead_ms=120.0)
+    assert constant.on_axis(994.0) is constant
+    assert SyncCalibration.linear(500).on_axis(994.0) == SyncCalibration.linear(500)
+
+
+def test_the_same_segments_on_two_axes_are_two_syncs():
+    assert same_applied_sync(CUTS, replace(CUTS))
+    assert same_applied_sync(CUTS, replace(CUTS, axis_lead_ms=None))
+    assert not same_applied_sync(CUTS, replace(CUTS, axis_lead_ms=994.0))
+
+
+def test_each_track_reads_the_source_sync_on_its_own_axis():
+    measured = TrackEntry(1, "audio", "AC3", "", "fra", "", axis_lead_ms=120.0)
+    late = TrackEntry(2, "audio", "AC3", "", "eng", "", axis_lead_ms=994.0)
+    matroska = TrackEntry(3, "audio", "AC3", "", "eng", "")
+    config = RemuxConfig([SourceInput(Path("m.mkv"), 0, []), SourceInput(Path("d.ts"), 1, [measured, late, matroska])],
+                         Path("o.mkv"), [], sync_calibrations={"1": CUTS.to_dict()})
+    assert track_sync_payload(config, measured, 1) == CUTS.to_dict()
+    assert track_sync_payload(config, late, 1) == CUTS.on_axis(994.0).to_dict()
+    assert track_sync_payload(config, matroska, 1) == CUTS.to_dict()
+    # Panneau : la piste héritière porte la copie de la calibration de sa source.
+    late.sync_calibration = CUTS.to_dict()
+    assert track_calibration(late) == CUTS.on_axis(994.0)
+    assert track_sync_payload(config, late, 1) == CUTS.on_axis(994.0).to_dict()
+
+
+def test_only_a_discontinuous_file_gives_its_tracks_their_own_axis():
+    assert stream_axis_lead_ms("d.ts", TS, 1) == 994.0
+    assert stream_axis_lead_ms("d.ts", TS, 0) == 0.0
+    matroska = {**TS, "format": {"format_name": "matroska,webm", "start_time": "1.400000"}}
+    assert stream_axis_lead_ms("d.mkv", matroska, 1) is None
+    assert stream_axis_lead_ms("d.ts", {**TS, "format": {"format_name": "mpegts"}}, 1) is None
+
+
+def test_the_measured_axis_is_probed_once_and_never_blocks_the_sync(tmp_path, monkeypatch):
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return SimpleNamespace(stdout=json.dumps({**TS, "streams": TS["streams"][1:]}))
+
+    monkeypatch.setattr("core.workflows.common.audio_timestamps.subprocess.run", run)
+    assert measured_axis_lead_ms(tmp_path / "d.mkv", 1, "ffprobe") is None and not commands
+    assert measured_axis_lead_ms(tmp_path / "d.ts", "0:a:0", "ffprobe") == 994.0
+    assert commands[0][commands[0].index("-select_streams") + 1] == "a:0"
+
+    def broken(*_args, **_kwargs):
+        raise FileNotFoundError("ffprobe")
+
+    monkeypatch.setattr("core.workflows.common.audio_timestamps.subprocess.run", broken)
+    assert measured_axis_lead_ms(tmp_path / "d.ts", 1, "ffprobe") is None
+
+
+def test_the_audio_scan_records_the_axis_even_on_a_sync_to_review(monkeypatch):
+    monkeypatch.setattr("core.workflows.audio_sync_scan.measured_axis_lead_ms", lambda *_args: 994.0)
+    reference, donor = AudioSyncTrack(Path("ref.mkv"), 1), AudioSyncTrack(Path("d.ts"), 2)
+    plain = replace(CUTS, axis_lead_ms=None)
+    scanner = AudioSyncScanner()
+    monkeypatch.setattr(scanner, "_scan", lambda *_args, **_kwargs: plain)
+    assert scanner.scan(reference, donor) == replace(plain, axis_lead_ms=994.0)
+    monkeypatch.setattr(scanner, "_scan", lambda *_args, **_kwargs: SyncCalibration.linear(40))
+    assert scanner.scan(reference, donor) == SyncCalibration.linear(40)  # décalage constant : rien à transposer
+
+    def review(*_args, **_kwargs):
+        raise AudioSyncReviewRequired("à relire", plain, [])
+
+    monkeypatch.setattr(scanner, "_scan", review)
+    with pytest.raises(AudioSyncReviewRequired) as caught:
+        scanner.scan(reference, donor)
+    assert caught.value.calibration == replace(plain, axis_lead_ms=994.0)
+
+
+def test_the_subtitle_measurement_records_the_axis_of_its_target(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.workflows.subtitle_sync_scan.measured_axis_lead_ms", lambda *_args: 994.0)
+    film = _film()
+    reference = _srt(tmp_path / "ref.srt", film)
+    cut = film[60][0]
+    shifted = [(a + (0 if a < cut else 2_000), b + (0 if a < cut else 2_000), text) for a, b, text in film]
+    scanner = SubtitleSyncScanner("ffmpeg", "ffprobe")
+    alone = scanner.measure(reference, 0, _srt(tmp_path / "tgt.srt", shifted), 0)
+    assert alone.calibration.cuts_count == 1 and alone.calibration.axis_lead_ms is None  # aucune autre piste
+    recorded = scanner._on_measured_axis(alone, tmp_path / "d.ts", 3)
+    assert recorded.calibration == replace(alone.calibration, axis_lead_ms=994.0)
+    assert scanner._on_measured_axis(recorded, tmp_path / "d.ts", None) is recorded
+    constant = scanner.measure(reference, 0, reference, 0)
+    assert scanner._on_measured_axis(constant, tmp_path / "d.ts", 3) is constant
+
+
+def test_the_studio_shows_a_sister_track_on_its_own_axis():
+    reference = TrackEntry(1, "audio", "AC3", "", "fra", "", file_id="a")
+    measured = TrackEntry(1, "audio", "AC3", "", "fra", "", file_id="b", axis_lead_ms=120.0)
+    late = TrackEntry(2, "audio", "AC3", "", "eng", "", file_id="b", axis_lead_ms=994.0)
+    for track in (measured, late):
+        track.sync_calibration = CUTS.to_dict()
+    view = SyncView(SyncPanelState(tracks=(reference, measured, late), sources=("a", "b"),
+                                   calibrations={"1": CUTS.to_dict()},
+                                   links={"b": SyncLink("a", reference.entry_id, CUTS)}))
+    assert view.relative_sync_calibration(measured, reference) == CUTS
+    assert view.relative_sync_calibration(late, reference) == CUTS.on_axis(994.0) == view.output_calibration(late)
+    # Face à la piste mesurée, dans son fichier : l'écart des deux départs, tel que la sortie le garde.
+    apart = view.relative_sync_calibration(late, measured)
+    assert apart.output_time_ms(5_000) == pytest.approx(5_874)

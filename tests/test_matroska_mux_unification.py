@@ -1733,7 +1733,7 @@ class TestNativeSyncRewrite:
         assert not any("native_audio_0.mkv" in str(cmd[-1]) for cmd in commands)
 
     def test_non_rewritable_target_is_encoded_after_rewrite(self, tmp_path: Path) -> None:
-        """Cible hors codecs réécrivables (FLAC) : réécriture au format source puis encodage habituel."""
+        """Cible hors codecs réécrivables (FLAC) : intermédiaire sans perte puis encodage habituel."""
         source, artifact = self._sources(tmp_path)
         config = _encode_config(
             tmp_path, source=source, audio_tracks=[AudioTrackSettings(stream_index=0, codec="flac")],
@@ -1752,7 +1752,7 @@ class TestNativeSyncRewrite:
             config, video_artifacts=[NativeVideoArtifactRef(artifact)], work_dir=tmp_path,
             signals=None, run_cmd=_run, log=lambda *_args: None, sync_rewrite=self._service(calls),
         )
-        assert calls[0]["preserve_source_audio_params"] is True
+        assert calls[0]["lossless_intermediate"] is True and "audio_target_codec" not in calls[0]
         encode = next(cmd for cmd in commands if "native_audio_0.mkv" in str(cmd[-1]))
         assert "sync_rewrite_" in encode[encode.index("-i") + 1]
         assert "flac" in encode

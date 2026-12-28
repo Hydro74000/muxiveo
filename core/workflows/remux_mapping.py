@@ -18,7 +18,7 @@ from core.workflows.common.audio_timestamps import track_offset_input_args
 from core.workflows.common.sync_rewrite import REWRITE_SUBTITLE_CODECS, normalized_rewrite_codec
 from core.workflows.common.timeline_sync import needs_strict_interleave as common_needs_strict_interleave
 from core.workflows.remux_models import RemuxConfig, RemuxError, TrackEntry
-from core.workflows.sync_calibration import resolve_track_sync
+from core.workflows.sync_calibration import SyncCalibration, resolve_track_sync
 
 
 @dataclass(frozen=True)
@@ -76,14 +76,18 @@ def track_order_parts(
 
 def track_sync_payload(config: RemuxConfig, track: TrackEntry, source_index: int) -> dict | None:
     """La calibration propre à la piste prime ; les sous-titres n'héritent de la source qu'en miroir.
-    Synchro propre marquée (``sync_own``) : jamais celle de la source (décalage seul sans calibration)."""
+    Synchro propre marquée (``sync_own``) : jamais celle de la source (décalage seul sans calibration).
+    Mesure faite sur une autre piste d'un TS : transposée sur l'axe de celle-ci."""
     if track.track_type not in {"audio", "subtitle"}:
         return None
+    payload = None
     if track.sync_calibration is not None or track.sync_own:
-        return track.sync_calibration
-    if track.is_audio or config.sync_subtitles == "mirror":
-        return config.sync_calibrations.get(str(source_index))
-    return None
+        payload = track.sync_calibration
+    elif track.is_audio or config.sync_subtitles == "mirror":
+        payload = config.sync_calibrations.get(str(source_index))
+    if payload is None or track.axis_lead_ms is None or payload.get("axis_lead_ms") in (None, track.axis_lead_ms):
+        return payload
+    return SyncCalibration.from_dict(payload).on_axis(track.axis_lead_ms).to_dict()
 
 
 def resolve_mapped_tracks(config: RemuxConfig) -> list[MappedTrack]:

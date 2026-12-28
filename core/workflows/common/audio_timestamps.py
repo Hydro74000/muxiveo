@@ -420,6 +420,31 @@ def audio_source_origin(path: Path | str, payload: Mapping[str, object], stream:
     return common_timestamp_origin(payload)
 
 
+def stream_axis_lead_ms(path: Path | str, payload: Mapping[str, object], stream: int) -> float | None:
+    """Avance (ms) du départ d'une piste sur celui de son fichier quand son axe source en dépend : format à
+    discontinuités (:func:`ffmpeg_input_origin`), hors playlist Blu-ray ; ``None`` : axe commun du fichier."""
+    fmt = payload.get("format")
+    if (not is_discontinuous_format(payload) or is_bluray_playlist(path)
+            or not isinstance(fmt, dict) or fmt.get("start_time") in (None, "", "N/A")):
+        return None
+    return round((ffmpeg_input_origin(payload, [int(stream)]) - timestamp_seconds(fmt.get("start_time"))) * 1000, 3)
+
+
+def measured_axis_lead_ms(path: Path | str, stream: int | str, ffprobe: str) -> float | None:
+    """:func:`stream_axis_lead_ms` de la piste mesurée (index ou spécificateur FFmpeg) ; sonde en échec : ``None``."""
+    source = Path(path)
+    if source.suffix.lower() in _MATROSKA_SUFFIXES or is_bluray_playlist(source):
+        return None
+    command = [ffprobe, "-v", "error", "-select_streams", str(stream).removeprefix("0:"), "-show_entries",
+               "format=start_time,format_name:stream=index,start_time", "-of", "json", *ffprobe_input_args(source)]
+    try:
+        payload = json.loads(subprocess.run(command, check=True, capture_output=True, timeout=20,
+                                            **subprocess_text_kwargs()).stdout)
+        return stream_axis_lead_ms(source, payload, int(payload["streams"][0]["index"]))
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError):
+        return None
+
+
 def offset_seek_corrections(
     entries: Iterable[tuple[Path | str, int, int]], *, ffmpeg: str, ffprobe: str,
     cancel_cb: Callable[[], bool] | None = None,
