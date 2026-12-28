@@ -831,6 +831,28 @@ def test_a_slow_drift_seen_by_the_cue_centers_falls_back() -> None:
     assert measurement.method == "correlation"
 
 
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_a_cut_after_changed_durations_keeps_its_sign(seed) -> None:
+    # (début, fin) : 30 couples à (1 000, 1 000), 100 à (1 250, 750), 70 à (1 125, 625), σ 8 ms. La durée change sans
+    # déplacer les répliques (débuts et fins en sens contraires), puis débuts et fins reculent ensemble de 125 ms :
+    # la coupure est mesurée depuis le repère établi, 1 000 − 125, jamais dans le sens inverse.
+    offsets = [(1_000, 1_000)] * 30 + [(1_250, 750)] * 100 + [(1_125, 625)] * 70
+    reference, target = _noisy(200, seed, lambda i, rng: tuple(value + rng.gauss(0, 8) for value in offsets[i]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=6), pytest.approx(875, abs=6)]
+
+
+def test_five_shifted_starts_do_not_move_prolonged_cues() -> None:
+    # 115 couples à (1 000, 700) : fins prolongées de 300 ms, débuts en place ; cinq débuts de plus à +125 ms en bout de
+    # piste, fins inchangées. Le niveau du segment joint reste celui des débuts confirmé par les fins stables.
+    offsets = [(1_000, 700)] * 115 + [(1_125, 700)] * 5
+    reference, target = _noisy(120, 1, lambda i, rng: tuple(value + rng.gauss(0, 8) for value in offsets[i]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts[0] == pytest.approx(1_000, abs=6)
+
+
 def test_a_final_run_confirmed_by_noisier_ends_falls_back() -> None:
     # Suite terminale de 24 répliques à +450 ms, débuts σ 180 ms, fins σ 300 ms : décelée aux débuts, confirmée par les
     # fins sans qu'elles la prouvent seules ; le décalage unique n'est pas accepté.
@@ -863,7 +885,8 @@ def test_a_chance_slope_on_a_five_pair_segment_is_not_a_drift() -> None:
 
 def test_a_cut_after_a_refuted_junction_is_kept() -> None:
     # (début, fin) : 60 couples à (1 000, 1 000), 12 à (1 084, 1 000), 28 à (930, 846). La première jonction est
-    # démentie par les fins, la seconde (−154 ms sur les débuts et les fins) reste malgré la fusion des deux premiers.
+    # démentie par les fins, la seconde (−154 ms sur les débuts et les fins) reste malgré la fusion des deux premiers,
+    # mesurée sur le repère resté en place avant elle (les fins) : 1 000 − 154.
     reference = _track(100)
 
     def place(cue):
@@ -873,7 +896,7 @@ def test_a_cut_after_a_refuted_junction_is_kept() -> None:
 
     shifts = [segment.shift_ms for segment in measure_subtitle_sync(
         reference, _target(reference, place), reference_language="eng", target_language="eng").calibration.segments]
-    assert shifts == [pytest.approx(1_000, abs=1), pytest.approx(930, abs=1)]
+    assert shifts == [pytest.approx(1_000, abs=1), pytest.approx(846, abs=1)]
 
 
 def test_quantized_small_side_ends_do_not_refute_a_cut() -> None:

@@ -1246,9 +1246,38 @@ def _side_median(reference: list[_Item], target: list[_Item], blocks: Sequence[l
     return float(np.median([side(reference, target, edge) for block in blocks for edge in block]))
 
 
-def _steady_offset(reference: list[_Item], target: list[_Item], blocks: Sequence[list[_Edge]]) -> float:
-    """Décalage d'un segment : médiane de son repère resté en place (:func:`_steady_side`), débuts d'un bloc seul."""
-    return _side_median(reference, target, blocks, _steady_side(reference, target, blocks))
+def _segment_level(reference: list[_Item], target: list[_Item], blocks: Sequence[list[_Edge]]) -> float:
+    """Décalage propre d'un segment : médiane des débuts ; segment joint par des démentis, niveau des débuts du bloc que
+    confirme son repère resté en place (:func:`_steady_side`, à une demi-image, le plus proche) — débuts qui hésitent
+    sur la plupart des blocs, fins en place partout : le décalage des blocs où débuts et fins concordent ; aucun bloc
+    confirmé (fins prolongées d'une valeur constante, toutes les répliques raccourcies) : médiane des débuts."""
+    starts = _side_median(reference, target, blocks, _pair_offset)
+    if len(blocks) < 2:
+        return starts
+    steady = _side_median(reference, target, blocks, _steady_side(reference, target, blocks))
+    levels = [level for level in _block_medians(reference, target, blocks, _pair_offset)
+              if abs(level - steady) <= _JUMP_FLOOR_MS / 2]
+    return min(levels, key=lambda level: abs(level - steady)) if levels else starts
+
+
+def _segment_offsets(reference: list[_Item], target: list[_Item], parts: Sequence[Sequence[list[_Edge]]]) -> list[float]:
+    """Décalage de chaque segment (``parts`` : blocs de chacun). Jonction dont débuts et fins des deux blocs qui la
+    bordent sautent ensemble (trois écarts types, au moins une demi-image) : coupure sans changement du repérage,
+    décalage précédent plus le saut mesuré sur le repère resté en place du segment précédent (des répliques raccourcies
+    de part et d'autre gardent leur écart, la coupure garde son sens) ; sinon, décalage propre (:func:`_segment_level`)."""
+    offsets: list[float] = []
+    for index, blocks in enumerate(parts):
+        if offsets:
+            left, right = parts[index - 1][-1], blocks[0]
+            start_step, start_error = _side_jump(reference, target, left, right, _JUMP_FLOOR_MS, _pair_offset)
+            end_step, end_error = _side_jump(reference, target, left, right, _JUMP_FLOOR_MS)
+            if abs(start_step - end_step) <= max(_JUMP_FLOOR_MS / 2, 3 * math.hypot(start_error, end_error)):
+                side = _steady_side(reference, target, parts[index - 1])
+                offsets.append(offsets[-1] + _side_median(reference, target, [right], side)
+                               - _side_median(reference, target, [left], side))
+                continue
+        offsets.append(_segment_level(reference, target, blocks))
+    return offsets
 
 
 def _covering(blocks: Sequence[list[_Edge]], edges: Sequence[_Edge]) -> list[int]:
@@ -1389,7 +1418,7 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
               ) -> tuple[list[list[_Edge]], list[_Edge], list[list[list[_Edge]]]]:
     """Segments d'écart constant (≥ 5 couples ou 30 s), couples écartés par la bande glissante (à réintégrer par
     :func:`_readmit`, les autres écartés restent perdus) et blocs de chaque segment (plusieurs : joints par des démentis,
-    décalage :func:`_steady_offset`). Bande d'un segment
+    décalages :func:`_segment_offsets`). Bande d'un segment
     min(800 ms, max(80 ms, 4 × MAD des 15 derniers couples)) ; saut = min(800 ms, max(``min_jump``, 4 × bruit))
     (bruit : :func:`_spotting_noise`, couples prouvés : au moins :func:`_chain_noise`) : ruptures absorbées par la
     bande retrouvées (:func:`_split_steps`), deux segments
@@ -2260,7 +2289,7 @@ def measure_subtitle_sync(
         groups, dropped, parts = new_groups, new_dropped, new_parts
 
     # 4. Segments, calibration et jonctions (d'après les segments d'origine).
-    shifts = [round(_steady_offset(ref_items, tgt_items, blocks), 1) for blocks in parts]
+    shifts = [round(offset, 1) for offset in _segment_offsets(ref_items, tgt_items, parts)]
     kept = [edge for group in groups for edge in group]
     matched_ref = {position for edge in kept for position in range(edge.i0, edge.i1 + 1)}
     matched_tgt = {position for edge in kept for position in range(edge.j0, edge.j1 + 1)}
