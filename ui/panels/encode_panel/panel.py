@@ -46,6 +46,7 @@ from core.workflows.encode import (
     FrameInterpolationSettings, ProfileManager, QualityMode, RestoreSettings, SharpnessSettings, VideoCropSettings, VideoEncodeSettings, with_enhancement,
     VideoFilterSettings, VideoResizeSettings, VideoTrackEncodePlan, presets_for_codec,
 )
+from core.workflows.encode.engine_memory import TRT_SHORTAGE_TEXT
 from core.workflows.encode.progress_tracking import progress_target
 from core.workflows.encode.interpolation import (
     INTERPOLATION_DEFAULT_QUALITY,
@@ -296,7 +297,7 @@ class EncodePanel(QWidget):
     _hw_detected             = Signal(object, object, object, object, object, object, object, object)
     _hdr_meta_frame_probe_ready = Signal(int, str, str)
     _track_hdr_ready = Signal(str, object, object, str, str)
-    _command_preview_ready = Signal(int, str)
+    _command_preview_ready = Signal(int, str, str)
     _vulkan_probed = Signal()
     _VIDEO_ENCODER_BADGES = VIDEO_ENCODER_BADGES
     _VIDEO_HDR_BADGE_ORDER = VIDEO_HDR_BADGE_ORDER
@@ -2021,6 +2022,9 @@ class EncodePanel(QWidget):
         self._film_summary = QLabel()
         self._film_summary.setStyleSheet(f"color:{_C.TEXT_SEC};font-size:{_font_px(11)}px;background:transparent;")
         fl.addWidget(self._build_filter_row(self._film_cb, self._film_button, self._film_summary))
+        # TensorRT écartée faute de mémoire : dit ici et dans la fenêtre « Améliorations MVO-Film ».
+        self._trt_memory_notices = [self._warning_notice()]
+        fl.addWidget(self._trt_memory_notices[0])
 
         self._yadif_cb = QCheckBox("Désentrelacement")
         self._yadif_cb.setStyleSheet(_checkbox_style())
@@ -2207,6 +2211,7 @@ class EncodePanel(QWidget):
             lambda link: self._show_extensions_page() if link == "manage" else self.trt_install_requested.emit()
         )
         self._trt_hint.hide()
+        self._trt_memory_notices.append(self._warning_notice())
         # Moteur absent : installation directe de l'extension, ou page Extensions.
         self._rife_hint = QLabel()
         self._rife_hint.setTextFormat(Qt.TextFormat.RichText)
@@ -2245,9 +2250,33 @@ class EncodePanel(QWidget):
         self._film_dialog = FilmEnhancementsDialog(
             self, notice=self._rife_hint, automatic=(self._enhance_rb, self._faces_cb),
             manual=(self._film_manual_rb, self._denoise_row, self._sharpness_row), untouched=self._film_none_rb,
-            motion=(interpolation, self._trt_hint))
+            motion=(interpolation, self._trt_hint, self._trt_memory_notices[1]))
         self._film_dialog.finished.connect(self._on_film_dialog_finished)
         self._sync_interpolation_availability()
+
+    @staticmethod
+    def _warning_notice() -> QLabel:
+        """Avertissement encadré, sur plusieurs lignes, masqué tant qu'il est vide."""
+        notice = QLabel()
+        notice.setWordWrap(True)
+        notice.setTextFormat(Qt.TextFormat.PlainText)
+        notice.setStyleSheet(f"color:{_C.WARN};background:{_C.BG_DEEP};border:1px solid {_C.WARN};"
+                             f"border-radius:{_scale(6)}px;padding:{_scale(8)}px;")
+        notice.hide()
+        return notice
+
+    def _show_trt_shortage(self, text: str) -> None:
+        shown = self._trt_memory_notices[0].text()
+        for notice in self._trt_memory_notices:
+            notice.setText(f"⚠ {text}" if text else "")
+            notice.setVisible(bool(text))
+        if bool(shown) != bool(text):
+            self._refresh_video_source_rows()      # badge « TRT »
+
+    def _uses_trt(self) -> bool:
+        """Accélération TensorRT utilisable et gardée : badge « TRT » des pistes."""
+        return (bool(self._trt_plugin_dir) and bool(getattr(self._trt_state, "ready", False))
+                and not self._trt_memory_notices[0].text())
 
     def _film_combo(self, items: Iterable[tuple[str, str]], changed: Callable[[], None]) -> QComboBox:
         combo = QComboBox()
@@ -4261,11 +4290,25 @@ class EncodePanel(QWidget):
         except Exception:
             text = translate_text("(erreur de construction de la commande)")
         if not self._closing:
-            self._command_preview_ready.emit(generation, text)
+            self._command_preview_ready.emit(generation, text, self._trt_shortage_text(config))
 
-    def _apply_command_preview(self, generation: int, text: str) -> None:
+    def _trt_shortage_text(self, config: EncodeConfig) -> str:
+        """Accélération TensorRT écartée pour une piste au moins, faute de mémoire (« » : aucune)."""
+        try:
+            found = self._workflow.trt_shortages(config)
+        except Exception:
+            return ""      # source illisible : la commande affichée le dit déjà
+        if not found:
+            return ""
+        rank, shortage = found[0]
+        text = translate_text(TRT_SHORTAGE_TEXT, **shortage.fields())
+        several = len(config.video_tracks or []) > 1
+        return translate_text("Piste vidéo #{index}", index=rank) + " — " + text if several else text
+
+    def _apply_command_preview(self, generation: int, text: str, trt_shortage: str = "") -> None:
         if self._closing or generation != self._command_generation:
             return
+        self._show_trt_shortage(trt_shortage)
         self._command_dirty = False
         self._cmd_preview.setPlainText(text)
         if self._command_copy_pending:
@@ -5907,7 +5950,7 @@ class EncodePanel(QWidget):
                 "MVO-R2 " + translate_text(_RESTORE_LEVEL_BADGES.get(restoration.level, "Auto")))
             if restoration.mode == "fast":
                 badge += " " + translate_text("Rapide")
-            if self._trt_plugin_dir and getattr(self._trt_state, "ready", False):
+            if self._uses_trt():
                 badge += " TRT"
             badges.append(badge)
         interpolation = FrameInterpolationSettings.from_value(state.get("interpolation"))
@@ -5929,7 +5972,7 @@ class EncodePanel(QWidget):
                 badge += " Fast"
             if interpolation.tta_passes() > 1:
                 badge += f" TTA ×{interpolation.tta_passes()}"
-            if self._trt_plugin_dir and getattr(self._trt_state, "ready", False):
+            if self._uses_trt():
                 badge += " TRT"
             badges.append(badge)
         sharpness = self._usable_sharpness(state.get("sharpness")).resolved(

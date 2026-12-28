@@ -508,16 +508,21 @@ def restore_engine_args(
 RESTORE_FAST_AUTO_WIDTH = 2560  # mode Auto : rapide au-delà de cette largeur (images transmises au moteur)
 
 
-def restore_engine_width(video: VideoEncodeSettings, source: InterpolationSource) -> int:
-    """Largeur des images transmises au moteur (recadrage puis redimensionnement du décodage) ; 0 si inconnue."""
+def engine_frame_size(video: VideoEncodeSettings, source: InterpolationSource) -> tuple[int, int]:
+    """Taille des images transmises au moteur (recadrage puis redimensionnement du décodage) ; (0, 0) si inconnue."""
     if source.width <= 0 or source.height <= 0:
-        return 0
+        return 0, 0
     from core.workflows.encode.domain.codecs import resolve_resize_dimensions
     from core.workflows.encode.runtime.dovi_geometry import absolute_dovi_crop
     crop = absolute_dovi_crop(video, (source.width, source.height))
     width = source.width - crop.left - crop.right
     height = source.height - crop.top - crop.bottom
-    return resolve_resize_dimensions(width, height, video.resize)[0] if width > 0 and height > 0 else 0
+    return resolve_resize_dimensions(width, height, video.resize) if width > 0 and height > 0 else (0, 0)
+
+
+def restore_engine_width(video: VideoEncodeSettings, source: InterpolationSource) -> int:
+    """Largeur des images transmises au moteur ; 0 si inconnue."""
+    return engine_frame_size(video, source)[0]
 
 
 def restore_fast(video: VideoEncodeSettings, source: InterpolationSource, capabilities: RifeCapabilities | None = None) -> bool:
@@ -981,6 +986,7 @@ def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
 
 _RIFE_VERSIONS = _EngineProbeCache()
 _RIFE_CAPABILITIES = _EngineProbeCache()
+_ENGINE_GPUS = _EngineProbeCache()
 
 
 def _file_identity(path: str) -> tuple[int, int, int]:
@@ -1112,6 +1118,7 @@ def clear_rife_version_cache() -> None:
     """Vide les caches ``muxiveo-rife`` : versions, capacités, préréglages (tests)."""
     _RIFE_VERSIONS.clear()
     _RIFE_CAPABILITIES.clear()
+    _ENGINE_GPUS.clear()
     _rife_presets_cached.cache_clear()
 
 
@@ -1139,6 +1146,7 @@ class TrtCapability:
     ready: bool = False
     device: str = ""
     reason: str = ""
+    memory_mb: int = 0  # mémoire propre à la carte ; 0 : inconnue (moteur antérieur à 1.17.0) ou partagée avec la RAM
 
 
 @dataclass(frozen=True)
@@ -1223,8 +1231,30 @@ def _probe_acceleration(rife_bin: str | None, trt_plugin: str, gpu: int, timeout
             ready=compatible and chosen.get("trt") is True,
             device=device,
             reason=str(chosen.get("trt_status") or ""),
+            memory_mb=_positive_int(chosen.get("memory_mb")),
         )
     return GpuAcceleration(nvof, trt)
+
+
+def _positive_int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def engine_gpu_memory(rife_bin: str, gpu: int = -1, cancel_event: threading.Event | None = None) -> tuple[str, int]:
+    """(nom, mémoire en Mio) de la carte utilisée par le moteur, ("", 0) si inconnue ; cache de session, sauf d'une sonde en
+    échec (relancée à l'appel suivant)."""
+    resolved = str(shutil.which(str(rife_bin)) or rife_bin)
+
+    def probe() -> tuple[str, int]:
+        found = detect_gpu_acceleration(resolved, gpu=gpu, cancel_event=cancel_event).trt
+        if not found.device:
+            raise LookupError(found.reason)
+        return found.device, found.memory_mb
+
+    try:
+        return _ENGINE_GPUS.get((resolved, _file_identity(resolved), int(gpu)), probe, cancel_event)
+    except LookupError:
+        return "", 0
 
 
 def detect_nvof(rife_bin: str | None, *, gpu: int = -1, timeout: float = 60.0) -> NvofCapability:

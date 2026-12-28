@@ -57,7 +57,7 @@ class VideoOnlyCommandBuilderCallbacks:
     rife_bin: str | None = None
     interpolation_source: Callable[[VideoEncodeSettings, Path], InterpolationSource] | None = None
     # Accélération NVIDIA (TensorRT) : dossier de l'extension et cache des moteurs ("" = Vulkan seul).
-    rife_trt_args: Callable[[], tuple[str, str]] | None = None
+    rife_trt_args: Callable[[VideoEncodeSettings, InterpolationSource], tuple[str, str]] | None = None
     # Jeton des sondes d'une opération headless (capacités du moteur, cache froid) ; None : interface.
     probe_cancel_event: Callable[[], threading.Event | None] | None = None
 
@@ -173,7 +173,7 @@ class VideoOnlyCommandBuilder:
             vf=decode_vf,
             pre_input_args=decode_pre,
         )
-        trt_plugin, trt_cache = cb.rife_trt_args() if cb.rife_trt_args else ("", "")
+        trt_plugin, trt_cache = cb.rife_trt_args(video, info) if cb.rife_trt_args else ("", "")
         probe_cancel = cb.probe_cancel_event() if cb.probe_cancel_event else None
         rife = build_rife_stage(
             cb.rife_bin,

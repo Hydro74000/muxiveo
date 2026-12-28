@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 from typing import Any
@@ -24,6 +25,21 @@ class EventStreamSink:
             print(line, file=self.stream, flush=True)
 
 
+_COLORS = {"warning": "\033[1;33m", "error": "\033[1;31m"}
+
+
+def _colored(stream: Any) -> bool:
+    """Terminal qui affiche les couleurs ; jamais une sortie redirigée, ni avec ``NO_COLOR``."""
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return False
+    if sys.platform == "win32" and not (os.environ.get("WT_SESSION") or os.environ.get("ANSICON")):
+        return False
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
 class Logger:
     def __init__(self, *, fmt: str = "text", stream=None) -> None:
         self.fmt = fmt
@@ -43,6 +59,9 @@ class Logger:
             line = json.dumps(payload, ensure_ascii=False, default=json_default)
         else:
             line = f"[{level.upper()}] {message}"
+            color = _COLORS.get({"warn": "warning"}.get(level.lower(), level.lower()))
+            if color and _colored(self.stream):
+                line = f"{color}{line}\033[0m"
         with self._lock:
             print(line, file=self.stream)
 

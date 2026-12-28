@@ -9735,6 +9735,10 @@
     "fra": "Activée par défaut avec l'interpolation, peut être décochée",
     "eng": "On by default with interpolation, can be unticked"
   },
+  "Accélération TensorRT désactivée pour cet encodage : il faudrait environ {need} Go de mémoire sur la carte graphique avec ces réglages, {device} en a {have}. Le calcul normal (Vulkan) prend le relais, avec la même qualité d'image.": {
+    "fra": "Accélération TensorRT désactivée pour cet encodage : il faudrait environ {need} Go de mémoire sur la carte graphique avec ces réglages, {device} en a {have}. Le calcul normal (Vulkan) prend le relais, avec la même qualité d'image.",
+    "eng": "TensorRT acceleration disabled for this encode: these settings would need about {need} GB of memory on the graphics card, {device} has {have}. Normal processing (Vulkan) takes over, with the same picture quality."
+  },
   "Force : Légère": {
     "fra": "Force : Légère",
     "eng": "Strength: Light"

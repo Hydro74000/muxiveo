@@ -79,8 +79,8 @@ Graphics card sizes refer to the card's own memory, including encoding on the sa
 
 * **Which cards?** NVIDIA GeForce, AMD Radeon or Intel Arc from roughly the last ten years, with an up-to-date driver. For example: GeForce GTX 1660 or RTX 2060 (6 GB), GeForce RTX 3070 or RTX 4060, Radeon RX 7600 (8 GB), GeForce RTX 4070 (12 GB), GeForce RTX 4070 Ti SUPER, Radeon RX 7800 XT (16 GB).
 * **Finding your card's memory**: on Windows, Task Manager → Performance → GPU, "Dedicated GPU memory" line.
-* **4K film, everything enabled, with 8 GB**: close games, the browser and other software using the card, turn off TensorRT acceleration (Extensions page) and keep ordinary encoding settings. With the most demanding NVEncC settings, the memory is not sufficient.
-* **NVIDIA acceleration (TensorRT, optional)**: GeForce RTX, or GTX 16, with driver 575 or later. Card memory: 6 GB in 1080p, 8 GB in 4K for one treatment, 12 GB in 4K with everything enabled (16 GB recommended).
+* **4K film, everything enabled, with 8 GB**: close games, the browser and other software using the card, and keep ordinary encoding settings. With the most demanding NVEncC settings, the memory is not sufficient.
+* **NVIDIA acceleration (TensorRT, optional)**: GeForce RTX, or GTX 16, with driver 575 or later. Card memory: 6 GB in 1080p, 8 GB in 4K for one treatment, 12 GB in 4K with everything enabled (16 GB recommended). If the card is too small, Muxiveo switches back to normal processing by itself and tells you.
 * **No separate graphics card**: the graphics chip built into the processor works for MVO-Film Enhancements, but much more slowly.
 * **Systems**: 64-bit Linux and Windows 10 or 11, macOS. On a Mac, extensions require an Apple chip (M1 or later) and macOS 12 (macOS 14 for Merge FEL).
 * **Disk space**: allow for the size of the output file, plus that of the encoded video during processing; Muxiveo checks available space before starting.

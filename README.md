@@ -79,8 +79,8 @@ Les tailles indiquées pour la carte graphique sont celles de sa propre mémoire
 
 * **Quelles cartes ?** NVIDIA GeForce, AMD Radeon ou Intel Arc des dix dernières années environ, avec un pilote à jour. Par exemple : GeForce GTX 1660 ou RTX 2060 (6 Go), GeForce RTX 3070 ou RTX 4060, Radeon RX 7600 (8 Go), GeForce RTX 4070 (12 Go), GeForce RTX 4070 Ti SUPER, Radeon RX 7800 XT (16 Go).
 * **Connaître la mémoire de sa carte** : sous Windows, Gestionnaire des tâches → Performance → GPU, ligne « Mémoire GPU dédiée ».
-* **Film en 4K, tout activé, avec 8 Go** : fermez les jeux, le navigateur et les autres logiciels qui utilisent la carte, désactivez l'accélération TensorRT (page Extensions) et gardez les réglages d'encodage courants. Avec les réglages NVEncC les plus poussés, la mémoire ne suffit pas.
-* **Accélération NVIDIA (TensorRT, facultative)** : GeForce RTX, ou GTX 16, avec le pilote 575 ou plus récent. Mémoire de la carte : 6 Go en 1080p, 8 Go en 4K pour un seul traitement, 12 Go en 4K tout activé (16 Go recommandés).
+* **Film en 4K, tout activé, avec 8 Go** : fermez les jeux, le navigateur et les autres logiciels qui utilisent la carte, et gardez les réglages d'encodage courants. Avec les réglages NVEncC les plus poussés, la mémoire ne suffit pas.
+* **Accélération NVIDIA (TensorRT, facultative)** : GeForce RTX, ou GTX 16, avec le pilote 575 ou plus récent. Mémoire de la carte : 6 Go en 1080p, 8 Go en 4K pour un seul traitement, 12 Go en 4K tout activé (16 Go recommandés). Si la carte est trop petite, Muxiveo revient de lui-même au calcul normal et vous prévient.
 * **Sans carte graphique séparée** : la puce graphique intégrée au processeur convient aux améliorations MVO-Film, en beaucoup plus lent.
 * **Systèmes** : Linux et Windows 10 ou 11 en 64 bits, macOS. Sur Mac, les extensions demandent une puce Apple (M1 ou plus récente) et macOS 12 (macOS 14 pour Merge FEL).
 * **Espace disque** : prévoyez la taille du fichier de sortie, plus celle de la vidéo encodée pendant le traitement ; Muxiveo vérifie la place avant de commencer.

@@ -121,12 +121,14 @@ from core.workflows.encode.runtime.dynamic_hdr import (
 from core.workflows.encode.runtime.hdr_metadata import HdrMetadataProbeService
 from core.pipeline_command import PipelineCommand as _PipelineCommand
 from core.pipeline_command import command_preview_tokens as _command_preview_tokens
+from core.workflows.encode.engine_memory import TrtShortage, trt_shortage as _trt_memory_shortage
 from core.workflows.encode.interpolation import (
     INTERPOLATION_FACTORS as _INTERPOLATION_FACTORS,
     INTERPOLATION_MODELS as _INTERPOLATION_MODELS,
     INTERPOLATION_MODES as _INTERPOLATION_MODES,
     INTERPOLATION_TTA_LEVELS as _INTERPOLATION_TTA_LEVELS,
     compatible_preset as _compatible_preset,
+    engine_gpu_memory as _engine_gpu_memory,
     model_fallback_warning as _model_fallback_warning,
     rife_capabilities as _rife_capabilities,
     rife_support_errors as _rife_support_errors,
@@ -681,15 +683,36 @@ class EncodeWorkflow(QObject):
         self._rife_trt_plugin = str(plugin_dir) if plugin_dir else ""
         self._rife_trt_cache = str(cache_dir) if plugin_dir and cache_dir else ""
 
-    def _rife_trt_args(self) -> tuple[str, str]:
-        """(dossier de l'extension, cache) à passer à muxiveo-rife, ("", "") si non applicable."""
+    def _rife_trt_args(self, video: VideoEncodeSettings | None = None,
+                       source: _InterpolationSource | None = None) -> tuple[str, str]:
+        """(dossier de l'extension, cache) à passer à muxiveo-rife, ("", "") si non applicable ou si la carte n'a pas assez
+        de mémoire pour cette piste."""
         plugin = self._rife_trt_plugin
         if not plugin or not self._rife_bin:
             return "", ""
         capabilities = _rife_capabilities(str(shutil.which(self._rife_bin) or self._rife_bin), self._probe_cancel_event)
         if capabilities is None or not capabilities.supports("trt-plugin"):
             return "", ""
+        if video is not None and source is not None and self._trt_shortage(video, source) is not None:
+            return "", ""
         return plugin, self._rife_trt_cache
+
+    def _trt_shortage(self, video: VideoEncodeSettings, source: _InterpolationSource) -> TrtShortage | None:
+        """Carte trop petite pour TensorRT avec les réglages de la piste."""
+        device, memory_mb = _engine_gpu_memory(str(self._rife_bin or ""), video.interpolation.gpu, self._probe_cancel_event)
+        return _trt_memory_shortage(video, source, device, memory_mb)
+
+    def trt_shortages(self, config: EncodeConfig) -> list[tuple[int, TrtShortage]]:
+        """Pistes vidéo (rang) dont l'accélération TensorRT, installée et activée, est écartée faute de mémoire."""
+        found: list[tuple[int, TrtShortage]] = []
+        for index, video in enumerate(self._video_tracks(config), start=1):
+            if video.codec == "copy" or not video.uses_engine() or not self._rife_trt_args()[0]:
+                continue
+            shortage = self._trt_shortage(
+                video, self._interpolation_source(video, self._video_source_from_settings(config, video)))
+            if shortage is not None:
+                found.append((index, shortage))
+        return found
 
     def set_generate_nfo(self, generate_nfo: bool) -> None:
         self._generate_nfo = generate_nfo
@@ -1191,7 +1214,7 @@ class EncodeWorkflow(QObject):
             raise EncodeError("Moteur muxiveo-rife introuvable (interpolation d'images, débruitage MVO-R2, Netteté).")
         settings = video.interpolation
         info = self._interpolation_source(video, source)
-        trt_plugin, trt_cache = self._rife_trt_args()
+        trt_plugin, trt_cache = self._rife_trt_args(video, info)
         rife = _build_rife_stage(
             self._rife_bin,
             factor=settings.factor,
@@ -4505,6 +4528,7 @@ class EncodeWorkflow(QObject):
                     f"Piste vidéo #{index} — {name} avec une sortie 8 bits : tramage à la précision "
                     "8 bits appliqué par le moteur ; une sortie 10 bits limite le banding des dégradés."
                 )
+        messages.extend(f"Piste vidéo #{index} — {shortage.message}" for index, shortage in self.trt_shortages(config))
         messages.extend(self.size_target_warnings(config))
         return messages
 
