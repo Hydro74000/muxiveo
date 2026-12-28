@@ -719,13 +719,46 @@ def test_a_two_frame_cut_measured_under_the_floor_is_kept() -> None:
 
 
 def test_a_refuted_junction_leaves_no_residual_junction() -> None:
-    # Fins à 1 000 ms (σ 90 ms) ; débuts précis (σ 8 ms) avancés de 125 ms sur 12 répliques : après le démenti, les
-    # deux blocs restants ne diffèrent que par le bruit (quelques ms), un seul segment.
-    reference, target = _noisy(100, 5, lambda i, rng: (1_000 + (125 if 60 <= i < 72 else 0) + rng.gauss(0, 8),
-                                                       1_000 + rng.gauss(0, 90)))
+    # (début, fin) : 60 couples à (1 000, 1 000), 12 à (1 125, 1 000) (débuts qui hésitent), 28 à (1 003, 1 090) : les
+    # fins du dernier bloc empêchent de le joindre aux deux premiers, mais ses débuts ne diffèrent que de 3 ms ; aucune
+    # jonction pour ce reste.
+    reference = _track(100)
+    offsets = [(1_000.0, 1_000.0)] * 60 + [(1_125.0, 1_000.0)] * 12 + [(1_003.0, 1_090.0)] * 28
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]][0], c.end_ms - offsets[c.cue_id[1]][1]))
     shifts = [segment.shift_ms for segment in measure_subtitle_sync(
         reference, target, reference_language="eng", target_language="eng").calibration.segments]
-    assert shifts == [pytest.approx(1_000, abs=10)]
+    assert shifts == [pytest.approx(1_000, abs=5)]
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_a_two_frame_cut_with_noisy_ends_is_kept(seed) -> None:
+    # Débuts précis (σ 8 ms) déplacés de quatre images, fins bruitées (σ 90 ms) de deux : des fins qui ne prouvent pas
+    # être restées en place ne démentent pas la coupure.
+    reference, target = _noisy(100, seed, lambda i, rng: (1_000 + (167 if i >= 68 else 0) + rng.gauss(0, 8),
+                                                          1_000 + (84 if i >= 68 else 0) + rng.gauss(0, 90)))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert len(shifts) == 2 and shifts[1] - shifts[0] > 120
+
+
+def test_lengthened_cues_are_not_a_cut() -> None:
+    # 20 répliques avancées de 125 ms aux débuts et retardées de 60 ms aux fins (durée allongée) : les fins s'éloignent
+    # de la coupure au lieu de la suivre, un seul segment.
+    reference, target = _noisy(200, 1, lambda i, rng: (1_000 + (125 if 60 <= i < 80 else 0) + rng.gauss(0, 8),
+                                                       1_000 - (60 if 60 <= i < 80 else 0) + rng.gauss(0, 12)))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=5)]
+
+
+def test_a_final_run_confirmed_by_noisier_ends_falls_back() -> None:
+    # Suite terminale de 24 répliques à +450 ms, débuts σ 180 ms, fins σ 300 ms : décelée aux débuts, confirmée par les
+    # fins sans qu'elles la prouvent seules ; le décalage unique n'est pas accepté.
+    reference, target = _noisy(200, 6, lambda i, rng: tuple(
+        1_000 + (450 if i >= 176 else 0) + rng.gauss(0, sigma) for sigma in (180, 300)))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
+                                        fallback=lambda ratio: (SyncCalibration.linear(0), 0.9))
+    assert measurement.method == "correlation" or len(measurement.calibration.segments) >= 2
 
 
 @pytest.mark.parametrize("seed", range(4))

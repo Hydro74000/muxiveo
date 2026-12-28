@@ -1206,24 +1206,19 @@ def _end_jump(reference: list[_Item], target: list[_Item], left: list[_Edge], ri
     return float(np.median(ends[1]) - np.median(ends[0])), error
 
 
-def _ends_moved(end_step: float, error: float) -> bool:
-    """Fins déplacées : saut significatif (3 écarts types) d'au moins une image (moitié de :data:`_JUMP_FLOOR_MS`)."""
-    return abs(end_step) > max(3 * error, _JUMP_FLOOR_MS / 2)
-
-
 def _ends_refute(reference: list[_Item], target: list[_Item], left: list[_Edge], right: list[_Edge],
                  floor: float) -> bool:
-    """Saut des débuts entre deux segments voisins démenti par les fins : une coupure déplace débuts et fins, un
-    repérage des débuts qui hésite (deux images d'écart sur une partie des répliques, fins stables) ne déplace que
-    les débuts. Démenti si les fins sautent de moins de la moitié des débuts et du saut minimal fixe
-    (:data:`_JUMP_FLOOR_MS`, jamais le seuil élargi par le bruit des débuts), écart significatif avec les débuts, et
-    si elles ne sont pas déplacées (:func:`_ends_moved` : une coupure de deux images aux fins précises, mesurée un peu
-    sous le saut minimal, reste une coupure)."""
+    """Saut des débuts entre deux segments voisins démenti par les fins : une coupure déplace débuts et fins dans le
+    même sens, un repérage des débuts qui hésite (deux images d'écart sur une partie des répliques, fins stables) ne
+    déplace que les débuts. Démenti seulement si les fins sont **prouvées** restées en deçà de la moitié du saut des
+    débuts et du saut minimal fixe (:data:`_JUMP_FLOOR_MS`) : leur mouvement vers la coupure, augmenté de trois écarts
+    types, y reste (des fins bruitées gardent la jonction, une durée allongée ne les rapproche pas d'une coupure), et
+    il s'écarte significativement de celui des débuts."""
     starts = [np.array([_pair_offset(reference, target, edge) for edge in side]) for side in (left, right)]
     step = float(np.median(starts[1]) - np.median(starts[0]))
     end_step, error = _end_jump(reference, target, left, right, floor)
-    return (abs(end_step) <= min(abs(step) / 2, _JUMP_FLOOR_MS) and abs(step - end_step) > 3 * error
-            and not _ends_moved(end_step, error))
+    toward = math.copysign(end_step, end_step * step)  # mouvement des fins dans le sens du saut des débuts
+    return toward + 3 * error <= min(abs(step) / 2, _JUMP_FLOOR_MS) and abs(step - end_step) > 3 * error
 
 
 #: Bruit gaussien indépendant d'écart type σ : 1,4826 × médiane |écart − médiane de 5 voisins| ≈ 0,733 σ et 90ᵉ centile
@@ -1280,9 +1275,10 @@ def _structured_spread(reference: list[_Item], target: list[_Item], groups: list
 def _shifted_runs(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]], shifts: Sequence[float],
                   outside: Sequence[_Edge]) -> float:
     """Suite de couples consécutifs, écartés par la bande compris (une coupure absorbée par un fort bruit y laisse une
-    partie de ses couples), dont débuts **et** fins s'écartent dans le même sens du segment qui les couvre, au-delà du
-    saut minimal et de ce que le bruit laisserait dans leur médiane (un repérage des débuts qui hésite ne déplace pas
-    les fins) : plus petite des deux médianes, retenue entière ; 0 sans telle suite."""
+    partie de ses couples), décalée du segment qui la couvre : médiane d'un côté (débuts ou fins) au-delà du saut
+    minimal et de ce que le bruit y laisserait (:data:`_RUN_SIGNIFICANCE`), confirmée par l'autre côté dans le même
+    sens au-delà d'une image et de deux écarts types (un repérage des débuts qui hésite ne déplace pas les fins ; des
+    fins plus bruitées confirment sans prouver seules) : plus petite des deux médianes, retenue entière ; 0 sinon."""
     def key(edge: _Edge) -> tuple[int, int]:
         return edge.i0, edge.j0
 
@@ -1301,12 +1297,14 @@ def _shifted_runs(reference: list[_Item], target: list[_Item], groups: list[list
     for length in (length for length in _RUN_LENGTHS if length <= len(edges)):
         medians = []
         for values, sigma in sides:
+            error = 1.2533 * sigma / math.sqrt(length)  # écart type d'une médiane de bruit
             run = np.median(np.lib.stride_tricks.sliding_window_view(values, length), axis=1)
-            limit = max(_JUMP_FLOOR_MS, _RUN_SIGNIFICANCE * 1.2533 * sigma / math.sqrt(length))
-            medians.append(np.where(np.abs(run) > limit, run, 0.0))
-        start_runs, end_runs = medians
-        shifted = np.where(start_runs * end_runs > 0, np.minimum(np.abs(start_runs), np.abs(end_runs)), 0.0)
-        best = max(best, float(shifted.max()))
+            medians.append((run, np.abs(run) > max(_JUMP_FLOOR_MS, _RUN_SIGNIFICANCE * error),
+                            np.abs(run) > max(_JUMP_FLOOR_MS / 2, 2 * error)))
+        (start_runs, start_shown, start_seen), (end_runs, end_shown, end_seen) = medians
+        shifted = (start_runs * end_runs > 0) & ((start_shown & end_seen) | (end_shown & start_seen))
+        if shifted.any():
+            best = max(best, float(np.minimum(np.abs(start_runs), np.abs(end_runs))[shifted].max()))
     return best
 
 
@@ -1444,12 +1442,12 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
         else:
             joined.append(right)
             run_ends = [end]
-    # Segments voisins de même décalage après un démenti (débuts à moins d'une image, fins non déplacées) : aucune
-    # jonction ; une petite coupure que les fins confirment reste.
+    # Segments voisins de même décalage après un démenti (débuts à moins d'une image ; la segmentation ne sépare que
+    # des sauts d'au moins :data:`_JUMP_FLOOR_MS`) : aucune jonction, elle ne déplacerait les répliques que de ce
+    # reste.
     result = joined[:1]
     for group in joined[1:]:
-        if (abs(group_median(result[-1]) - group_median(group)) <= _JUMP_FLOOR_MS / 2
-                and not _ends_moved(*_end_jump(reference, target, result[-1], group, floor))):
+        if abs(group_median(result[-1]) - group_median(group)) <= _JUMP_FLOOR_MS / 2:
             result[-1] = result[-1] + group
         else:
             result.append(group)
