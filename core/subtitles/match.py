@@ -1227,6 +1227,36 @@ def _ends_refute(reference: list[_Item], target: list[_Item], left: list[_Edge],
     return end_step * step < 0 and abs(end_step) > 3 * error and abs(center_step) <= _JUMP_FLOOR_MS / 2
 
 
+def _block_medians(reference: list[_Item], target: list[_Item], blocks: Sequence[list[_Edge]],
+                   offset: Callable[[list[_Item], list[_Item], _Edge], float]) -> list[float]:
+    return [float(np.median([offset(reference, target, edge) for edge in block])) for block in blocks]
+
+
+def _steady_side(reference: list[_Item], target: list[_Item],
+                 blocks: Sequence[list[_Edge]]) -> Callable[[list[_Item], list[_Item], _Edge], float]:
+    """Repère des couples resté en place d'un bloc à l'autre d'un segment joint par des démentis (:func:`_ends_refute`) :
+    fins (débuts qui hésitent) ou centres (durée changée), celui dont les médianes des blocs s'écartent le moins ;
+    débuts à égalité, donc pour un bloc seul."""
+    sides = (_pair_offset, _pair_end_offset, _pair_center_offset)
+    return min(sides, key=lambda side: float(np.ptp(_block_medians(reference, target, blocks, side))))
+
+
+def _side_median(reference: list[_Item], target: list[_Item], blocks: Sequence[list[_Edge]],
+                 side: Callable[[list[_Item], list[_Item], _Edge], float]) -> float:
+    return float(np.median([side(reference, target, edge) for block in blocks for edge in block]))
+
+
+def _steady_offset(reference: list[_Item], target: list[_Item], blocks: Sequence[list[_Edge]]) -> float:
+    """Décalage d'un segment : médiane de son repère resté en place (:func:`_steady_side`), débuts d'un bloc seul."""
+    return _side_median(reference, target, blocks, _steady_side(reference, target, blocks))
+
+
+def _covering(blocks: Sequence[list[_Edge]], edges: Sequence[_Edge]) -> list[int]:
+    """Bloc qui couvre chaque couple (le précédent entre deux blocs, le premier avant eux)."""
+    starts = [(block[0].i0, block[0].j0) for block in blocks]
+    return [max(0, bisect.bisect_right(starts, (edge.i0, edge.j0)) - 1) for edge in edges]
+
+
 #: Bruit gaussien indépendant d'écart type σ : 1,4826 × médiane |écart − médiane de 5 voisins| ≈ 0,733 σ et 90ᵉ centile
 #: |médiane de 5| ≈ 0,876 σ (simulation, 400 × 400 tirages).
 _MEDIAN5_RESIDUAL = 0.733
@@ -1235,6 +1265,9 @@ _MEDIAN5_P90 = 0.876
 #: types d'une médiane de bruit (essais multiples : quelques centaines de fenêtres par segment).
 _RUN_LENGTHS = (8, 16, 32, 64)
 _RUN_SIGNIFICANCE = 4.5
+#: Suites plus courtes examinées en bout de piste seulement (au milieu, une fenêtre de 8 couples les contient) :
+#: de la plus petite suite d'un segment à la plus petite fenêtre glissante.
+_EDGE_RUN_LENGTHS = tuple(range(SEGMENT_MIN_PAIRS, _RUN_LENGTHS[0]))
 
 
 def _median5(values: np.ndarray) -> np.ndarray:
@@ -1246,67 +1279,77 @@ def _median5(values: np.ndarray) -> np.ndarray:
 
 
 def _structured_spread(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]],
-                       shifts: Sequence[float], outside: Sequence[_Edge] = ()) -> float:
-    """Écart résiduel structuré autour des décalages retenus. Le bruit propre à chaque réplique (deux sous-titrages
-    repérés séparément) s'efface dans la médiane de 5 couples consécutifs (:func:`_median5`) ; une suite de couples décalés, une coupure absorbée, une dérive ou une ondulation y restent. Bruit estimé par l'écart
-    de chaque couple à cette médiane (une suite décalée n'y compte pas) ; retenu : 90ᵉ centile des médianes, diminué
-    de ce qu'y laisserait ce bruit, dérive de chaque segment (pente de Theil-Sen) au-delà de son incertitude, et suite
-    de couples décalée (:func:`_shifted_runs`, ``outside`` : couples écartés non réintégrés)."""
+                       blocks: Sequence[list[_Edge]], outside: Sequence[_Edge] = ()) -> float:
+    """Écart résiduel structuré autour des décalages retenus, chaque couple jugé face au bloc qui le couvre (``blocks`` :
+    blocs des segments, ceux d'un segment joint par des démentis gardant leurs débuts propres). Le bruit propre à chaque
+    réplique (deux sous-titrages repérés séparément) s'efface dans la médiane de 5 couples consécutifs
+    (:func:`_median5`) ; une suite de couples décalés, une coupure absorbée, une dérive ou une ondulation y restent.
+    Bruit estimé par l'écart de chaque couple à cette médiane (une suite décalée n'y compte pas) ; retenu : 90ᵉ centile
+    des médianes, diminué de ce qu'y laisserait ce bruit, dérive de chaque segment (pente de Theil-Sen des débuts ou
+    des centres des répliques, moins bruités quand débuts et fins le sont séparément) au-delà de son incertitude, et
+    suite de couples décalée (:func:`_shifted_runs`, ``outside`` : couples écartés non réintégrés)."""
     local: list[np.ndarray] = []
     residual: list[np.ndarray] = []
     drift = 0.0
-    for group, shift in zip(groups, shifts):
-        values = np.array([_pair_offset(reference, target, edge) for edge in group])
-        size = len(values)
-        if not size:
+    references = {side: _block_medians(reference, target, blocks, side)
+                  for side in (_pair_offset, _pair_center_offset)}
+    for group in groups:
+        if not group:
             continue
-        smoothed = _median5(values - shift)
-        deviations = np.abs(values - shift - smoothed)
-        local.append(np.abs(smoothed))
-        residual.append(deviations)
-        sample = values[np.linspace(0, size - 1, min(size, 400)).round().astype(int)] if size > 400 else values
-        count = len(sample)
-        sigma = 1.4826 * float(np.median(deviations)) / _MEDIAN5_RESIDUAL
-        # Écart type de la dérive (pente × demi-longueur) d'un bruit σ, moindres carrés ; Theil-Sen ≈ 10 % de plus.
-        error = sigma * math.sqrt(3 * (count - 1) / (count * (count + 1))) if count > 1 else 0.0
-        amplitude = abs(_trend(sample)) * (count - 1) / 2
-        if amplitude > 3.3 * error:  # dérive significative : comptée entière, comme une suite décalée
-            drift = max(drift, amplitude)
+        numbers = _covering(blocks, group)
+        for side, medians in references.items():
+            values = np.array([side(reference, target, edge) - medians[number] for edge, number in zip(group, numbers)])
+            size = len(values)
+            smoothed = _median5(values)
+            deviations = np.abs(values - smoothed)
+            if side is _pair_offset:
+                local.append(np.abs(smoothed))
+                residual.append(deviations)
+            sample = values[np.linspace(0, size - 1, min(size, 400)).round().astype(int)] if size > 400 else values
+            count = len(sample)
+            sigma = 1.4826 * float(np.median(deviations)) / _MEDIAN5_RESIDUAL
+            # Écart type de la dérive (pente × demi-longueur) d'un bruit σ, moindres carrés ; Theil-Sen ≈ 10 % de plus.
+            error = sigma * math.sqrt(3 * (count - 1) / (count * (count + 1))) if count > 1 else 0.0
+            amplitude = abs(_trend(sample)) * (count - 1) / 2
+            if amplitude > 3.3 * error:  # dérive significative : comptée entière, comme une suite décalée
+                drift = max(drift, amplitude)
     if not local:
         return math.inf
     noise = _MEDIAN5_P90 * 1.4826 * float(np.median(np.concatenate(residual))) / _MEDIAN5_RESIDUAL
     smoothed_p90 = float(np.percentile(np.concatenate(local), 90))
     return max(math.sqrt(max(0.0, smoothed_p90 ** 2 - noise ** 2)), drift,
-               _shifted_runs(reference, target, groups, shifts, outside))
+               _shifted_runs(reference, target, groups, blocks, outside))
 
 
-def _shifted_runs(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]], shifts: Sequence[float],
-                  outside: Sequence[_Edge]) -> float:
+def _shifted_runs(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]],
+                  blocks: Sequence[list[_Edge]], outside: Sequence[_Edge]) -> float:
     """Suite de couples consécutifs, écartés par la bande compris (une coupure absorbée par un fort bruit y laisse une
-    partie de ses couples), décalée du segment qui la couvre : médiane d'un côté (débuts ou fins) au-delà du saut
-    minimal et de ce que le bruit y laisserait (:data:`_RUN_SIGNIFICANCE`), confirmée par l'autre côté dans le même
-    sens au-delà d'une image et de deux écarts types (un repérage des débuts qui hésite ne déplace pas les fins ; des
-    fins plus bruitées confirment sans prouver seules) : plus petite des deux médianes, retenue entière ; 0 sinon."""
-    def key(edge: _Edge) -> tuple[int, int]:
-        return edge.i0, edge.j0
-
-    edges = sorted([*(edge for group in groups for edge in group), *outside], key=key)
+    partie de ses couples), décalée du bloc qui la couvre : médiane d'un côté (débuts ou fins) au-delà du saut minimal
+    et de ce que le bruit y laisserait (:data:`_RUN_SIGNIFICANCE`), confirmée par l'autre côté dans le même sens au-delà
+    d'une image et de deux écarts types (un repérage des débuts qui hésite ne déplace pas les fins ; des fins plus
+    bruitées confirment sans prouver seules) : plus petite des deux médianes, retenue entière ; 0 sinon. Fenêtres
+    glissantes de :data:`_RUN_LENGTHS` couples, et plus courtes (:data:`_EDGE_RUN_LENGTHS`) en bout de piste."""
+    edges = sorted([*(edge for group in groups for edge in group), *outside], key=lambda edge: (edge.i0, edge.j0))
     if len(edges) < _RUN_LENGTHS[0]:
         return 0.0
-    starts = [key(group[0]) for group in groups]
-    numbers = [max(0, bisect.bisect_right(starts, key(edge)) - 1) for edge in edges]
-    end_shifts = [float(np.median([_pair_end_offset(reference, target, edge) for edge in group])) for group in groups]
+    numbers = _covering(blocks, edges)
     sides = []
-    for offset, references in ((_pair_offset, shifts), (_pair_end_offset, end_shifts)):
-        values = np.array([offset(reference, target, edge) - references[number] for edge, number in zip(edges, numbers)])
+    for side in (_pair_offset, _pair_end_offset):
+        levels = _block_medians(reference, target, blocks, side)
+        values = np.array([side(reference, target, edge) - levels[number] for edge, number in zip(edges, numbers)])
         sigma = 1.4826 * float(np.median(np.abs(values - _median5(values)))) / _MEDIAN5_RESIDUAL
         sides.append((values, sigma))
+
+    def windows(length: int, edge_only: bool) -> np.ndarray:
+        return np.array([0, len(edges) - length]) if edge_only else np.arange(len(edges) - length + 1)
+
     best = 0.0
-    for length in (length for length in _RUN_LENGTHS if length <= len(edges)):
+    lengths = [(length, False) for length in _RUN_LENGTHS if length <= len(edges)]
+    for length, edge_only in [*lengths, *((length, True) for length in _EDGE_RUN_LENGTHS)]:
         medians = []
         for values, sigma in sides:
             error = 1.2533 * sigma / math.sqrt(length)  # écart type d'une médiane de bruit
-            run = np.median(np.lib.stride_tricks.sliding_window_view(values, length), axis=1)
+            run = np.median(np.lib.stride_tricks.sliding_window_view(values, length), axis=1)[windows(length, edge_only)]
             medians.append((run, np.abs(run) > max(_JUMP_FLOOR_MS, _RUN_SIGNIFICANCE * error),
                             np.abs(run) > max(_JUMP_FLOOR_MS / 2, 2 * error)))
         (start_runs, start_shown, start_seen), (end_runs, end_shown, end_seen) = medians
@@ -1342,23 +1385,25 @@ def _split_steps(values: np.ndarray, floor: float) -> list[int]:
 
 
 def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], detect_cuts: bool,
-              min_jump: float = _JUMP_FLOOR_MS, verified: bool = True) -> tuple[list[list[_Edge]], list[_Edge]]:
-    """Segments d'écart constant (≥ 5 couples ou 30 s) et couples écartés par la bande glissante (à réintégrer par
-    :func:`_readmit`, les autres écartés restent perdus). Bande d'un segment
+              min_jump: float = _JUMP_FLOOR_MS, verified: bool = True,
+              ) -> tuple[list[list[_Edge]], list[_Edge], list[list[list[_Edge]]]]:
+    """Segments d'écart constant (≥ 5 couples ou 30 s), couples écartés par la bande glissante (à réintégrer par
+    :func:`_readmit`, les autres écartés restent perdus) et blocs de chaque segment (plusieurs : joints par des démentis,
+    décalage :func:`_steady_offset`). Bande d'un segment
     min(800 ms, max(80 ms, 4 × MAD des 15 derniers couples)) ; saut = min(800 ms, max(``min_jump``, 4 × bruit))
     (bruit : :func:`_spotting_noise`, couples prouvés : au moins :func:`_chain_noise`) : ruptures absorbées par la
     bande retrouvées (:func:`_split_steps`), deux segments
     voisins plus proches fusionnés ; contenu non comparé
     (``verified`` faux) et saut > 80 ms : aller-retour de moins de 5 couples écarté."""
     if not chain:
-        return [], []
+        return [], [], []
     if not detect_cuts:
         offsets = np.array([_pair_offset(reference, target, edge) for edge in chain])
         median = float(np.median(offsets))
         mad = float(np.median(np.abs(offsets - median)))
         limit = max(250.0, 6 * mad)
-        kept = [edge for edge, value in zip(chain, offsets) if abs(value - median) <= limit]
-        return [kept or chain], []
+        kept = [edge for edge, value in zip(chain, offsets) if abs(value - median) <= limit] or chain
+        return [kept], [], [[kept]]
     segments: list[list[_Edge]] = [[]]
     pending: list[_Edge] = []
     dropped: list[_Edge] = []
@@ -1444,25 +1489,30 @@ def _segments(reference: list[_Item], target: list[_Item], chain: list[_Edge], d
         return (abs(group_median(last) - group_median(first)) <= _JUMP_FLOOR_MS / 2
                 or _ends_refute(reference, target, first, last, floor))
 
-    joined = merged[:1]
-    run = merged[:1]
+    joined = [[block] for block in merged[:1]]
     for left, right in zip(merged, merged[1:]):
-        if _ends_refute(reference, target, left, right, floor) and all(no_cut(block, right) for block in run[:-1]):
-            joined[-1] = joined[-1] + right
-            run.append(right)
+        if _ends_refute(reference, target, left, right, floor) and all(no_cut(block, right)
+                                                                       for block in joined[-1][:-1]):
+            joined[-1].append(right)
         else:
-            joined.append(right)
-            run = [right]
-    # Segments voisins de même décalage après un démenti (débuts à moins d'une image ; la segmentation ne sépare que
-    # des sauts d'au moins :data:`_JUMP_FLOOR_MS`) : aucune jonction, elle ne déplacerait les répliques que de ce
-    # reste.
+            joined.append([right])
+    # Segments voisins de même décalage après un démenti (à moins d'une image ; la segmentation ne sépare que des sauts
+    # d'au moins :data:`_JUMP_FLOOR_MS`) : aucune jonction, elle ne déplacerait les répliques que de ce reste. Comparés
+    # sur le repère resté en place de chacun (:func:`_steady_side`) : des répliques raccourcies majoritaires n'imposent
+    # pas leurs débuts, la coupure qui suit reste ; des débuts qui hésitent encore après le dernier démenti, fins en
+    # place, ne font pas de jonction.
+    def same_offset(first: list[list[_Edge]], second: list[list[_Edge]]) -> bool:
+        return all(abs(_side_median(reference, target, first, side) - _side_median(reference, target, second, side))
+                   <= _JUMP_FLOOR_MS / 2
+                   for side in (_steady_side(reference, target, first), _steady_side(reference, target, second)))
+
     result = joined[:1]
-    for group in joined[1:]:
-        if abs(group_median(result[-1]) - group_median(group)) <= _JUMP_FLOOR_MS / 2:
-            result[-1] = result[-1] + group
+    for blocks in joined[1:]:
+        if same_offset(result[-1], blocks):
+            result[-1] = result[-1] + blocks
         else:
-            result.append(group)
-    return result, dropped
+            result.append(blocks)
+    return [[edge for block in blocks for edge in block] for blocks in result], dropped, result
 
 
 def _readmit(reference: list[_Item], target: list[_Item], groups: list[list[_Edge]],
@@ -2186,7 +2236,7 @@ def measure_subtitle_sync(
     near = [anchor for anchor in chosen.anchors if abs(anchor.offset - global_offset) <= REANCHOR_BAND_MS]
     min_jump = _INDEPENDENT_JUMP_MS if _other_languages(reference_language, target_language) else _JUMP_FLOOR_MS
     verified = same or mode == "image"  # contenu comparé (texte, OCR, empreintes) : chaque couple est prouvé
-    groups, dropped = _segments(ref_items, tgt_items, chain, detect_cuts, min_jump, verified)
+    groups, dropped, parts = _segments(ref_items, tgt_items, chain, detect_cuts, min_jump, verified)
     zones: dict[int, float] = {}
     # Chaque passe gagne au moins une réplique de référence : nombre de passes borné par la piste.
     for _pass in range(len(ref_items)):
@@ -2199,7 +2249,7 @@ def measure_subtitle_sync(
         zones.update(_zone_offsets(ref_items, tgt_items, runs, kept, global_offset))
         retry = _best_chain(aligner.edges(_local_offsets(ref_items, near, global_offset, zones)), len(tgt_items),
                             guard)
-        new_groups, new_dropped = _segments(ref_items, tgt_items, retry, detect_cuts, min_jump, verified)
+        new_groups, new_dropped, new_parts = _segments(ref_items, tgt_items, retry, detect_cuts, min_jump, verified)
         before = {(edge.i0, edge.j0) for edge in kept}
         gained = [edge for group in new_groups for edge in group if (edge.i0, edge.j0) not in before]
         gained_span = (max(ref_items[edge.i1].end for edge in gained) - min(ref_items[edge.i0].start for edge in gained)
@@ -2207,11 +2257,10 @@ def measure_subtitle_sync(
         if sum(len(group) for group in new_groups) <= len(kept) or (
                 len(gained) < SEGMENT_MIN_PAIRS and gained_span < SEGMENT_MIN_MS):
             break  # passe sans gain réel (ni un segment de couples, ni 30 s de couples nouveaux)
-        groups, dropped = new_groups, new_dropped
+        groups, dropped, parts = new_groups, new_dropped, new_parts
 
     # 4. Segments, calibration et jonctions (d'après les segments d'origine).
-    shifts = [round(float(np.median([_pair_offset(ref_items, tgt_items, edge) for edge in group])), 1)
-              for group in groups]
+    shifts = [round(_steady_offset(ref_items, tgt_items, blocks), 1) for blocks in parts]
     kept = [edge for group in groups for edge in group]
     matched_ref = {position for edge in kept for position in range(edge.i0, edge.i1 + 1)}
     matched_tgt = {position for edge in kept for position in range(edge.j0, edge.j1 + 1)}
@@ -2256,7 +2305,7 @@ def measure_subtitle_sync(
     retained = {id(edge) for edge in kept}
     outside = [edge for edge in dropped
                if id(edge) not in retained and _cue_pair(ref_items, tgt_items, edge, placed) is not None]
-    spread = _structured_spread(ref_items, tgt_items, groups, shifts, outside)
+    spread = _structured_spread(ref_items, tgt_items, groups, [block for blocks in parts for block in blocks], outside)
     # Part appariée de la piste la plus courte (ses propres répliques : un groupe 2↔1 n'en apparie qu'une) ;
     # longueurs égales : la plus faible des deux parts.
     shares = [len(matched) / len(cues) for matched, cues in ((matched_ref, reference), (matched_tgt, target))

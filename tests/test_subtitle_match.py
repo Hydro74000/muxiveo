@@ -306,7 +306,7 @@ def _direct_segments(offsets: list[float], verified: bool, *, spacing_ms: float 
         reference.append(SimpleNamespace(start=start, end=start + 1_500.0))
         target.append(SimpleNamespace(start=start - offset, end=start - offset + 1_500.0))
         chain.append(match_mod._Edge(k, k, k, k, 0.8, "layout"))
-    groups, _dropped = match_mod._segments(reference, target, chain, True, min_jump, verified)  # type: ignore[arg-type]
+    groups, _dropped, _parts = match_mod._segments(reference, target, chain, True, min_jump, verified)  # type: ignore[arg-type]
     return [[reference[edge.i0].start - target[edge.j0].start for edge in group] for group in groups]
 
 
@@ -770,6 +770,62 @@ def test_a_slow_drift_hidden_by_spotting_noise_falls_back() -> None:
     reference = _track(110)
     reference, target = _noisy(110, 7, lambda i, rng: tuple(
         1_000 + 0.001 * (reference[i].start_ms - 5_000) + rng.gauss(0, 110) for _side in range(2)))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
+                                        fallback=lambda ratio: (SyncCalibration.linear(0), 0.9))
+    assert measurement.method == "correlation"
+
+
+def test_majority_shortened_cues_keep_the_following_cut() -> None:
+    # 100 répliques raccourcies (débuts +160, fins −160 ms, centres en place) entre 30 et 20 répliques exactes, puis une
+    # vraie coupure de 160 ms : le segment joint se mesure par ses centres, ses débuts majoritaires ne l'absorbent pas.
+    offsets = [(1_000, 1_000)] * 30 + [(1_160, 840)] * 100 + [(1_000, 1_000)] * 20 + [(1_160, 1_160)] * 50
+    reference, target = _noisy(200, 1, lambda i, rng: tuple(value + rng.gauss(0, 8) for value in offsets[i]))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng")
+    assert [segment.shift_ms for segment in measurement.calibration.segments] == [
+        pytest.approx(1_000, abs=5), pytest.approx(1_160, abs=5)]
+
+
+def test_hesitating_starts_take_the_offset_of_the_ends() -> None:
+    # Blocs de 20 répliques dont deux sur trois ont des débuts deux images plus tôt, fins toujours en place (repérage
+    # propre à une édition), puis cinq répliques du même motif aux fins bruitées : le décalage est celui des fins, sans
+    # jonction pour la dernière suite.
+    jitter = (-30.0, 25.0, 0.0, -20.0, 30.0)
+    offsets = [(1_083.0 if (i // 20) % 3 else 1_000.0, 1_000.0) for i in range(180)] + [
+        (1_083.0, 1_000.0 + value) for value in jitter]
+    reference = _track(len(offsets))
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]][0], c.end_ms - offsets[c.cue_id[1]][1]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=5)]
+
+
+def test_two_proven_refutations_do_not_absorb_an_outer_cut() -> None:
+    # (début, fin) : (1 000, 1 000), (1 250, 1 030), (1 060, 1 060) : chaque jonction est démentie (fins à moins d'une
+    # image, loin des débuts), les blocs extérieurs diffèrent pourtant de 60 ms aux débuts comme aux fins.
+    offsets = [(1_000.0, 1_000.0)] * 40 + [(1_250.0, 1_030.0)] * 20 + [(1_060.0, 1_060.0)] * 40
+    reference = _track(100)
+    target = _target(reference, lambda c: (c.start_ms - offsets[c.cue_id[1]][0], c.end_ms - offsets[c.cue_id[1]][1]))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=1), pytest.approx(1_060, abs=1)]
+
+
+def test_a_five_pair_terminal_run_hidden_by_noise_falls_back() -> None:
+    # Cinq dernières répliques à +400 ms sous σ 120 ms (débuts et fins) : une fenêtre de huit couples la dilue, la suite
+    # terminale de la taille d'un segment n'est pas acceptée.
+    reference, target = _noisy(45, 5, lambda i, rng: tuple(
+        1_000 + (400 if i >= 40 else 0) + rng.gauss(0, 120) for _side in range(2)))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
+                                        fallback=lambda ratio: (SyncCalibration.linear(0), 0.9))
+    assert measurement.method == "correlation" or len(measurement.calibration.segments) >= 2
+
+
+def test_a_slow_drift_seen_by_the_cue_centers_falls_back() -> None:
+    # Dérive de 0,1 % sous σ 120 ms indépendants aux débuts et aux fins : à peine visible aux débuts, significative sur
+    # les centres des répliques, moins bruités.
+    reference = _track(120)
+    reference, target = _noisy(120, 5, lambda i, rng: tuple(
+        1_000 + 0.001 * (reference[i].start_ms - 5_000) + rng.gauss(0, 120) for _side in range(2)))
     measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
                                         fallback=lambda ratio: (SyncCalibration.linear(0), 0.9))
     assert measurement.method == "correlation"
