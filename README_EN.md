@@ -63,6 +63,23 @@ Standalone packages bundling all required external tools (`ffmpeg`, `mediainfo`,
 >
 > 📖 For setup troubleshooting or Windows Controlled Folder Access resolution, see the [Installation Guide](https://github.com/Hydro74000/Muxiveo/wiki/Installation) and [Windows Troubleshooting](https://github.com/Hydro74000/Muxiveo/wiki/Troubleshooting-windows).
 
+### 🖥️ System Requirements
+
+| Use | Minimum | Recommended |
+|---|---|---|
+| Container (remux), sync, metadata, subtitles | 64-bit processor, 8 GB of RAM | 16 GB of RAM |
+| 1080p encoding | 8 GB of RAM | 16 GB of RAM, GPU with an HEVC or AV1 encoder |
+| 4K, HDR, Dolby Vision encoding | 16 GB of RAM | 32 GB of RAM, GPU with a 10-bit HEVC encoder |
+| MVO-Film Enhancements, 1080p film | Vulkan GPU with 4 GB of video memory, 16 GB of RAM | 6 GB of video memory or more |
+| MVO-Film Enhancements, 4K film, one treatment | Vulkan GPU with 6 GB of video memory, 16 GB of RAM | 8 GB of video memory, 32 GB of RAM |
+| MVO-Film Enhancements, 4K film: picture, faces and interpolation | Vulkan GPU with 8 GB of video memory, 32 GB of RAM | 12 GB of video memory or more |
+| TensorRT acceleration (optional) | GeForce RTX 20 or GTX 16, driver 575; 6 GB of video memory (8 GB in 4K) | GeForce RTX with 12 GB of video memory or more |
+| Dolby Vision FEL reconstruction (Merge FEL) | Processor only (slow), 16 GB of RAM | Vulkan 1.3 GPU with 4 GB of video memory or more |
+
+* **Systems**: Linux x86-64, Windows 10 or 11 (64-bit), macOS. On a Mac, extensions require Apple Silicon and macOS 12 (macOS 14 for Merge FEL).
+* **GPU**: NVIDIA, AMD or Intel, with an up-to-date driver. An integrated GPU works for MVO-Film Enhancements, but much more slowly. Without a GPU, everything else in Muxiveo works.
+* **Disk space**: allow for the size of the output file, plus that of the encoded video during processing; Muxiveo checks available space before starting.
+
 ---
 
 ## 🎛️ Primary Usage: A Unified Pipeline or Modular Tools

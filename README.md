@@ -63,6 +63,23 @@ Des paquets autonomes intégrant l'ensemble des dépendances et outils nécessai
 >
 > 📖 Pour le détail des prérequis ou la résolution des accès dossiers Windows, consultez le [Guide d'installation complet](https://github.com/Hydro74000/Muxiveo/wiki/Installation) et le [Dépannage Windows](https://github.com/Hydro74000/Muxiveo/wiki/Troubleshooting-windows).
 
+### 🖥️ Configuration requise
+
+| Usage | Minimum | Recommandé |
+|---|---|---|
+| Conteneur (remux), synchro, métadonnées, sous-titres | Processeur 64 bits, 8 Go de RAM | 16 Go de RAM |
+| Encodage 1080p | 8 Go de RAM | 16 Go de RAM, GPU avec encodeur HEVC ou AV1 |
+| Encodage 4K, HDR, Dolby Vision | 16 Go de RAM | 32 Go de RAM, GPU avec encodeur HEVC 10 bits |
+| Améliorations MVO-Film, film en 1080p | GPU Vulkan avec 4 Go de mémoire vidéo, 16 Go de RAM | 6 Go de mémoire vidéo ou plus |
+| Améliorations MVO-Film, film en 4K, un seul traitement | GPU Vulkan avec 6 Go de mémoire vidéo, 16 Go de RAM | 8 Go de mémoire vidéo, 32 Go de RAM |
+| Améliorations MVO-Film, film en 4K : image, visages et interpolation | GPU Vulkan avec 8 Go de mémoire vidéo, 32 Go de RAM | 12 Go de mémoire vidéo ou plus |
+| Accélération TensorRT (facultative) | GeForce RTX 20 ou GTX 16, pilote 575 ; 6 Go de mémoire vidéo (8 Go en 4K) | GeForce RTX avec 12 Go de mémoire vidéo ou plus |
+| Reconstruction Dolby Vision FEL (Merge FEL) | Processeur seul (lent), 16 Go de RAM | GPU Vulkan 1.3 avec 4 Go de mémoire vidéo ou plus |
+
+* **Systèmes** : Linux x86-64, Windows 10 ou 11 (64 bits), macOS. Sur Mac, les extensions demandent Apple Silicon et macOS 12 (macOS 14 pour Merge FEL).
+* **GPU** : NVIDIA, AMD ou Intel, pilote à jour. Un GPU intégré convient pour les améliorations MVO-Film, en beaucoup plus lent. Sans GPU, tout le reste de Muxiveo fonctionne.
+* **Espace disque** : prévoir la taille du fichier de sortie, plus celle de la vidéo encodée pendant le traitement ; Muxiveo vérifie la place avant de commencer.
+
 ---
 
 ## 🎛️ Usage principal : Un pipeline unifié ou des outils à la carte
