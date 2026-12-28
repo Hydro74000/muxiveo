@@ -592,7 +592,7 @@ def engine_filter_args(video: VideoEncodeSettings, source: InterpolationSource, 
                             cancel_event=cancel_event)
     if not args:
         args = ["--transfer", restore_transfer(source) or "sdr"]
-    elif (video.enhance and not _animated(video.restoration, animation) and rife_bin
+    elif (video.enhance and video.enhance_faces and not _animated(video.restoration, animation) and rife_bin
             and rebuilds_faces(rife_capabilities(rife_bin, cancel_event))):  # réseau appris sur de vrais visages
         args.append("--faces")
     if video.sharpens():
@@ -926,7 +926,7 @@ FACE_MODELS = frozenset({"yunet", "face-encoder", "face-decoder"})
 
 
 def rebuilds_faces(capabilities: RifeCapabilities | None) -> bool:
-    """« Améliorer l'image » reconstruit aussi les visages flous : option du moteur et jeu de réseaux complet."""
+    """« Améliorer les visages » proposé : option du moteur et jeu de réseaux complet."""
     return capabilities is not None and capabilities.supports("faces") and FACE_MODELS <= capabilities.face_models
 
 

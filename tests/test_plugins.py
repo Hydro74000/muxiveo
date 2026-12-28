@@ -663,6 +663,8 @@ def test_encode_hint_shown_once_on_compatible_machine(qt_app, tmp_path):
     panel._interp_cb.setEnabled(True)
     panel._interp_cb.setChecked(True)
     panel.set_trt_state(_state(capability=TrtCapability(compatible=True, device="RTX")))
+    assert not config.trt_hint_shown   # fenêtre fermée : pas encore vue
+    panel._open_film_dialog()
     assert not panel._trt_hint.isHidden() and config.trt_hint_shown
     panel.set_trt_state(_state(capability=TrtCapability(reason="GPU non NVIDIA")))
     assert panel._trt_hint.isHidden()

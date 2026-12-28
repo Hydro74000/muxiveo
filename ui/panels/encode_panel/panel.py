@@ -13,7 +13,7 @@ import json
 import re
 import shutil
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING
 from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
@@ -27,8 +27,8 @@ from PySide6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLayout,
     QLineEdit, QListWidget, QListWidgetItem, QMenu,
-    QMessageBox,
-    QPlainTextEdit, QProgressBar, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStackedWidget, QTabWidget,
+    QButtonGroup, QMessageBox,
+    QPlainTextEdit, QProgressBar, QRadioButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStackedWidget, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
@@ -52,7 +52,9 @@ from core.workflows.encode.interpolation import (
     INTERPOLATION_FACTORS,
     INTERPOLATION_PRESETS,
     INTERPOLATION_TTA_LEVELS,
+    compatible_preset,
     rife_capabilities,
+    rife_support_errors,
     enhance_support_errors,
     rebuilds_faces,
     sharpen_support_errors,
@@ -149,8 +151,9 @@ from ui.panels.encode_panel.theme import (
 )
 from ui.desktop import open_external
 from ui.confirm import ValidationOverridePrompt
-from ui.design_system import scale as _scale
+from ui.design_system import font_px as _font_px, scale as _scale
 from ui.dialogs.extra_params_dialog import edit_extra_params
+from ui.panels.encode_panel.film_dialog import FilmEnhancementsDialog, radio_style, set_available, set_item_available
 from ui.panels.encode_panel.widgets import _AudioSourceDialog, _AudioTable
 from ui.panels.remux_panel.widgets.output_bar import OutputBar, ScrollFade
 
@@ -198,13 +201,22 @@ _DENOISE_FILTER_TIPS = {
 
 # MVO-R2 : niveaux (libellé, valeur, infobulle), dosage adapté à chaque plan (D-a).
 _RESTORE_LEVEL_ITEMS: tuple[tuple[str, str, str], ...] = (
-    ("Auto", "auto",
-     "Auto : le grain retiré est dosé plan par plan d'après le grain mesuré ; un cran vers Fort pour un contenu "
+    ("Force : Auto", "auto",
+     "Auto : le grain retiré est dosé plan par plan d'après le grain mesuré ; un cran vers Forte pour un contenu "
      "animé."),
-    ("Léger", "leger", "Léger : retire moins de grain, texture d'origine davantage préservée."),
-    ("Moyen", "moyen", "Moyen : équilibre entre retrait du grain et texture, dosé plan par plan."),
-    ("Fort", "fort", "Fort : retire le plus de grain, pour les grains épais ou le bruit numérique marqué."),
+    ("Force : Légère", "leger", "Légère : retire moins de grain, texture d'origine davantage préservée."),
+    ("Force : Moyenne", "moyen", "Moyenne : équilibre entre retrait du grain et texture, dosé plan par plan."),
+    ("Force : Forte", "fort", "Forte : retire le plus de grain, pour les grains épais ou le bruit numérique marqué."),
 )
+_RESTORE_MODE_TIPS = {
+    "auto": "Vitesse Auto : Rapide au-delà de 2560 px de large (UHD), Qualité en dessous.",
+    "normal": "Vitesse Qualité : flux optique calculé à la moitié de la définition.",
+    "fast": "Vitesse Rapide : flux optique calculé au quart de la définition ; plus rapide, perte de qualité très faible.",
+}
+_NLMEANS_STRENGTH_ITEMS = (("Force : Ultra légère", "ultralight"), ("Force : Légère", "light"),
+                           ("Force : Moyenne", "medium"), ("Force : Forte", "strong"))
+_NLMEANS_PROFILE_ITEMS = (("Profil : Standard", "standard"), ("Profil : Grain", "grain"), ("Profil : Animation", "animation"),
+                          ("Profil : Mouvements rapides", "high motion"), ("Profil : Sprite", "sprite"))
 # Netteté : niveaux (libellé, valeur, badge).
 _SHARPNESS_LEVEL_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("Force : Auto", "auto", "Netteté auto"),
@@ -219,15 +231,25 @@ _SHARPNESS_TIP = (
     "interpolées pour retrouver leur détail. Sans choix de votre part : Auto avec l'interpolation, désactivée sinon. "
     "Choisie : sortie en 10 bits en profondeur Auto."
 )
+_FILM_TIP = (
+    "Interpolation d'images, débruitage, netteté et amélioration de l'image par le moteur vidéo MVO. Décochée : tout est "
+    "désactivé et les réglages sont gardés."
+)
 _ENHANCE_TIP = (
     "Image nette, contrastée et sans grain : retire tout le grain en gardant la trame des tissus et les traits fins, puis "
-    "accentue les contours et le relief de toutes les images, sans halo. Remplace le débruitage et la Netteté ci-dessous, "
-    "dont les réglages sont gardés. Sortie en 10 bits en profondeur Auto."
+    "accentue les contours et le relief de toutes les images, sans halo. Remplace le débruitage et la netteté des réglages "
+    "manuels, qui sont gardés. Sortie en 10 bits en profondeur Auto."
 )
 _ENHANCE_FACES_TIP = (
-    "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets et ceux des films "
-    "d'animation restent tels quels."
+    "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets restent tels quels. Le rendu "
+    "peut manquer de naturel sur de très vieux films : à vérifier avec un aperçu."
 )
+_FILM_MANUAL_TIP = "Débruitage et netteté choisis et réglés séparément."
+_FILM_NONE_TIP = (
+    "Le grain et la netteté du film restent tels quels. Tant que vous n'avez rien choisi, l'interpolation active d'elle-même "
+    "la netteté Auto ; choisir « Ne pas modifier » la retire."
+)
+_FILM_MASKED_TIP = "Sans effet avec « Améliorer l'image » ou « Ne pas modifier » : choisir « Réglages manuels »."
 _RESTORE_LEVEL_BADGES = {"auto": "Auto", "leger": "Léger", "moyen": "Moyen", "fort": "Fort"}
 
 
@@ -1990,12 +2012,15 @@ class EncodePanel(QWidget):
         fl.setContentsMargins(0, 0, 0, 0)
         fl.setSpacing(12)
 
-        self._enhance_available = False
-        self._enhance_fallback = False      # choix coché, retiré faute de moteur : rétabli avec lui
-        self._enhance_cb = QCheckBox("Améliorer l'image")
-        self._enhance_cb.setStyleSheet(_checkbox_style())
-        self._enhance_cb.toggled.connect(lambda _: self._on_enhance_changed())
-        fl.addWidget(self._build_filter_row(self._enhance_cb))
+        self._film_cb = QCheckBox("Améliorations MVO-Film")
+        self._film_cb.setStyleSheet(_checkbox_style())
+        self._film_cb.setToolTip(_FILM_TIP)
+        self._film_cb.clicked.connect(self._on_film_clicked)
+        self._film_button = _secondary_button("Paramètres…")
+        self._film_button.clicked.connect(self._open_film_dialog)
+        self._film_summary = QLabel()
+        self._film_summary.setStyleSheet(f"color:{_C.TEXT_SEC};font-size:{_font_px(11)}px;background:transparent;")
+        fl.addWidget(self._build_filter_row(self._film_cb, self._film_button, self._film_summary))
 
         self._yadif_cb = QCheckBox("Désentrelacement")
         self._yadif_cb.setStyleSheet(_checkbox_style())
@@ -2047,73 +2072,6 @@ class EncodePanel(QWidget):
             self._deblock_block_combo,
         ))
 
-        # Débruitage : MVO-R2 (réseau de muxiveo-rife, par défaut) ou NLMeans (FFmpeg) ; options selon le filtre.
-        self._r2_available = False
-        self._restore_fast_available = False
-        self._restore_sharpen_available = False
-        # NLMeans sélectionné faute de MVO-R2 (pas par l'utilisateur) : MVO-R2 rétabli dès qu'il est disponible.
-        self._denoise_fallback = False
-        self._denoise_cb = QCheckBox("Débruitage")
-        self._denoise_cb.setStyleSheet(_checkbox_style())
-        self._denoise_cb.setToolTip(
-            "Retire le grain et le bruit : MVO-R2 (réseau appris, GPU) par défaut, ou NLMeans (FFmpeg)."
-        )
-        self._denoise_cb.toggled.connect(lambda _: self._on_denoise_changed())
-        self._denoise_filter_combo = QComboBox()
-        self._denoise_filter_combo.setStyleSheet(_combo_style())
-        self._denoise_filter_combo.setToolTip("Filtre de débruitage utilisé.")
-        for label, value in _DENOISE_FILTER_ITEMS:
-            self._denoise_filter_combo.addItem(label, value)
-        self._denoise_filter_combo.currentIndexChanged.connect(lambda _: self._on_denoise_changed())
-        self._denoise_filter_combo.activated.connect(lambda _: setattr(self, "_denoise_fallback", False))
-        self._nlmeans_strength_combo = self._preset_combo_widget(("ultralight", "light", "medium", "strong"))
-        self._nlmeans_strength_combo.setToolTip("Intensité du débruitage NLMeans.")
-        self._nlmeans_profile_combo = self._preset_combo_widget(("standard", "grain", "animation", "high motion", "sprite"))
-        self._nlmeans_profile_combo.setToolTip("Profil de contenu qui ajuste légèrement les paramètres NLMeans.")
-        self._restore_level_combo = QComboBox()
-        self._restore_level_combo.setStyleSheet(_combo_style())
-        for label, value, _tip in _RESTORE_LEVEL_ITEMS:
-            self._restore_level_combo.addItem(label, value)
-        self._restore_level_combo.currentIndexChanged.connect(lambda _: self._on_denoise_changed())
-        self._restore_mode_combo = QComboBox()
-        self._restore_mode_combo.setStyleSheet(_combo_style())
-        self._restore_mode_tip = (
-            "Mode Auto : rapide au-delà de 2560 px de large (UHD), normal en dessous. Mode rapide : flux optique "
-            "calculé au quart de la définition au lieu de la moitié ; plus rapide, perte de qualité très faible."
-        )
-        for label, mode in (("Mode : Auto", "auto"), ("Mode : Normal", "normal"), ("Mode : Rapide", "fast")):
-            self._restore_mode_combo.addItem(label, mode)
-        self._restore_mode_combo.currentIndexChanged.connect(lambda _: self._on_denoise_changed())
-        self._restore_animation_combo = QComboBox()
-        self._restore_animation_combo.setStyleSheet(_combo_style())
-        self._restore_animation_tip = (
-            "Contenu animé : le niveau Auto retire un cran de plus. Auto : d'après le genre « Animation » de la "
-            "fiche TMDB de la sortie, sinon de la source."
-        )
-        for label, value in (("Animation : Auto", "auto"), ("Animation : Oui", "on"), ("Animation : Non", "off")):
-            self._restore_animation_combo.addItem(label, value)
-        self._restore_animation_combo.currentIndexChanged.connect(lambda _: self._on_denoise_changed())
-        self._restore_sharpen_combo = QComboBox()
-        self._restore_sharpen_combo.setStyleSheet(_combo_style())
-        self._restore_sharpen_tip = (
-            "Compensation de netteté : rend une petite part du détail fin que le débruitage a retiré, seulement là où "
-            "il est stable d'une image à l'autre (jamais le grain, jamais plus que ce qui a été retiré)."
-        )
-        for label, sharpen in (("Netteté : Compensée", True), ("Netteté : Telle quelle", False)):
-            self._restore_sharpen_combo.addItem(label, sharpen)
-        self._restore_sharpen_combo.currentIndexChanged.connect(lambda _: self._on_denoise_changed())
-        self._denoise_row = self._build_filter_row(
-            self._denoise_cb,
-            self._denoise_filter_combo,
-            self._restore_level_combo,
-            self._restore_mode_combo,
-            self._restore_animation_combo,
-            self._restore_sharpen_combo,
-            self._nlmeans_strength_combo,
-            self._nlmeans_profile_combo,
-        )
-        fl.addWidget(self._denoise_row)
-
         self._chroma_cb = QCheckBox("Color Smooth")
         self._chroma_cb.setStyleSheet(_checkbox_style())
         self._chroma_cb.setToolTip("Lisse le bruit couleur via chromanr, sans dépendance externe.")
@@ -2132,12 +2090,70 @@ class EncodePanel(QWidget):
             self._chroma_strength_combo,
         ))
 
+        self._build_film_dialog()
+
+        cl.addWidget(self._filters_controls)
+        self._sync_transform_controls_enabled()
+        return card
+
+    def _build_film_dialog(self) -> None:
+        """Réglages de « Améliorations MVO-Film », placés dans leur fenêtre (toujours la même)."""
+        self._film_open = False
+        self._film_backup: dict[str, dict[str, object]] = {}   # réglages à l'ouverture, par piste (« Annuler »)
+        self._film_backup_modes: tuple[object, object] = ("normal", 1)
+        self._film_paused: dict[str, object] | None = None     # réglages gardés, case principale décochée
+        self._film_shown_mode = "none"
+        self._film_ticks: tuple[bool, SharpnessSettings] | None = None  # cases retirées par « Ne pas modifier »
+
+        self._enhance_available = False
+        self._enhance_fallback = False      # choix coché, retiré faute de moteur : rétabli avec lui
+        self._enhance_rb = QRadioButton("Améliorer l'image (automatique)")
+        self._film_manual_rb = QRadioButton("Réglages manuels")
+        self._film_none_rb = QRadioButton("Ne pas modifier")
+        self._film_modes = QButtonGroup(self)
+        for mode, radio in (("auto", self._enhance_rb), ("manual", self._film_manual_rb), ("none", self._film_none_rb)):
+            radio.setStyleSheet(radio_style())
+            self._film_modes.addButton(radio)
+            radio.clicked.connect(lambda _=False, mode=mode: self._on_film_mode_clicked(mode))
+        self._film_none_rb.setChecked(True)
+        self._film_manual_rb.setToolTip(_FILM_MANUAL_TIP)
+        self._film_none_rb.setToolTip(_FILM_NONE_TIP)
+        self._faces_available = False       # le moteur installé reconstruit les visages
+        self._faces_wanted = False          # choix de l'utilisateur, gardé quand l'option est impossible
+        self._faces_cb = QCheckBox("Améliorer les visages")
+        self._faces_cb.setStyleSheet(_checkbox_style())
+        self._faces_cb.clicked.connect(self._on_faces_clicked)
+
+        # Débruitage : MVO-R2 (réseau de muxiveo-rife, par défaut) ou NLMeans (FFmpeg) ; options selon le filtre.
+        self._r2_available = False
+        self._restore_fast_available = False
+        # NLMeans sélectionné faute de MVO-R2 (pas par l'utilisateur) : MVO-R2 rétabli dès qu'il est disponible.
+        self._denoise_fallback = False
+        self._r2_wanted = False             # MVO-R2 coché, retiré faute de moteur : rétabli avec lui
+        self._denoise_cb = QCheckBox("Débruitage")
+        self._denoise_cb.setStyleSheet(_checkbox_style())
+        self._denoise_cb.toggled.connect(lambda _: self._on_denoise_changed())
+        self._denoise_filter_combo = self._film_combo(_DENOISE_FILTER_ITEMS, self._on_denoise_changed)
+        self._denoise_filter_combo.activated.connect(lambda _: self._on_denoise_filter_chosen())
+        self._nlmeans_strength_combo = self._film_combo(_NLMEANS_STRENGTH_ITEMS, self._on_denoise_changed)
+        self._nlmeans_strength_combo.setToolTip("Intensité du débruitage NLMeans.")
+        self._nlmeans_profile_combo = self._film_combo(_NLMEANS_PROFILE_ITEMS, self._on_denoise_changed)
+        self._nlmeans_profile_combo.setToolTip("Profil de contenu qui ajuste légèrement les paramètres NLMeans.")
+        self._restore_level_combo = self._film_combo(((label, value) for label, value, _tip in _RESTORE_LEVEL_ITEMS),
+                                                     self._on_denoise_changed)
+        self._restore_mode_combo = self._film_combo(
+            (("Vitesse : Auto", "auto"), ("Vitesse : Qualité", "normal"), ("Vitesse : Rapide", "fast")), self._on_denoise_changed)
+        self._denoise_row = self._build_filter_row(
+            self._denoise_cb, self._denoise_filter_combo, self._restore_level_combo, self._restore_mode_combo,
+            self._nlmeans_strength_combo, self._nlmeans_profile_combo)
+
         # mode et TTA choisis hors préréglages qui les imposent (Light, Ultra), rétablis en les quittant
         self._interp_user_mode: object = "normal"
         self._interp_user_tta: object = 1
         self._interp_last_quality: object = None
         self._interp_cb = QCheckBox("Interpolation")
         self._interp_cb.setStyleSheet(_checkbox_style())
+        self._interp_fallback = False       # choix coché, retiré faute de moteur : rétabli avec lui
         self._interp_cb.toggled.connect(lambda _: self._on_interpolation_changed())
         self._interp_factor_combo = QComboBox()
         self._interp_factor_combo.setStyleSheet(_combo_style())
@@ -2176,6 +2192,7 @@ class EncodePanel(QWidget):
             self._interp_tta_combo.addItem("TTA : Désactivé" if level == 1 else f"TTA : ×{level}", level)
         self._interp_tta_combo.currentIndexChanged.connect(lambda _: self._on_interpolation_changed())
         self._interp_fps_label = self._filter_tech_label("")
+        self._interp_fps_label.setMinimumWidth(0)   # largeur du texte : la fenêtre s'élargit avec lui
         # Indication discrète, affichée une seule fois, sur machine NVIDIA compatible sans l'extension.
         self._trt_hint = QLabel()
         self._trt_hint.setTextFormat(Qt.TextFormat.RichText)
@@ -2187,10 +2204,10 @@ class EncodePanel(QWidget):
         )
         self._trt_hint.setStyleSheet("background:transparent;")
         self._trt_hint.linkActivated.connect(
-            lambda link: self.extensions_page_requested.emit() if link == "manage" else self.trt_install_requested.emit()
+            lambda link: self._show_extensions_page() if link == "manage" else self.trt_install_requested.emit()
         )
         self._trt_hint.hide()
-        # Moteur d'interpolation absent : installation directe de l'extension, ou page Extensions.
+        # Moteur absent : installation directe de l'extension, ou page Extensions.
         self._rife_hint = QLabel()
         self._rife_hint.setTextFormat(Qt.TextFormat.RichText)
         self._rife_hint.setText(
@@ -2201,20 +2218,9 @@ class EncodePanel(QWidget):
         )
         self._rife_hint.setStyleSheet("background:transparent;")
         self._rife_hint.linkActivated.connect(
-            lambda link: self.extensions_page_requested.emit() if link == "manage" else self.rife_install_requested.emit()
+            lambda link: self._show_extensions_page() if link == "manage" else self.rife_install_requested.emit()
         )
         self._rife_hint.hide()
-        fl.addWidget(self._build_filter_row(
-            self._interp_cb,
-            self._filter_tech_label("MVO-RIFE"),
-            self._interp_factor_combo,
-            self._interp_quality_combo,
-            self._interp_mode_combo,
-            self._interp_tta_combo,
-            self._interp_fps_label,
-            self._trt_hint,
-            self._rife_hint,
-        ))
         self._sharpness_available = False
         self._sharpness_automatic = True    # aucun choix : Auto avec l'interpolation (SharpnessSettings.resolved)
         self._sharpness_syncing = False     # case et force posées par le code : pas un choix
@@ -2222,22 +2228,245 @@ class EncodePanel(QWidget):
         self._sharpness_cb = QCheckBox("Netteté")
         self._sharpness_cb.setStyleSheet(_checkbox_style())
         self._sharpness_cb.toggled.connect(lambda _: self._on_sharpness_changed())
-        self._sharpness_level_combo = QComboBox()
-        self._sharpness_level_combo.setStyleSheet(_combo_style())
+        self._sharpness_level_combo = self._film_combo(((label, value) for label, value, _badge in _SHARPNESS_LEVEL_ITEMS),
+                                                       self._on_sharpness_changed)
         self._sharpness_level_combo.setToolTip("Force de la netteté.")
-        for label, value, _badge in _SHARPNESS_LEVEL_ITEMS:
-            self._sharpness_level_combo.addItem(label, value)
         self._set_combo_data(self._sharpness_level_combo, SharpnessSettings().level)
-        self._sharpness_level_combo.currentIndexChanged.connect(lambda _: self._on_sharpness_changed())
+        self._sharpness_automatic = True    # force posée à la construction : pas un choix
         # Force déjà affichée d'office, choisie dans la liste : aucun changement d'index, mais un choix.
         self._sharpness_level_combo.activated.connect(lambda _: self._on_sharpness_changed())
         self._sharpness_row = self._build_filter_row(self._sharpness_cb, self._sharpness_level_combo)
-        fl.addWidget(self._sharpness_row)
+
+        interpolation = self._build_filter_row(
+            self._interp_cb, self._filter_tech_label("MVO-RIFE"), self._interp_factor_combo, self._interp_quality_combo,
+            self._interp_mode_combo, self._interp_tta_combo, self._interp_fps_label)
+        self._film_dialog = FilmEnhancementsDialog(
+            self, notice=self._rife_hint, automatic=(self._enhance_rb, self._faces_cb),
+            manual=(self._film_manual_rb, self._denoise_row, self._sharpness_row), untouched=self._film_none_rb,
+            motion=(interpolation, self._trt_hint))
+        self._film_dialog.finished.connect(self._on_film_dialog_finished)
         self._sync_interpolation_availability()
 
-        cl.addWidget(self._filters_controls)
-        self._sync_transform_controls_enabled()
-        return card
+    def _film_combo(self, items: Iterable[tuple[str, str]], changed: Callable[[], None]) -> QComboBox:
+        combo = QComboBox()
+        combo.setStyleSheet(_combo_style())
+        for label, value in items:
+            combo.addItem(label, value)
+        combo.currentIndexChanged.connect(lambda _: changed())
+        return combo
+
+    def _show_extensions_page(self) -> None:
+        """Lien « Gérer les extensions » : réglages en cours gardés, fenêtre refermée."""
+        if self._film_open:
+            self._film_dialog.accept()
+        self.extensions_page_requested.emit()
+
+    # --- « Améliorations MVO-Film » : case principale, fenêtre, choix de l'image
+
+    def _film_active(self) -> bool:
+        return (self._film_mode() == "auto" or self._denoise_cb.isChecked() or self._sharpness_cb.isChecked()
+                or self._current_interpolation_settings().is_active())
+
+    def _on_film_clicked(self, checked: bool) -> None:
+        """Décochée : tout est retiré, réglages gardés ; recochée : ils reviennent, sinon la fenêtre s'ouvre."""
+        self._save_film_backup()    # avant le retour des réglages gardés : « Annuler » les remet de côté
+        if not checked:
+            paused = self._film_state()
+            filters, sharpness = self._current_filter_settings(), self._chosen_sharpness()
+            self._set_film_state({
+                **paused, "filters": dataclasses.replace(filters, nlmeans_enabled=False),
+                "interpolation": dataclasses.replace(self._chosen_interpolation(), enabled=False),
+                "restoration": dataclasses.replace(self._chosen_restoration(), enabled=False),
+                "sharpness": sharpness if sharpness.automatic else dataclasses.replace(sharpness, enabled=False),
+                "enhance": False, "enhance_faces": False, "film_paused": paused})
+        elif self._film_paused is not None:
+            self._set_film_state(self._film_paused)
+        if checked and not self._film_active():
+            self._show_film_dialog()
+            return
+        self._sync_film_row()
+        self._rebuild_preview()
+
+    def _film_state(self) -> dict[str, object]:
+        return {
+            "filters": self._current_filter_settings(),
+            "interpolation": self._chosen_interpolation(),
+            "restoration": self._chosen_restoration(),
+            "sharpness": self._chosen_sharpness(),
+            "enhance": self._chosen_enhance(),
+            "enhance_faces": self._faces_wanted,
+        }
+
+    def _set_film_state(self, state: Mapping[str, object]) -> None:
+        """:meth:`_apply_film_state` sans écrire (ni propager) les états intermédiaires de la piste."""
+        loading, self._loading_video_settings = self._loading_video_settings, True
+        try:
+            self._apply_film_state(state)
+        finally:
+            self._loading_video_settings = loading
+        self._sync_film_row()
+
+    def _apply_film_state(self, state: Mapping[str, object]) -> None:
+        """Réglages de la fenêtre d'après l'état d'une piste (débruitage seul pour ``filters``)."""
+        paused = state.get("film_paused")
+        self._film_paused = dict(paused) if isinstance(paused, Mapping) else None
+        self._film_ticks = None
+        self._apply_interpolation_settings(FrameInterpolationSettings.from_value(state.get("interpolation")))
+        self._apply_denoise_settings(VideoFilterSettings.from_value(state.get("filters")),
+                                     RestoreSettings.from_value(state.get("restoration")))
+        self._apply_sharpness_settings(SharpnessSettings.from_value(state.get("sharpness")))
+        self._faces_wanted = state.get("enhance_faces") is True
+        self._apply_enhance(state.get("enhance") is True)
+        if self._film_mode() != "auto":
+            self._show_film_mode(self._film_mode_of_choices())
+        self._sync_film_row()
+
+    def _open_film_dialog(self) -> None:
+        self._save_film_backup()
+        self._show_film_dialog()
+
+    def _save_film_backup(self) -> None:
+        self._film_backup = {entry: {key: state.get(key) for key in (*self._film_state(), "film_paused")}
+                             for entry, state in self._video_settings_by_entry_id.items()}
+        self._film_backup[""] = {**self._film_state(), "film_paused": self._film_paused}
+        self._film_backup_modes = (self._interp_user_mode, self._interp_user_tta)
+
+    def _show_film_dialog(self) -> None:
+        self._film_ticks = None
+        self._film_open = True
+        self._sync_faces()
+        self._sync_film_row()
+        self._film_dialog.open()
+        self._sync_trt_hint()
+
+    def _on_film_dialog_finished(self, result: int) -> None:
+        self._film_open = False
+        if result != QDialog.DialogCode.Accepted:
+            for entry, saved in self._film_backup.items():   # « Appliquer à toutes » a pu modifier les autres pistes
+                if entry in self._video_settings_by_entry_id:
+                    self._video_settings_by_entry_id[entry].update(saved)
+            self._set_film_state(self._film_backup[""])
+            self._interp_user_mode, self._interp_user_tta = self._film_backup_modes
+        elif self._film_mode() == "manual":
+            self._show_film_mode(self._film_mode_of_choices())
+        self._sync_film_row()
+        self._rebuild_preview()
+
+    def _sync_film_row(self) -> None:
+        """Case principale, bouton et résumé d'après les réglages."""
+        if self._loading_video_settings:
+            return
+        active = self._film_active()
+        if active:
+            self._film_paused = None
+        self._film_cb.setChecked(active or self._film_open)
+        self._film_button.setEnabled(self._film_cb.isChecked())
+        self._film_summary.setText(self._film_summary_text() if active else "")
+
+    def _film_summary_text(self) -> str:
+        """Réglages actifs en une ligne (« ×2,5 Qualité · Image améliorée + visages »)."""
+        parts = []
+        interpolation = self._current_interpolation_settings()
+        if interpolation.is_active():
+            parts.append(f"{self._interp_factor_combo.currentText().replace('x', '×')} "
+                         f"{self._interp_quality_combo.currentText()}")
+        level = (self._sharpness_level_combo if self._sharpness_cb.isChecked() else None)
+        if self._film_mode() == "auto":
+            parts.append(translate_text("Image améliorée") + (
+                " + " + translate_text("visages") if self._faces_cb.isChecked() else ""))
+            level = None
+        elif self._denoise_cb.isChecked():
+            r2 = self._denoise_filter() == "mvo-r2"
+            parts.append(f"{translate_text('Débruitage')} {'MVO-R2' if r2 else 'NLMeans'}")
+        if level is not None:
+            badge = next(badge for _label, value, badge in _SHARPNESS_LEVEL_ITEMS if value == level.currentData())
+            parts.append(translate_text(badge))
+        return " · ".join(parts)
+
+    def _film_mode(self) -> str:
+        return ("auto" if self._enhance_rb.isChecked() else "manual" if self._film_manual_rb.isChecked() else "none")
+
+    def _film_mode_of_choices(self) -> str:
+        return "manual" if self._denoise_cb.isChecked() or self._sharpness_cb.isChecked() else "none"
+
+    def _show_film_mode(self, mode: str) -> None:
+        {"auto": self._enhance_rb, "manual": self._film_manual_rb}.get(mode, self._film_none_rb).setChecked(True)
+        self._film_shown_mode = mode
+        self._sync_film_controls()
+
+    def _on_film_mode_clicked(self, mode: str) -> None:
+        previous, self._film_shown_mode = self._film_shown_mode, mode
+        if mode == "none":
+            sharpness = self._chosen_sharpness()
+            if previous == "manual" or (previous == "auto" and self._film_ticks is None):
+                self._film_ticks = (self._denoise_cb.isChecked(), sharpness)
+            self._denoise_cb.setChecked(False)
+            self._apply_sharpness_settings(SharpnessSettings(False, sharpness.level))   # refus explicite
+            self._show_film_mode(mode)      # entre les deux cases, le mode a pu suivre celle encore cochée
+        elif mode == "manual" and self._film_ticks is not None:
+            (denoise, sharpness), self._film_ticks = self._film_ticks, None
+            self._denoise_cb.setChecked(denoise)
+            self._apply_sharpness_settings(sharpness)
+        self._enhance_fallback = False
+        self._r2_wanted = self._r2_wanted and mode != "none"
+        self._sync_film_controls()
+        self._sync_film_row()
+        self._rebuild_preview()
+
+    def _follow_film_choices(self) -> None:
+        """Débruitage ou netteté cochés par le code (preset, netteté automatique) : « Réglages manuels » affiché."""
+        if self._film_mode() == "none" and self._film_mode_of_choices() == "manual":
+            self._show_film_mode("manual")
+
+    def _sync_film_controls(self) -> None:
+        """Lignes grisées, réglages gardés, hors « Réglages manuels »."""
+        manual = self._film_mode() == "manual"
+        for row in (self._denoise_row, self._sharpness_row):
+            row.setEnabled(manual)
+        self._denoise_cb.setToolTip(translate_text(
+            "Retire le grain et le bruit : MVO-R2 (réseau appris, GPU) par défaut, ou NLMeans (FFmpeg)."
+            if manual else _FILM_MASKED_TIP))
+        if self._sharpness_available:
+            self._sharpness_cb.setToolTip(translate_text(_SHARPNESS_TIP if manual else _FILM_MASKED_TIP))
+        self._sync_faces()
+
+    def _sync_faces(self) -> None:
+        """« Améliorer les visages » : proposée avec « Améliorer l'image » ; barrée si elle est impossible ici."""
+        possible = self._usable_faces(True, True)
+        reason = _ENHANCE_FACES_TIP
+        if not self._interpolation_tool_available():
+            reason = "Moteur vidéo MVO non installé : page Extensions."
+        elif not (self._enhance_available and self._faces_available):
+            reason = "« Améliorer les visages » absente du moteur vidéo MVO installé : le mettre à jour (page Extensions)."
+        elif not possible:
+            reason = "Film d'animation (d'après son genre) : les visages dessinés sont laissés tels quels."
+        set_available(self._faces_cb, possible, translate_text(reason))
+        self._faces_cb.setChecked(self._faces_wanted and possible)
+        if possible and self._film_mode() != "auto":
+            self._faces_cb.setEnabled(False)
+            self._faces_cb.setToolTip(translate_text("À utiliser avec « Améliorer l'image ».") + " " + translate_text(reason))
+
+    def _usable_faces(self, enhance: object, faces: object, info: FileInfo | None = None) -> bool:
+        """Visages reconstruits : avec « Améliorer l'image », si le moteur le propose, jamais pour un film d'animation."""
+        return (faces is True and self._usable_enhance(enhance) and self._faces_available
+                and not self._film_is_animated(info))
+
+    def _on_faces_clicked(self, checked: bool) -> None:
+        self._faces_wanted = checked
+        self._sync_film_row()
+        self._rebuild_preview()
+
+    def _film_is_animated(self, info: FileInfo | None = None) -> bool:
+        """Genre « Animation » : balise de la sortie, sinon du fichier de la piste (``None`` : piste affichée)."""
+        from core.media_info_fetcher import is_animation_genre
+
+        genre = self._output_genre()
+        info = info or next((source for source, track, _color in self._video_tracks
+                             if self._video_entry_id(track) == self._current_video_entry_id), None)
+        if not genre and info is not None:
+            tags = info.global_tags or {}
+            genre = next((str(v).strip() for k, v in tags.items() if str(k).strip().upper() == "GENRE" and str(v).strip()), "")
+        return is_animation_genre(genre)
 
     def _interpolation_tool_available(self) -> bool:
         rife = getattr(self._config, "tool_muxiveo_rife", None) or ""
@@ -2247,8 +2476,8 @@ class EncodePanel(QWidget):
         if not hasattr(self, "_interp_cb"):
             return
         available = self._interpolation_tool_available()
-        self._interp_cb.setEnabled(available)
-        self._interp_cb.setToolTip(
+        set_available(
+            self._interp_cb, available,
             translate_text(
                 "Génère des images intermédiaires (RIFE, GPU Vulkan) pour multiplier la cadence. "
                 "Les images d'origine sont conservées ; les coupes de scène sont dupliquées. "
@@ -2260,8 +2489,25 @@ class EncodePanel(QWidget):
         self._rife_hint.setVisible(not available and not getattr(self._rife_state, "busy", ""))
         if not available and self._interp_cb.isChecked():
             self._interp_cb.setChecked(False)
+            self._interp_fallback = True
+        elif available and self._interp_fallback:
+            self._interp_fallback = False
+            self._interp_cb.setChecked(True)
+        self._sync_interpolation_presets()
         self._sync_interpolation_controls()
         self._sync_denoise_availability()
+        self._sync_film_row()
+
+    def _sync_interpolation_presets(self) -> None:
+        """Préréglages que le moteur installé ne prend pas en charge : barrés, avec la raison."""
+        rife = str(getattr(self._config, "tool_muxiveo_rife", "") or "")
+        rife = str(shutil.which(rife) or rife)
+        capabilities = rife_capabilities(rife) if self._interpolation_tool_available() else None
+        for _label, value, tip in _INTERPOLATION_PRESET_ITEMS:
+            errors = [] if capabilities is None else rife_support_errors(
+                capabilities, compatible_preset(value, rife), tta=1, rife_bin=rife)
+            set_item_available(self._interp_quality_combo, self._interp_quality_combo.findData(value), not errors,
+                               translate_text(errors[0] if errors else tip))
 
     def _restore_capabilities(self) -> tuple[bool, bool, str]:
         """(MVO-R2 disponible, mode rapide disponible, raison) d'après les capacités du moteur installé."""
@@ -2281,28 +2527,28 @@ class EncodePanel(QWidget):
         available, fast, reason = self._restore_capabilities()
         self._r2_available = available
         self._restore_fast_available = fast
-        rife = str(getattr(self._config, "tool_muxiveo_rife", "") or "")
-        capabilities = rife_capabilities(rife) if available else None
-        self._restore_sharpen_available = capabilities is not None and capabilities.supports("restore-sharpen")
         combo = self._denoise_filter_combo
-        row = combo.findData("mvo-r2")
-        model = combo.model()
-        item = model.item(row) if isinstance(model, QStandardItemModel) else None
-        if item is not None:
-            item.setEnabled(available)
-        combo.setItemData(row, translate_text(_DENOISE_FILTER_TIPS["mvo-r2"] if available else reason),
-                          Qt.ItemDataRole.ToolTipRole)
+        set_item_available(combo, combo.findData("mvo-r2"), available,
+                           translate_text(_DENOISE_FILTER_TIPS["mvo-r2"] if available else reason))
+        set_item_available(self._restore_mode_combo, self._restore_mode_combo.findData("fast"), fast, translate_text(
+            _RESTORE_MODE_TIPS["fast"] if fast
+            else "Vitesse Rapide absente du moteur vidéo MVO installé : le mettre à jour (page Extensions)."))
+        for value in ("auto", "normal"):
+            self._restore_mode_combo.setItemData(self._restore_mode_combo.findData(value),
+                                                 translate_text(_RESTORE_MODE_TIPS[value]), Qt.ItemDataRole.ToolTipRole)
         for value in ("nlmeans", "nlmeans-cpu"):
             combo.setItemData(combo.findData(value), translate_text(_DENOISE_FILTER_TIPS[value]),
                               Qt.ItemDataRole.ToolTipRole)
         if not available and combo.currentData() == "mvo-r2":
-            if self._denoise_cb.isChecked():
-                self._denoise_cb.setChecked(False)
+            wanted = self._denoise_cb.isChecked()
+            self._denoise_cb.setChecked(False)
             self._denoise_fallback = True
             self._set_combo_data(combo, "nlmeans")
+            self._r2_wanted = wanted
         elif available and self._denoise_fallback and not self._denoise_cb.isChecked():
-            self._denoise_fallback = False
+            wanted, self._denoise_fallback, self._r2_wanted = self._r2_wanted, False, False
             self._set_combo_data(combo, "mvo-r2")
+            self._denoise_cb.setChecked(wanted)
         self._sync_denoise_controls()
         self._sync_sharpness_availability()
 
@@ -2318,41 +2564,30 @@ class EncodePanel(QWidget):
         reason = ("Moteur vidéo MVO non installé : page Extensions." if not installed
                   else "Netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).")
         self._show_sharpness(shown)
-        self._sharpness_cb.setEnabled(available)
-        self._sharpness_cb.setToolTip(translate_text(_SHARPNESS_TIP if available else reason))
-        self._sharpness_level_combo.setEnabled(available)
+        set_available(self._sharpness_cb, available, translate_text(_SHARPNESS_TIP if available else reason))
         chosen = self._chosen_enhance()
         self._enhance_available = capabilities is not None and not enhance_support_errors(capabilities)
         if installed:
             reason = "« Améliorer l'image » absente du moteur vidéo MVO installé : le mettre à jour (page Extensions)."
-        self._enhance_cb.setEnabled(self._enhance_available)
-        tips = [_ENHANCE_TIP, *([_ENHANCE_FACES_TIP] if rebuilds_faces(capabilities) else [])] if self._enhance_available else [reason]
-        self._enhance_cb.setToolTip(" ".join(translate_text(tip) for tip in tips))
+        self._faces_available = rebuilds_faces(capabilities)
+        set_available(self._enhance_rb, self._enhance_available,
+                      translate_text(_ENHANCE_TIP if self._enhance_available else reason))
         self._apply_enhance(chosen)
+        self._follow_film_choices()
 
     def _chosen_enhance(self) -> bool:
         """Choix gardé par la piste et les presets, même si le moteur installé ne propose pas l'option."""
-        return hasattr(self, "_enhance_cb") and (self._enhance_cb.isChecked() or self._enhance_fallback)
+        return self._enhance_rb.isChecked() or self._enhance_fallback
 
     def _usable_enhance(self, value: object) -> bool:
         """Choix appliqué par le moteur installé : désactivé, sans refus, s'il ne propose pas l'option."""
         return value is True and self._enhance_available
 
     def _apply_enhance(self, enabled: bool) -> None:
-        if not hasattr(self, "_enhance_cb"):
-            return
+        """Choix chargé ou rétabli avec le moteur ; retiré : « Réglages manuels » ou « Ne pas modifier »."""
         self._enhance_fallback = enabled and not self._enhance_available
-        self._enhance_cb.setChecked(enabled and self._enhance_available)
-        self._sync_enhance_controls()
-
-    def _sync_enhance_controls(self) -> None:
-        """Débruitage et Netteté grisés, réglages gardés, tant que l'option les remplace."""
-        for row in (self._denoise_row, self._sharpness_row):
-            row.setEnabled(not self._enhance_cb.isChecked())
-
-    def _on_enhance_changed(self) -> None:
-        self._sync_enhance_controls()
-        self._rebuild_preview()
+        self._show_film_mode("auto" if enabled and self._enhance_available
+                             else self._film_mode_of_choices() if self._film_mode() == "auto" else self._film_mode())
 
     def _chosen_sharpness(self) -> SharpnessSettings:
         """Réglage gardé par la piste et les presets, même si le moteur installé n'a pas la Netteté."""
@@ -2376,6 +2611,9 @@ class EncodePanel(QWidget):
         if self._sharpness_syncing:
             return
         self._sharpness_automatic = False
+        self._sharpness_level_combo.setEnabled(self._sharpness_cb.isChecked())
+        self._follow_film_choices()
+        self._sync_film_row()
         self._rebuild_preview()
 
     def _show_sharpness(self, sharpness: SharpnessSettings) -> None:
@@ -2386,6 +2624,7 @@ class EncodePanel(QWidget):
         try:
             self._set_combo_data(self._sharpness_level_combo, shown.level)
             self._sharpness_cb.setChecked(shown.enabled and self._sharpness_available)
+            self._sharpness_level_combo.setEnabled(self._sharpness_cb.isChecked())
         finally:
             self._sharpness_syncing = False
 
@@ -2402,41 +2641,33 @@ class EncodePanel(QWidget):
         return value if value != "mvo-r2" or self._r2_available else "nlmeans"
 
     def _sync_denoise_controls(self) -> None:
-        """Options affichées selon le filtre : niveau / mode / animation (MVO-R2), intensité / profil (NLMeans)."""
+        """Options affichées selon le filtre : force / vitesse (MVO-R2), force / profil (NLMeans)."""
         r2 = self._denoise_filter() == "mvo-r2"
-        for widget in (self._restore_level_combo, self._restore_mode_combo, self._restore_animation_combo,
-                       self._restore_sharpen_combo):
+        for widget in (self._restore_level_combo, self._restore_mode_combo):
             widget.setVisible(r2)
         for widget in (self._nlmeans_strength_combo, self._nlmeans_profile_combo):
             widget.setVisible(not r2)
+        for combo in (self._denoise_filter_combo, self._restore_level_combo, self._restore_mode_combo,
+                      self._nlmeans_strength_combo, self._nlmeans_profile_combo):
+            combo.setEnabled(self._denoise_cb.isChecked())
         self._denoise_filter_combo.setToolTip(translate_text(_DENOISE_FILTER_TIPS[self._denoise_filter()]))
-        fast = self._restore_fast_available
-        level = self._restore_level_combo.currentData()
-        self._restore_mode_combo.setEnabled(fast)
-        # L'animation ne déplace que le niveau Auto.
-        self._restore_animation_combo.setEnabled(level == "auto")
-        self._restore_sharpen_combo.setEnabled(self._restore_sharpen_available)
-        self._restore_sharpen_combo.setToolTip(translate_text(
-            self._restore_sharpen_tip if self._restore_sharpen_available
-            else "Compensation de netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions)."
-        ))
-        for index in range(self._restore_level_combo.count()):
-            item_tip = next((t for _label, value, t in _RESTORE_LEVEL_ITEMS
-                             if value == self._restore_level_combo.itemData(index)), "")
-            self._restore_level_combo.setItemData(index, translate_text(item_tip), Qt.ItemDataRole.ToolTipRole)
-        tip = next((t for _label, value, t in _RESTORE_LEVEL_ITEMS if value == level), "")
-        self._restore_level_combo.setToolTip(translate_text(tip))
-        self._restore_mode_combo.setToolTip(translate_text(
-            self._restore_mode_tip if fast
-            else "Mode rapide absent du moteur vidéo MVO installé : le mettre à jour (page Extensions)."
-        ))
-        self._restore_animation_combo.setToolTip(translate_text(
-            self._restore_animation_tip if level == "auto"
-            else "Sans effet hors du niveau Auto : le niveau choisi s'applique tel quel."
-        ))
+        for _label, value, tip in _RESTORE_LEVEL_ITEMS:
+            self._restore_level_combo.setItemData(self._restore_level_combo.findData(value), translate_text(tip),
+                                                  Qt.ItemDataRole.ToolTipRole)
+            if value == self._restore_level_combo.currentData():
+                self._restore_level_combo.setToolTip(translate_text(tip))
+        self._restore_mode_combo.setToolTip(translate_text(_RESTORE_MODE_TIPS[self._current_restore_mode()]))
+
+    def _on_denoise_filter_chosen(self) -> None:
+        """Filtre choisi dans la liste : plus de retour à MVO-R2 avec le moteur."""
+        self._denoise_fallback = self._r2_wanted = False
 
     def _on_denoise_changed(self) -> None:
+        if self._denoise_cb.isChecked():
+            self._r2_wanted = False   # NLMeans coché à la place
         self._sync_denoise_controls()
+        self._follow_film_choices()
+        self._sync_film_row()
         self._rebuild_preview()
 
     def _current_restore_mode(self) -> str:
@@ -2451,9 +2682,7 @@ class EncodePanel(QWidget):
             enabled=self._denoise_cb.isChecked() and self._denoise_filter() == "mvo-r2",  # gardé en Copy (carte grisée)
             level=str(self._restore_level_combo.currentData() or "auto"),
             mode=self._current_restore_mode(),
-            animation=str(self._restore_animation_combo.currentData() or "auto"),
-            sharpen=bool(self._restore_sharpen_combo.currentData()),
-        )
+        )   # animation d'après le genre et compensation de netteté : toujours actives
 
     def _apply_denoise_settings(self, filters: VideoFilterSettings, restoration: RestoreSettings) -> None:
         """Ligne Débruitage d'après les réglages effectifs : MVO-R2 actif (s'il est disponible), sinon NLMeans
@@ -2464,17 +2693,16 @@ class EncodePanel(QWidget):
         self._set_combo_data(self._nlmeans_profile_combo, filters.nlmeans_profile)
         self._set_combo_data(self._restore_level_combo, restoration.level)
         self._set_combo_data(self._restore_mode_combo, restoration.mode)
-        self._set_combo_data(self._restore_animation_combo, restoration.animation)
-        self._set_combo_data(self._restore_sharpen_combo, bool(restoration.sharpen))
         if restoration.enabled and self._r2_available:
             choice, enabled = "mvo-r2", True
         elif filters.nlmeans_enabled:
             choice, enabled = "nlmeans-cpu" if filters.nlmeans_on_cpu() else "nlmeans", True
         else:
-            choice, enabled = filters.denoise_filter, False
+            choice, enabled = "mvo-r2" if restoration.enabled else filters.denoise_filter, False
         self._denoise_fallback = choice == "mvo-r2" and not self._r2_available
         self._set_combo_data(self._denoise_filter_combo, "nlmeans" if self._denoise_fallback else choice)
         self._denoise_cb.setChecked(enabled)
+        self._r2_wanted = restoration.enabled and self._denoise_fallback
         self._sync_denoise_controls()
 
     def _interpolation_tool_flag(self) -> bool:
@@ -2509,14 +2737,8 @@ class EncodePanel(QWidget):
             self._interp_user_tta = self._interp_tta_combo.currentData()
         self._interp_mode_combo.setEnabled(enabled and not (light or ultra))
         self._interp_tta_combo.setEnabled(enabled and not ultra)
-        # infobulles : préréglages (traduits à chaque mise à jour), préréglage choisi, réglages imposés expliqués
-        for index in range(self._interp_quality_combo.count()):
-            item_tip = next((t for _label, value, t in _INTERPOLATION_PRESET_ITEMS
-                             if value == self._interp_quality_combo.itemData(index)), "")
-            if item_tip:
-                self._interp_quality_combo.setItemData(index, translate_text(item_tip), Qt.ItemDataRole.ToolTipRole)
-        tip = next((t for _label, value, t in _INTERPOLATION_PRESET_ITEMS if value == quality), "")
-        self._interp_quality_combo.setToolTip(translate_text(tip) if tip else "")
+        # infobulles : préréglage choisi, réglages imposés expliqués
+        self._interp_quality_combo.setToolTip(str(self._interp_quality_combo.currentData(Qt.ItemDataRole.ToolTipRole) or ""))
         self._interp_mode_combo.setToolTip(translate_text(
             "Mode Fast imposé par le préréglage Light." if light
             else "Mode Normal imposé par le préréglage Ultra." if ultra
@@ -2556,8 +2778,11 @@ class EncodePanel(QWidget):
 
     def _on_interpolation_changed(self) -> None:
         self._sync_interpolation_controls()
-        if hasattr(self, "_sharpness_cb"):
+        if hasattr(self, "_film_dialog"):
             self._show_sharpness(self._current_sharpness_settings())
+            if self._sharpness_automatic and self._film_mode() != "auto":   # netteté Auto : suit l'interpolation
+                self._show_film_mode(self._film_mode_of_choices())
+            self._sync_film_row()
         self._rebuild_preview()
 
     def _current_interpolation_settings(self) -> FrameInterpolationSettings:
@@ -2575,11 +2800,33 @@ class EncodePanel(QWidget):
             tta=int(self._interp_tta_combo.currentData() or 1),
         )
 
+    def _chosen_interpolation(self) -> FrameInterpolationSettings:
+        """Réglage gardé par la piste et les presets, même sans moteur installé."""
+        settings = self._current_interpolation_settings()
+        return dataclasses.replace(settings, enabled=settings.enabled or self._interp_fallback)
+
+    def _usable_interpolation(self, value: object) -> FrameInterpolationSettings:
+        settings = FrameInterpolationSettings.from_value(value)
+        return settings if self._interpolation_tool_flag() else dataclasses.replace(settings, enabled=False)
+
+    def _chosen_restoration(self) -> RestoreSettings:
+        """MVO-R2 choisi, même si le moteur installé ne le propose pas."""
+        settings = self._current_restore_settings()
+        return dataclasses.replace(settings, enabled=settings.enabled or self._r2_wanted,
+                                   mode=str(self._restore_mode_combo.currentData() or "auto"))
+
+    def _usable_restoration(self, value: object) -> RestoreSettings:
+        settings = RestoreSettings.from_value(value)
+        slow = settings.mode == "fast" and not self._restore_fast_available
+        return dataclasses.replace(settings, enabled=settings.enabled and self._r2_available,
+                                   mode="auto" if slow else settings.mode)
+
     def _apply_interpolation_settings(self, settings: FrameInterpolationSettings) -> None:
         if not hasattr(self, "_interp_cb"):
             return
         self._interp_last_quality = None   # réglages chargés : aucun choix antérieur à rétablir
-        self._interp_cb.setChecked(bool(settings.enabled) and self._interpolation_tool_flag())
+        self._interp_fallback = bool(settings.enabled) and not self._interpolation_tool_flag()
+        self._interp_cb.setChecked(bool(settings.enabled) and not self._interp_fallback)
         # Conserver une cadence cible explicite des anciens projets sans la convertir en facteur.
         target_fps = str(settings.target_fps or "")
         if target_fps:
@@ -3033,12 +3280,13 @@ class EncodePanel(QWidget):
             and getattr(state, "installed", None) is None and not getattr(state, "busy", "")
             and self._interp_cb.isChecked()
         )
-        if offer and not self._trt_hint.isVisible() and not getattr(self._config, "trt_hint_shown", False):
-            self._trt_hint.show()
-            self._config.trt_hint_shown = True
-            self._config.save()
-        elif not offer:
+        if not offer:
             self._trt_hint.hide()
+        elif not getattr(self._config, "trt_hint_shown", False):
+            self._trt_hint.show()
+            if self._film_open:   # montrée une seule fois, quand la fenêtre a pu l'afficher
+                self._config.trt_hint_shown = True
+                self._config.save()
 
     def set_vulkan_capability(self, ffmpeg_bin: str, capability: object) -> None:
         """Capacité Vulkan détectée au lancement (tableau de bord) : workflow et badges NLMeans."""
@@ -4370,6 +4618,8 @@ class EncodePanel(QWidget):
         if self._closing or (genre := self._output_genre()) == self._command_genre:
             return
         self._command_genre = genre
+        self._sync_faces()   # genre « Animation » : visages laissés tels quels
+        self._sync_film_row()
         self.refresh_command_preview()
 
     @staticmethod
@@ -4527,10 +4777,11 @@ class EncodePanel(QWidget):
             resize=vs.resize,
             crop=vs.crop,
             filters=self._current_filter_settings(),
-            interpolation=vs.interpolation,
-            restoration=self._current_restore_settings(),
+            interpolation=self._chosen_interpolation(),
+            restoration=self._chosen_restoration(),
             sharpness=self._chosen_sharpness(),
             enhance=self._chosen_enhance(),
+            enhance_faces=self._faces_wanted,
             bake_dovi_fel=vs.bake_dovi_fel,
             fel_device=vs.fel_device,
             fel_precision=vs.fel_precision,
@@ -4957,6 +5208,7 @@ class EncodePanel(QWidget):
             entry_id=self._video_entry_id(track),
             state=state,
             source_video=self._video_track_for_entry(info, track),
+            info=info,
         )
         badges: list[str] = []
         target_codec = str(plan.target_codec or "copy").strip().lower()
@@ -5413,7 +5665,8 @@ class EncodePanel(QWidget):
             nlmeans_enabled=self._denoise_cb.isChecked() and self._denoise_filter() != "mvo-r2",
             nlmeans_strength=str(self._nlmeans_strength_combo.currentData() or "light"),
             nlmeans_profile=str(self._nlmeans_profile_combo.currentData() or "standard"),
-            denoise_filter=str(self._denoise_filter_combo.currentData() or "mvo-r2"),
+            denoise_filter="mvo-r2" if self._denoise_fallback and not self._denoise_cb.isChecked()
+            else str(self._denoise_filter_combo.currentData() or "mvo-r2"),
             chroma_smooth_enabled=self._chroma_cb.isChecked(),
             chroma_smooth_strength=str(self._chroma_strength_combo.currentData() or "medium"),
         )
@@ -5446,11 +5699,8 @@ class EncodePanel(QWidget):
             "bit_depth": self._bit_depth_combo.currentData() or "auto",
             "resize": self._current_resize_settings(),
             "crop": self._current_crop_settings(),
-            "filters": self._current_filter_settings(),
-            "interpolation": self._current_interpolation_settings(),
-            "restoration": self._current_restore_settings(),
-            "sharpness": self._chosen_sharpness(),
-            "enhance": self._chosen_enhance(),
+            **self._film_state(),
+            "film_paused": self._film_paused,
             "inject_hdr_meta": self._inject_hdr_cb.isChecked(),
             "hdr_disabled_by_codec": self._hdr_disabled_by_codec,
             "dynamic_hdr_disabled_by_codec": self._dynamic_hdr_disabled_by_codec,
@@ -5598,10 +5848,12 @@ class EncodePanel(QWidget):
             return ("DV", "10+")
         return ()
 
-    def _video_filter_badges_from_state(self, state: dict[str, object]) -> tuple[str, ...]:
+    def _video_filter_badges_from_state(self, state: dict[str, object], info: FileInfo | None = None) -> tuple[str, ...]:
         badges: list[str] = []
         if str(state.get("codec") or "").lower() == "copy":  # traitements du moteur mémorisés, sans effet en Copy
             state = {**state, "interpolation": None, "restoration": None, "sharpness": None, "enhance": False}
+        state = {**state, "interpolation": self._usable_interpolation(state.get("interpolation")),
+                 "restoration": self._usable_restoration(state.get("restoration"))}
         resize = VideoResizeSettings.from_value(state.get("resize"))
         crop = VideoCropSettings.from_value(state.get("crop"))
         filters = VideoFilterSettings.from_value(state.get("filters"))
@@ -5638,7 +5890,9 @@ class EncodePanel(QWidget):
             badges.append("Chroma")
         restoration = RestoreSettings.from_value(state.get("restoration"))
         if restoration.is_active():
-            badge = translate_text("Image améliorée") if enhanced else (
+            badge = translate_text("Image améliorée") + (
+                " + " + translate_text("visages") if self._usable_faces(state.get("enhance"), state.get("enhance_faces"), info)
+                else "") if enhanced else (
                 "MVO-R2 " + translate_text(_RESTORE_LEVEL_BADGES.get(restoration.level, "Auto")))
             if restoration.mode == "fast":
                 badge += " " + translate_text("Rapide")
@@ -5688,6 +5942,7 @@ class EncodePanel(QWidget):
         entry_id: str,
         state: dict[str, object],
         source_video: VideoTrack | None,
+        info: FileInfo | None = None,
     ) -> VideoTrackEncodePlan:
         source_hdr = source_video.hdr_type if source_video is not None else HDRType.NONE
         codec = str(state.get("codec") or "copy")
@@ -5726,7 +5981,7 @@ class EncodePanel(QWidget):
             codec_summary=summary,
             target_codec=codec,
             hdr_badges=self._video_hdr_badges_from_state(state, source_video=source_video),
-            filter_badges=self._video_filter_badges_from_state(state),
+            filter_badges=self._video_filter_badges_from_state(state, info),
             is_modified=is_modified,
         )
 
@@ -5742,6 +5997,7 @@ class EncodePanel(QWidget):
                     entry_id=entry_id,
                     state=state,
                     source_video=self._video_track_for_entry(info, track),
+                    info=info,
                 )
             )
         self._refresh_video_source_rows()
@@ -5813,11 +6069,7 @@ class EncodePanel(QWidget):
             self._apply_resize_settings(VideoResizeSettings.from_value(state.get("resize")))
             self._apply_crop_settings(VideoCropSettings.from_value(state.get("crop")))
             self._apply_filter_settings(VideoFilterSettings.from_value(state.get("filters")))
-            self._apply_interpolation_settings(FrameInterpolationSettings.from_value(state.get("interpolation")))
-            self._apply_denoise_settings(VideoFilterSettings.from_value(state.get("filters")),
-                                         RestoreSettings.from_value(state.get("restoration")))
-            self._apply_sharpness_settings(SharpnessSettings.from_value(state.get("sharpness")))
-            self._apply_enhance(state.get("enhance") is True)
+            self._apply_film_state(state)
             # Profil Dolby Vision avant les cases : leurs signaux lisent l'état complet de la piste.
             self._dovi_profile_choice = NORMALIZE_P81 if str(state.get("dovi_profile") or "0").strip() == NORMALIZE_P81 else "0"
             self._inject_hdr_cb.setChecked(bool(state.get("inject_hdr_meta")))
@@ -5865,6 +6117,7 @@ class EncodePanel(QWidget):
         self._sync_transform_controls_enabled()
         self._sync_hdr_metadata_provenance()
         self._apply_common_tonemap_choice()
+        self._sync_film_row()
 
     def _apply_resize_settings(self, resize: VideoResizeSettings) -> None:
         if not hasattr(self, "_resize_enabled_cb"):
@@ -6260,6 +6513,7 @@ class EncodePanel(QWidget):
             restoration=self._current_restore_settings(),
             sharpness=self._current_sharpness_settings(),
             enhance=self._usable_enhance(self._chosen_enhance()),
+            enhance_faces=self._usable_faces(self._chosen_enhance(), self._faces_wanted),
             inject_hdr_meta=inject_hdr_meta,
             master_display=master_display,
             max_cll=max_cll,
@@ -6291,7 +6545,7 @@ class EncodePanel(QWidget):
         return dataclasses.replace(
             video, interpolation=dataclasses.replace(video.interpolation, enabled=False),
             restoration=dataclasses.replace(video.restoration, enabled=False),
-            sharpness=dataclasses.replace(video.sharpness, enabled=False), enhance=False)
+            sharpness=dataclasses.replace(video.sharpness, enabled=False), enhance=False, enhance_faces=False)
 
     def _video_settings_from_state(
         self,
@@ -6301,8 +6555,12 @@ class EncodePanel(QWidget):
         state: dict[str, object],
     ) -> VideoEncodeSettings:
         return self._without_engine_in_copy(video_settings_from_state(
-            {**state, "sharpness": self._usable_sharpness(state.get("sharpness")),
-             "enhance": self._usable_enhance(state.get("enhance"))},
+            {**state, "interpolation": self._usable_interpolation(state.get("interpolation")),
+             "restoration": self._usable_restoration(state.get("restoration")),
+             "sharpness": self._usable_sharpness(state.get("sharpness")),
+             "enhance": self._usable_enhance(state.get("enhance")),
+             "enhance_faces": self._usable_faces(state.get("enhance"), state.get("enhance_faces"),
+                                                         file_info)},
             self._source_context(file_info, track),
             stream_index=int(track.mkv_tid),
             source_path=file_info.path,

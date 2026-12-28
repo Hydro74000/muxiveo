@@ -35,9 +35,11 @@ def add_encode_options(parser: argparse.ArgumentParser) -> None:
                             "(auto : light, renforcée par zone sur les images interpolées ; défaut : auto avec "
                             "l'interpolation, sinon off).")
     group.add_argument("--enhance", nargs="?", const="on", choices=("on", "off"),
-                       help="Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief, visages "
-                            "flous reconstruits si le moteur le propose (jamais pour un film d'animation) ; remplace "
+                       help="Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief ; remplace "
                             "--denoise et --sharpness.")
+    group.add_argument("--enhance-faces", nargs="?", const="on", choices=("on", "off"),
+                       help="Améliorer les visages flous, avec « Améliorer l'image » (activée au besoin) ; jamais pour un "
+                            "film d'animation (défaut : off).")
     group.add_argument("--interpolate", metavar="xN|CADENCE",
                        help="Interpolation MVO-RIFE : facteur (x2, x2.5…) ou cadence cible (60, 60000/1001).")
     group.add_argument("--interpolation-preset", choices=("fast", "balanced", "quality", "ultra", "light"))
@@ -125,9 +127,14 @@ def _video_spec(args: argparse.Namespace) -> dict[str, Any]:
     sharpness = getattr(args, "sharpness", None)
     if sharpness:
         spec["sharpness"] = {"enabled": False} if sharpness == "off" else {"enabled": True, "level": sharpness}
-    enhance = getattr(args, "enhance", None)
+    faces = getattr(args, "enhance_faces", None)
+    enhance = getattr(args, "enhance", None) or ("on" if faces == "on" else None)
+    if faces == "on" and enhance == "off":
+        raise JobError("--enhance-faces demande « Améliorer l'image » : retirer --enhance off.", EXIT_ARGS)
     if enhance == "on" and (denoise or sharpness):
         raise JobError("--enhance remplace --denoise et --sharpness : choisir l'un ou les autres.", EXIT_ARGS)
+    if faces:
+        spec["enhance_faces"] = faces == "on"
     if enhance or denoise or sharpness:  # débruitage ou netteté demandés : l'option du job ne les masque pas
         spec["enhance"] = enhance == "on"
     interpolate = getattr(args, "interpolate", None)

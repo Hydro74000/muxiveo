@@ -168,6 +168,8 @@ class VideoEncodeSpec(Model):
     sharpness: SharpnessSpec | None = None
     enhance: bool | None = field(default=None, description="« Améliorer l'image » : grain retiré, trame des tissus gardée, "
                                                            "netteté et relief ; remplace restoration, sharpness et NLMeans.")
+    enhance_faces: bool | None = field(default=None, description="Avec `enhance` : reconstruit aussi les visages flous "
+                                                                 "(jamais pour un film d'animation).")
     static_hdr: StaticHdrSpec | None = None
     dolby_vision: DolbyVisionSpec | None = None
     hdr10plus: Hdr10PlusSpec | None = None

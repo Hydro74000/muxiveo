@@ -137,6 +137,7 @@ from core.workflows.encode.interpolation import (
     decode_normalization_rate as _decode_normalization_rate,
     engine_filter_args as _engine_filter_args,
     enhance_support_errors as _enhance_support_errors,
+    rebuilds_faces as _rebuilds_faces,
     sharpen_support_errors as _sharpen_support_errors,
     RESTORE_DECODE_FORMAT as _RESTORE_DECODE_FORMAT,
     parse_rife_progress as _parse_rife_progress,
@@ -4494,6 +4495,9 @@ class EncodeWorkflow(QObject):
                     f"Piste vidéo #{index} — NLMeans sur le GPU intégré ({self.vulkan_capability().device}) : 10 bits "
                     "conservés, mais plus lent que le filtre processeur."
                 )
+            left = self._untouched_faces_reason(config, video)
+            if left:
+                messages.append(f"Piste vidéo #{index} — « Améliorer les visages » sans effet : {left}.")
             if video.restores() and _resolve_output_bit_depth(video) == 8:
                 # Grain retiré : les dégradés ne sont plus tramés par la source (D-h).
                 name = "« Améliorer l'image »" if video.enhance else "MVO-R2"
@@ -4503,6 +4507,16 @@ class EncodeWorkflow(QObject):
                 )
         messages.extend(self.size_target_warnings(config))
         return messages
+
+    def _untouched_faces_reason(self, config: EncodeConfig, video: VideoEncodeSettings) -> str:
+        """Raison pour laquelle les visages demandés resteront tels quels ("" : reconstruits, ou non demandés)."""
+        if not (video.enhance and video.enhance_faces and self._rife_bin):
+            return ""
+        if not _rebuilds_faces(_rife_capabilities(str(shutil.which(self._rife_bin) or self._rife_bin), self._probe_cancel_event)):
+            return "option absente du moteur vidéo MVO installé (à mettre à jour depuis la page Extensions)"
+        choice = video.restoration.animation
+        animated = choice == "on" or (choice == "auto" and self._is_animation(config, video))
+        return "film d'animation, dont les visages sont laissés tels quels" if animated else ""
 
     def _manual_input_warnings(self, config: EncodeConfig, video: VideoEncodeSettings) -> list[str]:
         """Réduction à 8 bits avant un filtre et marquage couleur contraire à l'image (``depth_policy``)."""

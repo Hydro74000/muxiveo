@@ -61,7 +61,7 @@ PER_SOURCE_HDR_KEYS: tuple[str, ...] = (
 PRESET_FIELDS: tuple[str, ...] = (
     "codec", "quality_mode", "rate_control", "crf", "cq", "bitrate_kbps", "target_size_mb", "preset",
     "extra_params", "bit_depth", "resize", "crop", "filters", "interpolation", "restoration",
-    "sharpness", "enhance",
+    "sharpness", "enhance", "enhance_faces",
     "bake_dovi_fel", "fel_device", "fel_precision", "fel_hdr10plus", "generate_hdr10plus", "tonemap_algorithm",
 )
 
@@ -609,6 +609,7 @@ def default_video_state(ctx: SourceVideoContext, env: EncoderEnvironment | None 
         "restoration": RestoreSettings(),
         "sharpness": SharpnessSettings(automatic=True),
         "enhance": False,
+        "enhance_faces": False,
         "inject_hdr_meta": is_hdr_source,
         "master_display": ctx.master_display,
         "max_cll": ctx.max_cll,
@@ -664,7 +665,10 @@ def _option_memory(state: Mapping[str, object], option: str) -> bool:
 
 
 def _keep_masked_filters(state: dict[str, object], own: Mapping[str, object]) -> None:
-    """« Améliorer l'image » propagée : débruitage et Netteté qu'elle remplace restent ceux de la piste ``own``."""
+    """« Améliorer l'image » propagée : débruitage et Netteté qu'elle remplace restent ceux de la piste ``own`` (ceux
+    qu'elle garde en réserve, améliorations coupées : ``film_paused``)."""
+    paused = own.get("film_paused")
+    own = paused if isinstance(paused, Mapping) else own
     for key in ("restoration", "sharpness"):
         if key in own:
             state[key] = own[key]
@@ -691,6 +695,10 @@ def propagate_state(template: Mapping[str, object], own: Mapping[str, object], c
         state[key] = own.get(key, "")
     if state.get("enhance"):
         _keep_masked_filters(state, own)
+    paused = state.get("film_paused")
+    if isinstance(paused, Mapping) and paused.get("enhance"):
+        state["film_paused"] = kept = dict(paused)
+        _keep_masked_filters(kept, own)
     state.pop("hdr_common", None)
     raw_common = template.get("hdr_common")
     common: Mapping[str, object] = raw_common if isinstance(raw_common, Mapping) else {}
@@ -781,6 +789,7 @@ def apply_preset_to_state(state: Mapping[str, object], preset: EncodePreset, ctx
             updated[key] = settings.quality_mode
         else:
             updated[key] = getattr(settings, key)
+    updated.pop("film_paused", None)   # améliorations coupées avant le preset : ses réglages les remplacent
     return normalize_video_state(updated, ctx, env)
 
 
@@ -855,6 +864,7 @@ def video_settings_from_state(
         sharpness=SharpnessSettings.from_value(state.get("sharpness")).resolved(
             interpolates=interpolates, supported=interpolates and env.supports_sharpness()),
         enhance=state.get("enhance") is True,
+        enhance_faces=state.get("enhance_faces") is True,
         inject_hdr_meta=inject_hdr_meta,
         master_display=master_display,
         max_cll=max_cll,

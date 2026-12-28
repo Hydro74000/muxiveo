@@ -389,6 +389,7 @@ def test_row_follows_the_engine(panel):
     _sync(panel, ("restore", "restore-sharpen"))
     assert not panel._sharpness_cb.isEnabled() and "mettre à jour" in panel._sharpness_cb.toolTip()
     _sync(panel)
+    panel._film_manual_rb.click()
     assert panel._sharpness_cb.isEnabled() and not panel._sharpness_cb.isChecked()
     panel._sharpness_cb.setChecked(True)
     _sync(panel, ("restore",))

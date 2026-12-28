@@ -101,7 +101,8 @@ def test_engine_command_without_interpolation_in_8_bits():
 
 @pytest.mark.parametrize("extra", [{}, {"interpolation": X2}, {"bit_depth": "8"}])
 def test_faces_are_only_added_to_the_recipe(extra):
-    plain, faces = _engine_args(_video(**extra)), _engine_args(_video(**extra), caps=_with_faces())
+    chosen = _video(enhance_faces=True, **extra)
+    plain, faces = _engine_args(_video(**extra), caps=_with_faces()), _engine_args(chosen, caps=_with_faces())
     assert faces.count("--faces") == 1 and [a for a in faces if a != "--faces"] == plain
 
 
@@ -109,8 +110,8 @@ def test_faces_of_animated_content_are_left_alone():
     """Réseau appris sur de vrais visages : genre « Animation » → recette sans ``--faces``, inchangée pour le reste."""
     source = InterpolationSource(width=3840, height=2160, transfer="smpte2084")
     with patch("core.workflows.encode.interpolation.rife_capabilities", return_value=_with_faces()):
-        by_genre = engine_filter_args(_video(), source, rife_bin="muxiveo-rife", animation=True)
-    video = _video()
+        by_genre = engine_filter_args(_video(enhance_faces=True), source, rife_bin="muxiveo-rife", animation=True)
+    video = _video(enhance_faces=True)
     resolved = replace(video, restoration=replace(video.restoration, animation="on"))
     assert video.restoration.animation == "auto"
     assert by_genre == _engine_args(resolved, caps=_with_faces()) == _engine_args(video)
@@ -157,10 +158,22 @@ def test_empty_genre_leaves_the_source_decide(tmp_path):
 
 def test_faces_need_the_option_and_every_model():
     for caps in (_with_faces(models=("yunet", "face-encoder")), _with_faces(options=OPTIONS)):
-        assert not rebuilds_faces(caps) and "--faces" not in _engine_args(_video(), caps=caps)
-    alone = VideoEncodeSettings(codec="libx265", restoration=RestoreSettings(enabled=True), interpolation=X2,
+        assert not rebuilds_faces(caps) and "--faces" not in _engine_args(_video(enhance_faces=True), caps=caps)
+    alone = VideoEncodeSettings(codec="libx265", enhance_faces=True, restoration=RestoreSettings(enabled=True), interpolation=X2,
                                 sharpness=SharpnessSettings(True, "strong"))
     assert "--faces" not in _engine_args(alone, caps=_with_faces())
+
+
+@pytest.mark.parametrize("caps,genre,word", [
+    (_with_faces(), "Drame", ""), (_with_faces(), "Animation", "film d'animation"), (_caps(), "Drame", "mettre à jour")])
+def test_launch_tells_when_faces_stay_untouched(tmp_path, caps, genre, word):
+    video = _video(enhance_faces=True, source_path=tmp_path / "film.mkv")
+    config = EncodeConfig(source=tmp_path / "film.mkv", output=tmp_path / "sortie.mkv", video=video, tag_overrides={"GENRE": genre})
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", rife_bin="muxiveo-rife")
+    with patch("core.workflows.encode.workflow._rife_capabilities", return_value=caps):
+        reason = workflow._untouched_faces_reason(config, video)
+        assert bool(reason) is bool(word) and word in reason
+        assert workflow._untouched_faces_reason(config, _video()) == ""
 
 
 # --- moteur installé --------------------------------------------------------
@@ -204,7 +217,12 @@ def _resolved(default: dict, track: dict | None = None) -> dict:
 def test_job_block():
     video = _resolved({"enhance": True, "restoration": {"level": "leger"}})
     assert video["enhance"] and video["restoration"]["level"] == "total" and video["sharpness"]["level"] == "enhance"
-    assert not _resolved({})["enhance"]
+    assert not _resolved({})["enhance"] and not video["enhance_faces"]
+    assert _resolved({"enhance": True, "enhance_faces": True})["enhance_faces"]
+    resolved = _resolve({"video": {"default": {"codec": "libx265", "enhance_faces": True}}})   # sans effet : annoncé
+    assert not resolved.video[0]["enhance_faces"] and any("enhance_faces" in warning for warning in resolved.warnings)
+    video = _resolved({"enhance": True, "enhance_faces": True}, {"sharpness": {"level": "light"}})
+    assert not video["enhance"] and not video["enhance_faces"]
     # piste plus précise que le défaut : ses réglages priment, sauf demande contraire
     video = _resolved({"enhance": True}, {"sharpness": {"level": "light"}})
     assert not video["enhance"] and video["sharpness"]["level"] == "light" and not video["restoration"]["enabled"]
@@ -218,7 +236,8 @@ def test_merged_documents_follow_the_same_rule():
     def merged(default: dict) -> dict:
         return deep_merge(model, {"encode": {"video": {"default": default}}})["encode"]["video"]["default"]
 
-    assert merged({"sharpness": {"level": "light"}}) == {"enhance": False, "crf": 18, "sharpness": {"level": "light"}}
+    assert merged({"sharpness": {"level": "light"}}) == {
+        "enhance": False, "enhance_faces": False, "crf": 18, "sharpness": {"level": "light"}}
     assert merged({"restoration": {"enabled": False}})["enhance"] is False and merged({"crf": 20})["enhance"] is True
     assert merged({"enhance": True, "sharpness": {"level": "light"}})["enhance"] is True
 
@@ -255,11 +274,16 @@ def test_cli():
     assert default("--enhance") == {"enhance": True} and default("--enhance", "off") == {"enhance": False}
     assert default("--sharpness", "light")["enhance"] is False    # l'option d'un job ne masque pas la demande
     assert "enhance" not in default("--crf", "20")
+    assert default("--enhance-faces") == {"enhance": True, "enhance_faces": True}
+    assert default("--enhance-faces", "off") == {"enhance_faces": False}
+    with pytest.raises(JobError, match="--enhance-faces demande"):
+        default("--enhance-faces", "--enhance", "off")
     with pytest.raises(JobError, match="--enhance remplace"):
         default("--enhance", "--denoise", "mvo-r2")
-    args = _args("--video-codec", "libx265", "--enhance")
+    args = _args("--video-codec", "libx265", "--enhance-faces")
     args.name, args.description = "p", ""
-    assert _preset_from_args(args)["enhance"] is True
+    preset = _preset_from_args(args)
+    assert preset["enhance"] is True and preset["enhance_faces"] is True
 
 
 # --- panneau Encodage -------------------------------------------------------
@@ -289,27 +313,22 @@ def test_option_greys_and_keeps_the_other_settings(panel):
     panel._apply_sharpness_settings(SharpnessSettings(True, "light"))
     before = panel._current_video_settings()
     assert not before.enhance
-    panel._enhance_cb.click()
+    panel._enhance_rb.click()
     video = panel._current_video_settings()
     assert video.enhance and video.restoration.level == "total" and video.sharpness.level == "enhance"
     assert not panel._denoise_row.isEnabled() and not panel._sharpness_row.isEnabled()
     badges = panel._video_filter_badges_from_state(panel._current_video_state())
     assert "Image améliorée" in badges and not any("Netteté" in b or "MVO-R2" in b for b in badges)
-    panel._enhance_cb.click()
+    panel._film_manual_rb.click()
     assert panel._current_video_settings() == before and panel._denoise_row.isEnabled()
 
 
-def test_tooltip_tells_about_faces_only_when_rebuilt(panel):
-    assert "visages" not in panel._enhance_cb.toolTip()
-    _sync(panel, _with_faces())
-    assert "visages flous" in panel._enhance_cb.toolTip()
-
-
 def test_choice_survives_an_engine_without_it(panel):
-    panel._enhance_cb.click()
+    panel._enhance_rb.click()
     _sync(panel, OLD)
-    assert not panel._enhance_cb.isEnabled() and "mettre à jour" in panel._enhance_cb.toolTip()
-    assert not panel._current_video_settings().enhance and panel._denoise_row.isEnabled()
+    assert not panel._enhance_rb.isEnabled() and "mettre à jour" in panel._enhance_rb.toolTip()
+    assert panel._enhance_rb.font().strikeOut() and panel._film_mode() == "none"
+    assert not panel._current_video_settings().enhance
     state = panel._current_video_state()
     assert state["enhance"] is True and "Image améliorée" not in panel._video_filter_badges_from_state(state)
     _sync(panel)
@@ -321,7 +340,7 @@ def test_preset_roundtrip_keeps_the_masked_settings(panel, tmp_path):
     panel._apply_sharpness_settings(SharpnessSettings(True, "strong"))
     panel._set_combo_data(panel._denoise_filter_combo, "nlmeans")
     panel._denoise_cb.setChecked(True)
-    panel._enhance_cb.click()
+    panel._enhance_rb.click()
     with patch("ui.panels.encode_panel.panel.QInputDialog.getText", return_value=("Net", True)):
         panel._save_profile()
     [saved] = [p for p in panel._profiles.load_all() if p.name == "Net"]
@@ -330,8 +349,8 @@ def test_preset_roundtrip_keeps_the_masked_settings(panel, tmp_path):
     for name in ("Ancien", "Net"):
         panel._refresh_profiles(select=name)
         panel._load_profile()
-        assert panel._enhance_cb.isChecked() is (name == "Net")
-    panel._enhance_cb.click()
+        assert panel._enhance_rb.isChecked() is (name == "Net")
+    panel._film_manual_rb.click()
     video = panel._current_video_settings()
     assert video.sharpness == SharpnessSettings(True, "strong") and video.filters.nlmeans_enabled
 

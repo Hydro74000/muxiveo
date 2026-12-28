@@ -84,7 +84,7 @@ _PLAN_FIELDS = (
     "codec", "rate_control", "quality_mode", "crf", "cq", "bitrate_kbps", "target_size_mb", "preset", "extra_params",
     "bit_depth", "inject_hdr_meta", "master_display", "max_cll", "static_hdr_metadata_analysis_request", "copy_dv",
     "dovi_profile", "copy_hdr10plus", "generate_hdr10plus", "bake_dovi_fel", "fel_precision", "fel_device", "fel_hdr10plus",
-    "tonemap_to_sdr", "tonemap_algorithm", "enhance",
+    "tonemap_to_sdr", "tonemap_algorithm", "enhance", "enhance_faces",
 )
 
 CropDetector = Callable[..., tuple[int, int, int, int]]
@@ -219,7 +219,9 @@ def apply_video_spec(state: dict[str, object], spec: VideoEncodeSpec,
     if spec.enhance is not None:
         state["enhance"] = spec.enhance
     elif spec.restoration is not None or spec.sharpness is not None:
-        state["enhance"] = False  # couche plus précise : ses réglages priment sur l'option d'un preset
+        state["enhance"] = state["enhance_faces"] = False  # couche plus précise : prime sur l'option d'un preset
+    if spec.enhance_faces is not None:
+        state["enhance_faces"] = spec.enhance_faces
     if spec.static_hdr is not None and spec.static_hdr.estimate is not None:
         # Analyse HDR10 P5→P8.1 (règle du panneau : sur champs vides) : valeurs de la source, aucune saisie, HDR10
         # injecté. Une couche la demande ou la retire en entier (les fusions de documents l'isolent, ``json_io``).
@@ -470,6 +472,8 @@ def resolve_encode(
                                              bluray_dolby_vision_pair=track.bluray_dolby_vision is not None)
         if block.target_size_mb is not None and settings.quality_mode == QualityMode.SIZE:
             settings = dataclasses.replace(settings, target_size_mb=block.target_size_mb)
+        if not settings.enhance and settings.codec != "copy" and any(layer.enhance_faces for layer in layers):
+            warnings.append(f"{label} : visages non améliorés (enhance_faces demande enhance)")
         video_tracks.append(settings)
         video_plan.append(_plan_entry(source, track, settings))
     audio_tracks, audio_plan = _audio_settings(remux_config, infos, block.audio, config)

@@ -4067,10 +4067,6 @@
     "fra": "Débruitage",
     "eng": "Denoise"
   },
-  "Filtre de débruitage utilisé.": {
-    "fra": "Filtre de débruitage utilisé.",
-    "eng": "Selected denoise filter."
-  },
   "Intensité du débruitage NLMeans.": {
     "fra": "Intensité du débruitage NLMeans.",
     "eng": "NLMeans denoise intensity."
@@ -9495,49 +9491,9 @@
     "fra": "Fort",
     "eng": "Strong"
   },
-  "Mode : Rapide": {
-    "fra": "Mode : Rapide",
-    "eng": "Mode: Fast"
-  },
-  "Animation : Auto": {
-    "fra": "Animation : Auto",
-    "eng": "Animation: Auto"
-  },
-  "Animation : Oui": {
-    "fra": "Animation : Oui",
-    "eng": "Animation: Yes"
-  },
-  "Animation : Non": {
-    "fra": "Animation : Non",
-    "eng": "Animation: No"
-  },
-  "Auto : le grain retiré est dosé plan par plan d'après le grain mesuré ; un cran vers Fort pour un contenu animé.": {
-    "fra": "Auto : le grain retiré est dosé plan par plan d'après le grain mesuré ; un cran vers Fort pour un contenu animé.",
-    "eng": "Auto: the amount of grain removed is set shot by shot from the measured grain; one step towards Strong for animated content."
-  },
-  "Léger : retire moins de grain, texture d'origine davantage préservée.": {
-    "fra": "Léger : retire moins de grain, texture d'origine davantage préservée.",
-    "eng": "Light: removes less grain, preserving more of the original texture."
-  },
-  "Moyen : équilibre entre retrait du grain et texture, dosé plan par plan.": {
-    "fra": "Moyen : équilibre entre retrait du grain et texture, dosé plan par plan.",
-    "eng": "Medium: balance between grain removal and texture, set shot by shot."
-  },
-  "Fort : retire le plus de grain, pour les grains épais ou le bruit numérique marqué.": {
-    "fra": "Fort : retire le plus de grain, pour les grains épais ou le bruit numérique marqué.",
-    "eng": "Strong: removes the most grain, for thick grain or heavy digital noise."
-  },
   "Mode rapide : flux optique calculé au quart de la définition au lieu de la moitié ; plus rapide, perte de qualité très faible.": {
     "fra": "Mode rapide : flux optique calculé au quart de la définition au lieu de la moitié ; plus rapide, perte de qualité très faible.",
     "eng": "Fast mode: optical flow computed at a quarter of the resolution instead of half; faster, with a very small quality loss."
-  },
-  "Contenu animé : le niveau Auto retire un cran de plus. Auto : d'après le genre « Animation » de la fiche TMDB de la sortie, sinon de la source.": {
-    "fra": "Contenu animé : le niveau Auto retire un cran de plus. Auto : d'après le genre « Animation » de la fiche TMDB de la sortie, sinon de la source.",
-    "eng": "Animated content: the Auto level removes one step more. Auto: from the “Animation” genre of the output's TMDB record, otherwise of the source."
-  },
-  "Sans effet hors du niveau Auto : le niveau choisi s'applique tel quel.": {
-    "fra": "Sans effet hors du niveau Auto : le niveau choisi s'applique tel quel.",
-    "eng": "No effect outside the Auto level: the chosen level applies as is."
   },
   "Retire le grain et le bruit : MVO-R2 (réseau appris, GPU) par défaut, ou NLMeans (FFmpeg).": {
     "fra": "Retire le grain et le bruit : MVO-R2 (réseau appris, GPU) par défaut, ou NLMeans (FFmpeg).",
@@ -9579,10 +9535,6 @@
     "fra": "MVO-R2 absent du moteur vidéo MVO installé : le mettre à jour (page Extensions).",
     "eng": "MVO-R2 missing from the installed MVO video engine: update it (Extensions page)."
   },
-  "Mode rapide absent du moteur vidéo MVO installé : le mettre à jour (page Extensions).": {
-    "fra": "Mode rapide absent du moteur vidéo MVO installé : le mettre à jour (page Extensions).",
-    "eng": "Fast mode missing from the installed MVO video engine: update it (Extensions page)."
-  },
   "Moteur vidéo MVO (débruitage MVO-R2, interpolation MVO-RIFE) : chemin utilisé seulement sans l'extension (page Extensions), prioritaire.": {
     "fra": "Moteur vidéo MVO (débruitage MVO-R2, interpolation MVO-RIFE) : chemin utilisé seulement sans l'extension (page Extensions), prioritaire.",
     "eng": "MVO video engine (MVO-R2 denoising, MVO-RIFE interpolation): path used only without the extension (Extensions page), takes precedence."
@@ -9622,6 +9574,162 @@
   "Force : Auto": {
     "fra": "Force : Auto",
     "eng": "Strength: Auto"
+  },
+  "Améliorations MVO-Film": {
+    "fra": "Améliorations MVO-Film",
+    "eng": "MVO-Film Enhancements"
+  },
+  "Paramètres…": {
+    "fra": "Paramètres…",
+    "eng": "Settings…"
+  },
+  "Fluidité": {
+    "fra": "Fluidité",
+    "eng": "Motion"
+  },
+  "visages": {
+    "fra": "visages",
+    "eng": "faces"
+  },
+  "Améliorer l'image (automatique)": {
+    "fra": "Améliorer l'image (automatique)",
+    "eng": "Enhance picture (automatic)"
+  },
+  "Améliorer les visages": {
+    "fra": "Améliorer les visages",
+    "eng": "Enhance faces"
+  },
+  "Réglages manuels": {
+    "fra": "Réglages manuels",
+    "eng": "Manual settings"
+  },
+  "Ne pas modifier": {
+    "fra": "Ne pas modifier",
+    "eng": "Leave unchanged"
+  },
+  "Interpolation d'images, débruitage, netteté et amélioration de l'image par le moteur vidéo MVO. Décochée : tout est désactivé et les réglages sont gardés.": {
+    "fra": "Interpolation d'images, débruitage, netteté et amélioration de l'image par le moteur vidéo MVO. Décochée : tout est désactivé et les réglages sont gardés.",
+    "eng": "Frame interpolation, denoising, sharpness and picture enhancement by the MVO video engine. Unticked: everything is off and the settings are kept."
+  },
+  "Image nette, contrastée et sans grain : retire tout le grain en gardant la trame des tissus et les traits fins, puis accentue les contours et le relief de toutes les images, sans halo. Remplace le débruitage et la netteté des réglages manuels, qui sont gardés. Sortie en 10 bits en profondeur Auto.": {
+    "fra": "Image nette, contrastée et sans grain : retire tout le grain en gardant la trame des tissus et les traits fins, puis accentue les contours et le relief de toutes les images, sans halo. Remplace le débruitage et la netteté des réglages manuels, qui sont gardés. Sortie en 10 bits en profondeur Auto.",
+    "eng": "Sharp, contrasted, grain-free picture: removes all the grain while keeping fabric texture and fine lines, then accentuates edges and relief on every frame, without halos. Replaces the denoising and sharpness of the manual settings, which are kept. 10-bit output with Auto depth."
+  },
+  "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets restent tels quels. Le rendu peut manquer de naturel sur de très vieux films : à vérifier avec un aperçu.": {
+    "fra": "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets restent tels quels. Le rendu peut manquer de naturel sur de très vieux films : à vérifier avec un aperçu.",
+    "eng": "Blurry faces regain their detail, dosed according to their blur; faces that are already sharp are left as they are. The result may look unnatural on very old films: check it with a preview."
+  },
+  "Débruitage et netteté choisis et réglés séparément.": {
+    "fra": "Débruitage et netteté choisis et réglés séparément.",
+    "eng": "Denoising and sharpness chosen and adjusted separately."
+  },
+  "Le grain et la netteté du film restent tels quels. Tant que vous n'avez rien choisi, l'interpolation active d'elle-même la netteté Auto ; choisir « Ne pas modifier » la retire.": {
+    "fra": "Le grain et la netteté du film restent tels quels. Tant que vous n'avez rien choisi, l'interpolation active d'elle-même la netteté Auto ; choisir « Ne pas modifier » la retire.",
+    "eng": "The film's grain and sharpness are left as they are. Until you make a choice, interpolation turns on Auto sharpness by itself; choosing “Leave unchanged” removes it."
+  },
+  "Sans effet avec « Améliorer l'image » ou « Ne pas modifier » : choisir « Réglages manuels ».": {
+    "fra": "Sans effet avec « Améliorer l'image » ou « Ne pas modifier » : choisir « Réglages manuels ».",
+    "eng": "No effect with “Enhance picture” or “Leave unchanged”: choose “Manual settings”."
+  },
+  "À utiliser avec « Améliorer l'image ».": {
+    "fra": "À utiliser avec « Améliorer l'image ».",
+    "eng": "To be used with “Enhance picture”."
+  },
+  "Film d'animation (d'après son genre) : les visages dessinés sont laissés tels quels.": {
+    "fra": "Film d'animation (d'après son genre) : les visages dessinés sont laissés tels quels.",
+    "eng": "Animated film (according to its genre): drawn faces are left as they are."
+  },
+  "« Améliorer les visages » absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).": {
+    "fra": "« Améliorer les visages » absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).",
+    "eng": "“Enhance faces” is missing from the installed MVO video engine: update it (Extensions page)."
+  },
+  "Auto : le grain retiré est dosé plan par plan d'après le grain mesuré ; un cran vers Forte pour un contenu animé.": {
+    "fra": "Auto : le grain retiré est dosé plan par plan d'après le grain mesuré ; un cran vers Forte pour un contenu animé.",
+    "eng": "Auto: the grain removed is dosed shot by shot from the measured grain; one step towards Strong for animated content."
+  },
+  "Légère : retire moins de grain, texture d'origine davantage préservée.": {
+    "fra": "Légère : retire moins de grain, texture d'origine davantage préservée.",
+    "eng": "Light: removes less grain, original texture better preserved."
+  },
+  "Moyenne : équilibre entre retrait du grain et texture, dosé plan par plan.": {
+    "fra": "Moyenne : équilibre entre retrait du grain et texture, dosé plan par plan.",
+    "eng": "Medium: balance between grain removal and texture, dosed shot by shot."
+  },
+  "Forte : retire le plus de grain, pour les grains épais ou le bruit numérique marqué.": {
+    "fra": "Forte : retire le plus de grain, pour les grains épais ou le bruit numérique marqué.",
+    "eng": "Strong: removes the most grain, for coarse grain or marked digital noise."
+  },
+  "Force : Ultra légère": {
+    "fra": "Force : Ultra légère",
+    "eng": "Strength: Ultra light"
+  },
+  "Profil : Standard": {
+    "fra": "Profil : Standard",
+    "eng": "Profile: Standard"
+  },
+  "Profil : Grain": {
+    "fra": "Profil : Grain",
+    "eng": "Profile: Grain"
+  },
+  "Profil : Animation": {
+    "fra": "Profil : Animation",
+    "eng": "Profile: Animation"
+  },
+  "Profil : Mouvements rapides": {
+    "fra": "Profil : Mouvements rapides",
+    "eng": "Profile: Fast motion"
+  },
+  "Profil : Sprite": {
+    "fra": "Profil : Sprite",
+    "eng": "Profile: Sprite"
+  },
+  "Vitesse : Auto": {
+    "fra": "Vitesse : Auto",
+    "eng": "Speed: Auto"
+  },
+  "Vitesse : Qualité": {
+    "fra": "Vitesse : Qualité",
+    "eng": "Speed: Quality"
+  },
+  "Vitesse : Rapide": {
+    "fra": "Vitesse : Rapide",
+    "eng": "Speed: Fast"
+  },
+  "Vitesse Auto : Rapide au-delà de 2560 px de large (UHD), Qualité en dessous.": {
+    "fra": "Vitesse Auto : Rapide au-delà de 2560 px de large (UHD), Qualité en dessous.",
+    "eng": "Auto speed: Fast above 2560 px wide (UHD), Quality below."
+  },
+  "Vitesse Qualité : flux optique calculé à la moitié de la définition.": {
+    "fra": "Vitesse Qualité : flux optique calculé à la moitié de la définition.",
+    "eng": "Quality speed: optical flow computed at half the resolution."
+  },
+  "Vitesse Rapide : flux optique calculé au quart de la définition ; plus rapide, perte de qualité très faible.": {
+    "fra": "Vitesse Rapide : flux optique calculé au quart de la définition ; plus rapide, perte de qualité très faible.",
+    "eng": "Fast speed: optical flow computed at a quarter of the resolution; faster, very small quality loss."
+  },
+  "Vitesse Rapide absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).": {
+    "fra": "Vitesse Rapide absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).",
+    "eng": "Fast speed is missing from the installed MVO video engine: update it (Extensions page)."
+  },
+  "--enhance-faces demande « Améliorer l'image » : retirer --enhance off.": {
+    "fra": "--enhance-faces demande « Améliorer l'image » : retirer --enhance off.",
+    "eng": "--enhance-faces needs “Enhance picture”: remove --enhance off."
+  },
+  "Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief ; remplace --denoise et --sharpness.": {
+    "fra": "Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief ; remplace --denoise et --sharpness.",
+    "eng": "Enhance picture: grain removed, fabric texture kept, sharpness and relief; replaces --denoise and --sharpness."
+  },
+  "Améliorer les visages flous, avec « Améliorer l'image » (activée au besoin) ; jamais pour un film d'animation (défaut : off).": {
+    "fra": "Améliorer les visages flous, avec « Améliorer l'image » (activée au besoin) ; jamais pour un film d'animation (défaut : off).",
+    "eng": "Enhance blurry faces, with “Enhance picture” (turned on if needed); never for an animated film (default: off)."
+  },
+  "Piste vidéo #{index} — « Améliorer les visages » sans effet : option absente du moteur vidéo MVO installé (à mettre à jour depuis la page Extensions).": {
+    "fra": "Piste vidéo #{index} — « Améliorer les visages » sans effet : option absente du moteur vidéo MVO installé (à mettre à jour depuis la page Extensions).",
+    "eng": "Video track #{index} — “Enhance faces” has no effect: option missing from the installed MVO video engine (update it from the Extensions page)."
+  },
+  "Piste vidéo #{index} — « Améliorer les visages » sans effet : film d'animation, dont les visages sont laissés tels quels.": {
+    "fra": "Piste vidéo #{index} — « Améliorer les visages » sans effet : film d'animation, dont les visages sont laissés tels quels.",
+    "eng": "Video track #{index} — “Enhance faces” has no effect: animated film, whose faces are left as they are."
   },
   "Force : Légère": {
     "fra": "Force : Légère",
@@ -9703,14 +9811,6 @@
     "fra": "« Améliorer l'image » absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).",
     "eng": "“Enhance picture” is missing from the installed MVO video engine: update it (Extensions page)."
   },
-  "Image nette, contrastée et sans grain : retire tout le grain en gardant la trame des tissus et les traits fins, puis accentue les contours et le relief de toutes les images, sans halo. Remplace le débruitage et la Netteté ci-dessous, dont les réglages sont gardés. Sortie en 10 bits en profondeur Auto.": {
-    "fra": "Image nette, contrastée et sans grain : retire tout le grain en gardant la trame des tissus et les traits fins, puis accentue les contours et le relief de toutes les images, sans halo. Remplace le débruitage et la Netteté ci-dessous, dont les réglages sont gardés. Sortie en 10 bits en profondeur Auto.",
-    "eng": "Sharp, contrasty, grain-free picture: removes all grain while keeping fabric weave and fine lines, then brings out edges and texture depth in every frame, with no halos. Replaces the denoising and Sharpness settings below, which are kept. 10-bit output with Auto depth."
-  },
-  "Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief, visages flous reconstruits si le moteur le propose (jamais pour un film d'animation) ; remplace --denoise et --sharpness.": {
-    "fra": "Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief, visages flous reconstruits si le moteur le propose (jamais pour un film d'animation) ; remplace --denoise et --sharpness.",
-    "eng": "Enhance picture: grain removed, fabric weave kept, sharpness and texture depth, blurred faces rebuilt if the engine supports it (never in animated films); replaces --denoise and --sharpness."
-  },
   "préparation du Blu-ray": {
     "fra": "préparation du Blu-ray",
     "eng": "Blu-ray preparation"
@@ -9770,34 +9870,6 @@
   "Espace disque nécessaire non estimé : {detail}": {
     "fra": "Espace disque nécessaire non estimé : {detail}",
     "eng": "Required disk space not estimated: {detail}"
-  },
-  "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets et ceux des films d'animation restent tels quels.": {
-    "fra": "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets et ceux des films d'animation restent tels quels.",
-    "eng": "Blurred faces regain their detail, in proportion to their blur; faces that are already sharp and those in animated films are left as they are."
-  },
-  "Netteté : Compensée": {
-    "fra": "Netteté : Compensée",
-    "eng": "Sharpness: Compensated"
-  },
-  "Netteté : Telle quelle": {
-    "fra": "Netteté : Telle quelle",
-    "eng": "Sharpness: As is"
-  },
-  "Compensation de netteté : rend une petite part du détail fin que le débruitage a retiré, seulement là où il est stable d'une image à l'autre (jamais le grain, jamais plus que ce qui a été retiré).": {
-    "fra": "Compensation de netteté : rend une petite part du détail fin que le débruitage a retiré, seulement là où il est stable d'une image à l'autre (jamais le grain, jamais plus que ce qui a été retiré).",
-    "eng": "Sharpness compensation: restores a small part of the fine detail removed by denoising, only where it is stable from frame to frame (never the grain, never more than what was removed)."
-  },
-  "Compensation de netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).": {
-    "fra": "Compensation de netteté absente du moteur vidéo MVO installé : le mettre à jour (page Extensions).",
-    "eng": "Sharpness compensation is missing from the installed MVO video engine: update it (Extensions page)."
-  },
-  "Mode Auto : rapide au-delà de 2560 px de large (UHD), normal en dessous. Mode rapide : flux optique calculé au quart de la définition au lieu de la moitié ; plus rapide, perte de qualité très faible.": {
-    "fra": "Mode Auto : rapide au-delà de 2560 px de large (UHD), normal en dessous. Mode rapide : flux optique calculé au quart de la définition au lieu de la moitié ; plus rapide, perte de qualité très faible.",
-    "eng": "Auto mode: fast above 2560 px wide (UHD), normal below. Fast mode: optical flow computed at a quarter of the resolution instead of half; faster, with a very small quality loss."
-  },
-  "Mode : Auto": {
-    "fra": "Mode : Auto",
-    "eng": "Mode: Auto"
   },
   "{label} {done} : {path}.": {
     "fra": "{label} {done} : {path}.",

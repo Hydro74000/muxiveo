@@ -155,14 +155,14 @@ When recompression, codec conversion, or size reduction is needed, the Encoding 
 ---
 
 ### 🧽 AI Denoising (MVO-R2)
-*Learned denoiser of the MVO video engine, default "Denoise" filter of the Encoding panel.*
+*Learned denoiser of the MVO video engine. Denoising, sharpness, picture enhancement and interpolation are set in a single window: Encoding panel, Filters, "MVO-Film Enhancements".*
 
 * **Temporal window**: each frame is denoised from 5 frames aligned by the network's own optical flow; grain and noise go, detail confirmed by neighbouring frames stays.
-* **Per-shot Auto**: strength follows the measured grain of each shot (a clean source is barely touched); Light, Medium and Strong levels, Animation setting, fast mode (automatic in UHD).
+* **Per-shot Auto**: strength follows the measured grain of each shot (a clean source is barely touched); Light, Medium or Strong on request, animated films recognised by their genre, Fast speed automatic in UHD.
 * **Sharpness compensation**: restores part of the fine detail removed, only where it is stable from frame to frame.
 * **HDR, Dolby Vision, FEL**: 10-bit processing, MaxCLL / MaxFALL kept or measured on the denoised picture, dynamic metadata copied and checked; denoising then interpolation in a single pass.
 * **Sharpness** (Auto by default with interpolation, can be unticked; Light, Medium or Strong on request): sharpens edges and textures in every frame as the last processing step, with no halos and no highlight overshoot; in Auto, the strength adapts area by area on interpolated frames to match the detail of the film's own frames.
-* **Enhance picture** (one checkbox, off by default): sharp, contrasty, grain-free picture; removes all grain while keeping fabric weave and fine lines, then brings out edges and texture depth in every frame, with no halos. Replaces denoising and Sharpness, whose settings are kept.
+* **Enhance picture** (automatic, off by default): sharp, contrasty, grain-free picture; removes all grain while keeping fabric weave and fine lines, then brings out edges and texture depth in every frame, with no halos. Replaces denoising and Sharpness, whose settings are kept. “Enhance faces” option (off by default, recent video engine): gives blurry faces their detail back.
 
 > 📖 See the [MVO-R2 Denoising Guide](https://github.com/Hydro74000/Muxiveo/wiki/Debruitage-MVO-R2).
 

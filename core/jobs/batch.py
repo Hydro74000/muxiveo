@@ -95,7 +95,7 @@ def _without(spec: dict[str, Any], overridden: dict[str, Any]) -> dict[str, Any]
     kept: dict[str, Any] = {}
     enhanced, plain = overridden.get("enhance") is True, drops_enhancement(spec, overridden)
     for key, value in spec.items():
-        if (enhanced and key in ("restoration", "sharpness")) or (plain and key == "enhance"):
+        if (enhanced and key in ("restoration", "sharpness")) or (plain and key in ("enhance", "enhance_faces")):
             continue    # « Améliorer l'image » et les réglages qu'elle remplace : la surcharge l'emporte
         if key not in overridden or key == "select":
             kept[key] = value

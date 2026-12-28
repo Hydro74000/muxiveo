@@ -217,7 +217,7 @@ def capture_detail(scene, win, reference_info, page, settle, save, basename, tex
         encode._interp_cb.setChecked(True)
         encode._set_combo_data(encode._interp_factor_combo, "2.5")
         encode._set_combo_data(encode._interp_quality_combo, "quality")
-        target = encode._interp_cb
+        target = encode._film_cb
     else:
         encode._set_combo_data(encode._mode_combo, "size")
         encode._size_edit.setText("4000")

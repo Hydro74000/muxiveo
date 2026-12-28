@@ -102,4 +102,5 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
             merged[key] = value
     if drops_enhancement(base, override):
         merged["enhance"] = False
+        merged["enhance_faces"] = override.get("enhance_faces") is True
     return merged

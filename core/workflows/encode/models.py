@@ -400,9 +400,9 @@ def with_enhancement(video: "VideoEncodeSettings") -> "VideoEncodeSettings":
     place du débruitage et de la Netteté de la piste ; sans effet en Copy, où les réglages masqués ne s'appliquent pas
     non plus. Contenu animé (genre) : visages jamais reconstruits (``interpolation.engine_filter_args``)."""
     if not video.enhance:
-        return video
+        return replace(video, enhance_faces=False) if video.enhance_faces else video
     if video.codec == "copy":
-        return replace(video, enhance=False, restoration=replace(video.restoration, enabled=False),
+        return replace(video, enhance=False, enhance_faces=False, restoration=replace(video.restoration, enabled=False),
                        sharpness=replace(video.sharpness, enabled=False),
                        filters=replace(video.filters, nlmeans_enabled=False))
     return replace(video,
@@ -459,6 +459,7 @@ class VideoEncodeSettings:
     restoration:      RestoreSettings = field(default_factory=RestoreSettings)
     sharpness:        SharpnessSettings = field(default_factory=SharpnessSettings)
     enhance:          bool         = False  # « Améliorer l'image » : remplace les deux précédents (with_enhancement)
+    enhance_faces:    bool         = False  # avec « Améliorer l'image » : reconstruit aussi les visages flous
     # HDR statique
     inject_hdr_meta:  bool         = False
     master_display:   str          = ""   # ex. "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(40000000,50)"
@@ -836,6 +837,7 @@ class EncodePreset:
     restoration:                RestoreSettings = field(default_factory=RestoreSettings)
     sharpness:                  SharpnessSettings = field(default_factory=lambda: SharpnessSettings(automatic=True))
     enhance:                    bool = False
+    enhance_faces:              bool = False
     inject_hdr_meta:            bool = False
     fel_device: str = "auto"
     fel_precision: str = "exact"  # Profils antérieurs : Lent (recommandé).
@@ -884,6 +886,7 @@ class EncodePreset:
             restoration=self.restoration,
             sharpness=self.sharpness,
             enhance=self.enhance is True,
+            enhance_faces=self.enhance_faces is True,
             inject_hdr_meta=self.inject_hdr_meta,
             bake_dovi_fel=self.bake_dovi_fel,
             fel_device=self.fel_device,

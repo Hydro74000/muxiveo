@@ -64,7 +64,11 @@ def test_unavailable_engine_falls_back_to_nlmeans_without_substitution(panel, mo
     monkeypatch.setattr(panel, "_interpolation_tool_available", lambda: False)
     _sync(panel, _caps())
     assert not _r2_item_enabled(panel) and "non installé" in _tip(panel, "mvo-r2")
-
+    # choix gardé dans l'état de la piste, jamais au lancement ; rétabli avec le moteur
+    assert panel._film_state()["restoration"].enabled and not panel._current_video_settings().restores()
+    monkeypatch.setattr(panel, "_interpolation_tool_available", lambda: True)
+    _sync(panel, _caps())
+    assert panel._current_video_settings().restores()
 
 
 def test_user_choice_of_nlmeans_survives_engine_changes(panel):
@@ -76,7 +80,7 @@ def test_user_choice_of_nlmeans_survives_engine_changes(panel):
 
 def test_options_follow_the_selected_filter(panel):
     _sync(panel, _caps())
-    r2 = (panel._restore_level_combo, panel._restore_mode_combo, panel._restore_animation_combo)
+    r2 = (panel._restore_level_combo, panel._restore_mode_combo)
     nlmeans = (panel._nlmeans_strength_combo, panel._nlmeans_profile_combo)
     assert all(not w.isHidden() for w in r2) and all(w.isHidden() for w in nlmeans)
     panel._denoise_cb.setChecked(True)
@@ -87,23 +91,25 @@ def test_options_follow_the_selected_filter(panel):
     assert not panel._current_restore_settings().enabled
 
 
+def _fast_item(panel: EncodePanel):
+    return panel._restore_mode_combo.model().item(panel._restore_mode_combo.findData("fast"))
+
+
 def test_fast_mode_needs_its_graphs(panel):
     _sync(panel, _caps(models=("r2",)))
     panel._apply_denoise_settings(VideoFilterSettings(), RestoreSettings(enabled=True, mode="fast"))
-    assert not panel._restore_mode_combo.isEnabled()
+    assert not _fast_item(panel).isEnabled() and _fast_item(panel).font().strikeOut()
     assert panel._current_restore_settings().mode == "auto"  # rapide indisponible : Auto (→ normal)
     _sync(panel, _caps())
-    assert panel._restore_mode_combo.isEnabled() and panel._current_restore_settings().mode == "fast"
+    assert _fast_item(panel).isEnabled() and panel._current_restore_settings().mode == "fast"
 
 
-def test_settings_roundtrip_and_animation_only_for_auto(panel):
+def test_settings_roundtrip(panel):
     _sync(panel, _caps())
-    settings = RestoreSettings(enabled=True, level="fort", mode="fast", animation="off")
-    panel._apply_denoise_settings(VideoFilterSettings(), settings)
+    settings = RestoreSettings(enabled=True, level="fort", mode="fast")
+    # ancien preset : animation d'après le genre et compensation de netteté toujours actives
+    panel._apply_denoise_settings(VideoFilterSettings(), replace(settings, animation="off", sharpen=False))
     assert panel._current_restore_settings() == settings
-    assert not panel._restore_animation_combo.isEnabled()
-    panel._restore_level_combo.setCurrentIndex(panel._restore_level_combo.findData("auto"))
-    assert panel._restore_animation_combo.isEnabled()
     panel._denoise_cb.setChecked(False)
     assert not panel._current_restore_settings().enabled
 
@@ -130,6 +136,7 @@ def test_apply_restores_the_effective_filter(panel):
 
 
 def test_badge_and_modified_state(panel):
+    _sync(panel, _caps())
     badges = panel._video_filter_badges_from_state({"restoration": RestoreSettings(enabled=True, level="fort", mode="fast")})
     assert "MVO-R2 Fort Rapide" in badges
     assert not any("MVO-R2" in badge for badge in panel._video_filter_badges_from_state({"restoration": RestoreSettings()}))
@@ -181,30 +188,16 @@ def test_profile_roundtrip(panel, tmp_path):
     _sync(panel, _caps())
     panel._profiles = ProfileManager(tmp_path / "profiles")
     panel._profiles.save(EncodePreset(name="grain", codec="libx265",
-                                      restoration=RestoreSettings(enabled=True, level="leger", animation="on")))
+                                      restoration=RestoreSettings(enabled=True, level="leger")))
     panel._profiles.save(EncodePreset(name="nlm", codec="libx265",
                                       filters=VideoFilterSettings(nlmeans_enabled=True, denoise_filter="nlmeans")))
     panel._refresh_profiles(select="grain")
     panel._load_profile()
-    assert panel._current_restore_settings() == RestoreSettings(enabled=True, level="leger", animation="on")
+    assert panel._current_restore_settings() == RestoreSettings(enabled=True, level="leger")
     panel._refresh_profiles(select="nlm")
     panel._load_profile()
     assert panel._denoise_filter() == "nlmeans" and panel._current_filter_settings().nlmeans_enabled
     assert not panel._current_restore_settings().enabled
-
-
-def test_sharpen_option_follows_the_engine(panel):
-    _sync(panel, _caps())
-    assert not panel._restore_sharpen_combo.isEnabled() and "mettre à jour" in panel._restore_sharpen_combo.toolTip()
-    _sync(panel, _caps(options=("restore", "restore-sharpen")))
-    assert panel._restore_sharpen_combo.isEnabled() and not panel._restore_sharpen_combo.isHidden()
-    panel._apply_denoise_settings(VideoFilterSettings(), RestoreSettings(enabled=True, sharpen=False))
-    assert panel._current_restore_settings().sharpen is False
-    panel._apply_denoise_settings(VideoFilterSettings(), RestoreSettings(enabled=True))
-    assert panel._current_restore_settings().sharpen is True
-    panel._denoise_cb.setChecked(True)
-    panel._set_combo_data(panel._denoise_filter_combo, "nlmeans")
-    assert panel._restore_sharpen_combo.isHidden()
 
 
 def test_mode_defaults_to_auto(panel):
