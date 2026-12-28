@@ -805,8 +805,8 @@ class AudioSyncScanner:
         return calibration
 
     def scan(self, reference: AudioSyncTrack, donor: AudioSyncTrack, **options):
-        """Synchro de ``donor`` sur ``reference`` (options : :meth:`_scan`) ; à coupes ou cadence, axe de la piste
-        mesurée consigné (``SyncCalibration.axis_lead_ms``) pour les autres pistes d'un TS."""
+        """Synchro de ``donor`` sur ``reference`` (options : :meth:`_scan`) ; axe de la piste mesurée consigné
+        (``SyncCalibration.axis_lead_ms``) pour les autres pistes d'un TS."""
         try:
             return self._on_measured_axis(self._scan(reference, donor, **options), donor)
         except AudioSyncReviewRequired as exc:
@@ -814,7 +814,7 @@ class AudioSyncScanner:
             raise
 
     def _on_measured_axis(self, calibration: SyncCalibration, donor: AudioSyncTrack) -> SyncCalibration:
-        if not isinstance(calibration, SyncCalibration) or not calibration.changes_timeline:
+        if not isinstance(calibration, SyncCalibration):
             return calibration
         lead = self._probed(("axis", str(donor.source_path), str(donor.stream_index)), lambda: measured_axis_lead_ms(
             donor.source_path, donor.stream_index, self.ffprobe))

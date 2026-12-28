@@ -21,7 +21,7 @@ from core.workflows.hybrid_matrix import (
 from core.workflows.remux_mapping import track_sync_payload
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment, compose_calibrations
-from core.workflows.sync_ownership import MeasuredSync
+from core.workflows.sync_ownership import MeasuredSync, shifted
 from ui.panels.hybrid_studio import HybridStudio
 from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
 
@@ -732,3 +732,23 @@ def test_row_summary_reports_the_cadence_of_an_own_track(panel, tmp_path):
     panel._show_row_sync(0, config, None)
     item = panel.table.item(0, 3)
     assert item.text().startswith("⚠️") and own.cadence_mismatch.description in item.toolTip()
+
+
+def test_a_sister_track_of_a_transport_stream_still_edits_its_source(panel, tmp_path):
+    """Synchro mesurée sur une piste d'un TS : le studio l'affiche sur l'axe de la piste choisie et l'édition reste
+    celle de la source (piste jamais détachée)."""
+    cuts = SyncCalibration((SyncSegment(0, 250), SyncSegment(3_000, 750)), axis_lead_ms=1_000.0)
+    config = _config(tmp_path)
+    measured, late = config.sources[1].tracks[:2]
+    measured.axis_lead_ms, late.axis_lead_ms = 1_000.0, 2_000.0
+    late.track_type, late.orig_codec = "audio", ""
+    store_plan_calibration(config, 1, cuts)
+    for track in (measured, late):
+        assert HybridStudio._studio_target_follows_source(config, 1, track)
+        assert (HybridStudio._studio_target_position(config, 1, track, None).segments
+                == cuts.on_axis(track.axis_lead_ms).segments == _donor_position(config, track.mkv_tid).segments)
+    shown = HybridStudio._studio_target_position(config, 1, late, None)
+    store_plan_calibration(config, 1, shifted(shown, 40))
+    assert not late.sync_own and not measured.sync_own
+    assert [segment.shift_ms for segment in _donor_position(config, 0).segments] == [290, 790]
+    assert [segment.start_ms for segment in _donor_position(config, 0).segments] == [0, 3_000]

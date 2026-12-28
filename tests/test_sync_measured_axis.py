@@ -62,11 +62,45 @@ def test_the_axis_follows_the_composition_and_the_track_projection():
     assert CUTS.for_track("subtitle").axis_lead_ms == 120.0
 
 
+@pytest.mark.parametrize("cadence", [None, _PAL])
+@pytest.mark.parametrize("lead", [2_900.0, 3_000.0, 4_000.0, 4_999.0, 5_000.0, 6_200.0])
+def test_a_track_starting_in_a_removed_part_loses_it_too(cadence, lead):
+    """Coupe de 2 s à 3 s de la piste mesurée : une piste qui y démarre reprend au même instant du fichier."""
+    ratio = 1.0 if cadence is None else cadence.time_stretch_ratio
+    cut = SyncCalibration((SyncSegment(0, 0), SyncSegment(3_000, -2_000 * ratio)), cadence_mismatch=cadence,
+                          axis_lead_ms=0.0)
+    moved = cut.on_axis(lead)
+    for instant in (lead, lead + 40, 4_998, 5_001, 5_500, 9_000):
+        if instant >= lead:
+            assert moved.output_time_ms(instant - lead) == pytest.approx(cut.output_time_ms(instant)), instant
+    played = [(a, b) for a, b in moved.intervals(0, 60_000)]
+    assert played[0][0] == pytest.approx(cut.output_time_ms(lead))
+    # Rien de la partie retirée n'est joué : même durée que celle de la piste mesurée depuis cet instant.
+    assert (sum(b - a for a, b in played)
+            == pytest.approx(sum(b - a for a, b in cut.intervals(lead, lead + 60_000))))
+
+
+def test_a_track_starting_in_a_segment_entirely_removed_starts_with_the_next_one():
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(3_000, -5_000), SyncSegment(4_000, 1_000)),
+                                  axis_lead_ms=0.0)
+    moved = calibration.on_axis(3_500.0)
+    assert [(start, stop) for start, stop, _index in moved.output_ranges()] == [(5_000, float("inf"))]
+    assert moved.donor_time_ms(5_000) == pytest.approx(500)
+
+
 def test_a_constant_offset_starts_from_each_track_own_start():
     """Contrat FFmpeg (une entrée par piste) : décalage constant jamais transposé d'une piste à l'autre."""
     constant = replace(SyncCalibration.linear(500), axis_lead_ms=120.0)
-    assert constant.on_axis(994.0) is constant
-    assert SyncCalibration.linear(500).on_axis(994.0) == SyncCalibration.linear(500)
+    assert constant.on_axis(994.0) == replace(constant, axis_lead_ms=994.0)
+    assert constant.for_track("subtitle") == constant
+
+
+def test_a_constant_measure_composed_with_a_cut_reference_follows_the_measured_track():
+    """Mesure constante sur une piste d'un TS, référence ensuite coupée : la synchro devient une synchro à coupes."""
+    reference = SyncCalibration((SyncSegment(0, 250), SyncSegment(3_000, 750)))
+    composed = compose_calibrations(replace(SyncCalibration.linear(100), axis_lead_ms=1_000.0), reference)
+    assert [(s.start_ms, s.shift_ms) for s in composed.segments] == [(0, 350), (2_900, 850)]
+    assert [(s.start_ms, s.shift_ms) for s in composed.on_axis(2_000.0).segments] == [(0, 1_350), (1_900, 1_850)]
 
 
 def test_the_same_segments_on_two_axes_are_two_syncs():
@@ -125,7 +159,7 @@ def test_the_audio_scan_records_the_axis_even_on_a_sync_to_review(monkeypatch):
     monkeypatch.setattr(scanner, "_scan", lambda *_args, **_kwargs: plain)
     assert scanner.scan(reference, donor) == replace(plain, axis_lead_ms=994.0)
     monkeypatch.setattr(scanner, "_scan", lambda *_args, **_kwargs: SyncCalibration.linear(40))
-    assert scanner.scan(reference, donor) == SyncCalibration.linear(40)  # décalage constant : rien à transposer
+    assert scanner.scan(reference, donor) == replace(SyncCalibration.linear(40), axis_lead_ms=994.0)
 
     def review(*_args, **_kwargs):
         raise AudioSyncReviewRequired("à relire", plain, [])
@@ -148,8 +182,6 @@ def test_the_subtitle_measurement_records_the_axis_of_its_target(tmp_path, monke
     recorded = scanner._on_measured_axis(alone, tmp_path / "d.ts", 3)
     assert recorded.calibration == replace(alone.calibration, axis_lead_ms=994.0)
     assert scanner._on_measured_axis(recorded, tmp_path / "d.ts", None) is recorded
-    constant = scanner.measure(reference, 0, reference, 0)
-    assert scanner._on_measured_axis(constant, tmp_path / "d.ts", 3) is constant
 
 
 def test_the_studio_shows_a_sister_track_on_its_own_axis():

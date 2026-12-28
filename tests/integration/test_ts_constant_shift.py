@@ -206,6 +206,29 @@ def test_a_cut_calibration_places_transport_stream_sounds_on_their_source_axis(t
     (_assert_inherited_cut_placed if inherited else _assert_cut_placed)(source, output)
 
 
+@pytest.mark.parametrize("sync_mode", ["container", "physical"])
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_a_sound_starting_in_a_removed_part_of_its_source_resumes_with_it(tmp_path, source, backend,
+                                                                          sync_mode) -> None:
+    """Son A coupé de 0,5 à 2,1 s (retirés) : le son B et la première image, partis pendant la coupe, y perdent leur
+    début ; tout reprend à 750 ms (son B déjà sonore), la seconde image garde sa place dans le fichier."""
+    removed = SyncCalibration((SyncSegment(0, 250), SyncSegment(500, -1_350)),
+                              axis_lead_ms=measured_axis_lead_ms(source, SOUNDS[0], "ffprobe"))
+    tracks = tracks_from_file_info(FileInspector().inspect(source), file_id="ts")
+    output = tmp_path / f"removed_{backend}_{sync_mode}.mkv"
+    workflow = RemuxWorkflow(ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", sync_rewrite_enabled=True)
+    state = wait_task(workflow.run(RemuxConfig(
+        sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+        mux_backend=backend, work_dir=tmp_path / "work", sync_mode=sync_mode,
+        sync_calibrations={"0": removed.to_dict()})), timeout=180.0)
+    assert state["failed"] is None, state["failed"]
+    assert _sound_onset_ms(output, 0) == pytest.approx(_sound_onset_ms(source, 0) + 250, abs=2)
+    assert _sound_onset_ms(output, 1) == pytest.approx(750, abs=20)  # fondu d'entrée de la reprise
+    second = _lead_ms(source, IMAGE) - _lead_ms(source, SOUNDS[0]) + 2_000 - 1_350
+    assert [start for start, _end, _key in _states(output, "pgs")] == pytest.approx([second], abs=1)
+
+
 @pytest.mark.parametrize("codec", ["aac", "flac"])
 @pytest.mark.parametrize("backend", ["ffmpeg", "native"])
 def test_a_cut_calibration_places_transport_stream_sounds_on_their_source_axis_in_encode(tmp_path, source, backend,

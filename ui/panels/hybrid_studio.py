@@ -2659,12 +2659,19 @@ class HybridStudio(QWidget):
         store_plan_calibration(trial, source_index, probe)
         copy_track = next(item for item in trial.sources[source_index].tracks if item.entry_id == track.entry_id)
         return same_applied_sync(output_position(position_config(trial), copy_track, source_index),
-                                 probe.for_track(track.track_type))
+                                 probe.on_axis(track.axis_lead_ms).for_track(track.track_type))
 
     @staticmethod
     def _studio_target_position(config, source_index, track, primary) -> SyncCalibration:
-        """Position actuelle de la cible du studio : calibration de sa source si elle en hérite (calibration
-        mémorisée du plan si elle concorde : confiance, méthode), sinon sa synchro propre ou son décalage."""
+        """Position actuelle de la cible du studio, sur son axe : calibration de sa source si elle en hérite
+        (calibration mémorisée du plan si elle concorde : confiance, méthode), sinon sa synchro propre ou son
+        décalage."""
+        position = HybridStudio._studio_target_calibration(config, source_index, track, primary)
+        return position.on_axis(track.axis_lead_ms)
+
+    @staticmethod
+    def _studio_target_calibration(config, source_index, track, primary) -> SyncCalibration:
+        """:meth:`_studio_target_position` avant transposition (axe de la mesure de la source)."""
         from core.workflows.hybrid_matrix import plan_sync_of
 
         if not HybridStudio._studio_target_follows_source(config, source_index, track):

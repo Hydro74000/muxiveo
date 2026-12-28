@@ -41,6 +41,7 @@ class SyncCalibration:
     cadence_pitch_factor: float = 1.0
     # Piste d'un TS : avance (ms) du départ de la piste mesurée sur celui de son fichier, origine de l'axe des
     # segments ; `on_axis` les transpose pour une autre piste de la source. None : axe propre de chaque piste.
+    # Gardée par une mesure constante : composée avec une référence à coupes, elle en devient une à coupes.
     axis_lead_ms: float | None = None
 
     def __post_init__(self):
@@ -100,7 +101,7 @@ class SyncCalibration:
         if track_type.strip().lower() == "audio":
             return self
         if not self.changes_timeline:
-            return SyncCalibration.linear(self.segments[0].shift_ms)
+            return replace(SyncCalibration.linear(self.segments[0].shift_ms), axis_lead_ms=self.axis_lead_ms)
         return replace(self, cadence_audio_method="atempo", cadence_pitch_factor=1.0,
                        cadence_pitch_analysis=None, cadence_method_auto=False)
 
@@ -183,19 +184,25 @@ class SyncCalibration:
 
     def on_axis(self, lead_ms: float | None) -> SyncCalibration:
         """Même synchro lue par une piste de la même source qui démarre ``lead_ms`` après son fichier : instants
-        communs du fichier placés au même endroit que ceux de la piste mesurée. Décalage constant : inchangé (chaque
-        piste placée depuis son propre départ, comme FFmpeg) ; axe inconnu : celui de la piste est retenu."""
-        if lead_ms is None or self.axis_lead_ms == lead_ms or not self.changes_timeline:
+        communs du fichier placés au même endroit que ceux de la piste mesurée. Décalage constant : gardé tel quel
+        (chaque piste placée depuis son propre départ, comme FFmpeg) ; axe inconnu : celui de la piste est retenu."""
+        if lead_ms is None or self.axis_lead_ms == lead_ms:
             return self
-        if self.axis_lead_ms is None:
+        if self.axis_lead_ms is None or not self.changes_timeline:
             return replace(self, axis_lead_ms=float(lead_ms))
-        delta = lead_ms - self.axis_lead_ms
+        ratio, delta = self._stretch_ratio(), lead_ms - self.axis_lead_ms
+        moved = [SyncSegment(segment.start_ms - delta, segment.shift_ms + delta * ratio) for segment in self.segments]
         # Jonctions antérieures au départ de la piste : seul le segment en cours y compte encore.
         current = max(index for index, segment in enumerate(self.segments) if index == 0 or segment.start_ms <= delta)
-        segments = tuple(SyncSegment(0.0 if index == 0 else segment.start_ms - delta,
-                                     segment.shift_ms + delta * self._stretch_ratio())
-                         for index, segment in enumerate(self.segments[current:]))
-        return replace(self, segments=segments, axis_lead_ms=float(lead_ms))
+        head = [SyncSegment(0.0, moved[current].shift_ms)]
+        if current:
+            start, played = next((start, index) for start, _stop, index in self.output_ranges() if index >= current)
+            resume = (start - moved[played].shift_ms) / ratio
+            if resume > _EDIT_TOLERANCE_MS:
+                # Départ dans une partie coupée : elle le reste jusqu'à la reprise (segment sans sortie, fini à zéro).
+                current = played
+                head = [SyncSegment(0.0, -resume * ratio), SyncSegment(resume, moved[played].shift_ms)]
+        return replace(self, segments=_merged([*head, *moved[current + 1:]]), axis_lead_ms=float(lead_ms))
 
     @property
     def cuts_count(self) -> int:

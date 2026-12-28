@@ -1092,10 +1092,8 @@ class SubtitleSyncScanner:
 
     def _on_measured_axis(self, measurement: SubtitleSyncMeasurement, source: Path,
                           stream: int | str | None) -> SubtitleSyncMeasurement:
-        """Synchro à coupes ou cadence : axe de la piste mesurée consigné pour les autres pistes d'un TS (jamais un
-        fichier de sous-titres seul)."""
-        if (stream is None or not measurement.calibration.changes_timeline
-                or source.suffix.lower() in TEXT_FILE_SUFFIXES | IMAGE_FILE_SUFFIXES):
+        """Axe de la piste mesurée consigné pour les autres pistes d'un TS (jamais un fichier de sous-titres seul)."""
+        if stream is None or source.suffix.lower() in TEXT_FILE_SUFFIXES | IMAGE_FILE_SUFFIXES:
             return measurement
         lead = measured_axis_lead_ms(source, stream, self.ffprobe)
         return measurement if lead is None else replace(measurement, calibration=replace(measurement.calibration,
