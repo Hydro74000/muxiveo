@@ -32,6 +32,7 @@ from core.workflows.encode.interpolation import (
     RifeCapabilities,
     engine_filter_args,
     enhance_support_errors,
+    rebuilds_faces,
 )
 from core.workflows.encode.planning.track_settings import SourceVideoContext, default_video_state, propagate_state
 from tests.test_encode_panel_widgets import _select_codec
@@ -52,9 +53,13 @@ def _video(**kw) -> VideoEncodeSettings:
     return with_enhancement(VideoEncodeSettings(**{"codec": "libx265", "enhance": True, **kw}))
 
 
-def _engine_args(video: VideoEncodeSettings, width: int = 3840) -> list[str]:
+def _with_faces(models=("yunet", "face-encoder", "face-decoder"), options=(*OPTIONS, "faces")) -> RifeCapabilities:
+    return replace(_caps(options=options), face_models=frozenset(models))
+
+
+def _engine_args(video: VideoEncodeSettings, width: int = 3840, caps: RifeCapabilities | None = None) -> list[str]:
     source = InterpolationSource(width=width, height=width * 9 // 16, transfer="smpte2084")
-    with patch("core.workflows.encode.interpolation.rife_capabilities", return_value=_caps()):
+    with patch("core.workflows.encode.interpolation.rife_capabilities", return_value=caps or _caps()):
         return engine_filter_args(video, source, rife_bin="muxiveo-rife")
 
 
@@ -93,6 +98,20 @@ def test_engine_command_without_interpolation_in_8_bits():
     assert "--sharpen-max" not in args and args[-4:] == ["--output-depth", "8", "--work-depth", "16"]
 
 
+@pytest.mark.parametrize("extra", [{}, {"interpolation": X2}, {"bit_depth": "8"}])
+def test_faces_are_only_added_to_the_recipe(extra):
+    plain, faces = _engine_args(_video(**extra)), _engine_args(_video(**extra), caps=_with_faces())
+    assert faces.count("--faces") == 1 and [a for a in faces if a != "--faces"] == plain
+
+
+def test_faces_need_the_option_and_every_model():
+    for caps in (_with_faces(models=("yunet", "face-encoder")), _with_faces(options=OPTIONS)):
+        assert not rebuilds_faces(caps) and "--faces" not in _engine_args(_video(), caps=caps)
+    alone = VideoEncodeSettings(codec="libx265", restoration=RestoreSettings(enabled=True), interpolation=X2,
+                                sharpness=SharpnessSettings(True, "strong"))
+    assert "--faces" not in _engine_args(alone, caps=_with_faces())
+
+
 # --- moteur installé --------------------------------------------------------
 
 @pytest.mark.parametrize("caps,word", [
@@ -109,6 +128,16 @@ def test_levels_are_read_from_the_engine():
     with patch.object(interpolation, "_engine_probe", return_value=done):
         caps = interpolation._rife_capabilities_probe("rife", (1, 16, 0))
     assert caps is not None and caps.restore_levels == frozenset(LEVELS) and not enhance_support_errors(caps)
+
+
+@pytest.mark.parametrize("faces,expected", [
+    ({"models": ["yunet", "face-encoder", "face-decoder"]}, True), ({"models": []}, False), ({"models": "yunet"}, False),
+    ([], False), (None, False)])
+def test_face_models_are_read_from_the_engine(faces, expected):
+    data = {"contract": 1, "options": [*OPTIONS, "faces"], "restore": {"levels": list(LEVELS), "models": ["r2"]}, "faces": faces}
+    with patch.object(interpolation, "_engine_probe", return_value=SimpleNamespace(stdout=json.dumps(data), returncode=0)):
+        caps = interpolation._rife_capabilities_probe("rife", (1, 16, 0))
+    assert rebuilds_faces(caps) is expected and not enhance_support_errors(caps)
 
 
 # --- jobs et CLI ------------------------------------------------------------
@@ -217,6 +246,12 @@ def test_option_greys_and_keeps_the_other_settings(panel):
     assert "Image améliorée" in badges and not any("Netteté" in b or "MVO-R2" in b for b in badges)
     panel._enhance_cb.click()
     assert panel._current_video_settings() == before and panel._denoise_row.isEnabled()
+
+
+def test_tooltip_tells_about_faces_only_when_rebuilt(panel):
+    assert "visages" not in panel._enhance_cb.toolTip()
+    _sync(panel, _with_faces())
+    assert "visages flous" in panel._enhance_cb.toolTip()
 
 
 def test_choice_survives_an_engine_without_it(panel):

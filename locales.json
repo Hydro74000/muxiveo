@@ -9707,9 +9707,9 @@
     "fra": "Image nette, contrastée et sans grain : retire tout le grain en gardant la trame des tissus et les traits fins, puis accentue les contours et le relief de toutes les images, sans halo. Remplace le débruitage et la Netteté ci-dessous, dont les réglages sont gardés. Sortie en 10 bits en profondeur Auto.",
     "eng": "Sharp, contrasty, grain-free picture: removes all grain while keeping fabric weave and fine lines, then brings out edges and texture depth in every frame, with no halos. Replaces the denoising and Sharpness settings below, which are kept. 10-bit output with Auto depth."
   },
-  "Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief ; remplace --denoise et --sharpness.": {
-    "fra": "Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief ; remplace --denoise et --sharpness.",
-    "eng": "Enhance picture: grain removed, fabric weave kept, sharpness and texture depth; replaces --denoise and --sharpness."
+  "Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief, visages flous reconstruits si le moteur le propose ; remplace --denoise et --sharpness.": {
+    "fra": "Améliorer l'image : grain retiré, trame des tissus gardée, netteté et relief, visages flous reconstruits si le moteur le propose ; remplace --denoise et --sharpness.",
+    "eng": "Enhance picture: grain removed, fabric weave kept, sharpness and texture depth, blurred faces rebuilt if the engine supports it; replaces --denoise and --sharpness."
   },
   "préparation du Blu-ray": {
     "fra": "préparation du Blu-ray",
@@ -9770,6 +9770,10 @@
   "Espace disque nécessaire non estimé : {detail}": {
     "fra": "Espace disque nécessaire non estimé : {detail}",
     "eng": "Required disk space not estimated: {detail}"
+  },
+  "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets restent tels quels.": {
+    "fra": "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets restent tels quels.",
+    "eng": "Blurred faces regain their detail, in proportion to their blur; faces that are already sharp are left as they are."
   },
   "Netteté : Compensée": {
     "fra": "Netteté : Compensée",

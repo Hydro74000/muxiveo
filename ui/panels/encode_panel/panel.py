@@ -54,6 +54,7 @@ from core.workflows.encode.interpolation import (
     INTERPOLATION_TTA_LEVELS,
     rife_capabilities,
     enhance_support_errors,
+    rebuilds_faces,
     sharpen_support_errors,
 )
 from core.workflows.encode.catalog import (
@@ -222,6 +223,9 @@ _ENHANCE_TIP = (
     "Image nette, contrastée et sans grain : retire tout le grain en gardant la trame des tissus et les traits fins, puis "
     "accentue les contours et le relief de toutes les images, sans halo. Remplace le débruitage et la Netteté ci-dessous, "
     "dont les réglages sont gardés. Sortie en 10 bits en profondeur Auto."
+)
+_ENHANCE_FACES_TIP = (
+    "Les visages flous retrouvent leur détail, dosé selon leur flou ; les visages déjà nets restent tels quels."
 )
 _RESTORE_LEVEL_BADGES = {"auto": "Auto", "leger": "Léger", "moyen": "Moyen", "fort": "Fort"}
 
@@ -2320,7 +2324,8 @@ class EncodePanel(QWidget):
         if installed:
             reason = "« Améliorer l'image » absente du moteur vidéo MVO installé : le mettre à jour (page Extensions)."
         self._enhance_cb.setEnabled(self._enhance_available)
-        self._enhance_cb.setToolTip(translate_text(_ENHANCE_TIP if self._enhance_available else reason))
+        tips = [_ENHANCE_TIP, *([_ENHANCE_FACES_TIP] if rebuilds_faces(capabilities) else [])] if self._enhance_available else [reason]
+        self._enhance_cb.setToolTip(" ".join(translate_text(tip) for tip in tips))
         self._apply_enhance(chosen)
 
     def _chosen_enhance(self) -> bool:

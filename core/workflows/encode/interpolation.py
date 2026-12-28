@@ -587,6 +587,8 @@ def engine_filter_args(video: VideoEncodeSettings, source: InterpolationSource, 
                             cancel_event=cancel_event)
     if not args:
         args = ["--transfer", restore_transfer(source) or "sdr"]
+    elif video.enhance and rife_bin and rebuilds_faces(rife_capabilities(rife_bin, cancel_event)):
+        args.append("--faces")
     if video.sharpens():
         args.extend(sharpen_args(video, rife_bin, cancel_event))
     if (resolve_output_bit_depth(video) == 8 and "--restore-dither" not in args and rife_bin
@@ -770,6 +772,7 @@ class RifeCapabilities:
     restore_models: frozenset[str] = frozenset()  # graphes de Restauration livrés (<exe>/restore-models/<nom>)
     restore_levels: frozenset[str] = frozenset()  # niveaux de Restauration déclarés (--restore)
     custom_layers: frozenset[str] = _HISTORICAL_LAYERS  # couches propres enregistrées par le moteur (≥ 1.16.0)
+    face_models: frozenset[str] = frozenset()  # réseaux des visages livrés (<exe>/face-models)
 
     @property
     def label(self) -> str:
@@ -913,6 +916,14 @@ def enhance_support_errors(capabilities: RifeCapabilities | None) -> list[str]:
     return []
 
 
+FACE_MODELS = frozenset({"yunet", "face-encoder", "face-decoder"})
+
+
+def rebuilds_faces(capabilities: RifeCapabilities | None) -> bool:
+    """« Améliorer l'image » reconstruit aussi les visages flous : option du moteur et jeu de réseaux complet."""
+    return capabilities is not None and capabilities.supports("faces") and FACE_MODELS <= capabilities.face_models
+
+
 def rife_supports(rife_bin: str, option: str, cancel_event: threading.Event | None = None) -> bool:
     """Vrai si le binaire déclare l'option (capacités illisibles : faux)."""
     capabilities = rife_capabilities(rife_bin, cancel_event)
@@ -1048,6 +1059,8 @@ def _rife_capabilities_probe(rife_bin: str, version: tuple[int, int, int] | None
     if any(value is not None and not isinstance(value, list) for value in (options, models, restore_models, levels)):
         return _legacy_capabilities(version)  # champ mal typé : JSON traité comme illisible
     layers = data.get("custom_layers")
+    faces = data.get("faces")
+    face_models = faces.get("models") if isinstance(faces, dict) else None  # mal typé : visages laissés tels quels
     return RifeCapabilities(
         version,
         contract if isinstance(contract, int) else 0,
@@ -1058,6 +1071,7 @@ def _rife_capabilities_probe(rife_bin: str, version: tuple[int, int, int] | None
         frozenset(str(name) for name in levels or [] if isinstance(name, str)),
         _HISTORICAL_LAYERS | frozenset(x for x in layers if isinstance(x, str)) if isinstance(layers, list)
         else _HISTORICAL_LAYERS,
+        frozenset(m for m in face_models if isinstance(m, str)) if isinstance(face_models, list) else frozenset(),
     )
 
 
@@ -1521,6 +1535,7 @@ __all__ = [
     "restore_support_errors",
     "restore_args_for",
     "engine_filter_args",
+    "rebuilds_faces",
     "SHARPNESS_AUTO_MAX",
     "SHARPNESS_LEVELS",
     "SHARPEN_MIN_VERSION",
