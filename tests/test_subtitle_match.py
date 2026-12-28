@@ -686,6 +686,48 @@ def test_a_cut_absorbed_by_independent_spotting_noise_falls_back(seed) -> None:
     assert measurement.method == "correlation" or len(shifts) >= 2
 
 
+@pytest.mark.parametrize(("cut", "seed"), [(170, 2), (176, 6), (184, 5)])
+def test_a_short_final_run_hidden_by_spotting_noise_falls_back(cut, seed) -> None:
+    # Même bruit, coupure de 450 ms sur les 16 à 30 dernières répliques : trop peu de couples pour le 90ᵉ centile, et
+    # une partie écartée par la bande ; la suite, décalée aux débuts comme aux fins, n'est pas acceptée.
+    reference, target = _noisy(200, seed, lambda i, rng: tuple(
+        1_000 + (450 if i >= cut else 0) + rng.gauss(0, 180) for _side in range(2)))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
+                                        fallback=lambda ratio: (SyncCalibration.linear(0), 0.9))
+    assert measurement.method == "correlation" or len(measurement.calibration.segments) >= 2
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_spotting_noise_alone_keeps_the_text_measurement(seed) -> None:
+    # Bruit gaussien σ 180 ms seul, débuts et fins : aucune suite décalée fortuite ne fait replier.
+    reference, target = _noisy(400, 1_000 + seed, lambda i, rng: tuple(
+        1_600 + rng.gauss(0, 180) for _side in range(2)))
+    measurement = measure_subtitle_sync(reference, target, reference_language="eng", target_language="eng",
+                                        fallback=lambda ratio: pytest.fail("repli sur du bruit seul"))
+    assert [round(segment.shift_ms, -2) for segment in measurement.calibration.segments] == [1_600]
+
+
+def test_a_two_frame_cut_measured_under_the_floor_is_kept() -> None:
+    # Coupure de deux images (fins σ 15 ms) et débuts déplacés de trois images de plus (σ 20 ms), 23,976 i/s : saut
+    # des fins mesuré à 78 ms, sous le saut minimal, mais significatif ; la coupure reste.
+    frame = 1_001 / 24
+    reference, target = _noisy(200, 8, lambda i, rng: (1_000 + (5 * frame if i >= 120 else 0) + rng.gauss(0, 20),
+                                                       1_000 + (2 * frame if i >= 120 else 0) + rng.gauss(0, 15)))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert len(shifts) == 2 and shifts[1] - shifts[0] > 4 * frame
+
+
+def test_a_refuted_junction_leaves_no_residual_junction() -> None:
+    # Fins à 1 000 ms (σ 90 ms) ; débuts précis (σ 8 ms) avancés de 125 ms sur 12 répliques : après le démenti, les
+    # deux blocs restants ne diffèrent que par le bruit (quelques ms), un seul segment.
+    reference, target = _noisy(100, 5, lambda i, rng: (1_000 + (125 if 60 <= i < 72 else 0) + rng.gauss(0, 8),
+                                                       1_000 + rng.gauss(0, 90)))
+    shifts = [segment.shift_ms for segment in measure_subtitle_sync(
+        reference, target, reference_language="eng", target_language="eng").calibration.segments]
+    assert shifts == [pytest.approx(1_000, abs=10)]
+
+
 @pytest.mark.parametrize("seed", range(4))
 def test_precise_ends_keep_a_cut_with_noisy_starts(seed) -> None:
     # Coupure de 125 ms (fins précises, σ 15 ms) et repérage des débuts déplacé de 175 ms de plus (σ 65 ms) : le seuil
