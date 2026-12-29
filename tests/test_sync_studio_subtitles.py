@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from core.subtitles.cues import SubtitleCue
+from core.subtitles.cues import SubtitleCue, read_subtitle_cues
 from core.subtitles.match import CuePair, SubtitleComparison
 from core.workflows.cadence import manual_cadence_choices
 from core.workflows.remux_models import TrackEntry
@@ -677,6 +677,24 @@ def test_rewrite_notice_only_for_a_sync_that_needs_it(studio):
     assert dialog.rewrite_notice.isVisibleTo(dialog)
     dialog._reset_shifts()
     assert not dialog.rewrite_notice.isVisibleTo(dialog)
+
+
+@pytest.mark.parametrize(("scope", "refused"), [("track", False), ("audio", True)])
+def test_rewrite_notice_ends_with_edits_of_the_track_alone(studio, scope, refused):
+    """Piste retouchée : réécrite de toute façon, sa coupe est acceptée ; celle qui vaut aussi pour le son, non."""
+    from core.subtitles.cue_edits import EditedTrack
+
+    film = _film()
+    dialog = studio(film, film, rewrite_disabled=True, edit_scope=lambda _dialog: scope)
+    dialog._set_section(20_000, 22_000)
+    dialog._apply_section_edit()
+    dialog.cues.refresh_positions()
+    assert dialog.rewrite_notice.isVisibleTo(dialog)
+    track = EditedTrack.of(read_subtitle_cues(dialog.target_source_path, 0, codec="subrip"))
+    dialog.apply_edits(track.retimed(track.rows[0], end_ms=track.rows[0].cue.end_ms + 100))
+    assert dialog.rewrite_notice.isVisibleTo(dialog) == refused
+    dialog.btn_undo.click()
+    assert dialog.rewrite_notice.isVisibleTo(dialog)
 
 
 def test_cues_placed_elsewhere_are_reported(studio, qt_app):

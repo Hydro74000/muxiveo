@@ -97,6 +97,19 @@ def test_a_retouched_image_track_stays_an_image_track(tmp_path, qt_app, containe
     assert len(warnings) == 1 and "texte, scission et fusion sans effet" in warnings[0]
 
 
+def test_flags_and_title_of_an_image_track_come_from_the_file(tmp_path) -> None:
+    """Drapeaux et titre relevés par la sonde réelle : ce qu'écrit l'extraction d'une piste lue par FFmpeg."""
+    source, film = tmp_path / "piste.sup", tmp_path / "film.mkv"
+    source.write_bytes(sup((1000, show()), (3000, clear())))
+    _ffmpeg("-i", str(source), "-map", "0", "-c", "copy", "-metadata:s:0", "title=Forcés", "-metadata:s:0", "language=fre",
+            "-disposition:0", "default+forced+hearing_impaired", str(film))
+    track = load_bitmap_track(film, None)
+    assert (track.title, track.language, track.flags) == ("Forcés", "fre", {"default", "forced", "hearing_impaired"})
+    written = source_track(film, track)
+    assert (written.name, written.flag_default, written.flag_forced, written.flag_hearing_impaired) == (
+        "Forcés", True, True, True)
+
+
 def test_an_image_track_read_outside_matroska_keeps_its_flags(tmp_path, qt_app) -> None:
     """Drapeaux et titre de l'extraction ordinaire : absent, FlagDefault vaudrait « par défaut »."""
     source = tmp_path / "piste.sup"

@@ -2798,9 +2798,8 @@ class RemuxPanel(QWidget):
             ignored_pairs=self._ignored_cue_pairs,
             output_positions=output_positions if action is not None else None,
             edit_scope=edit_scope,
-            # Piste convertie par OCR : toujours réécrite (coupes et cadence comprises), même réécriture désactivée.
             rewrite_disabled=(str(self._workflow_options.get("sync_mode", "") or "") != "physical"
-                              and not self._config.sync_rewrite_enabled and not converted(entry)),
+                              and not self._config.sync_rewrite_enabled),
             listen_plan=((lambda dialog: listen_plan(self, action(dialog), entry, reference_entry))
                          if action is not None else None),
             listen_memory=self._listen_memory,

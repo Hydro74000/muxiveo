@@ -61,7 +61,7 @@ from ui.styles import _bolt_icon, _slider_style
 from ui.shutdown import Shutdown, defer_close
 from ui.panels.remux_panel.widgets.sync_listen import SyncListen
 from ui.panels.remux_panel.widgets.sync_studio_subtitles import (
-    OutputPositions, SubtitleStudio, scope_text, subtitle_mode,
+    SCOPE_TRACK, OutputPositions, SubtitleStudio, scope_text, subtitle_mode,
 )
 from ui.widgets.content_table import ContentTableWidget
 from ui.widgets.surface import CollapsibleCard
@@ -304,6 +304,7 @@ class SyncStudioDialog(QDialog):
         self._draft: _Draft | None = None
         self._last_edit: tuple[object, float] = (None, 0.0)
         self._rewrite_disabled = rewrite_disabled
+        self._scope: str | None = None  # pistes que déplacerait une édition, selon la dernière lecture
         self._listen_plan = listen_plan
         self._listen_memory = listen_memory
         self._pairing_token = 0
@@ -1444,7 +1445,17 @@ class SyncStudioDialog(QDialog):
 
     def _refresh_edit_scope(self) -> None:
         if self._edit_scope is not None and not self._closing:
-            self.scope_lbl.setText(scope_text(self._edit_scope(self)))
+            self._scope = self._edit_scope(self)
+            self.scope_lbl.setText(scope_text(self._scope))
+            self._refresh_rewrite_notice()
+
+    def _refresh_rewrite_notice(self) -> None:
+        """Coupes ou cadence refusées au lancement : sauf pour une piste réécrite de toute façon (conversion, retouches),
+        si elles ne valent que pour elle."""
+        plan = self._cue_plan("tgt")
+        own = bool(plan.converted or plan.edits) and self._scope == SCOPE_TRACK
+        self.rewrite_notice.setVisible(
+            self._cue_mode and self._rewrite_disabled and not own and not is_linear(self.current_calibration))
 
     def _on_calibration_edited(self, calibration: SyncCalibration) -> None:
         """Geste de la frise appliqué au brouillon ; la vue ne bouge pas."""
@@ -1530,6 +1541,7 @@ class SyncStudioDialog(QDialog):
 
     def _refresh_planned_cues(self) -> None:
         """Répliques prévues de la cible changées : frise, écoute, diagnostic et couples suivent, vue inchangée."""
+        self._refresh_rewrite_notice()
         shown = self._planned_cues("tgt")
         self.listen.set_cues(self._planned_cues("ref"), shown)
         self.listen.plan_changed()  # piste désormais réécrite, ou plus
@@ -1683,7 +1695,7 @@ class SyncStudioDialog(QDialog):
     def _push_waveform_calibration(self) -> None:
         """Cible dessinée telle qu'elle sortira : morceaux décalés, coupes et silences, jonctions."""
         calibration = self.current_calibration
-        self.rewrite_notice.setVisible(self._cue_mode and self._rewrite_disabled and not is_linear(calibration))
+        self._refresh_rewrite_notice()
         if self.cues is not None:
             self.cues.set_calibration(calibration)
             return
