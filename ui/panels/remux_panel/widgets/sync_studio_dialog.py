@@ -135,6 +135,7 @@ class _Draft:
     cadence_unchecked: bool
     review_ranges_ms: tuple[tuple[float, float], ...]
     review_kind: str
+    host: object
 
 
 class _StatusLabel(QLabel):
@@ -206,6 +207,7 @@ class SyncStudioDialog(QDialog):
         output_positions: Callable[[SyncStudioDialog], OutputPositions | None] | None = None,
         rewrite_disabled: bool = False,
         edit_scope: Callable[[SyncStudioDialog], str | None] | None = None,
+        host_state: tuple[Callable[[], object], Callable[[object], None]] | None = None,
         listen_plan: Callable[[SyncStudioDialog], ListenPlan | None] | None = None,
         listen_memory: ListenMemory | None = None,
         ocr_enabled: bool = True,
@@ -240,7 +242,8 @@ class SyncStudioDialog(QDialog):
         `ignored_pairs` = couples ignorés, gardés par l'appelant pour la session ; `output_positions` = positions de
         sortie (cible ; référence, `None` si le studio est déjà sur l'axe de sortie) si la synchro du studio était
         validée (répliques placées autrement signalées) ; `edit_scope` = pistes que déplacerait une édition
-        (``SCOPE_*`` de ``sync_studio_subtitles``) ;
+        (``SCOPE_*`` de ``sync_studio_subtitles``) ; `host_state` = (lecture, remise) de l'état d'un appelant qui
+        enregistre chaque réglage aussitôt : rendu tel quel par Annuler / Rétablir ;
         `rewrite_disabled` = coupes et cadence refusées au lancement (mode conteneur, réécriture désactivée).
 
         Écoute : `listen_plan` = sortie si la synchro du studio était validée (``None`` : pas d'écoute proposée) ;
@@ -281,6 +284,7 @@ class SyncStudioDialog(QDialog):
         self._ignored_pairs = ignored_pairs if ignored_pairs is not None else set()
         self._output_positions = output_positions
         self._edit_scope = edit_scope
+        self._host_state = host_state
         self._review_kind = review_kind
         # Annuler / Rétablir (vue des répliques) : états précédents, état affiché, états annulés.
         self._undo: list[_Draft] = []
@@ -418,6 +422,7 @@ class SyncStudioDialog(QDialog):
             ))
         if review_ranges_ms:
             self._show_initial_review()
+            self._draft = self._current_draft()
             QTimer.singleShot(0, lambda: self._goto_review_range(0))
 
     def _show_initial_review(self) -> None:
@@ -427,7 +432,6 @@ class SyncStudioDialog(QDialog):
         if details and self._review_message:
             self._review_message = "\n".join([self._review_message, details])
             self.listen_status.setText(self._review_message)
-        self._draft = self._current_draft()
 
     def _build_cadence_frame(self, mismatch) -> QFrame:
         """Conversion de cadence : case d'application, hauteur analysée et méthode audio."""
@@ -1445,12 +1449,15 @@ class SyncStudioDialog(QDialog):
 
     def _current_draft(self) -> _Draft:
         return _Draft(self.current_calibration, self.result_action, self.quick_validated, self._cadence_method_set,
-                      self._cadence_unchecked, self.review_ranges_ms, self._review_kind)
+                      self._cadence_unchecked, self.review_ranges_ms, self._review_kind, self._read_host_state())
 
-    def _record_edit(self, merge_key: object) -> None:
+    def _read_host_state(self) -> object:
+        return self._host_state[0]() if self._host_state is not None else None
+
+    def _record_edit(self, before: _Draft | None, merge_key: object) -> None:
         """Pas d'annulation : état d'avant gardé ; réglages rapprochés du même champ réunis en un pas."""
-        before, self._draft = self._draft, self._current_draft()
-        if self.cues is None or before is None or before.calibration == self._draft.calibration:
+        if (self.cues is None or before is None or self._draft is None
+                or (before.calibration, before.host) == (self._draft.calibration, self._draft.host)):
             return
         now = time.monotonic()
         merged = merge_key is not None and merge_key == self._last_edit[0] and now - self._last_edit[1] < _MERGE_EDITS_S
@@ -1483,7 +1490,9 @@ class SyncStudioDialog(QDialog):
         self._sync_cadence_controls()
         self._set_review_ranges(draft.review_ranges_ms, kind=draft.review_kind)
         self._last_edit = (None, 0.0)
-        self._emit_calibration(draft.action, record=False)
+        if self._host_state is not None:
+            self._host_state[1](draft.host)
+        self._emit_calibration(draft.action, restored=True)
         self._refresh_undo_buttons()
 
     def _toggle_waveform_mode(self) -> None:
@@ -2534,19 +2543,22 @@ class SyncStudioDialog(QDialog):
         self._emit_calibration()
         self._resolve_cadence_method()
 
-    def _emit_calibration(self, action: str = "manual", *, merge_key: object = None, record: bool = True) -> None:
+    def _emit_calibration(self, action: str = "manual", *, merge_key: object = None, restored: bool = False) -> None:
         """Calibration changée : ``calibration_changed`` (Conteneur) et ``studio_result`` (action et portée).
-        ``merge_key`` : réglages successifs du même champ, un seul pas d'annulation ; ``record`` : pas enregistré."""
+        ``merge_key`` : réglages successifs du même champ, un seul pas d'annulation ; ``restored`` : pas annulé ou
+        rétabli, que l'appelant a déjà repris s'il enregistre lui-même (``host_state``)."""
         from core.workflows.sync_ownership import StudioResult
 
         self.result_action = action
-        if record:
-            self._record_edit(merge_key)
-        else:
-            self._draft = self._current_draft()
+        # État de l'appelant relu : il a pu changer depuis le dernier réglage (méthode de cadence tranchée).
+        before = replace(self._draft, host=self._read_host_state()) if self._draft is not None else None
         self.calibration_changed.emit(self.current_calibration)
-        scope = "subtitle" if self.target_entry.is_subtitle else "audio"
-        self.studio_result.emit(StudioResult(self.current_calibration, action, scope))
+        if not (restored and self._host_state is not None):
+            scope = "subtitle" if self.target_entry.is_subtitle else "audio"
+            self.studio_result.emit(StudioResult(self.current_calibration, action, scope))
+        self._draft = self._current_draft()
+        if not restored:
+            self._record_edit(before, merge_key)
 
     def result_calibration(self) -> tuple[SyncCalibration, int]:
         return self.current_calibration, round(self.current_calibration.segments[0].shift_ms)

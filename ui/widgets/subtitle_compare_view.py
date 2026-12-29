@@ -676,8 +676,9 @@ class SubtitleCompareView(QWidget):
             self.create_kind_changed.emit(kind)
 
     def _snapped(self, delta_ms: float, targets: Sequence[float]) -> float:
-        """Déplacement ramené au repère le plus proche à portée du pointeur (Alt : libre)."""
-        if self._free_move:
+        """Déplacement ramené au repère le plus proche à portée du pointeur (Alt, ou pointeur revenu à son point de
+        départ : libre)."""
+        if self._free_move or not delta_ms:
             return delta_ms
         reach = _scale(GRAB_PX) * self.axis.visible_duration_ms / max(1, self.width())
         near = min(targets, key=lambda target: abs(target - delta_ms), default=None)

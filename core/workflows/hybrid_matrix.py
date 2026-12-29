@@ -1024,6 +1024,23 @@ def project_plan_sync(config: RemuxConfig, plan: HybridPlanSync) -> None:
     config.hybrid_sync = stored
 
 
+def saved_plan_sync(config: RemuxConfig) -> tuple:
+    """Synchro du plan telle quelle (état conservé, champs projetés), à rendre par :func:`restore_plan_sync`."""
+    return (config.sync_mode, dict(config.sync_calibrations), config.hybrid_sync,
+            {(index, track.entry_id): (track.time_shift_ms, track.sync_calibration, track.sync_own)
+             for index, source in enumerate(config.sources) for track in source.tracks})
+
+
+def restore_plan_sync(config: RemuxConfig, saved: tuple) -> None:
+    """Synchro enregistrée par :func:`saved_plan_sync` rendue au plan ; pistes ajoutées depuis : inchangées."""
+    config.sync_mode, calibrations, config.hybrid_sync, tracks = saved
+    config.sync_calibrations = dict(calibrations)
+    for index, source in enumerate(config.sources):
+        for track in source.tracks:
+            if (fields := tracks.get((index, track.entry_id))) is not None:
+                track.time_shift_ms, track.sync_calibration, track.sync_own = fields
+
+
 def store_plan_calibration(config: RemuxConfig, source_index: int, calibration: SyncCalibration) -> None:
     """Synchro d'une source donneuse du plan : réécriture physique (calibration de la source et de ses pistes)
     ou décalage conteneur de ses pistes audio (et sous-titres en miroir) ; synchros propres conservées."""

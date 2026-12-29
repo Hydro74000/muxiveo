@@ -483,6 +483,20 @@ def test_review_zones_come_back_with_the_undone_sync(studio):
     assert dialog.review_ranges_ms == ((98_000.0, 102_000.0),) and len(dialog.current_calibration.segments) == 2
 
 
+def test_reset_of_a_proposal_to_review_can_be_undone(studio):
+    film = _film()
+    proposal = SyncCalibration((SyncSegment(0, 40), SyncSegment(100_000, 1_040)))
+    dialog = studio(film, film, calibration=proposal, review_ranges_ms=((98_000.0, 102_000.0),))
+    dialog.cues.view.calibration_edited.emit(add_zone(proposal, 50_000, 52_000, blank=True))
+    edited = dialog.current_calibration
+    dialog._reset_shifts()
+    assert dialog.current_calibration == proposal and dialog.review_ranges_ms
+    dialog._undo_edit()
+    assert dialog.current_calibration == edited
+    dialog._undo_edit()
+    assert dialog.current_calibration == proposal and not dialog.btn_undo.isEnabled()
+
+
 def test_editing_is_disabled_when_the_sync_is_set_elsewhere(studio):
     film = _film()
     dialog = studio(film, film)

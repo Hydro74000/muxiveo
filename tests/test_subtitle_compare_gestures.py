@@ -137,6 +137,15 @@ def test_the_start_blank_only_has_a_right_edge(view):
     assert len(edits) == before
 
 
+def test_a_cut_against_a_blank_stays_reachable(view):
+    """Coupe et blanc au même instant : le repère de la coupe garde le clic, le blanc son bord droit et son corps."""
+    view.set_calibration(_CUT.with_junction(_CUT.junctions()[1], silence_ms=3_000))
+    assert [(zone.kind, zone.start_ms) for zone in view.zones.zones] == [(CUT, 9_500), (BLANK, 9_500)]
+    edits = _Edits(view)
+    QTest.mouseClick(view, _LEFT, _NONE, _at(view, "target", 9_500))
+    assert view.zones.selected is not None and view.zones.selected.kind == CUT and edits == []
+
+
 # ── Répliques ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 def test_a_cue_moves_with_everything_after_it(view):
@@ -170,6 +179,20 @@ def test_a_gesture_back_to_its_start_changes_nothing(view):
     QTest.mouseMove(view, start + QPoint(60, 0))
     QTest.mouseRelease(view, _LEFT, _NONE, start)
     assert edits == [] and edits.shifts == [] and _starts(view)[3] == 10_000 and view.zones.zones == []
+
+
+def test_a_cue_brought_back_to_its_start_is_not_snapped(view):
+    """Repère à 40 ms (2 px) : le pointeur revenu à son point de départ n'y saute pas."""
+    reference, target = _film()
+    _show(view, reference, target)
+    view.set_calibration(SyncCalibration.linear(40))
+    edits = _Edits(view)
+    start = _at(view, "target", 5_040)
+    QTest.mousePress(view, _LEFT, _NONE, start)
+    QTest.mouseMove(view, start + QPoint(50, 0))
+    QTest.mouseMove(view, start)
+    QTest.mouseRelease(view, _LEFT, _NONE, start)
+    assert edits == []
 
 
 def test_a_sync_replaced_during_the_gesture_drops_it(view):

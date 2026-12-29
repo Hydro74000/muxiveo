@@ -2639,6 +2639,8 @@ class HybridStudio(QWidget):
             ignored_pairs=self._ignored_cue_pairs,
             output_positions=output_positions,
             edit_scope=edit_scope,
+            host_state=(lambda: self._row_sync_state(row, config),
+                        lambda saved: self._restore_row_sync(row, config, saved)),
             rewrite_disabled=config.sync_mode != "physical" and not self.config.sync_rewrite_enabled,
             listen_plan=listen_plan,
             listen_memory=self._listen_memory,
@@ -2732,6 +2734,28 @@ class HybridStudio(QWidget):
             "Synchronisation mise à jour : {source} ({count} segments).",
             source=config.sources[source_index].path.name, count=len(calibration.segments),
         ))
+
+    def _row_sync_state(self, row, config) -> tuple:
+        """Synchro de l'épisode avant un réglage du studio (Annuler)."""
+        from core.workflows.hybrid_matrix import saved_plan_sync
+
+        episode = self.matrix_episodes[row] if row < len(self.matrix_episodes) else None
+        return (saved_plan_sync(config), self.jobs[row][1] if row in self.jobs else None,
+                (episode.calibration, episode.shift_ms, episode.segments_count) if episode is not None else None)
+
+    def _restore_row_sync(self, row, config, saved) -> None:
+        """Annuler / Rétablir du studio : plan rendu tel qu'il était (synchros propres des autres pistes comprises)."""
+        from core.workflows.hybrid_matrix import restore_plan_sync
+
+        if self.busy or row not in self.jobs or self.jobs[row][0] is not config:
+            return
+        plan, primary, shown = saved
+        restore_plan_sync(config, plan)
+        self.jobs[row] = (config, primary)
+        if shown is not None and row < len(self.matrix_episodes):
+            episode = self.matrix_episodes[row]
+            episode.calibration, episode.shift_ms, episode.segments_count = shown
+        self._refresh_row_sync(row, config)
 
     def _refresh_row_sync(self, row, config) -> None:
         """Plan modifié sans toucher la calibration de la source affichée (synchro propre de pistes)."""

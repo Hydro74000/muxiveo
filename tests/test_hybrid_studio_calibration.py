@@ -149,6 +149,30 @@ def test_subtitle_measurement_in_studio_moves_subtitles_only(panel, tmp_path):
     assert tracks[2].sync_own == "user" and tracks[2].sync_rewrite_mode == "offset" and tracks[2].time_shift_ms == -400
 
 
+def test_undone_measurement_gives_the_whole_plan_back(panel, tmp_path):
+    """Annuler une mesure de sous-titres : toutes les pistes qu'elle a réglées reviennent, synchro propre comprise ;
+    un réglage suivant déplace de nouveau la source entière ; Rétablir rend la mesure."""
+    from core.workflows.hybrid_matrix import plan_sync_of
+
+    config = _config(tmp_path, donor_shift=120)
+    editor = _open(panel, config, target_type="subtitle", reference_type="subtitle")
+    fields = lambda: [(t.time_shift_ms, t.sync_own, t.sync_calibration) for t in config.sources[1].tracks]  # noqa: E731
+    start, plan = fields(), plan_sync_of(config)
+    editor._on_auto_sub_sync_ready(SyncCalibration.linear(400))
+    measured = fields()
+    assert measured[1][:2] == measured[2][:2] == (400, "user") and measured[0] == start[0]
+    editor._undo_edit()
+    assert fields() == start and plan_sync_of(config) == plan and editor.spin_shift.value() == 120
+    editor._redo_edit()
+    assert fields() == measured
+    editor._undo_edit()
+    editor.spin_shift.setValue(150)
+    assert [track.time_shift_ms for track in config.sources[1].tracks[:2]] == [150, 150]
+    assert config.sources[1].tracks[1].sync_own == "" and panel.matrix_episodes[0].shift_ms == 150
+    editor._undo_edit()
+    assert fields() == start
+
+
 @pytest.mark.parametrize("sync_subtitles", ["mirror", "none"])
 def test_manual_edit_of_subtitle_target(panel, tmp_path, sync_subtitles):
     config = _config(tmp_path, sync_subtitles=sync_subtitles, donor_shift=250)

@@ -45,6 +45,12 @@ def zones_of(calibration: SyncCalibration) -> list[SyncZone]:
     return zones
 
 
+def _fixed_start(zone: SyncZone) -> bool:
+    """Bord gauche d'un blanc sans poignée : début de la piste, ou bord commun avec une coupe (le repère de la coupe,
+    au même endroit, reste à portée du pointeur)."""
+    return zone.junction.before is None or zone.junction.removed_ms > _MIN_ZONE_MS
+
+
 class SyncZones:
     """Zones affichées, choix de l'une d'elles et recherche sous le pointeur."""
 
@@ -91,7 +97,7 @@ class SyncZones:
                 continue
             x1, x2 = self._axis.x_at_time(zone.start_ms), self._axis.x_at_time(zone.end_ms)
             near = [(abs(edge - x), edge, handle) for edge, handle in zip((x1, x2), handles)
-                    if abs(edge - x) <= reach and not (zone.junction.before is None and handle is handles[0])]
+                    if abs(edge - x) <= reach and not (handle is JunctionHandle.BLANK_START and _fixed_start(zone))]
             if near:
                 # Zone étroite : le côté du pointeur départage les deux poignées.
                 if len(near) == 2:
