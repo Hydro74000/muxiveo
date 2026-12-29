@@ -321,7 +321,7 @@ class ListenResolver:
         except (TypeError, ValueError):
             seek_origin_s = 0.0
         return ListenVideo(path, stream, placement, self._origin_s(payload, [stream]), seek_origin_s, width, height,
-                           sar, hdr)
+                           sar, hdr, late_seek=is_discontinuous_format(payload))
 
     def video_frame_s(self, video: Any, raw_s: float, *, cancel_cb: Callable[[], bool] | None = None) -> float | None:
         """Image de ``video`` affichée à l'horodatage brut ``raw_s`` (:func:`core.workflows.listen_video.displayed_frame_s`),

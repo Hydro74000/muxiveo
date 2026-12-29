@@ -68,6 +68,16 @@ def test_excerpt_before_the_video_starts_has_no_picture_until_it_starts() -> Non
     assert float(_option(command, "-itsoffset")) == pytest.approx(1.2) and "1:a:0" not in early  # sans audio
 
 
+def test_excerpt_of_a_format_without_index_is_read_earlier_then_trimmed() -> None:
+    command = video_excerpt_command("ffmpeg", _video(late_seek=True), 60_000, 10_000, "/w/x.mkv")
+    assert command is not None and float(_option(command, "-ss")) == pytest.approx(50.5)  # brut 61,5 s, départ 1 s
+    assert _option(command, "-vf").startswith("trim=start=10.000000,setpts=PTS-10.000000/TB,scale=")
+    # Vidéo retardée dans l'extrait : décalage d'entrée compris dans la coupe.
+    late = video_excerpt_command("ffmpeg", _video(1_200, late_seek=True), 0, 10_000, "/w/x.mkv")
+    assert late is not None and float(_option(late, "-ss")) == 0.0
+    assert _option(late, "-vf").startswith("trim=start=1.700000,setpts=PTS-0.500000/TB,scale=")
+
+
 def test_excerpt_tone_maps_and_reports_a_window_without_picture() -> None:
     command = video_excerpt_command("ffmpeg", _video(), 0, 5000, "/w/x.mkv", tonemap="libplacebo=x")
     assert command is not None and _option(command, "-vf").startswith("libplacebo=x,scale=960:540")

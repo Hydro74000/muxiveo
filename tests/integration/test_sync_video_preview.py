@@ -11,7 +11,7 @@ import pytest
 
 from core.inspector import FileInspector
 from core.workflows.listen_placement import ListenPlan, ListenResolver
-from core.workflows.listen_video import video_excerpt_command
+from core.workflows.listen_video import excerpt_start, video_excerpt_command, video_still_command
 from core.workflows.remux_models import RemuxConfig, SourceInput, tracks_from_file_info
 
 pytestmark = [
@@ -64,6 +64,40 @@ def _frame_luma(path: Path, number: int) -> float:
                             "-fps_mode", "passthrough", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
                            check=True, capture_output=True, timeout=60).stdout
     return float(np.frombuffer(frame, np.uint8).mean())
+
+
+@pytest.mark.parametrize("name", ["film.ts", "film.avi", "film.mkv"])
+def test_picture_of_formats_without_index_or_presentation_times(tmp_path, name) -> None:
+    """TS (recherche tombant à l'image clé suivante) et AVI à images B (paquets sans instant de présentation) :
+    image affichée à l'instant demandé, dès le début de l'extrait."""
+    source = tmp_path / name
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=25:d=12",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "3", "-g", "50", "-sc_threshold", "0", str(source)],
+                   check=True, timeout=120)
+
+    def pictures(path: Path) -> np.ndarray:
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-fps_mode", "passthrough", "-f", "rawvideo",
+                              "-pix_fmt", "rgb24", "-"], check=True, capture_output=True, timeout=60).stdout
+        return np.frombuffer(raw, np.uint8).reshape(-1, 72, 128, 3).astype(int)
+
+    def nearest(picture: np.ndarray) -> int:
+        return int(np.abs(frames - picture).mean(axis=(1, 2, 3)).argmin())
+
+    frames = pictures(source)
+    late = 2 if name.endswith("avi") else 0  # images B d'un AVI : FFmpeg présente la première à 0,08 s
+    resolver = ListenResolver("ffmpeg", "ffprobe")
+    video = resolver.video(_plan(source))
+    output = tmp_path / "vue.png"
+    for at_ms in (40 * 27 + 10, 40 * 212 + 10):  # entre deux images clés
+        raw_s = excerpt_start(video, at_ms, 1)[0]
+        frame_s = resolver.video_frame_s(video, raw_s)
+        subprocess.run(video_still_command("ffmpeg", video, frame_s, output), check=True, timeout=60)
+        assert nearest(pictures(output)[0]) == at_ms // 40 - late
+        excerpt = tmp_path / "extrait.mkv"
+        subprocess.run(video_excerpt_command("ffmpeg", video, at_ms, 1_000, excerpt, frame_s=frame_s), check=True,
+                       timeout=60)
+        shown = pictures(excerpt)
+        assert [nearest(shown[0]), nearest(shown[10])] == [at_ms // 40 - late, at_ms // 40 - late + 10]
 
 
 @pytest.mark.parametrize(("shift_ms", "start_s"), [(0, 0.0), (2000, 0.0), (0, 1.5)])

@@ -26,7 +26,8 @@ Rect = tuple[float, float, float, float]
 @dataclass(frozen=True)
 class ListenVideo:
     """Vidéo de la sortie prévue : flux lu, place dans la sortie (``placement`` : axe de la vidéo lue seule par
-    FFmpeg, origine ``axis_s`` brute), origine des recherches ``-ss`` (départ du format), géométrie et transfert."""
+    FFmpeg, origine ``axis_s`` brute), origine des recherches ``-ss`` (départ du format), géométrie et transfert.
+    ``late_seek`` : format sans index (TS), où ``-ss`` reprend à l'image clé suivante."""
 
     path: Path
     stream: int
@@ -37,6 +38,7 @@ class ListenVideo:
     height: int
     sar: Fraction = Fraction(1)
     hdr: str = ""
+    late_seek: bool = False
 
     @property
     def display_size(self) -> tuple[int, int]:
@@ -103,23 +105,36 @@ def displayed_frame_s(path: Path, stream: int, raw_s: float, ffprobe: str, *,
     """Horodatage brut de l'image affichée à ``raw_s`` : dernière image présentée au plus tard à cet instant (dans
     les :data:`_HOLD_SEARCH_S` qui précèdent ; paquets lus jusqu'à :data:`_REORDER_S` après lui, FFprobe s'arrêtant au
     premier paquet présenté au-delà de la borne, avant les images B qui le suivent dans l'ordre de décodage) ;
-    ``None`` : aucune."""
+    ``None`` : aucune. Paquets sans instant de présentation (AVI) : images décodées."""
     def check_cancelled() -> None:
         if cancel_cb is not None and cancel_cb():
             raise TaskCancelledError()
 
-    command = [ffprobe, "-v", "error", "-select_streams", str(stream), "-show_entries", "packet=pts_time",
-               "-read_intervals", f"{max(0.0, raw_s - _HOLD_SEARCH_S):.6f}%{raw_s + _REORDER_S:.6f}", "-of",
-               "json", *ffprobe_input_args(path)]
-    try:
-        result = run_cancellable_capture(command, cancel_cb=cancel_cb, check_cancelled=check_cancelled, check=True,
-                                         timeout=60, **subprocess_text_kwargs())
-        packets = json.loads(result.stdout).get("packets") or []
-        times = [float(packet["pts_time"]) for packet in packets
-                 if isinstance(packet, dict) and packet.get("pts_time") not in (None, "", "N/A")]
-    except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
-        raise RemuxError(f"Vidéo illisible : {Path(path).name}") from exc
-    return max((time for time in times if time <= raw_s + 1e-6), default=None)
+    def read(kind: str, field: str) -> list[float | None]:
+        command = [ffprobe, "-v", "error", "-select_streams", str(stream), "-show_entries", f"{kind}={field}",
+                   "-read_intervals", f"{max(0.0, raw_s - _HOLD_SEARCH_S):.6f}%{raw_s + _REORDER_S:.6f}", "-of",
+                   "json", *ffprobe_input_args(path)]
+        try:
+            result = run_cancellable_capture(command, cancel_cb=cancel_cb, check_cancelled=check_cancelled, check=True,
+                                             timeout=60, **subprocess_text_kwargs())
+            found = [item.get(field) for item in json.loads(result.stdout).get(f"{kind}s") or []
+                     if isinstance(item, dict)]
+            return [None if value in (None, "", "N/A") else float(value) for value in found]
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+            raise RemuxError(f"Vidéo illisible : {Path(path).name}") from exc
+
+    times = read("packet", "pts_time")
+    if None in times:
+        times = read("frame", "best_effort_timestamp_time")
+    return max((time for time in times if time is not None and time <= raw_s + 1e-6), default=None)
+
+
+def _entry(video: ListenVideo, seek_s: float, delay_s: float = 0.0) -> tuple[float, list[str]]:
+    """Recherche ``-ss`` et filtres de tête pour commencer à ``seek_s`` : format sans index, lu depuis
+    :data:`_HOLD_SEARCH_S` plus tôt puis coupé à l'instant demandé. ``delay_s`` : ``-itsoffset`` de l'entrée."""
+    lead_s = min(seek_s, _HOLD_SEARCH_S) if video.late_seek else 0.0
+    return seek_s - lead_s, ([f"trim=start={lead_s + delay_s:.6f}", f"setpts=PTS-{lead_s:.6f}/TB"] if lead_s > 0
+                             else [])
 
 
 def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, duration_ms: float,
@@ -146,8 +161,9 @@ def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, dura
             hold_s = raw_s - video.seek_origin_s
         seek_s = 0.0
     width, height = video.excerpt_size()
+    seek_s, head = _entry(video, seek_s, max(0.0, lead_ms) / 1000)
     hold = f"setpts='max(0,PTS-{hold_s:.6f}/TB)'" if hold_s > 0 else ""
-    filters = [item for item in (hold, tonemap, f"scale={width}:{height}", "setsar=1", "format=yuv420p") if item]
+    filters = [item for item in (*head, hold, tonemap, f"scale={width}:{height}", "setsar=1", "format=yuv420p") if item]
     command = [ffmpeg, "-nostdin", "-v", "error", "-y"]
     if lead_ms > 0:
         # Vidéo qui commence plus tard dans la sortie : première image à son instant exact (aucun arrondi aux images),
@@ -168,9 +184,9 @@ def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, dura
 def video_still_command(ffmpeg: str, video: ListenVideo, frame_s: float, output: Path | str, *,
                         tonemap: str = "") -> list[str]:
     """Image de la vidéo d'horodatage brut ``frame_s`` (:func:`displayed_frame_s`), en PNG à la taille de l'extrait."""
-    seek_s = max(0.0, frame_s - _ENTRY_SLACK_S - video.seek_origin_s)
+    seek_s, head = _entry(video, max(0.0, frame_s - _ENTRY_SLACK_S - video.seek_origin_s))
     width, height = video.excerpt_size()
-    filters = [item for item in (tonemap, f"scale={width}:{height}", "setsar=1", "format=rgb24") if item]
+    filters = [item for item in (*head, tonemap, f"scale={width}:{height}", "setsar=1", "format=rgb24") if item]
     return [ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{seek_s:.6f}",
             *analysis_input_args(video.path), "-map", f"0:{video.stream}", "-vf", ",".join(filters), "-frames:v", "1",
             "-update", "1", "-f", "image2", str(output)]
