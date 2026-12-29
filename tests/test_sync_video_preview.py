@@ -9,7 +9,14 @@ import pytest
 
 from core.workflows import hdr_preview
 from core.workflows.listen_placement import ListenPlacement, ListenPlan
-from core.workflows.listen_video import ListenVideo, fitted, overlay_rect, probe_video_geometry, video_excerpt_command
+from core.workflows.listen_video import (
+    DisplayedFrame,
+    ListenVideo,
+    fitted,
+    overlay_rect,
+    probe_video_geometry,
+    video_excerpt_command,
+)
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration
 
@@ -19,6 +26,10 @@ def _video(shift_ms: float = 0.0, **kwargs) -> ListenVideo:
     options.update(kwargs)
     return ListenVideo(Path("/m/film.mkv"), 0, ListenPlacement(SyncCalibration.linear(shift_ms)), axis_s=1.5,
                        seek_origin_s=1.0, **options)
+
+
+def _frame(time_s: float) -> DisplayedFrame:
+    return DisplayedFrame(time_s, time_s)
 
 
 def _option(command: list[str], name: str) -> str:
@@ -70,12 +81,16 @@ def test_excerpt_before_the_video_starts_has_no_picture_until_it_starts() -> Non
 
 def test_excerpt_of_a_format_without_index_is_read_earlier_then_trimmed() -> None:
     command = video_excerpt_command("ffmpeg", _video(late_seek=True), 60_000, 10_000, "/w/x.mkv")
-    assert command is not None and float(_option(command, "-ss")) == pytest.approx(50.5)  # brut 61,5 s, départ 1 s
-    assert _option(command, "-vf").startswith("trim=start=10.000000,setpts=PTS-10.000000/TB,scale=")
-    # Vidéo retardée dans l'extrait : décalage d'entrée compris dans la coupe.
+    assert command is not None and float(_option(command, "-ss")) == pytest.approx(50.0)  # brut 61,5 s, départ 1 s
+    assert _option(command, "-vf").startswith("trim=start=10.500000,setpts=PTS-10.500000/TB,scale=")
+    far = video_excerpt_command("ffmpeg", _video(late_seek=True), 60_000, 10_000, "/w/x.mkv",
+                                frame=DisplayedFrame(61.5, 41.5))  # image clé 20 s plus tôt
+    assert far is not None and float(_option(far, "-ss")) == pytest.approx(40.0)
+    assert _option(far, "-vf").startswith("trim=start=20.500000,")
+    # Vidéo retardée dans l'extrait, entrée à son départ : rien à couper.
     late = video_excerpt_command("ffmpeg", _video(1_200, late_seek=True), 0, 10_000, "/w/x.mkv")
     assert late is not None and float(_option(late, "-ss")) == 0.0
-    assert _option(late, "-vf").startswith("trim=start=1.700000,setpts=PTS-0.500000/TB,scale=")
+    assert _option(late, "-vf").startswith("scale=")  # zéro de FFmpeg : départ de la vidéo, pas du format
 
 
 def test_excerpt_tone_maps_and_reports_a_window_without_picture() -> None:
@@ -201,13 +216,13 @@ def test_excerpt_keeps_the_picture_displayed_at_its_start() -> None:
     """Image longue (VFR) affichée à l'instant du départ : entrée juste avant elle, ramenée à zéro, la suite à ses
     instants ; ignorée quand la vidéo commence plus tard dans l'extrait."""
     video = _video(2000)  # départ : brut 4,5 s
-    command = video_excerpt_command("ffmpeg", video, 5000, 10_000, "/w/x.mkv", frame_s=3.7)
+    command = video_excerpt_command("ffmpeg", video, 5000, 10_000, "/w/x.mkv", frame=_frame(3.7))
     assert command is not None
     assert float(_option(command, "-ss")) == pytest.approx(3.7 - 0.001 - 1.0)
     assert _option(command, "-vf").startswith("setpts='max(0,PTS-0.801000/TB)',scale=")
-    late = video_excerpt_command("ffmpeg", _video(1200), 0, 10_000, "/w/x.mkv", frame_s=1.0)
+    late = video_excerpt_command("ffmpeg", _video(1200), 0, 10_000, "/w/x.mkv", frame=_frame(1.0))
     assert late is not None and "setpts" not in _option(late, "-vf")
-    far = video_excerpt_command("ffmpeg", video, 5000, 10_000, "/w/x.mkv", frame_s=4.5 - 11)
+    far = video_excerpt_command("ffmpeg", video, 5000, 10_000, "/w/x.mkv", frame=_frame(4.5 - 11))
     assert far is not None and "setpts" not in _option(far, "-vf")  # au-delà de la recherche : ignorée
 
 
@@ -226,6 +241,6 @@ def test_held_first_picture_at_the_origin_keeps_the_following_times() -> None:
     """Première image à l'origine, tenue jusqu'à 4 s, extrait depuis 3 s : entrée à l'origine (recherche ramenée à
     zéro), tenue recalculée depuis elle (3 s), aucun départ retardé."""
     video = ListenVideo(Path("/m/f.mkv"), 0, ListenPlacement(SyncCalibration.linear(0)), 0.0, 0.0, 64, 36)
-    command = video_excerpt_command("ffmpeg", video, 3000, 3000, "/w/x.mkv", frame_s=0.0)
+    command = video_excerpt_command("ffmpeg", video, 3000, 3000, "/w/x.mkv", frame=_frame(0.0))
     assert command is not None and float(_option(command, "-ss")) == 0.0 and "-itsoffset" not in command
     assert _option(command, "-vf").startswith("setpts='max(0,PTS-3.000000/TB)'")

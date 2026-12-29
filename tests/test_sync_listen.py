@@ -872,7 +872,7 @@ def test_image_subtitles_play_a_video_excerpt_with_the_listening_audio(qt_app, s
     video = ListenVideo(Path("/films/master.mkv"), 0, ListenPlacement(SyncCalibration.linear(0)), 0.0, 0.0, 1920,
                         1080, Fraction(1), "pq")
     monkeypatch.setattr(ListenResolver, "video", lambda self, plan, cancel_cb=None: video)
-    monkeypatch.setattr(ListenResolver, "video_frame_s", lambda self, video, raw_s, cancel_cb=None: None)
+    monkeypatch.setattr(ListenResolver, "video_frame", lambda self, video, raw_s, cancel_cb=None: None)
     monkeypatch.setattr(listen_module, "tonemap_filter", lambda _ffmpeg, kind, **_kwargs: f"tonemap-{kind}")
     panel.listen.set_cues(*_image_cues())
     assert panel.listen.cue_screen.video_mode and not panel.listen.side_combo.isHidden()
@@ -916,7 +916,7 @@ def test_a_video_excerpt_refused_by_the_player_falls_back_on_the_audio(qt_app, s
     video = ListenVideo(Path("/films/master.mkv"), 0, ListenPlacement(SyncCalibration.linear(0)), 0.0, 0.0, 1920,
                         1080, Fraction(1), "")
     monkeypatch.setattr(ListenResolver, "video", lambda self, plan, cancel_cb=None: video)
-    monkeypatch.setattr(ListenResolver, "video_frame_s", lambda self, video, raw_s, cancel_cb=None: None)
+    monkeypatch.setattr(ListenResolver, "video_frame", lambda self, video, raw_s, cancel_cb=None: None)
     panel.listen.set_cues(*_image_cues())
     panel.listen.start()
     _wait(qt_app, lambda: panel.playing and panel.listen.player.played[-1].suffix == ".mkv")
@@ -946,7 +946,7 @@ def test_an_audio_refused_at_once_after_the_fallback_keeps_its_own_failure(qt_ap
     video = ListenVideo(Path("/films/master.mkv"), 0, ListenPlacement(SyncCalibration.linear(0)), 0.0, 0.0, 1920,
                         1080, Fraction(1), "")
     monkeypatch.setattr(ListenResolver, "video", lambda self, plan, cancel_cb=None: video)
-    monkeypatch.setattr(ListenResolver, "video_frame_s", lambda self, video, raw_s, cancel_cb=None: None)
+    monkeypatch.setattr(ListenResolver, "video_frame", lambda self, video, raw_s, cancel_cb=None: None)
     panel.listen.set_cues(*_image_cues())
     panel.listen.start()
     _wait(qt_app, lambda: panel.playing and panel.listen.player.played[-1].suffix == ".mkv")

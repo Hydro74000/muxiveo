@@ -159,11 +159,11 @@ class CuePreviewRenderer:
             if video is None or placed is None:
                 return result
             try:
-                frame_s = self._resolver.video_frame_s(video, placed[0], cancel_cb=cancel.is_set)
+                frame = self._resolver.video_frame(video, placed[0], cancel_cb=cancel.is_set)
             except RemuxError:
-                frame_s = None  # image du départ introuvable : la recherche commence à l'instant demandé
+                frame = None  # image du départ introuvable : la recherche commence à l'instant demandé
             command = video_excerpt_command(self._ffmpeg, video, start_ms, duration_ms, "", audio=sound,
-                                            tonemap=self._tonemap(video, cancel), frame_s=frame_s)
+                                            tonemap=self._tonemap(video, cancel), frame=frame)
             try:
                 return replace(result, path=self._file(command, ".mkv", cancel)) if command else result
             except RemuxError as exc:
@@ -186,10 +186,10 @@ class CuePreviewRenderer:
         return tonemap_filter(self._ffmpeg, video.hdr, cancel_cb=cancel.is_set)
 
     def _still(self, video: ListenVideo, raw_s: float, cancel: threading.Event) -> Path | None:
-        frame_s = self._resolver.video_frame_s(video, raw_s, cancel_cb=cancel.is_set)
-        if frame_s is None:  # vidéo pas encore commencée
+        frame = self._resolver.video_frame(video, raw_s, cancel_cb=cancel.is_set)
+        if frame is None:  # vidéo pas encore commencée
             return None
-        return self._file(video_still_command(self._ffmpeg, video, frame_s, "", tonemap=self._tonemap(video, cancel)),
+        return self._file(video_still_command(self._ffmpeg, video, frame, "", tonemap=self._tonemap(video, cancel)),
                           ".png", cancel)
 
     def _sound(self, plan: ListenPlan, start_ms: float, duration_ms: float, cancel: threading.Event) -> tuple[Path, str]:

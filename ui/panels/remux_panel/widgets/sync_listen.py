@@ -334,11 +334,11 @@ class SyncListen(QWidget):
         if placed is None:
             return audio
         try:
-            frame_s = self._resolver.video_frame_s(video, placed[0], cancel_cb=run.cancel.is_set)
+            frame = self._resolver.video_frame(video, placed[0], cancel_cb=run.cancel.is_set)
         except RemuxError:
-            frame_s = None  # image du départ introuvable : la recherche commence à l'instant demandé
+            frame = None  # image du départ introuvable : la recherche commence à l'instant demandé
         command = video_excerpt_command(self._ffmpeg, video, listening.start_ms, listening.duration_ms, "",
-                                        audio=audio, frame_s=frame_s,
+                                        audio=audio, frame=frame,
                                         tonemap=tonemap_filter(self._ffmpeg, video.hdr, cancel_cb=run.cancel.is_set))
         if command is None:
             return audio

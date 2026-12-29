@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from typing import NamedTuple
 
 from core.bluray import analysis_input_args, ffprobe_input_args
 from core.runner import TaskCancelledError
@@ -84,6 +85,9 @@ def probe_video_geometry(path: Path, stream: int, ffprobe: str, *,
 _HOLD_SEARCH_S = 10.0
 _REORDER_S = 2.0
 _ENTRY_SLACK_S = 0.001
+#: Format sans index : reculs suivants à la recherche de l'image clé (s), et marge prise avant elle.
+_KEY_SEARCH_S = (40.0, 160.0)
+_KEY_SLACK_S = 0.5
 
 
 def excerpt_start(video: ListenVideo, start_ms: float, duration_ms: float) -> tuple[float, float] | None:
@@ -100,68 +104,92 @@ def excerpt_start(video: ListenVideo, start_ms: float, duration_ms: float) -> tu
     return video.axis_s + source_ms / 1000, out_start - start_ms
 
 
-def displayed_frame_s(path: Path, stream: int, raw_s: float, ffprobe: str, *,
-                      cancel_cb: Callable[[], bool] | None = None) -> float | None:
-    """Horodatage brut de l'image affichée à ``raw_s`` : dernière image présentée au plus tard à cet instant (dans
-    les :data:`_HOLD_SEARCH_S` qui précèdent ; paquets lus jusqu'à :data:`_REORDER_S` après lui, FFprobe s'arrêtant au
+class DisplayedFrame(NamedTuple):
+    """Image affichée à un instant : horodatage brut, et celui de l'image clé d'où la décoder."""
+
+    time_s: float
+    key_s: float
+
+
+def displayed_frame(path: Path, stream: int, raw_s: float, ffprobe: str, *, late_seek: bool = False,
+                    cancel_cb: Callable[[], bool] | None = None) -> DisplayedFrame | None:
+    """Image affichée à l'horodatage brut ``raw_s`` : dernière présentée au plus tard à cet instant (dans les
+    :data:`_HOLD_SEARCH_S` qui précèdent ; paquets lus jusqu'à :data:`_REORDER_S` après lui, FFprobe s'arrêtant au
     premier paquet présenté au-delà de la borne, avant les images B qui le suivent dans l'ordre de décodage) ;
-    ``None`` : aucune. Paquets sans instant de présentation (AVI) : images décodées."""
+    ``None`` : aucune. Paquets sans instant de présentation (AVI) : images décodées. ``late_seek`` : image clé
+    cherchée plus loin si besoin (:data:`_KEY_SEARCH_S`)."""
     def check_cancelled() -> None:
         if cancel_cb is not None and cancel_cb():
             raise TaskCancelledError()
 
-    def read(kind: str, field: str) -> list[float | None]:
-        command = [ffprobe, "-v", "error", "-select_streams", str(stream), "-show_entries", f"{kind}={field}",
-                   "-read_intervals", f"{max(0.0, raw_s - _HOLD_SEARCH_S):.6f}%{raw_s + _REORDER_S:.6f}", "-of",
-                   "json", *ffprobe_input_args(path)]
+    def read(kind: str, time_field: str, key_field: str, hold_s: float) -> list[tuple[float | None, bool]]:
+        command = [ffprobe, "-v", "error", "-select_streams", str(stream), "-show_entries",
+                   f"{kind}={time_field},{key_field}", "-read_intervals",
+                   f"{max(0.0, raw_s - hold_s):.6f}%{raw_s + _REORDER_S:.6f}", "-of", "json", *ffprobe_input_args(path)]
         try:
             result = run_cancellable_capture(command, cancel_cb=cancel_cb, check_cancelled=check_cancelled, check=True,
                                              timeout=60, **subprocess_text_kwargs())
-            found = [item.get(field) for item in json.loads(result.stdout).get(f"{kind}s") or []
-                     if isinstance(item, dict)]
-            return [None if value in (None, "", "N/A") else float(value) for value in found]
+            found = [(item.get(time_field), str(item.get(key_field) or ""))
+                     for item in json.loads(result.stdout).get(f"{kind}s") or [] if isinstance(item, dict)]
+            return [(None if time in (None, "", "N/A") else float(time), key[:1] in ("K", "1")) for time, key in found]
         except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
             raise RemuxError(f"Vidéo illisible : {Path(path).name}") from exc
 
-    times = read("packet", "pts_time")
-    if None in times:
-        times = read("frame", "best_effort_timestamp_time")
-    return max((time for time in times if time is not None and time <= raw_s + 1e-6), default=None)
+    def past(hold_s: float) -> list[tuple[float, bool]]:
+        """Images présentées au plus tard à ``raw_s``."""
+        images = read("packet", "pts_time", "flags", hold_s)
+        if any(time is None for time, _key in images):
+            images = read("frame", "best_effort_timestamp_time", "key_frame", hold_s)
+        return [(time, key) for time, key in images if time is not None and time <= raw_s + 1e-6]
+
+    images, hold_s = past(_HOLD_SEARCH_S), _HOLD_SEARCH_S
+    if not images:
+        return None
+    shown_s = max(time for time, _key in images)
+    for further_s in _KEY_SEARCH_S if late_seek else ():
+        if any(key for _time, key in images) or raw_s <= hold_s:
+            break
+        images, hold_s = past(further_s), further_s
+    return DisplayedFrame(shown_s, max((time for time, key in images if key), default=shown_s - hold_s))
 
 
-def _entry(video: ListenVideo, seek_s: float, delay_s: float = 0.0) -> tuple[float, list[str]]:
-    """Recherche ``-ss`` et filtres de tête pour commencer à ``seek_s`` : format sans index, lu depuis
-    :data:`_HOLD_SEARCH_S` plus tôt puis coupé à l'instant demandé. ``delay_s`` : ``-itsoffset`` de l'entrée."""
-    lead_s = min(seek_s, _HOLD_SEARCH_S) if video.late_seek else 0.0
-    return seek_s - lead_s, ([f"trim=start={lead_s + delay_s:.6f}", f"setpts=PTS-{lead_s:.6f}/TB"] if lead_s > 0
-                             else [])
+def _entry(video: ListenVideo, entry_s: float, frame: DisplayedFrame | None,
+           delay_s: float = 0.0) -> tuple[float, list[str]]:
+    """Recherche ``-ss`` et filtres de tête pour commencer à l'horodatage brut ``entry_s`` : format sans index, lu
+    depuis avant l'image clé précédente puis coupé à l'instant demandé. ``delay_s`` : ``-itsoffset`` de l'entrée."""
+    if not video.late_seek:
+        return max(0.0, entry_s - video.seek_origin_s), []
+    key_s = frame.key_s if frame is not None else entry_s - _HOLD_SEARCH_S
+    seek_s = max(0.0, min(entry_s, key_s - _KEY_SLACK_S) - video.seek_origin_s)
+    # Instant zéro de FFmpeg pour ces formats : jamais avant le départ des flux lus (audio plus tôt que la vidéo).
+    lead_s = entry_s - max(video.seek_origin_s + seek_s, video.axis_s)
+    return seek_s, ([f"trim=start={lead_s + delay_s:.6f}", f"setpts=PTS-{lead_s:.6f}/TB"] if lead_s > 0 else [])
 
 
 def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, duration_ms: float,
                           output: Path | str, *, audio: Path | str | None = None, tonemap: str = "",
-                          frame_s: float | None = None) -> list[str] | None:
+                          frame: DisplayedFrame | None = None) -> list[str] | None:
     """Extrait vidéo de la sortie à partir de ``start_ms`` (axe de sortie), ``duration_ms`` de long : recherche
     d'entrée, taille réduite en pixels carrés, cadence d'origine (VFR conservée), aucune image avant le départ de la
-    vidéo (décalage d'entrée), x264 ultrafast ; ``audio`` (WAV de l'écoute, même départ) muxé en copie. ``frame_s`` :
-    image affichée au départ (:func:`displayed_frame_s`), gardée à zéro au lieu d'être écartée par la recherche (image
+    vidéo (décalage d'entrée), x264 ultrafast ; ``audio`` (WAV de l'écoute, même départ) muxé en copie. ``frame`` :
+    image affichée au départ (:func:`displayed_frame`), gardée à zéro au lieu d'être écartée par la recherche (image
     longue d'une vidéo VFR). ``None`` : aucune image de la vidéo dans la fenêtre."""
     placed = excerpt_start(video, start_ms, duration_ms)
     if placed is None:
         return None
     raw_s, lead_ms = placed
     entry_s, hold_s = raw_s, 0.0
-    if frame_s is not None and lead_ms <= 0 and raw_s - _HOLD_SEARCH_S <= frame_s < raw_s:
-        entry_s = frame_s - _ENTRY_SLACK_S  # image affichée décodée, puis ramenée à zéro
+    if frame is not None and lead_ms <= 0 and raw_s - _HOLD_SEARCH_S <= frame.time_s < raw_s:
+        entry_s = frame.time_s - _ENTRY_SLACK_S  # image affichée décodée, puis ramenée à zéro
         hold_s = raw_s - entry_s
-    seek_s = entry_s - video.seek_origin_s  # horodatage brut → origine des recherches
-    if seek_s < 0:
+    if entry_s < video.seek_origin_s:
         if raw_s < video.seek_origin_s:  # instant demandé avant l'origine : départ retardé d'autant
             lead_ms, hold_s = lead_ms + (video.seek_origin_s - raw_s) * 1000, 0.0
         else:  # image tenue depuis l'origine : entrée à l'origine, tenue recalculée depuis elle
             hold_s = raw_s - video.seek_origin_s
-        seek_s = 0.0
+        entry_s = video.seek_origin_s
     width, height = video.excerpt_size()
-    seek_s, head = _entry(video, seek_s, max(0.0, lead_ms) / 1000)
+    seek_s, head = _entry(video, entry_s, frame, max(0.0, lead_ms) / 1000)
     hold = f"setpts='max(0,PTS-{hold_s:.6f}/TB)'" if hold_s > 0 else ""
     filters = [item for item in (*head, hold, tonemap, f"scale={width}:{height}", "setsar=1", "format=yuv420p") if item]
     command = [ffmpeg, "-nostdin", "-v", "error", "-y"]
@@ -181,10 +209,10 @@ def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, dura
     return command
 
 
-def video_still_command(ffmpeg: str, video: ListenVideo, frame_s: float, output: Path | str, *,
+def video_still_command(ffmpeg: str, video: ListenVideo, frame: DisplayedFrame, output: Path | str, *,
                         tonemap: str = "") -> list[str]:
-    """Image de la vidéo d'horodatage brut ``frame_s`` (:func:`displayed_frame_s`), en PNG à la taille de l'extrait."""
-    seek_s, head = _entry(video, max(0.0, frame_s - _ENTRY_SLACK_S - video.seek_origin_s))
+    """Image ``frame`` de la vidéo (:func:`displayed_frame`), en PNG à la taille de l'extrait."""
+    seek_s, head = _entry(video, frame.time_s - _ENTRY_SLACK_S, frame)
     width, height = video.excerpt_size()
     filters = [item for item in (*head, tonemap, f"scale={width}:{height}", "setsar=1", "format=rgb24") if item]
     return [ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{seek_s:.6f}",
@@ -208,5 +236,5 @@ def overlay_rect(box: tuple[float, float, float, float], plane: tuple[int, int],
     return shown[0] + box[0] * scale_x, shown[1] + box[1] * scale_y, box[2] * scale_x, box[3] * scale_y
 
 
-__all__ = ["EXCERPT_MAX_WIDTH", "ListenVideo", "displayed_frame_s", "excerpt_start", "fitted", "overlay_rect",
+__all__ = ["DisplayedFrame", "EXCERPT_MAX_WIDTH", "ListenVideo", "displayed_frame", "excerpt_start", "fitted", "overlay_rect",
            "probe_video_geometry", "video_excerpt_command", "video_still_command"]

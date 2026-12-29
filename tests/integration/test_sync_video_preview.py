@@ -66,13 +66,15 @@ def _frame_luma(path: Path, number: int) -> float:
     return float(np.frombuffer(frame, np.uint8).mean())
 
 
-@pytest.mark.parametrize("name", ["film.ts", "film.avi", "film.mkv"])
-def test_picture_of_formats_without_index_or_presentation_times(tmp_path, name) -> None:
-    """TS (recherche tombant à l'image clé suivante) et AVI à images B (paquets sans instant de présentation) :
-    image affichée à l'instant demandé, dès le début de l'extrait."""
+@pytest.mark.parametrize(("name", "gop", "sound"), [
+    ("film.ts", 50, False), ("film.ts", 50, True), ("film.ts", 300, True), ("film.avi", 50, False),
+    ("film.mkv", 50, False)])
+def test_picture_of_formats_without_index_or_presentation_times(tmp_path, name, gop, sound) -> None:
+    """TS (recherche tombant à l'image clé suivante, son commençant avant la vidéo, images clés à plus de 10 s) et AVI à
+    images B (paquets sans instant de présentation) : image affichée à l'instant demandé, dès le début de l'extrait."""
     source = tmp_path / name
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=25:d=12",
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "3", "-g", "50", "-sc_threshold", "0", str(source)],
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=25:d=14",
+                    *(["-f", "lavfi", "-i", "sine=duration=14", "-c:a", "aac"] if sound else []), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "3", "-g", str(gop), "-sc_threshold", "0", str(source)],
                    check=True, timeout=120)
 
     def pictures(path: Path) -> np.ndarray:
@@ -88,16 +90,22 @@ def test_picture_of_formats_without_index_or_presentation_times(tmp_path, name) 
     resolver = ListenResolver("ffmpeg", "ffprobe")
     video = resolver.video(_plan(source))
     output = tmp_path / "vue.png"
-    for at_ms in (40 * 27 + 10, 40 * 212 + 10):  # entre deux images clés
-        raw_s = excerpt_start(video, at_ms, 1)[0]
-        frame_s = resolver.video_frame_s(video, raw_s)
-        subprocess.run(video_still_command("ffmpeg", video, frame_s, output), check=True, timeout=60)
-        assert nearest(pictures(output)[0]) == at_ms // 40 - late
+    for at_ms in (3, 40 * 25 + 33, 40 * 212 + 10, 40 * 275 + 10):  # premières images, puis entre deux images clés
+        placed = excerpt_start(video, at_ms, 1)
+        if placed is None:  # son seul : la vidéo n'a pas commencé
+            continue
+        raw_s = placed[0]
+        rank = int((raw_s - video.axis_s) / 0.04 + 1e-6) - late
+        if rank < 0:
+            continue
+        frame = resolver.video_frame(video, raw_s)
+        subprocess.run(video_still_command("ffmpeg", video, frame, output), check=True, timeout=60)
+        assert nearest(pictures(output)[0]) == rank
         excerpt = tmp_path / "extrait.mkv"
-        subprocess.run(video_excerpt_command("ffmpeg", video, at_ms, 1_000, excerpt, frame_s=frame_s), check=True,
+        subprocess.run(video_excerpt_command("ffmpeg", video, at_ms, 1_000, excerpt, frame=frame), check=True,
                        timeout=60)
         shown = pictures(excerpt)
-        assert [nearest(shown[0]), nearest(shown[10])] == [at_ms // 40 - late, at_ms // 40 - late + 10]
+        assert [nearest(shown[0]), nearest(shown[10])] == [rank, rank + 10]
 
 
 @pytest.mark.parametrize(("shift_ms", "start_s"), [(0, 0.0), (2000, 0.0), (0, 1.5)])
@@ -208,10 +216,10 @@ def test_vfr_excerpt_starting_inside_a_long_picture_shows_it_from_zero(tmp_path,
                     str(source)], check=True, timeout=120)
     video = ListenResolver("ffmpeg", "ffprobe").video(_plan(source))
     resolver = ListenResolver("ffmpeg", "ffprobe")
-    frame_s = resolver.video_frame_s(video, 3.0)
-    assert frame_s == pytest.approx(0.2 * held, abs=1e-3)
+    frame = resolver.video_frame(video, 3.0)
+    assert frame.time_s == pytest.approx(0.2 * held, abs=1e-3)
     output = tmp_path / "excerpt.mkv"
-    command = video_excerpt_command("ffmpeg", video, 3000, 3000, output, frame_s=frame_s)
+    command = video_excerpt_command("ffmpeg", video, 3000, 3000, output, frame=frame)
     assert command is not None
     subprocess.run(command, check=True, timeout=120)
     times = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time",
@@ -236,7 +244,7 @@ def test_displayed_frame_is_found_among_reordered_b_frames(tmp_path) -> None:
                            capture_output=True, text=True, timeout=60).stdout.replace(",", " ").split()
     assert [float(value) for value in order] != sorted(float(value) for value in order)  # images B réordonnées
     video = ListenResolver("ffmpeg", "ffprobe").video(_plan(source))
-    assert ListenResolver("ffmpeg", "ffprobe").video_frame_s(video, 0.7) == pytest.approx(0.6, abs=1e-3)
+    assert ListenResolver("ffmpeg", "ffprobe").video_frame(video, 0.7).time_s == pytest.approx(0.6, abs=1e-3)
 
 
 def test_listen_band_overlays_the_pgs_state_of_the_playing_position(tmp_path, qt_app, monkeypatch) -> None:
