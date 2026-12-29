@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from core.workflows.preparation_cache import FileIdentity, PreparationCache
 
 #: Version du lecteur : toute évolution du résultat invalide les répliques mémorisées.
-READER_VERSION = 1
+READER_VERSION = 2
 
 #: Sous-titres image : la synchro par répliques exige une piste texte.
 IMAGE_SUBTITLES_UNSUPPORTED = "Sous-titres image (PGS, VobSub…) : aucune réplique texte à lire."
@@ -115,7 +115,8 @@ class SubtitleCue:
 @dataclass(frozen=True)
 class SubtitleCueTrack:
     """Répliques d'une piste et leur provenance (``reader`` : ``file``, ``matroska-cues``, ``matroska`` ou
-    ``ffmpeg``)."""
+    ``ffmpeg``). ``instants`` : (début, texte) des événements de durée nulle, jamais affichés mais présents dans le
+    fichier (une retouche doit les compter, voir ``cue_edits``)."""
 
     kind: str
     codec: str
@@ -124,6 +125,7 @@ class SubtitleCueTrack:
     cues: tuple[SubtitleCue, ...]
     reader: str = "ffmpeg"
     warnings: tuple[str, ...] = ()
+    instants: tuple[tuple[float, str], ...] = ()
 
 
 # ── Mise en forme : lignes, italique, position ──────────────────────────────────────────────────────────────────
@@ -204,14 +206,22 @@ def _styled(raw: str, *, style: _Style = _Style(), styles: dict[str, _Style] | N
 def _cue(start_ms: float, end_ms: float, raw: str, cue_id: tuple[str, int], *, style: _Style = _Style(),
          styles: dict[str, _Style] | None = None, play_res_y: int | None = None, ass: bool = False,
          position: str | None = None, unescape: bool = False) -> SubtitleCue | None:
-    """Réplique d'un événement ; ``None`` si sans texte visible ou de durée nulle (rang consommé)."""
+    """Réplique d'un événement ; ``None`` si sans texte visible (rang consommé)."""
     lines, italic, styled_position = _styled(raw, style=style, styles=styles, play_res_y=play_res_y, ass=ass)
     if unescape:
         lines = tuple(html.unescape(line) for line in lines)
-    if not lines or end_ms <= start_ms:
+    if not lines:
         return None
     return SubtitleCue(start_ms, end_ms, "\n".join(lines), cue_id=cue_id, plain=" ".join(lines), lines=lines,
                        italic=italic, position=position or styled_position)
+
+
+def _collect(cue: SubtitleCue | None, cues: list[SubtitleCue], instants: list[tuple[float, str]]) -> None:
+    """Range l'événement : réplique affichée, ou instant (durée nulle ou négative)."""
+    if cue is not None and cue.end_ms > cue.start_ms:
+        cues.append(cue)
+    elif cue is not None:
+        instants.append((cue.start_ms, cue.text))
 
 
 # ── Fichiers et en-têtes ────────────────────────────────────────────────────────────────────────────────────────
@@ -269,8 +279,16 @@ def _style_named(header: _AssHeader, name: str) -> _Style:
 
 def parse_subtitle_text(text: str, suffix: str, track_key: str) -> tuple[list[SubtitleCue], tuple[int, int] | None]:
     """Répliques d'un fichier SRT, WebVTT, ASS ou SSA (et de la sortie SRT de FFmpeg), avec le canevas ASS."""
+    cues, _instants, canvas = parse_subtitle_events(text, suffix, track_key)
+    return cues, canvas
+
+
+def parse_subtitle_events(text: str, suffix: str, track_key: str
+                          ) -> tuple[list[SubtitleCue], list[tuple[float, str]], tuple[int, int] | None]:
+    """:func:`parse_subtitle_text` et événements de durée nulle (``SubtitleCueTrack.instants``)."""
     suffix = suffix.lower()
     cues: list[SubtitleCue] = []
+    instants: list[tuple[float, str]] = []
     if suffix in (".ass", ".ssa"):
         header = _parse_ass_header(text)
         section = ""
@@ -303,9 +321,8 @@ def parse_subtitle_text(text: str, suffix: str, track_key: str) -> tuple[list[Su
             style = _style_named(header, record.get("style", "").strip())
             cue = _cue(start, end, values[-1], (track_key, current), style=style, styles=header.styles,
                        play_res_y=header.play_res_y, ass=True)
-            if cue is not None:
-                cues.append(cue)
-        return cues, header.play_res
+            _collect(cue, cues, instants)
+        return cues, instants, header.play_res
     vtt = suffix == ".vtt"
     for rank, block in enumerate(re.split(r"\r?\n\s*\r?\n", text.strip())):
         match = _TIMING.search(block)
@@ -318,9 +335,8 @@ def parse_subtitle_text(text: str, suffix: str, track_key: str) -> tuple[list[Su
         position = _vtt_position(match["settings"]) if vtt else None
         cue = _cue(start, end, block[match.end():].strip("\r\n"), (track_key, rank), position=position,
                    unescape=vtt)
-        if cue is not None:
-            cues.append(cue)
-    return cues, None
+        _collect(cue, cues, instants)
+    return cues, instants, None
 
 
 def _vtt_position(settings: str) -> str | None:
@@ -515,6 +531,7 @@ def _cues_of_events(track: MatroskaTrack, events: list[_RawEvent], reader_name: 
     header = _parse_ass_header(track.codec_private.decode("utf-8", "replace")) \
         if track.codec_id in _ASS_CODEC_IDS else None
     cues: list[SubtitleCue] = []
+    instants: list[tuple[float, str]] = []
     warnings: list[str] = []
     for position, item in enumerate(events):
         duration_ns = item.duration_ns if item.duration_ns is not None else (track.default_duration_ns or None)
@@ -545,13 +562,12 @@ def _cues_of_events(track: MatroskaTrack, events: list[_RawEvent], reader_name: 
             cue = _cue(start_ms, end_ms, text, (track_key, rank), position=_vtt_position(settings), unescape=True)
         else:
             cue = _cue(start_ms, end_ms, item.payload.decode("utf-8", "replace"), (track_key, rank))
-        if cue is not None:
-            cues.append(cue)
+        _collect(cue, cues, instants)
     codec = ("ass" if header is not None else "webvtt" if "WEBVTT" in track.codec_id else "subrip")
     if language == "und":
         language = track.language or "und"
     return SubtitleCueTrack("text", codec, language, header.play_res if header else None,
-                            tuple(cues), reader_name, tuple(warnings)), bool(warnings)
+                            tuple(cues), reader_name, tuple(warnings), tuple(instants)), bool(warnings)
 
 
 def to_source_axis(raw_ns: int, origin_ns: int) -> float:
@@ -823,11 +839,12 @@ def ffmpeg_cues(path: Path, selector: int | str | None, *, ffmpeg: str, run: Run
             else str(result.stderr)
         raise ffmpeg_failure(err, selector, path)
     text = result.stdout.decode("utf-8", errors="replace") if isinstance(result.stdout, bytes) else str(result.stdout)
-    cues, _canvas = parse_subtitle_text(text, ".srt", track_key)
+    cues, instants, _canvas = parse_subtitle_events(text, ".srt", track_key)
     if extraction is not None:
         shift = (extraction.base_s - extraction.origin_s) * 1000.0
         cues = [replace(cue, start_ms=cue.start_ms + shift, end_ms=cue.end_ms + shift) for cue in cues]
-    return SubtitleCueTrack("text", "subrip", language, None, tuple(cues), "ffmpeg")
+        instants = [(start_ms + shift, plain) for start_ms, plain in instants]
+    return SubtitleCueTrack("text", "subrip", language, None, tuple(cues), "ffmpeg", instants=tuple(instants))
 
 
 def _default_run(cancel_event: threading.Event | None) -> RunCommand:
@@ -881,9 +898,9 @@ def read_subtitle_cues(
             content = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError as exc:
             raise SubtitleSyncError(f"Erreur de lecture du sous-titre {path.name} : {exc}") from exc
-        cues, canvas = parse_subtitle_text(content, suffix, f"{base_key}#0")
+        cues, instants, canvas = parse_subtitle_events(content, suffix, f"{base_key}#0")
         codec_name = {".srt": "subrip", ".vtt": "webvtt"}.get(suffix, "ass")
-        result = SubtitleCueTrack("text", codec_name, "und", canvas, tuple(cues), "file")
+        result = SubtitleCueTrack("text", codec_name, "und", canvas, tuple(cues), "file", instants=tuple(instants))
         if not result.cues:
             raise SubtitleSyncError(f"Aucune réplique de sous-titre trouvée dans {path.name}.")
         if cache is not None and identity is not None and file_identity(path) == identity:
