@@ -1,5 +1,6 @@
 """OCR des sous-titres image : lignes de chaque état d'écran (fond noir, marge sur les quatre côtés, hauteur du moteur)
-reconnues par lots, texte et confiance gardés par image (moteur, modèle, prétraitement, clé d'image)."""
+reconnues par lots, corrigées (``ocr_rules``), texte et confiance gardés par image (moteur, modèle, langue, prétraitement,
+clé d'image)."""
 from __future__ import annotations
 
 import threading
@@ -10,11 +11,12 @@ from typing import Any
 
 import numpy as np
 
-from core.ocr.engine import MAX_BATCH, MAX_WIDTH, OcrEngine, OcrUnavailable
+from core.ocr.engine import MAX_BATCH, MAX_WIDTH, OcrEngine, OcrLine, OcrUnavailable
 
 from . import pgs, vobsub
 from .budget import BudgetExceeded, DecodeBudget
 from .cues import CANCELLED_MESSAGE, SubtitleCue, SubtitleSyncError
+from .ocr_rules import corrected_lines
 from .signature import _lines
 
 #: Version du prétraitement (clé du cache) ; seuil d'opacité de l'encre ; marge noire autour d'une ligne, sur les quatre
@@ -30,8 +32,8 @@ _LOCK = threading.Lock()
 
 @dataclass(frozen=True)
 class OcrText:
-    """Texte reconnu d'une image : lignes, confiance (la plus faible des lignes), confiance du caractère le plus faible
-    (signal des répliques douteuses, B14)."""
+    """Texte reconnu d'une image : lignes corrigées, confiance (la plus faible des lignes), confiance du caractère le plus
+    faible tel que lu, avant correction (signal des répliques douteuses, B14)."""
 
     lines: tuple[str, ...]
     confidence: float
@@ -88,8 +90,9 @@ def state_lines(rgba: np.ndarray, engine: OcrEngine) -> list[np.ndarray]:
     return lines
 
 
-def _cache_key(engine: OcrEngine, model: str, key: str) -> tuple[Any, ...]:
-    return (engine.name, model, PREPROCESS_VERSION, engine.line_height, engine.min_width, engine.right_margin, key)
+def _cache_key(engine: OcrEngine, model: str, language: str, key: str) -> tuple[Any, ...]:
+    return (engine.name, model, language, PREPROCESS_VERSION, engine.line_height, engine.min_width, engine.right_margin,
+            key)
 
 
 def recognize_states(track: Any, engine: OcrEngine, language: str, *, cancel: Callable[[], bool] | None = None,
@@ -116,7 +119,7 @@ def recognize_states(track: Any, engine: OcrEngine, language: str, *, cancel: Ca
             continue
         seen.add(key)
         with _LOCK:
-            cached = _CACHE.get(_cache_key(engine, model, key))
+            cached = _CACHE.get(_cache_key(engine, model, language, key))
         if cached is not None:
             found[key] = cached
             continue
@@ -133,10 +136,10 @@ def recognize_states(track: Any, engine: OcrEngine, language: str, *, cancel: Ca
 
 def _recognize(pending: list[tuple[str, list[np.ndarray]]], engine: OcrEngine, model: str, language: str,
                found: dict[str, OcrText], cancel: Callable[[], bool] | None) -> None:
-    """Lignes reconnues par lots d'au plus :data:`MAX_BATCH`, rendues à leur image."""
+    """Lignes reconnues par lots d'au plus :data:`MAX_BATCH`, rendues à leur image et corrigées ensemble."""
     batch: list[np.ndarray] = []
     owners: list[str] = []
-    results: dict[str, list[tuple[str, float, float]]] = {}
+    results: dict[str, list[OcrLine]] = {}
 
     def flush() -> None:
         if not batch:
@@ -144,8 +147,7 @@ def _recognize(pending: list[tuple[str, list[np.ndarray]]], engine: OcrEngine, m
         if cancel is not None and cancel():
             raise SubtitleSyncError(CANCELLED_MESSAGE)
         for owner, line in zip(owners, engine.recognize(batch, language)):
-            weakest = min(line.char_confidences, default=float(line.confidence))
-            results.setdefault(owner, []).append((line.text.strip(), float(line.confidence), float(weakest)))
+            results.setdefault(owner, []).append(line)
         batch.clear()
         owners.clear()
 
@@ -157,14 +159,23 @@ def _recognize(pending: list[tuple[str, list[np.ndarray]]], engine: OcrEngine, m
             owners.append(key)
     flush()
     for key, _lines_of_key in pending:
-        read = [item for item in results.get(key, []) if item[0]]
-        text = OcrText(tuple(item[0] for item in read), min((item[1] for item in read), default=0.0),
-                       min((item[2] for item in read), default=0.0))
+        read = [line for line in results.get(key, []) if line.text.strip()]
+        text = OcrText(corrected_lines([_stripped(line) for line in read], language),
+                       min((float(line.confidence) for line in read), default=0.0),
+                       min((float(min(line.char_confidences, default=line.confidence)) for line in read), default=0.0))
         found[key] = text
         with _LOCK:
-            _CACHE[_cache_key(engine, model, key)] = text
+            _CACHE[_cache_key(engine, model, language, key)] = text
             while len(_CACHE) > _CACHE_LIMIT:
                 _CACHE.popitem(last=False)
+
+
+def _stripped(line: OcrLine) -> tuple[str, Sequence[float]]:
+    """Texte sans blanc aux bords et confiance de ses caractères (aucune si le moteur ne la donne pas pour chacun)."""
+    text = line.text.strip()
+    start = line.text.index(text)
+    known = len(line.char_confidences) == len(line.text)
+    return text, line.char_confidences[start:start + len(text)] if known else ()
 
 
 def with_ocr_text(cues: Sequence[SubtitleCue], texts: dict[str, OcrText]) -> list[SubtitleCue]:

@@ -135,6 +135,18 @@ def test_states_are_read_in_batches_and_remembered() -> None:
     assert recognize_states(track, again, "fre") == texts and again.batches == []  # cache
 
 
+def test_read_lines_are_corrected_for_their_language_and_stay_doubtful() -> None:
+    def read(_line: np.ndarray) -> OcrLine:
+        return OcrLine(" I'ami！", 0.8, (0.1, 0.4, *[0.99] * 5))
+
+    track, engine = _track(1), SimulatedOcrEngine(read=read)
+    (key,) = [state.key for state in track.track.states if state.key]
+    french = recognize_states(track, engine, "fre")[key]
+    assert (french.lines, french.confidence, french.weakest) == (("l'ami!",), 0.8, 0.1)
+    # Même image, même modèle, autre langue : ses propres règles, jamais le texte gardé pour le français.
+    assert recognize_states(track, engine, "eng")[key].lines == ("I'ami!",)
+
+
 def test_many_lines_are_split_into_batches_of_at_most_64() -> None:
     track = _track(70)
     engine = SimulatedOcrEngine(read=_reader)
