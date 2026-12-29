@@ -132,6 +132,11 @@ def test_segments_hidden_before_zero_come_back():
     assert _played(result) == [(0, INF, 1400)]
     delayed = result.with_junction(result.junctions()[0], silence_ms=700)
     assert _played(delayed) == [(500, 700, 0), (700, INF, 1400)]
+    # Premier segment joué lui-même rogné : sa partie masquée revient avec ceux qui le précèdent.
+    base = _cal((0, -500), (200, -300), (1000, -600))
+    result = drag_junction(base, base.junctions()[-1], JunctionHandle.CUT_START, -900).calibration
+    delayed = result.with_junction(result.junctions()[0], silence_ms=700)
+    assert _played(delayed)[:2] == [(200, 400, 0), (600, 700, 200)]
 
 
 def test_rounding_leaves_no_played_remainder():
@@ -218,10 +223,12 @@ def test_slide_keeps_an_earlier_cue_older_than_the_source():
     assert (_starts(result.calibration, cues), result.applied_ms) == ([500, 1001], -199)
 
 
-def test_blank_starts_before_a_cue_placed_between_two_microseconds():
-    cues = [(100, 300), (1000.0007, 1500)]
+def test_blank_falls_exactly_between_touching_cues():
+    cues = [(100, 1000.0007), (1000.0007, 1500)]
     result = slide_cue(SyncCalibration.linear(0), cues, 1, 200).calibration
-    assert [a for a, _b, _s in result.source_intervals(*cues[1])] == [pytest.approx(1200.0007)]
+    assert [len(list(result.source_intervals(*cue))) for cue in cues] == [1, 1]
+    back = slide_cue(result, cues, 1, -200)
+    assert (back.applied_ms, _shifts(back.calibration)) == (-200, [(0, 0)])
 
 
 def test_slide_refuses_a_cue_absent_from_the_output():
@@ -307,8 +314,11 @@ def test_random_slides_keep_what_precedes(grid):
         if delta >= 0:
             assert result.applied_ms == delta
         if result.moves_start:
-            # Toute la piste : un début de réplique rogné par zéro peut revenir.
+            # Toute la piste : un début de réplique rogné par zéro peut revenir, et arrêter le geste inverse.
             continue
+        if result.applied_ms == delta > 0 and not result.split_cues:
+            back = slide_cue(result.calibration, cues, index, -delta)
+            assert back.applied_ms == pytest.approx(-delta), (base, cues, index, delta)
         assert after[index] == pytest.approx(before[index] + result.applied_ms, abs=0.02), (base, cues, index, delta)
         for rank, cue in enumerate(cues):
             if before[rank] is not None and before[rank] < before[index]:

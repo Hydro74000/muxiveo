@@ -508,15 +508,15 @@ class SyncCalibration:
             if previous.before is not None:
                 first, donor = previous.before, previous.donor_ms
                 removed, silence = resume - donor, silence + previous.silence_ms
+            elif before.donor_start_ms > self.segments[before.index].start_ms:
+                # Début rogné par zéro : gardé, il revient si la piste est retardée ; arrondi en deçà, rien n'en est joué.
+                donor = math.floor(before.donor_start_ms * 1000) / 1000
+                removed = resume - donor
             elif before.index and self.segments[before.index - 1].played:
                 # Segments précédents masqués par zéro : gardés, ils reviennent si la piste est retardée.
                 first, donor = before.index - 1, self.segments[before.index].start_ms
                 removed = resume - donor
                 silence += before.output_start_ms - donor * self._stretch_ratio() - self.segments[first].shift_ms
-            elif before.donor_start_ms > self.segments[before.index].start_ms:
-                # Début rogné par zéro : gardé, il revient si la piste est retardée ; arrondi en deçà, rien n'en est joué.
-                donor = math.floor(before.donor_start_ms * 1000) / 1000
-                removed = resume - donor
             else:
                 first, donor, removed, silence = None, 0.0, resume, silence + previous.silence_ms
         return self._spliced(first, last, donor, removed, silence)
@@ -546,10 +546,10 @@ class SyncCalibration:
         return replace(self, segments=tuple(segments), quick_check=False)
 
     def _instant(self, donor: float) -> float:
-        """Début de segment existant s'il s'agit de lui (arrondi de calcul), sinon instant à la microseconde, jamais
-        après l'instant demandé (début d'une réplique)."""
-        near = next((s.start_ms for s in self.segments if abs(s.start_ms - donor) <= _EDIT_TOLERANCE_MS), None)
-        return near if near is not None else math.floor((donor + _EDIT_TOLERANCE_MS) * 1000) / 1000
+        """Début de segment existant ou microseconde ronde à l'arrondi de calcul près, sinon instant exact (début d'une
+        réplique : aucun éclat d'un côté ni de l'autre)."""
+        candidates = (*(segment.start_ms for segment in self.segments), round(donor, 3))
+        return next((value for value in candidates if abs(value - donor) <= _EDIT_TOLERANCE_MS), donor)
 
     @staticmethod
     def format_timestamp(ms: float) -> str:
