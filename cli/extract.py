@@ -54,6 +54,9 @@ def add_extract_parser(sub: Any) -> None:
     parser.add_argument("--ocr-corrections", metavar="JSON",
                         help="Relecture de la conversion OCR (une piste) : objet JSON clé d'image → texte "
                              "(vide : réplique supprimée).")
+    parser.add_argument("--subtitle-edits", metavar="JSON",
+                        help="Retouches des répliques d'un sous-titre (une piste) : document JSON du champ "
+                             "subtitle_edits d'un job.")
     parser.add_argument("--force", action="store_true", help="Remplacer les sorties existantes.")
     parser.add_argument("--dry-run", action="store_true", help="Lister les sorties prévues sans rien extraire.")
     parser.add_argument("--json", dest="json_output", action="store_true", help="Résultat JSON sur stdout.")
@@ -108,16 +111,23 @@ def build_request(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "subtitle_convert", None):
         request["subtitle_convert"] = args.subtitle_convert
     if getattr(args, "ocr_corrections", None):
-        if args.extract_all or len(items) != 1 or "track" not in items[0]:
-            raise JobError("--ocr-corrections n'accepte qu'une piste (--track).", EXIT_ARGS)
-        try:
-            corrections = read_json_document(Path(args.ocr_corrections))
-        except (OSError, ValueError) as exc:
-            raise JobError(f"--ocr-corrections : {exc}", EXIT_ARGS) from exc
+        corrections = _track_document(args, items, "--ocr-corrections", args.ocr_corrections)
         if not isinstance(corrections, dict) or not all(isinstance(text, str) for text in corrections.values()):
             raise JobError("--ocr-corrections : objet JSON clé d'image → texte attendu.", EXIT_ARGS)
         items[0]["ocr_corrections"] = corrections
+    if getattr(args, "subtitle_edits", None):
+        items[0]["subtitle_edits"] = _track_document(args, items, "--subtitle-edits", args.subtitle_edits)
     return request
+
+
+def _track_document(args: argparse.Namespace, items: list[dict[str, Any]], option: str, path: str) -> Any:
+    """Document JSON d'une option qui ne vaut que pour une seule piste désignée."""
+    if args.extract_all or len(items) != 1 or "track" not in items[0]:
+        raise JobError(f"{option} n'accepte qu'une piste (--track).", EXIT_ARGS)
+    try:
+        return read_json_document(Path(path))
+    except (OSError, ValueError) as exc:
+        raise JobError(f"{option} : {exc}", EXIT_ARGS) from exc
 
 
 def cmd_extract(args: argparse.Namespace, config: AppConfig, logger: Logger) -> int:

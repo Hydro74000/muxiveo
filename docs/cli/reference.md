@@ -666,9 +666,9 @@ Extrait des éléments d'une source vers des fichiers autonomes : piste en flux 
 ```text
 muxiveo --cli extract [-h] -i FICHIER [--track SEL] [--layer {stream,el,bl,rpu,hdr10plus}]
                       [--attachment N|NOM] [--all] [-o SORTIE] [--output-dir DOSSIER] [--format {raw,mkv}]
-                      [--subtitle-convert {srt}] [--ocr-corrections JSON] [--force] [--dry-run] [--json]
-                      [--ffmpeg FFMPEG] [--ffprobe FFPROBE] [--mediainfo MEDIAINFO] [--work-dir WORK_DIR]
-                      [--log-format {text,jsonl,events}] [--verbose]
+                      [--subtitle-convert {srt}] [--ocr-corrections JSON] [--subtitle-edits JSON] [--force]
+                      [--dry-run] [--json] [--ffmpeg FFMPEG] [--ffprobe FFPROBE] [--mediainfo MEDIAINFO]
+                      [--work-dir WORK_DIR] [--log-format {text,jsonl,events}] [--verbose]
 ```
 
 | Option | Effet |
@@ -683,6 +683,7 @@ muxiveo --cli extract [-h] -i FICHIER [--track SEL] [--layer {stream,el,bl,rpu,h
 | `--format` | raw : flux élémentaire (défaut) ; mkv : piste dans un conteneur Matroska. — `raw`, `mkv` |
 | `--subtitle-convert` | Sous-titres image (PGS, VobSub) convertis en SRT par OCR (extension mvo-ocr) ; avec --format mkv : piste texte en Matroska. — `srt` |
 | `--ocr-corrections` | Relecture de la conversion OCR (une piste) : objet JSON clé d'image → texte (vide : réplique supprimée). |
+| `--subtitle-edits` | Retouches des répliques d'un sous-titre (une piste) : document JSON du champ subtitle_edits d'un job. |
 | `--force` | Remplacer les sorties existantes. |
 | `--dry-run` | Lister les sorties prévues sans rien extraire. |
 | `--json` | Résultat JSON sur stdout. |

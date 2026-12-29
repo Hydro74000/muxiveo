@@ -110,7 +110,7 @@ def test_remux_panel_extracts_from_logical_bluray_track(qt_app, tmp_path, monkey
     pair = BluRayDolbyVision(0, 4, 0x1011, 0x1015, "FEL", 3840, 2160, "24000/1001")
     info = FileInfo(path, "mpegts", 1, None, None, bluray_dolby_vision=pair)
     info.video_tracks = [SimpleNamespace(index=0, codec="hevc", dovi_profile=7, dovi_el_type="FEL")]
-    entry = SimpleNamespace(file_id="src0", mkv_tid=0)
+    entry = SimpleNamespace(file_id="src0", mkv_tid=0, subtitle_edits=None)
     output = tmp_path / f"output.{layer}"
     targets = []
     panel = SimpleNamespace(

@@ -120,5 +120,5 @@ def test_float_big_endian_pcm_offers_aiff_without_matroska(qt_app, tmp_path, mon
     monkeypatch.setattr(QFileDialog, "getSaveFileName", dialog)
     fake = SimpleNamespace(_find_source=lambda _id: source, _can_start_auxiliary_operation=lambda: True,
                            log_message=SimpleNamespace(emit=lambda *_a: None))
-    RemuxPanel._on_extract_track(fake, SimpleNamespace(file_id="src", mkv_tid=1))
+    RemuxPanel._on_extract_track(fake, SimpleNamespace(file_id="src", mkv_tid=1, subtitle_edits=None))
     assert filters == ["AIFF (*.aiff *.aif)"]

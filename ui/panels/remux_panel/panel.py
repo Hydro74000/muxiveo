@@ -3522,8 +3522,8 @@ class RemuxPanel(QWidget):
         ocr = layer == "ocr"
         try:
             plan = (plan_track(source.info, entry.mkv_tid, convert="srt", language=entry.language,
-                               corrections=entry.subtitle_corrections) if ocr
-                    else plan_track(source.info, entry.mkv_tid, layer=layer))
+                               corrections=entry.subtitle_corrections, edits=entry.subtitle_edits) if ocr
+                    else plan_track(source.info, entry.mkv_tid, layer=layer, edits=entry.subtitle_edits))
         except JobError as exc:
             QMessageBox.warning(self, translate_text("Extraction impossible"), translate_text(exc.message))
             return
@@ -3533,7 +3533,8 @@ class RemuxPanel(QWidget):
             try:  # alternative Matroska seulement si elle reçoit la piste telle quelle (PCM flottant gros-boutiste : non)
                 container = plan_track(source.info, entry.mkv_tid, container=True, convert="srt" if ocr else None,
                                        language=entry.language if ocr else "",
-                                       corrections=entry.subtitle_corrections if ocr else None)
+                                       corrections=entry.subtitle_corrections if ocr else None,
+                                       edits=entry.subtitle_edits)
             except JobError:
                 container = None
         suffix = Path(plan.default_name).suffix

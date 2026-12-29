@@ -9,7 +9,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Mapping, cast
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence, cast
 
 from core.bluray import append_ffmpeg_input_args, ffprobe_input_args
 from core.subprocess_utils import (
@@ -1322,7 +1322,7 @@ class SyncRewriteService:
         self._run_checked(cmd, destination, "Copie/coupe sync audio avancée échouée", cancel_cb=cancel_cb)
         return destination
 
-    def _rewrite_subtitle(
+    def rewrite_subtitle_text(
         self,
         *,
         source: Path,
@@ -1336,10 +1336,11 @@ class SyncRewriteService:
         axis_origin_s: float | None = None,
         edits: CueEdits | None = None,
     ) -> Path:
+        """Piste texte retouchée puis recalée, écrite dans son format (SRT, ASS, WebVTT) ; plus aucune réplique :
+        ``EmptySubtitleRewrite``."""
         text_kind, ext, codec_arg = self._subtitle_text_plan(codec_key)
         extracted = self._unique_path(tmp_dir, f"sync_rewrite_{token}_raw{ext}")
         shifted = self._unique_path(tmp_dir, f"sync_rewrite_{token}_shifted{ext}")
-        destination = self._unique_path(tmp_dir, f"sync_rewrite_{token}.mks")
         # Un texte ne porte pas d'instant négatif : FFmpeg, faute de pouvoir écrire une réplique antérieure au départ
         # de la source, décalerait toute la piste pour la ramener à zéro. Extraction en -copyts sur une base jamais
         # postérieure à la première réplique ; le reste de l'origine que FFmpeg aurait retirée est intégré au
@@ -1390,13 +1391,26 @@ class SyncRewriteService:
         )
         if not has_events:
             raise EmptySubtitleRewrite("La réécriture a supprimé tous les événements du sous-titre.")
+        return shifted
+
+    def _rewrite_subtitle(self, *, tmp_dir: Path, token: str, cancel_cb: Callable[[], bool] | None = None,
+                          **request: Any) -> Path:
+        """:meth:`rewrite_subtitle_text` encapsulé en Matroska."""
+        shifted = self.rewrite_subtitle_text(tmp_dir=tmp_dir, token=token, cancel_cb=cancel_cb, **request)
+        return self.wrap_subtitle_text(shifted, self._unique_path(tmp_dir, f"sync_rewrite_{token}.mks"),
+                                       cancel_cb=cancel_cb)
+
+    def wrap_subtitle_text(self, text: Path, destination: Path, *, stream_args: Sequence[str] = (),
+                           cancel_cb: Callable[[], bool] | None = None) -> Path:
+        """Fichier de sous-titres texte copié dans un Matroska ; ``stream_args`` : langue, titre… de la piste."""
         wrap_cmd = [
             self._ffmpeg,
             "-hide_banner", "-y",
             *self._progress_args,
-            "-i", str(shifted),
+            "-i", str(text),
             "-map", "0:0",
             "-c:s", "copy",
+            *stream_args,
             *matroska_output_args(self._ffmpeg),
             "-f", "matroska",
             str(destination),

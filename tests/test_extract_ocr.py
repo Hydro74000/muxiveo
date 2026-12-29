@@ -142,7 +142,8 @@ def test_panel_offers_ocr_extraction_for_image_tracks(qt_app, tmp_path: Path, mo
 
     fake._start_extraction = MethodType(RemuxPanel._start_extraction, fake)
     RemuxPanel._on_extract_track(
-        fake, SimpleNamespace(file_id="src", mkv_tid=0, language="fre", subtitle_corrections={"k": "Relu."}), "ocr")
+        fake, SimpleNamespace(file_id="src", mkv_tid=0, language="fre", subtitle_corrections={"k": "Relu."},
+                              subtitle_edits=None), "ocr")
     assert filters == ["SubRip (*.srt)", "Matroska (*.mks)"]
     ((plan, output),) = started[0]
     assert plan.ocr and output == tmp_path / "o.srt" and plan.corrections == (("k", "Relu."),)  # relecture suivie
@@ -208,7 +209,7 @@ def test_bluray_pass_sup_is_used_then_removed(tmp_path: Path, monkeypatch) -> No
 
     sup_bytes = _sup(tmp_path).read_bytes()
     info = _info(tmp_path / "playlist.mpls")
-    prepared = SimpleNamespace(pgs_references={0: object()}, in_90k=0, out_90k=0, origin_90k=0)
+    prepared = SimpleNamespace(pgs_references={0: object()}, in_90k=0, out_90k=0, origin_90k=0, advance_ms=0)
     seen: list[Path] = []
 
     def write_sup(_reference, path, **_kwargs):

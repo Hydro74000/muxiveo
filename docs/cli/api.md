@@ -417,6 +417,29 @@ File `analysis`. `codec` : celui de la piste lue (jamais le format intermédiair
   - Couples : rangs `reference` / `target` (groupes 1↔2 et 2↔1), `delta_start_ms` / `delta_end_ms` (cible placée
     moins référence placée), `score`, `kind` ; `median_delta_ms` (null sans couple).
 
+## Retouches des répliques (`subtitle_edits`)
+
+Document d'une piste de sous-titres texte, PGS ou VobSub, dans un job (`tracks[].subtitle_edits`) ou une extraction
+(`media.extract`, `items[].subtitle_edits` ; CLI `extract --subtitle-edits`). Instants en millisecondes sur l'axe de la
+piste d'origine, celui de `subtitle.cues` ; les retouches sont faites avant toute synchro. Schéma fermé, publié avec
+celui du job.
+
+```json
+{"version": 1, "groups": [
+  {"origins": [{"sign": "bonjour", "starts_ms": [1000], "end_ms": 3500}],
+   "results": [{"first": 0, "last": 0, "text": "Bonjour !"}]},
+  {"origins": [{"sign": "deux", "starts_ms": [4000]}], "results": []}
+]}
+```
+
+- `origins` : répliques du fichier, retrouvées par leur signe (lettres et chiffres du texte en minuscules ;
+  `image:<image_id>` pour une piste image) et leur début, à 20 ms près ; `start_ms` / `end_ms` : bornes retouchées.
+- `results` : répliques écrites à la place, tirées des origines de rang `first` à `last` (plusieurs résultats :
+  scission ; plusieurs origines : fusion ; aucun : suppression) ; `text`, `start_ms`, `end_ms`, `top` : valeurs changées
+  seulement.
+- Piste gardée en image : horaires et suppressions seuls. Réplique introuvable ou retouche sans effet : avertissement
+  horodaté, le reste est écrit. Extraction dont plus aucune réplique ne reste : `workflow_failed`, rien n'est écrit.
+
 ## Versions et compatibilité
 
 `api_version` (catalogue), `event_version` (événements) et `protocol` (`serve`) : un ajout compatible

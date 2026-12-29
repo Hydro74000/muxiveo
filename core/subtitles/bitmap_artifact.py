@@ -46,9 +46,10 @@ def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, de
                          ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                          cancel_event: threading.Event | None = None,
                          check: Callable[[], None] | None = None, keep_origin: bool = False,
-                         origin_ns: int | None = None, edits: CueEdits = CueEdits()) -> BitmapArtifact:
+                         origin_ns: int | None = None, edits: CueEdits = CueEdits(),
+                         sup: bool | None = None) -> BitmapArtifact:
     """Piste image de ``source`` recalée par ``calibration`` (axe source de la piste → sortie) dans ``destination``
-    (Matroska, ou ``.sup`` si la destination l'est) ; ``keep_origin`` : fichier autonome, origine
+    (Matroska, ou ``.sup`` : ``sup``, défaut l'extension de la destination) ; ``keep_origin`` : fichier autonome, origine
     ``BitmapTrack.standalone_origin_ns`` ajoutée avant tout écrêtage (instants relatifs au départ du média) ;
     ``origin_ns`` : origine de l'axe de la mesure quand ``source`` ne la porte pas (copie Matroska d'un TS) ;
     ``edits`` : retouches (axe source ; durées et suppressions, le reste sans effet et signalé). Refus du
@@ -61,14 +62,16 @@ def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, de
             calibration = calibration.with_start_offset(calibration.segments[0].shift_ms
                                                         + bitmap.standalone_origin_ns / 1_000_000)
         placed = bitmap if origin_ns is None else replace(bitmap, origin_ns=int(origin_ns))
-        return _write(Path(source), placed, calibration, Path(destination), check, cancel_event, edits)
+        return _write(Path(source), placed, calibration, Path(destination), check, cancel_event, edits,
+                      Path(destination).suffix.lower() == ".sup" if sup is None else sup)
     finally:
         if bitmap.key is not None:
             store.unpin(bitmap.key)
 
 
 def _write(source: Path, bitmap: BitmapTrack, calibration, destination: Path,
-           check: Callable[[], None] | None, cancel_event: threading.Event | None, edits: CueEdits) -> BitmapArtifact:
+           check: Callable[[], None] | None, cancel_event: threading.Event | None, edits: CueEdits,
+           sup: bool) -> BitmapArtifact:
     items: list[tuple[int, int | None, Callable[[], bytes]]]
     result, notes = _retimed(bitmap, calibration, check, edits)
     warnings = (*notes, *result.warnings)
@@ -80,7 +83,7 @@ def _write(source: Path, bitmap: BitmapTrack, calibration, destination: Path,
         return BitmapArtifact(None, 0, warnings)
     destination.parent.mkdir(parents=True, exist_ok=True)
     start = _ms(min(time_ns for time_ns, _duration, _payload in items))
-    if destination.suffix.lower() == ".sup":
+    if sup:
         if not isinstance(bitmap.track, PgsTrack):
             raise SubtitleSyncError("Sortie .sup réservée aux sous-titres PGS.")
         _write_sup(destination, items, check)

@@ -891,6 +891,8 @@ Muxiveo-cli extract -i film.mkv --all --output-dir film/ --dry-run        # sort
   Dolby Vision profil 7 seulement), `rpu` (`dovi_tool extract-rpu`), `hdr10plus`
   (`hdr10plus_tool extract`). Lecture directe par l'outil quand il lit le fichier (même règle que
   l'inspection HDR), sinon flux Annex B de FFmpeg en pipe : aucun fichier HEVC intermédiaire.
+- **Sous-titres** : `--subtitle-convert srt` (PGS, VobSub en texte par OCR), `--ocr-corrections` (textes relus),
+  `--subtitle-edits` (retouches des répliques, document `subtitle_edits` d'un job ; `docs/cli/api.md`).
 - **Pièces jointes** : `--attachment` = rang affiché par `inspect` ou nom de fichier.
 - **Sorties** : `-o` (un seul élément) ou `--output-dir` (défaut : dossier de la source). Chaque
   fichier est écrit dans un candidat `.partial` puis publié ; échec ou Ctrl+C : rien d'autre ne

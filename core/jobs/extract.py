@@ -34,6 +34,7 @@ from core.metadata_tools import annexb_command
 from core.pipeline_command import PipelineCommand
 from core.service.context import CancelToken
 from core.service.errors import ApiError, ErrorCode
+from core.subtitles.cue_edits import CueEdits
 
 LAYERS: tuple[str, ...] = ("stream", "el", "bl", "rpu", "hdr10plus")
 _LAYER_SUFFIX = {"el": ".el.hevc", "bl": ".bl.hevc", "rpu": ".rpu.bin", "hdr10plus": ".hdr10plus.json"}
@@ -41,6 +42,11 @@ LAYER_LABELS = {"el": "Couche d'amélioration Dolby Vision", "bl": "Couche de ba
                 "rpu": "RPU Dolby Vision", "hdr10plus": "Métadonnées HDR10+"}
 _KIND_LETTER = {"v": "video", "a": "audio", "s": "subtitle"}
 _HDR10PLUS_TYPES = (HDRType.HDR10PLUS, HDRType.DOLBY_VISION_HDR10PLUS)
+
+#: Axe des instants écrits : relatifs au départ du média, ou ceux du fichier lu (artefact d'une playlist P7).
+_MEDIA_AXIS: dict[str, Any] = {"keep_origin": True}
+_FILE_AXIS: dict[str, Any] = {"origin_ns": 0}
+_NOTHING_LEFT = "Extraction : les retouches ne laissent aucune réplique, rien à écrire."
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,7 @@ class ExtractionPlan:
     ocr: bool = False  # piste image convertie en texte (SRT) par OCR
     language: str = ""  # langue de la piste conversion (modifiée dans le tableau) ; vide : celle de la source
     corrections: tuple[tuple[str, str], ...] = ()  # textes relus de la conversion (clé d'image → texte)
+    edits: CueEdits = CueEdits()  # retouches des répliques (axe source de la piste)
     #: Flux vidéo d'une piste Dolby Vision Blu-ray à deux flux : BL et EL réunies en P7 avant écriture.
     bluray_layers: BluRayDolbyVision | None = None
     #: Piste d'une playlist P7 lue par la lecture unique (LPCM converti en FLAC, D8).
@@ -115,10 +122,11 @@ OCR_CONTAINER_PLAN = ExtractPlan("ocr", ".mks", "SRT (OCR, Matroska)", "Matroska
 
 def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
                container: bool = False, convert: str | None = None, language: str = "",
-               corrections: Mapping[str, str] | None = None) -> ExtractionPlan:
+               corrections: Mapping[str, str] | None = None, edits: CueEdits | None = None) -> ExtractionPlan:
     """Plan d'extraction d'une piste ou d'une de ses couches HDR ; ``convert="srt"`` : piste image en texte (OCR),
     ``language`` : langue retenue pour elle (modifiée dans le tableau), sinon celle de la source ; ``corrections`` :
-    textes relus de la conversion (clé d'image → texte), sans conversion : refus."""
+    textes relus de la conversion (clé d'image → texte), sans conversion : refus ; ``edits`` : retouches des
+    répliques (axe source), appliquées à toute sortie d'un sous-titre texte, PGS ou VobSub."""
     if layer not in LAYERS:
         raise JobError(f"Extraction : couche inconnue {layer!r} ({', '.join(LAYERS)}).", EXIT_ARGS)
     kind, track = resolve_track(info, selector)
@@ -126,6 +134,13 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
     codec = str(getattr(track, "codec", "") or "")
     if corrections and convert is None:
         raise JobError("Extraction : corrections OCR sans conversion en SRT.", EXIT_ARGS)
+    if edits:
+        from core.workflows.sync_ownership import subtitle_kind
+
+        if kind != "subtitle" or layer != "stream" or subtitle_kind(codec) is None:
+            raise JobError("Extraction : retouches réservées aux sous-titres texte, PGS et VobSub.", EXIT_VALIDATION)
+        return replace(plan_track(info, selector, container=container, convert=convert, language=language,
+                                  corrections=corrections), edits=edits)
     if convert is not None:
         from core.workflows.sync_ownership import subtitle_kind
 
@@ -665,14 +680,7 @@ def _extract_from_pass(source: BlurayExtractionSource, plan: ExtractionPlan, can
         return False
     if plan.kind == "subtitle" and plan.plan is not None and plan.plan.extension == ".sup" \
             and plan.stream_index in prepared.pgs_references:
-        from core.bluray_p7.pgs import PgsDecodeError
-        from core.bluray_p7.subtitles import write_sup
-
-        try:
-            write_sup(prepared.pgs_references[plan.stream_index], candidate, in_90k=prepared.in_90k,
-                      out_90k=prepared.out_90k, origin_90k=prepared.origin_90k, cancelled=cancelled)
-        except PgsDecodeError as exc:
-            raise JobError(f"Extraction PGS : {exc}", EXIT_WORKFLOW) from exc
+        _write_pass_sup(source, plan, candidate, cancelled)
         return True
     track_plan = plan.plan
     if plan.kind == "audio" and plan.stream_index in prepared.readable:
@@ -800,20 +808,14 @@ def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tool
     _kind, track = resolve_track(info, plan.stream_index)
     path: Path = Path(info.path)
     stream: int | None = plan.stream_index
+    edits, axis = plan.edits, _MEDIA_AXIS
     exact: Path | None = None
     try:
         if source is not None and plan.stream_index in source.prepared.pgs_references:
-            from core.bluray_p7.pgs import PgsDecodeError
-            from core.bluray_p7.subtitles import write_sup
-
-            prepared = source.prepared
             exact = candidate.with_name(candidate.name + ".sup")
-            try:
-                write_sup(prepared.pgs_references[plan.stream_index], exact, in_90k=prepared.in_90k,
-                          out_90k=prepared.out_90k, origin_90k=prepared.origin_90k, cancelled=cancelled)
-            except PgsDecodeError as exc:
-                raise JobError(f"Extraction PGS : {exc}", EXIT_WORKFLOW) from exc
+            _write_pass_sup(source, plan, exact, cancelled)
             path, stream = exact, None
+            edits, axis = plan.edits.translated(source.prepared.advance_ms), _FILE_AXIS
         source_language = str(getattr(track, "language", "") or "und")
         edited = plan.language if plan.language and plan.language != source_language else ""
         artifact = write_ocr_text(path, stream, None, candidate, session=ocr,
@@ -822,8 +824,8 @@ def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tool
                                   ffprobe=tools.ffprobe,
                                   observation_end_ms=(info.duration_s or 0) * 1000 or None,
                                   cancel_event=CallbackEvent(cancelled) if cancelled is not None else None,
-                                  keep_origin=True, srt=plan.plan is not None and plan.plan.extension == ".srt",
-                                  corrections=plan.corrections)
+                                  srt=plan.plan is not None and plan.plan.extension == ".srt",
+                                  corrections=plan.corrections, edits=edits, **axis)
     except OcrUnavailable as exc:
         raise JobError(f"Conversion OCR impossible : {exc.reason}.", EXIT_VALIDATION) from exc
     except OcrError as exc:
@@ -840,7 +842,116 @@ def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tool
         if warn is not None:
             warn(note)
     if artifact.path is None:
-        raise JobError("Conversion OCR : aucun texte reconnu, rien à écrire.", EXIT_WORKFLOW)
+        raise JobError("Conversion OCR : aucun texte reconnu, rien à écrire." if not plan.edits else _NOTHING_LEFT,
+                       EXIT_WORKFLOW)
+
+
+def _write_pass_sup(source: BlurayExtractionSource, plan: ExtractionPlan, output: Path,
+                    cancelled: Callable[[], bool] | None) -> None:
+    """``.sup`` exact (90 kHz) d'une piste PGS de la lecture unique, sur la chronologie de l'artefact."""
+    from core.bluray_p7.pgs import PgsDecodeError
+    from core.bluray_p7.subtitles import write_sup
+
+    prepared = source.prepared
+    try:
+        write_sup(prepared.pgs_references[plan.stream_index], output, in_90k=prepared.in_90k,
+                  out_90k=prepared.out_90k, origin_90k=prepared.origin_90k, cancelled=cancelled)
+    except PgsDecodeError as exc:
+        raise JobError(f"Extraction PGS : {exc}", EXIT_WORKFLOW) from exc
+
+
+def _extract_retouched(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tools: ExtractTools,
+                       source: BlurayExtractionSource | None, cancelled: Callable[[], bool] | None,
+                       warn: Callable[[str], None] | None) -> None:
+    """Sous-titre retouché, dans le format et sur la chronologie de l'extraction ordinaire (sans conversion)."""
+    from core.workflows.common.sync_rewrite import EmptySubtitleRewrite
+    from core.workflows.remux_models import RemuxError
+    from core.workflows.sync_ownership import subtitle_kind
+
+    _kind, track = resolve_track(info, plan.stream_index)
+    image = subtitle_kind(str(track.codec)) == "image"
+    try:
+        if image:
+            _write_retouched_images(info, plan, candidate, tools=tools, source=source, cancelled=cancelled, warn=warn)
+        else:
+            _write_retouched_text(info, plan, track, candidate, tools=tools, cancelled=cancelled, warn=warn)
+    except EmptySubtitleRewrite as exc:
+        raise JobError(_NOTHING_LEFT, EXIT_WORKFLOW) from exc
+    except RemuxError as exc:
+        raise JobError(f"Extraction du sous-titre retouché : {exc}", EXIT_WORKFLOW) from exc
+
+
+def _write_retouched_images(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tools: ExtractTools,
+                            source: BlurayExtractionSource | None, cancelled: Callable[[], bool] | None,
+                            warn: Callable[[str], None] | None) -> None:
+    from core.runner import TaskCancelledError
+    from core.subtitles.bitmap_artifact import write_retimed_bitmap
+    from core.subtitles.cues import SubtitleSyncError
+    from core.workflows.common.sync_rewrite import CallbackEvent, EmptySubtitleRewrite
+    from core.workflows.sync_calibration import SyncCalibration
+
+    sup = plan.plan is not None and plan.plan.extension == ".sup"
+    path: Path = Path(info.path)
+    stream: int | None = plan.stream_index
+    edits, axis = plan.edits, _MEDIA_AXIS
+    exact: Path | None = None
+
+    def check() -> None:
+        if cancelled is not None and cancelled():
+            raise TaskCancelledError()
+
+    try:
+        if source is not None and (rank := source.prepared.tracks.get(plan.stream_index)) is not None:
+            edits, axis = plan.edits.translated(source.prepared.advance_ms), _FILE_AXIS
+            path, stream = source.prepared.path, rank
+            if sup and plan.stream_index in source.prepared.pgs_references:
+                exact = candidate.with_name(candidate.name + ".sup")
+                _write_pass_sup(source, plan, exact, cancelled)
+                path, stream = exact, None
+        artifact = write_retimed_bitmap(
+            path, stream, SyncCalibration.linear(0), candidate, ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe,
+            cancel_event=CallbackEvent(cancelled) if cancelled is not None else None, check=check, edits=edits,
+            sup=sup, **axis)
+    except SubtitleSyncError as exc:
+        check()
+        raise JobError(f"Extraction du sous-titre retouché : {exc}", EXIT_WORKFLOW) from exc
+    finally:
+        if exact is not None:
+            exact.unlink(missing_ok=True)
+    for note in artifact.warnings:
+        if warn is not None:
+            warn(note)
+    if artifact.path is None:
+        raise EmptySubtitleRewrite(_NOTHING_LEFT)
+
+
+def _write_retouched_text(info: FileInfo, plan: ExtractionPlan, track: Any, candidate: Path, *, tools: ExtractTools,
+                          cancelled: Callable[[], bool] | None, warn: Callable[[str], None] | None) -> None:
+    import tempfile
+
+    from core.lang_tags import Rfc5646LanguageTags
+    from core.workflows.common.audio_timestamps import standalone_subtitle_shift
+    from core.workflows.common.sync_rewrite import SyncRewriteService, normalized_rewrite_codec
+    from core.workflows.sync_calibration import SyncCalibration
+
+    service = SyncRewriteService(ffmpeg_bin=tools.ffmpeg, ffprobe_bin=tools.ffprobe, warn_cb=warn)
+    shift = (standalone_subtitle_shift(info.ffprobe_json, plan.stream_index, ffmpeg=tools.ffmpeg)
+             if info.ffprobe_json else 0.0)
+    with tempfile.TemporaryDirectory(prefix="muxiveo-extract-") as folder:
+        text = service.rewrite_subtitle_text(
+            source=Path(info.path), stream_index=plan.stream_index, codec_key=normalized_rewrite_codec(track.codec),
+            offset_ms=0, tmp_dir=Path(folder), token="piste", cancel_cb=cancelled,
+            calibration=SyncCalibration.linear(shift * 1000), edits=plan.edits)
+        if plan.plan is not None and plan.plan.extension != ".mks":
+            shutil.copyfile(text, candidate)
+            return
+        # Balise de la source telle quelle, sinon la langue relevée à l'inspection.
+        language = ((track.raw or {}).get("tags") or {}).get("language") or Rfc5646LanguageTags.to_iso639_2(
+            track.language or "") or "und"
+        flags = "+".join(name for name in ("default", "forced") if getattr(track, name)) or "0"
+        service.wrap_subtitle_text(text, candidate, cancel_cb=cancelled, stream_args=[
+            "-metadata:s:0", f"language={language}",
+            *(["-metadata:s:0", f"title={track.title}"] if track.title else []), "-disposition:0", flags])
 
 
 def read_attachment(path: Path, local_index: int) -> bytes:
@@ -922,6 +1033,8 @@ def extract(
             scratch = reserve_candidate(output.with_name(output.name + ".el"))
         if plan.ocr:
             _extract_text(info, plan, candidate, tools=tools, ocr=ocr, source=source, cancelled=cancelled, warn=warn)
+        elif plan.edits:
+            _extract_retouched(info, plan, candidate, tools=tools, source=source, cancelled=cancelled, warn=warn)
         elif source is not None and _extract_from_pass(source, plan, candidate, tools=tools, run=run,
                                                         progress_args=progress_args, cancelled=cancelled):
             pass  # tiré de la lecture unique : aucune lecture de la playlist

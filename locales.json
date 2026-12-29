@@ -13530,5 +13530,9 @@
   "Coupes, blancs et déplacements : aussi le son de cette source.": {
     "fra": "Coupes, blancs et déplacements : aussi le son de cette source.",
     "eng": "Cuts, gaps and moves: also the audio of this source."
+  },
+  "Retouches des répliques d'un sous-titre (une piste) : document JSON du champ subtitle_edits d'un job.": {
+    "fra": "Retouches des répliques d'un sous-titre (une piste) : document JSON du champ subtitle_edits d'un job.",
+    "eng": "Cue edits of a subtitle (one track): JSON document of a job's subtitle_edits field."
   }
 }

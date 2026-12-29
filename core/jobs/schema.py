@@ -112,6 +112,7 @@ def _track_edit_schema(flag_properties: dict[str, Any]) -> dict[str, Any]:
                 "description": "Relecture de la conversion OCR : clé d'image → texte (lignes séparées par \\n ; "
                                "vide : réplique supprimée).",
             },
+            "subtitle_edits": {"oneOf": [{"$ref": "#/$defs/subtitle_edits"}, {"type": "null"}]},
             "sync": sync_spec_schema(track_level=True),
         },
     }
@@ -146,6 +147,35 @@ def calibration_schema() -> dict[str, Any]:
             }},
         },
     }
+
+
+def subtitle_edits_schema() -> dict[str, Any]:
+    """Retouches des répliques d'une piste (:meth:`core.subtitles.cue_edits.CueEdits.to_dict`), document fermé."""
+    from core.subtitles.cue_edits import EDITS_VERSION
+
+    def closed(required: list[str], properties: dict[str, Any], description: str) -> dict[str, Any]:
+        return {"type": "object", "additionalProperties": False, "required": required, "properties": properties,
+                "description": description}
+
+    bounds: dict[str, Any] = {"start_ms": {"type": "number"}, "end_ms": {"type": "number"}}
+    origin = closed(["sign", "starts_ms"], {
+        "sign": {"type": "string", "minLength": 1,
+                 "description": "Lettres et chiffres du texte d'origine, ou image:<clé> d'une piste image."},
+        "starts_ms": {"type": "array", "minItems": 1, "items": {"type": "number"},
+                      "description": "Début d'origine de la réplique (et de ses jumelles, à 20 ms près)."},
+        **bounds}, "Réplique d'origine ; bornes : celles retouchées (absentes : celles du fichier).")
+    result = closed(["first", "last"], {
+        "first": {"type": "integer", "minimum": 0}, "last": {"type": "integer", "minimum": 0}, **bounds,
+        "text": {"type": "string", "minLength": 1, "description": "Texte écrit (absent : celui des origines)."},
+        "top": {"type": "boolean", "description": "Affichée en haut de l'image."}},
+        "Réplique écrite, tirée des origines de rang first à last du groupe.")
+    group = closed(["origins", "results"], {
+        "origins": {"type": "array", "minItems": 1, "items": origin}, "results": {"type": "array", "items": result}},
+        "Répliques d'origine et celles qui les remplacent (aucune : supprimées).")
+    return closed(["version", "groups"], {
+        "version": {"const": EDITS_VERSION}, "groups": {"type": "array", "items": group}},
+        "Retouches des répliques d'un sous-titre (texte, PGS, VobSub), instants en ms sur l'axe de la piste d'origine, "
+        "avant toute synchro.")
 
 
 def sync_spec_schema(*, track_level: bool = False) -> dict[str, Any]:
@@ -259,6 +289,7 @@ def build_cli_json_schema() -> dict[str, Any]:
         },
         "$defs": {
             "calibration": calibration_schema(),
+            "subtitle_edits": subtitle_edits_schema(),
             "source": {
                 "oneOf": [
                     {"type": "string"},
@@ -328,6 +359,7 @@ def build_cli_json_schema() -> dict[str, Any]:
                     "sync_own": {"type": "string", "enum": list(SYNC_OWN_VALUES)},
                     "subtitle_convert": {"type": "string", "enum": list(SUBTITLE_CONVERT_VALUES)},
                     "subtitle_corrections": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "subtitle_edits": {"oneOf": [{"$ref": "#/$defs/subtitle_edits"}, {"type": "null"}]},
                 },
             },
             "chapters": {

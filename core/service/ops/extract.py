@@ -24,10 +24,12 @@ from core.jobs.extract import (
     skip_reasons,
     tool_runner,
 )
+from core.jobs.schema import subtitle_edits_schema
 from core.service.context import ExecutionContext
 from core.service.errors import ApiError, ErrorCode
 from core.service.models import Model, field, list_of
 from core.service.operations import operation
+from core.subtitles.cue_edits import CueEditError, CueEdits
 
 
 @dataclass(frozen=True)
@@ -44,6 +46,10 @@ class ExtractItem(Model):
     ocr_corrections: dict[str, str] = field(
         default_factory=dict, description="Relecture de la conversion OCR de cette piste (`subtitle_convert`) : clé "
                                           "d'image → texte (lignes séparées par \\n ; vide : réplique supprimée).")
+    subtitle_edits: dict[str, Any] | None = field(
+        default=None, schema=subtitle_edits_schema(),
+        description="Retouches des répliques d'un sous-titre texte, PGS ou VobSub (`tracks[].subtitle_edits` d'un job), "
+                    "appliquées avant l'écriture.")
 
 
 @dataclass(frozen=True)
@@ -103,12 +109,19 @@ def _plans(request: ExtractRequest, info: Any) -> list[tuple[ExtractionPlan, Pat
             if item.ocr_corrections:
                 raise ApiError(ErrorCode.INVALID_REQUEST,
                                f"items[{position}] : `ocr_corrections` réservé aux sous-titres image.")
+            if item.subtitle_edits is not None:
+                raise ApiError(ErrorCode.INVALID_REQUEST, f"items[{position}] : `subtitle_edits` réservé aux "
+                                                          "sous-titres.")
             plans.append((plan_attachment(info, item.attachment), item.output))
         else:
             if item.track is None:
                 raise ApiError(ErrorCode.INVALID_REQUEST, f"items[{position}] : `track` ou `attachment` attendu.")
+            try:
+                edits = CueEdits.from_dict(item.subtitle_edits) if item.subtitle_edits is not None else None
+            except CueEditError as exc:
+                raise ApiError(ErrorCode.INVALID_REQUEST, f"items[{position}].subtitle_edits : {exc}") from exc
             plans.append((plan_track(info, item.track, layer=item.layer, container=request.container,
-                                     convert=request.subtitle_convert, corrections=item.ocr_corrections),
+                                     convert=request.subtitle_convert, corrections=item.ocr_corrections, edits=edits),
                           item.output))
     return plans
 
@@ -202,7 +215,7 @@ def _run(request: ExtractRequest, ctx: ExecutionContext, info: Any, targets: lis
             def stage_pct(pct: int, done: int = position) -> None:
                 ctx.events.progress(pct=(done + pct / 100.0) * 100.0 / total)
 
-            code = "ocr" if plan.ocr else "bluray_p7"
+            code = "ocr" if plan.ocr else "subtitle_edits" if plan.edits else "bluray_p7"
 
             def warn(message: str, code: str = code) -> None:
                 ctx.events.warning(message, code=code)

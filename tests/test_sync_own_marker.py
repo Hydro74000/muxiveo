@@ -333,6 +333,34 @@ def test_marked_own_sync_equal_to_source_survives_session_restore(chain, tmp_pat
                     if track.entry_id == restored.entry_id).sync_own
 
 
+def test_subtitle_edits_survive_the_session_document(chain, tmp_path):
+    """Retouches d'une piste : écrites dans la session (JSON), relues à l'identique, gardées par le panneau restauré ;
+    les autres pistes restent sans retouche."""
+    import json
+
+    from core.profiles.selectors import apply_track_spec
+    from core.subtitles.cue_edits import CueEdits, CueGroup, CueKey, CueOrigin, CueResult
+    from ui.panels.remux_panel.functions import workflow
+
+    panel, _tracks, _logs = chain
+    panel._output_edit.setText(str(tmp_path / "output.mkv"))
+    config = panel.collect_config()
+    subtitle = next(track for track in config.sources[1].tracks if track.is_subtitle)
+    edits = CueEdits((CueGroup((CueOrigin(CueKey("bonjour", (1_000.0,)), 900.0),), (CueResult(0, 0, text="Salut"),)),))
+    subtitle.subtitle_edits = edits
+    workflow.restore(panel, config, [source.info for source in panel._source_files])
+    session = json.loads(json.dumps(workflow._session_job(panel)))
+    written = [item for item in session["tracks"] if "subtitle_edits" in item]
+    assert [item["selector"]["id"] for item in written] == [subtitle.mkv_tid]
+    config = panel.collect_config()
+    reopened = next(track for track in config.sources[1].tracks if track.mkv_tid == subtitle.mkv_tid)
+    reopened.subtitle_edits = None
+    apply_track_spec(reopened, written[0])
+    workflow.restore(panel, config, [source.info for source in panel._source_files], session["_muxiveo_session"])
+    assert {track.entry_id: track.subtitle_edits for track in panel._track_table.current_tracks()
+            if track.subtitle_edits} == {reopened.entry_id: edits}
+
+
 def test_new_own_subtitle_at_zero_is_excluded_from_physical_mirror(tmp_path):
     from core.workflows.physical_sync import preparation_commands
 

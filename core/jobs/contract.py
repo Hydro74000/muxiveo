@@ -154,6 +154,12 @@ def _validate_track_sync_fields(errors: list[str], path: str, value: dict[str, A
     if "subtitle_corrections" in value and not (
             isinstance(corrections, dict) and all(isinstance(text, str) for text in corrections.values())):
         errors.append(f"{path}.subtitle_corrections: objet clé d'image → texte attendu")
+    if value.get("subtitle_edits") is not None:
+        from core.subtitles.cue_edits import CueEditError, CueEdits
+        try:
+            CueEdits.from_dict(value["subtitle_edits"])
+        except CueEditError as exc:
+            errors.append(f"{path}.subtitle_edits: {exc}")
 
 
 def _validate_selector(errors: list[str], path: str, value: Any) -> None:

@@ -216,3 +216,62 @@ def test_unwritten_retouches_are_refused(tmp_path: Path) -> None:
 
     with pytest.raises(RemuxError, match="jamais copié sans elles"):
         require_conversions_done(_edited(tmp_path, 2))
+
+
+def test_edits_follow_each_track_to_the_job_the_api_contract_and_never_to_a_decision_profile(tmp_path: Path) -> None:
+    """Retouches de deux pistes : chacune les siennes après aller-retour ; job sans retouche inchangé ; contrat fermé."""
+    import json
+
+    from core.jobs.contract import ContractError
+    from core.jobs.schema import subtitle_edits_schema, unknown_job_keys
+    from core.profiles.decision import remux_config_to_decision_profile
+    from core.profiles.selectors import apply_track_spec
+    from core.service.schema_check import schema_errors
+    from core.service.schemas.documents import job_schema_errors
+    from core.subtitles.cue_edits import CueEdits, CueGroup, CueKey, CueOrigin, CueResult
+
+    remux = _config(tmp_path)
+    before = json.dumps(remux_config_to_exact_job(remux))
+    profile = json.dumps(remux_config_to_decision_profile(remux))
+    assert "subtitle_edits" not in before
+    _video, image, text = remux.sources[0].tracks
+    image.subtitle_edits = CueEdits((CueGroup((CueOrigin(CueKey("image:k", (1000.0,)), 900.0),), ()),))
+    text.subtitle_edits = CueEdits((CueGroup((CueOrigin(CueKey("un", (1000.0,))), CueOrigin(CueKey("deux", (3000.0,)))),
+                                             (CueResult(0, 1, end_ms=5000.5, text="Un\ndeux", top=True),)),))
+    job = json.loads(json.dumps(remux_config_to_exact_job(remux)))
+    validate_job_contract(job)
+    assert not job_schema_errors(job)
+    assert json.dumps(remux_config_to_decision_profile(remux)) == profile
+    specs = [track for track in job["tracks"] if "subtitle_edits" in track]
+    restored = []
+    for spec in specs:
+        track = TrackEntry(1, "subtitle", "subrip", "", "fre", "")
+        apply_track_spec(track, spec)
+        restored.append(track.subtitle_edits)
+        schema = subtitle_edits_schema()
+        assert not list(schema_errors(spec["subtitle_edits"], schema, schema))
+    assert restored == [image.subtitle_edits, text.subtitle_edits]
+    apply_track_spec(track, {"subtitle_edits": None})
+    assert track.subtitle_edits is None
+    apply_track_spec(track, {"subtitle_edits": CueEdits().to_dict()})
+    assert track.subtitle_edits is None
+    specs[1]["subtitle_edits"]["groups"][0]["results"][0]["fin"] = 3
+    assert unknown_job_keys(job)
+    del specs[1]["subtitle_edits"]["version"]
+    assert job_schema_errors(job)
+    specs[1]["subtitle_edits"]["version"] = 1
+    with pytest.raises(ContractError, match="subtitle_edits.*fin"):
+        validate_job_contract(job)
+
+
+def test_the_documented_edits_are_a_valid_document() -> None:
+    import json
+    import re
+
+    from core.subtitles.cue_edits import CueEdits, text_sign
+
+    guide = (Path(__file__).parents[1] / "docs/cli/api.md").read_text(encoding="utf-8")
+    example = re.search(r"## Retouches des répliques.*?```json\n(.*?)```", guide, re.DOTALL)
+    assert example is not None
+    edits = CueEdits.from_dict(json.loads(example.group(1)))
+    assert [group.origins[0].key.sign for group in edits.groups] == [text_sign("Bonjour."), text_sign("Deux")]

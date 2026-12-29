@@ -8,6 +8,7 @@ from typing import Any
 
 from core.lang_tags import Rfc5646LanguageTags
 from core.profiles.keywords import HDR10PLUS_ADVANCED_RE
+from core.subtitles.cue_edits import CueEdits
 from core.workflows.common.sync_rewrite import (
     audio_bitrate_kbps_from_display_info,
     normalized_sync_rewrite_mode,
@@ -660,6 +661,8 @@ def apply_track_spec(track: TrackEntry, spec: Mapping[str, Any]) -> None:
         track.subtitle_convert = str(spec["subtitle_convert"] or "")
     if "subtitle_corrections" in spec:
         track.subtitle_corrections = {str(key): str(text) for key, text in (spec["subtitle_corrections"] or {}).items()}
+    if "subtitle_edits" in spec:
+        track.subtitle_edits = CueEdits.from_dict(spec["subtitle_edits"]) or None if spec["subtitle_edits"] else None
     if "sync_own" in spec:
         track.sync_own = str(spec["sync_own"] or "")
         if track.sync_own and track.sync_calibration is None:
@@ -742,6 +745,8 @@ def remux_config_to_exact_job(
             payload["subtitle_convert"] = track.subtitle_convert
         if track.subtitle_corrections:
             payload["subtitle_corrections"] = dict(sorted(track.subtitle_corrections.items()))
+        if track.subtitle_edits:
+            payload["subtitle_edits"] = track.subtitle_edits.to_dict()
         if track.sync_own:
             # Synchro propre marquée : écrite même constante ou égale à celle de la source (jamais héritée
             # au réimport, la source pouvant bouger ensuite).
