@@ -120,6 +120,10 @@ def test_the_same_edits_apply_to_the_three_readings(tmp_path, monkeypatch, suffi
         edits = CueEdits.from_dict(track.with_text(visible(track)[-1], "Terminé").to_dict())
         for other in readings:
             applied = EditedTrack.of(other, edits)
+            if suffix == ".ass" and not fallback.instants and (reading is fallback) != (other is fallback):
+                # FFmpeg ≥ 05/2026 : événements de durée nulle dans l'en-tête, absents du SRT du repli.
+                assert {group.group.origins[0].key.sign for group in applied.ignored} == {"titre"}
+                continue
             assert not applied.ignored
             shown = visible(applied)
             assert len(shown) == rows and all(row.edited for row in shown) and shown[-1].cue.text == "Terminé"

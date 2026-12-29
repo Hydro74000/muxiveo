@@ -544,10 +544,13 @@ def _matroska_cues(path: Path, stream_index: int, element_count: int | None, ori
 def _cues_of_events(track: MatroskaTrack, events: list[_RawEvent], reader_name: str, origin_ns: int, track_key: str,
                     language: str) -> tuple[SubtitleCueTrack, bool]:
     events.sort(key=lambda item: (item.timestamp_ns, item.order))
-    header = _parse_ass_header(track.codec_private.decode("utf-8", "replace")) \
-        if track.codec_id in _ASS_CODEC_IDS else None
+    private = track.codec_private.decode("utf-8", "replace") if track.codec_id in _ASS_CODEC_IDS else None
+    header = _parse_ass_header(private) if private is not None else None
     cues: list[SubtitleCue] = []
     instants: list[tuple[float, str]] = []
+    if private is not None:  # FFmpeg ≥ 05/2026 range les événements ASS de durée nulle dans l'en-tête, sans bloc
+        instants.extend((to_source_axis(round(start_ms * 1_000_000), origin_ns), text)
+                        for start_ms, text in parse_subtitle_events(private, ".ass", track_key)[1])
     warnings: list[str] = []
     for position, item in enumerate(events):
         duration_ns = item.duration_ns if item.duration_ns is not None else (track.default_duration_ns or None)

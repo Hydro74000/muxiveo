@@ -237,6 +237,14 @@ def test_ass_blocks_use_the_codec_private_styles_and_read_order(tmp_path, probe)
     assert track.codec == "ass" and track.canvas == (1920, 1080)
     assert [(c.text, c.italic, c.position, c.cue_id[1]) for c in track.cues] == [
         ("Panneau\nsecond", True, "top", 5), ("Texte, virgule", False, "bottom", 6)]
+    # Événement de durée nulle rangé dans l'en-tête par FFmpeg ≥ 05/2026 : relevé comme dans un fichier, origine retirée.
+    state["payload"] = _payload("0.500000", "ass")
+    film = tmp_path / "hidden.mkv"
+    hidden = b"Dialogue: 0,0:00:02.00,0:00:02.00,Default,,0,0,0,,Texte\nComment: 0,0:00:03.00,0:00:03.00,Default,,0,0,0,,Non\n"
+    _mkv(film, [_track(1, "S_TEXT/ASS", private=header + hidden)],
+         [(0, [(_block(1, 2000, 0, b"0,0,Default,,0,0,0,,Texte"), 500)])], cues=False)
+    track = read_subtitle_cues(film, 0, run=_no_ffmpeg)
+    assert [cue.start_ms for cue in track.cues] == [1500.0] and track.instants == ((1500.0, "Texte"),)
 
 
 def test_webm_vtt_blocks_carry_identifier_settings_and_text(tmp_path, probe) -> None:
