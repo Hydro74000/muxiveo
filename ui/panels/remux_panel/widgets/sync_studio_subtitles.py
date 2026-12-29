@@ -179,6 +179,13 @@ class SubtitleStudio(QObject):
         self._refresh()
         self._positions_timer.start()
 
+    def set_target_cues(self, target: Sequence[SubtitleCue]) -> None:
+        """Répliques de la cible retouchées : vue inchangée, couples gardés sauf ceux d'une réplique remplacée."""
+        self.view.set_target_cues(target)
+        known = {cue.cue_id for cue in self.view.cues("target")}
+        self._set_pairs([pair for pair in self._pairs if known.issuperset(pair.target_ids)])
+        self._positions_timer.start()
+
     def set_calibration(self, calibration: SyncCalibration) -> None:
         """Synchro affichée : répliques replacées, couples inchangés, écarts recalculés."""
         self._calibration = calibration

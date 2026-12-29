@@ -183,6 +183,11 @@ class SyncListen(QWidget):
         self.cue_screen.has_reference = reference
         self._update_video_mode()
 
+    def set_converted(self, *, reference: bool, target: bool) -> None:
+        """Pistes image écrites en texte : texte prévu affiché avec l'image d'origine."""
+        self.cue_screen.converted = (reference, target)
+        self.cue_screen.update()
+
     def _update_video_mode(self) -> None:
         video = self._image_tracks or any(cue.image is not None for cues in self._cues for cue in cues)
         if video != self._video_mode:

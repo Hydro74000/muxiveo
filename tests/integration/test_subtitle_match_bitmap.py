@@ -437,7 +437,7 @@ def test_studio_image_roles_after_a_failed_or_cancelled_reading(tmp_path, qt_app
             wait(started.is_set)
         else:
             wait(lambda: bool(statuses))
-            ((_ref_text, ref_cues, _), (tgt_text, tgt_cues, _)) = (statuses[0]["ref"], statuses[0]["tgt"])
+            ((_ref_text, ref_cues, *_), (tgt_text, tgt_cues, *_)) = (statuses[0]["ref"], statuses[0]["tgt"])
             assert sorted(path.name for path in role_reads) == ["ref.sup", "tgt.sup"]  # chaque rôle lu seul
             if scenario == "refused":
                 assert ref_cues and tgt_cues and len(pinned() - before) == 2

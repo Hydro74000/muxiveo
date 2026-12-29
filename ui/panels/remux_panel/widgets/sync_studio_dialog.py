@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -38,6 +38,8 @@ from PySide6.QtWidgets import (
 
 from core.bluray import analysis_title, require_bluray_opens
 from core.i18n import translate_text
+from core.subtitles.cue_edits import CueEdits, CuePlan
+from core.subtitles.cues import SubtitleCueTrack
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner
 from core.workflows.cadence import CadenceMismatch, active_cadence
@@ -45,7 +47,7 @@ from core.workflows.remux_models import TrackEntry
 from core.workflows.sync_calibration import (
     NEGLIGIBLE_SYNC_MS, SyncCalibration, SyncSegment, effective_calibration, relative_cadence,
 )
-from core.workflows.sync_ownership import is_linear
+from core.workflows.sync_ownership import is_linear, subtitle_kind
 from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
 from ui.panels.remux_panel.theme import (
     _card,
@@ -125,9 +127,18 @@ def _pitch_method(calibration: SyncCalibration) -> str | None:
     return selected if selected in ("asetrate", "atempo") else None
 
 
+class RoleCues(NamedTuple):
+    """Lecture des répliques d'un rôle : diagnostic, répliques du fichier, piste image lue, événements de durée nulle
+    (début, texte : comptés par les retouches)."""
+    text: str
+    cues: list
+    bitmap: object | None = None
+    instants: tuple[tuple[float, str], ...] = ()
+
+
 @dataclass(frozen=True)
 class _Draft:
-    """Synchro affichée et ce qui l'accompagne : un pas d'annulation."""
+    """Synchro et retouches affichées, et ce qui les accompagne : un pas d'annulation."""
     calibration: SyncCalibration
     action: str
     quick_validated: bool
@@ -136,6 +147,7 @@ class _Draft:
     review_ranges_ms: tuple[tuple[float, float], ...]
     review_kind: str
     host: object
+    edits: CueEdits
 
 
 class _StatusLabel(QLabel):
@@ -303,6 +315,8 @@ class SyncStudioDialog(QDialog):
         self._cue_cache = cue_cache
         self._cue_counts = {"ref": reference_element_count, "tgt": target_element_count}
         self._cue_role_messages: dict[str, str] = {}
+        #: Retouches des répliques de la cible (brouillon : reportées sur la piste à la validation, par l'appelant).
+        self.edits: CueEdits = (target_entry.subtitle_edits if target_entry.is_subtitle else None) or CueEdits()
 
         # Résolution de la calibration initiale
         if isinstance(calibration, SyncCalibration):
@@ -366,9 +380,12 @@ class SyncStudioDialog(QDialog):
         self._duration_requested = False
         self._duration_ms = 0
 
-        # Données de sous-titres (pistes image : épinglées tant que le studio les affiche)
+        # Répliques lues dans les fichiers (pistes image : épinglées tant que le studio les affiche)
         self._ref_cues: list = []
         self._tgt_cues: list = []
+        self._instants: dict[str, tuple[tuple[float, str], ...]] = {}
+        #: Répliques prévues en sortie par rôle : lecture et plan dont elles viennent, piste obtenue.
+        self._planned: dict[str, tuple[list, CuePlan, SubtitleCueTrack]] = {}
         self._is_sub_sync_running: bool = False
         from ui.widgets.subtitle_images import SubtitleImages
 
@@ -985,7 +1002,7 @@ class SyncStudioDialog(QDialog):
             self.btn_ocr_review = _secondary_button(translate_text("Relire la conversion OCR…"), padding_h=10)
             self.btn_ocr_review.setToolTip(translate_text(
                 "Répliques à relire (caractère peu sûr, image sans texte), l'image au-dessus de son texte."))
-            self.btn_ocr_review.clicked.connect(self._ocr_review)
+            self.btn_ocr_review.clicked.connect(self._review_ocr)
             ctrl_row.addWidget(self.btn_ocr_review)
 
         if self.target_entry.is_subtitle and self.reference_entry is not None:
@@ -1025,11 +1042,11 @@ class SyncStudioDialog(QDialog):
         )
         self.listen.setVisible(self._listen_plan is not None)
         self.listen.set_images(self._images)  # sous-titres image : incrustés sur l'extrait vidéo
-        from core.workflows.sync_ownership import subtitle_kind
 
         self.listen.set_image_tracks(any(
             entry is not None and entry.is_subtitle and subtitle_kind(entry.orig_codec or entry.codec) == "image"
             for entry in (self.target_entry, self.reference_entry)), reference=self.reference_entry is not None)
+        self.listen.set_converted(reference=self._cue_plan("ref").converted, target=self._cue_plan("tgt").converted)
         self.listen.status_changed.connect(self._on_listen_status)
         self.listen.screen_shown.connect(lambda shown: self.hint_lbl.setVisible(not shown))  # même place : l'astuce cède
         self.listen.playhead_changed.connect(self._on_playhead)
@@ -1449,7 +1466,8 @@ class SyncStudioDialog(QDialog):
 
     def _current_draft(self) -> _Draft:
         return _Draft(self.current_calibration, self.result_action, self.quick_validated, self._cadence_method_set,
-                      self._cadence_unchecked, self.review_ranges_ms, self._review_kind, self._read_host_state())
+                      self._cadence_unchecked, self.review_ranges_ms, self._review_kind, self._read_host_state(),
+                      self.edits)
 
     def _read_host_state(self) -> object:
         return self._host_state[0]() if self._host_state is not None else None
@@ -1485,6 +1503,7 @@ class SyncStudioDialog(QDialog):
         draft = source.pop()
         self.quick_validated = draft.quick_validated
         self._cadence_method_set, self._cadence_unchecked = draft.cadence_method_set, draft.cadence_unchecked
+        self._load_edits(draft.edits)
         self._load_calibration(draft.calibration)
         self._sync_cadence_controls()
         self._set_review_ranges(draft.review_ranges_ms, kind=draft.review_kind)
@@ -1493,6 +1512,62 @@ class SyncStudioDialog(QDialog):
             self._host_state[1](draft.host)
         self._emit_calibration(draft.action, restored=True)
         self._refresh_undo_buttons()
+
+    # ── Retouches des répliques ────────────────────────────────────────────────────────────────────────────────
+    def apply_edits(self, edits: CueEdits) -> None:
+        """Répliques de la cible retouchées au brouillon, un pas d'annulation : la synchro affichée ne change pas."""
+        if self._closing or edits == self.edits:
+            return
+        before = self._current_draft()
+        self._load_edits(edits)
+        self._draft = self._current_draft()
+        self._record_edit(before, None)
+
+    def _load_edits(self, edits: CueEdits) -> None:
+        if edits != self.edits:
+            self.edits = edits
+            self._refresh_planned_cues()
+
+    def _refresh_planned_cues(self) -> None:
+        """Répliques prévues de la cible changées : frise, écoute, diagnostic et couples suivent, vue inchangée."""
+        shown = self._planned_cues("tgt")
+        self.listen.set_cues(self._planned_cues("ref"), shown)
+        self.listen.plan_changed()  # piste désormais réécrite, ou plus
+        self._refresh_cue_status()
+        if self.cues is None:
+            self._show_subtitle_cues()
+        elif self._tgt_cues:
+            self.cues.set_target_cues(shown)
+            if self._paired:
+                self._run_pairing()
+
+    def _review_ocr(self) -> None:
+        """Relecture de la conversion, gardée par l'appelant sur la piste : répliques prévues relues."""
+        assert self._ocr_review is not None
+        before = self._cue_plan("tgt")
+        self._ocr_review()
+        if not self._closing and self._cue_plan("tgt") != before:
+            self._refresh_planned_cues()
+
+    def _cue_plan(self, role: str) -> CuePlan:
+        """Répliques prévues d'une piste : ses corrections et retouches, celles du brouillon pour la cible."""
+        if role == "ref":
+            return CuePlan.of(self.reference_entry)
+        return replace(CuePlan.of(self.target_entry), edits=self.edits)
+
+    def _planned_track(self, role: str) -> SubtitleCueTrack:
+        entry, cues = ((self.reference_entry, self._ref_cues) if role == "ref" else (self.target_entry, self._tgt_cues))
+        plan, known = self._cue_plan(role), self._planned.get(role)
+        if known is None or known[0] is not cues or known[1] != plan:
+            codec = getattr(entry, "orig_codec", "") or getattr(entry, "codec", "")
+            read = SubtitleCueTrack("bitmap" if subtitle_kind(codec) == "image" else "text", codec, "", None, tuple(cues),
+                                    instants=self._instants.get(role, ()))
+            known = self._planned[role] = (cues, plan, plan.applied(read))
+        return known[2]
+
+    def _planned_cues(self, role: str) -> list:
+        """Répliques d'un rôle telles que la sortie les écrira (axe source)."""
+        return list(self._planned_track(role).cues)
 
     def _toggle_waveform_mode(self) -> None:
         if self.waveform is None:
@@ -1850,15 +1925,17 @@ class SyncStudioDialog(QDialog):
             self._load_segment_audio_async(self._current_segment_index, self._current_start_s, self._current_cut_ms)
 
     def _read_role_cues(self, scanner, path, stream, count, warnings: list[str],
-                        language: str | None = None) -> tuple[list, object]:
+                        language: str | None = None) -> RoleCues:
         """Répliques d'un rôle (fil de travail) : texte, sinon états d'écran d'une piste PGS / VobSub, lue épinglée
-        (rendue à la fermeture du studio)."""
+        (rendue à la fermeture du studio) ; diagnostic laissé à l'appelant."""
         from core.subtitles.cues import ImageTrackError
         from core.workflows.subtitle_sync_scan import BITMAP_SUBTITLE_CODECS
 
         try:
-            return scanner.extract_cues(path, stream, cache=self._cue_cache, element_count=count,
-                                        warnings=warnings), None
+            instants: list[tuple[float, str]] = []
+            cues = scanner.extract_cues(path, stream, cache=self._cue_cache, element_count=count, warnings=warnings,
+                                        instants=instants)
+            return RoleCues("", cues, None, tuple(instants))
         except ImageTrackError as exc:
             if exc.codec and exc.codec not in BITMAP_SUBTITLE_CODECS:
                 raise
@@ -1870,7 +1947,7 @@ class SyncStudioDialog(QDialog):
             self._release_tracks((bitmap,))  # OCR annulé ou en échec : épingle rendue
             raise
         warnings.extend(track.warnings)
-        return list(track.cues), bitmap
+        return RoleCues("", list(track.cues), bitmap)
 
     def _read_missing_cues(self) -> None:
         """Lit les répliques des rôles qui n'en ont pas encore (fil de travail). Chaque rôle est (re)tenté, même si
@@ -1884,9 +1961,7 @@ class SyncStudioDialog(QDialog):
             self.ffmpeg_bin, self.ffprobe_bin, cancel_event=self._cancel_event, ocr=self._ocr,
         )
         from core.workflows.subtitle_sync_scan import SubtitleSyncError
-        new_ref_cues: list = []
-        new_tgt_cues: list = []
-        role_messages: dict[str, tuple[str, list, object]] = {}
+        role_messages: dict[str, RoleCues] = {}
         read_ref = (is_ref_sub and not self._ref_cues and self.reference_source_path is not None
                     and self.reference_stream_index is not None)
         if read_ref and is_tgt_sub and not self._tgt_cues:
@@ -1895,10 +1970,10 @@ class SyncStudioDialog(QDialog):
                 return  # studio fermé pendant le préchargement : rien à lire ni à publier
         if read_ref:
             ref_messages: list[str] = []
-            ref_bitmap = None
+            ref_read = RoleCues("", [])
             try:
                 ref_warnings: list[str] = []
-                new_ref_cues, ref_bitmap = self._read_role_cues(
+                ref_read = self._read_role_cues(
                     sub_scanner, self.reference_source_path, self.reference_stream_index, self._cue_counts["ref"],
                     ref_warnings, getattr(self.reference_entry, "language", None))
                 ref_messages.extend(translate_text("Répliques de la référence : {warning}",
@@ -1909,14 +1984,14 @@ class SyncStudioDialog(QDialog):
                     "Répliques de la référence non disponibles : {error} Choisir une référence audio ou "
                     "une piste de sous-titres texte.", error=translate_text(str(exc))))
             except Exception:
-                new_ref_cues = []
-            role_messages["ref"] = ("\n".join(ref_messages), new_ref_cues, ref_bitmap)
+                pass
+            role_messages["ref"] = ref_read._replace(text="\n".join(ref_messages))
         if is_tgt_sub and not self._tgt_cues:
             tgt_messages: list[str] = []
-            tgt_bitmap = None
+            tgt_read = RoleCues("", [])
             try:
                 tgt_warnings: list[str] = []
-                new_tgt_cues, tgt_bitmap = self._read_role_cues(
+                tgt_read = self._read_role_cues(
                     sub_scanner, self.target_source_path, self.target_stream_index, self._cue_counts["tgt"],
                     tgt_warnings, getattr(self.target_entry, "language", None))
                 tgt_messages.extend(translate_text("Répliques de la cible : {warning}",
@@ -1927,15 +2002,15 @@ class SyncStudioDialog(QDialog):
                     "Répliques de la cible non disponibles : {error} La synchro par répliques ne peut pas "
                     "la recaler.", error=translate_text(str(exc))))
             except Exception:
-                new_tgt_cues = []
-            role_messages["tgt"] = ("\n".join(tgt_messages), new_tgt_cues, tgt_bitmap)
+                pass
+            role_messages["tgt"] = tgt_read._replace(text="\n".join(tgt_messages))
         if not self._closing:
             # Répliques et diagnostic de chaque rôle lu à cette tentative, publiés ensemble (lectures
             # concurrentes : jamais les répliques de l'une avec le diagnostic de l'autre) ; l'autre
             # rôle garde les siens.
             self._cue_role_status.emit(role_messages)
         else:
-            self._release_tracks(item[2] for item in role_messages.values())
+            self._release_tracks(item.bitmap for item in role_messages.values())
 
     def _preload_image_pair(self, scanner) -> None:
         """Référence et cible image à lire : lues ensemble (une passe de disque, ≈ 40 s pour un Blu-ray entier, au lieu
@@ -2118,17 +2193,18 @@ class SyncStudioDialog(QDialog):
             self._ref_cues = ref_cues
         if tgt_cues:
             self._tgt_cues = tgt_cues
-        self.listen.set_cues(self._ref_cues, self._tgt_cues)
+        self.listen.set_cues(self._planned_cues("ref"), self._planned_cues("tgt"))
         self._show_subtitle_cues()
 
     def _show_subtitle_cues(self) -> None:
         """Répliques affichées sur l'axe du studio : référence projetée par sa position en position absolue."""
         if self.cues is not None:
-            self.cues.set_cues(self._ref_cues, self._tgt_cues)
+            self.cues.set_cues(self._planned_cues("ref"), self._planned_cues("tgt"))
             if not self._paired:
                 self._run_pairing()
         elif self.waveform is not None:
-            self.waveform.set_subtitle_cues(self._projected_reference(self._ref_cues), self._tgt_cues)
+            self.waveform.set_subtitle_cues(self._projected_reference(self._planned_cues("ref")),
+                                            self._planned_cues("tgt"))
 
     def _set_loading(self, text: str) -> None:
         """Message affiché au centre de la frise (vide : aucun)."""
@@ -2238,8 +2314,9 @@ class SyncStudioDialog(QDialog):
         # Conversion de cadence capturée au lancement : répliques comparées sur ses temps ; un rapport
         # changé pendant l'analyse écarte le résultat.
         cadence = active_cadence(self._measured_cadence())
-        # Marqueur propre à cet alignement (le gestionnaire du résultat sert aussi la synchro audio).
-        self._sub_sync_launch = (cadence,)
+        # Marqueur propre à cet alignement (le gestionnaire du résultat sert aussi la synchro audio) : répliques
+        # mesurées, un résultat obtenu sur d'autres est écarté.
+        self._sub_sync_launch = self._cue_plan("tgt")
         self._auto_sync_launch = self._cadence_settings()
         # Rapports évalués par l'appariement : conversion cochée = imposée, proposée décochée = refusée, sinon
         # conversions usuelles (rapport retenu s'il l'emporte nettement).
@@ -2302,7 +2379,7 @@ class SyncStudioDialog(QDialog):
 
         if entry is None or not entry.is_subtitle:
             return None
-        return SubtitleTrackInfo.of(entry, element_count=self._cue_counts.get(role))
+        return replace(SubtitleTrackInfo.of(entry, element_count=self._cue_counts.get(role)), plan=self._cue_plan(role))
 
     def _on_auto_sub_sync_warnings(self, warnings: list) -> None:
         """Avertissements de la mesure (conflit de cadence, répliques…) gardés pour le message de son résultat
@@ -2325,6 +2402,10 @@ class SyncStudioDialog(QDialog):
             self.listen_status.setText(translate_text(
                 "Conversion de cadence changée pendant l'analyse : résultat écarté, relancer la synchro."
             ))
+            return False
+        if launch is not None and launch != self._cue_plan("tgt"):
+            self.listen_status.setText(translate_text(
+                "Répliques retouchées pendant l'analyse : résultat écarté, relancer la synchro."))
             return False
         # Nouveau résultat appliqué : les zones d'une proposition précédente ne valent plus (un résultat écarté
         # laisse la proposition chargée intacte).
@@ -2410,27 +2491,39 @@ class SyncStudioDialog(QDialog):
         self._set_loading("")
 
     def _on_cue_role_status(self, messages: dict) -> None:
-        """``{rôle: (texte, répliques lues, piste image lue ou None)}`` : répliques affichées puis diagnostic de la
+        """``{rôle: RoleCues}`` : répliques affichées puis diagnostic de la
         lecture dont les répliques sont affichées (lectures concurrentes : ni l'échec tardif, ni l'avertissement d'une
         autre lecture réussie) ; pistes image confiées aux images du studio."""
-        bitmaps = [item[2] for item in messages.values() if item[2] is not None]
+        messages = {role: RoleCues(*item) for role, item in messages.items()}
+        bitmaps = [item.bitmap for item in messages.values() if item.bitmap is not None]
         if self._closing:
             self._release_tracks(bitmaps)
             return
         for bitmap in bitmaps:
             self._images.add_track(bitmap)
             self._pinned_tracks.append(bitmap)
-        ref, tgt = messages.get("ref"), messages.get("tgt")
-        if (ref and ref[1]) or (tgt and tgt[1]):
-            self._on_subtitles_ready(ref[1] if ref else [], tgt[1] if tgt else [])
+        self._instants.update({role: item.instants for role, item in messages.items() if item.cues})
+        read = {role: item.cues for role, item in messages.items()}
+        if any(read.values()):
+            self._on_subtitles_ready(read.get("ref", []), read.get("tgt", []))
         if self.cues is not None:
             self._set_loading("")
         current = {"ref": self._ref_cues, "tgt": self._tgt_cues}
-        for role, (text, cues, _bitmap) in messages.items():
-            if cues is current.get(role) or (not cues and not current.get(role)):
-                self._cue_role_messages[role] = text
-        self._on_cues_unavailable("\n".join(text for text in (self._cue_role_messages.get("ref"),
-                                                               self._cue_role_messages.get("tgt")) if text))
+        for role, item in messages.items():
+            if item.cues is current.get(role) or (not item.cues and not current.get(role)):
+                self._cue_role_messages[role] = item.text
+        self._refresh_cue_status()
+
+    def _refresh_cue_status(self) -> None:
+        """Diagnostics de lecture des deux rôles et retouches que cette lecture ne permet pas d'appliquer."""
+        templates = {"ref": "Répliques de la référence : {warning}", "tgt": "Répliques de la cible : {warning}"}
+        lines = []
+        for role, template in templates.items():
+            lines.append(self._cue_role_messages.get(role, ""))
+            if self._ref_cues if role == "ref" else self._tgt_cues:
+                lines += [translate_text(template, warning=translate_text(item))
+                          for item in self._planned_track(role).warnings]
+        self._on_cues_unavailable("\n".join(line for line in lines if line))
 
     def _on_cues_unavailable(self, text: str) -> None:
         if getattr(self, "_closing", False):

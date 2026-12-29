@@ -20,6 +20,7 @@ from typing import Any
 from dataclasses import replace
 
 from core.jobs.constants import SYNC_OWN_VALUES
+from core.subtitles.cue_edits import CueEdits
 from core.workflows.common.sync_rewrite import (
     BITMAP_REWRITE_SUBTITLE_CODECS,
     REWRITE_SUBTITLE_CODECS,
@@ -285,11 +286,13 @@ def shifted(calibration: SyncCalibration, delta_ms: float) -> SyncCalibration:
 @dataclass(frozen=True)
 class StudioResult:
     """Résultat du Synchro Studio porté jusqu'à son enregistrement : ``action`` = ``manual`` (édition) ou
-    ``measurement`` (synchro automatique) ; ``scope`` = nature de la piste mesurée (``audio`` | ``subtitle``)."""
+    ``measurement`` (synchro automatique) ; ``scope`` = nature de la piste mesurée (``audio`` | ``subtitle``) ;
+    ``edits`` = retouches des répliques de la cible (``None`` : non éditées), jamais mêlées à la calibration."""
 
     calibration: SyncCalibration
     action: str = "manual"
     scope: str = "audio"
+    edits: CueEdits | None = None
 
     @property
     def subtitle_measurement(self) -> bool:

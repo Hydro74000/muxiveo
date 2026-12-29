@@ -59,7 +59,7 @@ def panel_env(qt_app, tmp_path):
 
 def _track_fields(track: TrackEntry) -> tuple:
     return (track.entry_id, track.time_shift_ms, track.sync_calibration, track.sync_own, track.sync_rewrite_mode,
-            track.enabled, track.language, track.title, track.remove_closed_captions)
+            track.enabled, track.language, track.title, track.remove_closed_captions, track.subtitle_edits)
 
 
 def _live_tracks(panel) -> list[TrackEntry]:

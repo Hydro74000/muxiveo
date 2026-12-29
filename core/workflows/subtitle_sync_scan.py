@@ -14,6 +14,7 @@ import numpy as np
 
 from core.bluray import analysis_input_args
 from core.subprocess_utils import run_interruptible, subprocess_windows_no_window_kwargs
+from core.subtitles.cue_edits import CuePlan
 from core.subtitles.cues import (  # noqa: F401  (réexportés : API historique de ce module)
     IMAGE_CODECS,
     IMAGE_FILE_SUFFIXES,
@@ -50,12 +51,13 @@ BITMAP_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "dvd_subtitle"})
 @dataclass(frozen=True)
 class SubtitleTrackInfo:
     """Informations de l'inspection d'une piste de sous-titres, passées par l'appelant (aucune sonde de plus) :
-    codec, langue (ISO 639-2), nombre d'éléments des statistiques (seul garant des Cues)."""
+    codec, langue (ISO 639-2), nombre d'éléments des statistiques (seul garant des Cues), répliques prévues en sortie
+    (retouches, corrections d'une conversion : mesurées à la place de celles du fichier)."""
 
     codec: str | None = None
     language: str | None = None
     element_count: int | None = None
-
+    plan: CuePlan = CuePlan()
 
     @classmethod
     def of(cls, track: object, *, element_count: int | None = None) -> SubtitleTrackInfo:
@@ -67,7 +69,8 @@ class SubtitleTrackInfo:
         if element_count is None:
             count = getattr(track, "element_count", None)
             element_count = count if isinstance(count, int) and count > 0 else None
-        return cls(codec=codec, language=_known_language(*languages), element_count=element_count)
+        return cls(codec=codec, language=_known_language(*languages), element_count=element_count,
+                   plan=CuePlan.of(track))
 
 
 def video_cadence_options(reference_fps: str | float | Fraction | None, target_fps: str | float | Fraction | None, *,
@@ -696,15 +699,18 @@ class SubtitleSyncScanner:
     def extract_cues(self, source_path: Path, stream_index: int | str | None = None, *,
                      codec: str | None = None, element_count: int | None = None,
                      cache: PreparationCache | None = None,
-                     warnings: list[str] | None = None) -> list[SubtitleCue]:
+                     warnings: list[str] | None = None,
+                     instants: list[tuple[float, str]] | None = None) -> list[SubtitleCue]:
         """Répliques lues nativement (:func:`core.subtitles.cues.read_subtitle_cues`, axe source de la piste) ;
-        avertissements de lecture ajoutés à ``warnings``."""
+        avertissements de lecture ajoutés à ``warnings``, événements de durée nulle à ``instants``."""
         track = read_subtitle_cues(
             Path(source_path), stream_index, codec=codec, element_count=element_count, ffmpeg=self.ffmpeg,
             ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run,
         )
         if warnings is not None:
             warnings.extend(track.warnings)
+        if instants is not None:
+            instants.extend(track.instants)
         return list(track.cues)
 
     def historic_cues(self, source_path: Path, stream_index: int | str | None = None) -> list[SubtitleCue]:
@@ -1038,8 +1044,14 @@ class SubtitleSyncScanner:
             # Conversion imposée (case du Synchro Studio cochée) : répliques comparées sur ses temps, comme l'ancien
             # ``scan(target_time_scale=…)`` ; aucun rapport n'est déduit d'une corrélation acoustique.
             explicit = cadence.explicit if cadence is not None and not cadence.refused else None
-            target_cues = (list(self.bitmap_cues(target_source, target_stream_index, cache)[0].cues)
-                           if bitmap else self.historic_cues(target_source, target_stream_index))
+            warnings: list[str] = []
+            if bitmap or target.plan:
+                track = target.plan.applied(
+                    self.bitmap_cues(target_source, target_stream_index, cache)[0] if bitmap
+                    else self._text_track(target_source, target_stream_index, target, cache))
+                target_cues, warnings = list(track.cues), list(track.warnings) if target.plan else []
+            else:
+                target_cues = self.historic_cues(target_source, target_stream_index)
             if explicit is not None and explicit.time_stretch_ratio != 1.0:
                 scale = float(explicit.time_stretch_ratio)
                 target_cues = [SubtitleCue(cue.start_ms * scale, cue.end_ms * scale, cue.text) for cue in target_cues]
@@ -1050,6 +1062,8 @@ class SubtitleSyncScanner:
                 calibration = replace(calibration, cadence_mismatch=explicit)
             measurement = self._on_measured_axis(_unpaired(calibration, "acoustic", confidence), target_source,
                                                  target_stream_index)
+            if warnings:
+                measurement = replace(measurement, warnings=tuple(dict.fromkeys((*measurement.warnings, *warnings))))
             _log(measurement_summary(measurement))
             return measurement
         reference = reference or SubtitleTrackInfo()
@@ -1063,12 +1077,12 @@ class SubtitleSyncScanner:
 
         def fallback(ratio: float) -> tuple[SyncCalibration, float]:
             # Ancien scan sur l'entrée historique (lue une seule fois, au premier repli) ; piste image : activité de
-            # ses états d'écran (aucun historique).
+            # ses états d'écran (aucun historique) ; répliques retouchées : celles de la sortie.
             _log("Appariement insuffisant : corrélation historique.")
             if not historic:
-                historic["ref"] = (list(ref_track.cues) if ref_track.kind == "bitmap"
+                historic["ref"] = (list(ref_track.cues) if ref_track.kind == "bitmap" or reference.plan
                                    else self.historic_cues(reference_source, reference_stream_index))
-                historic["tgt"] = (list(tgt_track.cues) if tgt_track.kind == "bitmap"
+                historic["tgt"] = (list(tgt_track.cues) if tgt_track.kind == "bitmap" or target.plan
                                    else self.historic_cues(target_source, target_stream_index))
             scaled = [SubtitleCue(cue.start_ms * ratio, cue.end_ms * ratio, cue.text) for cue in historic["tgt"]]
             return self.correlation_calibration(historic["ref"], scaled, detect_cuts=detect_cuts, log=_log,
@@ -1099,6 +1113,11 @@ class SubtitleSyncScanner:
         return measurement if lead is None else replace(measurement, calibration=replace(measurement.calibration,
                                                                                          axis_lead_ms=lead))
 
+    def _text_track(self, path: Path, stream: int | str | None, info: SubtitleTrackInfo,
+                    cache: PreparationCache | None) -> SubtitleCueTrack:
+        return read_subtitle_cues(path, stream, codec=info.codec, element_count=info.element_count, ffmpeg=self.ffmpeg,
+                                  ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
+
     def _read_pair(self, reference_source: Path, reference_stream_index: int | str | None,
                    reference: SubtitleTrackInfo, target_source: Path, target_stream_index: int | str | None,
                    target: SubtitleTrackInfo, log: Callable[[str], None], cache: PreparationCache | None,
@@ -1112,9 +1131,7 @@ class SubtitleSyncScanner:
         for label, owner, path, stream, info in sides:
             log(f"Lecture des sous-titres {label} ({path.name} #{stream})…")
             try:
-                texts[owner] = read_subtitle_cues(
-                    path, stream, codec=info.codec, element_count=info.element_count, ffmpeg=self.ffmpeg,
-                    ffprobe=self.ffprobe, cancel_event=self.cancel_event, cache=cache, run=self._run)
+                texts[owner] = self._text_track(path, stream, info, cache)
             except ImageTrackError as exc:
                 if exc.codec and exc.codec not in BITMAP_SUBTITLE_CODECS:
                     raise
@@ -1129,6 +1146,8 @@ class SubtitleSyncScanner:
             for (owner, _path, _stream), track in zip(images, tracks):
                 texts[owner] = track
                 log(f"{len(track.cues)} images lues pour {owner}.")
+        for _label, owner, _path, _stream, info in sides:
+            texts[owner] = info.plan.applied(texts[owner])
         warnings = [warning for _label, owner, _path, _stream, _info in sides for warning in texts[owner].warnings]
         return texts["la référence"], texts["la cible"], warnings, signatures
 

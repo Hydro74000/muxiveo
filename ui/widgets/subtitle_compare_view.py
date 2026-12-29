@@ -249,15 +249,27 @@ class SubtitleCompareView(QWidget):
     def set_calibration(self, calibration: SyncCalibration | None) -> None:
         """Calibration ``R`` de la cible vers l'axe du studio (``None`` : aucun décalage)."""
         calibration = calibration if calibration is not None else SyncCalibration.linear(0)
-        if self._press_kind in ("target", "zone", "cue", "create") and calibration != self._calibration:
-            # Synchro remplacée (mesure terminée) pendant un glisser : le geste ne vaut plus pour ses segments.
+        if calibration != self._calibration:
+            self._abandon_gesture()
+        self._calibration = calibration
+        self._show_target(calibration)
+        self._fit_window(grow_only=True)
+
+    def set_target_cues(self, target: Sequence[SubtitleCue]) -> None:
+        """Cible retouchée : seules ses répliques changent, la partie affichée reste en place."""
+        self._abandon_gesture()
+        self._target = _identified(target)
+        self._target_by_id = {cue.cue_id: cue for cue in self._target if cue.cue_id is not None}
+        self._show_target(self._calibration)
+        self._fit_window(grow_only=True)
+
+    def _abandon_gesture(self) -> None:
+        """Synchro (mesure terminée) ou répliques remplacées pendant un glisser : le geste ne vaut plus."""
+        if self._press_kind in ("target", "zone", "cue", "create"):
             if self._press_kind == "create":
                 self.axis.set_section(None)
             self._press_kind, self._dragging, self._drag_shift_ms = "stale", False, 0.0
             self._clear_preview()
-        self._calibration = calibration
-        self._show_target(calibration)
-        self._fit_window(grow_only=True)
 
     def _show_target(self, calibration: SyncCalibration) -> None:
         """Cible, jonctions et zones dessinées sous cette calibration (courante, ou aperçu d'un geste)."""

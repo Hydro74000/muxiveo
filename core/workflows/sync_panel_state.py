@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Any
 
 from core.i18n import translate_text
+from core.subtitles.cue_edits import CueEdits
 from core.workflows.common.sync_rewrite import sync_rewrite_forced_offset
 from core.workflows.remux_models import TrackEntry
 from core.workflows.sync_calibration import (
@@ -197,7 +198,8 @@ class StudioAction:
     négligeable) ou ``measurement`` (calibration d'une mesure : seuil, toujours appliquée). ``scope`` : nature de la
     mesure (``audio`` | ``subtitle``), qui règle la politique des sous-titres image de la source (vide : type de la
     cible). ``cadence_declined`` : conversion proposée décochée dans le studio (``None`` : aucun studio).
-    ``quick_validated`` : synchro du studio validée par la seule vérification rapide.
+    ``quick_validated`` : synchro du studio validée par la seule vérification rapide. ``edits`` : retouches des
+    répliques de la piste désignée (``None`` : non éditées), appliquées à part : jamais une synchro.
     """
 
     entry_id: str
@@ -211,6 +213,7 @@ class StudioAction:
     confidence: float = 1.0
     studio: bool = True
     quick_validated: bool = False
+    edits: CueEdits | None = None
 
 
 def studio_action(entry_id: str, result: StudioResult, *, reference_id: str = "", shown: SyncCalibration | None = None,
@@ -223,7 +226,7 @@ def studio_action(entry_id: str, result: StudioResult, *, reference_id: str = ""
         kind=KIND_REVIEW if proposal else KIND_MANUAL,
         origin=ORIGIN_MEASUREMENT if result.action == ORIGIN_MEASUREMENT else ORIGIN_MANUAL, scope=result.scope,
         cadence_declined=cadence_declined, confidence=float(result.calibration.confidence),
-        quick_validated=quick_validated,
+        quick_validated=quick_validated, edits=result.edits,
     )
 
 
@@ -234,7 +237,7 @@ def measured_action(entry_id: str, result: StudioResult, *, reference_id: str, c
     return StudioAction(
         entry_id=entry_id, measured=result.calibration, reference_id=reference_id, kind=KIND_REVIEW,
         origin=ORIGIN_MEASUREMENT if result.action == ORIGIN_MEASUREMENT else ORIGIN_MANUAL, scope=result.scope,
-        cadence_declined=cadence_declined, confidence=float(confidence), studio=False,
+        cadence_declined=cadence_declined, confidence=float(confidence), studio=False, edits=result.edits,
     )
 
 
@@ -303,7 +306,8 @@ SyncEffect = (LogEffect | ChapterEffect | ForgetAnalysesEffect | FreezeReference
 
 @dataclass(frozen=True)
 class SyncOutcome:
-    """Issue d'une action : ``route`` = ``unchanged`` (règle neutre), ``track`` (référence du même fichier), ``own``
+    """Issue d'une action : ``route`` = ``unchanged`` (règle neutre), ``edits`` (retouches des répliques seules),
+    ``track`` (référence du même fichier), ``own``
     (synchro propre), ``source`` (synchro de la source), vide (cible absente, ou ``orphan`` : référence retirée sans
     équivalente, mesure écartée). ``reference_id`` : référence effective, équivalente d'une piste retirée comprise."""
 
@@ -793,6 +797,7 @@ class SyncMachine(SyncView):
         self.effects: list[SyncEffect] = []
         self.refresh_tracks = False
         self.refresh_preview = False
+        self.edited = False  # retouches changées : affichage à rafraîchir, aucune synchro à suivre
 
     # ----- état et décision ------------------------------------------------------------------------------------------
 
@@ -823,7 +828,7 @@ class SyncMachine(SyncView):
     def decision(self, outcome: SyncOutcome | None = None, positions: SyncPositions | None = None) -> SyncDecision:
         return SyncDecision(
             state=self.state(), effects=tuple(self.effects), positions=positions, outcome=outcome or SyncOutcome(),
-            refresh_tracks=self.refresh_tracks, refresh_preview=self.refresh_preview,
+            refresh_tracks=self.refresh_tracks or self.edited, refresh_preview=self.refresh_preview or self.edited,
             followed_mirrors=MappingProxyType(dict(self.followed_mirrors)) if self._mirrors_followed else None,
         )
 
@@ -1885,7 +1890,16 @@ class SyncMachine(SyncView):
         fichier (lien de piste, cible recalée seule), puis piste propre, puis miroir (synchro de la source).
 
         Référence retirée entre-temps : celle qui la remplace (`measured_reference_id`) ; aucune : mesure écartée.
+        Retouches des répliques : appliquées à la piste désignée quoi que devienne la synchro ; sans autre modification,
+        rien d'autre ne change (ni lien, ni référence mémorisée, ni miroir, ni chapitre).
         """
+        if self._take_edits(action) and action.studio and self._unchanged(action):
+            kept_id = self.measured_reference_id(action.entry_id, action.reference_id) or ""
+            entry, reference = self.track(action.entry_id), self.reference_track(kept_id)
+            assert entry is not None
+            if self._edits_source(entry, reference):
+                self._note_studio_cadence(action, entry, reference)
+            return SyncOutcome(route="edits", file_id=entry.file_id, reference_id=kept_id)
         reference_id = self.measured_reference_id(action.entry_id, action.reference_id)
         if reference_id is None:
             self.log("WARN", translate_text(ORPHAN_MEASURE_WARNING))
@@ -1904,6 +1918,32 @@ class SyncMachine(SyncView):
         else:
             outcome = self._apply_audio_measurement(action, target, reference)
         return replace(outcome, reference_id=reference_id)
+
+    def _take_edits(self, action: StudioAction) -> bool:
+        """Retouches des répliques posées sur la piste désignée ; vrai si elles ont changé."""
+        target = self.track(action.entry_id)
+        if action.edits is None or target is None or not target.is_subtitle:
+            return False
+        edits = action.edits or None
+        if edits == (target.subtitle_edits or None):
+            return False
+        target.subtitle_edits = edits
+        self.edited = True
+        self.log("INFO", translate_text("Piste #{idx} : {count} retouche(s) de répliques.", idx=target.mkv_tid,
+                                        count=len(edits.groups)) if edits is not None
+                 else translate_text("Piste #{idx} : retouches des répliques retirées.", idx=target.mkv_tid))
+        return True
+
+    @staticmethod
+    def _unchanged(action: StudioAction) -> bool:
+        """Studio validé sans modification de la synchro : rien n'est appliqué (une référence à silences ajoutés ne se
+        retraverse pas exactement : instants de silence sans audio d'origine). Conversion proposée puis décochée, décalages
+        intacts : rien non plus. Mesure, ou proposition à relire : appliquée même inchangée (nature de la mesure,
+        politique des sous-titres image)."""
+        measured, shown = action.measured, action.shown
+        return (action.origin != ORIGIN_MEASUREMENT and action.kind != KIND_REVIEW and shown is not None
+                and (measured is shown or (measured.segments == shown.segments
+                                           and measured.cadence_mismatch is None and shown.cadence_mismatch is None)))
 
     def _target_scope(self, entry_id: str) -> str:
         """Nature d'une mesure sans portée : type de la cible."""
@@ -1931,20 +1971,13 @@ class SyncMachine(SyncView):
         toujours appliquée (nature de la mesure, politique des sous-titres image), sous le seuil d'une mesure."""
         if reference is not None and self.track(reference.entry_id) is not None:
             self.remember_reference(entry, reference)
-        measured, shown = action.measured, action.shown
+        measured = action.measured
         manual = action.origin != ORIGIN_MEASUREMENT
         edited = manual and action.kind != KIND_REVIEW  # mesure ou proposition : vaut pour toute la source
         whole_source = self._edits_source(entry, reference) if edited else self.inherits(entry)
         if whole_source:
             self._note_studio_cadence(action, entry, reference)
-        # Validé sans modification : rien n'est appliqué (une référence à silences ajoutés ne se retraverse pas
-        # exactement : instants de silence sans audio d'origine). Conversion proposée puis décochée, décalages
-        # intacts : rien non plus. Proposition à relire : appliquée même inchangée (nature de la mesure, politique
-        # des sous-titres image).
-        unchanged = shown is not None and (measured is shown or (
-            measured.segments == shown.segments
-            and measured.cadence_mismatch is None and shown.cadence_mismatch is None))
-        if unchanged and edited:
+        if self._unchanged(action):
             self.log("INFO", translate_text("Synchro Studio : aucune modification, synchro inchangée."))
             return SyncOutcome(route="unchanged", file_id=entry.file_id)
         if reference is not None and reference.file_id == entry.file_id:

@@ -13534,5 +13534,37 @@
   "Retouches des répliques d'un sous-titre (une piste) : document JSON du champ subtitle_edits d'un job.": {
     "fra": "Retouches des répliques d'un sous-titre (une piste) : document JSON du champ subtitle_edits d'un job.",
     "eng": "Cue edits of a subtitle (one track): JSON document of a job's subtitle_edits field."
+  },
+  "Piste #{idx} : {count} retouche(s) de répliques.": {
+    "fra": "Piste #{idx} : {count} retouche(s) de répliques.",
+    "eng": "Track #{idx}: {count} cue edit(s)."
+  },
+  "Piste #{idx} : retouches des répliques retirées.": {
+    "fra": "Piste #{idx} : retouches des répliques retirées.",
+    "eng": "Track #{idx}: cue edits removed."
+  },
+  "Répliques retouchées pendant l'analyse : résultat écarté, relancer la synchro.": {
+    "fra": "Répliques retouchées pendant l'analyse : résultat écarté, relancer la synchro.",
+    "eng": "Cues edited during the analysis: result discarded, run the sync again."
+  },
+  "Retouche non appliquée à {time} : réplique d'origine introuvable.": {
+    "fra": "Retouche non appliquée à {time} : réplique d'origine introuvable.",
+    "eng": "Edit not applied at {time}: original cue not found."
+  },
+  "Retouche non appliquée à {time} : répliques d'origine confondues.": {
+    "fra": "Retouche non appliquée à {time} : répliques d'origine confondues.",
+    "eng": "Edit not applied at {time}: original cues cannot be told apart."
+  },
+  "Retouche non appliquée à {time} : horaires impossibles.": {
+    "fra": "Retouche non appliquée à {time} : horaires impossibles.",
+    "eng": "Edit not applied at {time}: impossible times."
+  },
+  "Retouche non appliquée à {time} : image incomplète.": {
+    "fra": "Retouche non appliquée à {time} : image incomplète.",
+    "eng": "Edit not applied at {time}: incomplete image."
+  },
+  "Retouche non appliquée à {time} : texte, scission et fusion sans effet sur une piste gardée en image.": {
+    "fra": "Retouche non appliquée à {time} : texte, scission et fusion sans effet sur une piste gardée en image.",
+    "eng": "Edit not applied at {time}: text, split and merge have no effect on a track kept as images."
   }
 }

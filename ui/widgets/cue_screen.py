@@ -25,7 +25,8 @@ SIDES = ("both", "target", "reference")
 class CueScreen(QWidget):
     """Deux lignes : répliques de la référence et de la cible affichées à un instant de la sortie. Italiques rendues ;
     réplique placée en haut de l'image : « ▲ ». Mode vidéo (:meth:`set_video_mode`) : image courante de l'extrait
-    (noire sans vidéo ou avant son départ), images des sous-titres incrustées, texte d'une piste texte en légende."""
+    (noire sans vidéo ou avant son départ), images des sous-titres incrustées, texte d'une piste texte en légende ;
+    piste image convertie : image d'origine, et texte prévu au bord opposé."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -33,6 +34,8 @@ class CueScreen(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._cues: tuple[tuple[SubtitleCue, ...], tuple[SubtitleCue, ...]] = ((), ())
         self.has_reference = True
+        #: Pistes image converties en texte (référence, cible).
+        self.converted = (False, False)
         #: Images des sous-titres (``ui.widgets.subtitle_images.SubtitleImages``).
         self.images: Any = None
         self.video_mode = False
@@ -79,10 +82,12 @@ class CueScreen(QWidget):
 
     def shown_sides(self) -> list[tuple[SubtitleCue, ...]]:
         """Répliques montrées en mode vidéo (côté choisi ; sans référence : la cible)."""
-        reference, target = self._cues
+        return [self._cues[side] for side in self._sides()]
+
+    def _sides(self) -> list[int]:
         if not self.has_reference or self.side == "target":
-            return [target]
-        return [reference] if self.side == "reference" else [reference, target]
+            return [1]
+        return [0] if self.side == "reference" else [0, 1]
 
     def picture_rect(self) -> QRectF:
         """Image affichée (vidéo ajustée sans déformation, sinon plan des sous-titres)."""
@@ -112,25 +117,30 @@ class CueScreen(QWidget):
         if self._frame is not None:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawImage(picture, self._frame)
-        captions = []
-        for cues in self.shown_sides():
-            for cue in cues:
+        captions: dict[bool, list[SubtitleCue]] = {True: [], False: []}  # au haut de l'image, au bas
+        for side in self._sides():
+            for cue in self._cues[side]:
                 found = self.images.overlay(cue.image) if self.images is not None and cue.image else None
                 if found is not None:
                     image, x, y, plane = found
                     left, top, width, height = overlay_rect((x, y, image.width(), image.height()), plane,
                                                             (picture.x(), picture.y(), picture.width(), picture.height()))
                     painter.drawImage(QRectF(left, top, width, height), image)
+                if self.converted[side]:
+                    if cue.text:
+                        captions[cue.position != "top"].append(cue)
                 elif cue.image is None:
-                    captions.append(cue)
+                    captions[False].append(cue)
         font = QFont(self.font())
-        if captions:  # piste texte face à une piste image : légende au bas de l'image
-            font.setPixelSize(_font_px(13))
-            painter.setFont(font)
-            painter.setPen(QColor(_C.VIDEO_TEXT))
-            room = picture.toRect().adjusted(_scale(8), 0, -_scale(8), -_scale(6))
-            painter.drawText(room, int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom
-                                       | Qt.TextFlag.TextWordWrap), "\n".join(cue_text([cue], "\n") for cue in captions))
+        font.setPixelSize(_font_px(13))
+        painter.setFont(font)
+        painter.setPen(QColor(_C.VIDEO_TEXT))
+        room = picture.toRect().adjusted(_scale(8), _scale(6), -_scale(8), -_scale(6))
+        for top_edge, shown in captions.items():
+            if shown:
+                edge = Qt.AlignmentFlag.AlignTop if top_edge else Qt.AlignmentFlag.AlignBottom
+                painter.drawText(room, int(Qt.AlignmentFlag.AlignHCenter | edge | Qt.TextFlag.TextWordWrap),
+                                 "\n".join(cue_text([cue], "\n") for cue in shown))
         if self._message:
             font.setPixelSize(_font_px(10))
             painter.setFont(font)

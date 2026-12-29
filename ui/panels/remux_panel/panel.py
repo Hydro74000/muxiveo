@@ -43,6 +43,7 @@ from core.jobs.extract import (LAYER_LABELS, ExtractionPlan, ExtractTools, defau
 from core.media_info_fetcher import MediaDetails
 from core.profiles.decision import DecisionProfileManager, apply_decision_profile as apply_decision_profile_v1
 from core.runner import TaskSignals
+from core.subtitles.cue_edits import CueEdits
 from core.output_commit import ExistingPolicy
 from core.workflows.remux import RemuxWorkflow
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack, format_sync_ranges
@@ -144,9 +145,11 @@ def _measured_calibration(calibration: object, offset_ms: int) -> SyncCalibratio
 
 
 def _dialog_result(dialog: Any, target: TrackEntry, calibration: SyncCalibration, *, action: str) -> StudioResult:
-    """Résultat d'un Synchro Studio validé : calibration, provenance (``action`` par défaut) et nature de la piste."""
+    """Résultat d'un Synchro Studio validé : calibration, provenance (``action`` par défaut), nature de la piste et
+    retouches de ses répliques."""
     return StudioResult(calibration, str(getattr(dialog, "result_action", "") or action),
-                        "subtitle" if target.is_subtitle else "audio")
+                        "subtitle" if target.is_subtitle else "audio",
+                        getattr(dialog, "edits", None) if target.is_subtitle else None)
 
 
 def _reviewed_action(dialog: Any, target: TrackEntry, reference: TrackEntry) -> StudioAction:
@@ -2074,6 +2077,7 @@ class RemuxPanel(QWidget):
                 entry.time_shift_ms = int(decided.time_shift_ms or 0)
                 if table.get(entry.entry_id) is entry:
                     self._track_table.update_time_shift(entry.entry_id, entry.time_shift_ms)
+            entry.subtitle_edits = decided.subtitle_edits
         options = self._workflow_options
         if state.calibrations or "sync_calibrations" in options:
             _replace_contents(options.setdefault("sync_calibrations", {}), copy.deepcopy(dict(state.calibrations)))
@@ -2578,13 +2582,14 @@ class RemuxPanel(QWidget):
         return reference_id
 
     def _finish_measure(self, finished: Any, entry_id: str, reference_id: str, calibration: SyncCalibration, *,
-                        scope: str, confidence: float, origin: str, cadence_declined: bool | None) -> None:
+                        scope: str, confidence: float, origin: str, cadence_declined: bool | None,
+                        edits: CueEdits | None = None) -> None:
         """Mesure (ou proposition validée) appliquée par la décision détachée ; fin signalée par ``finished`` (faux :
         référence retirée sans équivalente, mesure écartée)."""
         applied = True
         try:
             decision = self._apply_sync_action(measured_action(
-                entry_id, StudioResult(calibration, origin, scope), reference_id=reference_id,
+                entry_id, StudioResult(calibration, origin, scope, edits), reference_id=reference_id,
                 confidence=confidence, cadence_declined=cadence_declined,
             ))
             applied = not decision.outcome.orphan
@@ -2841,10 +2846,11 @@ class RemuxPanel(QWidget):
             new_calibration, new_offset = dialog.result_calibration()
             self._log_sync_reviewed(ranges_ms)
             applied = True
+            result = _dialog_result(dialog, target, new_calibration, action=ORIGIN_MEASUREMENT)
             apply(
                 target.entry_id, reference.entry_id, int(new_offset), float(new_calibration.confidence), new_calibration,
-                cadence_declined=bool(getattr(dialog, "cadence_declined", False)),
-                origin=_dialog_result(dialog, target, new_calibration, action=ORIGIN_MEASUREMENT).action,
+                cadence_declined=bool(getattr(dialog, "cadence_declined", False)), origin=result.action,
+                **({"edits": result.edits} if subtitle else {}),
             )
         finally:
             if not applied:
@@ -3007,12 +3013,14 @@ class RemuxPanel(QWidget):
         *,
         cadence_declined: bool | None = None,
         origin: str = ORIGIN_MEASUREMENT,
+        edits: CueEdits | None = None,
     ) -> None:
-        """Mesure de sous-titres terminée (ou proposition validée) : piste propre → elle seule ; miroir → synchro de
-        la source, sous-titres image selon la politique d'une mesure sous-titre."""
+        """Mesure de sous-titres terminée (ou proposition validée, ``edits`` : répliques retouchées dans le studio de
+        relecture) : piste propre → elle seule ; miroir → synchro de la source, sous-titres image selon la politique d'une
+        mesure sous-titre."""
         self._finish_measure(self.subtitle_sync_finished, entry_id, reference_entry_id,
                              _measured_calibration(calibration, offset_ms), scope="subtitle", confidence=confidence,
-                             origin=origin, cadence_declined=cadence_declined)
+                             origin=origin, cadence_declined=cadence_declined, edits=edits)
 
     def _on_subtitle_sync_review(self, entry_id: str, reference_entry_id: str,
                                  calibration: SyncCalibration, ranges_ms, proposal=None) -> None:
@@ -3144,7 +3152,7 @@ class RemuxPanel(QWidget):
         proposal = bool(getattr(dialog, "review_ranges_ms", ()))
         decision = self._apply_sync_action(action(dialog))
         route = decision.outcome.route
-        if route in ("", "unchanged"):
+        if route in ("", "unchanged", "edits"):
             return
         if route == "source":
             reviewed = tuple(getattr(dialog, "review_ranges_ms", ()) or ())
