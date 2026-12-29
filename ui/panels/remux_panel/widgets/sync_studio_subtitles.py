@@ -36,6 +36,18 @@ ELSEWHERE_TOLERANCE_MS = 1.0
 #: (``None`` : studio déjà sur l'axe de sortie).
 OutputPositions = tuple[SyncCalibration, "SyncCalibration | None"]
 
+#: Portée d'une coupe, d'un blanc ou d'un déplacement : la piste seule, d'autres pistes de sa source, son compris.
+SCOPE_TRACK, SCOPE_SOURCE, SCOPE_AUDIO = "track", "source", "audio"
+
+
+def scope_text(scope: str | None) -> str:
+    """Portée des gestes, affichée avant le premier (vide : inconnue)."""
+    return {
+        SCOPE_TRACK: translate_text("Coupes, blancs et déplacements : cette piste seule."),
+        SCOPE_SOURCE: translate_text("Coupes, blancs et déplacements : aussi les autres sous-titres de cette source."),
+        SCOPE_AUDIO: translate_text("Coupes, blancs et déplacements : aussi le son de cette source."),
+    }.get(scope or "", "")
+
 
 def _eligible_subtitle(entry: object) -> bool:
     return (getattr(entry, "track_type", "") == "subtitle"
@@ -93,6 +105,10 @@ class SubtitleStudio(QObject):
 
     #: Décalage demandé (glisser, alignement sur une réplique) : segment, valeur (ms).
     shift_requested = Signal(int, float)
+    #: Zone ou réplique déplacée sur la frise : calibration obtenue.
+    calibration_edited = Signal(object)
+    #: Positions de sortie relues (portée des gestes à relire avec elles).
+    positions_refreshed = Signal()
     #: Couples à chercher de nouveau sous la synchro affichée.
     rematch_requested = Signal()
     #: Textes d'un couple ou d'une réplique seule à comparer (faux : plus aucun choix).
@@ -129,6 +145,7 @@ class SubtitleStudio(QObject):
             self.pairs_panel.hide()
             self.text_panel.hide()
         self.view.shift_dragged.connect(self._on_shift_dragged)
+        self.view.calibration_edited.connect(self.calibration_edited)
         self.view.pair_selected.connect(self._on_view_pair_selected)
         self.view.pair_activated.connect(self.align)
         self.pairs_panel.row_selected.connect(self._on_row_selected)
@@ -213,6 +230,7 @@ class SubtitleStudio(QObject):
         if moved != self._elsewhere:
             self._elsewhere = moved
             self._refresh()
+        self.positions_refreshed.emit()
 
     def stop(self) -> None:
         """Fermeture du studio : plus aucun calcul différé."""

@@ -2562,7 +2562,9 @@ class HybridStudio(QWidget):
             self.sync_hint.show()
             return
         from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
-        from ui.panels.remux_panel.widgets.sync_studio_subtitles import frame_duration_ms
+        from ui.panels.remux_panel.widgets.sync_studio_subtitles import (
+            SCOPE_AUDIO, SCOPE_SOURCE, SCOPE_TRACK, frame_duration_ms,
+        )
         config, primary = self.jobs[row]
         source_index, track = target
         source = config.sources[source_index]
@@ -2583,17 +2585,28 @@ class HybridStudio(QWidget):
             return (output_position(placed, track, source_index),
                     None if absolute or reference is None else output_position(placed, reference, 0).for_track("subtitle"))
 
-        def listen_plan(_dialog):
-            """Plan de l'épisode, où chaque changement du studio est déjà enregistré, copié pour l'écoute ; pistes
-            audio de la source de la cible déplacées avec elle si elle en hérite."""
+        def followers() -> frozenset[tuple[int, str]]:
+            """Pistes audio de la source de la cible déplacées avec elle, si elle en hérite."""
             heir = self._studio_target_follows_source(config, source_index, track)
-            follows = frozenset(
+            return frozenset(
                 (source_index, item.entry_id) for item in source.tracks if item.is_audio and (
                     item.entry_id == track.entry_id or (heir and inherits_source_sync(item, config.sync_subtitles)
                                                         and not plan_track_is_own(config, source_index, item))))
+
+        def edit_scope(_dialog) -> str:
+            if followers():
+                return SCOPE_AUDIO
+            shared = self._studio_target_follows_source(config, source_index, track) and any(
+                item.is_subtitle and item.entry_id != track.entry_id and item.enabled
+                and self._studio_target_follows_source(config, source_index, item) for item in source.tracks)
+            return SCOPE_SOURCE if shared else SCOPE_TRACK
+
+        def listen_plan(_dialog):
+            """Plan de l'épisode, où chaque changement du studio est déjà enregistré, copié pour l'écoute ; pistes
+            audio de la source de la cible déplacées avec elle si elle en hérite."""
             return ListenPlan(copy.deepcopy(position_config(config)), SyncRewriteSettings.from_config(self.config),
                               absolute=absolute, target=(source_index, track.entry_id),
-                              reference=(0, reference.entry_id) if reference is not None else None, follows=follows)
+                              reference=(0, reference.entry_id) if reference is not None else None, follows=followers())
 
         # Conversion d'après les vidéos, proposée décochée : le plan (réglages, choix du studio) en décide.
         cadence_hint = None
@@ -2625,6 +2638,7 @@ class HybridStudio(QWidget):
                 or _extract_source_video_fps(config.sources[0])),
             ignored_pairs=self._ignored_cue_pairs,
             output_positions=output_positions,
+            edit_scope=edit_scope,
             rewrite_disabled=config.sync_mode != "physical" and not self.config.sync_rewrite_enabled,
             listen_plan=listen_plan,
             listen_memory=self._listen_memory,
@@ -2640,7 +2654,7 @@ class HybridStudio(QWidget):
         self.sync_hint.hide()
         editor.show()
         if self.sync_strategy.currentData() == "none":
-            editor.spin_shift.setEnabled(False)
+            editor.set_editing_enabled(False)
 
     @staticmethod
     def _studio_target_follows_source(config, source_index, track) -> bool:

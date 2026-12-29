@@ -8,7 +8,7 @@ import pytest
 
 from core.workflows.cadence import CadenceMismatch, CadenceType
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
-from core.workflows.sync_gestures import JunctionHandle, drag_junction, slide_cue
+from core.workflows.sync_gestures import JunctionHandle, add_zone, drag_junction, slide_cue
 
 INF = math.inf
 SLOWER = CadenceMismatch(CadenceType.FILM_23976_TO_PAL, 23.976, 25.0, 25025.0 / 24000.0)
@@ -356,3 +356,51 @@ def test_random_slides_keep_what_precedes(grid):
                     old = sum(b - a for a, b, _ in base.source_intervals(*cue))
                     new = sum(b - a for a, b, _ in result.calibration.source_intervals(*cue))
                     assert new == pytest.approx(old, abs=0.02), (base, cues, index, delta, rank)
+
+
+def test_drawn_zones():
+    """Blanc inséré ou allongé ; coupe d'un passage, qui traverse un blanc ou une autre coupe."""
+    assert _durations(add_zone(SyncCalibration.linear(0), 2000, 2500, blank=True))[1:] == [(2000, 0, 500)]
+    assert _durations(add_zone(BLANK, 1200, 1500, blank=True))[1:] == [(1000, 0, 800)]
+    assert _durations(add_zone(SyncCalibration.linear(0), 2000, 2500, blank=False))[1:] == [(2000, 500, 0)]
+    # Blanc de 1 000 à 1 500 en sortie : coupe dedans, à cheval, tout autour.
+    assert _durations(add_zone(BLANK, 1100, 1300, blank=False))[1:] == [(1000, 0, 300)]
+    assert _played(add_zone(BLANK, 800, 1200, blank=False)) == [(0, 800, 0), (1100, INF, 1000)]
+    assert _played(add_zone(BLANK, 800, 1700, blank=False)) == [(0, 800, 0), (800, INF, 1200)]
+    for start, end in ((500, 500), (-10, 200), (300, 100)):
+        with pytest.raises(ValueError):
+            add_zone(BLANK, start, end, blank=False)
+
+
+@pytest.mark.parametrize("grid", [100, 37])
+def test_random_drawn_zones_follow_the_output(grid):
+    """Coupe : la sortie entre les deux instants disparaît, la suite avance d'autant. Blanc : la suite recule."""
+    rng = random.Random(grid)
+    for _ in range(1500):
+        base = _random_calibration(rng, grid)
+        last = base.played_ranges()[-1].output_start_ms
+        start = rng.randint(0, int(last / grid) + 10) * grid / 2
+        length = rng.randint(1, 30) * grid / 2
+        ranges = base.played_ranges()
+        for blank in (False, True):
+            inside = [j for j in base.junctions()
+                      if j.silence_ms and j.output_ms <= start <= j.output_ms + j.silence_ms] if blank else []
+            if inside and inside[0].before is None or blank and start >= ranges[-1].output_stop_ms:
+                continue  # blanc de début : toute la piste se déplace, un début rogné revient
+            edited = add_zone(base, start, start + length, blank=blank)
+            for output in (start / 3, start * 0.9, start + length * 1.01, start + length + 777, start + length + 5000):
+                if not blank and start <= output < start + length:
+                    continue  # partie retirée
+                expected = _source_at(base, output)
+                moved = output if output < start else output + (length if blank else -length)
+                if inside and start <= output <= inside[0].output_ms + inside[0].silence_ms:
+                    continue
+                found = _source_at(edited, moved)
+                assert found == (None if expected is None else pytest.approx(expected, abs=0.02)), (
+                    base, start, length, blank, output)
+
+
+def _source_at(calibration, output):
+    """Instant de la cible joué à cet instant de sortie (``None`` : blanc)."""
+    played = next((p for p in calibration.played_ranges() if p.output_start_ms <= output < p.output_stop_ms), None)
+    return None if played is None else played.donor_start_ms + (output - played.output_start_ms) / calibration.stretch_ratio

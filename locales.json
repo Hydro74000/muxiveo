@@ -13442,5 +13442,93 @@
   "HDR10+ Adv": {
     "fra": "HDR10+ Adv",
     "eng": "HDR10+ Adv"
+  },
+  "Blanc de {length} : bords à glisser pour l'allonger ou le raccourcir, corps pour le déplacer, Suppr pour le retirer.": {
+    "fra": "Blanc de {length} : bords à glisser pour l'allonger ou le raccourcir, corps pour le déplacer, Suppr pour le retirer.",
+    "eng": "Gap of {length}: drag its edges to lengthen or shorten it, its body to move it, Delete to remove it."
+  },
+  "Coupe de {length} : clic pour la choisir, bords de la partie retirée à glisser, corps pour la déplacer, Suppr pour la retirer.": {
+    "fra": "Coupe de {length} : clic pour la choisir, bords de la partie retirée à glisser, corps pour la déplacer, Suppr pour la retirer.",
+    "eng": "Cut of {length}: click to select it, drag the edges of the removed part, its body to move it, Delete to remove it."
+  },
+  "Blanc de {length} au début de la piste : bord droit à glisser.": {
+    "fra": "Blanc de {length} au début de la piste : bord droit à glisser.",
+    "eng": "Gap of {length} at the start of the track: drag its right edge."
+  },
+  "Butée : réplique précédente": {
+    "fra": "Butée : réplique précédente",
+    "eng": "Limit: previous cue"
+  },
+  "Butée : jonction voisine": {
+    "fra": "Butée : jonction voisine",
+    "eng": "Limit: neighbouring junction"
+  },
+  "Butée": {
+    "fra": "Butée",
+    "eng": "Limit"
+  },
+  "coupe en deux « {cue} »": {
+    "fra": "coupe en deux « {cue} »",
+    "eng": "splits “{cue}” in two"
+  },
+  "Glisser : déplace toute la piste (réplique antérieure au départ de sa source)": {
+    "fra": "Glisser : déplace toute la piste (réplique antérieure au départ de sa source)",
+    "eng": "Drag: moves the whole track (cue earlier than the start of its source)"
+  },
+  "Glisser : déplace cette réplique et toute la suite": {
+    "fra": "Glisser : déplace cette réplique et toute la suite",
+    "eng": "Drag: moves this cue and everything after it"
+  },
+  "toute la piste": {
+    "fra": "toute la piste",
+    "eng": "whole track"
+  },
+  "Annuler le dernier réglage (Ctrl+Z)": {
+    "fra": "Annuler le dernier réglage (Ctrl+Z)",
+    "eng": "Undo the last change (Ctrl+Z)"
+  },
+  "Rétablir le réglage annulé (Ctrl+Maj+Z)": {
+    "fra": "Rétablir le réglage annulé (Ctrl+Maj+Z)",
+    "eng": "Redo the undone change (Ctrl+Shift+Z)"
+  },
+  "Coupe": {
+    "fra": "Coupe",
+    "eng": "Cut"
+  },
+  "Dessiner une coupe : glisser sur la cible la partie à retirer (raccourci : Maj + glisser).": {
+    "fra": "Dessiner une coupe : glisser sur la cible la partie à retirer (raccourci : Maj + glisser).",
+    "eng": "Draw a cut: drag over the part of the target to remove (shortcut: Shift + drag)."
+  },
+  "Blanc": {
+    "fra": "Blanc",
+    "eng": "Gap"
+  },
+  "Dessiner un blanc : glisser sur la cible sa durée, la suite recule d'autant (raccourci : Ctrl + Maj + glisser).": {
+    "fra": "Dessiner un blanc : glisser sur la cible sa durée, la suite recule d'autant (raccourci : Ctrl + Maj + glisser).",
+    "eng": "Draw a gap: drag its duration on the target, everything after it moves later (shortcut: Ctrl + Shift + drag)."
+  },
+  "Glisser une réplique : elle et la suite • Ctrl + glisser : tout le segment • Double-clic : aligner le couple • Maj + glisser : coupe (avec Ctrl : blanc) • Ctrl + Molette : zoomer": {
+    "fra": "Glisser une réplique : elle et la suite • Ctrl + glisser : tout le segment • Double-clic : aligner le couple • Maj + glisser : coupe (avec Ctrl : blanc) • Ctrl + Molette : zoomer",
+    "eng": "Drag a cue: it and everything after it • Ctrl + drag: the whole segment • Double-click: align the pair • Shift + drag: cut (with Ctrl: gap) • Ctrl + Wheel: zoom"
+  },
+  "Retirer cette coupe": {
+    "fra": "Retirer cette coupe",
+    "eng": "Remove this cut"
+  },
+  "Retirer ce blanc": {
+    "fra": "Retirer ce blanc",
+    "eng": "Remove this gap"
+  },
+  "Coupes, blancs et déplacements : cette piste seule.": {
+    "fra": "Coupes, blancs et déplacements : cette piste seule.",
+    "eng": "Cuts, gaps and moves: this track only."
+  },
+  "Coupes, blancs et déplacements : aussi les autres sous-titres de cette source.": {
+    "fra": "Coupes, blancs et déplacements : aussi les autres sous-titres de cette source.",
+    "eng": "Cuts, gaps and moves: also the other subtitles of this source."
+  },
+  "Coupes, blancs et déplacements : aussi le son de cette source.": {
+    "fra": "Coupes, blancs et déplacements : aussi le son de cette source.",
+    "eng": "Cuts, gaps and moves: also the audio of this source."
   }
 }

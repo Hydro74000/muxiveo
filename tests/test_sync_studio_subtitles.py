@@ -12,11 +12,12 @@ from core.subtitles.match import CuePair, SubtitleComparison
 from core.workflows.cadence import manual_cadence_choices
 from core.workflows.remux_models import TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment, compose_calibrations
+from core.workflows.sync_gestures import add_zone
 from core.workflows.sync_ownership import SYNC_OWN_USER
 from tests.test_service_subtitle_ops import _call, _film, _shifted, _srt
 from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
 from ui.panels.remux_panel.widgets.sync_studio_subtitles import (
-    alignment_shift, frame_duration_ms, placed_elsewhere, subtitle_mode,
+    SCOPE_AUDIO, SCOPE_TRACK, alignment_shift, frame_duration_ms, placed_elsewhere, scope_text, subtitle_mode,
 )
 from ui.widgets.subtitle_pairs_view import (
     COL_DELTA_START, COL_REF_TEXT, FILTER_GAPS, FILTER_UNMATCHED, PairSummary, SubtitlePairsPanel, build_rows,
@@ -436,6 +437,81 @@ def test_drag_and_frame_steps_use_exact_shifts(studio):
     assert dialog.current_calibration is before
 
 
+def test_gestures_change_the_draft_and_can_be_undone(studio):
+    """Un geste = une édition ; réglages rapprochés du champ = un seul pas ; la mesure annulée retrouve son action."""
+    film = _film()
+    dialog = studio(film, film, edit_scope=lambda _dialog: SCOPE_TRACK)
+    start = dialog.current_calibration
+    dialog.cues.refresh_positions()
+    assert dialog.scope_lbl.text() == scope_text(SCOPE_TRACK)
+    assert not dialog.btn_undo.isEnabled() and not dialog.btn_redo.isEnabled()
+    blank = add_zone(start, 50_000, 52_000, blank=True)
+    dialog.cues.view.calibration_edited.emit(blank)
+    assert dialog.current_calibration == blank and [type(item).__name__ for item in dialog.changes] == [
+        "SyncCalibration", "StudioResult"]
+    assert dialog.cues.view.zones.zones and dialog.result_action == "manual"
+    for value in (5.0, 10.0, 15.0):
+        dialog.spin_shift.setValue(value)
+    dialog._undo_edit()
+    assert dialog.current_calibration == blank and dialog.spin_shift.value() == 0
+    dialog._undo_edit()
+    assert dialog.current_calibration == start and not dialog.btn_undo.isEnabled()
+    dialog._redo_edit()
+    dialog._redo_edit()
+    assert dialog.current_calibration.segments[0].shift_ms == 15 and not dialog.btn_redo.isEnabled()
+    dialog._undo_edit()
+    dialog.cues.view.calibration_edited.emit(add_zone(blank, 10_000, 11_000, blank=False))  # nouvelle suite
+    assert not dialog.btn_redo.isEnabled()
+
+    measured = SyncCalibration((SyncSegment(0, 40), SyncSegment(100_000, 1_040)))
+    dialog._on_auto_sub_sync_ready(measured)
+    assert dialog.result_action == "measurement"
+    dialog._undo_edit()
+    assert dialog.result_action == "manual"
+    dialog._redo_edit()
+    assert dialog.current_calibration.segments == measured.segments and dialog.result_action == "measurement"
+
+
+def test_review_zones_come_back_with_the_undone_sync(studio):
+    film = _film()
+    dialog = studio(film, film)
+    dialog._on_auto_sync_review(SyncCalibration((SyncSegment(0, 40), SyncSegment(100_000, 1_040))),
+                                ((98_000.0, 102_000.0),), "junctions")
+    dialog._on_auto_sub_sync_ready(SyncCalibration.linear(10))
+    assert dialog.review_ranges_ms == ()
+    dialog._undo_edit()
+    assert dialog.review_ranges_ms == ((98_000.0, 102_000.0),) and len(dialog.current_calibration.segments) == 2
+
+
+def test_editing_is_disabled_when_the_sync_is_set_elsewhere(studio):
+    film = _film()
+    dialog = studio(film, film)
+    dialog.cues.view.calibration_edited.emit(add_zone(dialog.current_calibration, 50_000, 52_000, blank=True))
+    dialog.set_editing_enabled(False)
+    before = dialog.current_calibration
+    dialog._undo_edit()
+    dialog.cues.view.calibration_edited.emit(SyncCalibration.linear(10))
+    assert dialog.current_calibration is before and not dialog.cues.view.can_edit()
+    assert not any(button.isEnabled() for button in (dialog.btn_undo, *dialog._create_buttons.values()))
+
+
+def test_create_buttons_and_zone_menu(studio, monkeypatch):
+    film = _film()
+    dialog = studio(film, film)
+    view, (cut, blank) = dialog.cues.view, (dialog._create_buttons[kind] for kind in ("cut", "blank"))
+    cut.click()
+    blank.click()
+    assert blank.isChecked() and not cut.isChecked()
+    view.set_create_kind("")
+    assert not blank.isChecked()
+    for kind, label in ((True, "Retirer ce blanc"), (False, "Retirer cette coupe")):
+        view.calibration_edited.emit(add_zone(dialog.current_calibration, 50_000, 52_000, blank=kind))
+        view.context_zone = view.zones.zones[0]
+        _menu_choice(dialog, monkeypatch, None, label)
+        assert view.zones.zones == [] and view.context_zone is None
+        assert [segment.shift_ms for segment in dialog.current_calibration.segments] == [0]
+
+
 def test_large_shift_is_not_clamped_by_the_field(studio):
     film = _film()
     dialog = studio(film, _shifted(film, 600_000), SyncCalibration.linear(-600_000))
@@ -627,7 +703,7 @@ def test_listen_starts_at_the_visible_start_and_the_view_follows(studio):
 from tests.test_sync_panel_state import panel_env  # noqa: E402, F401
 
 
-@pytest.mark.parametrize("kind", ["edit", "measure", "own", "unchanged", "review"])
+@pytest.mark.parametrize("kind", ["edit", "zone", "measure", "own", "own_zone", "unchanged", "review"])
 def test_container_positions_shown_are_those_validated(qt_app, panel_env, tmp_path, monkeypatch, kind):  # noqa: F811
     """Positions données au studio pendant le réglage = positions du panneau une fois la synchro validée."""
     from PySide6.QtWidgets import QDialog
@@ -642,7 +718,8 @@ def test_container_positions_shown_are_those_validated(qt_app, panel_env, tmp_pa
         tracks[name][1].mkv_tid = 0
     reference, target = tracks["A"][1], tracks["B"][1]
     panel._apply_sync_action(StudioAction(entry_id=reference.entry_id, measured=SyncCalibration.linear(500), reference_id=""))
-    if kind == "own":
+    own = kind in ("own", "own_zone")
+    if own:
         panel._apply_sync_action(StudioAction(entry_id=target.entry_id, measured=SyncCalibration.linear(80),
                                               reference_id=tracks["B"][2].entry_id))
     monkeypatch.setattr(panel, "_subtitle_sync_reference_choices", lambda _entry: [("A", reference)])
@@ -653,6 +730,11 @@ def test_container_positions_shown_are_those_validated(qt_app, panel_env, tmp_pa
         _wait(qt_app, lambda: bool(dialog.cues.view.cues("target")) and _settled(dialog))
         if kind in ("edit", "own"):
             dialog.spin_shift.setValue(120)
+        elif kind in ("zone", "own_zone"):  # blanc puis coupe faits sur la frise
+            current = dialog.current_calibration
+            blank = add_zone(current, 60_000, 61_500, blank=True)
+            dialog.cues.view.calibration_edited.emit(add_zone(blank, 90_000, 91_000, blank=False))
+            assert len(dialog.current_calibration.segments) == 3
         elif kind == "measure":
             dialog._on_auto_sub_sync_ready(SyncCalibration((SyncSegment(0, 40), SyncSegment(100_000, 1_040))))
         elif kind == "review":  # égale à la synchro affichée après retouches, encore à relire : appliquée
@@ -661,6 +743,7 @@ def test_container_positions_shown_are_those_validated(qt_app, panel_env, tmp_pa
             dialog._step_shift(-10.0)
             assert dialog.review_ranges_ms
         seen["positions"] = dialog._output_positions(dialog)
+        seen["scope"] = dialog._edit_scope(dialog)
         dialog.cues.refresh_positions()
         seen["elsewhere"], seen["relative"] = dict(dialog.cues.elsewhere), dialog.current_calibration
         dialog.close()
@@ -675,8 +758,10 @@ def test_container_positions_shown_are_those_validated(qt_app, panel_env, tmp_pa
     assert output == live[target.entry_id] and reference_position == live[reference.entry_id]
     assert seen["elsewhere"] == {}
     assert output.segments == compose_calibrations(seen["relative"], reference_position).segments
-    assert (target.sync_own == SYNC_OWN_USER) is (kind == "own")
-    assert ("B" in panel._sync_links) is (kind in ("edit", "measure", "review"))  # sans modification : rien d'appliqué
+    assert (target.sync_own == SYNC_OWN_USER) is own
+    if kind in ("edit", "zone", "own", "own_zone"):
+        assert seen["scope"] == (SCOPE_TRACK if own else SCOPE_AUDIO)
+    assert ("B" in panel._sync_links) is (kind in ("edit", "zone", "measure", "review"))  # sans modification : rien d'appliqué
 
 
 def test_container_studio_options(panel_env, monkeypatch):  # noqa: F811
@@ -880,6 +965,21 @@ def test_hybrid_manual_edit_follows_the_plan(qt_app, hybrid, tmp_path):
     editor.cues.refresh_positions()
     assert editor.cues.elsewhere == {} and _output(config, 1).segments[0].shift_ms == 500
     assert hybrid._sync_editor is editor
+
+
+def test_hybrid_zones_in_absolute_position(qt_app, hybrid, tmp_path):
+    """Référence du master avec un silence (studio en position absolue) : blanc fait sur la frise = blanc de la
+    sortie ; portée annoncée (le son du donneur suit), gestes coupés sans synchro du donneur."""
+    film = _film()
+    config = _hybrid_plan(tmp_path, film, film, master=_SILENCE, donor_shift=120)
+    editor = _hybrid_open(qt_app, hybrid, config)
+    editor.cues.refresh_positions()
+    assert editor.scope_lbl.text() == scope_text(SCOPE_AUDIO)
+    edited = add_zone(editor.current_calibration, 60_000, 65_000, blank=True)
+    editor.cues.view.calibration_edited.emit(edited)
+    editor.cues.refresh_positions()
+    assert _output(config, 1).segments == edited.segments and _output(config, 0).segments == edited.segments
+    assert editor.cues.elsewhere == {}
 
 
 def test_ocr_review_button_only_when_the_caller_offers_it(studio):

@@ -2,17 +2,19 @@
 écoute de la sortie prévue."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -56,9 +58,12 @@ from ui.panels.remux_panel.theme import (
 from ui.styles import _bolt_icon, _slider_style
 from ui.shutdown import Shutdown, defer_close
 from ui.panels.remux_panel.widgets.sync_listen import SyncListen
-from ui.panels.remux_panel.widgets.sync_studio_subtitles import OutputPositions, SubtitleStudio, subtitle_mode
+from ui.panels.remux_panel.widgets.sync_studio_subtitles import (
+    OutputPositions, SubtitleStudio, scope_text, subtitle_mode,
+)
 from ui.widgets.content_table import ContentTableWidget
 from ui.widgets.surface import CollapsibleCard
+from ui.widgets.sync_zones import BLANK, CUT
 from ui.widgets.timeline_axis import TimelineAxis
 from ui.widgets.waveform_view import WaveformView
 
@@ -80,6 +85,8 @@ _WINDOW_S = 20.0
 _TARGET_MARGIN_MS = 2000.0
 # Décalage saisissable (±24 h) : jamais d'écrêtage d'une synchro mesurée ou alignée.
 _MAX_SHIFT_MS = 86_400_000.0
+# Annuler / Rétablir : pas gardés ; réglages du même champ plus rapprochés que ce délai (s) = un seul pas.
+_MAX_UNDO, _MERGE_EDITS_S = 200, 0.8
 # Nature de la piste affichée dans l'en-tête (texte traduit).
 _TRACK_TYPE_NAMES = {"audio": "Audio", "subtitle": "Sous-titre", "video": "Vidéo"}
 
@@ -116,6 +123,18 @@ def _pitch_method(calibration: SyncCalibration) -> str | None:
     pitch = calibration.cadence_pitch_analysis
     selected = pitch.get("selected_method") if isinstance(pitch, dict) else getattr(pitch, "selected_method", "")
     return selected if selected in ("asetrate", "atempo") else None
+
+
+@dataclass(frozen=True)
+class _Draft:
+    """Synchro affichée et ce qui l'accompagne : un pas d'annulation."""
+    calibration: SyncCalibration
+    action: str
+    quick_validated: bool
+    cadence_method_set: bool
+    cadence_unchecked: bool
+    review_ranges_ms: tuple[tuple[float, float], ...]
+    review_kind: str
 
 
 class _StatusLabel(QLabel):
@@ -186,6 +205,7 @@ class SyncStudioDialog(QDialog):
         ignored_pairs: set[tuple[CueId, CueId]] | None = None,
         output_positions: Callable[[SyncStudioDialog], OutputPositions | None] | None = None,
         rewrite_disabled: bool = False,
+        edit_scope: Callable[[SyncStudioDialog], str | None] | None = None,
         listen_plan: Callable[[SyncStudioDialog], ListenPlan | None] | None = None,
         listen_memory: ListenMemory | None = None,
         ocr_enabled: bool = True,
@@ -219,7 +239,8 @@ class SyncStudioDialog(QDialog):
         Vue des répliques (cible et référence texte) : `frame_duration_ms` = durée d'une image de la vidéo de sortie ;
         `ignored_pairs` = couples ignorés, gardés par l'appelant pour la session ; `output_positions` = positions de
         sortie (cible ; référence, `None` si le studio est déjà sur l'axe de sortie) si la synchro du studio était
-        validée (répliques placées autrement signalées) ;
+        validée (répliques placées autrement signalées) ; `edit_scope` = pistes que déplacerait une édition
+        (``SCOPE_*`` de ``sync_studio_subtitles``) ;
         `rewrite_disabled` = coupes et cadence refusées au lancement (mode conteneur, réécriture désactivée).
 
         Écoute : `listen_plan` = sortie si la synchro du studio était validée (``None`` : pas d'écoute proposée) ;
@@ -259,6 +280,13 @@ class SyncStudioDialog(QDialog):
         self._frame_duration_ms = frame_duration_ms
         self._ignored_pairs = ignored_pairs if ignored_pairs is not None else set()
         self._output_positions = output_positions
+        self._edit_scope = edit_scope
+        self._review_kind = review_kind
+        # Annuler / Rétablir (vue des répliques) : états précédents, état affiché, états annulés.
+        self._undo: list[_Draft] = []
+        self._redo: list[_Draft] = []
+        self._draft: _Draft | None = None
+        self._last_edit: tuple[object, float] = (None, 0.0)
         self._rewrite_disabled = rewrite_disabled
         self._listen_plan = listen_plan
         self._listen_memory = listen_memory
@@ -379,6 +407,7 @@ class SyncStudioDialog(QDialog):
         self._pairing_ready.connect(self._on_pairing_ready)
 
         self._init_ui()
+        self._draft = self._current_draft()
         self.listen.plan_changed()
         self._push_waveform_calibration()
         self._select_segment(0)
@@ -398,6 +427,7 @@ class SyncStudioDialog(QDialog):
         if details and self._review_message:
             self._review_message = "\n".join([self._review_message, details])
             self.listen_status.setText(self._review_message)
+        self._draft = self._current_draft()
 
     def _build_cadence_frame(self, mismatch) -> QFrame:
         """Conversion de cadence : case d'application, hauteur analysée et méthode audio."""
@@ -842,7 +872,10 @@ class SyncStudioDialog(QDialog):
             self.cues.view.context_requested.connect(self._on_waveform_context)
             self.cues.shift_requested.connect(self._on_cue_shift_requested)
             self.cues.rematch_requested.connect(self._run_pairing)
+            self.cues.calibration_edited.connect(self._on_calibration_edited)
+            self.cues.positions_refreshed.connect(self._refresh_edit_scope)
             self.axis: TimelineAxis = self.cues.view.axis
+            wc_layout.addLayout(self._build_edit_row(self.cues))
             wc_layout.addWidget(self.cues.view, 1)
         else:
             self.waveform = WaveformView(
@@ -892,8 +925,8 @@ class SyncStudioDialog(QDialog):
         # Astuce d'interaction
         self.hint_lbl = QLabel(
             "💡 " + (translate_text(
-                "Glisser la cible : décaler son segment • Double-clic sur un couple : l'aligner • "
-                "Clic droit : section, couple • Ctrl + Molette : zoomer"
+                "Glisser une réplique : elle et la suite • Ctrl + glisser : tout le segment • Double-clic : aligner le "
+                "couple • Maj + glisser : coupe (avec Ctrl : blanc) • Ctrl + Molette : zoomer"
             ) if self._cue_mode else translate_text(
                 "Astuce : Ctrl + Molette pour zoomer • Glisser pour faire défiler • "
                 "Clic droit pour créer une section à couper ou allonger, bords à glisser"
@@ -1162,19 +1195,20 @@ class SyncStudioDialog(QDialog):
             self.cuts_table.selectRow(idx)
             self.cuts_table.blockSignals(False)
 
+    def _show_segment_indicator(self, idx: int) -> None:
+        segments = self.current_calibration.segments
+        ts = SyncCalibration.format_timestamp(segments[idx].start_ms)
+        pos_label = translate_text("Départ ({ts})", ts=ts) if idx == 0 else translate_text("Coupure à {ts}", ts=ts)
+        self.seg_indicator.setText(translate_text("Segment {current}/{total} — {pos}", current=idx + 1,
+                                                  total=len(segments), pos=pos_label))
+
     def _select_segment(self, idx: int) -> None:
         total = len(self.current_calibration.segments)
         if idx < 0 or idx >= total:
             return
         self._stop_playback()
         self._activate_segment(idx)
-        seg = self.current_calibration.segments[idx]
-
-        ts = SyncCalibration.format_timestamp(seg.start_ms)
-        pos_label = translate_text("Départ ({ts})", ts=ts) if idx == 0 else translate_text("Coupure à {ts}", ts=ts)
-        self.seg_indicator.setText(
-            translate_text("Segment {current}/{total} — {pos}", current=idx + 1, total=total, pos=pos_label)
-        )
+        self._show_segment_indicator(idx)
 
         if idx == 0:
             start_s = 0.0
@@ -1251,6 +1285,7 @@ class SyncStudioDialog(QDialog):
     def _set_review_ranges(self, ranges_ms, *, kind: str = "gaps") -> None:
         """Affiche les zones à relire (boutons de navigation) et le libellé de validation."""
         self.review_ranges_ms = tuple((float(start), float(stop)) for start, stop in ranges_ms)
+        self._review_kind = kind
         if self.cues is not None:
             self.cues.view.set_review_ranges(self.review_ranges_ms)
         junctions = kind == "junctions"
@@ -1335,6 +1370,122 @@ class SyncStudioDialog(QDialog):
         self.zoom_scrollbar.setValue(int(pan_ms))
         self.zoom_scrollbar.blockSignals(False)
 
+    # ── Vue des répliques : gestes, Annuler / Rétablir ───────────────────────
+    def _build_edit_row(self, cues: SubtitleStudio) -> QHBoxLayout:
+        """Coupe et blanc à dessiner, Annuler / Rétablir, portée des gestes."""
+        row = QHBoxLayout()
+        row.setSpacing(_scale(8))
+        self._create_buttons: dict[str, QPushButton] = {}
+        for kind, label, tip in (
+            (CUT, translate_text("Coupe"), translate_text(
+                "Dessiner une coupe : glisser sur la cible la partie à retirer (raccourci : Maj + glisser).")),
+            (BLANK, translate_text("Blanc"), translate_text(
+                "Dessiner un blanc : glisser sur la cible sa durée, la suite recule d'autant "
+                "(raccourci : Ctrl + Maj + glisser).")),
+        ):
+            button = _secondary_button(label, padding_h=10)
+            button.setCheckable(True)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda checked, k=kind: cues.view.set_create_kind(k if checked else ""))
+            self._create_buttons[kind] = button
+            row.addWidget(button)
+        cues.view.create_kind_changed.connect(self._on_create_kind_changed)
+        self.btn_undo = _secondary_button("↶", fixed_width=30, padding_h=2)
+        self.btn_undo.setToolTip(translate_text("Annuler le dernier réglage (Ctrl+Z)"))
+        self.btn_redo = _secondary_button("↷", fixed_width=30, padding_h=2)
+        self.btn_redo.setToolTip(translate_text("Rétablir le réglage annulé (Ctrl+Maj+Z)"))
+        for button, keys, step in ((self.btn_undo, "Ctrl+Z", self._undo_edit),
+                                   (self.btn_redo, "Ctrl+Shift+Z", self._redo_edit)):
+            button.clicked.connect(step)
+            button.setEnabled(False)
+            shortcut = QShortcut(QKeySequence(keys), self)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(step)
+            row.addWidget(button)
+        row.addStretch()
+        self.scope_lbl = QLabel("")
+        self.scope_lbl.setStyleSheet(f"color: {_C.TEXT_SEC}; font-size: {_font_px(10)}px;")
+        row.addWidget(self.scope_lbl)
+        cues.view.can_edit = lambda: not self._closing and self.spin_shift.isEnabled()
+        return row
+
+    def set_editing_enabled(self, enabled: bool) -> None:
+        """Synchro gérée ailleurs : décalage, gestes et zones sans effet."""
+        self.spin_shift.setEnabled(enabled)
+        if self.cues is not None:
+            for button in self._create_buttons.values():
+                button.setEnabled(enabled)
+            self._refresh_undo_buttons()
+
+    def _on_create_kind_changed(self, kind: str) -> None:
+        for name, button in self._create_buttons.items():
+            button.setChecked(name == kind)
+
+    def _refresh_edit_scope(self) -> None:
+        if self._edit_scope is not None and not self._closing:
+            self.scope_lbl.setText(scope_text(self._edit_scope(self)))
+
+    def _on_calibration_edited(self, calibration: SyncCalibration) -> None:
+        """Geste de la frise appliqué au brouillon ; la vue ne bouge pas."""
+        if self._closing or not self.spin_shift.isEnabled() or calibration == self.current_calibration:
+            return
+        self._clear_status()
+        self.quick_validated = False
+        self._load_calibration(calibration)
+        self._emit_calibration()
+
+    def _load_calibration(self, calibration: SyncCalibration) -> None:
+        """Synchro affichée remplacée, segment réglé gardé autant que possible."""
+        self.current_calibration = calibration
+        self._current_shift_ms = calibration.segments[0].shift_ms
+        index = min(self._current_segment_index, len(calibration.segments) - 1)
+        self._refresh_segment_controls()
+        self._activate_segment(index)
+        self._show_segment_indicator(index)
+
+    def _current_draft(self) -> _Draft:
+        return _Draft(self.current_calibration, self.result_action, self.quick_validated, self._cadence_method_set,
+                      self._cadence_unchecked, self.review_ranges_ms, self._review_kind)
+
+    def _record_edit(self, merge_key: object) -> None:
+        """Pas d'annulation : état d'avant gardé ; réglages rapprochés du même champ réunis en un pas."""
+        before, self._draft = self._draft, self._current_draft()
+        if self.cues is None or before is None or before.calibration == self._draft.calibration:
+            return
+        now = time.monotonic()
+        merged = merge_key is not None and merge_key == self._last_edit[0] and now - self._last_edit[1] < _MERGE_EDITS_S
+        self._last_edit = (merge_key, now)
+        if not merged:
+            self._undo = [*self._undo, before][-_MAX_UNDO:]
+        self._redo = []
+        self._refresh_undo_buttons()
+
+    def _refresh_undo_buttons(self) -> None:
+        enabled = self.spin_shift.isEnabled()
+        self.btn_undo.setEnabled(enabled and bool(self._undo))
+        self.btn_redo.setEnabled(enabled and bool(self._redo))
+
+    def _undo_edit(self) -> None:
+        self._step_history(self._undo, self._redo)
+
+    def _redo_edit(self) -> None:
+        self._step_history(self._redo, self._undo)
+
+    def _step_history(self, source: list[_Draft], other: list[_Draft]) -> None:
+        if self._closing or not source or not self.spin_shift.isEnabled():
+            return
+        self._clear_status()
+        other.append(self._current_draft())
+        draft = source.pop()
+        self.quick_validated = draft.quick_validated
+        self._cadence_method_set, self._cadence_unchecked = draft.cadence_method_set, draft.cadence_unchecked
+        self._load_calibration(draft.calibration)
+        self._sync_cadence_controls()
+        self._set_review_ranges(draft.review_ranges_ms, kind=draft.review_kind)
+        self._last_edit = (None, 0.0)
+        self._emit_calibration(draft.action, record=False)
+        self._refresh_undo_buttons()
+
     def _toggle_waveform_mode(self) -> None:
         if self.waveform is None:
             return
@@ -1384,7 +1535,8 @@ class SyncStudioDialog(QDialog):
             self.cuts_table.selectRow(self._current_segment_index)
 
     def _on_shift_spin_changed(self, value: float) -> None:
-        self._set_segment_shift(self._current_segment_index, value)
+        index = self._current_segment_index
+        self._set_segment_shift(index, value, merge_key=("shift", index))
 
     def _step_shift(self, delta_ms: float) -> None:
         """Pas rapide ; répliques : ajouté au décalage exact du segment (une image n'est pas un dixième de ms)."""
@@ -1402,7 +1554,7 @@ class SyncStudioDialog(QDialog):
         self._set_segment_shift(index, max(-_MAX_SHIFT_MS, min(_MAX_SHIFT_MS, value)))
         self._activate_segment(index)
 
-    def _set_segment_shift(self, index: int, value: float) -> None:
+    def _set_segment_shift(self, index: int, value: float, merge_key: object = None) -> None:
         self._clear_status()
         if self.waveform is not None:
             self.waveform.set_shift(value)
@@ -1413,7 +1565,7 @@ class SyncStudioDialog(QDialog):
         self._push_waveform_calibration()
         if not self._target_ranges_loaded(self._current_start_s):
             self._reload_timer.start()
-        self._emit_calibration()
+        self._emit_calibration(merge_key=merge_key)
 
     def _reset_shifts(self) -> None:
         self._stop_playback()
@@ -1565,9 +1717,18 @@ class SyncStudioDialog(QDialog):
     def _add_cue_actions(self, menu: QMenu, pair: CuePair | None) -> dict[object, Callable[[], None]]:
         """Actions d'un couple de répliques en tête du menu (aucune sans vue des répliques ni référence)."""
         cues = self.cues
-        if cues is None or not cues.has_reference:
-            return {}
         actions: dict[object, Callable[[], None]] = {}
+        if cues is None:
+            return actions
+        zone, cues.view.context_zone = cues.view.context_zone, None
+        if zone is not None and self.spin_shift.isEnabled() and (zone.kind == CUT or zone.junction.before is not None):
+            remove = menu.addAction(translate_text("Retirer cette coupe") if zone.kind == CUT
+                                    else translate_text("Retirer ce blanc"))
+            actions[remove] = lambda: cues.view.remove_zone(zone)
+        if not cues.has_reference:
+            if actions:
+                menu.addSeparator()
+            return actions
         if pair is not None:
             align = menu.addAction(translate_text("Aligner le segment sur cette réplique"))
             align.setEnabled(self.spin_shift.isEnabled() and cues.view.pair_delta_ms(pair) is not None)
@@ -2226,6 +2387,7 @@ class SyncStudioDialog(QDialog):
             return
         status = self.listen_status.text()  # message du résultat et avertissements : gardés sous celui des zones
         self._set_review_ranges(self._projected_ranges(ranges_ms), kind=kind)
+        self._draft = self._current_draft()
         if status and self._review_message:
             self._review_message = "\n".join([self._review_message, status])
             self.listen_status.setText(self._review_message)
@@ -2372,11 +2534,16 @@ class SyncStudioDialog(QDialog):
         self._emit_calibration()
         self._resolve_cadence_method()
 
-    def _emit_calibration(self, action: str = "manual") -> None:
-        """Calibration changée : ``calibration_changed`` (Conteneur) et ``studio_result`` (action et portée)."""
+    def _emit_calibration(self, action: str = "manual", *, merge_key: object = None, record: bool = True) -> None:
+        """Calibration changée : ``calibration_changed`` (Conteneur) et ``studio_result`` (action et portée).
+        ``merge_key`` : réglages successifs du même champ, un seul pas d'annulation ; ``record`` : pas enregistré."""
         from core.workflows.sync_ownership import StudioResult
 
         self.result_action = action
+        if record:
+            self._record_edit(merge_key)
+        else:
+            self._draft = self._current_draft()
         self.calibration_changed.emit(self.current_calibration)
         scope = "subtitle" if self.target_entry.is_subtitle else "audio"
         self.studio_result.emit(StudioResult(self.current_calibration, action, scope))

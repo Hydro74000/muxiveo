@@ -14,22 +14,30 @@ n'est plus joué sous la synchro (l'autre côté entièrement retiré) : quadril
 Répliques que la sortie placerait autrement que la vue : liseré en bas de la barre de densité. Axe partagé :
 :mod:`ui.widgets.timeline_axis` (Ctrl+molette jusqu'à 5 min visibles). Signaux consommés par le mode sous-titres du
 studio (``ui/panels/remux_panel/widgets/sync_studio_subtitles.py``).
+
+Gestes de synchro, par priorité : bord de section, poignées d'un blanc ou d'une coupe (:mod:`ui.widgets.sync_zones`),
+leur corps, réplique de la cible (elle et la suite), fond du couloir Cible ou Ctrl (tout le segment), défilement. Règles
+et butées : :mod:`core.workflows.sync_gestures`, aperçu en direct, une seule édition émise au relâchement.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from PySide6.QtCore import QEvent, QLineF, QPoint, QPointF, QRect, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QContextMenuEvent, QFont, QHelpEvent, QMouseEvent, QPainter, QPen, QWheelEvent
+from PySide6.QtGui import (
+    QBrush, QColor, QContextMenuEvent, QFont, QHelpEvent, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent,
+)
 from PySide6.QtWidgets import QApplication, QToolTip, QWidget
 
 from core.i18n import translate_text
 from core.subtitles.cues import SubtitleCue
 from core.subtitles.match import CueId, CuePair
 from core.workflows.sync_calibration import SyncCalibration
+from core.workflows.sync_gestures import GestureResult, JunctionHandle, add_zone, drag_junction, slide_cue
 from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
-from ui.widgets.timeline_axis import TICKS_BAND_PX, TimelineAxis, choose_long_time_step, format_time_tick
+from ui.widgets.sync_zones import BLANK, CUT, SyncZone, SyncZones
+from ui.widgets.timeline_axis import GRAB_PX, TICKS_BAND_PX, TimelineAxis, choose_long_time_step, format_time_tick
 from ui.widgets.waveform_view import column_peaks
 
 #: Hauteurs des couloirs (px, avant mise à l'échelle).
@@ -148,6 +156,10 @@ class SubtitleCompareView(QWidget):
     #: Couloir Cible glissé puis relâché : décalage voulu (ms, positif = cible plus tard) et segment saisi ; la suite
     #: de la cible suit (sauts conservés), ce qui précède reste en place, comme avec le champ « Décalage ».
     shift_dragged = Signal(float, int)
+    #: Blanc, coupe ou réplique déplacés, zone dessinée ou retirée : calibration obtenue (un geste, une édition).
+    calibration_edited = Signal(object)
+    #: Zone à dessiner armée (``blank``, ``cut``) ou désarmée (vide).
+    create_kind_changed = Signal(str)
     #: Clic sur une réplique : son couple (``None`` : clic hors couple).
     pair_selected = Signal(object)
     #: Double-clic sur une réplique dont le couple est placé (deux côtés joués) : son couple.
@@ -201,9 +213,24 @@ class SubtitleCompareView(QWidget):
         self._drag_shift_ms = 0.0
         self._drag_segment = 0
         self._drag_from_ms = 0.0  # début de sortie du segment saisi : seule la suite bouge
+        # Zones de synchro et geste sur elles ou sur une réplique : aperçu recalculé depuis la calibration d'avant.
+        self.zones = SyncZones(self.axis)
+        #: Édition admise (faux : synchro gérée ailleurs) ; zone sous le dernier clic droit.
+        self.can_edit: Callable[[], bool] = lambda: True
+        self.context_zone: SyncZone | None = None
+        self._create_kind = ""
+        self._grabbed: tuple[SyncZone, JunctionHandle] | None = None
+        self._grabbed_cue = -1
+        self._preview: GestureResult | None = None
+        self._limit_ms: float | None = None
+        self._gesture_kind = ""
+        self._base_pieces: tuple[CuePiece, ...] = ()
+        self._gesture_text = ""
+        self._free_move = False  # Alt tenu : aucun aimant
         #: Images des répliques PGS / VobSub (vignettes) ; ``None`` : aucune.
         self.images: Any = None
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.setMinimumHeight(self._total_height())
 
     # ── Données ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -215,20 +242,28 @@ class SubtitleCompareView(QWidget):
         self._reference_by_id = {cue.cue_id: cue for cue in self._reference if cue.cue_id is not None}
         self._target_by_id = {cue.cue_id: cue for cue in self._target if cue.cue_id is not None}
         self._place_reference()
-        self._place_target()
+        self._place_target(self._calibration)
         self._fit_window(grow_only=False)
         self.update()
 
     def set_calibration(self, calibration: SyncCalibration | None) -> None:
         """Calibration ``R`` de la cible vers l'axe du studio (``None`` : aucun décalage)."""
         calibration = calibration if calibration is not None else SyncCalibration.linear(0)
-        if self._press_kind == "target" and calibration != self._calibration:
+        if self._press_kind in ("target", "zone", "cue", "create") and calibration != self._calibration:
             # Synchro remplacée (mesure terminée) pendant un glisser : le geste ne vaut plus pour ses segments.
+            if self._press_kind == "create":
+                self.axis.set_section(None)
             self._press_kind, self._dragging, self._drag_shift_ms = "stale", False, 0.0
+            self._clear_preview()
         self._calibration = calibration
-        self._place_target()
-        self.axis.set_junctions([(start, index) for start, _end, index in self._calibration.output_ranges() if index])
+        self._show_target(calibration)
         self._fit_window(grow_only=True)
+
+    def _show_target(self, calibration: SyncCalibration) -> None:
+        """Cible, jonctions et zones dessinées sous cette calibration (courante, ou aperçu d'un geste)."""
+        self._place_target(calibration)
+        self.axis.set_junctions([(start, index) for start, _end, index in calibration.output_ranges() if index])
+        self.zones.set_calibration(calibration)
         self.update()
 
     def set_reference_calibration(self, calibration: SyncCalibration | None) -> None:
@@ -335,8 +370,8 @@ class SubtitleCompareView(QWidget):
         self._reference_starts = _first_starts(self._reference_pieces)
         self._refresh_pairs()
 
-    def _place_target(self) -> None:
-        self._pieces = _placed(self._target, self._calibration)
+    def _place_target(self, calibration: SyncCalibration) -> None:
+        self._pieces = _placed(self._target, calibration)
         self._target_starts = _first_starts(self._pieces)
         self._refresh_pairs()
 
@@ -516,6 +551,8 @@ class SubtitleCompareView(QWidget):
     def tooltip_text(self, pos: QPointF | QPoint) -> str:
         """Info-bulle : texte complet, horaires du morceau survolé (axe du studio) et écart du couple, ou état du
         couple (non joué sous la synchro, sans couple)."""
+        if (zone := self._zone_at(QPointF(pos))) is not None:
+            return self.zones.tooltip(zone)
         found = self.hit(pos)
         if found.cue is None or found.piece is None or found.cue.cue_id is None:
             return ""
@@ -539,6 +576,10 @@ class SubtitleCompareView(QWidget):
                          else translate_text("Référence non jouée sous cette synchro"))
         else:
             lines.append(translate_text("Non appariée"))
+        if not reference and self.can_edit():
+            before_source = piece.out_start_ms < self._calibration.junctions()[0].silence_ms - 1e-3
+            lines.append(translate_text("Glisser : déplace toute la piste (réplique antérieure au départ de sa source)")
+                         if before_source else translate_text("Glisser : déplace cette réplique et toute la suite"))
         return "\n".join(lines)
 
     # ── Évènements ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -570,9 +611,11 @@ class SubtitleCompareView(QWidget):
             event.accept()
             return
         self._press_pos, self._gesture_pos, self._dragging = QPointF(pos), QPointF(pos), False
-        if self.axis.section_edge_near(pos.x()) is not None:
+        if self.axis.section_edge_near(pos.x()) is not None and not self._create_kind:
             self._press_kind = "edge"
             self.axis.press(event.button(), pos)
+        elif self._press_edit(pos, lane, event.modifiers()):
+            self._press_time_ms = self.axis.time_at_x(pos.x())
         elif lane == "target":
             self._press_kind, self._press_time_ms = "target", self.axis.time_at_x(pos.x())
             self._drag_segment = self._calibration.segment_index_at(max(0.0, self._press_time_ms))
@@ -581,6 +624,190 @@ class SubtitleCompareView(QWidget):
         else:
             self._press_kind = "pan"
         event.accept()
+
+    # ── Édition : zones et répliques ───────────────────────────────────────────────────────────────────────────
+    def _zone_at(self, pos: QPointF) -> SyncZone | None:
+        """Zone sous le pointeur ; une réplique antérieure à la source, posée sur le blanc de début, passe avant lui."""
+        zone = self.zones.zone_at(pos, self.lane_rects())
+        if zone is not None and zone.kind == BLANK and zone.junction.before is None and self.hit(pos).piece is not None:
+            return None
+        return zone
+
+    def _edit_at(self, pos: QPointF, lane: str, modifiers: Qt.KeyboardModifier) -> tuple[str, Any]:
+        """Édition que commencerait un glisser à ``pos`` : ``create`` (nature), ``zone`` (zone, poignée), ``cue``
+        (rang) ou vide."""
+        if not self.can_edit() or lane not in ("target", "links"):
+            return "", None
+        control, shift = Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.ShiftModifier
+        kind = self._create_kind or ((BLANK if modifiers & control else CUT) if modifiers & shift else "")
+        if kind and lane == "target":
+            return "create", kind
+        if modifiers & control:
+            return "", None
+        lanes = self.lane_rects()
+        if (grabbed := self.zones.handle_at(pos, lanes)) is not None:
+            return "zone", grabbed
+        if (zone := self._zone_at(pos)) is not None:
+            return "zone", (zone, JunctionHandle.BODY)
+        piece = self.hit(pos).piece if lane == "target" else None
+        if piece is not None:
+            return "cue", next(rank for rank, cue in enumerate(self._target) if cue.cue_id == piece.cue_id)
+        return "", None
+
+    def _press_edit(self, pos: QPointF, lane: str, modifiers: Qt.KeyboardModifier) -> bool:
+        kind, what = self._edit_at(pos, lane, modifiers)
+        if not kind:
+            return False
+        self._press_kind = kind
+        if kind == "zone":
+            self._grabbed = what
+            self.zones.selected = what[0]
+            self.update()
+        elif kind == "cue":
+            self._grabbed_cue = what
+        else:
+            self._gesture_kind = what
+        return True
+
+    def set_create_kind(self, kind: str) -> None:
+        """Le prochain glisser dans la cible dessine une coupe ou un blanc (vide : gestes habituels)."""
+        if kind != self._create_kind:
+            self._create_kind = kind
+            self.create_kind_changed.emit(kind)
+
+    def _snapped(self, delta_ms: float, targets: Sequence[float]) -> float:
+        """Déplacement ramené au repère le plus proche à portée du pointeur (Alt : libre)."""
+        if self._free_move:
+            return delta_ms
+        reach = _scale(GRAB_PX) * self.axis.visible_duration_ms / max(1, self.width())
+        near = min(targets, key=lambda target: abs(target - delta_ms), default=None)
+        return near if near is not None and abs(near - delta_ms) <= reach else delta_ms
+
+    def _pair_gap(self, cue_id: CueId | None) -> float | None:
+        """Déplacement qui poserait le début de la réplique sur celui de sa référence, avant le geste."""
+        pair = self._pair_of_target.get(cue_id) if cue_id is not None else None
+        starts = [self._reference_starts[item] for item in pair.reference_ids if item in self._reference_starts
+                  ] if pair is not None else []
+        placed = next((a for cue in self._target if cue.cue_id == cue_id
+                       for a, _b, _s in self._calibration.source_intervals(cue.start_ms, cue.end_ms)), None)
+        return min(starts) - placed if starts and placed is not None else None
+
+    def _drag_zone(self, delta_ms: float) -> GestureResult:
+        assert self._grabbed is not None
+        zone, handle = self._grabbed
+        junction = zone.junction
+        right_edge = handle in (JunctionHandle.BLANK_END, JunctionHandle.CUT_END)
+        edge = zone.end_ms if right_edge else zone.start_ms
+        targets = [self.axis.playhead_ms - edge] if self.axis.playhead_ms is not None else []
+        if handle is not JunctionHandle.BODY:
+            # La suite se déplace : première réplique appariée après la jonction posée sur sa référence.
+            resume = junction.output_ms + junction.silence_ms - 0.5
+            following = min(((piece.out_start_ms, piece.cue_id) for piece in self._base_pieces
+                             if piece.out_start_ms >= resume and piece.cue_id in self._pair_of_target), default=None)
+            gap = self._pair_gap(following[1]) if following is not None else None
+            if gap is not None:
+                targets.append(gap if handle is JunctionHandle.BLANK_END else -gap)
+        wanted = self._snapped(delta_ms, targets)
+        result = drag_junction(self._calibration, junction, handle, wanted)
+        self._note_gesture(result, wanted, edge, translate_text("Butée : jonction voisine")
+                           if result.applied_ms and handle is not JunctionHandle.BLANK_END else translate_text("Butée"))
+        return result
+
+    def _drag_cue(self, delta_ms: float) -> GestureResult:
+        cue = self._target[self._grabbed_cue]
+        start = next(a for a, _b, _s in self._calibration.source_intervals(cue.start_ms, cue.end_ms))
+        gap = self._pair_gap(cue.cue_id)
+        targets = [value for value in (gap, self.axis.playhead_ms - start if self.axis.playhead_ms is not None else None)
+                   if value is not None]
+        wanted = self._snapped(delta_ms, targets)
+        result = slide_cue(self._calibration, [(item.start_ms, item.end_ms) for item in self._target],
+                           self._grabbed_cue, wanted)
+        self._note_gesture(result, wanted, start, translate_text("Butée : réplique précédente"))
+        if result.split_cues:
+            self._gesture_text += " · " + translate_text(
+                "coupe en deux « {cue} »", cue=_cue_label(self._target[result.split_cues[0]]))
+        elif result.moves_start:
+            self._gesture_text += " · " + translate_text("toute la piste")
+        return result
+
+    def _note_gesture(self, result: GestureResult, wanted: float, from_ms: float, limit: str) -> None:
+        """Déplacement obtenu affiché pendant le geste ; butée atteinte : trait et raison."""
+        self._gesture_text = f"{result.applied_ms:+.0f} ms"
+        self._limit_ms = None
+        if abs(result.applied_ms - wanted) > 0.5:
+            self._limit_ms = from_ms + result.applied_ms
+            self._gesture_text += f" · {limit}"
+
+    def _preview_edit(self, pos: QPointF) -> None:
+        """Aperçu du geste d'édition en cours jusqu'à ``pos``."""
+        moment = self.axis.time_at_x(pos.x())
+        if self._press_kind == "create":
+            self.axis.set_section_kind("silence" if self._gesture_kind == BLANK else "cut")
+            self.axis.set_section(max(0.0, self._press_time_ms), max(0.0, moment))
+            return
+        if self._preview is None:
+            self._base_pieces = self._pieces
+        delta = moment - self._press_time_ms
+        self._preview = self._drag_zone(delta) if self._press_kind == "zone" else self._drag_cue(delta)
+        chosen = self.zones.selected
+        self._show_target(self._preview.calibration)
+        if self._press_kind == "zone" and chosen is not None and self._grabbed is not None:
+            zone, handle = self._grabbed
+            moved = handle in (JunctionHandle.BLANK_START, JunctionHandle.CUT_START, JunctionHandle.BODY)
+            self.zones.select_near(zone.kind, zone.start_ms + (self._preview.applied_ms if moved else 0.0))
+
+    def _clear_preview(self) -> None:
+        self._preview, self._limit_ms, self._gesture_text = None, None, ""
+        self._grabbed = None
+
+    def _finish_edit(self, kind: str) -> None:
+        """Geste d'édition terminé : une seule édition émise ; sans changement, la frise revient à son état."""
+        preview, chosen = self._preview, self.zones.selected
+        self._clear_preview()
+        if kind == "create":
+            section = self.axis.section
+            self.axis.set_section(None)
+            self.set_create_kind("")
+            if section is None:
+                return
+            try:
+                edited = add_zone(self._calibration, *section, blank=self._gesture_kind == BLANK)
+            except ValueError:
+                return
+            wanted: tuple[str, float] | None = (self._gesture_kind, section[0])
+        else:
+            if preview is None:
+                return
+            edited = preview.calibration
+            wanted = (chosen.kind, chosen.start_ms) if chosen is not None else None
+        self._show_target(self._calibration)
+        if edited != self._calibration:
+            self.calibration_edited.emit(edited)
+            if wanted is not None:
+                self.zones.select_near(*wanted)
+                self.update()
+
+    def remove_zone(self, zone: SyncZone) -> None:
+        """Blanc ou coupe retiré ; l'autre partie d'une jonction mixte reste. Le blanc de début est le départ de la
+        piste : réglé par son bord."""
+        if not self.can_edit() or zone not in self.zones.zones or zone.junction.before is None:
+            return
+        edited = (self._calibration.with_junction(zone.junction, silence_ms=0.0) if zone.kind == BLANK
+                  else self._calibration.with_junction(zone.junction, removed_ms=0.0))
+        self.zones.selected = None
+        self.calibration_edited.emit(edited)
+
+    @property
+    def gesture_text(self) -> str:
+        """Déplacement et avertissement affichés pendant un geste (vide sinon)."""
+        return self._gesture_text
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.zones.selected is not None:
+            self.remove_zone(self.zones.selected)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _follow_gesture(self, pos: QPointF) -> bool:
         """Geste en cours suivi jusqu'à ``pos`` (mouvement ou relâchement) : bord de section, seuil de glisser
@@ -604,17 +831,25 @@ class SubtitleCompareView(QWidget):
         if self._dragging and self._press_kind == "target":
             self._drag_shift_ms = self.axis.time_at_x(pos.x()) - self._press_time_ms
             self.update()
+        elif self._dragging and self._press_kind in ("zone", "cue", "create"):
+            self._preview_edit(pos)
         elif self._dragging and self.axis.is_panning:
             self.axis.pan_to(pos.x())
         return True
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
+        self._free_move = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
         if self._follow_gesture(pos):
             event.accept()
             return
-        if self.axis.section_edge_near(pos.x()) is None and self.lane_at(pos) == "target":
-            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        lane = self.lane_at(pos)
+        kind, what = self._edit_at(pos, lane, event.modifiers())
+        if self.axis.section_edge_near(pos.x()) is None and (kind or lane == "target"):
+            self.setCursor(Qt.CursorShape.CrossCursor if kind == "create"
+                           else Qt.CursorShape.SizeAllCursor if kind == "cue" or (
+                               kind == "zone" and what[1] is JunctionHandle.BODY)
+                           else Qt.CursorShape.SizeHorCursor)
             return
         if not self.axis.move(pos):
             super().mouseMoveEvent(event)
@@ -625,9 +860,15 @@ class SubtitleCompareView(QWidget):
         if event.button() != Qt.MouseButton.LeftButton or self._press_kind is None:
             super().mouseReleaseEvent(event)
             return
+        self._free_move = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
         self._follow_gesture(event.position())
         kind, dragged = self._press_kind, self._dragging
         self._press_kind, self._dragging = None, False
+        if kind in ("zone", "cue", "create") and dragged:
+            self._finish_edit(kind)
+            event.accept()
+            return
+        self._clear_preview()
         if kind == "edge" or (kind == "pan" and self.axis.is_panning):
             self.axis.release(event.button())
         if kind == "target" and dragged:
@@ -635,7 +876,12 @@ class SubtitleCompareView(QWidget):
             self.update()
             if abs(shift) > 1e-9:
                 self.shift_dragged.emit(round(shift, 3), self._drag_segment)
-        elif kind not in ("edge", "stale") and not dragged:
+        elif kind == "create":
+            self.set_create_kind("")
+        elif kind not in ("edge", "stale", "zone") and not dragged:
+            if self.zones.selected is not None:
+                self.zones.selected = None
+                self.update()
             pair = self.hit(self._press_pos).pair
             if pair is not None or self._selected is not None:
                 self._selected = pair
@@ -648,6 +894,9 @@ class SubtitleCompareView(QWidget):
             super().mouseDoubleClickEvent(event)
             return
         self._press_kind = None
+        if self._zone_at(event.position()) is not None:
+            event.accept()
+            return
         pair = self.hit(event.position()).pair
         if pair is not None and self._geometry.get(pair) is not None:
             self._selected = pair
@@ -656,6 +905,7 @@ class SubtitleCompareView(QWidget):
         event.accept()
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        self.context_zone = self._zone_at(QPointF(event.pos()))
         self.context_requested.emit(self.time_at(event.pos()), event.globalPos(), self.hit(event.pos()).pair)
         event.accept()
 
@@ -693,13 +943,46 @@ class SubtitleCompareView(QWidget):
         self._paint_cues(painter, rects["target"], "target")
         if "links" in rects:
             self._paint_links(painter, rects["links"])
+        self.zones.paint(painter, rects, self._removed_cues())
         self.axis.paint_section(painter, width, frise)
         self.axis.paint_junctions(painter, frise)
         self._paint_lane_labels(painter, rects)
         self.axis.paint_playhead(painter, width, frise)
         self._paint_density(painter, rects["density"])
+        self._paint_gesture(painter, rects["target"])
         if self._message:
             self._paint_message(painter, frise - _scale(TICKS_BAND_PX))
+
+    def _removed_cues(self) -> list[tuple[float, float, str]]:
+        """Répliques (cible) qui touchent la partie retirée par la coupe choisie."""
+        zone = self.zones.selected
+        if zone is None or zone.kind != CUT:
+            return []
+        first, last = zone.junction.donor_ms, zone.junction.donor_ms + zone.junction.removed_ms
+        return [(cue.start_ms, cue.end_ms, _cue_label(cue)) for cue in self._target
+                if cue.end_ms > first and cue.start_ms < last]
+
+    def _paint_gesture(self, painter: QPainter, lane: QRect) -> None:
+        """Geste en cours : déplacement près du pointeur ; butée : trait."""
+        if not self._gesture_text:
+            return
+        if self._limit_ms is not None:
+            x = int(self.axis.x_at_time(self._limit_ms))
+            painter.setPen(QPen(QColor(_C.WARN), _scale(2.5)))
+            painter.drawLine(x, 0, x, lane.bottom())
+        font = QFont()
+        font.setPixelSize(_font_px(10))
+        font.setBold(True)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        width = min(self.width(), metrics.horizontalAdvance(self._gesture_text) + _scale(12))
+        left = max(0, min(self.width() - width, int(self._gesture_pos.x()) + _scale(10)))
+        box = QRect(left, lane.top() - metrics.height() - _scale(4), width, metrics.height() + _scale(4))
+        box.moveTop(max(0, box.top()))
+        painter.fillRect(box, QColor(_C.BG_PANEL))
+        painter.setPen(QColor(_C.WARN if self._limit_ms is not None else _C.TEXT_PRI))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter,
+                         metrics.elidedText(self._gesture_text, Qt.TextElideMode.ElideRight, width - _scale(8)))
 
     def _paint_message(self, painter: QPainter, height: int) -> None:
         font = QFont()

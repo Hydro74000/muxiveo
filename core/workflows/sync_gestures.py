@@ -122,3 +122,28 @@ def slide_cue(calibration: SyncCalibration, cues: Sequence[tuple[float, float]],
             result = result.with_junction(current, silence_ms=max(0.0, current.silence_ms - taken))
             left -= taken
     return GestureResult(result, -(cut + min(wanted, blanks)))
+
+
+def add_zone(calibration: SyncCalibration, start_ms: float, end_ms: float, *, blank: bool) -> SyncCalibration:
+    """Blanc inséré à ``start_ms`` (dans un blanc : il s'allonge) ou coupe de la sortie entre les deux instants, blancs
+    traversés compris ; bornes en sortie."""
+    if not end_ms > start_ms >= 0:
+        raise ValueError("La fin de la section doit suivre son début.")
+    if blank:
+        inside = [junction for junction in calibration.junctions() if junction.silence_ms > 0
+                  and junction.output_ms <= start_ms <= junction.output_ms + junction.silence_ms]
+        junction = inside[0] if inside else calibration.junction_at(start_ms)
+        return calibration.with_junction(junction, silence_ms=junction.silence_ms + end_ms - start_ms)
+    result = calibration
+    ranges = calibration.played_ranges()
+    blanks = [(junction.output_ms, junction.output_ms + junction.silence_ms) for junction in calibration.junctions()]
+    # De la fin vers le début : ce qui reste à retirer n'a pas encore bougé.
+    for played, (blank_start, blank_end) in zip(reversed(ranges), reversed(blanks)):
+        left, right = max(start_ms, played.output_start_ms), min(end_ms, played.output_stop_ms)
+        if right > left:
+            result = result.with_junction(result.junction_at(left), removed_ms=(right - left) / result.stretch_ratio)
+        taken = min(end_ms, blank_end) - max(start_ms, blank_start)
+        if taken > 0:
+            junction = min(result.junctions(), key=lambda item: abs(item.output_ms - blank_start))
+            result = result.with_junction(junction, silence_ms=max(0.0, junction.silence_ms - taken))
+    return result

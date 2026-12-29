@@ -74,7 +74,7 @@ from core.workflows.sync_links import (
     same_applied_sync,
 )
 from core.workflows.common.sync_rewrite import converted
-from core.workflows.sync_ownership import StudioResult
+from core.workflows.sync_ownership import StudioResult, shifted
 from core.workflows.sync_panel_state import (
     CURRENT as _SYNC_CURRENT,
     ORIGIN_MANUAL,
@@ -2726,11 +2726,29 @@ class RemuxPanel(QWidget):
         dans son état courant, pour les positions de sortie et l'écoute)."""
         from ui.panels.remux_panel.functions.listen import listen_plan
         from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
-        from ui.panels.remux_panel.widgets.sync_studio_subtitles import frame_duration_ms
+        from ui.panels.remux_panel.widgets.sync_studio_subtitles import (
+            SCOPE_AUDIO, SCOPE_SOURCE, SCOPE_TRACK, frame_duration_ms,
+        )
 
         def output_positions(dialog: Any):
             positions = self.preview_sync_positions(action(dialog)) if action is not None else None
             return (positions.target, positions.reference) if positions is not None and positions.target is not None else None
+
+        def edit_scope(dialog: Any) -> str | None:
+            """Pistes de la même source que déplacerait une édition : deux décalages d'essai décidés, comparés."""
+            if action is None:
+                return None
+            current = action(dialog)
+            trials = [self.preview_sync_positions(replace(current, measured=shifted(current.measured, delta)))
+                      for delta in (60_000, 120_000)]
+            if trials[0] is None or trials[1] is None:
+                return None
+            first, second = trials[0].tracks, trials[1].tracks
+            moved = [track for track in self._track_table.current_tracks()
+                     if track.file_id == entry.file_id and track.entry_id != entry.entry_id and track.enabled
+                     and first.get(track.entry_id) != second.get(track.entry_id)]
+            return (SCOPE_AUDIO if any(track.track_type == "audio" for track in moved)
+                    else SCOPE_SOURCE if moved else SCOPE_TRACK)
 
         # Piste recalée seule (référence du même fichier, synchro propre) : l'analyse porte sur elle.
         analysed = (
@@ -2774,6 +2792,7 @@ class RemuxPanel(QWidget):
             frame_duration_ms=frame_duration_ms(self._output_frame_rate()),
             ignored_pairs=self._ignored_cue_pairs,
             output_positions=output_positions if action is not None else None,
+            edit_scope=edit_scope,
             # Piste convertie par OCR : toujours réécrite (coupes et cadence comprises), même réécriture désactivée.
             rewrite_disabled=(str(self._workflow_options.get("sync_mode", "") or "") != "physical"
                               and not self._config.sync_rewrite_enabled and not converted(entry)),

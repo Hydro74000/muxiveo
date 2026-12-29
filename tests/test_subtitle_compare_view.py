@@ -183,9 +183,9 @@ def test_dragging_the_target_lane_emits_the_wanted_shift_and_elsewhere_pans(view
     shifts: list[float] = []
     view.shift_dragged.connect(lambda shift, _segment: shifts.append(shift))
     lane = view.lane_rects()["target"].center().y()
-    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(500, lane))
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, QPoint(500, lane))
     QTest.mouseMove(view, QPoint(600, lane))
-    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(600, lane))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, QPoint(600, lane))
     assert shifts == [pytest.approx(100 * view.axis.visible_duration_ms / 1000, abs=0.01)]
     pan = view.axis.pan_offset_ms
     lane = view.lane_rects()["reference"].center().y()
@@ -598,7 +598,8 @@ def test_a_gesture_ends_where_the_button_is_released(view, lane):
     def gesture(moves: list[int], release: int) -> float:
         """Décalage émis (cible) ou défilement obtenu (référence) par le geste."""
         pan, emitted = view.axis.pan_offset_ms, len(shifts)
-        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(500, y))
+        keys = Qt.KeyboardModifier.ControlModifier if lane == "target" else Qt.KeyboardModifier.NoModifier  # tout le segment
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, keys, QPoint(500, y))
         for x in moves:
             QTest.mouseMove(view, QPoint(x, y))
         QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(release, y))
@@ -671,14 +672,14 @@ def test_dragging_a_segment_moves_it_and_what_follows_only(view):
     view.shift_dragged.connect(lambda shift, segment: grabbed.append((shift, segment)))
     lane = view.lane_rects()["target"].center().y()
     x = int(view.axis.x_at_time(45_000))
-    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(x, lane))
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, QPoint(x, lane))
     QTest.mouseMove(view, QPoint(x + 100, lane))
     links = {pair.reference_ids[0][1]: line.dx() for pair, _style, line in view._link_lines(view.lane_rects()["links"])}
     assert links[3] == pytest.approx(0.0) and links[15] > 95
     QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(x + 100, lane))
     assert grabbed == [(pytest.approx(100 * view.axis.visible_duration_ms / 1000, abs=0.01), 1)]
     x = int(view.axis.x_at_time(5_000))
-    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(x, lane))
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, QPoint(x, lane))
     QTest.mouseMove(view, QPoint(x + 50, lane))
     QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(x + 50, lane))
     assert grabbed[1][1] == 0
@@ -734,14 +735,14 @@ def test_drag_started_before_a_replaced_sync_is_dropped(view):
     start = _at(view, "target", 12_000)
     for moved_first in (True, False):
         view.set_calibration(cuts)
-        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, start)
         if moved_first:
             QTest.mouseMove(view, start + QPoint(80, 0))
         view.set_calibration(SyncCalibration.linear(40))
         QTest.mouseMove(view, start + QPoint(120, 0))
         QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=start + QPoint(120, 0))
         assert shifts == [] and pairs == []
-    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)  # geste suivant : normal
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, start)  # geste suivant : normal
     view.set_calibration(SyncCalibration.linear(40))  # même synchro : le geste reste valable
     QTest.mouseMove(view, start + QPoint(120, 0))
     QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=start + QPoint(120, 0))
