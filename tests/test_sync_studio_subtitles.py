@@ -497,6 +497,25 @@ def test_reset_of_a_proposal_to_review_can_be_undone(studio):
     assert dialog.current_calibration == proposal and not dialog.btn_undo.isEnabled()
 
 
+def test_reset_after_a_declined_conversion_can_be_undone(studio):
+    """Même calibration avant et après Réinitialiser, mais conversion refusée entre-temps : un pas quand même."""
+    from core.workflows.cadence import detect_cadence_from_metadata
+
+    film = _film()
+    dialog = studio(film, film, SyncCalibration((SyncSegment(0, 40),), cadence_audio_method="atempo"),
+                    review_ranges_ms=((98_000.0, 102_000.0),), cadence_audio_method="atempo",
+                    cadence_hint=detect_cadence_from_metadata("24000/1001", "25/1"), apply_cadence_hint=False)
+    dialog.cadence_check.setChecked(True)
+    dialog.cadence_check.setChecked(False)
+    assert dialog.cadence_declined
+    dialog._reset_shifts()
+    assert not dialog.cadence_declined
+    dialog._undo_edit()
+    assert dialog.cadence_declined and not dialog.cadence_check.isChecked()
+    dialog._undo_edit()
+    assert dialog.cadence_check.isChecked()
+
+
 def test_editing_is_disabled_when_the_sync_is_set_elsewhere(studio):
     film = _film()
     dialog = studio(film, film)

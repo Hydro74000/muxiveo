@@ -1456,8 +1456,7 @@ class SyncStudioDialog(QDialog):
 
     def _record_edit(self, before: _Draft | None, merge_key: object) -> None:
         """Pas d'annulation : état d'avant gardé ; réglages rapprochés du même champ réunis en un pas."""
-        if (self.cues is None or before is None or self._draft is None
-                or (before.calibration, before.host) == (self._draft.calibration, self._draft.host)):
+        if self.cues is None or before is None or before == self._draft:
             return
         now = time.monotonic()
         merged = merge_key is not None and merge_key == self._last_edit[0] and now - self._last_edit[1] < _MERGE_EDITS_S
