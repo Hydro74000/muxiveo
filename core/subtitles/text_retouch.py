@@ -29,6 +29,8 @@ _VTT_LINE = re.compile(r"(?:^|\s+)line:\S+")
 #: Balises saisies qui gardent leur effet, format par format ; tout le reste du texte est écrit pour être affiché.
 _TYPED_SRT = r"/?(?:[bius]|font\b[^>]*)>"
 _TYPED_VTT = re.compile(r"(</?[biu]>)")
+#: Barre oblique inverse qui commencerait un échappement ASS (ou protégerait la suite).
+_ESCAPING = re.compile(r"\\(?=[Nnh{}\n]|$)")
 _TYPED_ASS = re.compile(r"(\{\\[^{}]*\})")
 
 
@@ -39,14 +41,16 @@ def typed_text(text: str, suffix: str) -> str:
     if suffix in _ASS_SUFFIXES:
         # « <mot> » s'y affiche, mais nos lecteurs, comme la sortie SRT de FFmpeg, le prendraient pour une balise.
         parts = _TYPED_ASS.split(re.sub(r"<(?=[^>]*>)", "<" + WORD_JOINER, "\n".join(lines)))
-        parts[::2] = [re.sub(r"\\(?=[Nnh{}\n]|$)", lambda _match: "\\" + WORD_JOINER, part)
+        parts[::2] = [_ESCAPING.sub(lambda _match: "\\" + WORD_JOINER, part)
                       .replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N") for part in parts[::2]]
         return "".join(parts)
     if suffix == ".vtt":
         parts = _TYPED_VTT.split("\n".join(lines))
         parts[::2] = [part.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") for part in parts[::2]]
         return "".join(parts)
-    return re.sub(rf"<(?!{_TYPED_SRT})(?=[^>]*>)", "<" + WORD_JOINER, "\n".join(lines), flags=re.IGNORECASE)
+    # Un SRT lu par FFmpeg devient de l'ASS : « \n » y couperait la ligne.
+    text = _ESCAPING.sub(lambda _match: "\\" + WORD_JOINER, "\n".join(lines))
+    return re.sub(rf"<(?!{_TYPED_SRT})(?=[^>]*>)", "<" + WORD_JOINER, text, flags=re.IGNORECASE)
 
 
 def retouched_events(items: Sequence[str | FileEvent], edits: CueEdits, *, suffix: str, newline: str = "\n",

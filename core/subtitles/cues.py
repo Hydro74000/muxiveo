@@ -203,9 +203,10 @@ def _styled(raw: str, *, style: _Style = _Style(), styles: dict[str, _Style] | N
         count = sum(1 for char in text if not char.isspace())
         visible_chars += count
         italic_chars += count if italic else 0
-    shown = "".join(out).replace("<" + WORD_JOINER, "<")
+    shown = "".join(out)
     if ass:
-        shown = shown.replace("\\{", "{").replace("\\}", "}").replace("\\" + WORD_JOINER, "\\")
+        shown = shown.replace("\\{", "{").replace("\\}", "}")
+    shown = shown.replace("<" + WORD_JOINER, "<").replace("\\" + WORD_JOINER, "\\")
     lines = tuple(line.strip() for line in shown.splitlines() if line.strip())
     return lines, bool(visible_chars) and italic_chars == visible_chars, placed or anchored or style.position
 

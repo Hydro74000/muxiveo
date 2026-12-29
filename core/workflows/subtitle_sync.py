@@ -267,12 +267,14 @@ def _block_pieces(event: FileEvent, calibration: SyncCalibration, *, vtt: bool) 
         if begin == stop:
             continue
 
-        def stamp(match: re.Match[str]) -> str:
-            """Instant intérieur d'un WebVTT (texte révélé peu à peu), hors du morceau : retiré."""
-            at = format_time(start + (parse_time(match[1]) - source_start) * calibration.stretch_ratio, vtt=True)
-            return f"<{at}>" if begin < at < stop else ""
-
-        text = _VTT_STAMP.sub(stamp, event.text) if vtt else event.text
+        text = event.text
+        if vtt:  # texte révélé peu à peu : instants strictement croissants, ceux hors du morceau retirés
+            parts, previous = _VTT_STAMP.split(text), begin
+            for rank in range(1, len(parts), 2):
+                at = format_time(start + (parse_time(parts[rank]) - source_start) * calibration.stretch_ratio, vtt=True)
+                kept = previous < at < stop
+                parts[rank], previous = (f"<{at}>", at) if kept else ("", previous)
+            text = "".join(parts)
         # Identifiant WebVTT unique : au premier morceau.
         pieces.append((start, event.head if vtt and not pieces else "", f"{begin} --> {stop}{event.settings}{text}"))
     return pieces

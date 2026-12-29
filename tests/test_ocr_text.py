@@ -272,6 +272,25 @@ def test_split_and_merged_images_are_written(tmp_path: Path) -> None:
     assert "00:00:03,700 --> 00:00:04,500\n{\\an8}étiez-vous ?" in out.read_text(encoding="utf-8")
 
 
+def test_a_merged_cue_keeps_the_warnings_of_the_images_it_covers(tmp_path: Path) -> None:
+    from core.subtitles.cue_edits import EditedTrack
+
+    bitmap = load_bitmap_track(_sup(tmp_path))
+    track = EditedTrack(tuple(bitmap.cues()))  # Bonjour., Où étiez-vous ?, illisible, Pardon ? (douteuse)
+    unreadable = ocr_track_text(bitmap, _session(), "fre", edits=track.merged(track.rows[1:3]))
+    assert unreadable.cues[1].lines == ("Où étiez-vous ?",) and unreadable.empty_ms == (6000.0,)
+    # Une partie saisie, l'autre reconnue et douteuse : la réunion reste à relire.
+    track = EditedTrack(track.source, track.with_text(track.rows[2], "OK"))
+    track = EditedTrack(track.source, track.with_text(track.rows[2], "OK\nPardon ?"))
+    merged = EditedTrack(track.source, track.without_rows([track.rows[3]]))
+    assert not ocr_track_text(bitmap, _session(), "fre", edits=merged.edits).doubtful
+    states = [cue.image for cue in track.source]
+    fixes = {states[2]: "OK"}
+    plain = EditedTrack(track.source)
+    both = ocr_track_text(bitmap, _session(), "fre", edits=plain.merged(plain.rows[2:4]), corrections=fixes)
+    assert both.cues[-1].lines == ("OK", "Pardon ?") and both.cues[-1].doubtful
+
+
 def test_the_last_open_image_can_be_split_once_converted(tmp_path: Path) -> None:
     from core.subtitles.cue_edits import EditedTrack
 

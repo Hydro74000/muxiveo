@@ -170,6 +170,7 @@ def test_typed_text_is_shown_as_typed_and_known_tags_keep_their_effect():
         "A <\u2060Paul> <i>b</i> <\u20603 <font color=red>c</font>")
     assert typed_text("a <i>b</i> <v>\n\nc & d", ".vtt") == "a <i>b</i> &lt;v&gt;\nc &amp; d"
     assert typed_text("a {\\i1}b{\\i0} {c} \\", ".ass") == "a {\\i1}b{\\i0} \\{c\\} \\\u2060"
+    assert typed_text(r"C:\nina\Users", ".srt") == "C:\\\u2060nina\\Users"
     source = "1\n00:00:01,000 --> 00:00:02,000\nUn\n"
     track = _track(source, ".srt")
     written = shift_text(source, _NONE, edits=track.with_text(track.rows[0], "<Paul>"))
@@ -192,6 +193,15 @@ def test_webvtt_written_in_order_with_inner_times_and_one_identifier():
     assert shift_text(source, blank, suffix=".vtt").startswith(
         "WEBVTT\n\nid1\n00:00:01.000 --> 00:00:02.500\nBon<00:00:02.000>jour à\n\n"
         "00:00:03.500 --> 00:00:05.000\nBonjour <00:00:04.000>à\n\nNOTE x")
+
+
+def test_inner_times_of_a_webvtt_stay_strictly_increasing():
+    cadence = SyncCalibration((SyncSegment(0, 0),), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
+    source = "WEBVTT\n\n00:01.000 --> 00:02.000\nUn<00:01.110>deux<00:01.111>trois\n"
+    ratio = cadence.stretch_ratio
+    at = {round(value * ratio) for value in (1_110, 1_111)}
+    text = shift_text(source, cadence, suffix=".vtt")
+    assert text.count("<00:00:01.") == len(at) and text.endswith("trois\n")
 
 
 def test_a_twin_shorter_than_the_precision_is_not_written():
