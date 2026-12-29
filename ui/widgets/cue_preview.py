@@ -26,8 +26,6 @@ from ui.widgets.cue_screen import CueScreen
 
 #: Réplique choisie ou modifiée : image demandée une fois le choix posé (ms).
 _DELAY_MS = 250
-#: Répliques cherchées à l'écran : au plus à cette distance de celle choisie (ms), coupes de la synchro comprises.
-_NEAR_MS = 120_000.0
 _HEIGHT_PX = 220
 
 #: Sortie prévue si ces répliques étaient validées ; ``None`` : piste absente de la sortie.
@@ -56,7 +54,7 @@ class CuePreview(QWidget):
         self._renderer: CuePreviewRenderer | None = None
         self._read_plan: PlanReader | None = None
         self._cue_plan = CuePlan()
-        self._cues: list[SubtitleCue] = []
+        self._cues: tuple[SubtitleCue, ...] = ()
         self._shown: list[tuple[float, float, SubtitleCue]] = []  # pendant l'extrait
         self._moment: Moment | None = None
         self._chosen: object = None
@@ -126,7 +124,7 @@ class CuePreview(QWidget):
         self.player.release()
         renderer, self._renderer = self._renderer, None
         self._read_plan = self._moment = self._still = self._chosen = None
-        self._cues = []
+        self._cues = ()
         self.picture.images = None
         self._draw_still()
         self._say("")
@@ -146,16 +144,21 @@ class CuePreview(QWidget):
             self._still = None
             self._say("")
         self._chosen, self._moment, self._cue_plan = chosen, moment, plan
-        self._cues = [cue for cue in cues if moment is not None and cue.end_ms > moment.start_ms - _NEAR_MS
-                      and cue.start_ms < moment.end_ms + _NEAR_MS]
+        self._cues = tuple(cues)
         self.button.setEnabled(moment is not None)
         run = self._run
+        if run is not None and not run.play and run.wanted != self._wanted():
+            self._drop_run()  # image d'un réglage abandonné
         if run is not None and run.play:
             if run.excerpt is not None:
                 self._place_cues(run.excerpt)
             return
         self._draw_still()
         self._schedule()
+
+    @property
+    def _tick_ms(self) -> int:
+        return self._moment.tick_ms if self._moment is not None else 1
 
     def _wanted(self) -> object:
         """Ce dont l'image dépend : bornes de la réplique et façon d'écrire la piste, jamais le texte."""
@@ -287,7 +290,8 @@ class CuePreview(QWidget):
 
     # ── Affichage ───────────────────────────────────────────────────────────────────────────────────────────────
     def _place_cues(self, excerpt: CuePicture) -> None:
-        self._shown = shown_cues(excerpt.placement, self._cues, excerpt.start_ms, excerpt.start_ms + excerpt.duration_ms)
+        self._shown = shown_cues(excerpt.placement, self._cues, excerpt.start_ms, excerpt.start_ms + excerpt.duration_ms,
+                                 self._tick_ms)
 
     def _draw_still(self) -> None:
         """Image de la réplique (noire en attendant) et répliques affichées à son début."""
@@ -300,7 +304,8 @@ class CuePreview(QWidget):
             return
         placement = still.placement if still is not None else UNPLACED
         at_ms = moment.output(placement)[0]
-        self.picture.show_cues((), [cue for low, high, cue in shown_cues(placement, self._cues, at_ms, at_ms + 1.0)
+        self.picture.show_cues((), [cue for low, high, cue in shown_cues(placement, self._cues, at_ms, at_ms + 1.0,
+                                                                                self._tick_ms)
                                     if low <= 0 < high])
 
     def _say(self, message: str) -> None:

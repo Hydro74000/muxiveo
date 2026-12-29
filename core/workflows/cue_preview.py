@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from core.bluray import require_bluray_opens
 from core.i18n import translate_text
 from core.subtitles.cues import SubtitleCue
+from core.subtitles.editor import written_pieces
 from core.workflows.hdr_preview import tonemap_filter
 from core.workflows.listen_placement import ListenPlacement, ListenPlan, ListenResolver, TrackKey
 from core.workflows.listen_session import Listening, excerpt_command, render_excerpt
@@ -60,15 +61,16 @@ def planned_sound(plan: ListenPlan) -> TrackKey | None:
 
 @dataclass(frozen=True)
 class Moment:
-    """Réplique montrée : bornes sur son axe de lecture."""
+    """Réplique montrée : bornes sur son axe de lecture ; ``tick_ms`` : précision des horaires écrits."""
 
     start_ms: float
     end_ms: float
+    tick_ms: int = 1
 
     def output(self, placement: ListenPlacement) -> tuple[float, float]:
         """Plage de la sortie : première à dernière image où elle est affichée ; non jouée : instant où elle aurait
         commencé."""
-        shown = placement.shown(self.start_ms, self.end_ms)
+        shown = written_pieces(placement.shown(self.start_ms, self.end_ms), self.tick_ms)
         if shown:
             return shown[0][0], shown[-1][1]
         at_ms = max(0.0, placement.output_ms(self.start_ms)[0])
@@ -102,11 +104,11 @@ class CuePicture:
         return text[:1].upper() + text[1:]
 
 
-def shown_cues(placement: ListenPlacement, cues: Sequence[SubtitleCue], start_ms: float,
-               end_ms: float) -> list[tuple[float, float, SubtitleCue]]:
-    """Répliques affichées entre deux instants de la sortie : (début, fin) depuis le premier."""
+def shown_cues(placement: ListenPlacement, cues: Sequence[SubtitleCue], start_ms: float, end_ms: float,
+               tick_ms: int = 1) -> list[tuple[float, float, SubtitleCue]]:
+    """Répliques affichées entre deux instants de la sortie : (début, fin) depuis le premier, aux horaires écrits."""
     return [(low - start_ms, high - start_ms, cue) for cue in cues
-            for low, high in placement.shown(cue.start_ms, cue.end_ms) if high > start_ms and low < end_ms]
+            for low, high in written_pieces(placement.shown(cue.start_ms, cue.end_ms), tick_ms) if high > start_ms and low < end_ms]
 
 
 class CuePreviewRenderer:
@@ -184,14 +186,11 @@ class CuePreviewRenderer:
         return tonemap_filter(self._ffmpeg, video.hdr, cancel_cb=cancel.is_set)
 
     def _still(self, video: ListenVideo, raw_s: float, cancel: threading.Event) -> Path | None:
-        tonemap = self._tonemap(video, cancel)
-        path = self._file(video_still_command(self._ffmpeg, video, raw_s, "", tonemap=tonemap), ".png", cancel)
-        if path is not None:
-            return path
-        # Aucune image aussitôt après cet instant : celle encore affichée, s'il y en a une.
         frame_s = self._resolver.video_frame_s(video, raw_s, cancel_cb=cancel.is_set)
-        return None if frame_s is None else self._file(
-            video_still_command(self._ffmpeg, video, frame_s, "", tonemap=tonemap, exact=True), ".png", cancel)
+        if frame_s is None:  # vidéo pas encore commencée
+            return None
+        return self._file(video_still_command(self._ffmpeg, video, frame_s, "", tonemap=self._tonemap(video, cancel)),
+                          ".png", cancel)
 
     def _sound(self, plan: ListenPlan, start_ms: float, duration_ms: float, cancel: threading.Event) -> tuple[Path, str]:
         """Son de la sortie pendant l'extrait, et motif de son absence (silence de même durée)."""

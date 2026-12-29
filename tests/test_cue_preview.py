@@ -13,10 +13,10 @@ from PySide6.QtGui import QImage
 
 from core.subtitles.cue_edits import CueEdits, CueGroup, CueKey, CueOrigin, CuePlan
 from core.subtitles.cues import SubtitleCue
-from core.workflows.cue_preview import CuePicture, Moment
+from core.workflows.cue_preview import CuePicture, Moment, shown_cues
 from core.workflows.listen_placement import ListenPlacement, ListenPlan
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
-from core.workflows.sync_calibration import SyncCalibration
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from tests.test_sync_panel_state import panel_env  # noqa: F401
 from ui.widgets import cue_preview as module
 from ui.widgets.cue_preview import CuePreview
@@ -157,6 +157,34 @@ def test_late_picture_of_another_cue_is_dropped(qt_app, preview) -> None:
     renderer.gate.set()
     _wait(qt_app, lambda: preview._still is not None)
     assert preview._still.start_ms == 21_000 and _displayed(preview) == ["Plus tard."]
+
+
+def test_undone_times_never_leave_the_picture_of_the_abandoned_ones(qt_app, preview) -> None:
+    renderer = preview.renderer
+    _show(preview)
+    _wait(qt_app, lambda: preview._still is not None)
+    renderer.gate.clear()
+    preview.show_cue(0, Moment(6_000, 7_000), CuePlan(), _CUES)
+    _wait(qt_app, lambda: len(renderer.asked) == 2)
+    _show(preview)  # annulation pendant le rendu
+    assert renderer.asked[1][2].is_set()
+    renderer.gate.set()
+    _pause(qt_app)
+    assert preview._still.start_ms == 6_000 and preview.picture._frame is not None and len(renderer.asked) == 2
+
+
+def test_cues_are_taken_on_the_output_and_at_its_written_times() -> None:
+    cut = ListenPlacement(SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, -180_000))))
+    cues = [SubtitleCue(9_000, 10_000, "A."), SubtitleCue(190_000, 191_000, "B.")]
+    assert [(low, high, cue.text) for low, high, cue in shown_cues(cut, cues, 7_000, 12_000)] == [
+        (2_000, 3_000, "A."), (3_000, 4_000, "B.")]
+    # ASS écrit à 10 ms près : réplique réduite à 4 ms jamais écrite, départ arrondi comme à l'écriture.
+    early = ListenPlacement(SyncCalibration.linear(-2_996))
+    assert shown_cues(early, [SubtitleCue(1_000, 3_000, "x")], 0, 1_000, 10) == []
+    assert len(shown_cues(early, [SubtitleCue(1_000, 3_000, "x")], 0, 1_000)) == 1
+    moment, late = Moment(5_004, 6_000, 10), ListenPlacement(SyncCalibration.linear(2))
+    at_ms = moment.output(late)[0]
+    assert at_ms == 5_010 and shown_cues(late, [SubtitleCue(5_004, 6_000, "x")], at_ms, at_ms + 1, 10)[0][0] == 0
 
 
 def test_excerpt_plays_then_gives_the_picture_back(qt_app, preview) -> None:

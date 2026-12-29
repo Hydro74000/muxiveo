@@ -699,7 +699,8 @@ class SubtitleEditor(QWidget):
         cues = [row.cue for row in editor.view.rows if row.cue.lines or not editor.composed]
         if self.plan.converted:
             cues = [replace(cue, image=None) for cue in cues]
-        self.preview.show_cue(line.key, Moment(line.row.cue.start_ms, line.row.cue.end_ms), self.plan, cues)
+        self.preview.show_cue(line.key, Moment(line.row.cue.start_ms, line.row.cue.end_ms, editor.tick_ms), self.plan,
+                              cues)
 
     def _show_images(self, keys: Sequence[str]) -> None:
         height = min(_scale(_IMAGE_PX), _scale(_IMAGES_PX) // max(1, len(keys)))

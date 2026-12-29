@@ -51,6 +51,13 @@ class _State:
     corrections: tuple[tuple[str, str], ...]
 
 
+def written_pieces(pieces: Iterable[tuple[float, float]], tick_ms: int) -> tuple[tuple[float, float], ...]:
+    """Morceaux affichés d'une réplique, à la précision des horaires écrits ; plus court qu'elle : jamais écrit."""
+    rounded = ((float(round(start / tick_ms) * tick_ms), float(round(end / tick_ms) * tick_ms))
+               for start, end in pieces)
+    return tuple(piece for piece in rounded if piece[1] > piece[0])
+
+
 class CueEditor:
     """Édition d'une piste lue. ``confidences`` : image → confiance du caractère le plus faible (conversion en texte ;
     ``track`` porte alors le texte reconnu, avant corrections). Horaires montrés et saisis sur l'axe de la sortie :
@@ -64,7 +71,8 @@ class CueEditor:
         self._images = Counter(cue.image for cue in track.cues if cue.image)
         self._calibration = calibration or SyncCalibration.linear(0.0)
         self._minimum_ms = minimum_ms
-        self._tick_ms = 10 if track.codec in ("ass", "ssa") else 1  # précision des horaires écrits
+        #: Précision des horaires écrits (ms).
+        self.tick_ms = 10 if track.codec in ("ass", "ssa") else 1
         self._undo: list[_State] = []
         self._redo: list[_State] = []
         #: Saisie en cours : réplique ; son état, sa ligne et les pas à rétablir avant le premier caractère.
@@ -315,10 +323,8 @@ class CueEditor:
 
     def _placed(self, row: EditedRow) -> tuple[tuple[float, float], ...]:
         """Morceaux joués, aux horaires écrits ; plus court que leur précision : jamais affiché, comme à l'écriture."""
-        tick = self._tick_ms
-        pieces = ((float(round(start / tick) * tick), float(round(end / tick) * tick)) for start, end, _source in
-                  self._calibration.source_intervals(row.cue.start_ms, row.cue.end_ms))
-        return tuple(piece for piece in pieces if piece[1] > piece[0])
+        return written_pieces(((start, end) for start, end, _source in self._calibration.source_intervals(
+            row.cue.start_ms, row.cue.end_ms)), self.tick_ms)
 
     def _suspect(self, image: str) -> bool:
         return not self._recognized[image] or self._confidences.get(image, 1.0) < DOUBT_CHAR_CONFIDENCE

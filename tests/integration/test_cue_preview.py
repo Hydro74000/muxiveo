@@ -114,6 +114,13 @@ def test_still_and_excerpt_follow_the_output(tmp_path, renderer, shift_ms) -> No
         (2_000, 3_000, "Bonjour."), (2_500, 6_000, "En même temps.")]
 
 
+def test_still_is_the_displayed_picture_not_the_next_one(tmp_path, renderer) -> None:
+    """Départ entre deux images : celle déjà à l'écran, première de l'extrait comprise."""
+    source = _film(tmp_path)
+    still = renderer.still(_plan(source), Moment(5_150, 6_000), _NONE)  # image 25, affichée de 5,0 à 5,2 s
+    assert abs(_rgb(still.path) - _rgb(source, 4.95)).max() <= 1
+
+
 def test_excerpt_near_the_start_begins_with_the_output(tmp_path, renderer) -> None:
     excerpt = renderer.excerpt(_plan(_film(tmp_path)), Moment(500, 1_500), _NONE)
     assert (excerpt.start_ms, excerpt.duration_ms) == (0, 3_500) and abs(_luma(excerpt.path) - 60 * 1.0) < 12

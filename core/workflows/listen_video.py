@@ -82,8 +82,6 @@ def probe_video_geometry(path: Path, stream: int, ffprobe: str, *,
 _HOLD_SEARCH_S = 10.0
 _REORDER_S = 2.0
 _ENTRY_SLACK_S = 0.001
-#: Image fixe : première image acceptée au plus tant après l'instant demandé (s) ; au-delà, l'image affichée est cherchée.
-_STILL_NEXT_S = 0.1
 
 
 def excerpt_start(video: ListenVideo, start_ms: float, duration_ms: float) -> tuple[float, float] | None:
@@ -167,15 +165,12 @@ def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, dura
     return command
 
 
-def video_still_command(ffmpeg: str, video: ListenVideo, raw_s: float, output: Path | str, *, tonemap: str = "",
-                        exact: bool = False) -> list[str]:
-    """Première image de la vidéo présentée à partir de l'horodatage brut ``raw_s`` (``exact`` : celle qui le porte),
-    en PNG à la taille de l'extrait. Aucun fichier écrit si elle n'en présente pas aussitôt (vidéo finie ou pas encore
-    commencée, image longue)."""
-    seek_s = max(0.0, raw_s - (_ENTRY_SLACK_S if exact else 0.0) - video.seek_origin_s)
+def video_still_command(ffmpeg: str, video: ListenVideo, frame_s: float, output: Path | str, *,
+                        tonemap: str = "") -> list[str]:
+    """Image de la vidéo d'horodatage brut ``frame_s`` (:func:`displayed_frame_s`), en PNG à la taille de l'extrait."""
+    seek_s = max(0.0, frame_s - _ENTRY_SLACK_S - video.seek_origin_s)
     width, height = video.excerpt_size()
-    filters = [item for item in (f"trim=end={_STILL_NEXT_S}", tonemap, f"scale={width}:{height}", "setsar=1",
-                                 "format=rgb24") if item]
+    filters = [item for item in (tonemap, f"scale={width}:{height}", "setsar=1", "format=rgb24") if item]
     return [ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{seek_s:.6f}",
             *analysis_input_args(video.path), "-map", f"0:{video.stream}", "-vf", ",".join(filters), "-frames:v", "1",
             "-update", "1", "-f", "image2", str(output)]
