@@ -614,13 +614,28 @@ class EditedTrack:
 
     def with_text(self, row: EditedRow, text: str) -> CueEdits:
         """Texte remplacé ; vide : réplique supprimée."""
-        text = _lines(text)
-        if not text:
-            return self.without_rows([row])
-        draft, index = self._opened(row, text_only=True)
-        piece = draft.pieces[index]
-        own = not any(self._shared(draft, index)) and text == _lines(self._own_text(piece, draft))
-        draft.pieces[index] = replace(piece, text=None if own else text)
+        return self.with_texts([(row, text)])
+
+    def with_texts(self, texts: Sequence[tuple[EditedRow, str]]) -> CueEdits:
+        """Textes remplacés d'un coup (une réplique au plus une fois) ; vide : réplique supprimée."""
+        if any(_lines(text) for _row, text in texts):
+            self._composable()
+        for row, _text in texts:
+            self._rank(row)
+        if not self.composed:
+            return self.without_rows([row for row, _text in texts])
+        draft = self._open({unit for row, _text in texts for unit in row.units})
+        wanted = {self._piece_index(draft, row): _lines(text) for row, text in texts}
+        pieces: list[_Piece] = []
+        for index, piece in enumerate(draft.pieces):
+            text = wanted.get(index)
+            if text is not None and not text:
+                continue
+            if text is not None:
+                own = not any(self._shared(draft, index)) and text == _lines(self._own_text(piece, draft))
+                piece = replace(piece, text=None if own else text)
+            pieces.append(piece)
+        draft.pieces = pieces
         return self._closed(draft)
 
     def with_top(self, row: EditedRow, top: bool) -> CueEdits:

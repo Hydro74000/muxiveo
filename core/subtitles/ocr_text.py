@@ -122,7 +122,7 @@ def ocr_track_text(bitmap: BitmapTrack, session: OcrSession, language: str, *,
             empty += [origin.start_ms for origin in unread if not origin.lines]
         # Confiance des textes reconnus restés entiers ; un texte saisi n'est jamais douteux.
         weakest = min((texts[origin.image or ""].weakest for origin in unread
-                       if origin.lines and _holds(cue.lines, origin.lines)), default=1.0)
+                       if origin.lines and holds_lines(cue.lines, origin.lines)), default=1.0)
         cues.append(OcrCue(cue.start_ms, cue.end_ms, cue.lines, cue.position == "top", weakest, origins[0].image or ""))
     warnings = [ITALICS_WARNING] if cues else []
     if empty:
@@ -134,7 +134,8 @@ def ocr_track_text(bitmap: BitmapTrack, session: OcrSession, language: str, *,
     return OcrTrackText(tuple(cues), tuple(empty), tuple(warnings))
 
 
-def _holds(lines: tuple[str, ...], part: tuple[str, ...]) -> bool:
+def holds_lines(lines: tuple[str, ...], part: tuple[str, ...]) -> bool:
+    """Vrai si ``part`` se retrouve telle quelle dans ``lines``."""
     return any(lines[rank:rank + len(part)] == part for rank in range(len(lines) - len(part) + 1))
 
 
