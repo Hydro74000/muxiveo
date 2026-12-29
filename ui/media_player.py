@@ -57,7 +57,7 @@ class ExcerptPlayer(QObject):
 
     def __init__(self, parent: QObject, ffmpeg: str) -> None:
         super().__init__(parent)
-        self._ffmpeg = ffmpeg
+        self.ffmpeg = ffmpeg
         self._player: QMediaPlayer | None = None
         self._output: QAudioOutput | None = None
         self._process: subprocess.Popen | None = None
@@ -92,7 +92,7 @@ class ExcerptPlayer(QObject):
         self._timer.start()
 
     def _play_outside(self, path: Path) -> None:
-        ffmpeg = shutil.which(self._ffmpeg)
+        ffmpeg = shutil.which(self.ffmpeg)
         beside = Path(ffmpeg).with_name("ffplay" + Path(ffmpeg).suffix) if ffmpeg else None
         program = str(beside) if beside is not None and beside.is_file() else shutil.which("ffplay")
         if program is None:

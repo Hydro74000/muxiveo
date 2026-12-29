@@ -130,23 +130,34 @@ class CueScreen(QWidget):
                     if cue.text:
                         captions[cue.position != "top"].append(cue)
                 elif cue.image is None:
-                    captions[False].append(cue)
+                    captions[cue.position == "top"].append(cue)
         font = QFont(self.font())
-        font.setPixelSize(_font_px(13))
+        font.setPixelSize(max(_font_px(13), round(picture.height() * 0.06)))
         painter.setFont(font)
-        painter.setPen(QColor(_C.VIDEO_TEXT))
         room = picture.toRect().adjusted(_scale(8), _scale(6), -_scale(8), -_scale(6))
         for top_edge, shown in captions.items():
             if shown:
                 edge = Qt.AlignmentFlag.AlignTop if top_edge else Qt.AlignmentFlag.AlignBottom
-                painter.drawText(room, int(Qt.AlignmentFlag.AlignHCenter | edge | Qt.TextFlag.TextWordWrap),
-                                 "\n".join(cue_text([cue], "\n") for cue in shown))
+                self._paint_caption(painter, room, int(Qt.AlignmentFlag.AlignHCenter | edge | Qt.TextFlag.TextWordWrap),
+                                    "\n".join(cue_text([cue], "\n") for cue in shown))
         if self._message:
             font.setPixelSize(_font_px(10))
             painter.setFont(font)
             painter.setPen(QColor(_C.WARN))
             painter.drawText(self.rect().adjusted(_scale(6), _scale(4), -_scale(6), 0),
                              int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop), self._message)
+
+    @staticmethod
+    def _paint_caption(painter: QPainter, room: QRect, flags: int, text: str) -> None:
+        """Texte cerné de noir : lisible sur une image claire."""
+        edge = max(1, _scale(1))
+        painter.setPen(QColor(_C.VIDEO_BG))
+        for x in (-edge, 0, edge):
+            for y in (-edge, 0, edge):
+                if x or y:
+                    painter.drawText(room.translated(x, y), flags, text)
+        painter.setPen(QColor(_C.VIDEO_TEXT))
+        painter.drawText(room, flags, text)
 
     def _paint_text(self, painter: QPainter) -> None:
         painter.fillRect(self.rect(), QColor(_C.BG_DEEP))

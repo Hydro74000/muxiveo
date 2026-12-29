@@ -22,6 +22,8 @@ from core.runner import TaskSignals
 from core.subtitles.cue_edits import CueEdits, CuePlan
 from core.subtitles.cues import subtitle_element_count
 from core.subtitles.editor_source import EditorSource
+from core.workflows.cue_preview import file_listen_plan
+from core.workflows.listen_placement import ListenPlan
 from core.workflows.sync_calibration import SyncCalibration
 from core.workflows.sync_ownership import subtitle_kind
 from ui.design_system import colors as C, font_px, scale
@@ -60,7 +62,7 @@ def _language_name(language: str) -> str:
 
 class SubtitleStudio(QWidget):
     """``lookup`` / ``apply`` : piste du Conteneur telle qu'elle est maintenant, répliques validées gardées sur elle ;
-    ``export`` : répliques écrites dans un fichier choisi."""
+    ``export`` : répliques écrites dans un fichier choisi ; ``listen`` : sortie prévue de l'aperçu vidéo."""
 
     log_message = Signal(str, str)
     #: Répliques validées : retour au Conteneur.
@@ -68,10 +70,13 @@ class SubtitleStudio(QWidget):
     _inspected = Signal(int, object, str)
 
     def __init__(self, config: Any, *, lookup: Callable[[str], CueEditRequest | None],
-                 apply: Callable[[str, CuePlan], bool], export: Export, parent: QWidget | None = None) -> None:
+                 apply: Callable[[str, CuePlan], bool], export: Export,
+                 listen: Callable[[str, CuePlan], ListenPlan | None] | None = None,
+                 parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._config = config
-        self._lookup, self._apply, self._export = lookup, apply, export
+        self._lookup, self._apply, self._export, self._listen = lookup, apply, export, listen
+        self._file_plan: ListenPlan | None = None  # sortie d'un fichier ouvert directement (aperçu vidéo)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="subtitle-studio")
         self._token = 0
         self._info: FileInfo | None = None
@@ -290,14 +295,23 @@ class SubtitleStudio(QWidget):
 
     def _open(self, source: EditorSource, plan: CuePlan, *, at_ms: float | None = None) -> None:
         if at_ms is None:
+            self._file_plan = None
             self._opening, self._kept = object(), plan
         self._source = source
         request = self._request
         placing: dict[str, Any] = ({"standalone": True} if request is None else
                                    {"calibration": request.calibration, "minimum_ms": request.minimum_ms})
         self.editor.open(source, plan, at_ms=at_ms, ffmpeg=str(self._config.tool_ffmpeg),
-                         ffprobe=str(self._config.tool_ffprobe), **placing)
+                         ffprobe=str(self._config.tool_ffprobe), preview=self._preview_plan, **placing)
         self._refresh()
+
+    def _preview_plan(self, plan: CuePlan) -> ListenPlan | None:
+        """Sortie du Conteneur si ``plan`` y était validé ; fichier ouvert directement : ce fichier."""
+        if self._request is not None:
+            return self._listen(self._request.entry_id, plan) if self._listen is not None else None
+        if self._file_plan is None and self._info is not None and self._source is not None:
+            self._file_plan = file_listen_plan(self._info, self._source.stream)
+        return None if self._file_plan is None else self._file_plan.with_cues(plan)
 
     def _reopen(self, *_args: Any) -> None:
         """Conversion activée ou non, autre langue : piste relue, retouches gardées, même réplique à l'écran."""

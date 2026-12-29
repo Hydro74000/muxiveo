@@ -16,6 +16,7 @@ from typing import Any, TypeVar
 from core.bluray import ffprobe_input_args
 from core.runner import TaskCancelledError
 from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwargs
+from core.subtitles.cue_edits import CuePlan
 from core.workflows.common.audio_timestamps import (
     audio_source_origin,
     common_timestamp_origin,
@@ -84,6 +85,16 @@ class ListenPlan:
         stream = int(self.track(key)[1].mkv_tid)
         return any((source, entry_id or index) == (key[0], key[1] if entry_id else stream) for source, index, entry_id
                    in map(track_order_parts, position_config(self.config).track_order))
+
+    def with_cues(self, plan: CuePlan) -> ListenPlan:
+        """Même sortie, répliques de la cible écrites d'après ``plan``."""
+        def edited(track: TrackEntry) -> TrackEntry:
+            return replace(track, subtitle_edits=plan.edits or None, subtitle_convert="srt" if plan.converted else "",
+                           subtitle_corrections=dict(plan.corrections) if plan.converted else {})
+
+        sources = [replace(source, tracks=[edited(track) if (source.file_index, track.entry_id) == self.target else track
+                                           for track in source.tracks]) for source in self.config.sources]
+        return replace(self, config=replace(self.config, sources=sources))
 
     def has(self, key: TrackKey | None) -> bool:
         return key is not None and any(source.file_index == key[0] and track.entry_id == key[1]

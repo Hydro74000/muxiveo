@@ -1820,7 +1820,7 @@ class MainWindow(QMainWindow):
         # Page 8 — Sous-titres Studio (éditeur des répliques)
         self._subtitle_panel = SubtitleStudio(
             self._config, lookup=self._remux_panel.cue_edit_request, apply=self._remux_panel.apply_cue_plan,
-            export=self._remux_panel.export_cues)
+            export=self._remux_panel.export_cues, listen=self._remux_panel.cue_listen_plan)
         self._stack.addWidget(self._subtitle_panel)
         self._stack.set_leave_guard(self._subtitle_panel, self._subtitles_allow_leave)
 

@@ -1601,7 +1601,8 @@ class SyncStudioDialog(QDialog):
             self._cue_plan("tgt"), title=self.target_source_path.name,
             calibration=positions[0] if positions is not None else self.current_calibration,
             minimum_ms=self._frame_duration_ms or MIN_CUE_MS, session=self._ocr if self._ocr.enabled else None,
-            cache=self._cue_cache, ffmpeg=self.ffmpeg_bin, ffprobe=self.ffprobe_bin)
+            cache=self._cue_cache, ffmpeg=self.ffmpeg_bin, ffprobe=self.ffprobe_bin,
+            preview=self._cue_listen_plan if self._listen_plan is not None else None)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         from shiboken6 import isValid
 
@@ -1611,6 +1612,11 @@ class SyncStudioDialog(QDialog):
         dialog.deleteLater()  # images et rendus lâchés (le studio en reste le parent sinon)
         if accepted:
             self.apply_edits(plan.edits, plan.corrections if plan.converted else None)
+
+    def _cue_listen_plan(self, plan: CuePlan) -> ListenPlan | None:
+        """Sortie prévue si la synchro du studio et ces répliques étaient validées."""
+        current = self._read_listen_plan()
+        return None if current is None or current.target is None else current.with_cues(plan)
 
     @staticmethod
     def _codec(entry: TrackEntry | None) -> str:

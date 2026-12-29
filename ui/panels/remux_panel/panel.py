@@ -46,6 +46,7 @@ from core.runner import TaskSignals
 from core.subtitles.cue_edits import CueEdits, CuePlan
 from core.subtitles.editor_source import EditorSource
 from core.workflows.cue_gestures import MIN_CUE_MS
+from core.workflows.listen_placement import ListenPlan
 from core.output_commit import ExistingPolicy
 from core.workflows.remux import RemuxWorkflow
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack, format_sync_ranges
@@ -3565,6 +3566,13 @@ class RemuxPanel(QWidget):
             plan=replace(CuePlan.of(entry), corrections=tuple(sorted(entry.subtitle_corrections.items()))),
             calibration=self._track_calibration(entry),
             minimum_ms=frame_duration_ms(self._output_frame_rate()) or MIN_CUE_MS)
+
+    def cue_listen_plan(self, entry_id: str, plan: CuePlan) -> ListenPlan | None:
+        """Sortie prévue si ``plan`` était validé sur la piste, pour l'aperçu de l'éditeur ; ``None`` : piste retirée."""
+        from ui.panels.remux_panel.functions.listen import current_listen_plan
+
+        current = current_listen_plan(self, entry_id)
+        return None if current is None else current.with_cues(plan)
 
     def apply_cue_plan(self, entry_id: str, plan: CuePlan) -> bool:
         """Répliques validées dans l'éditeur, gardées sur la piste (session, job exact) ; faux : piste retirée."""

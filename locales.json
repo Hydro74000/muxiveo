@@ -13950,5 +13950,37 @@
   "Extraction : les retouches ou la synchro ne laissent aucune réplique, rien à écrire.": {
     "fra": "Extraction : les retouches ou la synchro ne laissent aucune réplique, rien à écrire.",
     "eng": "Extraction: the edits or the sync leave no cue, nothing to write."
+  },
+  "Aperçu sur la vidéo": {
+    "fra": "Aperçu sur la vidéo",
+    "eng": "Preview on the video"
+  },
+  "Aperçu indicatif : la police et la position des répliques dépendent du lecteur": {
+    "fra": "Aperçu indicatif : la police et la position des répliques dépendent du lecteur",
+    "eng": "Indicative preview: the font and the position of the cues depend on the player"
+  },
+  "Lire l'extrait": {
+    "fra": "Lire l'extrait",
+    "eng": "Play the excerpt"
+  },
+  "Réplique et deux secondes de chaque côté, avec le son de la sortie": {
+    "fra": "Réplique et deux secondes de chaque côté, avec le son de la sortie",
+    "eng": "Cue and two seconds on each side, with the sound of the output"
+  },
+  "Aperçu indisponible : cette piste n'est plus dans la sortie.": {
+    "fra": "Aperçu indisponible : cette piste n'est plus dans la sortie.",
+    "eng": "Preview unavailable: this track is no longer in the output."
+  },
+  "Aperçu indisponible : {err}": {
+    "fra": "Aperçu indisponible : {err}",
+    "eng": "Preview unavailable: {err}"
+  },
+  "Son indisponible : {err}": {
+    "fra": "Son indisponible : {err}",
+    "eng": "Sound unavailable: {err}"
+  },
+  "Extrait non produit.": {
+    "fra": "Extrait non produit.",
+    "eng": "Excerpt not produced."
   }
 }

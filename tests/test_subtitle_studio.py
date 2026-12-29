@@ -222,7 +222,8 @@ def test_track_is_released_once_whatever_the_order(qt_app, ocr, tmp_path, monkey
 
 # ── Dialogue du Synchro Studio ──────────────────────────────────────────────────────────────────────────────────
 def test_studio_draft_takes_the_edited_plan(qt_app, ocr, tmp_path, monkeypatch):
-    from core.workflows.remux_models import TrackEntry
+    from core.workflows.listen_placement import ListenPlan
+    from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
     from ui.dialogs import subtitle_editor_dialog
     from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
 
@@ -247,6 +248,12 @@ def test_studio_draft_takes_the_edited_plan(qt_app, ocr, tmp_path, monkeypatch):
         assert seen[0].corrections == () and seen[1].corrections == dialog.corrections
         dialog._undo_edit()
         assert not dialog.corrections
+        # Aperçu : sortie prévue si le brouillon et ces répliques étaient validés.
+        assert dialog._cue_listen_plan(CuePlan()) is None
+        config = RemuxConfig([SourceInput(source, 0, [entry])], tmp_path / "s.mkv", [])
+        dialog._listen_plan = lambda _dialog: ListenPlan(config, target=(0, entry.entry_id))
+        shown = dialog._cue_listen_plan(CuePlan(_EDITS))
+        assert shown.config.sources[0].tracks[0].subtitle_edits == _EDITS and not entry.subtitle_edits
     finally:
         dialog.close()
         _wait(qt_app, lambda: dialog._shutdown.done.is_set())
@@ -333,6 +340,27 @@ def test_leaving_a_container_track_asks_once(qt_app, studio, tmp_path, choice, l
     assert page.pending is not left
     if choice == "stay":
         assert _texts(page.editor) == ["Une."]
+
+def test_video_preview_reads_the_output_of_the_track(qt_app, studio, tmp_path, monkeypatch):
+    """Piste du Conteneur : sortie qu'il prévoit ; fichier ouvert directement : ce fichier, relu à chaque ouverture."""
+    from core.inspector import SubtitleTrack
+
+    page, container = studio
+    asked: list[tuple[str, CuePlan]] = []
+    page._listen = lambda entry_id, plan: asked.append((entry_id, plan))
+    page.open_request(container.add(_text(_srt(tmp_path / "t.srt", "Un."))))
+    _wait(qt_app, lambda: page.editor.loaded)
+    plan = CuePlan(_EDITS)
+    assert page._preview_plan(plan) is None and asked == [("e", plan)]
+    built: list[tuple[str, int]] = []
+    monkeypatch.setattr(page_module, "file_listen_plan", lambda info, stream: built.append((info.path.name, stream))
+                        or SimpleNamespace(with_cues=lambda cues: (info.path.name, cues)))
+    _inspected(monkeypatch, SubtitleTrack(0, "subrip", "fre", None))
+    for name in ("a.srt", "b.srt"):
+        page.load_file(_srt(tmp_path / name, "Un."))
+        _wait(qt_app, lambda name=name: page.editor.loaded and page._source.path.name == name)
+        assert [page._preview_plan(cues) for cues in (plan, CuePlan())] == [(name, plan), (name, CuePlan())]
+    assert built == [("a.srt", 0), ("b.srt", 0)] and len(asked) == 1
 
 def test_removed_track_keeps_its_cues_for_an_export(qt_app, studio, tmp_path):
     page, container = studio

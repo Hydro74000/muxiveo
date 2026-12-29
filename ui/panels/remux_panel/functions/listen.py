@@ -52,4 +52,19 @@ def listen_plan(panel: RemuxPanel, action: StudioAction, target: TrackEntry,
                       reference=key(reference), follows=follows)
 
 
-__all__ = ["listen_plan"]
+def current_listen_plan(panel: RemuxPanel, entry_id: str) -> ListenPlan | None:
+    """Sortie telle qu'elle est réglée maintenant (copies détachées), pour l'aperçu des répliques de ``entry_id`` ;
+    ``None`` : piste retirée."""
+    config = current_config(panel, output_fallback=_DEFAULT_OUTPUT)
+    tracks = {track.entry_id: track for track in panel._track_table.snapshot_tracks()}
+    if config is None or entry_id not in tracks:
+        return None
+    config = replace(config, sources=[
+        replace(source, tracks=[tracks.get(track.entry_id, track) for track in source.tracks])
+        for source in config.sources])
+    target = next(((source.file_index, entry_id) for source in config.sources
+                   if any(track.entry_id == entry_id for track in source.tracks)), None)
+    return None if target is None else ListenPlan(config, SyncRewriteSettings.from_config(panel._config), target=target)
+
+
+__all__ = ["current_listen_plan", "listen_plan"]

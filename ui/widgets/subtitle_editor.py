@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 from PySide6.QtCore import (
@@ -21,9 +22,11 @@ from core.subtitles.cue_edits import CueEditError, CuePlan, tidy_text
 from core.subtitles.editor import CueEditor, EditorLine
 from core.subtitles.editor_source import EditorSource, EditorTrack, load_editor_track, release
 from core.workflows.cue_gestures import MIN_CUE_MS
+from core.workflows.cue_preview import Moment
 from core.workflows.sync_calibration import SyncCalibration
 from ui.design_system import colors as _C, font_px as _font_px, scale as _scale
 from ui.styles import _checkbox_style, _combo_style, _input_style, _secondary_button
+from ui.widgets.cue_preview import CuePreview, PlanReader
 from ui.widgets.subtitle_images import SubtitleImages
 from ui.widgets.timeline_axis import format_time_tick, parse_time_ms
 
@@ -62,7 +65,7 @@ class _Resources:
     destruction."""
 
     def __init__(self) -> None:
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="subtitle-editor")
+        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="subtitle-editor")
         self.reading: _Reading | None = None
         self.images = SubtitleImages()
 
@@ -78,7 +81,7 @@ class _Resources:
 
     def close(self) -> None:
         self.release()
-        self.executor.shutdown(wait=False, cancel_futures=True)
+        self.executor.shutdown(wait=False)  # travaux en attente : annulés d'eux-mêmes, sauf l'effacement de l'aperçu
 
 
 def _read(reading: _Reading, done: Any, load: Callable[[threading.Event], EditorTrack]) -> None:
@@ -417,6 +420,8 @@ class SubtitleEditor(QWidget):
             column.addWidget(widget)
         column.addLayout(times)
         column.addLayout(actions)
+        self.preview = CuePreview(self, self._resources.executor)
+        column.addWidget(self.preview)
         self._note = QLabel()
         self._note.setWordWrap(True)
         self._note.setStyleSheet(self._hint_style())
@@ -439,15 +444,18 @@ class SubtitleEditor(QWidget):
     # ── Ouverture ───────────────────────────────────────────────────────────────────────────────────────────────
     def open(self, source: EditorSource, plan: CuePlan, *, calibration: SyncCalibration | None = None,
              standalone: bool = False, minimum_ms: float = MIN_CUE_MS, at_ms: float | None = None,
-             session: Any = None, cache: Any = None, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe") -> None:
+             preview: PlanReader | None = None, session: Any = None, cache: Any = None, ffmpeg: str = "ffmpeg",
+             ffprobe: str = "ffprobe") -> None:
         """Lit la piste en arrière-plan puis montre ses répliques. ``calibration`` : vers la sortie ; ``standalone`` :
-        horaires d'un fichier autonome (extraction) ; ``at_ms`` : instant (axe source) de la réplique à montrer."""
+        horaires d'un fichier autonome (extraction) ; ``at_ms`` : instant (axe source) de la réplique à montrer ;
+        ``preview`` : sortie prévue de l'aperçu vidéo."""
         reading = self._resources.begin()
         self._editor, self._plan = None, plan
         self._options = {"calibration": calibration, "standalone": standalone, "minimum_ms": minimum_ms,
                          "at_ms": at_ms}
         self._held.clear()
         self._everywhere = None
+        self.preview.open(preview, ffmpeg=ffmpeg, ffprobe=ffprobe, images=self._resources.images)
         self._refresh()
         self._say(translate_text("Lecture de la piste et reconnaissance du texte…") if source.image and plan.converted
                   else translate_text("Lecture de la piste…"))
@@ -457,13 +465,15 @@ class SubtitleEditor(QWidget):
 
     def close_track(self) -> None:
         """Piste rendue ; éditeur vide."""
+        self.preview.close_track()
         self._resources.release()
         self._editor, self._plan = None, CuePlan()
         self._refresh()
         self._say("")
 
     def shutdown(self) -> ThreadPoolExecutor:
-        """Lecture annulée et piste rendue ; l'exécuteur est à attendre par l'appelant."""
+        """Lecture et aperçu arrêtés, piste rendue ; l'exécuteur est à attendre par l'appelant."""
+        self.preview.close_track()
         self._resources.close()
         return self._resources.executor
 
@@ -677,7 +687,19 @@ class SubtitleEditor(QWidget):
         finally:
             self._filling = False
         self._update_buttons()
+        self._show_preview(line)
         self.current_changed.emit()
+
+    def _show_preview(self, line: EditorLine | None) -> None:
+        """Réplique choisie et celles de la sortie remises à l'aperçu ; piste convertie : texte seul."""
+        editor = self._editor
+        if editor is None or line is None:
+            self.preview.show_cue(None, None, self.plan, ())
+            return
+        cues = [row.cue for row in editor.view.rows if row.cue.lines or not editor.composed]
+        if self.plan.converted:
+            cues = [replace(cue, image=None) for cue in cues]
+        self.preview.show_cue(line.key, Moment(line.row.cue.start_ms, line.row.cue.end_ms), self.plan, cues)
 
     def _show_images(self, keys: Sequence[str]) -> None:
         height = min(_scale(_IMAGE_PX), _scale(_IMAGES_PX) // max(1, len(keys)))
