@@ -71,7 +71,7 @@ id1
 Durée nulle
 
 00:04.000 --> 00:06.000
-<v Paul>Oui <00:05.000>non
+<v Paul>Oui <00:05.000>non &lt;Paul&gt;
 
 00:07.000 --> 00:07.900
 X {oui} c:\\new {\\an8}ok

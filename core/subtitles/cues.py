@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from core.workflows.preparation_cache import FileIdentity, PreparationCache
 
 #: Version du lecteur : toute évolution du résultat invalide les répliques mémorisées.
-READER_VERSION = 3
+READER_VERSION = 4
 
 #: Sous-titres image : la synchro par répliques exige une piste texte.
 IMAGE_SUBTITLES_UNSUPPORTED = "Sous-titres image (PGS, VobSub…) : aucune réplique texte à lire."
@@ -811,8 +811,9 @@ class _Extraction:
 
 
 def ffmpeg_cues(path: Path, selector: int | str | None, *, ffmpeg: str, run: RunCommand, track_key: str,
-                language: str = "und", extraction: _Extraction | None = None) -> SubtitleCueTrack:
-    """Repli : sortie SRT de FFmpeg, mise en forme lue sur ses balises.
+                language: str = "und", extraction: _Extraction | None = None, codec: str = "") -> SubtitleCueTrack:
+    """Repli : sortie SRT de FFmpeg, mise en forme lue sur ses balises ; piste WebVTT (``codec``) copiée telle quelle
+    (en SRT, un texte échappé « &lt;Paul&gt; » deviendrait une balise).
 
     ``extraction`` (piste et origine connues) : lecture en ``-copyts`` sur une base jamais postérieure à la première
     réplique (:func:`subtitle_extraction_base`), puis instants ramenés sur l'axe source : une réplique antérieure au
@@ -830,8 +831,9 @@ def ffmpeg_cues(path: Path, selector: int | str | None, *, ffmpeg: str, run: Run
     except OSError:
         size = 0
     timing = ["-copyts", *input_timestamp_offset_args(-extraction.base_s)] if extraction is not None else []
+    vtt = codec.lower() == "webvtt"
     command = [ffmpeg, "-nostdin", "-v", "error", *timing, *media_source, "-map", _ffmpeg_map(selector),
-               "-f", "srt", "pipe:1"]
+               *(("-c:s", "copy", "-f", "webvtt") if vtt else ("-f", "srt")), "pipe:1"]
     result = run(command, timeout=max(_FFMPEG_MIN_TIMEOUT_S, size / _FFMPEG_MIN_BYTES_PER_S),
                  **subprocess_windows_no_window_kwargs())
     if result.returncode != 0:
@@ -839,14 +841,15 @@ def ffmpeg_cues(path: Path, selector: int | str | None, *, ffmpeg: str, run: Run
             else str(result.stderr)
         raise ffmpeg_failure(err, selector, path)
     text = result.stdout.decode("utf-8", errors="replace") if isinstance(result.stdout, bytes) else str(result.stdout)
-    # WebVTT : accolades et barres obliques inverses échappées par FFmpeg dans son texte intermédiaire.
-    text = text.replace("\\{{}", "{").replace("\\\u2060", "\\")
-    cues, instants, _canvas = parse_subtitle_events(text, ".srt", track_key)
+    if not vtt:  # WebVTT non reconnu : accolades et barres obliques inverses échappées dans le texte intermédiaire
+        text = text.replace("\\{{}", "{").replace("\\\u2060", "\\")
+    cues, instants, _canvas = parse_subtitle_events(text, ".vtt" if vtt else ".srt", track_key)
     if extraction is not None:
         shift = (extraction.base_s - extraction.origin_s) * 1000.0
         cues = [replace(cue, start_ms=cue.start_ms + shift, end_ms=cue.end_ms + shift) for cue in cues]
         instants = [(start_ms + shift, plain) for start_ms, plain in instants]
-    return SubtitleCueTrack("text", "subrip", language, None, tuple(cues), "ffmpeg", instants=tuple(instants))
+    return SubtitleCueTrack("text", "webvtt" if vtt else "subrip", language, None, tuple(cues), "ffmpeg",
+                            instants=tuple(instants))
 
 
 def _default_run(cancel_event: threading.Event | None) -> RunCommand:
@@ -997,10 +1000,11 @@ def _read_container(path: Path, stream: int | str | None, *, codec: str | None, 
             certain = certain and not warnings
             base_s, origin_s = subtitle_extraction_base(payload, index, early, ffmpeg=ffmpeg)
             extraction = _Extraction(base_s, origin_s)
-        result = ffmpeg_cues(path, index if index is not None else stream, ffmpeg=ffmpeg, run=run,
-                             track_key=track_key, language=language, extraction=extraction)
         # Codec de la piste lue, jamais celui du format intermédiaire (« -f srt ») ; inconnu : celui du repli.
         source_codec = str(entry.get("codec_name") or codec or "")
+        result = ffmpeg_cues(path, index if index is not None else stream, ffmpeg=ffmpeg, run=run,
+                             track_key=track_key, language=language, extraction=extraction,
+                             codec=str(entry.get("codec_name") or ""))
         if source_codec:
             result = replace(result, codec=source_codec)
         if warnings:

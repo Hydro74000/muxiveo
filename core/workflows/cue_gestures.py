@@ -4,7 +4,7 @@ sans Qt et sans toucher la synchro. Règles : `internal-docs/projects/2026-12-19
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from core.workflows.sync_calibration import SyncCalibration
@@ -46,9 +46,8 @@ def cue_fragments(calibration: SyncCalibration, cue: Span) -> tuple[CueFragment,
     for start, end, source in calibration.source_intervals(*cue):
         stop_source = source + (end - start) / ratio
         shift = start - source * ratio
-        low, high, index = next(item for item in ranges
-                                if end <= item[1] + _SAME_INSTANT_MS and end > item[0] - _SAME_INSTANT_MS
-                                or item is ranges[-1])
+        # Plage du segment qui le joue : la plus recouverte (les bornes calculées diffèrent d'un arrondi).
+        low, high, _index = max(ranges, key=lambda item: min(end, item[1]) - max(start, item[0]))
         if start < low:  # réplique antérieure au départ de sa source : placée avant ce que joue la piste
             low = 0.0
         fragments.append(CueFragment(start, end, abs(source - cue[0]) * ratio <= _SAME_INSTANT_MS,
@@ -59,7 +58,7 @@ def cue_fragments(calibration: SyncCalibration, cue: Span) -> tuple[CueFragment,
 def drag_cue_start(calibration: SyncCalibration, cue: Span, others: Iterable[Span], delta_ms: float, *,
                    minimum_ms: float = MIN_CUE_MS) -> CueSpan:
     """Début déplacé de ``delta_ms`` en sortie ; fin et autres répliques (``others``, sur la cible) inchangées."""
-    first = _real_fragment(calibration, cue, start=True)
+    first = _real_edge(cue_fragments(calibration, cue), start=True)
     ratio = calibration.stretch_ratio
     lowest = max(first.range_ms[0], _start_limit(cue, others) * ratio + first.shift_ms) - first.start_ms
     highest = max(0.0, first.end_ms - first.start_ms - minimum_ms)
@@ -70,7 +69,7 @@ def drag_cue_start(calibration: SyncCalibration, cue: Span, others: Iterable[Spa
 def drag_cue_end(calibration: SyncCalibration, cue: Span, others: Iterable[Span], delta_ms: float, *,
                  minimum_ms: float = MIN_CUE_MS) -> CueSpan:
     """Fin déplacée de ``delta_ms`` en sortie ; début et autres répliques inchangés."""
-    last = _real_fragment(calibration, cue, start=False)
+    last = _real_edge(cue_fragments(calibration, cue), start=False)
     ratio = calibration.stretch_ratio
     highest = min(last.range_ms[1], _end_limit(cue, others) * ratio + last.shift_ms) - last.end_ms
     lowest = min(0.0, last.start_ms + minimum_ms - last.end_ms)
@@ -83,19 +82,18 @@ def drag_cue(calibration: SyncCalibration, cue: Span, others: Iterable[Span], de
     """Réplique seule déplacée de ``delta_ms`` en sortie, durée gardée, entre ses voisines."""
     others = list(others)
     ratio = calibration.stretch_ratio
-    first = _real_fragment(calibration, cue, start=True)
-    last = _real_fragment(calibration, cue, start=False)
+    fragments = cue_fragments(calibration, cue)
+    first, last = _real_edge(fragments, start=True), _real_edge(fragments, start=False)
     lowest = max(first.range_ms[0], _start_limit(cue, others) * ratio + first.shift_ms) - first.start_ms
     highest = min(last.range_ms[1], _end_limit(cue, others) * ratio + last.shift_ms) - last.end_ms
-    if first is not last:  # coupée par un blanc : chaque bord garde un morceau visible dans sa plage
+    if len(fragments) > 1:  # coupée par un blanc : chaque bord garde un morceau visible dans sa plage
         lowest = max(lowest, last.range_ms[0] + minimum_ms - last.end_ms)
         highest = min(highest, first.range_ms[1] - minimum_ms - first.start_ms)
     applied = max(min(delta_ms, max(highest, 0.0)), min(lowest, 0.0))
     return CueSpan(cue[0] + applied / ratio, cue[1] + applied / ratio, applied)
 
 
-def _real_fragment(calibration: SyncCalibration, cue: Span, *, start: bool) -> CueFragment:
-    fragments = cue_fragments(calibration, cue)
+def _real_edge(fragments: Sequence[CueFragment], *, start: bool) -> CueFragment:
     found = fragments[0 if start else -1] if fragments else None
     if found is None or not (found.starts if start else found.ends):
         raise ValueError("Bord coupé par la synchro.")

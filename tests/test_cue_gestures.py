@@ -123,3 +123,16 @@ def test_every_drag_lands_where_the_pointer_left_it():
             assert (after[0].starts or not start_moves) and (after[-1].ends or not end_moves)
             done += 1
     assert done > 600
+
+
+def test_a_cue_shorter_than_the_minimum_moves_to_the_start():
+    assert drag_cue(_PLAIN, (100, 120), (), -500) == CueSpan(0, 20, -100)
+
+
+def test_a_piece_barely_past_a_junction_keeps_its_own_range():
+    calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(5_000, -1_639)),
+                                  cadence_mismatch=detect_cadence_from_metadata(24, 25))
+    end = 5_000 + (1_639 + 0.000999) / calibration.stretch_ratio
+    last = cue_fragments(calibration, (4_000, end))[-1]
+    assert last.ends and last.end_ms - last.start_ms < 0.0011
+    assert drag_cue_end(calibration, (4_000, end), (), 500).applied_ms == pytest.approx(500)
