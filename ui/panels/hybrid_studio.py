@@ -2646,7 +2646,8 @@ class HybridStudio(QWidget):
     def _studio_target_follows_source(config, source_index, track) -> bool:
         """La cible du studio suit-elle la calibration de sa source dans la sortie ? Vérifié par la route elle-même :
         la source est déplacée sur une copie du plan et la cible doit se retrouver à cette position (un sous-titre
-        en mode « offset » d'un plan physique, par exemple, ne la suit pas : il est traité comme synchro propre)."""
+        en mode « offset » d'un plan physique, par exemple, ne la suit pas : il est traité comme synchro propre) ; une
+        piste démarrée après une jonction de sa source n'en porte pas tout : éditée seule, la source reste entière."""
         import copy as _copy
 
         from core.workflows.hybrid_matrix import plan_sync_of, store_plan_calibration
@@ -2655,7 +2656,10 @@ class HybridStudio(QWidget):
         if not inherits_source_sync(track, config.sync_subtitles) or plan_track_is_own(config, source_index, track):
             return False
         trial = _copy.deepcopy(config)  # état du plan copié avec lui (même empreinte)
-        probe = shifted(plan_sync_of(config).sources.get(source_index) or SyncCalibration.linear(0), 1000)
+        current = plan_sync_of(config).sources.get(source_index) or SyncCalibration.linear(0)
+        if not current.keeps_axis(track.axis_lead_ms):
+            return False
+        probe = shifted(current, 1000)
         store_plan_calibration(trial, source_index, probe)
         copy_track = next(item for item in trial.sources[source_index].tracks if item.entry_id == track.entry_id)
         return same_applied_sync(output_position(position_config(trial), copy_track, source_index),

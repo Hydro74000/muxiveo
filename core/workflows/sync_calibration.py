@@ -15,6 +15,8 @@ NEGLIGIBLE_SYNC_MS = 5
 _EDIT_TOLERANCE_MS = 1e-6
 # Composition : jonctions arrondies à la microseconde, recalculées à travers une cadence.
 _COMPOSE_TOLERANCE_MS = 0.01
+# Partie retirée en tête d'une piste (`on_axis`) : placée aussi loin avant zéro, un décalage ne la ramène pas.
+_REMOVED_MARGIN_MS = 60_000.0
 
 
 @dataclass(frozen=True)
@@ -199,10 +201,19 @@ class SyncCalibration:
             start, played = next((start, index) for start, _stop, index in self.output_ranges() if index >= current)
             resume = (start - moved[played].shift_ms) / ratio
             if resume > _EDIT_TOLERANCE_MS:
-                # Départ dans une partie coupée : elle le reste jusqu'à la reprise (segment sans sortie, fini à zéro).
+                # Départ dans une partie coupée : elle le reste jusqu'à la reprise (segment sans sortie), même si la
+                # piste est ensuite décalée à la main.
                 current = played
-                head = [SyncSegment(0.0, -resume * ratio), SyncSegment(resume, moved[played].shift_ms)]
+                head = [SyncSegment(0.0, -resume * ratio - _REMOVED_MARGIN_MS),
+                        SyncSegment(resume, moved[played].shift_ms)]
         return replace(self, segments=_merged([*head, *moved[current + 1:]]), axis_lead_ms=float(lead_ms))
+
+    def keeps_axis(self, lead_ms: float | None) -> bool:
+        """Faux si une jonction précède le départ d'une piste démarrée à ``lead_ms`` : :meth:`on_axis` n'en garde rien,
+        une édition faite sur l'axe de cette piste ne peut plus être rendue à la source."""
+        if lead_ms is None or self.axis_lead_ms is None:
+            return True
+        return all(segment.start_ms > lead_ms - self.axis_lead_ms for segment in self.segments[1:])
 
     @property
     def cuts_count(self) -> int:

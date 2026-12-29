@@ -17,7 +17,7 @@ from core.workflows import sync_panel_state
 from core.workflows.cadence import detect_cadence_from_metadata
 from core.workflows.remux_models import TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment, compose_calibrations
-from core.workflows.sync_ownership import SYNC_OWN_PROTECTED, SYNC_REWRITE_MODE_OFFSET
+from core.workflows.sync_ownership import SYNC_OWN_PROTECTED, SYNC_REWRITE_MODE_OFFSET, shifted
 from core.workflows.sync_panel_state import (
     KIND_MANUAL, KIND_REVIEW, ORIGIN_MANUAL, ORIGIN_MEASUREMENT, ORPHAN_MEASURE_WARNING, ChapterEffect, LogEffect,
     StudioAction, SyncPanelState, SyncView, decide,
@@ -373,6 +373,28 @@ def test_changed_relative_calibration_with_cuts(panel_env):
                                                                     tracks["A"][1].entry_id))
     assert [segment.shift_ms for segment in preview.target.segments] == [280, -1_620]
     assert decision.outcome.calibration == panel._source_calibration("C")
+
+
+@pytest.mark.parametrize(("lead", "route", "resumed"), [(300.0, "source", 750), (1_000.0, "own", 750),
+                                                        (2_500.0, "own", 1_150)])
+def test_edit_on_a_track_starting_after_a_cut_of_its_source_leaves_the_source_whole(panel_env, lead, route, resumed):
+    """Pistes d'un TS : la coupe à 500 ms précède le départ du SRT, son axe n'en garde rien. Édité, il l'est seul ; une
+    mesure faite sur lui vaut toujours pour toute la source."""
+    panel, tracks, _logs = panel_env
+    (audio, srt, _pgs), (a_audio, a_srt) = tracks["B"], tracks["A"]
+    audio.axis_lead_ms, srt.axis_lead_ms = 0.0, lead
+    cuts = SyncCalibration((SyncSegment(0, 250), SyncSegment(500, -1_350)), axis_lead_ms=0.0)
+    panel._apply_sync_action(StudioAction(audio.entry_id, cuts, a_audio.entry_id))
+    shown = panel._relative_sync_calibration(srt, a_srt)
+    assert shown.output_ranges()[-1][0] == resumed
+    edited = StudioAction(srt.entry_id, shifted(shown, 40), a_srt.entry_id, shown=shown)
+    measured = decide(panel._capture_sync_state(), replace(edited, origin=ORIGIN_MEASUREMENT))
+    assert measured.outcome.route == "source"
+    preview, decision = _validated_like_preview(panel, edited)
+    assert decision.outcome.route == route
+    assert preview.target.output_ranges()[-1][0] == resumed + 40
+    assert [segment.shift_ms for segment in preview.audio[audio.entry_id].segments] == (
+        [290, -1_310] if route == "source" else [250, -1_350])
 
 
 # ── Règle neutre, revue, mesure ─────────────────────────────────────────────────────────────────────────────────────

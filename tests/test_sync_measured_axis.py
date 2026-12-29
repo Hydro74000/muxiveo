@@ -19,6 +19,7 @@ from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment, compose_calibrations
 from core.workflows.sync_links import SyncLink, same_applied_sync
+from core.workflows.sync_ownership import shifted
 from core.workflows.sync_panel_state import SyncPanelState, SyncView, track_calibration
 from tests.test_subtitle_sync_callers import _film, _srt
 
@@ -86,6 +87,24 @@ def test_a_track_starting_in_a_segment_entirely_removed_starts_with_the_next_one
     moved = calibration.on_axis(3_500.0)
     assert [(start, stop) for start, stop, _index in moved.output_ranges()] == [(5_000, float("inf"))]
     assert moved.donor_time_ms(5_000) == pytest.approx(500)
+
+
+def test_a_removed_start_never_comes_back_when_the_track_is_shifted_by_hand():
+    cut = SyncCalibration((SyncSegment(0, 250), SyncSegment(500, -1_350)), axis_lead_ms=0.0)
+    late = cut.on_axis(1_000.0)
+    assert [(start, stop) for start, stop, _index in late.output_ranges()] == [(750, float("inf"))]
+    assert [(start, stop) for start, stop, _index in shifted(late, 40).output_ranges()] == [(790, float("inf"))]
+
+
+def test_an_axis_is_kept_whole_only_by_a_track_starting_before_the_first_junction():
+    """Une jonction antérieure au départ de la piste est absente de son axe : l'aller-retour ne la rend pas."""
+    cut = SyncCalibration((SyncSegment(0, 250), SyncSegment(500, -1_350), SyncSegment(9_000, -900)),
+                          axis_lead_ms=1_000.0)
+    for lead, whole in ((0.0, True), (1_000.0, True), (1_499.0, True), (1_500.0, False), (3_500.0, False)):
+        assert cut.keeps_axis(lead) is whole
+        assert (cut.on_axis(lead).on_axis(1_000.0) == cut) is whole, lead
+    assert cut.keeps_axis(None) and replace(cut, axis_lead_ms=None).keeps_axis(3_500.0)
+    assert replace(SyncCalibration.linear(500), axis_lead_ms=0.0).keeps_axis(3_500.0)
 
 
 def test_a_constant_offset_starts_from_each_track_own_start():

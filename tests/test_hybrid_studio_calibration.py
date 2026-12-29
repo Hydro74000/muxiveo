@@ -21,7 +21,7 @@ from core.workflows.hybrid_matrix import (
 from core.workflows.remux_mapping import track_sync_payload
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment, compose_calibrations
-from core.workflows.sync_ownership import MeasuredSync, shifted
+from core.workflows.sync_ownership import MeasuredSync, StudioResult, shifted
 from ui.panels.hybrid_studio import HybridStudio
 from ui.panels.remux_panel.widgets.sync_studio_dialog import SyncStudioDialog
 
@@ -752,3 +752,23 @@ def test_a_sister_track_of_a_transport_stream_still_edits_its_source(panel, tmp_
     assert not late.sync_own and not measured.sync_own
     assert [segment.shift_ms for segment in _donor_position(config, 0).segments] == [290, 790]
     assert [segment.start_ms for segment in _donor_position(config, 0).segments] == [0, 3_000]
+
+
+@pytest.mark.parametrize("lead", [1_000.0, 2_500.0])
+def test_a_track_starting_after_a_cut_of_its_source_is_edited_alone(panel, tmp_path, lead):
+    """Coupe antérieure au départ de la piste choisie : son axe n'en garde rien, la source reste entière."""
+    cuts = SyncCalibration((SyncSegment(0, 250), SyncSegment(500, -1_350)), axis_lead_ms=0.0)
+    config = _config(tmp_path)
+    measured, late = config.sources[1].tracks[:2]
+    measured.axis_lead_ms, late.axis_lead_ms = 0.0, lead
+    late.track_type, late.orig_codec = "audio", ""
+    store_plan_calibration(config, 1, cuts)
+    before = _donor_position(config, late.mkv_tid)
+    shown = HybridStudio._studio_target_position(config, 1, late, None)
+    assert shown.output_ranges() == before.output_ranges()
+    panel.jobs[0] = (config, None)
+    panel._apply_studio_result(0, 1, late, config, StudioResult(shifted(shown, 40)))
+    assert _donor_position(config, measured.mkv_tid).segments == cuts.segments and not measured.sync_own
+    moved = _donor_position(config, late.mkv_tid).output_ranges()
+    assert late.sync_own and [start for start, _stop, _index in moved] == [
+        start + 40 for start, _stop, _index in before.output_ranges()]

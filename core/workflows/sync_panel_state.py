@@ -1917,6 +1917,15 @@ class SyncMachine(SyncView):
                 and self.inherits(entry)):
             self.note_cadence_choice(entry.file_id, action.cadence_declined, action.measured)
 
+    def _edits_source(self, entry: TrackEntry, reference: TrackEntry | None) -> bool:
+        """Édition d'une piste rendue à la synchro de sa source, dont elle hérite ; jamais si la piste démarre après une
+        jonction de cette synchro : elle n'en montre pas tout, la source y perdrait le reste (éditée seule)."""
+        link = self.links.get(entry.file_id)
+        shown = [projected_calibration(entry.sync_calibration, entry.track_type)]
+        if link is not None and reference is not None and link.reference_file_id == reference.file_id:
+            shown.append(link.relative)
+        return self.inherits(entry) and all(item is None or item.keeps_axis(entry.axis_lead_ms) for item in shown)
+
     def _apply_studio(self, action: StudioAction, entry: TrackEntry, reference: TrackEntry | None) -> SyncOutcome:
         """Synchro Studio ouvert à la main : la piste désignée garde sa synchro propre ; calibration d'une mesure :
         toujours appliquée (nature de la mesure, politique des sous-titres image), sous le seuil d'une mesure."""
@@ -1924,7 +1933,10 @@ class SyncMachine(SyncView):
             self.remember_reference(entry, reference)
         measured, shown = action.measured, action.shown
         manual = action.origin != ORIGIN_MEASUREMENT
-        self._note_studio_cadence(action, entry, reference)
+        edited = manual and action.kind != KIND_REVIEW  # mesure ou proposition : vaut pour toute la source
+        whole_source = self._edits_source(entry, reference) if edited else self.inherits(entry)
+        if whole_source:
+            self._note_studio_cadence(action, entry, reference)
         # Validé sans modification : rien n'est appliqué (une référence à silences ajoutés ne se retraverse pas
         # exactement : instants de silence sans audio d'origine). Conversion proposée puis décochée, décalages
         # intacts : rien non plus. Proposition à relire : appliquée même inchangée (nature de la mesure, politique
@@ -1932,7 +1944,7 @@ class SyncMachine(SyncView):
         unchanged = shown is not None and (measured is shown or (
             measured.segments == shown.segments
             and measured.cadence_mismatch is None and shown.cadence_mismatch is None))
-        if unchanged and manual and action.kind != KIND_REVIEW:
+        if unchanged and edited:
             self.log("INFO", translate_text("Synchro Studio : aucune modification, synchro inchangée."))
             return SyncOutcome(route="unchanged", file_id=entry.file_id)
         if reference is not None and reference.file_id == entry.file_id:
@@ -1941,7 +1953,7 @@ class SyncMachine(SyncView):
             self.audio_results.pop(entry.entry_id, None)
             self.schedule_cadence(entry, reference)
             return SyncOutcome(route="track", applied=applied, file_id=entry.file_id)
-        if not self.inherits(entry):
+        if not whole_source:
             applied = self.apply_track_only_sync(entry, reference, measured, "Synchro Studio", manual=manual)
             self.audio_results.pop(entry.entry_id, None)
             # Synchro relative validée : les vitesses d'une référence convertie s'y annuleraient.
