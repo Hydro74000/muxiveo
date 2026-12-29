@@ -23,13 +23,15 @@ _REACHED_MS = 0.5
 @dataclass(frozen=True)
 class EditorLine:
     """Réplique de la liste. ``placed`` : morceaux joués (axe de la sortie ; vide : retirée par la synchro ou supprimée) ;
-    ``repeats`` : apparitions de son image, que « partout » corrige ensemble (1 : la sienne seule, ou sans objet) ;
+    ``whole`` : toute une réplique du fichier (faux : fusion, partie d'une scission) ; ``repeats`` : apparitions de son
+    image, que « partout » corrige ensemble (1 : la sienne seule, ou sans objet) ;
     ``suspect`` : reconnaissance incertaine ou sans texte ; ``doubtful`` : suspecte et pas encore relue."""
 
     row: EditedRow
     placed: tuple[tuple[float, float], ...]
     deleted: bool = False
     changed: bool = False
+    whole: bool = False
     repeats: int = 1
     suspect: bool = False
     doubtful: bool = False
@@ -65,8 +67,8 @@ class CueEditor:
         self._minimum_ms = minimum_ms
         self._undo: list[_State] = []
         self._redo: list[_State] = []
-        #: Saisie en cours : réplique, son état et sa ligne avant le premier caractère.
-        self._typing: tuple[tuple[tuple[int, ...], int], _State, EditorLine] | None = None
+        #: Saisie en cours : réplique ; son état, sa ligne et les pas à rétablir avant le premier caractère.
+        self._typing: tuple[tuple[tuple[int, ...], int], _State, EditorLine, list[_State]] | None = None
         self._load(_State(plan.edits, plan.corrections))
 
     # ── Lecture ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -116,19 +118,19 @@ class CueEditor:
     def set_text(self, line: EditorLine, text: str, *, everywhere: bool = False, typing: bool = False) -> None:
         """Texte remplacé ; vide : réplique supprimée. ``everywhere`` : dans toutes les apparitions de son image.
         ``typing`` : frappe continue sur la même réplique, un seul pas."""
-        base = self._state
+        base, redo = self._state, self._redo
         if typing and self._typing is not None and self._typing[0] == line.key:
-            _key, base, line = self._typing
+            _key, base, line, redo = self._typing
         state = self._written(base, [(line, text, everywhere)])
         if not typing:
             self._commit(state)
             return
         if self._undo and self._undo[-1] is base:
             self._undo.pop()
-        self._typing = (line.key, base, line)
+        self._typing = (line.key, base, line, redo)
         if state != base:
             self._undo.append(base)
-            self._redo.clear()
+        self._redo = [] if state != base else redo
         self._load(state)
 
     def set_times(self, line: EditorLine, *, start_ms: float | None = None, end_ms: float | None = None) -> bool:
@@ -141,8 +143,8 @@ class CueEditor:
         span = CueSpan(cue.start_ms, cue.end_ms, 0.0)
         others = [(row.cue.start_ms, row.cue.end_ms) for row in self._view.rows if row != line.row]
         steps = [(drag_cue_start, start_ms, 0), (drag_cue_end, end_ms, -1)]
-        if start_ms is not None and start_ms >= line.placed[-1][1]:
-            steps.reverse()  # déplacée plus loin que sa fin : la fin s'écarte d'abord
+        if start_ms is not None and start_ms > line.placed[-1][1] - self._minimum_ms:
+            steps.reverse()  # début au-delà de la fin actuelle, ou trop près : la fin s'écarte d'abord
         reached = True
         for drag, wanted, edge in steps:
             if wanted is None:
@@ -164,13 +166,23 @@ class CueEditor:
         self._commit(replace(self._state, edits=self._view.with_top(line.row, top)))
 
     def split(self, line: EditorLine, before: str, after: str) -> None:
-        """Réplique coupée au curseur, ``before`` et ``after`` étant les textes de part et d'autre : durée partagée selon
-        leur longueur."""
+        """Réplique coupée au curseur, ``before`` et ``after`` étant les textes de part et d'autre : durée jouée
+        partagée selon leur longueur (celle du fichier si la synchro la retire)."""
         cue = line.row.cue
         weights = [len("".join(text.split())) for text in (before, after)]
-        least = min(self._minimum_ms / self._calibration.stretch_ratio, cue.duration_ms / 2)
-        at_ms = cue.start_ms + cue.duration_ms * weights[0] / max(1, sum(weights))
-        at_ms = min(max(at_ms, cue.start_ms + least), cue.end_ms - least)
+        ratio = self._calibration.stretch_ratio
+        played = [((item.start_ms - item.shift_ms) / ratio, (item.end_ms - item.start_ms) / ratio)
+                  for item in cue_fragments(self._calibration, (cue.start_ms, cue.end_ms))]
+        played = played or [(cue.start_ms, cue.duration_ms)]
+        total = sum(duration for _start, duration in played)
+        least = min(self._minimum_ms / ratio, total / 2)
+        left = min(max(total * weights[0] / max(1, sum(weights)), least), total - least)
+        at_ms = cue.start_ms
+        for start, duration in played:
+            at_ms = start + min(left, duration)
+            if left <= duration:
+                break
+            left -= duration
         self._commit(replace(self._state, edits=self._view.split(line.row, at_ms, before, after)))
 
     def merge(self, lines: Sequence[EditorLine]) -> None:
@@ -184,15 +196,16 @@ class CueEditor:
             self._commit(replace(self._state, edits=self._view.without_rows(rows)))
 
     def restore(self, lines: Sequence[EditorLine]) -> None:
-        """Répliques rendues telles que lues, corrections de leurs images comprises."""
-        images = {cue.image for line in lines for cue in self._view.origins(line.row)}
+        """Répliques rendues telles que lues, corrections de leurs images comprises (conversion en texte)."""
+        images = {cue.image for line in lines for cue in self._view.origins(line.row)} if self._converted else set()
         rows = [line.row for line in lines if line.row.edited]
         self._commit(_State(self._view.restored(rows) if rows else self._state.edits,
                             tuple(item for item in self._state.corrections if item[0] not in images)))
 
     def restore_all(self) -> None:
-        """Piste telle que lue ; corrections d'images absentes de cette lecture gardées."""
-        self._commit(_State(CueEdits(), tuple(item for item in self._state.corrections if item[0] not in self._images)))
+        """Piste telle que lue ; corrections sans effet ici gardées (image absente de cette lecture, piste non convertie)."""
+        self._commit(_State(CueEdits(), tuple(item for item in self._state.corrections
+                                              if not (self._converted and item[0] in self._images))))
 
     def replace_all(self, query: str, replacement: str, *, match_case: bool = False,
                     within: Iterable[int] | None = None) -> int:
@@ -243,9 +256,7 @@ class CueEditor:
     def _load(self, state: _State) -> None:
         self._state = state
         self._view = view = self._plan(state).view(self._track)
-        parts = Counter(unit for row in view.rows for unit in row.units)
-        self._whole = {row.units[0] for row in view.rows if len(row.units) == 1 and parts[row.units[0]] == 1}
-        fixes = dict(state.corrections)
+        fixes = dict(state.corrections) if self._converted else {}
         lines = [self._line(row, fixes) for row in view.rows]
         lines += [EditorLine(row, (), deleted=True, changed=True) for row in view.deleted]
         self._lines = tuple(sorted(lines, key=lambda line: (line.row.cue.start_ms, line.key)))
@@ -256,12 +267,13 @@ class CueEditor:
         # Texte saisi : relu. Même règle que l'avertissement de la conversion (``ocr_track_text``).
         doubtful = any(self._suspect(image) and (holds_lines(row.cue.lines, self._recognized[image])
                                                  if self._recognized[image] else not row.cue.lines) for image in unread)
+        whole = self._view.whole(row)
         return EditorLine(
             row, tuple((start, end) for start, end, _source in
                        self._calibration.source_intervals(row.cue.start_ms, row.cue.end_ms)),
             deleted=not row.cue.lines and any(image in fixes for image in images),
             changed=row.edited or any(image in fixes for image in images),
-            repeats=self._images[images[0]] if self._converted and images and row.units[0] in self._whole else 1,
+            whole=whole, repeats=self._images[images[0]] if self._converted and images and whole else 1,
             suspect=any(self._suspect(image) for image in images if image in self._recognized), doubtful=doubtful)
 
     def _suspect(self, image: str) -> bool:
@@ -269,19 +281,19 @@ class CueEditor:
 
     def _shows_image_text(self, line: EditorLine) -> bool:
         """Réplique entière dont le texte est celui de son image (reconnu ou corrigé), sans texte à elle."""
-        image, units = line.row.cue.image, line.row.units
-        return (image in self._recognized and units[0] in self._whole
+        return (line.whole and line.row.cue.image in self._recognized
                 and line.row.cue.lines == self._view.origins(line.row)[0].lines)
 
     def _written(self, base: _State, texts: Sequence[tuple[EditorLine, str, bool]]) -> _State:
         """``base`` avec ces textes : ceux à écrire partout corrigent l'image, les autres leur seule réplique."""
         fixes = dict(base.corrections)
-        wanted: dict[tuple[tuple[int, ...], int], str] = {}
+        wanted: dict[tuple[tuple[int, ...], int], tuple[str, bool]] = {}
         for line, text, everywhere in texts:
             text = normalized_text(text)
-            wanted[line.key] = text
-            image = line.row.cue.image
-            if everywhere and image in self._recognized and line.row.units[0] in self._whole:
+            image = line.row.cue.image or ""
+            everywhere = everywhere and line.whole and image in self._recognized
+            wanted[line.key] = text, everywhere
+            if everywhere:
                 if text == "\n".join(self._recognized[image]):
                     fixes.pop(image, None)
                 else:
@@ -289,7 +301,9 @@ class CueEditor:
         state = _State(base.edits, tuple(sorted(fixes.items())))
         view = self._view if state == self._state else self._plan(state).view(self._track)
         rows = {(row.units, row.place): row for row in (*view.rows, *view.deleted)}
-        changes = [(rows[key], text) for key, text in wanted.items() if rows[key].cue.text != text]
+        # Écrit partout : la réplique elle-même n'a plus de texte à elle, même identique.
+        changes = [(rows[key], text) for key, (text, everywhere) in wanted.items()
+                   if rows[key].cue.text != text or (everywhere and rows[key].edited)]
         return replace(state, edits=view.with_texts(changes)) if changes else state
 
 

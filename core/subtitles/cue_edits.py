@@ -510,6 +510,15 @@ class EditedTrack:
         """Répliques du fichier dont celle-ci est tirée."""
         return tuple(self._units[unit].cue for unit in row.units)
 
+    def whole(self, row: EditedRow) -> bool:
+        """Vrai : toute une réplique d'origine, seule ; faux : fusion, ou partie (même la dernière) d'une scission."""
+        if len(row.units) != 1 or row.units[0] not in self._groups:
+            return len(row.units) == 1
+        group, units = self._groups[row.units[0]]
+        rank = units.index(row.units[0])
+        results = [item for item in group.results if item.first <= rank <= item.last]
+        return len(results) == 1 and results[0].start_ms is None and results[0].end_ms is None
+
     def rows_by_cue(self) -> dict[tuple[str, int], EditedRow]:
         """Réplique éditable de chaque réplique de ``cues``, par identifiant ; la même pour des jumelles."""
         found: dict[tuple[str, int], EditedRow] = {}
@@ -624,19 +633,22 @@ class EditedTrack:
             self._rank(row)
         if not self.composed:
             return self.without_rows([row for row, _text in texts])
-        draft = self._open({unit for row, _text in texts for unit in row.units})
-        wanted = {self._piece_index(draft, row): _lines(text) for row, text in texts}
-        pieces: list[_Piece] = []
-        for index, piece in enumerate(draft.pieces):
-            text = wanted.get(index)
-            if text is not None and not text:
-                continue
-            if text is not None:
-                own = not any(self._shared(draft, index)) and text == _lines(self._own_text(piece, draft))
-                piece = replace(piece, text=None if own else text)
-            pieces.append(piece)
-        draft.pieces = pieces
-        return self._closed(draft)
+        by_row = {(row.units, row.place): _lines(text) for row, text in texts}
+        drafts = []
+        for draft, rows in self._drafts([row for row, _text in texts]):
+            wanted = {self._piece_index(draft, row): by_row[row.units, row.place] for row in rows}
+            pieces: list[_Piece] = []
+            for index, piece in enumerate(draft.pieces):
+                text = wanted.get(index)
+                if text is not None and not text:
+                    continue
+                if text is not None:
+                    own = not any(self._shared(draft, index)) and text == _lines(self._own_text(piece, draft))
+                    piece = replace(piece, text=None if own else text)
+                pieces.append(piece)
+            draft.pieces = pieces
+            drafts.append(draft)
+        return self._closed(*drafts)
 
     def with_top(self, row: EditedRow, top: bool) -> CueEdits:
         """Réplique placée en haut ou en bas de l'image."""
@@ -683,8 +695,12 @@ class EditedTrack:
         index = indexes[0]
         if not any(self._shared(draft, index)) and _compact(text) == _compact(self._own_text(joined, draft)):
             joined = replace(joined, text=None)
-        draft.pieces[index] = self._rebounded(joined, draft, index, min(row.cue.start_ms for row in chosen),
-                                              max(row.cue.end_ms for row in chosen))
+        start_ms, end_ms = min(row.cue.start_ms for row in chosen), max(row.cue.end_ms for row in chosen)
+        if joined.first == joined.last and not any(self._shared(draft, index)):  # réplique de nouveau entière
+            draft.bounds[joined.first] = self._origin_bounds(joined.first, draft, start_ms, end_ms)
+            draft.pieces[index] = joined
+        else:
+            draft.pieces[index] = self._rebounded(joined, draft, index, start_ms, end_ms)
         return self._closed(draft)
 
     def without_rows(self, rows: Sequence[EditedRow]) -> CueEdits:
@@ -692,11 +708,14 @@ class EditedTrack:
         qui en étaient tirées, leurs autres répliques redevenant entières."""
         for row in rows:
             self._rank(row)
-        draft = self._open({unit for row in rows for unit in row.units})
         if self.composed:
-            gone = {self._piece_index(draft, row) for row in rows}
-            draft.pieces = [piece for index, piece in enumerate(draft.pieces) if index not in gone]
-            return self._closed(draft)
+            drafts = []
+            for draft, chosen in self._drafts(rows):
+                gone = {self._piece_index(draft, row) for row in chosen}
+                draft.pieces = [piece for index, piece in enumerate(draft.pieces) if index not in gone]
+                drafts.append(draft)
+            return self._closed(*drafts)
+        draft = self._open({unit for row in rows for unit in row.units})
         dropped = {row.units[0] for row in rows}
         touched = {unit for piece in draft.pieces for unit in self._covered(piece, draft)
                    if dropped & set(self._covered(piece, draft))}
@@ -738,6 +757,14 @@ class EditedTrack:
         draft = self._open(row.units)
         return draft, self._piece_index(draft, row) if self.composed else -1
 
+    def _drafts(self, rows: Sequence[EditedRow]) -> list[tuple[_Draft, list[EditedRow]]]:
+        """Groupes de ces répliques, chacun ouvert à part : deux groupes imbriqués ne se mêlent pas."""
+        by_group: dict[tuple[int, ...], list[EditedRow]] = {}
+        for row in rows:
+            unit = row.units[0]
+            by_group.setdefault(self._groups[unit][1] if unit in self._groups else row.units, []).append(row)
+        return [(self._open(units), chosen) for units, chosen in by_group.items()]
+
     def _piece_index(self, draft: _Draft, row: EditedRow) -> int:
         """Rang du résultat de ``row`` parmi ceux du groupe ouvert."""
         members = self._groups[row.units[0]][1] if row.units[0] in self._groups else row.units
@@ -777,9 +804,26 @@ class EditedTrack:
         if not (math.isfinite(start_ms) and math.isfinite(end_ms)) or end_ms <= start_ms:
             raise CueEditError("La fin doit suivre le début.")
 
-    def _closed(self, draft: _Draft) -> CueEdits:
+    def _closed(self, *drafts: _Draft) -> CueEdits:
         """Groupes refermés : un par ensemble de répliques liées, ceux revenus à l'identique retirés, comme les
         retouches ignorées qui portaient sur les mêmes répliques."""
+        groups = [group for draft in drafts for group in self._regrouped(draft)]
+        units = {unit for draft in drafts for unit in draft.units}
+        starts: dict[str, list[CueKey]] = {}
+        for unit in units:
+            starts.setdefault(self._units[unit].key.sign, []).append(self._units[unit].key)
+        stale = [item.group for item in self.ignored
+                 if any(origin.key.near(key) for origin in item.group.origins for key in starts.get(origin.key.sign, ()))]
+        replaced = {id(group) for group in (*stale, *(group for draft in drafts for group in draft.opened))}
+        kept = [group for group in self.edits.groups if id(group) not in replaced]
+        edits = CueEdits(tuple(sorted([*kept, *groups], key=lambda group: group.origins[0].key.starts)))
+        # Les deux lectures (texte, image) : une durée changée sur l'image ne rend jamais une scission impossible.
+        if any(item.reason for composed in (True, False)
+               for item in resolve_edits(CueEdits(tuple(groups)), self._events, composed=composed)):
+            raise CueEditError("Horaires impossibles pour cette réplique.")
+        return edits
+
+    def _regrouped(self, draft: _Draft) -> list[CueGroup]:
         groups: list[CueGroup] = []
         linked: list[list[int]] = []
         for unit in sorted(draft.units):
@@ -796,16 +840,7 @@ class EditedTrack:
             if results == (CueResult(0, 0),) and origins == (CueOrigin(self._units[units[0]].key),):
                 continue
             groups.append(CueGroup(origins, results))
-        keys = [self._units[unit].key for unit in draft.units]
-        stale = [item.group for item in self.ignored
-                 if any(origin.key.near(key) for origin in item.group.origins for key in keys)]
-        kept = [group for group in self.edits.groups if group not in draft.opened and group not in stale]
-        edits = CueEdits(tuple(sorted([*kept, *groups], key=lambda group: group.origins[0].key.starts)))
-        # Les deux lectures (texte, image) : une durée changée sur l'image ne rend jamais une scission impossible.
-        if any(item.reason for composed in (True, False)
-               for item in resolve_edits(CueEdits(tuple(groups)), self._events, composed=composed)):
-            raise CueEditError("Horaires impossibles pour cette réplique.")
-        return edits
+        return groups
 
 
 # ── Répliques prévues d'une piste ───────────────────────────────────────────────────────────────────────────────
