@@ -510,6 +510,20 @@ class EditedTrack:
         """Répliques du fichier dont celle-ci est tirée."""
         return tuple(self._units[unit].cue for unit in row.units)
 
+    def rows_by_cue(self) -> dict[tuple[str, int], EditedRow]:
+        """Réplique éditable de chaque réplique de ``cues``, par identifiant ; la même pour des jumelles."""
+        found: dict[tuple[str, int], EditedRow] = {}
+        for row in self.rows:
+            cues = [row.cue] if row.edited else [self.source[rank] for rank in self._units[row.units[0]].members
+                                                 if rank < len(self.source)]
+            found.update((cue.cue_id, row) for cue in cues if cue.cue_id is not None)
+        return found
+
+    def editable(self, row: EditedRow) -> bool:
+        """Faux : état d'écran incomplet d'une piste gardée en image, que rien ne sait réécrire."""
+        return self.composed or all(self.source[rank].complete for unit in row.units
+                                    for rank in self._units[unit].members if rank < len(self.source))
+
     def image_bounds(self) -> dict[int, tuple[float | None, float | None] | None]:
         """Piste gardée en image : bornes retouchées de ses états (rang de lecture ; borne ``None`` : celle du
         fichier), ``None`` pour un état supprimé. Jumelle qui n'aurait plus de durée : supprimée."""
@@ -801,11 +815,12 @@ class CuePlan:
             cues.append(cue)
         return EditedTrack(tuple(cues), self.edits, track.instants, track.kind != "bitmap" or self.converted)
 
-    def applied(self, track: SubtitleCueTrack) -> SubtitleCueTrack:
-        """Piste telle qu'elle sera écrite, à afficher et à mesurer ; retouches ignorées signalées."""
+    def applied(self, track: SubtitleCueTrack, view: EditedTrack | None = None) -> SubtitleCueTrack:
+        """Piste telle qu'elle sera écrite, à afficher et à mesurer ; retouches ignorées signalées. ``view`` : ses
+        répliques éditables, si elles sont déjà lues."""
         if not self:
             return track
-        view = self.view(track)
+        view = view or self.view(track)
         emptied = {image for image, text in self.corrections if not text.strip()} if self.converted else set()
         return replace(track, cues=tuple(cue for cue in view.cues if cue.lines or cue.image not in emptied),
                        instants=(), warnings=(*track.warnings, *(item.warning for item in view.ignored)))

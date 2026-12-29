@@ -13566,5 +13566,97 @@
   "Retouche non appliquée à {time} : texte, scission et fusion sans effet sur une piste gardée en image.": {
     "fra": "Retouche non appliquée à {time} : texte, scission et fusion sans effet sur une piste gardée en image.",
     "eng": "Edit not applied at {time}: text, split and merge have no effect on a track kept as images."
+  },
+  "Butée : durée minimale": {
+    "fra": "Butée : durée minimale",
+    "eng": "Limit: minimum duration"
+  },
+  "Butée : réplique voisine ou jonction": {
+    "fra": "Butée : réplique voisine ou jonction",
+    "eng": "Limit: neighbouring cue or junction"
+  },
+  "Cette réplique": {
+    "fra": "Cette réplique",
+    "eng": "This cue"
+  },
+  "La suite": {
+    "fra": "La suite",
+    "eng": "What follows"
+  },
+  "Déplacer :": {
+    "fra": "Déplacer :",
+    "eng": "Move:"
+  },
+  "Coupes et blancs : aussi le son de cette source.": {
+    "fra": "Coupes et blancs : aussi le son de cette source.",
+    "eng": "Cuts and gaps: also this source's audio."
+  },
+  "Coupes et blancs : aussi les autres sous-titres de cette source.": {
+    "fra": "Coupes et blancs : aussi les autres sous-titres de cette source.",
+    "eng": "Cuts and gaps: also this source's other subtitles."
+  },
+  "Coupes et blancs : cette piste seule.": {
+    "fra": "Coupes et blancs : cette piste seule.",
+    "eng": "Cuts and gaps: this track only."
+  },
+  "Glisser : change la fin de cette réplique, rien d'autre": {
+    "fra": "Glisser : change la fin de cette réplique, rien d'autre",
+    "eng": "Drag: changes the end of this cue, nothing else"
+  },
+  "Glisser : change le début de cette réplique, rien d'autre": {
+    "fra": "Glisser : change le début de cette réplique, rien d'autre",
+    "eng": "Drag: changes the start of this cue, nothing else"
+  },
+  "Glisser : déplace cette réplique seule": {
+    "fra": "Glisser : déplace cette réplique seule",
+    "eng": "Drag: moves this cue alone"
+  },
+  "Glisser une réplique : elle et la suite, ou elle seule • Ses bords : sa durée • Ctrl + glisser : tout le segment • Double-clic : aligner le couple • Maj + glisser : coupe (avec Ctrl : blanc) • Ctrl + Molette : zoomer": {
+    "fra": "Glisser une réplique : elle et la suite, ou elle seule • Ses bords : sa durée • Ctrl + glisser : tout le segment • Double-clic : aligner le couple • Maj + glisser : coupe (avec Ctrl : blanc) • Ctrl + Molette : zoomer",
+    "eng": "Drag a cue: it and what follows, or it alone • Its edges: its duration • Ctrl + drag: the whole segment • Double-click: align the pair • Shift + drag: cut (with Ctrl: gap) • Ctrl + Wheel: zoom"
+  },
+  "Horaires impossibles pour cette réplique.": {
+    "fra": "Horaires impossibles pour cette réplique.",
+    "eng": "Impossible times for this cue."
+  },
+  "Image incomplète dans le fichier : réplique non modifiable": {
+    "fra": "Image incomplète dans le fichier : réplique non modifiable",
+    "eng": "Incomplete image in the file: this cue cannot be edited"
+  },
+  "Retouchée (clic droit : rétablir)": {
+    "fra": "Retouchée (clic droit : rétablir)",
+    "eng": "Edited (right-click: restore)"
+  },
+  "Rétablir cette réplique": {
+    "fra": "Rétablir cette réplique",
+    "eng": "Restore this cue"
+  },
+  "Rétablir toutes les répliques retouchées": {
+    "fra": "Rétablir toutes les répliques retouchées",
+    "eng": "Restore all edited cues"
+  },
+  "Réplique coupée par la synchro : elle ne se déplace pas seule": {
+    "fra": "Réplique coupée par la synchro : elle ne se déplace pas seule",
+    "eng": "Cue cut by the sync: it cannot be moved alone"
+  },
+  "Une réplique glissée emmène toute la suite de la piste (synchro).": {
+    "fra": "Une réplique glissée emmène toute la suite de la piste (synchro).",
+    "eng": "A dragged cue takes everything after it along (sync)."
+  },
+  "Une réplique glissée se déplace seule, entre ses voisines (retouche de cette piste).": {
+    "fra": "Une réplique glissée se déplace seule, entre ses voisines (retouche de cette piste).",
+    "eng": "A dragged cue moves alone, between its neighbours (edit of this track)."
+  },
+  "Une réplique seule (durée, déplacement) se retouche au Conteneur, avec le job exporté de l'épisode": {
+    "fra": "Une réplique seule (durée, déplacement) se retouche au Conteneur, avec le job exporté de l'épisode",
+    "eng": "A single cue (duration, move) is edited in the Container panel, with the episode's exported job"
+  },
+  "coupe en deux « {cue} » (à éviter avec « Cette réplique »)": {
+    "fra": "coupe en deux « {cue} » (à éviter avec « Cette réplique »)",
+    "eng": "splits “{cue}” in two (use “This cue” to avoid it)"
+  },
+  "durée {length} s": {
+    "fra": "durée {length} s",
+    "eng": "duration {length} s"
   }
 }

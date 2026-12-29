@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 
 from core.bluray import analysis_title, require_bluray_opens
 from core.i18n import translate_text
-from core.subtitles.cue_edits import CueEdits, CuePlan
+from core.subtitles.cue_edits import CueEdits, CuePlan, EditedTrack
 from core.subtitles.cues import SubtitleCueTrack
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner
@@ -224,6 +224,7 @@ class SyncStudioDialog(QDialog):
         listen_memory: ListenMemory | None = None,
         ocr_enabled: bool = True,
         ocr_review: Callable[[], None] | None = None,
+        cue_edits: bool = True,
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
 
@@ -256,6 +257,8 @@ class SyncStudioDialog(QDialog):
         validée (répliques placées autrement signalées) ; `edit_scope` = pistes que déplacerait une édition
         (``SCOPE_*`` de ``sync_studio_subtitles``) ; `host_state` = (lecture, remise) de l'état d'un appelant qui
         enregistre chaque réglage aussitôt : rendu tel quel par Annuler / Rétablir ;
+        `cue_edits` = retouches des répliques admises (durée, déplacement d'une seule) : rendues par ``edits``, à écrire
+        sur la piste par l'appelant à la validation ;
         `rewrite_disabled` = coupes et cadence refusées au lancement (mode conteneur, réécriture désactivée).
 
         Écoute : `listen_plan` = sortie si la synchro du studio était validée (``None`` : pas d'écoute proposée) ;
@@ -316,6 +319,7 @@ class SyncStudioDialog(QDialog):
         self._cue_cache = cue_cache
         self._cue_counts = {"ref": reference_element_count, "tgt": target_element_count}
         self._cue_role_messages: dict[str, str] = {}
+        self._cue_edits_allowed = cue_edits
         #: Retouches des répliques de la cible (brouillon : reportées sur la piste à la validation, par l'appelant).
         self.edits: CueEdits = (target_entry.subtitle_edits if target_entry.is_subtitle else None) or CueEdits()
 
@@ -386,7 +390,7 @@ class SyncStudioDialog(QDialog):
         self._tgt_cues: list = []
         self._instants: dict[str, tuple[tuple[float, str], ...]] = {}
         #: Répliques prévues en sortie par rôle : lecture et plan dont elles viennent, piste obtenue.
-        self._planned: dict[str, tuple[list, CuePlan, SubtitleCueTrack]] = {}
+        self._planned: dict[str, tuple[list, CuePlan, SubtitleCueTrack, EditedTrack]] = {}
         self._is_sub_sync_running: bool = False
         from ui.widgets.subtitle_images import SubtitleImages
 
@@ -895,6 +899,11 @@ class SyncStudioDialog(QDialog):
             self.cues.shift_requested.connect(self._on_cue_shift_requested)
             self.cues.rematch_requested.connect(self._run_pairing)
             self.cues.calibration_edited.connect(self._on_calibration_edited)
+            self.cues.edits_changed.connect(self.apply_edits)
+            self.cues.edit_refused.connect(self._on_listen_status)
+            if not self._cue_edits_allowed:
+                self.cues.view.retouch_notice = translate_text(
+                    "Une réplique seule (durée, déplacement) se retouche au Conteneur, avec le job exporté de l'épisode")
             self.cues.positions_refreshed.connect(self._refresh_edit_scope)
             self.axis: TimelineAxis = self.cues.view.axis
             wc_layout.addLayout(self._build_edit_row(self.cues))
@@ -947,6 +956,10 @@ class SyncStudioDialog(QDialog):
         # Astuce d'interaction
         self.hint_lbl = QLabel(
             "💡 " + (translate_text(
+                "Glisser une réplique : elle et la suite, ou elle seule • Ses bords : sa durée • Ctrl + glisser : tout le "
+                "segment • Double-clic : aligner le couple • Maj + glisser : coupe (avec Ctrl : blanc) • Ctrl + Molette : "
+                "zoomer"
+            ) if self._cue_mode and self._cue_edits_allowed else translate_text(
                 "Glisser une réplique : elle et la suite • Ctrl + glisser : tout le segment • Double-clic : aligner le "
                 "couple • Maj + glisser : coupe (avec Ctrl : blanc) • Ctrl + Molette : zoomer"
             ) if self._cue_mode else translate_text(
@@ -1424,6 +1437,27 @@ class SyncStudioDialog(QDialog):
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.activated.connect(step)
             row.addWidget(button)
+        self._move_buttons: list[QPushButton] = []
+        if self._cue_edits_allowed:
+            row.addSpacing(_scale(8))
+            title = QLabel(translate_text("Déplacer :"))
+            title.setStyleSheet(f"color: {_C.TEXT_SEC}; font-size: {_font_px(11)}px;")
+            row.addWidget(title)
+            choice = QButtonGroup(self)
+            for alone, label, tip in (
+                (False, translate_text("La suite"), translate_text(
+                    "Une réplique glissée emmène toute la suite de la piste (synchro).")),
+                (True, translate_text("Cette réplique"), translate_text(
+                    "Une réplique glissée se déplace seule, entre ses voisines (retouche de cette piste).")),
+            ):
+                button = _secondary_button(label, padding_h=10)
+                button.setCheckable(True)
+                button.setChecked(not alone)
+                button.setToolTip(tip)
+                button.clicked.connect(lambda _checked, value=alone: self._set_move_alone(value))
+                choice.addButton(button)
+                self._move_buttons.append(button)
+                row.addWidget(button)
         row.addStretch()
         self.scope_lbl = QLabel("")
         self.scope_lbl.setStyleSheet(f"color: {_C.TEXT_SEC}; font-size: {_font_px(10)}px;")
@@ -1435,7 +1469,7 @@ class SyncStudioDialog(QDialog):
         """Synchro gérée ailleurs : décalage, gestes et zones sans effet."""
         self.spin_shift.setEnabled(enabled)
         if self.cues is not None:
-            for button in self._create_buttons.values():
+            for button in (*self._create_buttons.values(), *self._move_buttons):
                 button.setEnabled(enabled)
             self._refresh_undo_buttons()
 
@@ -1445,8 +1479,9 @@ class SyncStudioDialog(QDialog):
 
     def _refresh_edit_scope(self) -> None:
         if self._edit_scope is not None and not self._closing:
+            alone = self.cues is not None and self.cues.view.move_alone
             self._scope = self._edit_scope(self)
-            self.scope_lbl.setText(scope_text(self._scope))
+            self.scope_lbl.setText(scope_text(self._scope, alone=alone))
             self._refresh_rewrite_notice()
 
     def _refresh_rewrite_notice(self) -> None:
@@ -1456,6 +1491,11 @@ class SyncStudioDialog(QDialog):
         own = bool(plan.converted or plan.edits) and self._scope == SCOPE_TRACK
         self.rewrite_notice.setVisible(
             self._cue_mode and self._rewrite_disabled and not own and not is_linear(self.current_calibration))
+
+    def _set_move_alone(self, alone: bool) -> None:
+        assert self.cues is not None
+        self.cues.view.move_alone = alone
+        self._refresh_edit_scope()
 
     def _on_calibration_edited(self, calibration: SyncCalibration) -> None:
         """Geste de la frise appliqué au brouillon ; la vue ne bouge pas."""
@@ -1549,7 +1589,7 @@ class SyncStudioDialog(QDialog):
         if self.cues is None:
             self._show_subtitle_cues()
         elif self._tgt_cues:
-            self.cues.set_target_cues(shown)
+            self.cues.set_target_cues(shown, self._editable_track())
             if self._paired:
                 self._run_pairing()
 
@@ -1568,14 +1608,22 @@ class SyncStudioDialog(QDialog):
         return replace(CuePlan.of(self.target_entry), edits=self.edits)
 
     def _planned_track(self, role: str) -> SubtitleCueTrack:
+        return self._planned_role(role)[2]
+
+    def _editable_track(self) -> EditedTrack | None:
+        """Répliques de la cible à retoucher (``None`` : non admis ici)."""
+        return self._planned_role("tgt")[3] if self._cue_edits_allowed else None
+
+    def _planned_role(self, role: str) -> tuple[list, CuePlan, SubtitleCueTrack, EditedTrack]:
         entry, cues = ((self.reference_entry, self._ref_cues) if role == "ref" else (self.target_entry, self._tgt_cues))
         plan, known = self._cue_plan(role), self._planned.get(role)
         if known is None or known[0] is not cues or known[1] != plan:
             codec = getattr(entry, "orig_codec", "") or getattr(entry, "codec", "")
             read = SubtitleCueTrack("bitmap" if subtitle_kind(codec) == "image" else "text", codec, "", None, tuple(cues),
                                     instants=self._instants.get(role, ()))
-            known = self._planned[role] = (cues, plan, plan.applied(read))
-        return known[2]
+            view = plan.view(read)
+            known = self._planned[role] = (cues, plan, plan.applied(read, view), view)
+        return known
 
     def _planned_cues(self, role: str) -> list:
         """Répliques d'un rôle telles que la sortie les écrira (axe source)."""
@@ -1820,6 +1868,14 @@ class SyncStudioDialog(QDialog):
             remove = menu.addAction(translate_text("Retirer cette coupe") if zone.kind == CUT
                                     else translate_text("Retirer ce blanc"))
             actions[remove] = lambda: cues.view.remove_zone(zone)
+        row, cues.view.context_row = cues.view.context_row, None
+        track = self._editable_track()
+        if track is not None and self.edits and self.spin_shift.isEnabled():
+            if row is not None and row.edited:
+                actions[menu.addAction(translate_text("Rétablir cette réplique"))] = (
+                    lambda: self.apply_edits(track.restored([row])))
+            actions[menu.addAction(translate_text("Rétablir toutes les répliques retouchées"))] = (
+                lambda: self.apply_edits(CueEdits()))
         if not cues.has_reference:
             if actions:
                 menu.addSeparator()
@@ -1841,6 +1897,8 @@ class SyncStudioDialog(QDialog):
         if self._closing:
             return
         menu = QMenu(self)
+        if self.cues is not None and row.target:
+            self.cues.view.context_row = self.cues.view.edited_row(row.target[0].cue_id)
         actions = self._add_cue_actions(menu, row.pair)
         if actions:
             chosen = self._exec_menu(menu, global_pos)
@@ -2211,7 +2269,7 @@ class SyncStudioDialog(QDialog):
     def _show_subtitle_cues(self) -> None:
         """Répliques affichées sur l'axe du studio : référence projetée par sa position en position absolue."""
         if self.cues is not None:
-            self.cues.set_cues(self._planned_cues("ref"), self._planned_cues("tgt"))
+            self.cues.set_cues(self._planned_cues("ref"), self._planned_cues("tgt"), self._editable_track())
             if not self._paired:
                 self._run_pairing()
         elif self.waveform is not None:

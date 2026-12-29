@@ -142,6 +142,7 @@ def _secondary_button(
         QPushButton:hover{{background:{_C.BG_HOVER};color:{_C.TEXT_PRI};
                            border-color:{_C.BORDER_LT};}}
         QPushButton:pressed{{background:{_C.BG_ACTIVE};}}
+        QPushButton:checked{{background:{_C.BG_ACTIVE};color:{_C.TEXT_PRI};border-color:{_C.ACCENT};}}
         QPushButton:disabled{{background:{_C.BG_DEEP};color:{_C.TEXT_DIM};
                               border-color:{_C.BORDER};}}
     """)

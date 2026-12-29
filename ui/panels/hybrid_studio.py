@@ -2645,6 +2645,7 @@ class HybridStudio(QWidget):
             listen_plan=listen_plan,
             listen_memory=self._listen_memory,
             ocr_enabled=bool(getattr(self.config, "ocr_enabled", True)),
+            cue_edits=False,
         )
         editor.studio_result.connect(
             lambda result: self._apply_studio_result(row, source_index, track, config, result, offset))

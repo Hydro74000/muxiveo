@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QWidget
 
 from core.i18n import translate_text
+from core.subtitles.cue_edits import EditedTrack
 from core.subtitles.cues import SubtitleCue
 from core.subtitles.match import CueId, CuePair, SubtitleComparison, known_pairs
 from core.workflows.cadence import parse_framerate_fraction
@@ -40,8 +41,14 @@ OutputPositions = tuple[SyncCalibration, "SyncCalibration | None"]
 SCOPE_TRACK, SCOPE_SOURCE, SCOPE_AUDIO = "track", "source", "audio"
 
 
-def scope_text(scope: str | None) -> str:
-    """Portée des gestes, affichée avant le premier (vide : inconnue)."""
+def scope_text(scope: str | None, *, alone: bool = False) -> str:
+    """Portée des gestes, affichée avant le premier (vide : inconnue) ; ``alone`` : une réplique se déplace seule."""
+    if alone:
+        return {
+            SCOPE_TRACK: translate_text("Coupes et blancs : cette piste seule."),
+            SCOPE_SOURCE: translate_text("Coupes et blancs : aussi les autres sous-titres de cette source."),
+            SCOPE_AUDIO: translate_text("Coupes et blancs : aussi le son de cette source."),
+        }.get(scope or "", "")
     return {
         SCOPE_TRACK: translate_text("Coupes, blancs et déplacements : cette piste seule."),
         SCOPE_SOURCE: translate_text("Coupes, blancs et déplacements : aussi les autres sous-titres de cette source."),
@@ -107,6 +114,9 @@ class SubtitleStudio(QObject):
     shift_requested = Signal(int, float)
     #: Zone ou réplique déplacée sur la frise : calibration obtenue.
     calibration_edited = Signal(object)
+    #: Bord d'une réplique, ou réplique seule, déplacés sur la frise : retouches obtenues ; refus : raison.
+    edits_changed = Signal(object)
+    edit_refused = Signal(str)
     #: Positions de sortie relues (portée des gestes à relire avec elles).
     positions_refreshed = Signal()
     #: Couples à chercher de nouveau sous la synchro affichée.
@@ -146,6 +156,8 @@ class SubtitleStudio(QObject):
             self.text_panel.hide()
         self.view.shift_dragged.connect(self._on_shift_dragged)
         self.view.calibration_edited.connect(self.calibration_edited)
+        self.view.edits_changed.connect(self.edits_changed)
+        self.view.edit_refused.connect(self.edit_refused)
         self.view.pair_selected.connect(self._on_view_pair_selected)
         self.view.pair_activated.connect(self.align)
         self.pairs_panel.row_selected.connect(self._on_row_selected)
@@ -170,18 +182,20 @@ class SubtitleStudio(QObject):
         """Répliques de la cible que la sortie placerait autrement que la frise."""
         return self._elsewhere
 
-    def set_cues(self, reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue]) -> None:
-        """Répliques lues (chaque côté sur son axe source) ; l'instant demandé reste affiché."""
+    def set_cues(self, reference: Sequence[SubtitleCue], target: Sequence[SubtitleCue],
+                 track: EditedTrack | None = None) -> None:
+        """Répliques lues (chaque côté sur son axe source) ; ``track`` : celles de la cible, à retoucher ; l'instant
+        demandé reste affiché."""
         duration = self.view.axis.visible_duration_ms if self.view.cues("target") else DEFAULT_VISIBLE_MS
-        self.view.set_cues(reference, target)
+        self.view.set_cues(reference, target, track)
         self.view.set_visible_duration(duration)
         self.show_moment(self._moment)
         self._refresh()
         self._positions_timer.start()
 
-    def set_target_cues(self, target: Sequence[SubtitleCue]) -> None:
+    def set_target_cues(self, target: Sequence[SubtitleCue], track: EditedTrack | None = None) -> None:
         """Répliques de la cible retouchées : vue inchangée, couples gardés sauf ceux d'une réplique remplacée."""
-        self.view.set_target_cues(target)
+        self.view.set_target_cues(target, track)
         known = {cue.cue_id for cue in self.view.cues("target")}
         self._set_pairs([pair for pair in self._pairs if known.issuperset(pair.target_ids)])
         self._positions_timer.start()

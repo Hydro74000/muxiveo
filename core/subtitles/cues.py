@@ -93,7 +93,8 @@ class SubtitleCue:
 
     ``text`` : lignes visibles séparées par ``\\n`` (balises retirées) ; ``plain`` : mêmes lignes sur une seule.
     ``cue_id`` = (clé de piste, rang de l'événement brut), gardé par chaque morceau projeté. ``position`` :
-    ``bottom`` (défaut), ``top`` ou ``free`` (milieu, position libre). ``image`` : clé d'état bitmap (phase B).
+    ``bottom`` (défaut), ``top`` ou ``free`` (milieu, position libre). ``image`` : clé d'état bitmap (phase B) ;
+    ``complete`` faux : état d'écran incomplet, qui ne peut être que recopié.
     """
 
     start_ms: float
@@ -106,6 +107,7 @@ class SubtitleCue:
     position: str = field(default="bottom", kw_only=True)
     forced: bool = field(default=False, kw_only=True)
     image: str | None = field(default=None, kw_only=True)
+    complete: bool = field(default=True, kw_only=True)
 
     @property
     def duration_ms(self) -> float:

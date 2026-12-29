@@ -1164,6 +1164,9 @@ class ScreenState(Protocol):
     @property
     def position(self) -> str: ...
 
+    @property
+    def complete(self) -> bool: ...
+
 
 def state_cues(track: PgsTrack, *, origin_ns: int = 0, track_key: str = "",
                observation_end_ms: float | None = None) -> list[SubtitleCue]:
@@ -1187,7 +1190,7 @@ def screen_state_cues(states: Iterable[ScreenState], *, origin_ns: int = 0, trac
         else:
             stop_ms = start_ms + LAST_CUE_DEFAULT_MS
         cues.append(SubtitleCue(start_ms, stop_ms, cue_id=(track_key, rank), position=state.position,
-                                forced=state.forced, image=state.key))
+                                forced=state.forced, image=state.key, complete=state.complete))
     return cues
 
 
