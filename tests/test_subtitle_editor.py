@@ -289,6 +289,30 @@ def test_a_cue_split_then_merged_is_whole_again():
     assert editor.lines[3].whole and _shown(editor)[3][:2] == (7_000, 8_500)
 
 
+def test_parts_merged_without_the_deleted_one_are_not_the_whole_cue():
+    track = _track(_cue(0, 1_000, 2_000, "ABCD", "a"), _cue(1, 5_000, 6_000, "ABCD", "a"), kind="bitmap")
+    editor = CueEditor(track, CuePlan(converted=True))
+    editor.split(editor.lines[0], "AB", "CD")
+    editor.split(editor.lines[1], "C", "D")
+    editor.delete([editor.lines[0]])
+    editor.merge([line for line in editor.lines if line.text in ("C", "D")])
+    left = next(line for line in editor.lines if line.text == "C\nD")
+    assert not left.whole and left.repeats == 1 and left.row.cue.start_ms == 1_500
+    editor.set_text(left, "CD", everywhere=True)
+    assert not editor.plan.corrections
+    kept = CueEditor(track, CuePlan(editor.plan.edits))  # conversion décochée : image entière
+    assert _shown(kept)[0][:2] == (1_000, 2_000)
+
+
+def test_an_empty_correction_everywhere_keeps_the_times_changed_here():
+    editor = _ocr_editor()
+    editor.set_times(editor.lines[0], end_ms=2_100)
+    editor.set_text(editor.lines[0], "", everywhere=True)
+    assert [line.deleted for line in editor.lines] == [True, False, True, False]
+    editor.set_text(editor.lines[2], "Oui.", everywhere=True)
+    assert _shown(editor)[0] == (1_000, 2_100, "Oui.")
+
+
 def test_a_correction_everywhere_replaces_the_same_text_typed_here():
     editor = _ocr_editor()
     editor.set_text(editor.lines[0], "Oui.")

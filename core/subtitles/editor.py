@@ -301,9 +301,9 @@ class CueEditor:
         state = _State(base.edits, tuple(sorted(fixes.items())))
         view = self._view if state == self._state else self._plan(state).view(self._track)
         rows = {(row.units, row.place): row for row in (*view.rows, *view.deleted)}
-        # Écrit partout : la réplique elle-même n'a plus de texte à elle, même identique.
-        changes = [(rows[key], text) for key, (text, everywhere) in wanted.items()
-                   if rows[key].cue.text != text or (everywhere and rows[key].edited)]
+        # Écrit partout : la réplique perd son seul texte à elle, même identique ; ses horaires restent.
+        changes = [(rows[key], None if everywhere else text) for key, (text, everywhere) in wanted.items()
+                   if (rows[key].edited if everywhere else rows[key].cue.text != text)]
         return replace(state, edits=view.with_texts(changes)) if changes else state
 
 
