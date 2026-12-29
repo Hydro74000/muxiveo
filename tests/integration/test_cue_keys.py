@@ -73,6 +73,9 @@ Durée nulle
 00:04.000 --> 00:06.000
 <v Paul>Oui <00:05.000>non
 
+00:07.000 --> 00:07.900
+X {oui} c:\\new {\\an8}ok
+
 00:08.000 --> 00:09.000
 Fin
 """
@@ -82,7 +85,7 @@ def _ffmpeg(*args: str) -> None:
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args], check=True, timeout=120)
 
 
-@pytest.mark.parametrize(("suffix", "text", "rows"), [(".ass", _ASS, 5), (".srt", _SRT, 4), (".vtt", _VTT, 3)])
+@pytest.mark.parametrize(("suffix", "text", "rows"), [(".ass", _ASS, 5), (".srt", _SRT, 4), (".vtt", _VTT, 4)])
 def test_the_same_edits_apply_to_the_three_readings(tmp_path, monkeypatch, suffix, text, rows):
     source, film, extracted = tmp_path / f"t{suffix}", tmp_path / "film.mkv", tmp_path / f"x{suffix}"
     source.write_text(text, encoding="utf-8")
@@ -105,6 +108,8 @@ def test_the_same_edits_apply_to_the_three_readings(tmp_path, monkeypatch, suffi
     def visible(track: EditedTrack) -> list:
         return [row for row in track.rows if row.cue.plain != "Durée nulle"]
 
+    assert len({tuple(row.cue.plain for row in visible(EditedTrack.of(reading))) for reading in readings}) == 1 \
+        or suffix == ".ass"  # le repli garde les commentaires ASS
     # Une retouche de chaque réplique par chaque lecteur, appliquée par tous les autres : même résultat partout.
     for reading in readings:
         track = EditedTrack.of(reading)

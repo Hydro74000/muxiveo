@@ -83,7 +83,7 @@ def test_bounds_change_nothing_else_and_come_back():
     after = _with(track, track.retimed(track.rows[1], start_ms=2500, end_ms=4400))
     assert _shown(after) == [(1000, 2000, "Un deux"), (2500, 4400, "Trois quatre"), (5000, 6000, "Cinq")]
     assert after.cues[0] is track.source[0] and after.cues[2] is track.source[2]
-    assert after.cues[1].cue_id == ("t#0#retouche", 1000) and after.rows[1].edited
+    assert after.cues[1].cue_id == ("t#0#retouche:1", 0) and after.rows[1].edited
     after = _with(after, after.retimed(after.rows[1], start_ms=3000))
     assert after.edits.groups[0].origins[0].start_ms is None  # revenue à la valeur du fichier
     assert not after.retimed(after.rows[1], end_ms=4000)
@@ -146,6 +146,17 @@ def test_a_merged_cue_split_again_keeps_each_style():
     inside = joined.split(joined.rows[0], 3500, "Un deux trois", "quatre")
     assert [(item.first, item.last) for item in inside.groups[0].results] == [(0, 1), (1, 1)]
     assert _shown(_with(track, inside))[:2] == [(1000, 3500, "Un deux trois"), (3500, 4000, "quatre")]
+
+
+def test_a_split_merge_gives_each_position_back_unless_chosen():
+    track = EditedTrack((_cue(1000, 2000, "A", 0), _cue(2000, 3000, "B", 1, position="top")))
+    joined = _with(track, track.merged(track.rows))
+    assert joined.rows[0].cue.position == "bottom"
+    apart = _with(track, joined.split(joined.rows[0], 2000, "A", "B"))
+    assert [row.cue.position for row in apart.rows] == ["bottom", "top"]
+    raised = _with(track, joined.with_top(joined.rows[0], True))
+    apart = _with(track, raised.split(raised.rows[0], 2000, "A", "B"))
+    assert [row.cue.position for row in apart.rows] == ["top", "top"]
 
 
 def test_merge_of_overlapping_cues_covers_both():

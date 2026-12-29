@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from core.workflows.preparation_cache import FileIdentity, PreparationCache
 
 #: Version du lecteur : toute évolution du résultat invalide les répliques mémorisées.
-READER_VERSION = 2
+READER_VERSION = 3
 
 #: Sous-titres image : la synchro par répliques exige une piste texte.
 IMAGE_SUBTITLES_UNSUPPORTED = "Sous-titres image (PGS, VobSub…) : aucune réplique texte à lire."
@@ -839,6 +839,8 @@ def ffmpeg_cues(path: Path, selector: int | str | None, *, ffmpeg: str, run: Run
             else str(result.stderr)
         raise ffmpeg_failure(err, selector, path)
     text = result.stdout.decode("utf-8", errors="replace") if isinstance(result.stdout, bytes) else str(result.stdout)
+    # WebVTT : accolades et barres obliques inverses échappées par FFmpeg dans son texte intermédiaire.
+    text = text.replace("\\{{}", "{").replace("\\\u2060", "\\")
     cues, instants, _canvas = parse_subtitle_events(text, ".srt", track_key)
     if extraction is not None:
         shift = (extraction.base_s - extraction.origin_s) * 1000.0

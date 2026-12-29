@@ -282,7 +282,9 @@ def _fields(value: Any, required: set[str], optional: Iterable[str] = ()) -> dic
 # ── Résolution ──────────────────────────────────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class ResolvedGroup:
-    """Groupe et rangs des événements de chacune de ses origines ; ``reason`` non vide : groupe entier ignoré."""
+    """Groupe et rangs des événements de chacune de ses origines ; ``reason`` non vide : groupe entier ignoré.
+    Des jumelles de fins différentes gardent chacune ses bornes non retouchées : celle qui n'aurait plus de durée n'est
+    pas écrite, une autre au moins l'est toujours."""
 
     group: CueGroup
     events: tuple[tuple[int, ...], ...] = ()
@@ -522,7 +524,7 @@ class EditedTrack:
         return replace(
             unit.cue, start_ms=start if piece.start_ms is None else piece.start_ms,
             end_ms=end if piece.end_ms is None else piece.end_ms, text=text, plain=" ".join(lines), lines=lines,
-            cue_id=((unit.cue.cue_id[0] if unit.cue.cue_id else "") + "#retouche", lead.order * 1000 + place),
+            cue_id=(f"{unit.cue.cue_id[0] if unit.cue.cue_id else ''}#retouche:{lead.order}", place),
             position=unit.cue.position if piece.top is None else "top" if piece.top else "bottom",
             image=unit.cue.image if piece.first == piece.last else None)
 
@@ -576,7 +578,7 @@ class EditedTrack:
         draft.pieces[index:index + 1] = [
             replace(piece, last=left, end_ms=at_ms, text=before_text),
             replace(piece, first=right, start_ms=at_ms, text=after_text,
-                    top=self._top(right, row.cue.position == "top"))]
+                    top=None if piece.top is None else self._top(right, piece.top))]
         return self._closed(draft)
 
     def merged(self, rows: Sequence[EditedRow]) -> CueEdits:
