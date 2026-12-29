@@ -1,12 +1,14 @@
 """Recalage d'une piste image sous une calibration. PGS : chaque époque recopiée à l'identique (instants translatés)
 jusqu'au premier jeu que la recopie ne reproduit pas, présentations suivantes régénérées en jeux autonomes suivis d'un
-effacement. VobSub : un paquet SPU autonome par morceau d'état."""
+effacement. VobSub : un paquet SPU autonome par morceau d'état. États retouchés (``spans``) : régénérés à leurs
+nouvelles bornes, ou retirés."""
 from __future__ import annotations
 
 import bisect
 import math
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 
 from core.bluray_p7.pgs import END, EPOCH_START, ODS, PCS, PDS, WDS
 from core.workflows.sync_calibration import SyncCalibration
@@ -33,8 +35,41 @@ _NEXT_ODS_HEADER = 4
 _COLOUR_CACHE = 4096
 
 
+#: Recouvrement laissé entre deux états dont l'un est retouché (retouches arrondies à 1 µs).
+_SPAN_TOLERANCE_NS = 1_000
+#: Bornes d'un état retouché (ns, instants bruts ; fin ``None`` : ouverte) ; ``None`` : état supprimé.
+Span = tuple[int, int | None]
+
+
 class PgsRetimeError(SubtitleSyncError):
-    """Piste PGS impossible à recaler sans perte (image incomplète à régénérer)."""
+    """Piste PGS impossible à recaler sans perte (image incomplète à régénérer). ``states`` : rangs des états de la
+    même époque, jusqu'à elle."""
+
+    def __init__(self, message: str, states: Sequence[int] = ()) -> None:
+        super().__init__(message)
+        self.states = frozenset(states)
+
+
+class _Incomplete(Exception):
+    """Image incomplète à régénérer, et son jeu."""
+
+    def __init__(self, message: str, display_set: PgsDisplaySet) -> None:
+        super().__init__(message)
+        self.display_set = display_set
+
+
+def edited_spans(states: Sequence[PgsScreenState | VobSubScreenState],
+                 asked: Mapping[int, Span | None]) -> dict[int, Span | None]:
+    """États à réécrire (rang → bornes) : ceux de ``asked``, et ceux qu'ils recouvrent ou qui les recouvrent, arrêtés
+    au début du suivant (une seule image à la fois)."""
+    spans = dict(asked)
+    live = [(span[0], rank, span[1]) for rank, state in enumerate(states)
+            if (span := spans.get(rank, (state.start_ns, state.end_ns))) is not None]
+    live.sort(key=lambda item: item[:2])
+    for (start, rank, end), (following, other, _end) in zip(live, live[1:]):
+        if (rank in asked or other in asked) and (end is None or end > following + _SPAN_TOLERANCE_NS):
+            spans[rank] = (start, following) if following > start else None
+    return spans
 
 
 _Window = tuple[int, int, int, int, int]  # identifiant, x, y, largeur, hauteur
@@ -111,16 +146,21 @@ class _End:
 
 
 def retime_pgs(track: PgsTrack, calibration: SyncCalibration, *, origin_ns: int = 0,
-               grid_ns: int = DEFAULT_GRID_NS, check: Callable[[], None] | None = None) -> PgsRetime:
+               grid_ns: int = DEFAULT_GRID_NS, check: Callable[[], None] | None = None,
+               spans: Mapping[int, Span | None] | None = None) -> PgsRetime:
     """Piste PGS (instants bruts, origine ``origin_ns`` retirée pour l'axe source) → jeux sur l'axe de sortie de
-    ``calibration`` ; ``check`` : annulation. Image incomplète à régénérer : :class:`PgsRetimeError`."""
-    return _Retimer(track, calibration, origin_ns, grid_ns, check).run()
+    ``calibration`` ; ``check`` : annulation ; ``spans`` : états retouchés (:func:`edited_spans`). Image incomplète à
+    régénérer : :class:`PgsRetimeError`."""
+    return _Retimer(track, calibration, origin_ns, grid_ns, check, spans or {}).run()
 
 
 class _Retimer:
     def __init__(self, track: PgsTrack, calibration: SyncCalibration, origin_ns: int, grid_ns: int,
-                 check: Callable[[], None] | None) -> None:
+                 check: Callable[[], None] | None, spans: Mapping[int, Span | None]) -> None:
         self.track = track
+        self.spans = {id(track.states[rank]): span for rank, span in spans.items()}
+        self.occupied = sorted((span[0], math.inf if span[1] is None else span[1])
+                               for span in spans.values() if span is not None)
         self.calibration = calibration
         self.origin_ns = origin_ns
         self.grid_ns = grid_ns
@@ -163,6 +203,11 @@ class _Retimer:
         if end is not None and end_ns is not None and abs((end - start) - (end_ns - start_ns)) > _TOLERANCE_NS:
             return None
         return start - (start_ns - self.origin_ns)
+
+    def _covered(self, display_set: PgsDisplaySet) -> bool:
+        """Jeu présenté pendant une image retouchée : écrit, il l'effacerait."""
+        index = bisect.bisect_right(self.occupied, (display_set.time_ns, math.inf)) - 1
+        return index >= 0 and _presents(display_set) and display_set.time_ns < self.occupied[index][1]
 
     def _copyable(self, state: PgsScreenState) -> bool:
         """État reproduit par la recopie : un morceau non écrêté de même durée, tous ses jeux au même décalage."""
@@ -213,7 +258,12 @@ class _Retimer:
         for sets, count in zip(groups, counts):
             if self.check is not None:
                 self.check()
-            self._group(sets, count)
+            try:
+                self._group(sets, count)
+            except _Incomplete as exc:
+                members = {item.index for item in sets[:sets.index(exc.display_set) + 1]}
+                raise PgsRetimeError(str(exc), [rank for rank, state in enumerate(self.track.states)
+                                                if state.display_sets[0] in members]) from None
         return self._finish(copied)
 
     def _groups(self, order: list[PgsDisplaySet]) -> list[list[PgsDisplaySet]]:
@@ -251,8 +301,11 @@ class _Retimer:
                 break
             state = self.state_of.get(display_set.index)
             if state is not None:
-                if self.opening.get(display_set.index) is state and not _zero(state) and not self._copyable(state):
+                if id(state) in self.spans or (self.opening.get(display_set.index) is state and not _zero(state)
+                                               and not self._copyable(state)):
                     break
+            elif self._covered(display_set):
+                break
             elif self._imaged(display_set):
                 end = self._end(display_set)
                 if end != display_set.time_ns and self._single(display_set.time_ns, end) is None:
@@ -328,16 +381,24 @@ class _Retimer:
         raise AssertionError("présentation absente du rejeu")
 
     def _regenerate(self, display_set: PgsDisplaySet) -> None:
-        pieces = [piece for piece in self._pieces(display_set.time_ns, self._end(display_set))
+        state = self.state_of.get(display_set.index)
+        start_ns, end_ns = display_set.time_ns, self._end(display_set)
+        if state is not None and id(state) in self.spans:
+            span = self.spans[id(state)]
+            if span is None or self.opening.get(display_set.index) is not state:  # une présentation pour tout l'état
+                return
+            start_ns, end_ns = span
+        elif state is None and self._covered(display_set):
+            return
+        pieces = [piece for piece in self._pieces(start_ns, end_ns)
                   if piece[1] is None or self._cell(piece[1]) > self._cell(piece[0])]
         if not pieces:
             return
         shot = self._shot(display_set)
-        state = self.state_of.get(display_set.index)
         if not shot.complete or (state is not None and not state.complete):
-            raise PgsRetimeError(
+            raise _Incomplete(
                 f"PGS : image incomplète à {to_source_axis(display_set.time_ns, self.origin_ns) / 1000:.3f} s, "
-                "impossible à recaler sans perte (coupe, cadence, écrêtage ou ressource perdue).")
+                "impossible à recaler sans perte (coupe, cadence, écrêtage ou ressource perdue).", display_set)
         if not shot.placements:
             return
         if state is not None:
@@ -601,15 +662,16 @@ class VobSubRetimeError(SubtitleSyncError):
 class RetimedSpuPacket:
     """Paquet SPU de la piste recalée : instant et ``BlockDuration`` (ns, axe de sortie) ; image de ``state``
     affichée dès le début du paquet, arrêtée après ``stop_ticks`` unités SPU (``None`` : jusqu'au paquet suivant ou
-    ouverte) ; octets construits à la demande."""
+    ouverte) ; octets construits à la demande. ``copied`` : paquet d'origine, tel quel."""
 
     time_ns: int
     duration_ns: int | None
     state: VobSubScreenState
     stop_ticks: int | None
+    copied: bool = False
 
     def payload(self) -> bytes:
-        return _spu_payload(self.state, self.stop_ticks)
+        return self.state.payload if self.copied else _spu_payload(self.state, self.stop_ticks)
 
 
 @dataclass(frozen=True)
@@ -624,29 +686,45 @@ class VobSubRetime:
 
 
 def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns: int = 0,
-                  grid_ns: int = DEFAULT_GRID_NS, check: Callable[[], None] | None = None) -> VobSubRetime:
+                  grid_ns: int = DEFAULT_GRID_NS, check: Callable[[], None] | None = None,
+                  spans: Mapping[int, Span | None] | None = None) -> VobSubRetime:
     """Piste VobSub (instants bruts, origine ``origin_ns`` retirée pour l'axe source) → un paquet autonome par
     morceau d'état (registres explicites, octets d'origine recopiés à leur place) ; début arrondi au-dessus sur
     ``grid_ns``, arrêt au-dessous en unités SPU (jamais au-delà du morceau) ; morceau plus court qu'une unité : omis,
     signalé ; plus long que :data:`MAX_SPU_TICKS` : scindé ; dernier paquet d'un morceau suivi sans écart d'un autre :
-    remplacé par lui (aucun arrêt, aucun clignotement)."""
+    remplacé par lui (aucun arrêt, aucun clignotement). ``spans`` : états retouchés (:func:`edited_spans`). Image
+    incomplète : son paquet recopié s'il ne porte qu'elle et n'est que translaté, sinon refus."""
     if not 0 < grid_ns < _tick_ns(MAX_SPU_TICKS - 1):
         raise ValueError(f"grille de {grid_ns} ns hors des bornes du recalage VobSub")
     warnings: list[str] = BoundedWarnings()
-    pieces: list[tuple[VobSubScreenState, int, int | None]] = []
-    regenerated = removed = omitted = 0
+    pieces: list[tuple[VobSubScreenState, int, int | None, bool]] = []
+    regenerated = omitted = 0
 
     def ceil(time_ns: int) -> int:
         return -(-time_ns // grid_ns) * grid_ns
 
-    for state in sorted(track.states, key=lambda item: item.start_ns):
+    spans = spans or {}
+    alone = Counter(packet for state in track.states for packet in state.packets)
+    states = [state if rank not in spans else replace(state, start_ns=span[0], end_ns=span[1])
+              for rank, state in enumerate(track.states) if (span := spans.get(rank, (0, None))) is not None]
+    removed = len(track.states) - len(states)
+    unchanged = {id(state) for state in track.states}
+    for state in sorted(states, key=lambda item: item.start_ns):
         if check is not None:
             check()
         end_ms = math.inf if state.end_ns is None else to_source_axis(state.end_ns, origin_ns)
-        found = [(_ns(a), None if math.isinf(b) else _ns(b))
-                 for a, b, _source in calibration.source_intervals(to_source_axis(state.start_ns, origin_ns), end_ms)]
+        start_ms = to_source_axis(state.start_ns, origin_ns)
+        intervals = list(calibration.source_intervals(start_ms, end_ms))
+        found = [(_ns(a), None if math.isinf(b) else _ns(b)) for a, b, _source in intervals]
         if not found:
             removed += 1
+            continue
+        if (not state.complete and len(intervals) == 1 and state.packets == (state.packet,) and alone[state.packet] == 1
+                and id(state) in unchanged and abs(intervals[0][2] - start_ms) < 1e-3
+                and (math.isinf(end_ms) or abs(intervals[0][1] - intervals[0][0] - (end_ms - start_ms)) < 1e-3)):
+            lead = track.packets[state.packet].time_ns - state.start_ns
+            pieces.append((state, found[0][0] + lead, found[0][1], True))
+            regenerated += 1
             continue
         if not state.complete:
             raise VobSubRetimeError(
@@ -659,14 +737,17 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
                 warnings.append(f"VobSub : morceau de l'image de {to_source_axis(state.start_ns, origin_ns) / 1000:.3f}"
                                 f" s placé à {start_ns / 1e9:.3f} s, plus court qu'une unité SPU après arrondi, omis.")
             else:
-                pieces.append((state, start_ns, end_ns))
+                pieces.append((state, start_ns, end_ns, False))
     # À rebours : le dernier paquet d'un morceau est remplacé par le suivant si celui-ci commence à sa fin.
     written: list[list[RetimedSpuPacket]] = [[] for _ in pieces]
     for rank in range(len(pieces) - 1, -1, -1):
         if check is not None:
             check()
-        state, start_ns, end_ns = pieces[rank]
+        state, start_ns, end_ns, copied = pieces[rank]
         first = ceil(start_ns)
+        if copied:
+            written[rank] = [RetimedSpuPacket(first, None if end_ns is None else end_ns - first, state, None, True)]
+            continue
         if end_ns is None:
             written[rank] = [RetimedSpuPacket(first, None, state, None)]
             continue
@@ -690,6 +771,8 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
         for packet in packets:
             if check is not None:
                 check()
+            if packet.copied:
+                continue
             if packet.state is not reference[0]:  # morceaux d'un état consécutifs : répétitions lues une fois
                 reference = (packet.state, field_runs(packet.state.payload, packet.state.area, packet.state.offsets))
             _check_fields(packet, reference[1])  # champs lus autrement une fois régénérés : refus avant toute écriture
@@ -773,6 +856,6 @@ def _spu_payload(state: VobSubScreenState, stop_ticks: int | None) -> bytes:
 
 
 __all__ = [
-    "DEFAULT_GRID_NS", "MAX_SPU_TICKS", "PgsRetime", "PgsRetimeError", "RetimedDisplaySet", "RetimedSpuPacket",
-    "VobSubRetime", "VobSubRetimeError", "retime_pgs", "retime_vobsub",
+    "DEFAULT_GRID_NS", "MAX_SPU_TICKS", "PgsRetime", "PgsRetimeError", "RetimedDisplaySet", "RetimedSpuPacket", "Span",
+    "VobSubRetime", "VobSubRetimeError", "edited_spans", "retime_pgs", "retime_vobsub",
 ]

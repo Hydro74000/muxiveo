@@ -26,6 +26,8 @@ _SAME_MS = 0.5
 REASON_NOT_FOUND = "réplique d'origine introuvable"
 REASON_AMBIGUOUS = "répliques d'origine confondues"
 REASON_TIMES = "horaires impossibles"
+REASON_INCOMPLETE = "image incomplète"
+REASON_IMAGE = "texte, scission et fusion sans effet sur une piste gardée en image"
 
 _BLOCK = re.compile(r"\{[^}]*\}")
 _ESCAPE = re.compile(r"\\[hNn]")
@@ -299,8 +301,12 @@ class ResolvedGroup:
     @property
     def warning(self) -> str:
         """Motif d'un groupe ignoré, horodaté (axe source)."""
-        sign = "-" if self.start_ms < 0 else ""
-        return f"Retouche non appliquée à {sign}{format_time(abs(self.start_ms))} : {self.reason}."
+        return unapplied(self.start_ms, self.reason)
+
+
+def unapplied(start_ms: float, reason: str) -> str:
+    """Avertissement d'une retouche non appliquée, horodaté (axe source)."""
+    return f"Retouche non appliquée à {'-' if start_ms < 0 else ''}{format_time(abs(start_ms))} : {reason}."
 
 
 def resolve_edits(edits: CueEdits, events: Sequence[CueEvent], *, composed: bool = True) -> list[ResolvedGroup]:
@@ -489,6 +495,22 @@ class EditedTrack:
     def origins(self, row: EditedRow) -> tuple[SubtitleCue, ...]:
         """Répliques du fichier dont celle-ci est tirée."""
         return tuple(self._units[unit].cue for unit in row.units)
+
+    def image_bounds(self) -> dict[int, tuple[float | None, float | None] | None]:
+        """Piste gardée en image : bornes retouchées de ses états (rang de lecture ; borne ``None`` : celle du
+        fichier), ``None`` pour un état supprimé. Jumelle qui n'aurait plus de durée : supprimée."""
+        deleted = {row.units[0] for row in self.deleted}
+        changed: dict[int, tuple[float | None, float | None] | None] = {}
+        for unit, (group, units) in self._groups.items():
+            origin = group.origins[units.index(unit)]
+            for rank in self._units[unit].members:
+                start = self._events[rank].start_ms if origin.start_ms is None else origin.start_ms
+                end = self._events[rank].end_ms if origin.end_ms is None else origin.end_ms
+                if unit in deleted:
+                    changed[rank] = None
+                elif (origin.start_ms, origin.end_ms) != (None, None):
+                    changed[rank] = (origin.start_ms, origin.end_ms) if end > start else None
+        return changed
 
     # ── Lecture d'un groupe ─────────────────────────────────────────────────────────────────────────────────────
     def _open(self, units: Iterable[int]) -> _Draft:

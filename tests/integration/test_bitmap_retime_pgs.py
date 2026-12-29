@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from core.subtitles.bitmap_retime import retime_pgs
+from core.subtitles.bitmap_retime import edited_spans, retime_pgs
 from core.workflows.cadence import CadenceMismatch, CadenceType
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from tests.test_subtitles_pgs import GLYPH, WHITE, YELLOW, S, clear, end, ods, pcs, pds, show, stamped, sup, wds
@@ -35,10 +35,11 @@ def _frame(path: Path, time_s: float, background: str = "black") -> np.ndarray:
     return np.frombuffer(result.stdout, np.uint8).reshape(PLANE[1], PLANE[0], 3)
 
 
-def _check(tmp_path: Path, sets, calibration: SyncCalibration, pairs, blanks) -> None:
+def _check(tmp_path: Path, sets, calibration: SyncCalibration, pairs, blanks, asked=None) -> None:
     source = tmp_path / "source.sup"
     source.write_bytes(sup(*sets))
-    result = retime_pgs(track_from_segments(stamped(*sets)), calibration)
+    track = track_from_segments(stamped(*sets))
+    result = retime_pgs(track, calibration, spans=edited_spans(track.states, asked or {}))
     output = tmp_path / "output.sup"
     output.write_bytes(sup(*((item.time_ns / S, item.segments()) for item in result.display_sets)))
     for before, after in pairs:  # deux fonds : un pixel transparent n'y prend pas la même valeur qu'un pixel opaque
@@ -61,6 +62,14 @@ def test_silence_and_cut_render_like_the_source(tmp_path) -> None:
             (14.0, clear(plane=PLANE)))
     calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(10_000, 5_000), SyncSegment(13_500, 3_000)))
     _check(tmp_path, sets, calibration, pairs=((9.5, 9.5), (11.0, 16.0), (13.2, 18.2)), blanks=(12.5, 17.5, 18.7))
+
+
+def test_edited_and_deleted_images_render_like_the_source(tmp_path) -> None:
+    again = [pcs([(0, 0, False, 300, 100)], plane=PLANE, state=0), wds([(0, 300, 100, 4, 2)]), end()]
+    sets = ((1.0, _show(plane=PLANE, x=100, y=400)), (3.0, clear(plane=PLANE)), (5.0, again), (7.0, clear(plane=PLANE)),
+            (8.0, _show(GLYPH[::-1], plane=PLANE, x=200, y=200)), (9.0, clear(plane=PLANE)))
+    _check(tmp_path, sets, SyncCalibration.linear(500), asked={0: (S // 2, 4 * S), 2: None},
+           pairs=((2.0, 1.2), (2.0, 4.3), (6.0, 5.8), (6.0, 7.3)), blanks=(4.8, 7.8, 9.0))
 
 
 def test_palette_fade_under_a_cadence_renders_like_the_source(tmp_path) -> None:

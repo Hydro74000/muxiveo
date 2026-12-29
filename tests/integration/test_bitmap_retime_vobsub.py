@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from core.subtitles.bitmap_retime import retime_vobsub
+from core.subtitles.bitmap_retime import edited_spans, retime_vobsub
 from core.subtitles.vobsub import track_from_blocks
 from core.workflows.cadence import CadenceMismatch, CadenceType
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
@@ -30,13 +30,13 @@ def _frame(path: Path, time_s: float, background: str) -> np.ndarray:
     return np.frombuffer(result.stdout, np.uint8).reshape(PLANE[1], PLANE[0], 3)
 
 
-def _check(tmp_path: Path, blocks, calibration: SyncCalibration, pairs, blanks) -> None:
+def _check(tmp_path: Path, blocks, calibration: SyncCalibration, pairs, blanks, asked=None) -> None:
     """``blocks`` : ``(instant ms, durée ms ou None, paquet)``."""
     source = tmp_path / "source.mks"
     _mkv(source, blocks)
     track = track_from_blocks([(time_ms * 1_000_000, None if duration is None else duration * 1_000_000, payload)
                                for time_ms, duration, payload in blocks], PRIVATE)
-    result = retime_vobsub(track, calibration)
+    result = retime_vobsub(track, calibration, spans=edited_spans(track.states, asked or {}))
     output = tmp_path / "output.mks"
     _mkv(output, [(packet.time_ns // 1_000_000,
                    None if packet.duration_ns is None else round(packet.duration_ns / 1_000_000), packet.payload())
@@ -56,6 +56,12 @@ def test_a_cut_and_a_silence_render_like_the_source(tmp_path) -> None:
     calibration = SyncCalibration((SyncSegment(0, 0), SyncSegment(1_500, -1_000), SyncSegment(6_000, 4_000)))
     _check(tmp_path, blocks, calibration, pairs=((1.2, 1.2), (2.8, 1.8), (5.5, 4.5), (6.5, 10.5)),
            blanks=(2.3, 5.5, 12.5))
+
+
+def test_edited_and_deleted_images_render_like_the_source(tmp_path) -> None:
+    blocks = [(1000, None, shown(180)), (5000, None, shown(180, x=300)), (9000, None, shown(180, x=200))]
+    _check(tmp_path, blocks, SyncCalibration.linear(500), asked={0: (500_000_000, 4_000_000_000), 1: None},
+           pairs=((1.5, 1.2), (1.5, 4.3), (9.5, 10.0)), blanks=(4.8, 6.0, 12.5))
 
 
 def test_chg_colcon_under_a_cadence_renders_like_the_source(tmp_path) -> None:

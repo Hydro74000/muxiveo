@@ -3,8 +3,9 @@
 DefaultDuration), blocs produits au fil de l'écriture."""
 from __future__ import annotations
 
+import math
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -16,13 +17,15 @@ from core.matroska.ids import (
 from core.matroska.mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaMuxTrack
 from core.matroska.reader import MatroskaBlock, MatroskaReader, MatroskaTrack
 from core.matroska.writer import MatroskaWriter
+from core.workflows.subtitle_sync import format_time
 
-from .bitmap_retime import retime_pgs, retime_vobsub
-from .cues import CANCELLED_MESSAGE, SubtitleSyncError
-from .pgs import PGS_CODEC_ID, PgsTrack
+from .bitmap_retime import PgsRetime, PgsRetimeError, Span, edited_spans, retime_pgs, retime_vobsub
+from .cue_edits import REASON_IMAGE, REASON_INCOMPLETE, CueEdits, EditedTrack, unapplied
+from .cues import CANCELLED_MESSAGE, SubtitleSyncError, to_source_axis
+from .pgs import PGS_CODEC_ID, PgsScreenState, PgsTrack
 from .sources import PGS_CODEC, BitmapTrack, load_bitmap_track
 from .store import shared_store
-from .vobsub import VOBSUB_CODEC_ID, VobSubParams, VobSubTrack
+from .vobsub import VOBSUB_CODEC_ID, VobSubParams, VobSubScreenState, VobSubTrack
 
 _SUBTITLE_TRACK_TYPE = 0x11
 _BITMAP_CODEC_IDS = frozenset({PGS_CODEC_ID, VOBSUB_CODEC_ID})
@@ -43,11 +46,12 @@ def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, de
                          ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                          cancel_event: threading.Event | None = None,
                          check: Callable[[], None] | None = None, keep_origin: bool = False,
-                         origin_ns: int | None = None) -> BitmapArtifact:
+                         origin_ns: int | None = None, edits: CueEdits = CueEdits()) -> BitmapArtifact:
     """Piste image de ``source`` recalée par ``calibration`` (axe source de la piste → sortie) dans ``destination``
     (Matroska, ou ``.sup`` si la destination l'est) ; ``keep_origin`` : fichier autonome, origine
     ``BitmapTrack.standalone_origin_ns`` ajoutée avant tout écrêtage (instants relatifs au départ du média) ;
-    ``origin_ns`` : origine de l'axe de la mesure quand ``source`` ne la porte pas (copie Matroska d'un TS). Refus du
+    ``origin_ns`` : origine de l'axe de la mesure quand ``source`` ne la porte pas (copie Matroska d'un TS) ;
+    ``edits`` : retouches (axe source ; durées et suppressions, le reste sans effet et signalé). Refus du
     recalage (image incomplète…) : exception du moteur ; annulation : ``SubtitleSyncError``."""
     store = shared_store()
     bitmap = load_bitmap_track(Path(source), stream, store=store, pin=True, cancel_event=cancel_event,
@@ -57,25 +61,27 @@ def write_retimed_bitmap(source: Path, stream: int | str | None, calibration, de
             calibration = calibration.with_start_offset(calibration.segments[0].shift_ms
                                                         + bitmap.standalone_origin_ns / 1_000_000)
         placed = bitmap if origin_ns is None else replace(bitmap, origin_ns=int(origin_ns))
-        return _write(Path(source), placed, calibration, Path(destination), check, cancel_event)
+        return _write(Path(source), placed, calibration, Path(destination), check, cancel_event, edits)
     finally:
         if bitmap.key is not None:
             store.unpin(bitmap.key)
 
 
 def _write(source: Path, bitmap: BitmapTrack, calibration, destination: Path,
-           check: Callable[[], None] | None, cancel_event: threading.Event | None) -> BitmapArtifact:
+           check: Callable[[], None] | None, cancel_event: threading.Event | None, edits: CueEdits) -> BitmapArtifact:
     items: list[tuple[int, int | None, Callable[[], bytes]]]
+    asked, notes = asked_spans(bitmap, edits)
     if isinstance(bitmap.track, PgsTrack):
-        pgs_result = retime_pgs(bitmap.track, calibration, origin_ns=bitmap.origin_ns, check=check)
+        pgs_result = _retimed_pgs(bitmap, calibration, check, asked, notes)
         items = [(item.time_ns, item.duration_ns, item.payload) for item in pgs_result.display_sets]
-        warnings = pgs_result.warnings
+        warnings = (*notes, *pgs_result.warnings)
         if not pgs_result.has_images:
             return BitmapArtifact(None, 0, warnings)
     else:
-        vob_result = retime_vobsub(bitmap.track, calibration, origin_ns=bitmap.origin_ns, check=check)
+        vob_result = retime_vobsub(bitmap.track, calibration, origin_ns=bitmap.origin_ns, check=check,
+                                   spans=edited_spans(bitmap.track.states, asked))
         items = [(packet.time_ns, packet.duration_ns, packet.payload) for packet in vob_result.packets]
-        warnings = vob_result.warnings
+        warnings = (*notes, *vob_result.warnings)
         if not items:
             return BitmapArtifact(None, 0, warnings)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -104,6 +110,63 @@ def _write(source: Path, bitmap: BitmapTrack, calibration, destination: Path,
     except MatroskaWriteCancelled as exc:
         raise SubtitleSyncError(CANCELLED_MESSAGE) from exc
     return BitmapArtifact(destination, start, warnings)
+
+
+def asked_spans(bitmap: BitmapTrack, edits: CueEdits) -> tuple[dict[int, Span | None], list[str]]:
+    """Retouches applicables aux états d'une piste gardée en image (rang → bornes brutes, ``None`` : supprimé), et
+    avertissements des autres et des images entièrement recouvertes. Image incomplète : jamais régénérée, donc ni
+    déplacée ni recouverte."""
+    if not edits:
+        return {}, []
+    states: Sequence[PgsScreenState | VobSubScreenState] = bitmap.track.states
+    track = EditedTrack(tuple(replace(cue, end_ms=math.inf) if state.end_ns is None else cue
+                              for cue, state in zip(bitmap.cues(), states)), edits, composed=False)
+    notes = [item.warning for item in track.ignored]
+    notes += [unapplied(group.origins[0].key.starts[0], REASON_IMAGE) for group in track.inactive]
+    asked: dict[int, Span | None] = {}
+    for rank, bounds in track.image_bounds().items():
+        state = states[rank]
+        if bounds is None:
+            asked[rank] = None
+        elif not state.complete:
+            notes.append(_incomplete(bitmap, rank))
+        else:
+            start, end = (None if bound is None else round(bound * 1_000_000) + bitmap.origin_ns for bound in bounds)
+            asked[rank] = (state.start_ns if start is None else start, state.end_ns if end is None else end)
+    while (broken := next((rank for rank in edited_spans(states, asked)
+                           if rank not in asked and not states[rank].complete), None)) is not None:
+        start_ns, end_ns = states[broken].start_ns, states[broken].end_ns
+        for rank in [rank for rank, span in asked.items() if span is not None and (end_ns is None or span[0] < end_ns)
+                     and (span[1] is None or span[1] > start_ns)]:
+            del asked[rank]
+            notes.append(_incomplete(bitmap, rank))
+    notes += [f"Image de {format_time(max(0.0, to_source_axis(states[rank].start_ns, bitmap.origin_ns)))} non écrite : "
+              "entièrement recouverte par une autre." for rank, span in edited_spans(states, asked).items()
+              if span is None and asked.get(rank, states) is not None]
+    return asked, notes
+
+
+def _incomplete(bitmap: BitmapTrack, rank: int) -> str:
+    return unapplied(to_source_axis(bitmap.track.states[rank].start_ns, bitmap.origin_ns), REASON_INCOMPLETE)
+
+
+def _retimed_pgs(bitmap: BitmapTrack, calibration, check: Callable[[], None] | None, asked: dict[int, Span | None],
+                 notes: list[str]) -> PgsRetime:
+    """Recalage PGS sous ses retouches ; celles qui obligeraient à régénérer une image incomplète de leur époque sont
+    abandonnées et signalées."""
+    assert isinstance(bitmap.track, PgsTrack)
+    while True:
+        try:
+            return retime_pgs(bitmap.track, calibration, origin_ns=bitmap.origin_ns, check=check,
+                              spans=edited_spans(bitmap.track.states, asked))
+        except PgsRetimeError as exc:
+            if not asked:
+                raise
+            failing = max(exc.states, default=-1)
+            nearest = max((rank for rank in asked if rank < failing), default=None)  # voisine d'une autre époque
+            for rank in sorted(exc.states & set(asked)) or (sorted(asked) if nearest is None else [nearest]):
+                del asked[rank]
+                notes.append(_incomplete(bitmap, rank))
 
 
 def bitmap_track_entry(track: MatroskaTrack) -> MatroskaTrack:
@@ -173,4 +236,4 @@ def _packet(rank: int, time_ns: int, duration_ns: int | None, payload: bytes) ->
                                               timestamp_ns=start, duration_ns=duration), rank)
 
 
-__all__ = ["BitmapArtifact", "bitmap_track_entry", "source_track", "write_retimed_bitmap"]
+__all__ = ["BitmapArtifact", "asked_spans", "bitmap_track_entry", "source_track", "write_retimed_bitmap"]
