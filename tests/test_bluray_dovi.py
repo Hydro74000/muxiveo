@@ -8,6 +8,7 @@ import pytest
 from core import bluray_dovi
 from core.bluray_dovi import BluRayDolbyVision
 from core.dovi_profile_detector import DoviProfileDetector
+from core.subtitles.cue_edits import CueEdits, CueGroup, CueKey, CueOrigin, CueResult
 from core.workflows import remux_bluray_dovi
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 
@@ -239,19 +240,25 @@ def test_artifact_ahead_of_the_playlist_reading_keeps_every_track_in_place(tmp_p
     video = TrackEntry(0, "video", "HEVC", "", "", "", bluray_dolby_vision=PAIR)
     audio = TrackEntry(2, "audio", "AC3", "", "", "", time_shift_ms=40, sync_calibration=cuts)
     donor = TrackEntry(0, "audio", "AAC", "", "", "", time_shift_ms=5)
-    config = RemuxConfig([SourceInput(source, 0, [video, audio]), SourceInput(donor_file, 1, [donor])],
-                         tmp_path / "out.mkv", [(0, 0, video.entry_id), (0, 2, audio.entry_id), (1, 0, donor.entry_id)],
+    edits = CueEdits((CueGroup((CueOrigin(CueKey("image:a", (1000.0,)), end_ms=3500.0),), (CueResult(0, 0),)),))
+    pgs, foreign = (TrackEntry(index, "subtitle", "HDMV_PGS_SUBTITLE", "", "", "", subtitle_edits=edits) for index in (3, 1))
+    config = RemuxConfig([SourceInput(source, 0, [video, audio, pgs]), SourceInput(donor_file, 1, [donor, foreign])],
+                         tmp_path / "out.mkv", [(0, 0, video.entry_id), (0, 2, audio.entry_id), (0, 3, pgs.entry_id),
+                                                (1, 0, donor.entry_id), (1, 1, foreign.entry_id)],
                          sync_calibrations={"1": {"segments": [{"start_ms": 0, "shift_ms": 100.0}], "confidence": 1.0}},
                          chapter_overrides=[ChapterEntry(1.0, "Un")])
-    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(f2="ac3"))
+    monkeypatch.setattr(prepare_module, "inspect_playlist", lambda *_a, **_k: _inventory(f2="ac3", f3="hdmv_pgs_subtitle"))
     monkeypatch.setattr(prepare_module, "prepare_bluray_playlist", lambda *_a, **_k: SimpleNamespace(
-        path=tmp_path / "p7.mkv", tracks={2: 1}, raw_base_track=None, readable={}, advance_ms=12, signatures={}))
+        path=tmp_path / "p7.mkv", tracks={2: 1, 3: 2}, raw_base_track=None, readable={}, advance_ms=12, signatures={}))
     result = remux_bluray_dovi.prepare_remux_bluray_dovi(config, tmp_path, **_KWARGS)
     playlist, other = result.sources
     assert (playlist.timeline_shift_ms, other.timeline_shift_ms) == (0, 12)
-    assert [track.time_shift_ms for track in (*playlist.tracks, *other.tracks)] == [0, 40, 5]  # réglages intacts
+    assert [track.time_shift_ms for track in (*playlist.tracks, *other.tracks)] == [0, 40, 0, 5, 0]  # réglages intacts
     assert [(segment["start_ms"], segment["shift_ms"]) for segment in playlist.tracks[1].sync_calibration["segments"]] == [
         (0.0, 40.0), (60012.0, 90.0)]
+    ((origin,),) = [group.origins for group in playlist.tracks[2].subtitle_edits.groups]
+    assert (origin.key.starts, origin.start_ms, origin.end_ms) == ((1012.0,), None, 3512.0)
+    assert other.tracks[1].subtitle_edits == edits  # autre fichier : placé par l'assemblage seul
     assert result.sync_calibrations["1"]["segments"][0]["shift_ms"] == 100.0
     assert result.chapter_overrides[0].timecode_s == pytest.approx(1.012)
     assembled = {track.artifact: track.time_shift_ms for track in remux_assembly_plan(result).ordered_tracks}

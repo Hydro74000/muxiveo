@@ -767,7 +767,7 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
         state, start_ns, end_ns, copied = pieces[rank]
         first = ceil(start_ns)
         if copied:
-            lead, stopped = _own_delays(track, pieces, rank)
+            lead, stopped = _own_delays(track, pieces, rank, bool(rank + 1 < len(pieces) and written[rank + 1]))
             first = ceil(start_ns + _tick_ns(lead))
             if end_ns is not None and _ticks(end_ns - first) < 1:
                 omitted += 1
@@ -812,18 +812,20 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
 
 
 def _own_delays(track: VobSubTrack, pieces: Sequence[tuple[VobSubScreenState, int, int | None, bool]],
-                rank: int) -> tuple[int, bool]:
-    """Paquet recopié (image incomplète) : unités SPU d'attente à retirer (l'image d'avant déborde dessus, sinon 0), et
-    arrêt à avancer (plus tardif que la fin de l'image, que plus aucun paquet ne remplace à cette fin)."""
+                rank: int, followed: bool) -> tuple[int, bool]:
+    """Paquet recopié (image incomplète) : unités SPU d'attente à retirer (l'image d'avant déborde dessus ou le paquet
+    passe sous zéro, sinon 0), et arrêt à avancer (plus tardif que la fin de l'image, que plus aucun paquet écrit ne
+    remplace à cette fin ; ``followed`` : image suivante écrite)."""
     state, start_ns, end_ns, _copied = pieces[rank]
     packet = track.packets[state.packet]
     before = pieces[rank - 1][2] if rank else start_ns
-    lead = _ticks(state.start_ns - packet.time_ns) if before is None or before > start_ns + _TOLERANCE_NS else 0
+    waits = start_ns >= 0 and before is not None and before <= start_ns + _TOLERANCE_NS
+    lead = 0 if waits else _ticks(state.start_ns - packet.time_ns)
     if end_ns is None or state.end_ns is None:
         return lead, False
     later = [sequence for sequence in packet.sequences if packet.time_ns + _tick_ns(sequence.delay) > state.end_ns]
     ends = any(packet.time_ns + _tick_ns(sequence.delay) == state.end_ns for sequence in packet.sequences)
-    replaced = rank + 1 < len(pieces) and abs(pieces[rank + 1][1] - end_ns) <= _TOLERANCE_NS
+    replaced = followed and abs(pieces[rank + 1][1] - end_ns) <= _TOLERANCE_NS
     if ends or replaced or not any(sequence.stop for sequence in later):
         return lead, False
     if any(sequence.start for sequence in later):

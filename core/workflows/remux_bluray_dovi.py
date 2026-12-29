@@ -199,7 +199,8 @@ def _realigned(config: RemuxConfig, sources: list[SourceInput],
     """Artefact en avance sur la lecture de sa playlist (premier PTS vidéo antérieur au départ du format) : toute la
     sortie suit, comme ``avoid_negative_ts`` de FFmpeg — décalage global d'assemblage des autres sources (jamais un
     réglage de synchro : ni réécriture ni miroir déclenchés), chapitres personnalisés décalés d'autant ; calibrations
-    à coupures ou cadence des pistes de l'artefact ramenées à sa chronologie (décalages simples inchangés)."""
+    à coupures ou cadence et retouches de répliques des pistes de l'artefact ramenées à sa chronologie (décalages
+    simples inchangés)."""
     advances = {key: artifact.advance_ms for key, (_plan, artifact) in artifacts.items()}
     total = max(advances.values(), default=0)
     if total <= 0:
@@ -210,6 +211,8 @@ def _realigned(config: RemuxConfig, sources: list[SourceInput],
         advance = own.get(source.file_index, 0)
         tracks = [replace(track, sync_calibration=translated_calibration(track.sync_calibration, advance, advance))
                   if advance and track.sync_calibration is not None else track for track in source.tracks]
+        tracks = [replace(track, subtitle_edits=track.subtitle_edits.translated(advance))
+                  if advance and track.subtitle_edits else track for track in tracks]
         return replace(source, tracks=tracks, timeline_shift_ms=source.timeline_shift_ms + total - advance)
 
     calibrations = {

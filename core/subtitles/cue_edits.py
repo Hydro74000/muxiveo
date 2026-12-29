@@ -9,7 +9,7 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence, TypeVar
 
 from core.workflows.subtitle_sync import format_time
 
@@ -179,6 +179,9 @@ class CueResult:
         _bounds(self)
 
 
+_Timed = TypeVar("_Timed", CueOrigin, CueResult)
+
+
 @dataclass(frozen=True)
 class CueGroup:
     """Répliques d'origine remplacées par ``results`` : retouche, scission, fusion ou suppression (aucun résultat).
@@ -232,6 +235,17 @@ class CueEdits:
 
     def without(self, *groups: CueGroup) -> CueEdits:
         return CueEdits(tuple(group for group in self.groups if group not in groups))
+
+    def translated(self, shift_ms: float) -> CueEdits:
+        """Mêmes retouches pour une piste lue ``shift_ms`` plus tard (autre origine du fichier)."""
+        def moved(item: _Timed) -> _Timed:
+            return replace(item, start_ms=None if item.start_ms is None else item.start_ms + shift_ms,
+                           end_ms=None if item.end_ms is None else item.end_ms + shift_ms)
+
+        return CueEdits(tuple(CueGroup(
+            tuple(replace(moved(origin), key=CueKey(origin.key.sign, tuple(start + shift_ms for start in origin.key.starts)))
+                  for origin in group.origins),
+            tuple(moved(result) for result in group.results)) for group in self.groups)) if shift_ms else self
 
     def to_dict(self) -> dict[str, Any]:
         """Document JSON ; valeurs non retouchées omises."""

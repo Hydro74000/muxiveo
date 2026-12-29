@@ -290,6 +290,23 @@ def test_an_unreadable_vobsub_image_never_outlasts_the_one_that_replaced_it() ->
     assert times(retime_vobsub(source, cut))[0] == (1.0, 1.99)
 
 
+def test_an_image_too_short_to_be_written_replaces_no_unreadable_one() -> None:
+    """Deuxième image plus courte qu'une unité SPU : omise, la première s'arrête quand même à sa place."""
+    broken = spu([(0, STA + COLORS + OPAQUE + BROKEN), (270, STP)])
+    source = spu_track((1.0, broken), (2.0, broken), (2.01, shown(270, x=300)))
+    assert [state.complete for state in source.states] == [False, False, True]
+    result, notes = spu_placed(source, (2, 3.0, None))
+    assert result.omitted_pieces == 1 and not notes
+    assert times(result) == [(1.0, 1.99), (3.0, 5.07)]
+
+
+def test_the_wait_of_an_unreadable_image_never_puts_its_packet_before_zero() -> None:
+    source = spu_track((2.0, spu([(90, STA + COLORS + OPAQUE + BROKEN), (180, STP)])))
+    result = retime_vobsub(source, SyncCalibration.linear(-2_500))
+    assert [packet.time_ns >= 0 for packet in result.packets] == [True]
+    assert times(result) == [(0.52, 1.55)]
+
+
 def test_a_vobsub_image_lengthened_over_the_wait_of_an_unreadable_one_stays_until_it_shows() -> None:
     source = spu_track((1.0, shown(45)), (2.0, spu([(90, STA + COLORS + OPAQUE + BROKEN), (180, STP)])))
     assert [state.complete for state in source.states] == [True, False]

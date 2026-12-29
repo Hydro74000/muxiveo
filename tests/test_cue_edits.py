@@ -265,6 +265,17 @@ def test_contradictory_documents_are_refused(document):
         CueEdits.from_dict(document)
 
 
+def test_edits_follow_a_file_read_later():
+    cues = [SubtitleCue(1000, 2000, "Un"), SubtitleCue(3000, 4000, "Deux")]
+    track = EditedTrack(tuple(cues))
+    edits = EditedTrack(track.source, track.split(track.rows[0], 1500, "U", "n")).retimed(track.rows[1], end_ms=4500)
+    moved = EditedTrack(tuple(SubtitleCue(cue.start_ms + 40, cue.end_ms + 40, cue.text) for cue in cues),
+                        edits.translated(40))
+    assert [(row.cue.start_ms, row.cue.end_ms, row.cue.text) for row in moved.rows] == [
+        (1040, 1540, "U"), (1540, 2040, "n"), (3040, 4540, "Deux")]
+    assert edits.translated(0) == edits
+
+
 def test_random_operations_stay_replayable():
     """Toute suite d'opérations acceptées se relit à l'identique, sans jumeaux d'identité ni durée négative."""
     rng = random.Random(7)
