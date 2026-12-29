@@ -322,14 +322,19 @@ def resolve_edits(edits: CueEdits, events: Sequence[CueEvent], *, composed: bool
     return resolved
 
 
-def _twins_span(twins: Sequence[CueEvent]) -> tuple[float, float]:
-    """Bornes affichées de jumelles (celles de durée nulle ne comptent que seules)."""
-    shown = [event for event in twins if event.end_ms > event.start_ms] or twins
+def twins_shown(ranks: Sequence[int], events: Sequence[CueEvent]) -> tuple[int, ...]:
+    """Jumelles affichées : celles de durée nulle ne comptent que seules."""
+    return tuple(rank for rank in ranks if events[rank].end_ms > events[rank].start_ms) or tuple(ranks)
+
+
+def twins_span(twins: Sequence[CueEvent]) -> tuple[float, float]:
+    """Bornes affichées de jumelles."""
+    shown = [twins[rank] for rank in twins_shown(range(len(twins)), twins)]
     return min(event.start_ms for event in shown), max(event.end_ms for event in shown)
 
 
 def _origin_span(origin: CueOrigin, twins: Sequence[CueEvent]) -> tuple[float, float]:
-    start, end = _twins_span(twins)
+    start, end = twins_span(twins)
     return start if origin.start_ms is None else origin.start_ms, end if origin.end_ms is None else origin.end_ms
 
 
@@ -431,7 +436,7 @@ class EditedTrack:
         for index, (key, ranks, group) in enumerate(found):
             lead = members[next((rank for rank in ranks if rank < len(self.source)), ranks[0])]
             if len(ranks) > 1:
-                start, end = _twins_span([events[rank] for rank in ranks])
+                start, end = twins_span([events[rank] for rank in ranks])
                 lead = replace(lead, start_ms=start, end_ms=end)
             units.append(_Unit(key, lead, min(ranks), ranks))
             if group is not None:

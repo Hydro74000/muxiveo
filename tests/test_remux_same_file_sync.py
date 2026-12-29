@@ -2648,14 +2648,14 @@ def test_ass_transform_ending_at_zero_spans_the_whole_event():
     """\\t(0,0,…) = jusqu'à la fin de l'événement (libass, VSFilter) : converti en temps explicites
     étirés ; transformation achevée avant un morceau : jamais une fin à 0 (elle la rejouerait)."""
     from core.workflows.cadence import detect_cadence_from_metadata
-    from core.workflows.subtitle_sync import _retime_ass_override, shift_text
+    from core.workflows.subtitle_sync import retime_ass_override, shift_text
 
     ass = ("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
            "Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\t(0,0,\\fscx200)}Zoom\n")
     pal = SyncCalibration((SyncSegment(0, 0.0),), cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
     ratio = pal.cadence_mismatch.time_stretch_ratio
     assert f"\\t(0,{round(10000 * ratio)},\\fscx200)" in shift_text(ass, pal, suffix=".ass")
-    done = _retime_ass_override("{\\t(0,1000,\\fscx200)}a", 1.0, elapsed_ms=5000, duration_ms=10000, split=True)
+    done = retime_ass_override("{\\t(0,1000,\\fscx200)}a", 1.0, elapsed_ms=5000, duration_ms=10000, split=True)
     assert done == "{\\t(-2,-1,\\fscx200)}a"
 
 

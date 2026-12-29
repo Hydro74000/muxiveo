@@ -130,6 +130,8 @@ class SubtitleCueTrack:
 
 # ── Mise en forme : lignes, italique, position ──────────────────────────────────────────────────────────────────
 _TOKENS = re.compile(r"(\{[^}]*\})|(<[^>]*>)|([^{<]+|[{<])")
+#: ASS : « \{ » est une accolade affichée (libass).
+_ASS_TOKENS = re.compile(r"((?<!\\)\{[^}]*\})|(<[^>]*>)|([^{<]+|[{<])")
 _ALIGN_TOP = frozenset({7, 8, 9})
 _ALIGN_MIDDLE = frozenset({4, 5, 6})
 
@@ -167,7 +169,7 @@ def _styled(raw: str, *, style: _Style = _Style(), styles: dict[str, _Style] | N
     placed: str | None = None
     out: list[str] = []
     italic_chars = visible_chars = 0
-    for block, tag, text in _TOKENS.findall(raw):
+    for block, tag, text in (_ASS_TOKENS if ass else _TOKENS).findall(raw):
         if block and not ass and not block.startswith("{\\"):
             text, block = block, ""
         if block:
@@ -199,7 +201,10 @@ def _styled(raw: str, *, style: _Style = _Style(), styles: dict[str, _Style] | N
         count = sum(1 for char in text if not char.isspace())
         visible_chars += count
         italic_chars += count if italic else 0
-    lines = tuple(line.strip() for line in "".join(out).splitlines() if line.strip())
+    shown = "".join(out)
+    if ass:
+        shown = shown.replace("\\{", "{").replace("\\}", "}")
+    lines = tuple(line.strip() for line in shown.splitlines() if line.strip())
     return lines, bool(visible_chars) and italic_chars == visible_chars, placed or anchored or style.position
 
 
@@ -214,6 +219,12 @@ def _cue(start_ms: float, end_ms: float, raw: str, cue_id: tuple[str, int], *, s
         return None
     return SubtitleCue(start_ms, end_ms, "\n".join(lines), cue_id=cue_id, plain=" ".join(lines), lines=lines,
                        italic=italic, position=position or styled_position)
+
+
+def visible_text(raw: str, suffix: str) -> str:
+    """Texte affiché d'un événement de fichier, tel que le rend :func:`parse_subtitle_events` ; vide : rien d'affiché."""
+    cue = _cue(0.0, 1.0, raw.strip("\r\n"), ("", 0), ass=suffix in (".ass", ".ssa"), unescape=suffix == ".vtt")
+    return cue.text if cue is not None else ""
 
 
 def _collect(cue: SubtitleCue | None, cues: list[SubtitleCue], instants: list[tuple[float, str]]) -> None:

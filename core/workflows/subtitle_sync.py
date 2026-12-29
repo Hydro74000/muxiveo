@@ -1,10 +1,15 @@
-"""Recalage SRT, WebVTT et ASS sans modifier le contenu des répliques."""
+"""Recalage SRT, WebVTT et ASS ; contenu des répliques changé par leurs seules retouches."""
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Callable
 
 from core.workflows.sync_calibration import SyncCalibration
+
+if TYPE_CHECKING:
+    from core.subtitles.cue_edits import CueEdits
 
 #: Description sonore entre crochets ou parenthèses, marque des sous-titres SDH.
 SOUND_DESCRIPTION = re.compile(
@@ -73,8 +78,8 @@ def _float(value: str) -> float | None:
         return None
 
 
-def _retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, duration_ms: float = 0.0,
-                         split: bool = False) -> str:
+def retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, duration_ms: float = 0.0,
+                        split: bool = False) -> str:
     """Temps internes des balises (relatifs au début de l'événement, ms ; karaoké en centièmes) d'un
     morceau d'événement : étirés par la conversion de cadence (`ratio`) et, pour un morceau qui ne
     commence pas au début de l'événement (`elapsed_ms` déjà écoulées, coupe ou début rogné), repris
@@ -181,71 +186,115 @@ def _retime_ass_override(text: str, ratio: float, *, elapsed_ms: float = 0.0, du
     return _ASS_OVERRIDE_BLOCK.sub(lambda block: retime_block(block[0]), text)
 
 
-def shift_text(text: str, calibration: SyncCalibration, *, suffix=".srt") -> str:
-    suffix = suffix.lower()
-    if suffix not in {".srt", ".ass", ".ssa", ".vtt"}:
-        raise ValueError("Sous-titres pris en charge : SRT, ASS, SSA, VTT.")
-    newline = "\r\n" if "\r\n" in text else "\n"
+@dataclass(frozen=True)
+class FileEvent:
+    """Événement d'un fichier de sous-titres : bornes (ms) et texte brut. ``head`` : numéro ou identifiant avant
+    l'horodatage ; ``settings`` : réglages qui le suivent ; ``values`` / ``columns`` : champs d'une ligne ASS et rangs
+    du début, de la fin et du texte."""
+
+    start_ms: float
+    end_ms: float
+    text: str
+    head: str = ""
+    settings: str = ""
+    values: tuple[str, ...] = ()
+    columns: tuple[int, int, int] = (0, 0, 0)
+
+
+def file_events(text: str, suffix: str) -> list[str | FileEvent]:
+    """Contenu d'un fichier dans l'ordre : lignes d'ASS ou blocs de SRT / WebVTT, événements analysés."""
+    items: list[str | FileEvent] = []
     if suffix in {".ass", ".ssa"}:
-        ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
-        result, fields, events = [], [], False
+        fields, events = [], False
         for line in text.splitlines():
             if line.startswith("["):
                 events = line.strip().lower() == "[events]"
             if events and line.lower().startswith("format:"):
                 fields = [f.strip().lower() for f in line.split(":", 1)[1].split(",")]
-            if events and line.lower().startswith("dialogue:"):
-                if "start" not in fields or "end" not in fields:
-                    raise ValueError("ASS : Format des événements manquant.")
-                values = line.split(":", 1)[1].split(",", len(fields) - 1)
-                if len(values) != len(fields):
-                    raise ValueError("ASS : événement invalide.")
-                a, b = fields.index("start"), fields.index("end")
-                event_start, event_end = parse_time(values[a]), parse_time(values[b])
-                pieces = list(calibration.source_intervals(event_start, event_end))
-                # Fin rognée (coupe négative) : le dernier morceau s'arrête avant la fin de l'événement.
-                tail_clipped = bool(pieces) and (
-                    pieces[-1][2] + (pieces[-1][1] - pieces[-1][0]) / ratio < event_end - 0.5)
-                split = (len(pieces) > 1 or (bool(pieces) and pieces[0][2] > event_start + 0.5)
-                         or tail_clipped)
-                text_index = fields.index("text") if "text" in fields else None
-                for start, end, source_start in pieces:
-                    clone = list(values)
-                    if text_index is not None:
-                        clone[text_index] = _retime_ass_override(
-                            values[text_index], ratio, elapsed_ms=max(0.0, source_start - event_start),
-                            duration_ms=event_end - event_start, split=split,
-                        )
-                    clone[a], clone[b] = format_time(start, ass=True), format_time(end, ass=True)
-                    result.append("Dialogue:" + ",".join(clone))
-            else:
-                result.append(line)
-        return newline.join(result) + newline
-    blocks = re.split(r"\r?\n\s*\r?\n", text.strip())
-    result, counter = [], 0
-    for block in blocks:
+            if not events or not line.lower().startswith("dialogue:"):
+                items.append(line)
+                continue
+            if "start" not in fields or "end" not in fields:
+                raise ValueError("ASS : Format des événements manquant.")
+            values = line.split(":", 1)[1].split(",", len(fields) - 1)
+            if len(values) != len(fields):
+                raise ValueError("ASS : événement invalide.")
+            a, b = fields.index("start"), fields.index("end")
+            column = fields.index("text") if "text" in fields else len(fields) - 1
+            items.append(FileEvent(parse_time(values[a]), parse_time(values[b]), values[column],
+                                   values=tuple(values), columns=(a, b, column)))
+        return items
+    for block in re.split(r"\r?\n\s*\r?\n", text.strip()):
         match = _TIMING.search(block)
-        if not match:
-            if "-->" in block:
-                raise ValueError("Horodatage de sous-titre invalide.")
-            if suffix == ".vtt":
-                result.append(block)
-            elif block.strip():
-                raise ValueError("Bloc SRT invalide.")
-            continue
-        for start, end in calibration.intervals(parse_time(match["a"]), parse_time(match["b"])):
-            counter += 1
-            timing = f"{format_time(start, vtt=suffix == '.vtt')} --> {format_time(end, vtt=suffix == '.vtt')}{match['settings']}"
-            prefix = f"{counter}{newline}" if suffix == ".srt" else block[:match.start()]
-            result.append(prefix + timing + block[match.end():])
-    return (newline * 2).join(result) + newline
+        if match:
+            items.append(FileEvent(parse_time(match["a"]), parse_time(match["b"]), block[match.end():],
+                                   head=block[:match.start()], settings=match["settings"]))
+        elif "-->" in block:
+            raise ValueError("Horodatage de sous-titre invalide.")
+        elif suffix == ".vtt":
+            items.append(block)
+        elif block.strip():
+            raise ValueError("Bloc SRT invalide.")
+    return items
 
 
-def shift_file(source: Path, output: Path, calibration: SyncCalibration):
+def _ass_lines(event: FileEvent, calibration: SyncCalibration) -> list[str]:
+    """Lignes d'un événement ASS recalé, une par morceau joué."""
+    ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
+    pieces = list(calibration.source_intervals(event.start_ms, event.end_ms))
+    # Fin rognée (coupe négative) : le dernier morceau s'arrête avant la fin de l'événement.
+    tail_clipped = bool(pieces) and pieces[-1][2] + (pieces[-1][1] - pieces[-1][0]) / ratio < event.end_ms - 0.5
+    split = len(pieces) > 1 or (bool(pieces) and pieces[0][2] > event.start_ms + 0.5) or tail_clipped
+    a, b, column = event.columns
+    lines = []
+    for start, end, source_start in pieces:
+        values = list(event.values)
+        values[column] = retime_ass_override(
+            event.text, ratio, elapsed_ms=max(0.0, source_start - event.start_ms),
+            duration_ms=event.end_ms - event.start_ms, split=split)
+        values[a], values[b] = format_time(start, ass=True), format_time(end, ass=True)
+        lines.append("Dialogue:" + ",".join(values))
+    return lines
+
+
+def shift_text(text: str, calibration: SyncCalibration, *, suffix=".srt", edits: CueEdits | None = None,
+               origin_ms: float = 0.0, warn: Callable[[str], None] | None = None) -> str:
+    """Fichier recalé par ``calibration``, d'abord retouché par ``edits`` (axe source ; ``origin_ms`` : instant du
+    fichier moins instant source ; retouches inapplicables signalées par ``warn``)."""
+    suffix = suffix.lower()
+    if suffix not in {".srt", ".ass", ".ssa", ".vtt"}:
+        raise ValueError("Sous-titres pris en charge : SRT, ASS, SSA, VTT.")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    items = file_events(text, suffix)
+    if edits:
+        # Avant le recalage et sur les mêmes événements : un instant négatif n'a pas d'écriture en SRT ni en WebVTT.
+        from core.subtitles.text_retouch import retouched_events
+
+        items = retouched_events(items, edits, suffix=suffix, newline=newline, origin_ms=origin_ms, warn=warn)
+    result: list[str] = []
+    counter = 0
+    for item in items:
+        if isinstance(item, str):
+            result.append(item)
+        elif item.values:
+            result.extend(_ass_lines(item, calibration))
+        else:
+            for start, end in calibration.intervals(item.start_ms, item.end_ms):
+                counter += 1
+                vtt = suffix == ".vtt"
+                prefix = item.head if vtt else f"{counter}{newline}"
+                result.append(f"{prefix}{format_time(start, vtt=vtt)} --> {format_time(end, vtt=vtt)}"
+                              f"{item.settings}{item.text}")
+    return (newline if suffix in {".ass", ".ssa"} else newline * 2).join(result) + newline
+
+
+def shift_file(source: Path, output: Path, calibration: SyncCalibration, *, edits: CueEdits | None = None,
+               origin_ms: float = 0.0, warn: Callable[[str], None] | None = None):
     from core.workflows.workflow_store import atomic_write_text
     with source.open(encoding="utf-8-sig", newline="") as stream:
         content = stream.read()
-    atomic_write_text(output, shift_text(content, calibration, suffix=source.suffix))
+    atomic_write_text(output, shift_text(content, calibration, suffix=source.suffix, edits=edits, origin_ms=origin_ms,
+                                         warn=warn))
 
 
 def subtitle_hints(text: str, *, count: int | None, language: str,
