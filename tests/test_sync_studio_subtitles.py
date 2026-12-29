@@ -477,6 +477,9 @@ def test_review_zones_come_back_with_the_undone_sync(studio):
     dialog = studio(film, film)
     dialog._on_auto_sync_review(SyncCalibration((SyncSegment(0, 40), SyncSegment(100_000, 1_040))),
                                 ((98_000.0, 102_000.0),), "junctions")
+    steps = len(dialog._undo)
+    dialog._on_auto_sync_review(dialog.current_calibration, dialog.review_ranges_ms, "junctions")
+    assert len(dialog._undo) == steps  # même mesure, mêmes zones : rien à annuler
     dialog._on_auto_sub_sync_ready(SyncCalibration.linear(10))
     assert dialog.review_ranges_ms == ()
     dialog._undo_edit()

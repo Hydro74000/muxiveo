@@ -2513,7 +2513,7 @@ def test_review_preview_of_an_own_audio_target_judges_the_loop_on_its_source(mir
     assert proposed.segments[0].shift_ms == panel._source_calibration("B").segments[0].shift_ms
 
 
-def test_studio_keeps_the_junction_message_after_the_jump_and_with_a_measurement(studio_env, tmp_path, monkeypatch):
+def test_studio_keeps_the_junction_message_after_the_jump_and_with_a_measurement(studio_env, tmp_path):
     studio_module, hint = studio_env
     dialog = _studio(studio_module, tmp_path, hint)
     junction = ("jonction", "junction")
@@ -2521,14 +2521,9 @@ def test_studio_keeps_the_junction_message_after_the_jump_and_with_a_measurement
     dialog._goto_review_range(0)
     assert any(word in dialog.listen_status.text() for word in junction)
 
-    def ready(_cal):
-        dialog.listen_status.setText("Résultat de la mesure")
-        return True
-
-    monkeypatch.setattr(dialog, "_on_auto_sub_sync_ready", ready)
-    dialog._on_auto_sync_review(SyncCalibration.linear(0), ((58_000.0, 62_000.0),), "junctions")
+    dialog._on_auto_sync_review(SyncCalibration.linear(120), ((58_000.0, 62_000.0),), "junctions")
     text = dialog.listen_status.text()
-    assert any(word in text for word in junction) and "Résultat de la mesure" in text
+    assert any(word in text for word in junction) and "+120.0 ms" in text
 
 
 # ── Relecture n° 31 ─────────────────────────────────────────────────────────────────────────────────────────────

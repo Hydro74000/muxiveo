@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -2309,7 +2309,8 @@ class SyncStudioDialog(QDialog):
         (jamais affichés s'il est écarté)."""
         self._sub_sync_warnings = [translate_text(str(item)) for item in warnings]
 
-    def _on_auto_sub_sync_ready(self, cal: SyncCalibration) -> bool:
+    def _on_auto_sub_sync_ready(self, cal: SyncCalibration,
+                                review: tuple[Sequence[tuple[float, float]], str] | None = None) -> bool:
         """Résultat d'une synchro automatique appliqué ; faux s'il est écarté."""
         if getattr(self, "_closing", False):
             return False
@@ -2382,6 +2383,12 @@ class SyncStudioDialog(QDialog):
             )
         if warnings:
             self.listen_status.setText("\n".join([self.listen_status.text(), *warnings]))
+        if review is not None:
+            status = self.listen_status.text()  # résultat et avertissements : gardés sous le message des zones
+            self._set_review_ranges(self._projected_ranges(review[0]), kind=review[1])
+            if self._review_message:
+                self._review_message = "\n".join([self._review_message, status])
+                self.listen_status.setText(self._review_message)
         self._emit_calibration("measurement")
         self._run_pairing()
         return True
@@ -2391,15 +2398,8 @@ class SyncStudioDialog(QDialog):
         cadence découverte par l'analyse comprise)."""
         if getattr(self, "_closing", False):
             return
-        if not self._on_auto_sub_sync_ready(cal):
-            return
-        status = self.listen_status.text()  # message du résultat et avertissements : gardés sous celui des zones
-        self._set_review_ranges(self._projected_ranges(ranges_ms), kind=kind)
-        self._draft = self._current_draft()
-        if status and self._review_message:
-            self._review_message = "\n".join([self._review_message, status])
-            self.listen_status.setText(self._review_message)
-        self._goto_review_range(0)
+        if self._on_auto_sub_sync_ready(cal, review=(ranges_ms, kind)):
+            self._goto_review_range(0)
 
     def _on_auto_sub_sync_failed(self, err: str) -> None:
         if getattr(self, "_closing", False):
