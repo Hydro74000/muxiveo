@@ -75,7 +75,9 @@ def test_m2ts_near_600_s_is_read_on_the_source_axis_of_its_subtitle_stream(tmp_p
 def test_mp4_vobsub_is_read_like_its_matroska_source(tmp_path) -> None:
     mkv, mp4 = tmp_path / "vob.mkv", tmp_path / "vob.mp4"
     vobsub_mkv(mkv, [(1000, 2500, shown()), (4000, 2500, shown(x=300))])  # durées : le muxeur MP4 les exige
-    _ffmpeg("-i", str(mkv), "-map", "0", "-c", "copy", str(mp4))
+    # Vidéo dès zéro : seul, le sous-titre commencerait le fichier (départ commun, plus écrit par FFmpeg master).
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(mkv), "-map", "0:v", "-map", "1",
+            "-c:v", "mpeg4", "-c:s", "copy", str(mp4))
     native, streamed = read_bitmap_track(mkv), read_bitmap_track(mp4)
     assert (native.reader, streamed.reader) == ("matroska", "ffmpeg")
     exact, relayed = native.track.params.palette, streamed.track.params.palette

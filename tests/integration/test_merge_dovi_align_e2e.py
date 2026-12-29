@@ -27,6 +27,8 @@ from core.workflows.merge_dovi_align import session as session_module
 from core.workflows.merge_dovi_align.active_area import l5_per_frame
 from core.workflows.merge_dovi_align.session import AlignmentMode, AlignmentOptions
 
+from ._synth import delay_mp4
+
 W, H = 320, 180
 FPS = "24000/1001"
 FRAME_S = 1001 / 24000
@@ -424,8 +426,9 @@ def test_pillarbox_and_higher_resolution_film1(qt_app, tmp_path: Path, content: 
 def test_container_origins_keep_audio_sync(qt_app, tmp_path: Path, content: list[Shot], variant: str) -> None:
     """TS (départ 1,4 s), MP4 (B-frames et amorçage AAC : départs négatifs par liste d'édition), MP4 décalé
     de +2 s : écart audio / vidéo de Film 1 conservé."""
-    extra = ("-output_ts_offset", "2") if variant == "mp4_offset" else ()
-    film1 = _encode(_raw(content, 16), tmp_path / f"film1.{'ts' if variant == 'ts' else 'mp4'}", extra=extra)
+    film1 = _encode(_raw(content, 16), tmp_path / f"film1.{'ts' if variant == 'ts' else 'mp4'}")
+    if variant == "mp4_offset":
+        delay_mp4(film1, 2)
     film2 = _film2(tmp_path / "f2", [Shot(1, 8, black=True), *content])
     result = _merge(qt_app, tmp_path, film1, film2, AlignmentOptions())
     _check_output(result, tmp_path, film2, _shifted(8, _total(content)))

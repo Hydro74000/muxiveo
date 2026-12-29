@@ -6,6 +6,7 @@ workflows sans avoir à embarquer de fichiers binaires dans le repo.
 from __future__ import annotations
 
 import json
+import struct
 import subprocess
 import time
 from pathlib import Path
@@ -22,6 +23,48 @@ def _run_ffmpeg(args: list[str]) -> None:
         ["ffmpeg", "-hide_banner", "-loglevel", "error", *args],
         check=True,
     )
+
+
+def delay_mp4(path: Path, seconds: float) -> None:
+    """Fait commencer un MP4 (``moov`` en fin de fichier) à ``seconds`` : montage vide en tête de chaque piste.
+
+    FFmpeg master (28/12/2026) n'écrit plus de départ commun à toutes les pistes (``-output_ts_offset`` sans effet).
+    """
+    data = path.read_bytes()
+
+    def boxes(body: bytes) -> list[tuple[bytes, bytes]]:
+        found, at = [], 0
+        while at < len(body):
+            size, kind = struct.unpack_from(">I4s", body, at)
+            assert 8 <= size <= len(body) - at, "boîte MP4 à taille étendue ou tronquée"
+            found.append((kind, body[at + 8:at + size]))
+            at += size
+        return found
+
+    def box(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I4s", 8 + len(body), kind) + body
+
+    def track(body: bytes, duration: int) -> bytes:
+        children = boxes(body)
+        kinds = [kind for kind, _content in children]
+        header, entries = b"\0" * 4, struct.pack(">IiHH", 0, 0, 1, 0)
+        if b"edts" in kinds:
+            ((_kind, content),) = boxes(children.pop(kinds.index(b"edts"))[1])
+            header, entries = content[:4], content[8:]
+        assert header == b"\0" * 4, "liste de montage en version 0 attendue"
+        edits = struct.pack(">IiHH", duration, -1, 1, 0) + entries
+        elst = box(b"elst", header + struct.pack(">I", len(edits) // 12) + edits)
+        children.insert(kinds.index(b"tkhd") + 1, (b"edts", elst))
+        return b"".join(box(kind, content) for kind, content in children)
+
+    top = boxes(data)
+    assert top[-1][0] == b"moov", "index attendu en fin de fichier"
+    movie = boxes(top[-1][1])
+    header = dict(movie)[b"mvhd"]
+    assert header[0] == 0
+    duration = round(seconds * struct.unpack_from(">I", header, 12)[0])
+    moov = b"".join(box(kind, track(content, duration) if kind == b"trak" else content) for kind, content in movie)
+    path.write_bytes(data[:len(data) - 8 - len(top[-1][1])] + box(b"moov", moov))
 
 
 def make_av_container(

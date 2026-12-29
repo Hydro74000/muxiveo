@@ -18,7 +18,7 @@ from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from tests.test_ocr_text import _reader
 from tests.test_subtitles_pgs import clear, show, sup
 
-from ._synth import wait_task
+from ._synth import delay_mp4, wait_task
 from .test_bitmap_rewrite_remux import _ffmpeg
 
 pytestmark = [
@@ -170,8 +170,9 @@ def _mp4_vobsub(tmp_path: Path, origin_s: float = 0.0) -> Path:
     vobsub_mks(subtitle, [(1000, None, shown(176, rows=[[1] * 20] * 12))])
     source = tmp_path / "vobsub.mp4"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(subtitle),
-            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy",
-            *(["-output_ts_offset", f"{origin_s}"] if origin_s else []), str(source))
+            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy", str(source))
+    if origin_s:
+        delay_mp4(source, origin_s)
     return source
 
 

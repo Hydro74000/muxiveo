@@ -143,7 +143,7 @@ def test_a_reference_starting_late_keeps_its_removed_start_through_a_composition
         assert _ranges(composed) == [(100, INF)]
         for left in range(0, 2_000, 50):  # une réplique passe par la référence comme par la composition
             placed = [piece for a, b in target.intervals(left, left + 40) for piece in reference.intervals(a, b)]
-            assert list(composed.intervals(left, left + 40)) == pytest.approx(placed)
+            assert list(composed.intervals(left, left + 40)) == [pytest.approx(piece) for piece in placed]
 
 
 def test_an_axis_is_kept_whole_only_by_a_track_starting_before_the_first_junction():

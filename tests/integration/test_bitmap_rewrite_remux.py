@@ -20,7 +20,7 @@ from tests.test_subtitles_pgs import clear, show, sup
 from tests.test_subtitles_vobsub import PRIVATE, shown
 from tests.test_subtitles_vobsub import _mkv as vobsub_mks
 
-from ._synth import wait_task
+from ._synth import delay_mp4, wait_task
 
 pytestmark = [
     pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
@@ -262,8 +262,9 @@ def _mp4_source(tmp_path: Path, first_s: float, origin_s: float = 0.0) -> tuple[
     vobsub_mks(subtitle, [(round(first_s * 1000), None, shown(176))])
     source = tmp_path / "vobsub.mp4"
     _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-copyts", "-i", str(subtitle),
-            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy",
-            *(["-output_ts_offset", f"{origin_s}"] if origin_s else []), str(source))
+            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy", str(source))
+    if origin_s:
+        delay_mp4(source, origin_s)
     probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time:stream=start_time",
                                        "-of", "json", str(source)], check=True, capture_output=True).stdout)
     assert float(probe["format"]["start_time"]) == pytest.approx(origin_s, abs=1e-3)

@@ -14,6 +14,8 @@ import pytest
 from core.subtitles.cues import read_subtitle_cues
 from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
 
+from ._synth import delay_mp4
+
 pytestmark = pytest.mark.skipif(not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")),
                                 reason="FFmpeg et ffprobe requis")
 
@@ -123,7 +125,8 @@ def early(tmp_path_factory) -> dict[str, Path]:
             str(shifted))
     mp4 = folder / "late.mp4"
     _ffmpeg("-f", "lavfi", "-t", "8", "-i", "anullsrc=r=48000:cl=stereo", "-i", str(srt), "-map", "0:a",
-            "-map", "1", "-c:a", "aac", "-c:s", "mov_text", "-output_ts_offset", "600", str(mp4))
+            "-map", "1", "-c:a", "aac", "-c:s", "mov_text", str(mp4))
+    delay_mp4(mp4, 600)
     return {"mkv": shifted, "mp4": mp4}
 
 

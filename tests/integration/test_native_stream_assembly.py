@@ -155,22 +155,26 @@ def test_reopened_stream_routes_give_the_same_output(tmp_path: Path, monkeypatch
 def test_streamed_timestamps_follow_source_origin(tmp_path: Path) -> None:
     output = _remux(tmp_path, tmp_path / "out.mkv")
     source = tmp_path / "video.mp4"
-    probe = json.loads(subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=start_time:packet=stream_index,pts_time",
-         "-of", "json", str(source)], capture_output=True, text=True, check=True,
-    ).stdout)
-    origin = float(probe["format"]["start_time"])
-    expected: dict[int, list[int]] = {}
-    for packet in probe["packets"]:
-        expected.setdefault(int(packet["stream_index"]), []).append(
-            round((float(packet["pts_time"]) - origin) * 1000)
-        )
+
+    def packets(path: Path) -> dict[int, list[int]]:
+        """Instants des paquets lus par FFprobe, amorçage (``CodecDelay``) retiré, depuis le départ du fichier."""
+        probe = json.loads(subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=start_time:packet=stream_index,pts_time",
+             "-of", "json", str(path)], capture_output=True, text=True, check=True,
+        ).stdout)
+        origin = float(probe["format"]["start_time"])
+        found: dict[int, list[int]] = {}
+        for packet in probe["packets"]:
+            found.setdefault(int(packet["stream_index"]), []).append(
+                round((float(packet["pts_time"]) - origin) * 1000))
+        return found
+
+    expected, actual = packets(source), packets(output)
+    # Flux 0 (vidéo) et 1 (audio) de la sortie = ceux du MP4 ; ordre de décodage conservé.
+    for stream in (0, 1):
+        assert len(actual[stream]) == len(expected[stream])
+        assert all(abs(a - e) <= 1 for a, e in zip(actual[stream], expected[stream]))
     written = _blocks(output)
-    # Pistes 1 (vidéo) et 2 (audio) de la sortie = flux 0 et 1 du MP4 ; ordre de décodage conservé.
-    for output_track, source_stream in ((1, 0), (2, 1)):
-        actual = [round(item[0] / 1_000_000) for item in written[output_track]]
-        assert len(actual) == len(expected[source_stream])
-        assert all(abs(a - e) <= 1 for a, e in zip(actual, expected[source_stream]))
     # Audio démarrant 0,5 s après la vidéo : décalage relatif conservé.
     assert 450 <= written[2][0][0] / 1_000_000 - written[1][0][0] / 1_000_000 <= 550
 
