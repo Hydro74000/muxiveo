@@ -110,6 +110,30 @@ def test_text_track_is_edited_cue_by_cue(editor, tmp_path):
     widget.undo()
     assert _texts(widget)[0] == "Bonsoir Paul."
 
+def test_emptied_part_of_a_split_stays_until_the_typing_ends(editor, tmp_path, qt_app):
+    widget = editor(_text(_srt(tmp_path / "t.srt", "AB CD", "Fin.")))
+    _pick(widget, 0)
+    cursor = widget._text.textCursor()
+    cursor.setPosition(2)
+    widget._text.setTextCursor(cursor)
+    widget._split_button.click()
+    split = widget.plan
+    _pick(widget, 0)
+    widget._text.setPlainText("")
+    assert widget.current.deleted and widget._text.isEnabled() and _texts(widget) == ["CD", "Fin."]
+    widget._text.setPlainText("xy")
+    assert _texts(widget) == ["xy", "CD", "Fin."] and widget.current.text == "xy"
+    widget.undo()
+    assert widget.plan == split  # une seule étape
+    _pick(widget, 0)
+    widget._text.setPlainText("")
+    _pick(widget, 1)  # autre réplique choisie : la partie vidée part, le choix reste
+    assert widget.current.text == "CD"
+    _wait(qt_app, lambda: not widget.editor.emptied)
+    assert widget.current.text == "CD" and _listed(widget) == ["CD", "Fin."]
+    widget._text.setPlainText("CDE")
+    assert _texts(widget) == ["CDE", "Fin."]
+
 def test_times_are_typed_on_the_output_axis(editor, tmp_path):
     widget = editor(_text(_srt(tmp_path / "t.srt", "Un.", "Deux.")), calibration=SyncCalibration.linear(500))
     _pick(widget, 0)
@@ -356,6 +380,48 @@ def test_file_opened_directly_is_exported_on_its_own_axis(qt_app, studio, tmp_pa
     page.load_file(other)
     _wait(qt_app, lambda: page.editor.loaded)
     assert _texts(page.editor) == ["Autre."] and page._source.path == other
+
+def test_late_export_never_keeps_another_file(qt_app, studio, tmp_path, monkeypatch):
+    from core.inspector import SubtitleTrack
+
+    page, container = studio
+    container.signals = TaskSignals()
+    _inspected(monkeypatch, SubtitleTrack(0, "subrip", "fre", None))
+    page.load_file(_srt(tmp_path / "a.srt", "Un.", "Deux."))
+    _wait(qt_app, lambda: page.editor.loaded)
+    _edit_first(page, "Autre.")
+    page._export_button.click()
+    page._ask = lambda: "drop"  # type: ignore[method-assign]
+    page.load_file(_srt(tmp_path / "b.srt", "Un.", "Deux."))
+    _wait(qt_app, lambda: page.editor.loaded and page._source.path.name == "b.srt")
+    _edit_first(page, "Autre.")
+    container.signals.finished.emit("")
+    qt_app.processEvents()
+    assert page.pending
+
+def test_image_export_keeps_the_unwritten_corrections_pending(qt_app, studio, ocr, tmp_path, monkeypatch):
+    from core.inspector import SubtitleTrack
+
+    page, container = studio
+    container.signals = TaskSignals()
+    _inspected(monkeypatch, SubtitleTrack(0, "hdmv_pgs_subtitle", "fre", None))
+    page.load_file(_sup(tmp_path))
+    _wait(qt_app, lambda: page.editor.loaded)
+    page._convert_box.click()
+    _wait(qt_app, lambda: page.editor.loaded)
+    _edit_first(page, "Corrigé.")
+    page._convert_box.click()
+    _wait(qt_app, lambda: page.editor.loaded)
+    page._export_button.click()  # .sup : la correction n'y est pas
+    container.signals.finished.emit("")
+    qt_app.processEvents()
+    assert page.pending
+    page._convert_box.click()
+    _wait(qt_app, lambda: page.editor.loaded)
+    page._export_button.click()
+    container.signals.finished.emit("")
+    qt_app.processEvents()
+    assert not page.pending
 
 def test_image_file_is_converted_in_the_chosen_language(qt_app, studio, ocr, tmp_path, monkeypatch):
     from core.inspector import SubtitleTrack

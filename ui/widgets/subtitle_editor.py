@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QPersistentModelIndex, Qt, Signal,
+    QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QPersistentModelIndex, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QKeySequence, QPainter, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
@@ -235,7 +235,6 @@ class SubtitleEditor(QWidget):
         self._held: set[int] = set()  # répliques modifiées depuis le choix du filtre : toujours montrées
         self._everywhere: tuple[Any, bool] | None = None  # choix « toutes les apparitions » de la réplique choisie
         self._shown_key: Any = None  # réplique dont le champ porte le texte
-        self._typed_key: Any = None  # réplique en cours de frappe : modifiable même vidée (donc supprimée)
         self._filling = False
         self._resources = _Resources()
         resources = self._resources
@@ -718,7 +717,7 @@ class SubtitleEditor(QWidget):
         composed = editor is not None and editor.composed
         present = line is not None and not line.deleted
         editable = editor is not None and line is not None and editor.view.editable(line.row)
-        typing = line is not None and line.key == self._typed_key
+        typing = editor is not None and line is not None and editor.typing(line)
         self._text.setEnabled(composed and editable and (present or typing))
         for field in (self._start, self._end):
             field.setEnabled(present and editable and line is not None and bool(line.placed))
@@ -784,14 +783,24 @@ class SubtitleEditor(QWidget):
         except CueEditError as exc:
             self._say(translate_text(str(exc)), _C.WARN)
             return
-        self._typed_key = line.key
         self._after(before, [line], line)
 
     def _end_typing(self) -> None:
-        self._typed_key = None
-        if self._editor is not None:
-            self._editor.end_typing()
-            self._update_buttons()
+        editor = self._editor
+        if editor is None:
+            return
+        if editor.emptied:  # une ligne part : pas pendant le clic qui en choisit une autre
+            QTimer.singleShot(0, self, self._drop_emptied)
+            return
+        editor.end_typing()
+        self._update_buttons()
+
+    def _drop_emptied(self) -> None:
+        editor, line = self._editor, self.current
+        if editor is not None and editor.emptied:
+            editor.end_typing()
+            self._refresh()
+            self._select(self._rank(line))
 
     def _on_repeat(self, checked: bool) -> None:
         line = self.current

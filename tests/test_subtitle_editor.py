@@ -79,6 +79,45 @@ def test_typing_is_one_step_even_through_an_empty_text():
     assert not editor.can_undo and not editor.plan
 
 
+@pytest.mark.parametrize("rank", [0, 1, 2])
+def test_emptied_part_of_a_split_is_typed_again_in_place(rank):
+    editor = _text_editor()
+    editor.split(editor.lines[0], "Bonjour", "cher Paul.")
+    editor.split(editor.lines[1], "cher", "Paul.")
+    texts = [line.text for line in editor.lines]
+    line = editor.lines[rank]
+    editor.set_text(line, "", typing=True)
+    place = editor.find(line)
+    assert editor.emptied and editor.lines[place].deleted and editor.typing(editor.lines[place])
+    assert [item.text for item in editor.lines if not item.deleted] == texts[:rank] + texts[rank + 1:]
+    editor.set_text(editor.lines[place], "Neuf", typing=True)
+    assert [item.text for item in editor.lines] == texts[:rank] + ["Neuf"] + texts[rank + 1:] and not editor.emptied
+    editor.set_text(editor.lines[rank], "", typing=True)
+    editor.end_typing()
+    assert not editor.emptied and [item.text for item in editor.lines] == texts[:rank] + texts[rank + 1:]
+
+
+def test_emptied_merge_is_typed_again():
+    editor = _text_editor()
+    editor.merge(editor.lines[:2])
+    line = editor.lines[0]
+    editor.set_text(line, "", typing=True)
+    assert editor.emptied
+    editor.set_text(editor.lines[editor.find(line)], "Réunies", typing=True)
+    assert [item.text for item in editor.lines] == ["Réunies", "Ici."]
+
+
+def test_cue_shorter_than_the_written_precision_is_not_played():
+    from core.workflows.subtitle_sync import shift_text
+
+    calibration = SyncCalibration.linear(-2_996)
+    track = replace(_track(_cue(0, 1_000, 3_000, "Court.")), codec="ass")
+    assert CueEditor(track, CuePlan(), calibration=calibration).lines[0].placed == ()
+    head = "[Events]\nFormat: Start, End, Text\n"
+    assert "Court" not in shift_text(f"{head}Dialogue: 0:00:01.00,0:00:03.00,Court.\n", calibration, suffix=".ass")
+    assert CueEditor(replace(track, codec="subrip"), CuePlan(), calibration=calibration).lines[0].placed == ((0.0, 4.0),)
+
+
 def test_typing_on_another_cue_is_another_step():
     editor = _text_editor()
     editor.set_text(editor.lines[0], "A", typing=True)

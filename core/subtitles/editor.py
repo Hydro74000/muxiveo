@@ -64,6 +64,7 @@ class CueEditor:
         self._images = Counter(cue.image for cue in track.cues if cue.image)
         self._calibration = calibration or SyncCalibration.linear(0.0)
         self._minimum_ms = minimum_ms
+        self._tick_ms = 10 if track.codec in ("ass", "ssa") else 1  # précision des horaires écrits
         self._undo: list[_State] = []
         self._redo: list[_State] = []
         #: Saisie en cours : réplique ; son état, sa ligne et les pas à rétablir avant le premier caractère.
@@ -100,9 +101,14 @@ class CueEditor:
 
     def find(self, line: EditorLine) -> int | None:
         """Rang actuel d'une ligne lue avant une édition ; disparue : celle qui a repris ses répliques d'origine."""
+        if line in self._lines:
+            return self._lines.index(line)
         ranks = {item.key: rank for rank, item in enumerate(self._lines)}
-        if (rank := ranks.get(line.key)) is not None:
-            return rank
+        units, place = _typed_key(line)
+        # Réplique en cours de frappe et vidée d'abord : une autre partie de sa scission a pu prendre sa place.
+        for key in ((units, -1 - place), (units, place)):
+            if key in ranks:
+                return ranks[key]
         near = [(abs(item.row.place - line.row.place), rank) for rank, item in enumerate(self._lines)
                 if set(item.row.units) & set(line.row.units)]
         return min(near)[1] if near else None
@@ -132,7 +138,7 @@ class CueEditor:
         """Texte remplacé ; vide : réplique supprimée. ``everywhere`` : dans toutes les apparitions de son image.
         ``typing`` : frappe continue sur la même réplique, un seul pas."""
         base, redo = self._state, self._redo
-        if typing and self._typing is not None and self._typing[0] == line.key:
+        if typing and self._typing is not None and self._typing[0] == _typed_key(line):
             _key, base, line, redo = self._typing
         state = self._written(base, [(line, text, everywhere)])
         if not typing:
@@ -145,6 +151,11 @@ class CueEditor:
             self._undo.append(base)
         self._redo = [] if state != base else redo
         self._load(state)
+        if not tidy_text(text) and not any(item.deleted and item.key == line.key for item in self._lines):
+            # Partie d'une scission ou fusion vidée : sans réplique à elle, gardée le temps de la frappe.
+            row = replace(line.row, cue=replace(line.row.cue, text="", plain="", lines=()), edited=False,
+                          place=-1 - line.row.place)
+            self._show([*self._lines, EditorLine(row, (), deleted=True, changed=True)])
 
     def set_times(self, line: EditorLine, *, start_ms: float | None = None, end_ms: float | None = None) -> bool:
         """Horaires de sortie saisis (``None`` : inchangé), entre les répliques voisines ; faux : butée atteinte avant."""
@@ -247,7 +258,19 @@ class CueEditor:
 
     def end_typing(self) -> None:
         """Frappe terminée : la suivante, même sur la même réplique, fera un autre pas."""
-        self._typing = None
+        emptied, self._typing = self.emptied, None
+        if emptied:
+            self._load(self._state)
+
+    @property
+    def emptied(self) -> bool:
+        """La frappe en cours a vidé une réplique que la liste ne garde que jusqu'à :meth:`end_typing`."""
+        return any(line.row.place < 0 for line in self._lines)
+
+    def typing(self, line: EditorLine) -> bool:
+        """Réplique en cours de frappe : modifiable même vidée, donc supprimée."""
+        return (self._typing is not None and self._typing[0] == _typed_key(line)
+                and self.emptied == (line.row.place < 0))
 
     def _step(self, source: list[_State], other: list[_State]) -> None:
         if source:
@@ -271,7 +294,9 @@ class CueEditor:
         self._view = view = self._plan(state).view(self._track)
         fixes = dict(state.corrections) if self._converted else {}
         lines = [self._line(row, fixes) for row in view.rows]
-        lines += [EditorLine(row, (), deleted=True, changed=True) for row in view.deleted]
+        self._show([*lines, *(EditorLine(row, (), deleted=True, changed=True) for row in view.deleted)])
+
+    def _show(self, lines: Iterable[EditorLine]) -> None:
         self._lines = tuple(sorted(lines, key=lambda line: (line.row.cue.start_ms, line.key)))
 
     def _line(self, row: EditedRow, fixes: Mapping[str, str]) -> EditorLine:
@@ -282,12 +307,18 @@ class CueEditor:
                                                  if self._recognized[image] else not row.cue.lines) for image in unread)
         whole = self._view.whole(row)
         return EditorLine(
-            row, tuple((start, end) for start, end, _source in
-                       self._calibration.source_intervals(row.cue.start_ms, row.cue.end_ms)),
+            row, self._placed(row),
             deleted=not row.cue.lines and any(image in fixes for image in images),
             changed=row.edited or any(image in fixes for image in images),
             whole=whole, repeats=self._images[images[0]] if self._converted and images and whole else 1,
             suspect=any(self._suspect(image) for image in images if image in self._recognized), doubtful=doubtful)
+
+    def _placed(self, row: EditedRow) -> tuple[tuple[float, float], ...]:
+        """Morceaux joués, aux horaires écrits ; plus court que leur précision : jamais affiché, comme à l'écriture."""
+        tick = self._tick_ms
+        pieces = ((float(round(start / tick) * tick), float(round(end / tick) * tick)) for start, end, _source in
+                  self._calibration.source_intervals(row.cue.start_ms, row.cue.end_ms))
+        return tuple(piece for piece in pieces if piece[1] > piece[0])
 
     def _suspect(self, image: str) -> bool:
         return not self._recognized[image] or self._confidences.get(image, 1.0) < DOUBT_CHAR_CONFIDENCE
@@ -318,6 +349,12 @@ class CueEditor:
         changes = [(rows[key], None if everywhere else text) for key, (text, everywhere) in wanted.items()
                    if (rows[key].edited if everywhere else rows[key].cue.text != text)]
         return replace(state, edits=view.with_texts(changes)) if changes else state
+
+
+def _typed_key(line: EditorLine) -> tuple[tuple[int, ...], int]:
+    """Clé d'une réplique ; celle qu'avait, avant d'être vidée, la réplique gardée le temps de la frappe."""
+    units, place = line.key
+    return units, place if place >= 0 else -1 - place
 
 
 def _pattern(query: str, match_case: bool) -> re.Pattern[str] | None:

@@ -19,7 +19,7 @@ from core.inspector import FileInfo, FileInspector, SubtitleTrack
 from core.lang_tags import Rfc5646LanguageTags, language_key
 from core.ocr.native import conversion_unavailable, recognized_languages
 from core.runner import TaskSignals
-from core.subtitles.cue_edits import CuePlan
+from core.subtitles.cue_edits import CueEdits, CuePlan
 from core.subtitles.cues import subtitle_element_count
 from core.subtitles.editor_source import EditorSource
 from core.workflows.sync_calibration import SyncCalibration
@@ -77,6 +77,7 @@ class SubtitleStudio(QWidget):
         self._info: FileInfo | None = None
         self._source: EditorSource | None = None
         self._request: CueEditRequest | None = None  # piste du Conteneur ; None : fichier ouvert directement
+        self._opening = object()  # identité de l'ouverture en cours : celle d'un export lancé pour elle
         self._kept = CuePlan()  # répliques validées, exportées ou abandonnées : plus rien à demander
         self._building = False
         self.setAcceptDrops(True)
@@ -289,7 +290,7 @@ class SubtitleStudio(QWidget):
 
     def _open(self, source: EditorSource, plan: CuePlan, *, at_ms: float | None = None) -> None:
         if at_ms is None:
-            self._kept = plan
+            self._opening, self._kept = object(), plan
         self._source = source
         request = self._request
         placing: dict[str, Any] = ({"standalone": True} if request is None else
@@ -334,7 +335,7 @@ class SubtitleStudio(QWidget):
         """Page vide ; l'inspection en cours est ignorée."""
         self._token += 1
         self._request = self._info = self._source = None
-        self._kept = CuePlan()
+        self._opening, self._kept = object(), CuePlan()
         self._track_combo.clear()
         self._language_combo.clear()
         self._path_edit.clear()
@@ -383,15 +384,22 @@ class SubtitleStudio(QWidget):
         """Répliques écrites dans un fichier : horaires de la sortie pour une piste du Conteneur."""
         if self._info is None or self._source is None or not self.editor.loaded:
             return False
-        plan, request = self.editor.plan, self._request
+        plan, request, opening, image = self.editor.plan, self._request, self._opening, self._source.image
         signals = self._export(self._info, self._source, plan, None if request is None else request.calibration)
         if signals is None:
             return False
         if request is None:
-            signals.connect_terminal(finished=lambda *_: self._on_exported(plan))
+            signals.connect_terminal(finished=lambda *_: self._on_exported(opening, plan, image))
         return True
 
-    def _on_exported(self, plan: CuePlan) -> None:
+    def _on_exported(self, opening: object, plan: CuePlan, image: bool) -> None:
+        """Export terminé : ce que le fichier contient n'est plus à garder (piste image : ni texte, ni composition)."""
+        if opening is not self._opening:
+            return  # autre fichier ou autre piste ouverts depuis
+        if image and not plan.converted:
+            known = self._kept.edits.groups
+            edits = CueEdits(tuple(group for group in plan.edits.groups if not group.composed or group in known))
+            plan = CuePlan(edits, corrections=self._kept.corrections)
         self._kept = plan
         self._refresh()
 
