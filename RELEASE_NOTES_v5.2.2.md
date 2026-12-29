@@ -30,7 +30,14 @@
 * **Appariement des images.** Image ↔ image par empreinte, image ↔ texte par la mise en page ou le texte reconnu ; le Synchro Studio montre les vignettes, l'image à son échelle et, pendant l'écoute, un extrait vidéo avec l'image incrustée (tone mapping d'une source HDR).
 * **Extension MVO-OCR.** Reconnaissance du texte des images (modèles PP-OCR sous ncnn et Tesseract, routage par langue, résumé des licences et lien vers les notices avant l'installation), page Extensions et `plugins install mvo-ocr`.
 * **Conversion en SRT par OCR.** Clic droit d'une piste PGS / VobSub : « Extraire en SRT (OCR)… » ou « Convertir en SRT par OCR à la sortie » (remux et encodage ; une réplique par état d'écran, position haute en `{\an8}`, recalée comme l'image). CLI / API : `extract --subtitle-convert srt`, `tracks[].subtitle_convert`.
-* **Relecture de la conversion.** Les répliques douteuses (caractère peu sûr) sont listées au journal, les images sans texte signalées ; « Relire la conversion OCR… » (clic droit d'une piste convertie ou Synchro Studio) montre l'image au-dessus de son texte pour corriger ou supprimer une réplique ; corrections gardées dans la session et le job exact (`tracks[].subtitle_corrections`, `extract --ocr-corrections`).
+* **Relecture de la conversion.** Les répliques douteuses (caractère peu sûr) sont listées au journal, les images sans texte signalées ; toutes se corrigent dans Sous-titres Studio, sous leur image, une même image répétée d'un seul geste. Les corrections sont gardées dans la session et le job exact (`tracks[].subtitle_corrections`, `extract --ocr-corrections`).
+
+### Sous-titres retouchés à la main
+
+* **Répliques déplacées sur la frise.** Dans le Synchro Studio, une réplique se glisse avec toute la suite de la piste, ou seule entre ses voisines (« Déplacer : La suite / Cette réplique ») ; ses bords se saisissent pour l'allonger ou la raccourcir. Maj + glisser dessine une coupe, Ctrl + Maj + glisser un blanc, et leurs bords s'ajustent ensuite. Des aimants accrochent la réplique de référence (Alt les suspend), la frise annonce ce que le geste déplace, le son compris, et Ctrl+Z annule.
+* **Sous-titres Studio.** Une page dédiée, « Éditer les répliques… » au clic droit d'une piste du Conteneur et un bouton du Synchro Studio ouvrent le même éditeur : liste des répliques telles que la sortie les contiendra, texte, horaires, position en haut de l'image, scission au curseur, fusion, suppression, recherche et remplacement, filtres (à relire, modifiées, supprimées), annulation. Toute piste texte (SRT, ASS, WebVTT) est éditable, style et réglages conservés ; une piste PGS / VobSub gardée en image accepte de nouveaux horaires et des suppressions.
+* **Aperçu sur la vidéo.** L'éditeur montre la réplique sur l'image du film à l'instant prévu dans la sortie, puis lit un court extrait avec le son. Police et position restent indicatives : elles dépendent du lecteur.
+* **Rien n'est perdu.** Le fichier d'origine n'est jamais modifié ; les retouches suivent la piste au remux et à l'encodage, sont gardées dans la session et le job exact, et s'exportent en fichier de sous-titres. CLI / API : `tracks[].subtitle_edits`, `extract --subtitle-edits`.
 
 ### Image plus nette : Netteté et interpolation plus fine
 
@@ -110,7 +117,14 @@
 * **Image matching.** Image ↔ image by fingerprint, image ↔ text by layout or recognized text; Sync Studio shows thumbnails, the image at its scale and, while listening, a video excerpt with the image overlaid (tone mapping of an HDR source).
 * **MVO-OCR extension.** Text recognition in images (PP-OCR models on ncnn and Tesseract, per-language routing, license summary and a link to the notices before installing), Extensions page and `plugins install mvo-ocr`.
 * **Conversion to SRT by OCR.** Right-click a PGS / VobSub track: "Extract as SRT (OCR)…" or "Convert to SRT through OCR in the output" (remux and encode; one cue per screen state, top position as `{\an8}`, retimed like the image). CLI / API: `extract --subtitle-convert srt`, `tracks[].subtitle_convert`.
-* **Conversion review.** Doubtful cues (uncertain character) are listed in the log and images without text reported; "Review the OCR conversion…" (right-click a converted track or Sync Studio) shows the image above its text to fix or remove a cue; corrections kept in the session and the exact job (`tracks[].subtitle_corrections`, `extract --ocr-corrections`).
+* **Conversion review.** Doubtful cues (uncertain character) are listed in the log and images without text reported; all of them are fixed in Subtitle Studio, below their image, a repeated image in a single step. Corrections are kept in the session and the exact job (`tracks[].subtitle_corrections`, `extract --ocr-corrections`).
+
+### Subtitles edited by hand
+
+* **Cues moved on the timeline.** In Sync Studio, a cue is dragged with everything that follows it on the track, or on its own between its neighbours; its edges can be grabbed to lengthen or shorten it. Shift + drag draws a cut, Ctrl + Shift + drag a blank, and their edges can then be adjusted. Magnets snap to the reference cue (Alt suspends them), the timeline says what the gesture moves, sound included, and Ctrl+Z undoes it.
+* **Subtitle Studio.** A dedicated page, "Edit the cues…" in the context menu of a Container track and a Sync Studio button open the same editor: the list of cues as the output will contain them, text, times, position at the top of the picture, split at the cursor, merge, delete, find and replace, filters (to review, changed, deleted), undo. Any text track (SRT, ASS, WebVTT) can be edited, style and settings preserved; a PGS / VobSub track kept as images accepts new times and deletions.
+* **Preview on the video.** The editor shows the cue on the movie picture at the instant planned in the output, then plays a short excerpt with its sound. Font and position remain indicative: they depend on the player.
+* **Nothing is lost.** The original file is never modified; edits follow the track through remux and encoding, are kept in the session and the exact job, and can be exported as a subtitle file. CLI / API: `tracks[].subtitle_edits`, `extract --subtitle-edits`.
 
 ### Sharper picture: Sharpness and finer interpolation
 
