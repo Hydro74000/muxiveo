@@ -134,7 +134,8 @@ def test_a_reference_starting_late_keeps_its_removed_start_through_a_composition
     for shift in (0, 300, -200):
         composed = compose_calibrations(SyncCalibration.linear(shift), reference)
         assert _ranges(composed) == [(100, INF)] and composed.segments[0].shift_ms == shift - 900
-    for junctions in ((500, 700), (300, 400, 600, 900)):  # coupes de la cible avant la reprise de la référence
+    # Coupes de la cible avant la reprise de la référence, puis exactement à la reprise.
+    for junctions in ((500, 700), (300, 400, 600, 900), (500, 700, 1_000, 1_600), (1_000, 1_300)):
         target = SyncCalibration.linear(0)
         for start, stop in zip(junctions[::2], junctions[1::2]):
             target = target.with_edit(start, stop, silence=False)

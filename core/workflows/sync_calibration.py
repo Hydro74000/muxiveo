@@ -594,9 +594,15 @@ def compose_calibrations(inner: SyncCalibration, outer: SyncCalibration) -> Sync
             # début retiré.
             while current not in played and outer.segments[current].played and current + 1 < len(outer.segments):
                 current += 1
-        pieces.append(SyncSegment(segment.start_ms,
-                                  segment.shift_ms * outer_ratio + outer.segments[current].shift_ms,
-                                  segment.played and outer.segments[current].played))
+        start_ms, played_here = segment.start_ms, segment.played and outer.segments[current].played
+        if played_here and resume > reference_start and pieces and not any(piece.played for piece in pieces):
+            # Surplus d'une coupe à la reprise même de la référence : rien de joué avant lui ne le recouvre.
+            pieces.append(SyncSegment(start_ms, 0.0, played=False))
+            if reference_stop <= resume:
+                continue
+            start_ms += (resume - reference_start) / inner_ratio
+        pieces.append(SyncSegment(start_ms, segment.shift_ms * outer_ratio + outer.segments[current].shift_ms,
+                                  played_here))
         for following in range(current + 1, len(outer.segments)):
             if outer_starts[following] >= reference_stop - _COMPOSE_TOLERANCE_MS:
                 break
