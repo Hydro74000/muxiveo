@@ -1,8 +1,10 @@
-"""Retouches des répliques sur les quatre routes de remux (conteneur / physique × FFmpeg / natif) : piste relue dans le
-MKV final aux temps absolus attendus, texte et image, avec ou sans synchro, réécriture désactivée comprise."""
+"""Retouches des répliques sur les quatre routes de remux (conteneur / physique × FFmpeg / natif) et les deux routes
+d'encodage : piste relue dans le MKV final aux temps absolus attendus, texte et image, avec ou sans synchro,
+réécriture désactivée comprise."""
 from __future__ import annotations
 
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -194,3 +196,92 @@ def test_a_track_with_every_cue_deleted_is_empty_or_refused(tmp_path, backend, s
         return
     codec, blocks = _blocks(result)
     assert (codec, blocks) == ("S_HDMV/PGS" if kind == "image" else "S_TEXT/UTF8", [])
+
+
+def _encode(tmp_path: Path, source: Path, backend: str, lines: list[dict], *, name: str = "", codec: str = "copy",
+            rewrite: bool = False, fail: bool = False):
+    """Encodage préparé par le pont du Conteneur : une ligne de sous-titre par élément de ``lines``."""
+    from core.workflows.encode import EncodeConfig, EncodeWorkflow, VideoEncodeSettings
+    from core.workflows.encode.remux_bridge import merge_remux_into_encode_config
+
+    video, subtitle = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
+    tracks = [video] + [replace(subtitle, entry_id=f"ligne-{rank}", language="fre", **line)
+                        for rank, line in enumerate(lines)]
+    output = tmp_path / f"encode_{backend}_{name}.mkv"
+    work = tmp_path / f"encode_work_{backend}_{name}"
+    remux = RemuxConfig(sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
+                        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
+                        mux_backend=backend)
+    config = merge_remux_into_encode_config(
+        EncodeConfig(source=source, output=output, work_dir=work, video=VideoEncodeSettings(codec=codec),
+                     audio_tracks=[], keep_chapters=False), remux)
+    workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=rewrite, generate_nfo=False)
+    state = wait_task(workflow.run(config), timeout=180.0)
+    if fail:
+        return state["failed"]
+    assert state["failed"] is None, state["failed"]
+    return output
+
+
+def _all_blocks(path: Path) -> list[tuple[str, list[tuple[int, int, str]]]]:
+    reader = MatroskaReader(path)
+    return [(track.codec_id, [(round(block.timestamp_ns / 1e6), round((block.duration_ns or 0) / 1e6),
+                               block.payload.decode("utf-8", "replace"))
+                              for block in reader.blocks(track_numbers={track.number})])
+            for track in reader.tracks() if track.track_type == 0x11]
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("retouched_rank", [0, 1])
+@pytest.mark.parametrize("codec", ["copy", "libx264"])
+def test_only_the_retouched_line_of_a_stream_is_rewritten_by_the_encode(tmp_path, backend, retouched_rank, codec) -> None:
+    """Deux lignes du même flux : l'une retouchée, l'autre copiée telle quelle, réécriture désactivée."""
+    source = _text_film(tmp_path, "in.srt", SRT, origin_s=5.0)
+    edits = _retouched(EditedTrack.of(read_subtitle_cues(source, 1)))
+    lines = [{"subtitle_edits": edits if rank == retouched_rank else None} for rank in range(2)]
+    found = _all_blocks(_encode(tmp_path, source, backend, lines, codec=codec))
+    expected = [("S_TEXT/UTF8", [(1000, 1500, "Un bis"), (6000, 1000, "Trois")])
+                if rank == retouched_rank else
+                ("S_TEXT/UTF8", [(1000, 1000, "Un"), (3000, 1000, "Deux"), (6000, 1000, "Trois")])
+                for rank in range(2)]
+    assert found == expected
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("sync, expected", [
+    ({"sync_calibration": SILENCE.to_dict()}, [(1000, 1500, "Un bis"), (6000, 500, "Trois"), (9500, 500, "Trois")]),
+    ({"time_shift_ms": 400}, [(1400, 1500, "Un bis"), (6400, 1000, "Trois")]),
+    ({"time_shift_ms": -1500, "sync_rewrite_mode": "offset"}, [(0, 1000, "Un bis"), (4500, 1000, "Trois")]),
+])
+def test_retouches_are_made_before_the_sync_by_the_encode(tmp_path, backend, sync, expected) -> None:
+    source = _text_film(tmp_path, "in.srt", SRT)
+    edits = _retouched(EditedTrack.of(read_subtitle_cues(source, 1)))
+    ((_codec, blocks),) = _all_blocks(_encode(tmp_path, source, backend, [{"subtitle_edits": edits, **sync}]))
+    assert blocks == expected
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+@pytest.mark.parametrize("convert", ["", "srt"])
+def test_images_take_their_retouches_on_the_encode_routes(tmp_path, backend, convert) -> None:
+    source = _pgs_film(tmp_path)
+    before = load_bitmap_track(source, 1)
+    edits = _retouched(EditedTrack(tuple(before.cues())))
+    output = _encode(tmp_path, source, backend, [{"subtitle_edits": edits, "subtitle_convert": convert}])
+    if convert:
+        assert _all_blocks(output) == [("S_TEXT/UTF8", [(1000, 2500, "Un bis"), (6000, 1000, "Bonjour.")])]
+        return
+    first, _second, third = (state.key for state in before.track.states)
+    assert [(round(state.start_ns / 1e6), round((state.end_ns or 0) / 1e6), state.key)
+            for state in load_bitmap_track(output, 1).track.states] == [(1000, 3500, first), (6000, 7000, third)]
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_a_line_with_every_cue_deleted_is_empty_or_refused_by_the_encode(tmp_path, backend) -> None:
+    source = _text_film(tmp_path, "in.srt", SRT)
+    track = EditedTrack.of(read_subtitle_cues(source, 1))
+    result = _encode(tmp_path, source, backend, [{"subtitle_edits": track.without_rows(track.rows)}],
+                     fail=backend == "ffmpeg")
+    if backend == "ffmpeg":
+        assert result is not None
+        return
+    assert _all_blocks(result) == [("S_TEXT/UTF8", [])]

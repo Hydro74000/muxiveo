@@ -38,6 +38,8 @@ class EncodePlaylistArtifact:
     ranks: dict[int, int]
     raw_base_rank: int | None
     el_type: str | None = None
+    #: Avance de l'artefact sur la lecture de la playlist (ms).
+    advance_ms: int = 0
 
 
 def _videos(config: EncodeConfig) -> list[VideoEncodeSettings]:
@@ -122,6 +124,11 @@ def substitute(config: EncodeConfig,
         path, index = stream(_source(config, audio.source_path), audio.stream_index)
         audio_tracks.append(dataclasses.replace(audio, source_path=path, stream_index=index))
     subtitles = [stream(path, index) for path, index in config.subtitle_tracks]
+    edits = dict(config.subtitle_edits)  # instants de la playlist ramenés à la chronologie de l'artefact
+    for (path, _index), entry in zip(config.subtitle_tracks, config.subtitle_entry_ids):
+        found = lookup(path)
+        if found is not None and entry in edits:
+            edits[entry] = edits[entry].translated(found[1].advance_ms)
     offsets = []
     for offset in config.track_time_offsets:
         found = lookup(offset.source_path)
@@ -151,6 +158,7 @@ def substitute(config: EncodeConfig,
         video_tracks=videos if config.video_tracks else [],
         audio_tracks=audio_tracks,
         subtitle_tracks=subtitles,
+        subtitle_edits=edits,
         track_time_offsets=offsets,
         tag_sources=[path for path in config.tag_sources if lookup(path) is None],
         attachment_streams=[(path, index) for path, index in config.attachment_streams if lookup(path) is None],

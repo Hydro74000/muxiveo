@@ -82,6 +82,27 @@ def test_unseparable_lines_with_different_conversions_are_refused(tmp_path: Path
     assert split_duplicate_lines(same, lambda _path, _count: None).subtitle_tracks == same.subtitle_tracks
 
 
+def test_retouches_belong_to_their_line(tmp_path: Path) -> None:
+    """Lignes inséparables aux retouches différentes, retouches sans ligne ou non écrites : refus, jamais une copie."""
+    from core.subtitles.cue_edits import CueEdits, CueGroup, CueKey, CueOrigin
+    from core.workflows.encode.planning.offsets import subtitle_edits_lookup, unmade_subtitle_rewrite
+
+    source, alias = tmp_path / "film.mkv", tmp_path / "alias" / "film.mkv"
+    edits = CueEdits((CueGroup((CueOrigin(CueKey("un", (1000.0,))),)),))
+    config = EncodeConfig(source=source, output=tmp_path / "out.mkv", video=_make_video_settings(codec="copy"),
+                          subtitle_tracks=[(source, 3), (source, 3)], subtitle_entry_ids=["copie", "retouche"],
+                          subtitle_edits={"retouche": edits})
+    with pytest.raises(EncodeError, match="retouches différentes"):
+        split_duplicate_lines(config, lambda _path, _count: None)
+    found = subtitle_edits_lookup(split_duplicate_lines(config, lambda _path, _count: alias))
+    assert found == {("subtitle", alias, 3): edits}
+    assert "non écrites" in unmade_subtitle_rewrite({}, found, {(source, 3)})
+    assert not unmade_subtitle_rewrite({}, found, {(alias, 3)})
+    config.subtitle_entry_ids = ["copie", ""]
+    with pytest.raises(EncodeError, match="absent de la sortie"):
+        subtitle_edits_lookup(config)
+
+
 def test_conversion_guard_reads_pairs_in_the_track_order(tmp_path: Path) -> None:
     from core.workflows.remux_sync_rewrite import require_conversions_done
     from tests.test_subtitle_convert import _config

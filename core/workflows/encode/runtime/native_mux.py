@@ -72,6 +72,8 @@ from core.matroska.writer import (
 from core.workflows.encode.planning.offsets import (
     track_time_offset_calibration_lookup,
     subtitle_conversion_lookup,
+    subtitle_edits_lookup,
+    unmade_subtitle_rewrite,
     track_time_offset_lookup,
     track_time_offset_mode_lookup,
 )
@@ -667,19 +669,22 @@ def rewrite_native_sync_tracks(
     de l'assemblage. Une calibration multi-segments exige la réécriture ;
     sans service (réécriture désactivée) ou si la piste n'est pas éligible,
     l'assemblage est refusé plutôt que de décaler tout le fichier. Sous-titres image convertis en texte
-    (``config.subtitle_conversions``) : toujours réécrits par ``converter`` (ou ``service``), recalés ou non.
+    (``config.subtitle_conversions``) ou retouchés (``config.subtitle_edits``) : toujours réécrits par ``converter``
+    (ou ``service``), recalés ou non.
     """
     offsets = track_time_offset_lookup(config)
     modes = track_time_offset_mode_lookup(config)
     calibrations = track_time_offset_calibration_lookup(config)
     conversions = subtitle_conversion_lookup(config)
-    if service is None and any(key not in conversions for key in calibrations):
+    subtitle_edits = subtitle_edits_lookup(config)
+    required = conversions.keys() | subtitle_edits.keys()
+    if service is None and any(key not in required for key in calibrations):
         raise EncodeError(
             "Synchronisation multi-segments : la réécriture sync réelle est requise "
             "(activer sync.rewrite_enabled) ; le décalage du 1er segment seul décalerait tout le fichier."
         )
     result = NativeSyncRewrites()
-    if service is None and not conversions:
+    if service is None and not required:
         return result
     probed: dict[Path, dict[int, ProbedStream] | None] = {}
     copies: dict[tuple[Path, Path], tuple[DiscontinuousCopy, dict[str, object]] | None] = {}
@@ -724,14 +729,12 @@ def rewrite_native_sync_tracks(
         offset_ms = offsets.get(key, 0)
         calibration = calibrations.get(key)
         convert, language, corrections = conversions.get(key, ("", "", ()))
-        rewriter = (service or converter) if convert else service
+        rewriter = (service or converter) if key in required else service
         if rewriter is None:
-            if convert:
-                raise EncodeError("Conversion OCR demandée sans convertisseur : jamais une copie de l'image.")
+            return None  # conversion ou retouches sans service : refusées à la fin (unmade_subtitle_rewrite)
+        if key not in required and offset_ms == 0 and calibration is None:
             return None
-        if not convert and offset_ms == 0 and calibration is None:
-            return None
-        if not convert and modes.get(key) == SYNC_REWRITE_MODE_OFFSET and calibration is None:
+        if key not in required and modes.get(key) == SYNC_REWRITE_MODE_OFFSET and calibration is None:
             return None
         shift = int((source_shift_ms or {}).get(Path(source), 0))
         if shift:
@@ -761,6 +764,7 @@ def rewrite_native_sync_tracks(
                 convert=convert,
                 language=language,
                 corrections=corrections,
+                edits=subtitle_edits.get(key),
                 axis_origin_s=_axis_origin_s(Path(source), int(stream_index), artifact, rewriter, track_type),
                 **audio_kwargs,
             )
@@ -807,10 +811,9 @@ def rewrite_native_sync_tracks(
         path = _rewrite("subtitle", subtitle_path, subtitle_index)
         if path is not None:
             result.subtitles[(subtitle_path, subtitle_index)] = path
-    missing = [key for key in conversions if (key[1], key[2]) not in result.subtitles]
-    if missing:
-        raise EncodeError(f"Conversion OCR non réalisée pour un sous-titre image (#{missing[0][2]} de "
-                          f"{Path(missing[0][1]).name}) : jamais copié en image.")
+    unmade = unmade_subtitle_rewrite(conversions, subtitle_edits, result.subtitles)
+    if unmade:
+        raise EncodeError(unmade)
     return result
 
 

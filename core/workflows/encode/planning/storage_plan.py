@@ -134,7 +134,7 @@ def plan_storage(
     others = max(0, output - encoded_total)
     if native and (any(_recopied(path) for path in _container_sources(config))
                    or any(audio.codec != "copy" for audio in config.audio_tracks)
-                   or config.track_time_offsets or config.subtitle_conversions):
+                   or config.track_time_offsets or config.subtitle_conversions or config.subtitle_edits):
         # Sources recopiées en Matroska, audio encodé et pistes réécrites, avant l'assemblage.
         assembly += others
     if native and _recopied(Path(config.source)) and not config.audio_tracks and not config.subtitle_tracks:

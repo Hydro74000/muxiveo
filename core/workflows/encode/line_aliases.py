@@ -53,11 +53,15 @@ def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Pat
             target = alias(path, count)
             if target is not None:  # alias impossible : lignes fusionnées comme avant (avertissement émis)
                 moved[(kind, rank)] = target
-            elif kind == "subtitle" and (config.subtitle_conversions.get(entry or "")
-                                         != config.subtitle_conversions.get(first[(kind, path, index)] or "")):
-                # Fusion impossible : une occurrence serait copiée en image et l'autre convertie en texte (OCR).
-                raise EncodeError(f"Deux lignes lisent la même piste image #{index} de {path.name} avec des "
-                                  "conversions OCR différentes, et elles ne peuvent pas être séparées.")
+            elif kind == "subtitle":
+                # Fusion impossible : une seule des deux occurrences serait convertie (OCR) ou retouchée.
+                other = first[(kind, path, index)] or ""
+                if config.subtitle_conversions.get(entry or "") != config.subtitle_conversions.get(other):
+                    raise EncodeError(f"Deux lignes lisent la même piste image #{index} de {path.name} avec des "
+                                      "conversions OCR différentes, et elles ne peuvent pas être séparées.")
+                if config.subtitle_edits.get(entry or "") != config.subtitle_edits.get(other):
+                    raise EncodeError(f"Deux lignes lisent le même sous-titre #{index} de {path.name} avec des "
+                                      "retouches différentes, et elles ne peuvent pas être séparées.")
     # Sans doublon aussi : un délai propre à la ligne prime sur un délai générique du même flux.
     by_entry = {entry: (kind, rank) for kind, rank, _path, _index, entry in _lines(config) if entry}
     keys = {(kind, rank): (path, index) for kind, rank, path, index, _entry in _lines(config)}

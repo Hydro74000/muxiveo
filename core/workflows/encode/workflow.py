@@ -255,6 +255,8 @@ from core.workflows.encode.planning.offsets import (
     track_time_offset_mode_lookup as _track_time_offset_mode_lookup_plan,
     track_time_offset_calibration_lookup as _track_time_offset_calibration_lookup_plan,
     subtitle_conversion_lookup,
+    subtitle_edits_lookup,
+    unmade_subtitle_rewrite,
     video_map_arg as _video_map_arg_plan,
 )
 from core.workflows.encode.planning.preview import (
@@ -1676,9 +1678,10 @@ class EncodeWorkflow(QObject):
         return self._sync_rewrite_service(signals) if self._sync_rewrite_enabled else None
 
     def _native_ocr_converter(self, signals: TaskSignals | None, config: EncodeConfig) -> SyncRewriteService | None:
-        """Service des conversions OCR de l'assemblage natif (faites même réécriture désactivée) ; ``None`` sans
-        conversion."""
-        return self._sync_rewrite_service(signals) if config.subtitle_conversions else None
+        """Service des conversions OCR et des retouches de l'assemblage natif (faites même réécriture désactivée) ;
+        ``None`` sans elles."""
+        wanted = config.subtitle_conversions or config.subtitle_edits
+        return self._sync_rewrite_service(signals) if wanted else None
 
     def _resolve_track_assembly_and_offset_remap(
         self,
@@ -1714,14 +1717,16 @@ class EncodeWorkflow(QObject):
         rewrite_remap: dict[tuple[Path, int, str], tuple[int, int]] = {}
         timestamp_offsets: dict[Path, float] = {}
         conversions = subtitle_conversion_lookup(config)
+        subtitle_edits = subtitle_edits_lookup(config)
+        required = conversions.keys() | subtitle_edits.keys()  # réécrites même réécriture désactivée
         if (allow_sync_rewrite and not self._sync_rewrite_enabled
-                and any(key[0] in rewrite_types and key not in conversions for key in calibration_lookup)):
+                and any(key[0] in rewrite_types and key not in required for key in calibration_lookup)):
             raise EncodeError(
                 "Synchronisation multi-segments : la réécriture sync réelle est requise "
                 "(activer sync.rewrite_enabled) ; le décalage du 1er segment seul décalerait tout le fichier."
             )
         next_input_index = int(start_input_index)
-        if allow_sync_rewrite and (self._sync_rewrite_enabled or conversions):
+        if allow_sync_rewrite and (self._sync_rewrite_enabled or required):
             audio_settings_by_key = {
                 (Path(audio.source_path or config.source), int(audio.stream_index), "audio"): audio
                 for audio in config.audio_tracks
@@ -1739,17 +1744,17 @@ class EncodeWorkflow(QObject):
                     source_path=Path(source_path),
                     stream_index=int(source_stream_index),
                 )
-                calibration = calibration_lookup.get((track_type, Path(source_path), int(source_stream_index)))
-                convert, language, corrections = conversions.get(
-                    (track_type, Path(source_path), int(source_stream_index)), ("", "", ()))
-                if not convert and not self._sync_rewrite_enabled:
-                    continue  # réécriture désactivée : seules les conversions OCR sont faites
-                if not convert and offset_ms == 0 and calibration is None:
+                key = (track_type, Path(source_path), int(source_stream_index))
+                calibration = calibration_lookup.get(key)
+                convert, language, corrections = conversions.get(key, ("", "", ()))
+                if key not in required and not self._sync_rewrite_enabled:
+                    continue  # réécriture désactivée : seules les conversions OCR et les retouches sont faites
+                if key not in required and offset_ms == 0 and calibration is None:
                     continue
                 mode = normalized_sync_rewrite_mode(
                     offset_mode_lookup.get((track_type, Path(source_path), int(source_stream_index)), "")
                 )
-                if not convert and mode == SYNC_REWRITE_MODE_OFFSET and calibration is None:
+                if key not in required and mode == SYNC_REWRITE_MODE_OFFSET and calibration is None:
                     continue
                 codec = ""
                 input_path_obj = Path(str(input_path))
@@ -1774,6 +1779,7 @@ class EncodeWorkflow(QObject):
                     convert=convert,
                     language=language,
                     corrections=corrections,
+                    edits=subtitle_edits.get(key),
                     **(audio_rewrite_request(audio_settings) if audio_settings is not None else {}),
                 )
                 if prepared is None:
@@ -1797,11 +1803,10 @@ class EncodeWorkflow(QObject):
                                           else (next_input_index, 0))
                 offset_lookup.pop((track_type, Path(source_path), int(source_stream_index)), None)
                 next_input_index += 1
-            remapped = {(Path(path), int(index), kind) for path, index, kind in rewrite_remap}
-            missing = [key for key in conversions if (key[1], key[2], key[0]) not in remapped]
-            if missing:
-                raise EncodeError("Conversion OCR non réalisée pour un sous-titre image "
-                                  f"(#{missing[0][2]} de {Path(missing[0][1]).name}) : jamais copié en image.")
+            made = {(Path(path), int(index)) for path, index, kind in rewrite_remap if kind == "subtitle"}
+            unmade = unmade_subtitle_rewrite(conversions, subtitle_edits, made)
+            if unmade:
+                raise EncodeError(unmade)
             if any(key[2] == "audio" for key in rewrite_remap):
                 # La vidéo peut venir d'une autre source qui porte son propre
                 # pré-roll audio, même si cet audio n'est pas sélectionné.
@@ -3951,7 +3956,7 @@ class EncodeWorkflow(QObject):
             advance_ms = max(advance_ms, prepared.advance_ms)
             artifacts[playlist_key(plan.source)] = (plan, EncodePlaylistArtifact(
                 prepared.path, dict(prepared.tracks), prepared.raw_base_track,
-                self._prepared_p7_el_type(prepared.path, plan.pair, signals)))
+                self._prepared_p7_el_type(prepared.path, plan.pair, signals), prepared.advance_ms))
         try:
             substituted = substitute(config, artifacts)
         except ValueError as exc:
@@ -3966,7 +3971,12 @@ class EncodeWorkflow(QObject):
         from core.workflows.encode.line_aliases import split_duplicate_lines
 
         # Réglages effectifs des lignes (délai propre prioritaire) : ceux que le muxage appliquera.
-        effective = split_duplicate_lines(substituted, lambda _path, _count: None)
+        # Sous-titres convertis ou retouchés écartés : réécrits, donc coupés à zéro par la réécriture.
+        rewritten = substituted.subtitle_conversions.keys() | substituted.subtitle_edits.keys()
+        effective = split_duplicate_lines(dataclasses.replace(
+            substituted, subtitle_conversions={}, subtitle_edits={}, track_time_offsets=[
+                offset for offset in substituted.track_time_offsets if offset.track_entry_id not in rewritten],
+        ), lambda _path, _count: None)
         errors = self._p7_subtitle_shift_errors(
             effective, [artifact.path for _plan, artifact in artifacts.values()],
             self.select_mux_backend(substituted).selected, signals)
@@ -5214,10 +5224,10 @@ class EncodeWorkflow(QObject):
 
     def _sync_rewrite_errors(self, config: EncodeConfig) -> list[str]:
         try:
-            converted = set(subtitle_conversion_lookup(config))
+            required = subtitle_conversion_lookup(config).keys() | subtitle_edits_lookup(config).keys()
         except EncodeError as exc:
             return [str(exc)]
-        if not self._sync_rewrite_enabled and any(key not in converted
+        if not self._sync_rewrite_enabled and any(key not in required
                                                   for key in _track_time_offset_calibration_lookup_plan(config)):
             return [
                 "Synchronisation multi-segments : la réécriture sync réelle est requise "

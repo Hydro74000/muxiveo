@@ -434,6 +434,28 @@ def test_explicit_subtitle_list_keeps_its_duplicates_through_the_p7_preparation(
     assert actual.subtitle_entry_ids == ["s1", "clone", "s2"]
 
 
+def test_retouched_line_of_a_p7_playlist_follows_the_advance_of_the_artifact(bluray_encode):
+    """Clone retouché d'une ligne copiée : préparation acceptée, retouches ramenées à la chronologie de l'artefact."""
+    from core.subtitles.cue_edits import CueEdits, CueGroup, CueKey, CueOrigin
+
+    workflow, config, _, prepare = bluray_encode
+    simulated = prepare.side_effect
+
+    def ahead(*args, **kwargs):
+        found = simulated(*args, **kwargs)
+        found.advance_ms = 40
+        return found
+
+    prepare.side_effect = ahead
+    edits = CueEdits((CueGroup((CueOrigin(CueKey("image:a", (1000.0,))),)),))
+    config = replace(config, subtitle_tracks=[(config.source, 6), (config.source, 6)], subtitle_entry_ids=["s1", "clone"],
+                     subtitle_edits={"clone": edits}, copy_subtitles=False, mux_backend="ffmpeg", track_time_offsets=[
+                         TrackOffset("subtitle", config.source, 6, -500, track_entry_id="clone")])
+    actual = workflow._prepare_bluray_dolby_vision(config, config.work_dir, None)
+    assert actual.subtitle_tracks == [(prepare.return_value, 2)] * 2
+    assert actual.subtitle_edits == {"clone": edits.translated(40)}
+
+
 def test_line_delay_wins_over_a_generic_delay_of_the_same_stream(tmp_path):
     """Délai propre à une ligne (+100 ms) et délai générique du flux (+500 ms) : la ligne garde le sien, l'autre
     ligne reçoit le générique ; un seul délai par chemin."""

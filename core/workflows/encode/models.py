@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Protocol
 from core.fel.context import FelExecution
 from core.matroska.editors.dovi import DolbyVisionConfigRecord
+from core.subtitles.cue_edits import CueEdits
 
 from core.workflows.common.track_types import TrackMetaEdit, TrackTimeOffset
 
@@ -746,6 +747,8 @@ class EncodeConfig:
     #: ``srt``, langue de la piste, textes relus triés) ; clé (source, index) résolue à l'usage (chemins absolus,
     #: alias, artefact P7).
     subtitle_conversions: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = field(default_factory=dict)
+    #: Retouches des répliques d'un sous-titre (axe source), par identifiant de ligne comme les conversions.
+    subtitle_edits: dict[str, CueEdits] = field(default_factory=dict)
     file_title:       str          = ""     # balise Title du segment de sortie
     duration_s:       float | None = None   # requis pour le mode taille cible
     #: Taille du fichier complet (Mio) visée par les pistes vidéo en mode taille.

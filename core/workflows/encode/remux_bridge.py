@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace as dataclasses_replace
 from pathlib import Path
 
+from core.subtitles.cue_edits import CueEdits
 from core.workflows.common.sync_rewrite import converted
 from core.workflows.common.track_types import TrackMetaPatch, TrackOffset, TrackType
 from core.workflows.encode.models import EncodeConfig
@@ -192,6 +193,7 @@ def merge_remux_into_encode_config(
 
     sub_offset = audio_offset + len(encode_cfg.audio_tracks)
     subtitle_conversions: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {}
+    subtitle_edits: dict[str, CueEdits] = {}
     for sub_order, (sub_path, subtitle_entry) in enumerate(sub_lines):
         sub_sid = subtitle_entry.mkv_tid
         edit = _make_edit(sub_offset + sub_order, subtitle_entry)
@@ -202,6 +204,8 @@ def merge_remux_into_encode_config(
             subtitle_conversions[subtitle_entry.entry_id] = (
                 subtitle_entry.subtitle_convert, subtitle_entry.language,
                 tuple(sorted(subtitle_entry.subtitle_corrections.items())))
+        if subtitle_entry.subtitle_edits:
+            subtitle_edits[subtitle_entry.entry_id] = subtitle_entry.subtitle_edits
 
     chapter_overrides = remux_cfg.chapter_overrides
     if (
@@ -212,6 +216,7 @@ def merge_remux_into_encode_config(
         and not track_meta_edits
         and not track_time_offsets
         and not subtitle_conversions
+        and not subtitle_edits
         and encode_cfg.keep_chapters == remux_cfg.keep_chapters
         and remux_cfg.chapter_overrides is None
     ):
@@ -246,6 +251,7 @@ def merge_remux_into_encode_config(
         track_meta_edits=track_meta_edits,
         track_time_offsets=track_time_offsets,
         subtitle_conversions=subtitle_conversions,
+        subtitle_edits=subtitle_edits,
         mux_backend=remux_cfg.mux_backend,
     )
 
