@@ -12,6 +12,8 @@ from enum import Enum
 from core.workflows.sync_calibration import SyncCalibration, SyncJunction
 
 _SAME_INSTANT_MS = 1e-3
+# Début de piste gardé devant une coupe quand une réplique antérieure à la source y est placée.
+_KEPT_HEAD_MS = 1.0
 
 
 class JunctionHandle(Enum):
@@ -101,9 +103,10 @@ def slide_cue(calibration: SyncCalibration, cues: Sequence[tuple[float, float]],
                       if start < at - _SAME_INSTANT_MS and stop > at + _SAME_INSTANT_MS) if delta_ms else ()
         return GestureResult(calibration.with_junction(junction, silence_ms=junction.silence_ms + delta_ms), delta_ms,
                              split, moves_start=junction.before is None)
-    if cue_ms <= free_from + _SAME_INSTANT_MS and not free:
-        return GestureResult(calibration, 0.0)
     wanted, result = -delta_ms, calibration
+    head_ms = junctions[0].silence_ms
+    if any(start < head_ms - _SAME_INSTANT_MS for start, _stop in earlier.values()):
+        free_from = max(free_from, head_ms + _KEPT_HEAD_MS)
     # Cible jouée sans réplique entre la dernière jonction libre et la réplique : coupée une fois les blancs épuisés.
     playable = max(0.0, cue_ms - (ends[free[-1]] if free else free_from))
     blanks = sum(junctions[position].silence_ms for position in free)

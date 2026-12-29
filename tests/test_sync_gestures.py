@@ -126,6 +126,22 @@ def test_cut_reaching_the_start_of_the_track():
     assert _played(delayed) == [(300, 500, 0), (500, INF, 1400)]
 
 
+def test_segments_hidden_before_zero_come_back():
+    base = _cal((0, -200), (200, -200), (1000, -600))
+    result = drag_junction(base, base.junctions()[-1], JunctionHandle.CUT_START, -900).calibration
+    assert _played(result) == [(0, INF, 1400)]
+    delayed = result.with_junction(result.junctions()[0], silence_ms=700)
+    assert _played(delayed) == [(500, 700, 0), (700, INF, 1400)]
+
+
+def test_rounding_leaves_no_played_remainder():
+    base = _cal((0, 0), (1000, -137), cadence=PAL)
+    mixed = base.with_junction(base.junctions()[1], silence_ms=200)
+    delayed = mixed.with_junction(mixed.junctions()[0], silence_ms=500)
+    assert len(delayed.played_ranges()) == 2
+    assert drag_junction(delayed, delayed.junctions()[1], JunctionHandle.CUT_END, 100).applied_ms == 100
+
+
 def test_head_only_moves_the_whole_track():
     removed = SyncCalibration((SyncSegment(0, -700, played=False), SyncSegment(700, -700), SyncSegment(2000, 0)))
     head = removed.junctions()[0]
@@ -191,6 +207,21 @@ def test_slide_cue_older_than_its_source_moves_the_track():
     assert (_shifts(result.calibration), result.moves_start) == ([(0, 1200)], True)
     result = slide_cue(base, cues, 0, -5000)
     assert (_shifts(result.calibration), result.applied_ms) == ([(0, 300)], -700)
+
+
+def test_slide_keeps_an_earlier_cue_older_than_the_source():
+    cues = [(-500, -300), (200, 700)]
+    result = slide_cue(SyncCalibration.linear(1000), cues, 1, -150)
+    assert (_starts(result.calibration, cues), result.applied_ms) == ([500, 1050], -150)
+    # Butée : le départ de la piste, une milliseconde gardée pour la réplique antérieure.
+    result = slide_cue(SyncCalibration.linear(1000), cues, 1, -500)
+    assert (_starts(result.calibration, cues), result.applied_ms) == ([500, 1001], -199)
+
+
+def test_blank_starts_before_a_cue_placed_between_two_microseconds():
+    cues = [(100, 300), (1000.0007, 1500)]
+    result = slide_cue(SyncCalibration.linear(0), cues, 1, 200).calibration
+    assert [a for a, _b, _s in result.source_intervals(*cues[1])] == [pytest.approx(1200.0007)]
 
 
 def test_slide_refuses_a_cue_absent_from_the_output():
@@ -260,7 +291,7 @@ def test_random_slides_keep_what_precedes(grid):
     rng = random.Random(1000 + grid)
     for _ in range(1000):
         base = _random_calibration(rng, grid)
-        cues, start = [], 0
+        cues, start = [], rng.choice([0, 0, -10 * grid])
         for _cue in range(8):
             start += rng.randint(1, 20) * grid
             cues.append((start, start + rng.randint(1, 12) * grid))

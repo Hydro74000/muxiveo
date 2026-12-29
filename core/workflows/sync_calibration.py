@@ -279,7 +279,7 @@ class SyncCalibration:
             stop = (self.segments[index + 1].start_ms * ratio + segment.shift_ms
                     if index + 1 < len(self.segments) else math.inf)
             effective = max(start, previous_end)
-            if stop > effective:
+            if stop - effective > _EDIT_TOLERANCE_MS:  # reste d'arrondi d'un segment recouvert : pas une plage
                 ranges.append((effective, stop, index))
             previous_end = max(previous_end, stop)
         return ranges
@@ -473,7 +473,8 @@ class SyncCalibration:
 
         Segments précédents inchangés, suivants décalés de la même valeur. Durées nulles : elle disparaît ; quand plus
         rien n'est joué jusqu'à sa voisine, les deux se réunissent (même sortie). Début de la piste : seul son blanc se
-        règle, en déplaçant toute la piste (un début rogné par zéro revient, un début retiré jamais).
+        règle, en déplaçant toute la piste (un début rogné par zéro revient, un début retiré jamais). Une coupe menée
+        jusqu'au départ de la piste emporte aussi ce qui le précède (réplique à l'instant négatif).
         """
         donor = junction.donor_ms if donor_ms is None else float(donor_ms)
         removed = junction.removed_ms if removed_ms is None else float(removed_ms)
@@ -507,6 +508,11 @@ class SyncCalibration:
             if previous.before is not None:
                 first, donor = previous.before, previous.donor_ms
                 removed, silence = resume - donor, silence + previous.silence_ms
+            elif before.index and self.segments[before.index - 1].played:
+                # Segments précédents masqués par zéro : gardés, ils reviennent si la piste est retardée.
+                first, donor = before.index - 1, self.segments[before.index].start_ms
+                removed = resume - donor
+                silence += before.output_start_ms - donor * self._stretch_ratio() - self.segments[first].shift_ms
             elif before.donor_start_ms > self.segments[before.index].start_ms:
                 # Début rogné par zéro : gardé, il revient si la piste est retardée ; arrondi en deçà, rien n'en est joué.
                 donor = math.floor(before.donor_start_ms * 1000) / 1000
@@ -530,10 +536,7 @@ class SyncCalibration:
         elif resume > donor and silence > 0:
             # Coupe suivie d'un blanc : la partie retirée devient un segment recouvert par ce qui la précède.
             start = resume
-            end, covered = donor * ratio + kept[-1].shift_ms, shift - silence
-            while resume * ratio + covered > end:
-                covered = math.nextafter(covered, -math.inf)
-            middle = [SyncSegment(donor, covered)]
+            middle = [SyncSegment(donor, shift - silence)]
         delta = shift - tail.shift_ms
         resumed = [replace(tail, start_ms=start, shift_ms=shift)]
         if first is not None and resume == donor and silence == 0:
@@ -543,9 +546,10 @@ class SyncCalibration:
         return replace(self, segments=tuple(segments), quick_check=False)
 
     def _instant(self, donor: float) -> float:
-        """Début de segment existant s'il s'agit de lui (arrondi de calcul), sinon instant à la microseconde."""
-        return next((segment.start_ms for segment in self.segments
-                     if abs(segment.start_ms - donor) <= _EDIT_TOLERANCE_MS), round(donor, 3))
+        """Début de segment existant s'il s'agit de lui (arrondi de calcul), sinon instant à la microseconde, jamais
+        après l'instant demandé (début d'une réplique)."""
+        near = next((s.start_ms for s in self.segments if abs(s.start_ms - donor) <= _EDIT_TOLERANCE_MS), None)
+        return near if near is not None else math.floor((donor + _EDIT_TOLERANCE_MS) * 1000) / 1000
 
     @staticmethod
     def format_timestamp(ms: float) -> str:
@@ -608,7 +612,7 @@ class SyncCalibration:
             left, right = max(scaled_start, effective_start), min(scaled_end, seg_stop)
             if right > left:
                 a, b = max(0, left + segment.shift_ms), max(0, right + segment.shift_ms)
-                if b > a:
+                if b - a > _EDIT_TOLERANCE_MS:
                     yield a, b, (a - segment.shift_ms) / ratio
             previous_end = max(previous_end, seg_stop + segment.shift_ms)
 
