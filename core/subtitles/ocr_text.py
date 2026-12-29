@@ -116,7 +116,7 @@ def ocr_track_text(bitmap: BitmapTrack, session: OcrSession, language: str, *,
         origins = track.origins(row) if row is not None else (cue,)
         unread = [origin for origin in origins if origin.image not in fixes]  # jamais relues
         if not cue.lines:
-            empty += [cue.start_ms] if unread else []
+            empty += [origin.start_ms if len(origins) > 1 else cue.start_ms for origin in unread if not origin.lines]
             continue
         if cue.lines == tuple(line for origin in origins for line in origin.lines):  # réunie sans texte saisi
             empty += [origin.start_ms for origin in unread if not origin.lines]

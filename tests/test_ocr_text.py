@@ -291,6 +291,17 @@ def test_a_merged_cue_keeps_the_warnings_of_the_images_it_covers(tmp_path: Path)
     assert both.cues[-1].lines == ("OK", "Pardon ?") and both.cues[-1].doubtful
 
 
+def test_unreadable_images_merged_together_are_all_reported(tmp_path: Path) -> None:
+    from core.subtitles.cue_edits import EditedTrack
+
+    path, unread = tmp_path / "illisibles.sup", show([[1] * 33] * 12)
+    path.write_bytes(sup((0.0, clear()), (1.0, unread), (2.0, clear()), (3.0, unread), (4.0, clear())))
+    bitmap = load_bitmap_track(path)
+    track = EditedTrack(tuple(bitmap.cues()))
+    text = ocr_track_text(bitmap, _session(), "fre", edits=track.merged(track.rows))
+    assert not text.cues and text.empty_ms == (1000.0, 3000.0)
+
+
 def test_the_last_open_image_can_be_split_once_converted(tmp_path: Path) -> None:
     from core.subtitles.cue_edits import EditedTrack
 

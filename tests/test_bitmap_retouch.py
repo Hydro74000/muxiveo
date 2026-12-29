@@ -11,7 +11,7 @@ from core.subtitles.bitmap_artifact import asked_spans, write_retimed_bitmap
 from core.subtitles.bitmap_retime import edited_spans, retime_pgs, retime_vobsub
 from core.subtitles.cue_edits import CueEdits, EditedTrack
 from core.subtitles.sources import BitmapTrack, load_bitmap_track
-from core.workflows.sync_calibration import SyncCalibration
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from tests.test_bitmap_retime_pgs import CADENCE, at, emitted, reread, segments, spans, track
 from tests.test_bitmap_retime_vobsub import reread as reread_spu
 from tests.test_bitmap_retime_vobsub import track as spu_track
@@ -109,12 +109,38 @@ def test_overlapping_images_stop_at_the_next_one() -> None:
     assert spans(reread(result)) == [(at(1), at(4), first), (at(4), at(5.5), second), (at(5.5), at(8), third)]
 
 
-def test_an_image_wholly_covered_by_another_is_reported() -> None:
-    source = track((1.0, show()), (2.0, clear()), (3.0, show(x=300)), (4.0, clear()))
-    asked, notes = asked_spans(bitmap(source), edited(source, (0, None, 5.0), (1, 1.0, None)))
-    result = retime_pgs(source, STILL, spans=edited_spans(source.states, asked))
-    assert spans(reread(result)) == [(at(1), at(4), source.states[1].key)]
-    assert len(notes) == 1 and "00:00:01,000" in notes[0]
+def test_an_image_wholly_covered_by_another_is_reported(tmp_path: Path) -> None:
+    path, output = tmp_path / "piste.sup", tmp_path / "sortie.sup"
+    path.write_bytes(sup((0.0, clear()), (1.0, show()), (2.0, clear()), (3.0, show(x=300)), (4.0, clear())))
+    source = load_bitmap_track(path).track
+    artifact = write_retimed_bitmap(path, None, STILL, output, edits=edited(source, (0, None, 5.0), (1, 1.0, None)))
+    assert spans(load_bitmap_track(artifact.path).track) == [(at(1), at(4), source.states[1].key)]
+    (warning,) = artifact.warnings
+    assert "00:00:01,000" in warning and "recouverte" in warning
+
+
+def test_an_image_kept_because_the_retouch_was_dropped_is_not_reported_as_covered(tmp_path: Path) -> None:
+    path, output = tmp_path / "piste.sup", tmp_path / "sortie.sup"
+    broken = [pcs([(0, 0, False, 100, 900)], state=0, palette_id=3), end()]
+    path.write_bytes(sup((0.0, clear()), (1.0, show()), (2.0, clear()), (3.0, show(x=300)), (4.0, clear()),
+                         (5.0, broken), (6.0, clear())))
+    source = load_bitmap_track(path).track
+    artifact = write_retimed_bitmap(path, None, STILL, output, edits=edited(source, (1, 1.0, None)))
+    assert spans(load_bitmap_track(artifact.path).track) == spans(source)
+    (warning,) = artifact.warnings
+    assert "00:00:03,000" in warning
+
+
+def test_only_the_retouch_that_covers_the_start_of_an_epoch_is_dropped(tmp_path: Path) -> None:
+    path, output = tmp_path / "piste.sup", tmp_path / "sortie.sup"
+    path.write_bytes(sup((0.0, clear()), (1.0, show()), (2.0, clear()), (4.0, BLANK), (6.0, REUSE), (7.0, clear()),
+                         (8.0, show(x=300)), (9.0, clear())))
+    source = load_bitmap_track(path).track
+    assert [state.complete for state in source.states] == [True, False, True]
+    artifact = write_retimed_bitmap(path, None, STILL, output, edits=edited(source, (0, 0.5, None), (2, 3.0, 5.0)))
+    assert spans(load_bitmap_track(artifact.path).track) == [(at(0.5), at(2), source.states[0].key), *spans(source)[1:]]
+    (warning,) = artifact.warnings
+    assert "00:00:08,000" in warning
 
 
 def test_an_incomplete_image_stays_as_it_is_and_costs_only_the_retouches_before_it(tmp_path: Path) -> None:
@@ -243,3 +269,29 @@ def test_a_vobsub_image_of_a_packet_with_several_can_be_edited_alone() -> None:
     result, _notes = spu_placed(source, (1, None, 6.0))
     again = spans(reread_spu(result))
     assert [item[2] for item in again] == [first.key, second.key] and at(6.0) - again[1][1] <= ticks_ns(1)
+
+
+BROKEN = bytes([7, 0, 6]) + (1 << 16 | 1 << 12 | 2).to_bytes(4, "big")  # CHG_COLCON illisible : image incomplète
+
+
+def times(result) -> list[tuple[float, float]]:
+    return [(round(state.start_ns / 1e9, 2), round((state.end_ns or 0) / 1e9, 2)) for state in reread_spu(result).states]
+
+
+def test_an_unreadable_vobsub_image_never_outlasts_the_one_that_replaced_it() -> None:
+    source = spu_track((1.0, spu([(0, STA + COLORS + OPAQUE + BROKEN), (270, STP)])), (2.0, shown(270, x=300)))
+    assert [state.complete for state in source.states] == [False, True] and source.states[0].end_ns == at(2)
+    untouched, _notes = spu_placed(source)
+    assert untouched.packets[0].payload() == source.states[0].payload  # rien à borner : octets d'origine
+    result, notes = spu_placed(source, (1,))
+    assert times(result) == [(1.0, 1.99)] and not notes
+    assert times(spu_placed(source, (1, 3.0, None))[0]) == [(1.0, 1.99), (3.0, 5.07)]
+    cut = SyncCalibration(tuple(SyncSegment(start, shift) for start, shift in ((0, 0), (2_000, -3_200))))
+    assert times(retime_vobsub(source, cut))[0] == (1.0, 1.99)
+
+
+def test_a_vobsub_image_lengthened_over_the_wait_of_an_unreadable_one_stays_until_it_shows() -> None:
+    source = spu_track((1.0, shown(45)), (2.0, spu([(90, STA + COLORS + OPAQUE + BROKEN), (180, STP)])))
+    assert [state.complete for state in source.states] == [True, False]
+    result, notes = spu_placed(source, (0, None, 2.8))
+    assert times(result) == [(1.0, 2.8), (3.02, 4.05)] and not notes

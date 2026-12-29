@@ -7,7 +7,7 @@ from __future__ import annotations
 import bisect
 import math
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from core.bluray_p7.pgs import END, EPOCH_START, ODS, PCS, PDS, WDS
@@ -41,13 +41,16 @@ _SPAN_TOLERANCE_NS = 1_000
 Span = tuple[int, int | None]
 
 
-class PgsRetimeError(SubtitleSyncError):
-    """Piste PGS impossible à recaler sans perte (image incomplète à régénérer). ``states`` : rangs des états de la
-    même époque, jusqu'à elle."""
+class BitmapRetimeError(SubtitleSyncError):
+    """Piste image impossible à recaler sans perte. ``states`` : rangs des états retouchés en cause."""
 
-    def __init__(self, message: str, states: Sequence[int] = ()) -> None:
+    def __init__(self, message: str, states: Iterable[int] = ()) -> None:
         super().__init__(message)
         self.states = frozenset(states)
+
+
+class PgsRetimeError(BitmapRetimeError):
+    """Piste PGS impossible à recaler sans perte (image incomplète à régénérer)."""
 
 
 class _Incomplete(Exception):
@@ -159,8 +162,9 @@ class _Retimer:
                  check: Callable[[], None] | None, spans: Mapping[int, Span | None]) -> None:
         self.track = track
         self.spans = {id(track.states[rank]): span for rank, span in spans.items()}
-        self.occupied = sorted((span[0], math.inf if span[1] is None else span[1])
-                               for span in spans.values() if span is not None)
+        self.ranks = {id(track.states[rank]): rank for rank in spans}
+        self.occupied = sorted((span[0], math.inf if span[1] is None else span[1], rank)
+                               for rank, span in spans.items() if span is not None)
         self.calibration = calibration
         self.origin_ns = origin_ns
         self.grid_ns = grid_ns
@@ -206,8 +210,22 @@ class _Retimer:
 
     def _covered(self, display_set: PgsDisplaySet) -> bool:
         """Jeu présenté pendant une image retouchée : écrit, il l'effacerait."""
-        index = bisect.bisect_right(self.occupied, (display_set.time_ns, math.inf)) - 1
-        return index >= 0 and _presents(display_set) and display_set.time_ns < self.occupied[index][1]
+        return self._covering(display_set) is not None
+
+    def _covering(self, display_set: PgsDisplaySet) -> int | None:
+        """Rang de l'image retouchée affichée quand le jeu est présenté."""
+        index = bisect.bisect_right(self.occupied, (display_set.time_ns, math.inf, len(self.track.states))) - 1
+        if index < 0 or not _presents(display_set) or display_set.time_ns >= self.occupied[index][1]:
+            return None
+        return self.occupied[index][2]
+
+    def _causes(self, sets: Iterable[PgsDisplaySet]) -> Iterator[int]:
+        """États retouchés qui arrêtent la recopie d'une époque sur ces jeux."""
+        for display_set in sets:
+            state = self.state_of.get(display_set.index)
+            cause = self._covering(display_set) if state is None else self.ranks.get(id(state))
+            if cause is not None:
+                yield cause
 
     def _copyable(self, state: PgsScreenState) -> bool:
         """État reproduit par la recopie : un morceau non écrêté de même durée, tous ses jeux au même décalage."""
@@ -261,9 +279,7 @@ class _Retimer:
             try:
                 self._group(sets, count)
             except _Incomplete as exc:
-                members = {item.index for item in sets[:sets.index(exc.display_set) + 1]}
-                raise PgsRetimeError(str(exc), [rank for rank, state in enumerate(self.track.states)
-                                                if state.display_sets[0] in members]) from None
+                raise PgsRetimeError(str(exc), self._causes(sets[:sets.index(exc.display_set) + 1])) from None
         return self._finish(copied)
 
     def _groups(self, order: list[PgsDisplaySet]) -> list[list[PgsDisplaySet]]:
@@ -654,7 +670,7 @@ def _ods(object_id: int, width: int, height: int, rle: bytes) -> list[bytes]:
 MAX_SPU_TICKS = 0xFFFF
 
 
-class VobSubRetimeError(SubtitleSyncError):
+class VobSubRetimeError(BitmapRetimeError):
     """Piste VobSub impossible à recaler sans perte (image incomplète, paquet trop grand)."""
 
 
@@ -662,16 +678,20 @@ class VobSubRetimeError(SubtitleSyncError):
 class RetimedSpuPacket:
     """Paquet SPU de la piste recalée : instant et ``BlockDuration`` (ns, axe de sortie) ; image de ``state``
     affichée dès le début du paquet, arrêtée après ``stop_ticks`` unités SPU (``None`` : jusqu'au paquet suivant ou
-    ouverte) ; octets construits à la demande. ``copied`` : paquet d'origine, tel quel."""
+    ouverte) ; octets construits à la demande. ``copied`` : paquet d'origine, aux délais près (``delays``)."""
 
     time_ns: int
     duration_ns: int | None
     state: VobSubScreenState
     stop_ticks: int | None
     copied: bool = False
+    #: Paquet recopié aux délais bornés : premier, dernier (``None`` : libre), nombre de séquences lues.
+    delays: tuple[int, int | None, int] | None = None
 
     def payload(self) -> bytes:
-        return self.state.payload if self.copied else _spu_payload(self.state, self.stop_ticks)
+        if not self.copied:
+            return _spu_payload(self.state, self.stop_ticks)
+        return self.state.payload if self.delays is None else _bounded_delays(self.state.payload, *self.delays)
 
 
 @dataclass(frozen=True)
@@ -693,7 +713,8 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
     ``grid_ns``, arrêt au-dessous en unités SPU (jamais au-delà du morceau) ; morceau plus court qu'une unité : omis,
     signalé ; plus long que :data:`MAX_SPU_TICKS` : scindé ; dernier paquet d'un morceau suivi sans écart d'un autre :
     remplacé par lui (aucun arrêt, aucun clignotement). ``spans`` : états retouchés (:func:`edited_spans`). Image
-    incomplète : son paquet recopié s'il ne porte qu'elle et n'est que translaté, sinon refus."""
+    incomplète : son paquet recopié s'il ne porte qu'elle et n'est que translaté (délais bornés s'il débordait sur ses
+    voisines, :func:`_own_delays`), sinon refus."""
     if not 0 < grid_ns < _tick_ns(MAX_SPU_TICKS - 1):
         raise ValueError(f"grille de {grid_ns} ns hors des bornes du recalage VobSub")
     warnings: list[str] = BoundedWarnings()
@@ -746,7 +767,17 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
         state, start_ns, end_ns, copied = pieces[rank]
         first = ceil(start_ns)
         if copied:
-            written[rank] = [RetimedSpuPacket(first, None if end_ns is None else end_ns - first, state, None, True)]
+            lead, stopped = _own_delays(track, pieces, rank)
+            first = ceil(start_ns + _tick_ns(lead))
+            if end_ns is not None and _ticks(end_ns - first) < 1:
+                omitted += 1
+                warnings.append(f"VobSub : image incomplète placée à {start_ns / 1e9:.3f} s, plus courte qu'une unité "
+                                "SPU après arrondi, omise.")
+                continue
+            last = lead + _ticks(end_ns - first) if stopped and end_ns is not None else None
+            written[rank] = [RetimedSpuPacket(first, None if end_ns is None else end_ns - first, state, None, True,
+                                              (lead, last, len(track.packets[state.packet].sequences))
+                                              if lead or stopped else None)]
             continue
         if end_ns is None:
             written[rank] = [RetimedSpuPacket(first, None, state, None)]
@@ -778,6 +809,38 @@ def retime_vobsub(track: VobSubTrack, calibration: SyncCalibration, *, origin_ns
             _check_fields(packet, reference[1])  # champs lus autrement une fois régénérés : refus avant toute écriture
     return VobSubRetime(tuple(packet for packets in written for packet in packets), regenerated, removed, omitted,
                         warnings_tuple(warnings))
+
+
+def _own_delays(track: VobSubTrack, pieces: Sequence[tuple[VobSubScreenState, int, int | None, bool]],
+                rank: int) -> tuple[int, bool]:
+    """Paquet recopié (image incomplète) : unités SPU d'attente à retirer (l'image d'avant déborde dessus, sinon 0), et
+    arrêt à avancer (plus tardif que la fin de l'image, que plus aucun paquet ne remplace à cette fin)."""
+    state, start_ns, end_ns, _copied = pieces[rank]
+    packet = track.packets[state.packet]
+    before = pieces[rank - 1][2] if rank else start_ns
+    lead = _ticks(state.start_ns - packet.time_ns) if before is None or before > start_ns + _TOLERANCE_NS else 0
+    if end_ns is None or state.end_ns is None:
+        return lead, False
+    later = [sequence for sequence in packet.sequences if packet.time_ns + _tick_ns(sequence.delay) > state.end_ns]
+    ends = any(packet.time_ns + _tick_ns(sequence.delay) == state.end_ns for sequence in packet.sequences)
+    replaced = rank + 1 < len(pieces) and abs(pieces[rank + 1][1] - end_ns) <= _TOLERANCE_NS
+    if ends or replaced or not any(sequence.stop for sequence in later):
+        return lead, False
+    if any(sequence.start for sequence in later):
+        raise VobSubRetimeError(f"VobSub : image incomplète placée à {start_ns / 1e9:.3f} s, son paquet en affiche "
+                                "une autre après elle : impossible à recaler sans perte.")
+    return lead, True
+
+
+def _bounded_delays(payload: bytes, first: int, last: int | None, sequences: int) -> bytes:
+    """Paquet aux délais de ses ``sequences`` ramenés entre ``first`` et ``last``, comptés depuis ``first``."""
+    data = bytearray(payload)
+    position = int.from_bytes(data[2:4], "big")
+    for _ in range(sequences):
+        delay = max(int.from_bytes(data[position:position + 2], "big"), first)
+        data[position:position + 2] = ((delay if last is None else min(delay, last)) - first).to_bytes(2, "big")
+        position = int.from_bytes(data[position + 2:position + 4], "big")
+    return bytes(data)
 
 
 def _ticks(duration_ns: int) -> int:
@@ -857,5 +920,5 @@ def _spu_payload(state: VobSubScreenState, stop_ticks: int | None) -> bytes:
 
 __all__ = [
     "DEFAULT_GRID_NS", "MAX_SPU_TICKS", "PgsRetime", "PgsRetimeError", "RetimedDisplaySet", "RetimedSpuPacket", "Span",
-    "VobSubRetime", "VobSubRetimeError", "edited_spans", "retime_pgs", "retime_vobsub",
+    "BitmapRetimeError", "VobSubRetime", "VobSubRetimeError", "edited_spans", "retime_pgs", "retime_vobsub",
 ]
