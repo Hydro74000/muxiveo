@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from core.bluray import append_ffmpeg_input_args
 from core.workflows.common.audio_timestamps import (
@@ -25,10 +25,14 @@ from core.workflows.common.sync_rewrite import (
     converted,
     normalized_rewrite_codec,
     requested_audio_reencode,
+    rewrite_required,
     sync_rewrite_forced_offset,
     track_has_object_audio_metadata,
 )
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
+
+if TYPE_CHECKING:
+    from core.subtitles.cue_edits import CueEdits
 
 
 def cadence_chain(calibration: SyncCalibration, sample_rate: int | None = None) -> str | None:
@@ -247,6 +251,9 @@ class PhysicalNativeStep:
     convert: str = ""   # converti en texte par OCR (``srt``)
     language: str = ""
     corrections: tuple[tuple[str, str], ...] = ()  # textes relus (clé d'image → texte)
+    edits: CueEdits | None = None  # retouches des répliques
+
+
 #: Sous-titres image dont l'état à zéro est repris par l'assembleur natif (VobSub : durée interne au paquet, non).
 _NATIVE_OFFSET_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "pgs", "s_hdmv/pgs"})
 
@@ -284,16 +291,16 @@ def preparation_commands(config, root, ffmpeg, *, audio_origins: Mapping[tuple[P
         track = mapped.track
         planned = _planned_calibration(config, mapped_tracks, mapped)
         conversion = converted(track)
-        if planned is None and conversion:
-            # Converti sans recalage préparé : son décalage conteneur (mode « offset » forcé compris), que la piste
-            # substituée ne porte plus, est intégré à la conversion.
+        if planned is None and rewrite_required(track):
+            # Converti ou retouché sans recalage préparé : son décalage conteneur (mode « offset » forcé compris), que la
+            # piste substituée ne porte plus, est intégré à la réécriture.
             offset_ms, _calibration = resolve_track_sync(track_sync_payload(config, track, mapped.source_file_index),
                                                          int(track.time_shift_ms or 0), track.track_type)
             planned = SyncCalibration.linear(float(offset_ms))
         if planned is None:
             continue
         calibration = planned
-        if (native and not conversion and track.track_type == "subtitle"
+        if (native and not rewrite_required(track) and track.track_type == "subtitle"
                 and (track.orig_codec or track.codec).casefold() in _NATIVE_OFFSET_SUBTITLE_CODECS
                 and len(calibration.segments) == 1 and calibration.active_cadence is None):
             if kept_offsets is not None:
@@ -365,13 +372,15 @@ def preparation_commands(config, root, ffmpeg, *, audio_origins: Mapping[tuple[P
             result.append((mapped, output, PhysicalNativeStep(
                 source, int(mapped.stream_index), calibration, output,
                 not natively_read_bitmap(source), track.subtitle_convert if conversion else "", track.language,
-                tuple(sorted(track.subtitle_corrections.items())) if conversion else ()),
+                tuple(sorted(track.subtitle_corrections.items())) if conversion else (), track.subtitle_edits),
                 calibration))
             continue
         else:
             codec = track.codec.casefold()
             if codec in {"ass", "ssa"}:
                 suffix, encoder = ".ass", "ass"
+            elif codec == "webvtt" and track.subtitle_edits:  # réglages et mise en forme des répliques gardés
+                suffix, encoder = ".vtt", "copy"
             elif codec in {"subrip", "srt", "webvtt", "mov_text", "text"}:
                 suffix, encoder = ".srt", "srt"
             else:
@@ -399,9 +408,10 @@ def _subtitle_has_events(path: Path) -> bool:
 def _prepare_bitmap(step: PhysicalNativeStep, mapped, ffmpeg, ffprobe, root: Path,
                     cancel_cb: Callable[[], bool] | None,
                     empty_subtitle_artifact: Callable[[Any], Path] | None, log=None) -> Path:
-    """Sous-titre image recalé (:mod:`core.subtitles.bitmap_artifact`) ; plus aucune image : piste vide (assemblage
+    """Sous-titre image recalé et retouché (:mod:`core.subtitles.bitmap_artifact`), ou converti par OCR ; plus aucune image : piste vide (assemblage
     natif) ou refus ; refus du recalage : ``RemuxError``."""
     from core.subtitles.bitmap_artifact import write_retimed_bitmap
+    from core.subtitles.cue_edits import CueEdits
     from core.subtitles.cues import SubtitleSyncError
     from core.runner import TaskCancelledError
     from core.workflows.common.sync_rewrite import CallbackEvent
@@ -413,14 +423,21 @@ def _prepare_bitmap(step: PhysicalNativeStep, mapped, ffmpeg, ffprobe, root: Pat
     if step.convert:
         from core.workflows.common.sync_rewrite import write_ocr_artifact
 
-        return write_ocr_artifact(step.source, step.stream_index, step.calibration, step.output,
-                                  language=step.language, ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),
-                                  cancel_cb=cancel_cb, log=None if log is None else (lambda text: log("WARN", text)),
-                                  corrections=step.corrections)
+        try:
+            return write_ocr_artifact(step.source, step.stream_index, step.calibration, step.output,
+                                      language=step.language, ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),
+                                      cancel_cb=cancel_cb,
+                                      log=None if log is None else (lambda text: log("WARN", text)),
+                                      corrections=step.corrections, edits=step.edits)
+        except EmptySubtitleRewrite:
+            if empty_subtitle_artifact is None:
+                raise
+            return empty_subtitle_artifact(mapped)
     try:
         artifact = write_retimed_bitmap(step.source, step.stream_index, step.calibration, step.output,
                                         ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),
-                                        cancel_event=CallbackEvent(cancel_cb), check=check)
+                                        cancel_event=CallbackEvent(cancel_cb), check=check,
+                                        edits=step.edits or CueEdits())
     except SubtitleSyncError as exc:
         check()
         raise RemuxError(f"Synchronisation physique du sous-titre image #{step.stream_index} impossible : {exc}") from exc
@@ -557,7 +574,9 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
             # Reste de l'origine que FFmpeg retire d'une extraction sans -copyts : chronologie de la piste préparée
             # inchangée.
             base, origin = subtitle_origins.get((Path(mapped.source_path), int(mapped.stream_index)), (0.0, 0.0))
-            shift_file(output, output, calibration.translated((origin - base) * 1000))
+            origin_ms = (origin - base) * 1000
+            shift_file(output, output, calibration.translated(origin_ms), edits=mapped.track.subtitle_edits,
+                       origin_ms=origin_ms, warn=None if log is None else (lambda text: log("WARN", text)))
             if not _subtitle_has_events(output):
                 if empty_subtitle_artifact is None:
                     raise EmptySubtitleRewrite(
@@ -568,7 +587,7 @@ def prepare_physical(config, root: Path, ffmpeg, run, log=None, *, ffprobe="ffpr
         # Origine rendue : décalage d'assemblage, jamais une synchro à réécrire une seconde fois.
         track = replace(mapped.track, mkv_tid=0, time_shift_ms=restored_ms, sync_rewrite_label="",
                         sync_rewrite_mode=SYNC_REWRITE_MODE_OFFSET if restored_ms else "",
-                        sync_calibration=None, is_new=False, orig_codec=mapped.track.codec)
+                        sync_calibration=None, subtitle_edits=None, is_new=False, orig_codec=mapped.track.codec)
         if isinstance(command, PhysicalNativeStep) and command.convert:  # piste texte désormais (OCR)
             track = replace(track, codec="subrip", orig_codec="subrip", subtitle_convert="")
         source_index = max(s.file_index for s in sources) + 1

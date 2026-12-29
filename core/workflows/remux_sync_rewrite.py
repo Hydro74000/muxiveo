@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.workflows.common.audio_timestamps import (
     TS_DISCONT_FORMATS,
@@ -41,11 +41,15 @@ from core.workflows.common.sync_rewrite import (
     audio_bitrate_kbps_from_display_info,
     converted,
     normalized_rewrite_codec,
+    rewrite_required,
     sync_rewrite_forced_offset,
 )
 from core.workflows.remux_mapping import MappedTrack, track_sync_payload
 from core.workflows.remux_models import RemuxConfig, RemuxError
 from core.workflows.sync_calibration import SyncCalibration, effective_calibration, resolve_track_sync
+
+if TYPE_CHECKING:
+    from core.subtitles.cue_edits import CueEdits
 
 
 @dataclass(frozen=True)
@@ -73,11 +77,13 @@ class SyncRewriteIntent:
     offset_ms: int
     calibration: SyncCalibration | None
     convert: str = ""  # sous-titre image converti en texte (OCR), recalé ou non
+    edits: CueEdits | None = None  # répliques retouchées, recalées ou non
 
     @property
     def required(self) -> bool:
-        """Une calibration effective n'a pas d'équivalent en décalage conteneur ; une conversion non plus."""
-        return self.calibration is not None or bool(self.convert)
+        """Une calibration effective n'a pas d'équivalent en décalage conteneur ; une conversion, des retouches non
+        plus."""
+        return self.calibration is not None or bool(self.convert) or bool(self.edits)
 
 
 @dataclass(frozen=True)
@@ -106,15 +112,15 @@ def plan_sync_rewrites(
     calibration → rien ; mode « offset » forcé → décalage conteneur, seulement
     sans calibration ; réécriture désactivée avec une calibration effective →
     erreur. Mode ``physical`` : la préparation physique s'en charge. Sous-titre
-    image converti en texte (``subtitle_convert``) : toujours réécrit (conversion
-    et recalage ensemble), réécriture désactivée ou décalage forcé compris.
+    image converti en texte (``subtitle_convert``) ou retouché (``subtitle_edits``) :
+    toujours réécrit (recalage compris), réécriture désactivée ou décalage forcé compris.
     """
     tracks = list(mapped_tracks)
     if config.sync_mode != "container":
         return tracks, []
     if not settings.enabled:
         if any(
-            mapped.track.track_type in {"audio", "subtitle"} and not converted(mapped.track)
+            mapped.track.track_type in {"audio", "subtitle"} and not rewrite_required(mapped.track)
             and effective_calibration(
                 track_sync_payload(config, mapped.track, mapped.source_file_index),
                 mapped.track.track_type,
@@ -126,7 +132,7 @@ def plan_sync_rewrites(
     for index, mapped in enumerate(tracks):
         if mapped.track.track_type not in {"audio", "subtitle"}:
             continue
-        if not settings.enabled and not converted(mapped.track):
+        if not settings.enabled and not rewrite_required(mapped.track):
             continue
         offset_ms, calibration = resolve_track_sync(
             track_sync_payload(config, mapped.track, mapped.source_file_index),
@@ -136,9 +142,10 @@ def plan_sync_rewrites(
         if offset_ms != mapped.track.time_shift_ms:
             mapped = replace(mapped, track=replace(mapped.track, time_shift_ms=offset_ms))
             tracks[index] = mapped
-        if converted(mapped.track):
-            intents.append(SyncRewriteIntent(index, mapped, int(offset_ms), calibration,
-                                             convert=mapped.track.subtitle_convert))
+        if rewrite_required(mapped.track):
+            intents.append(SyncRewriteIntent(
+                index, mapped, int(offset_ms), calibration, edits=mapped.track.subtitle_edits,
+                convert=mapped.track.subtitle_convert if converted(mapped.track) else ""))
             continue
         if offset_ms == 0 and calibration is None:
             continue
@@ -153,14 +160,21 @@ def plan_sync_rewrites(
 
 
 def require_conversions_done(config: RemuxConfig) -> None:
-    """Après les préparations : aucune piste sélectionnée encore à convertir par OCR (sinon l'image serait copiée à
-    la place du texte demandé) ; ``RemuxError``."""
+    """Après les préparations : aucune piste sélectionnée encore à convertir par OCR ou à retoucher (sinon la source
+    serait copiée à la place de ce qui est demandé) ; ``RemuxError``."""
     from core.workflows.remux_mapping import resolve_mapped_tracks
 
-    for mapped in resolve_mapped_tracks(config):  # pistes réellement en sortie, quelle que soit la forme de l'ordre
+    require_rewrites_done(resolve_mapped_tracks(config))  # pistes réellement en sortie
+
+
+def require_rewrites_done(mapped_tracks: Sequence[MappedTrack]) -> None:
+    """:func:`require_conversions_done` sur des pistes de sortie déjà résolues."""
+    for mapped in mapped_tracks:
         if converted(mapped.track):
             raise RemuxError(f"Conversion OCR non réalisée pour le sous-titre image #{mapped.stream_index} : "
                              "jamais copié en image.")
+        if rewrite_required(mapped.track):
+            raise RemuxError(f"Retouches du sous-titre #{mapped.stream_index} non écrites : jamais copié sans elles.")
 
 
 def audio_rewrite_preserve_source(track) -> bool:
@@ -207,6 +221,7 @@ def _rewrite_request(intent: SyncRewriteIntent, *, native: bool,
         "calibration": intent.calibration,
         "native": native,
         "convert": intent.convert,
+        "edits": intent.edits,
         "language": track.language,
     }
 
@@ -419,7 +434,7 @@ def prepare_native_sync_rewrites(
         source_path = Path(mapped.source_path)
         if item.empty or item.prepared is None:
             artifact = empty_subtitle_artifact(mapped)
-            codec = track.orig_codec or track.codec
+            codec = "subrip" if item.intent.convert else track.orig_codec or track.codec
             relative, ffmpeg_origin = 0.0, 0.0  # piste sans paquet : placement sans objet
         else:
             artifact = Path(item.prepared.path)
@@ -436,6 +451,7 @@ def prepare_native_sync_rewrites(
             sync_rewrite_label="",
             sync_rewrite_mode="",
             sync_calibration=None,
+            subtitle_edits=None,
             is_new=False,
             # Variante déjà produite par la réécriture : aucune seconde transformation.
             orig_codec=codec,
@@ -475,15 +491,16 @@ def _bitmap_regeneration(intent: SyncRewriteIntent, service: SyncRewriteService,
         calibration = intent.calibration or SyncCalibration.linear(intent.offset_ms)
         moved = calibration.with_start_offset(calibration.segments[0].shift_ms + shift_ms)
         mapped = intent.mapped_track
-        if intent.convert:
-            return service.convert_bitmap(source=Path(mapped.source_path), stream_index=int(mapped.stream_index),
-                                          tmp_dir=tmp_dir, token=f"{rewrite_token(mapped)}_placed",
-                                          cancel_cb=cancel_cb, calibration=moved, language=mapped.track.language,
-                                          corrections=tuple(mapped.track.subtitle_corrections.items()))
         try:
+            if intent.convert:
+                return service.convert_bitmap(source=Path(mapped.source_path), stream_index=int(mapped.stream_index),
+                                              tmp_dir=tmp_dir, token=f"{rewrite_token(mapped)}_placed",
+                                              cancel_cb=cancel_cb, calibration=moved, language=mapped.track.language,
+                                              corrections=tuple(mapped.track.subtitle_corrections.items()),
+                                              edits=intent.edits)
             return service.rewrite_bitmap(source=Path(mapped.source_path), stream_index=int(mapped.stream_index),
                                           tmp_dir=tmp_dir, token=f"{rewrite_token(mapped)}_placed",
-                                          cancel_cb=cancel_cb, calibration=moved)
+                                          cancel_cb=cancel_cb, calibration=moved, edits=intent.edits)
         except EmptySubtitleRewrite:
             return empty_subtitle_artifact(mapped)
 
@@ -554,6 +571,8 @@ __all__ = [
     "audio_rewrite_preserve_source",
     "finalize_native_rewrite_shifts",
     "prepare_native_sync_rewrites",
+    "require_conversions_done",
+    "require_rewrites_done",
     "materialize_sync_rewrites",
     "plan_sync_rewrites",
     "rewrite_token",

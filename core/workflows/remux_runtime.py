@@ -30,6 +30,7 @@ from core.workflows.remux_sync_rewrite import (
     audio_rewrite_preserve_source,
     materialize_sync_rewrites,
     plan_sync_rewrites,
+    require_rewrites_done,
     probe_preroll_offset,
     rewrite_input_offsets,
 )
@@ -209,7 +210,7 @@ class RemuxRuntimeRunner:
                 # Pistes réécrites : lues dans leur artefact Matroska (entrées après les sources) ;
                 # les autres pistes étrangères sont lues directement dans leur source.
                 rewritten_by_index: dict[int, MappedTrack] = {}
-                # Conversions OCR : intentions faites même réécriture désactivée (seules alors, plan_sync_rewrites).
+                # Conversions OCR et retouches : intentions faites même réécriture désactivée (seules alors, plan_sync_rewrites).
                 if rewrite_settings.enabled or rewrite_intents:
                     cb.log_step(4, "Réécriture réelle des décalages audio/sous-titres")
                     rewrite_service = SyncRewriteService(
@@ -237,6 +238,7 @@ class RemuxRuntimeRunner:
                             time_shift_ms=0,
                             sync_rewrite_label=prepared.mode_label,
                             sync_calibration=None,
+                            subtitle_edits=None,
                             # Codec de l'artefact : une variante déjà produite par la
                             # réécriture n'est jamais réencodée une seconde fois.
                             orig_codec=prepared.codec or mapped_track.track.orig_codec,
@@ -260,6 +262,7 @@ class RemuxRuntimeRunner:
 
                 cb.log_step(5, "Entrelacement strict multi-source" + ("" if strict_interleave else " (non requis)"))
                 mapped_tracks = [rewritten_by_index.get(index, track) for index, track in enumerate(mapped_tracks)]
+                require_rewrites_done(mapped_tracks)
                 sync_inputs: list[Path | str] = list(rewritten_paths)
 
                 chapter_input_index: int | None = None

@@ -162,3 +162,57 @@ def test_ocr_warnings_reach_the_warning_channel(tmp_path: Path, monkeypatch) -> 
                            calibration=SyncCalibration.linear(0), language="fre")
     assert not infos and any("sans texte" in item for item in warnings)
     assert any("douteuse" in item and "00:00:01" in item for item in warnings)
+
+
+def _edited(tmp_path: Path, rank: int, **kwargs) -> RemuxConfig:
+    from core.subtitles.cue_edits import CueEdits, CueGroup, CueKey, CueOrigin
+
+    config = _config(tmp_path, convert="", **kwargs)
+    config.sources[0].tracks[rank].subtitle_edits = CueEdits((CueGroup((CueOrigin(CueKey("un", (1_000,))),), ()),))
+    return config
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("rank", [1, 2])
+def test_retouched_track_is_always_an_intent(tmp_path: Path, enabled: bool, rank: int) -> None:
+    config = _edited(tmp_path, rank, offset=400, mode="offset")
+    _tracks, intents = plan_sync_rewrites(config, resolve_mapped_tracks(config), SyncRewriteSettings(enabled=enabled))
+    (intent,) = intents
+    assert (intent.mapped_track.stream_index, intent.convert, intent.required) == (rank, "", True)
+    assert intent.offset_ms == (400 if rank == 1 else 0)
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_the_preview_announces_the_retouches_without_ocr(tmp_path: Path, backend: str) -> None:
+    from core.workflows.remux_plan import plan_remux
+
+    for mode in ("container", "physical"):
+        config = _edited(tmp_path, 1, offset=400)
+        config.mux_backend, config.sync_mode = backend, mode
+        plan = plan_remux(config, sync_rewrite=SyncRewriteSettings(enabled=False))
+        (action,) = [item for item in plan.preparation_actions if item.kind in {"sync_rewrite", "physical_sync"}]
+        assert "retouchées" in action.description and "OCR" not in action.description
+
+
+def test_decision_writes_the_retouches_of_every_editable_codec(tmp_path: Path) -> None:
+    from core.workflows.common.sync_rewrite import REWRITE_BITMAP, REWRITE_SUBTITLE
+
+    service = SyncRewriteService(ffmpeg_bin="ffmpeg")
+    edits = _edited(tmp_path, 1).sources[0].tracks[1].subtitle_edits
+
+    def decide(codec: str, **kwargs):
+        return service.decide(source_path=tmp_path / "f.mkv", stream_index=1, track_type="subtitle", codec=codec,
+                              offset_ms=0, edits=edits, native=True, **kwargs)
+
+    assert [decide(codec).strategy for codec in ("hdmv_pgs_subtitle", "dvd_subtitle", "ass", "webvtt", "mov_text")] == [
+        REWRITE_BITMAP, REWRITE_BITMAP, REWRITE_SUBTITLE, REWRITE_SUBTITLE, REWRITE_SUBTITLE]
+    assert decide("hdmv_pgs_subtitle", convert="srt").strategy == REWRITE_OCR
+    with pytest.raises(RemuxError, match="non prises en charge"):
+        decide("dvb_subtitle")
+
+
+def test_unwritten_retouches_are_refused(tmp_path: Path) -> None:
+    from core.workflows.remux_sync_rewrite import require_conversions_done
+
+    with pytest.raises(RemuxError, match="jamais copié sans elles"):
+        require_conversions_done(_edited(tmp_path, 2))

@@ -14,12 +14,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from core.bluray_dovi import BluRayDolbyVision
 from core.i18n import translate_text
 from core.inspector import AttachmentInfo, FileInfo, VideoTrack
+
+if TYPE_CHECKING:
+    from core.subtitles.cue_edits import CueEdits
 
 
 MUX_BACKENDS = frozenset({"auto", "native", "ffmpeg"})
@@ -85,6 +88,8 @@ class TrackEntry:
     subtitle_convert: str = field(default="", repr=False)
     #: Relecture de la conversion OCR : clé d'image → texte (lignes séparées par ``\n`` ; vide : réplique supprimée).
     subtitle_corrections: dict[str, str] = field(default_factory=dict, repr=False)
+    #: Retouches des répliques d'un sous-titre (texte, horaires, scission, fusion, suppression), axe source de la piste.
+    subtitle_edits: CueEdits | None = field(default=None, repr=False)
     #: Piste d'origine (source, index) d'une piste réécrite par la synchro (artefact
     #: mono-piste) : ses tags et son TrackEntry suivent la piste de sortie.
     rewrite_origin: tuple[Path, int] | None = field(default=None, repr=False)

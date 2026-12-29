@@ -174,6 +174,14 @@ def doubt_warning(text: OcrTrackText) -> str | None:
     return f"OCR : {len(doubtful)} réplique(s) douteuse(s) à relire ({shown})."
 
 
+def emptied_track_entry(track: MatroskaTrack, *, convert: bool) -> MatroskaTrack:
+    """TrackEntry d'un sous-titre dont plus rien ne reste : texte s'il est converti par OCR, image décodée comme celle
+    d'un artefact recalé, texte inchangé."""
+    from .bitmap_artifact import bitmap_track_entry
+
+    return text_track_entry(track) if convert else bitmap_track_entry(track)
+
+
 def text_track_entry(track: MatroskaTrack, language: str = "") -> MatroskaTrack:
     """TrackEntry de la piste convertie : celle de la source (langue, nom, drapeaux) en ``S_TEXT/UTF8``, sans
     CodecPrivate, ContentEncodings ni DefaultDuration ; ``language`` (ISO 639-2) : langue posée à la place de la

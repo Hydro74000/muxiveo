@@ -132,7 +132,7 @@ def test_subtitle_rewrite_uses_calibration(tmp_path, monkeypatch):
     service, _seen = _service(monkeypatch)
     captured: dict[str, object] = {}
 
-    def fake_shift(_src, dst, calibration):
+    def fake_shift(_src, dst, calibration, **_edits):
         captured["calibration"] = calibration
         Path(dst).write_text("1\n00:00:01,000 --> 00:00:02,000\nx\n", encoding="utf-8")
 
