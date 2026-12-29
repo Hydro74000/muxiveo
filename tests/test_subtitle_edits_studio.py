@@ -313,19 +313,22 @@ def test_proposal_edited_in_the_studio_keeps_both(panel_env, monkeypatch):  # no
     assert target.subtitle_edits == _EDITS and panel._output_calibration(target).segments == measured.segments
 
 
-def test_ocr_review_refreshes_the_planned_text(qt_app, tmp_path, monkeypatch):
-    """Piste image convertie : corrections de la relecture visibles aussitôt, texte prévu montré avec l'image."""
+def test_corrected_texts_refresh_the_planned_cues(qt_app, tmp_path, monkeypatch):
+    """Piste image convertie : textes relus dans l'éditeur visibles aussitôt, annulables, gardés par la validation
+    seulement ; texte prévu montré avec l'image."""
     monkeypatch.setattr(SyncStudioDialog, "_load_cues_async", lambda _self: None)
     entry = TrackEntry(0, "subtitle", "PGS", "", "fre", "", orig_codec="hdmv_pgs_subtitle", subtitle_convert="srt")
-    dialog = SyncStudioDialog(entry, tmp_path / "t.sup", 0, None, None, None,
-                              ocr_review=lambda: setattr(entry, "subtitle_corrections", {"a": "Corrigé"}))
+    dialog = SyncStudioDialog(entry, tmp_path / "t.sup", 0, None, None, None)
     try:
         assert dialog.listen.cue_screen.converted == (False, True)
         cues = list(_images(("a", "Corigé"), ("b", "Autre")).cues)
         dialog._cue_role_status.emit({"tgt": ("", cues, None)})
         assert [cue.text for cue in dialog.cues.view.cues("target")] == ["Corigé", "Autre"]
-        dialog._review_ocr()
+        dialog.apply_edits(dialog.edits, (("a", "Corrigé"),))
         assert [cue.text for cue in dialog.listen._cues[1]] == ["Corrigé", "Autre"] and dialog._tgt_cues is cues
+        assert dialog.corrections == (("a", "Corrigé"),) and not entry.subtitle_corrections
+        dialog._undo_edit()
+        assert [cue.text for cue in dialog.cues.view.cues("target")] == ["Corigé", "Autre"]
     finally:
         dialog.close()
         _wait(qt_app, lambda: dialog._shutdown.done.is_set())

@@ -102,6 +102,8 @@ def test_cli_passes_the_conversion() -> None:
 
 
 def test_menu_availability_follows_the_installed_extension(tmp_path: Path, monkeypatch) -> None:
+    from core.i18n import translate_text
+
     assert conversion_unavailable("fre") == "extension OCR non installée (page Extensions)"
     folder = tmp_path / "mvo-ocr"
     folder.mkdir()
@@ -110,6 +112,7 @@ def test_menu_availability_follows_the_installed_extension(tmp_path: Path, monke
     assert conversion_unavailable("fre") == "" and conversion_unavailable("fra") == ""
     assert conversion_unavailable("srp") == "langue « srp » sans modèle OCR"
     assert conversion_unavailable("und") == "langue « und » sans modèle OCR"
+    assert "srp" in conversion_unavailable("srp", translate_text)  # langue citée aussi dans l'interface
 
 
 def test_panel_offers_ocr_extraction_for_image_tracks(qt_app, tmp_path: Path, monkeypatch) -> None:
@@ -310,15 +313,11 @@ def test_track_menu_toggles_the_output_conversion(qt_app, monkeypatch) -> None:
     table._on_context_menu(point)
     assert entry.subtitle_convert == "srt" and changed
     assert table.item(0, table.COL_CODEC).toolTip()  # picto « converti en SRT par OCR »
-    from core.i18n import translate_text
-
-    review = translate_text("Relire la conversion OCR…")
-    assert review not in [action.label for action in menus[0]]  # relecture : piste convertie seulement
-    reviews: list[object] = []
-    table.ocr_review_requested.connect(reviews.append)
-    wanted[0] = "Relire la conversion OCR…"
+    edited: list[object] = []
+    table.cue_editor_requested.connect(edited.append)
+    wanted[0] = "Éditer les répliques…"
     table._on_context_menu(point)
-    assert reviews == [entry] and entry.subtitle_convert == "srt"
+    assert edited == [entry] and entry.subtitle_convert == "srt"
     wanted[0] = "Convertir en SRT par OCR à la sortie"
     table.set_ocr_conversion_provider(lambda _entry: "extension OCR non installée (page Extensions)")
     table._on_context_menu(point)  # décochable même sans extension

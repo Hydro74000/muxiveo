@@ -11,9 +11,8 @@ from dataclasses import dataclass, replace
 from core.workflows.cue_gestures import MIN_CUE_MS, CueSpan, cue_fragments, drag_cue_end, drag_cue_start
 from core.workflows.sync_calibration import SyncCalibration
 
-from .cue_edits import CueEditError, CueEdits, CuePlan, EditedRow, EditedTrack
+from .cue_edits import CueEditError, CueEdits, CuePlan, EditedRow, EditedTrack, tidy_text
 from .cues import SubtitleCueTrack
-from .ocr_review import normalized_text
 from .ocr_text import DOUBT_CHAR_CONFIDENCE, holds_lines
 
 #: Un horaire demandé est obtenu à cet écart près (ms).
@@ -113,6 +112,20 @@ class CueEditor:
         pattern = _pattern(query, match_case)
         return [] if pattern is None else [rank for rank, line in enumerate(self._lines)
                                            if not line.deleted and pattern.search(line.text)]
+
+    def position_ms(self, line: EditorLine) -> float:
+        """Début en sortie ; réplique non jouée : instant de la sortie où elle aurait commencé."""
+        return line.placed[0][0] if line.placed else self._calibration.output_time_ms(line.row.cue.start_ms)
+
+    def original_text(self, line: EditorLine) -> str:
+        """Texte lu dans le fichier (reconnu, pour une image) des répliques dont celle-ci est tirée."""
+        texts = ("\n".join(self._recognized[cue.image]) if cue.image in self._recognized else cue.text
+                 for cue in self._view.origins(line.row))
+        return "\n".join(text for text in texts if text)
+
+    def images(self, line: EditorLine) -> list[str]:
+        """Images du fichier dont la réplique est tirée, dans l'ordre."""
+        return [cue.image for cue in self._view.origins(line.row) if cue.image]
 
     # ── Éditions : un pas d'annulation chacune ──────────────────────────────────────────────────────────────────
     def set_text(self, line: EditorLine, text: str, *, everywhere: bool = False, typing: bool = False) -> None:
@@ -220,7 +233,7 @@ class CueEditor:
                 continue
             text = pattern.sub(lambda _match: replacement, line.text)
             if text != line.text:
-                texts.append((line, text, chosen is None and self._shows_image_text(line)))
+                texts.append((line, text, chosen is None and self.shares_text(line)))
         if texts:
             self._commit(self._written(self._state, texts))
         return len(texts)
@@ -279,7 +292,7 @@ class CueEditor:
     def _suspect(self, image: str) -> bool:
         return not self._recognized[image] or self._confidences.get(image, 1.0) < DOUBT_CHAR_CONFIDENCE
 
-    def _shows_image_text(self, line: EditorLine) -> bool:
+    def shares_text(self, line: EditorLine) -> bool:
         """Réplique entière dont le texte est celui de son image (reconnu ou corrigé), sans texte à elle."""
         return (line.whole and line.row.cue.image in self._recognized
                 and line.row.cue.lines == self._view.origins(line.row)[0].lines)
@@ -289,7 +302,7 @@ class CueEditor:
         fixes = dict(base.corrections)
         wanted: dict[tuple[tuple[int, ...], int], tuple[str, bool]] = {}
         for line, text, everywhere in texts:
-            text = normalized_text(text)
+            text = tidy_text(text)
             image = line.row.cue.image or ""
             everywhere = everywhere and line.whole and image in self._recognized
             wanted[line.key] = text, everywhere

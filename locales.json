@@ -13335,9 +13335,9 @@
     "fra": "routes de l'extension OCR illisibles",
     "eng": "unreadable routes in the OCR extension"
   },
-  "langue « {language} » sans modèle OCR": {
-    "fra": "langue « {language} » sans modèle OCR",
-    "eng": "no OCR model for language “{language}”"
+  "langue « {name} » sans modèle OCR": {
+    "fra": "langue « {name} » sans modèle OCR",
+    "eng": "no OCR model for language “{name}”"
   },
   "SRT (OCR)": {
     "fra": "SRT (OCR)",
@@ -13662,5 +13662,293 @@
   "Une autre réplique retouchée occupe sa place : la déplacer ou la rétablir d'abord.": {
     "fra": "Une autre réplique retouchée occupe sa place : la déplacer ou la rétablir d'abord.",
     "eng": "Another edited cue is in its place: move or restore that one first."
+  },
+  "Supprimée": {
+    "fra": "Supprimée",
+    "eng": "Deleted"
+  },
+  "Retirée par la synchro": {
+    "fra": "Retirée par la synchro",
+    "eng": "Removed by the sync"
+  },
+  "À relire : reconnaissance incertaine": {
+    "fra": "À relire : reconnaissance incertaine",
+    "eng": "To review: uncertain recognition"
+  },
+  "Modifiée": {
+    "fra": "Modifiée",
+    "eng": "Changed"
+  },
+  "À relire suivante ▶": {
+    "fra": "À relire suivante ▶",
+    "eng": "Next to review ▶"
+  },
+  "Annuler la dernière modification (Ctrl+Z)": {
+    "fra": "Annuler la dernière modification (Ctrl+Z)",
+    "eng": "Undo the last change (Ctrl+Z)"
+  },
+  "Rétablir la modification annulée (Ctrl+Maj+Z)": {
+    "fra": "Rétablir la modification annulée (Ctrl+Maj+Z)",
+    "eng": "Redo the undone change (Ctrl+Shift+Z)"
+  },
+  "Tout rétablir": {
+    "fra": "Tout rétablir",
+    "eng": "Restore all"
+  },
+  "Rend la piste telle que lue dans le fichier": {
+    "fra": "Rend la piste telle que lue dans le fichier",
+    "eng": "Brings the track back to what was read from the file"
+  },
+  "Majuscules et minuscules distinctes": {
+    "fra": "Majuscules et minuscules distinctes",
+    "eng": "Match case"
+  },
+  "Suivant": {
+    "fra": "Suivant",
+    "eng": "Next"
+  },
+  "Remplacer celle-ci": {
+    "fra": "Remplacer celle-ci",
+    "eng": "Replace this one"
+  },
+  "Tout remplacer": {
+    "fra": "Tout remplacer",
+    "eng": "Replace all"
+  },
+  "En haut de l'image": {
+    "fra": "En haut de l'image",
+    "eng": "At the top of the picture"
+  },
+  "Scinder au curseur": {
+    "fra": "Scinder au curseur",
+    "eng": "Split at cursor"
+  },
+  "Coupe la réplique en deux à l'endroit du curseur dans le texte": {
+    "fra": "Coupe la réplique en deux à l'endroit du curseur dans le texte",
+    "eng": "Splits the cue in two at the cursor position in the text"
+  },
+  "Fusionner": {
+    "fra": "Fusionner",
+    "eng": "Merge"
+  },
+  "Réunit les répliques choisies, ou celle-ci et la suivante": {
+    "fra": "Réunit les répliques choisies, ou celle-ci et la suivante",
+    "eng": "Joins the selected cues, or this one and the next"
+  },
+  "Retire les répliques choisies de la sortie": {
+    "fra": "Retire les répliques choisies de la sortie",
+    "eng": "Removes the selected cues from the output"
+  },
+  "Rétablir": {
+    "fra": "Rétablir",
+    "eng": "Restore"
+  },
+  "Rend les répliques choisies telles que lues": {
+    "fra": "Rend les répliques choisies telles que lues",
+    "eng": "Brings the selected cues back to what was read"
+  },
+  "Corriger les {count} apparitions de cette image": {
+    "fra": "Corriger les {count} apparitions de cette image",
+    "eng": "Correct all {count} appearances of this image"
+  },
+  "Fin": {
+    "fra": "Fin",
+    "eng": "End"
+  },
+  "Texte": {
+    "fra": "Texte",
+    "eng": "Text"
+  },
+  "Remplacer par": {
+    "fra": "Remplacer par",
+    "eng": "Replace with"
+  },
+  "Lecture de la piste…": {
+    "fra": "Lecture de la piste…",
+    "eng": "Reading the track…"
+  },
+  "Lecture impossible : {error}": {
+    "fra": "Lecture impossible : {error}",
+    "eng": "Cannot read the track: {error}"
+  },
+  "Toutes ({count})": {
+    "fra": "Toutes ({count})",
+    "eng": "All ({count})"
+  },
+  "À relire ({count})": {
+    "fra": "À relire ({count})",
+    "eng": "To review ({count})"
+  },
+  "Modifiées ({count})": {
+    "fra": "Modifiées ({count})",
+    "eng": "Changed ({count})"
+  },
+  "Supprimées ({count})": {
+    "fra": "Supprimées ({count})",
+    "eng": "Deleted ({count})"
+  },
+  "{count} réplique(s) trouvée(s)": {
+    "fra": "{count} réplique(s) trouvée(s)",
+    "eng": "{count} cue(s) found"
+  },
+  "{count} réplique(s) modifiée(s).": {
+    "fra": "{count} réplique(s) modifiée(s).",
+    "eng": "{count} cue(s) changed."
+  },
+  "Texte lu : {value}": {
+    "fra": "Texte lu : {value}",
+    "eng": "Text read: {value}"
+  },
+  "Horaire illisible (attendu : hh:mm:ss.mmm).": {
+    "fra": "Horaire illisible (attendu : hh:mm:ss.mmm).",
+    "eng": "Unreadable time (expected: hh:mm:ss.mmm)."
+  },
+  "Horaire borné : réplique voisine, coupe ou durée minimale.": {
+    "fra": "Horaire borné : réplique voisine, coupe ou durée minimale.",
+    "eng": "Time limited by a neighbouring cue, a cut or the minimum duration."
+  },
+  "Piste gardée en image : horaires et suppression seulement. Convertissez-la en SRT pour retoucher le texte.": {
+    "fra": "Piste gardée en image : horaires et suppression seulement. Convertissez-la en SRT pour retoucher le texte.",
+    "eng": "Track kept as images: times and deletion only. Convert it to SRT to edit the text."
+  },
+  "Répliques": {
+    "fra": "Répliques",
+    "eng": "Cues"
+  },
+  "Abandonner les modifications de l'éditeur ?": {
+    "fra": "Abandonner les modifications de l'éditeur ?",
+    "eng": "Discard the editor's changes?"
+  },
+  "Exporter…": {
+    "fra": "Exporter…",
+    "eng": "Export…"
+  },
+  "Ignorer les modifications": {
+    "fra": "Ignorer les modifications",
+    "eng": "Discard changes"
+  },
+  "Garder ces répliques sur la piste du Conteneur": {
+    "fra": "Garder ces répliques sur la piste du Conteneur",
+    "eng": "Keep these cues on the Container track"
+  },
+  "Déposer une vidéo ou un fichier de sous-titres ici, ou choisir un fichier…": {
+    "fra": "Déposer une vidéo ou un fichier de sous-titres ici, ou choisir un fichier…",
+    "eng": "Drop a video or a subtitle file here, or choose a file…"
+  },
+  "Convertir en texte (SRT) par OCR": {
+    "fra": "Convertir en texte (SRT) par OCR",
+    "eng": "Convert to text (SRT) with OCR"
+  },
+  "Langue du texte à reconnaître": {
+    "fra": "Langue du texte à reconnaître",
+    "eng": "Language of the text to recognise"
+  },
+  "Piste #{idx} du Conteneur": {
+    "fra": "Piste #{idx} du Conteneur",
+    "eng": "Container track #{idx}"
+  },
+  "Répliques modifiées": {
+    "fra": "Répliques modifiées",
+    "eng": "Changed cues"
+  },
+  "Rester sur la page": {
+    "fra": "Rester sur la page",
+    "eng": "Stay on this page"
+  },
+  "Sous-titres Studio": {
+    "fra": "Sous-titres Studio",
+    "eng": "Subtitle Studio"
+  },
+  "Voir et retoucher les répliques telles qu'elles seront écrites : texte, horaires, découpage, reconnaissance du texte des sous-titres image.": {
+    "fra": "Voir et retoucher les répliques telles qu'elles seront écrites : texte, horaires, découpage, reconnaissance du texte des sous-titres image.",
+    "eng": "View and edit the cues as they will be written: text, times, splitting, text recognition of image subtitles."
+  },
+  "Fichier introuvable ou non pris en charge : {name}": {
+    "fra": "Fichier introuvable ou non pris en charge : {name}",
+    "eng": "File not found or not supported: {name}"
+  },
+  "Fichier illisible : {error}": {
+    "fra": "Fichier illisible : {error}",
+    "eng": "Unreadable file: {error}"
+  },
+  "Aucune piste de sous-titres modifiable dans {name}.": {
+    "fra": "Aucune piste de sous-titres modifiable dans {name}.",
+    "eng": "No editable subtitle track in {name}."
+  },
+  "Cette piste n'est plus dans le Conteneur : les répliques peuvent encore être exportées.": {
+    "fra": "Cette piste n'est plus dans le Conteneur : les répliques peuvent encore être exportées.",
+    "eng": "This track is no longer in the Container: the cues can still be exported."
+  },
+  "Les répliques modifiées ne sont pas encore validées sur la piste du Conteneur.": {
+    "fra": "Les répliques modifiées ne sont pas encore validées sur la piste du Conteneur.",
+    "eng": "The changed cues have not been applied to the Container track yet."
+  },
+  "Les répliques modifiées n'ont pas été exportées.": {
+    "fra": "Les répliques modifiées n'ont pas été exportées.",
+    "eng": "The changed cues have not been exported."
+  },
+  "La piste ouverte n'est plus dans le Conteneur.": {
+    "fra": "La piste ouverte n'est plus dans le Conteneur.",
+    "eng": "The open track is no longer in the Container."
+  },
+  "Indisponible : {reason}": {
+    "fra": "Indisponible : {reason}",
+    "eng": "Unavailable: {reason}"
+  },
+  "Langue à choisir": {
+    "fra": "Langue à choisir",
+    "eng": "Choose a language"
+  },
+  "Piste #{idx} : répliques validées ({edits} retouche(s), {corrections} texte(s) relu(s)).": {
+    "fra": "Piste #{idx} : répliques validées ({edits} retouche(s), {corrections} texte(s) relu(s)).",
+    "eng": "Track #{idx}: cues applied ({edits} edit(s), {corrections} corrected text(s))."
+  },
+  "Éditer les répliques…": {
+    "fra": "Éditer les répliques…",
+    "eng": "Edit the cues…"
+  },
+  "Texte, horaires, scission, fusion et suppression des répliques, telles qu'elles seront écrites.": {
+    "fra": "Texte, horaires, scission, fusion et suppression des répliques, telles qu'elles seront écrites.",
+    "eng": "Text, times, splitting, merging and deletion of the cues, as they will be written."
+  },
+  "Réplique absente de la sortie : horaires non modifiables.": {
+    "fra": "Réplique absente de la sortie : horaires non modifiables.",
+    "eng": "Cue absent from the output: its times cannot be changed."
+  },
+  "Réplique coupée par la synchro : ce bord ne se règle pas.": {
+    "fra": "Réplique coupée par la synchro : ce bord ne se règle pas.",
+    "eng": "Cue cut by the sync: this edge cannot be adjusted."
+  },
+  "Scission hors de la réplique.": {
+    "fra": "Scission hors de la réplique.",
+    "eng": "Split outside the cue."
+  },
+  "Scission : une des deux parties n'a pas de texte.": {
+    "fra": "Scission : une des deux parties n'a pas de texte.",
+    "eng": "Split: one of the two parts has no text."
+  },
+  "Fusion : deux répliques consécutives au moins.": {
+    "fra": "Fusion : deux répliques consécutives au moins.",
+    "eng": "Merge: at least two consecutive cues."
+  },
+  "Fusion : une autre réplique est tirée des mêmes répliques d'origine.": {
+    "fra": "Fusion : une autre réplique est tirée des mêmes répliques d'origine.",
+    "eng": "Merge: another cue comes from the same original cues."
+  },
+  "Piste gardée en image : durée et suppression seulement.": {
+    "fra": "Piste gardée en image : durée et suppression seulement.",
+    "eng": "Track kept as images: duration and deletion only."
+  },
+  "La fin doit suivre le début.": {
+    "fra": "La fin doit suivre le début.",
+    "eng": "The end must follow the start."
+  },
+  "Réplique absente de la piste.": {
+    "fra": "Réplique absente de la piste.",
+    "eng": "Cue absent from the track."
+  },
+  "Extraction : les retouches ou la synchro ne laissent aucune réplique, rien à écrire.": {
+    "fra": "Extraction : les retouches ou la synchro ne laissent aucune réplique, rien à écrire.",
+    "eng": "Extraction: the edits or the sync leave no cue, nothing to write."
   }
 }

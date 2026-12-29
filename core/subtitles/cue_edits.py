@@ -410,7 +410,8 @@ class _Draft:
     opened: list[CueGroup]
 
 
-def _lines(text: str) -> str:
+def tidy_text(text: str) -> str:
+    """Texte d'une réplique tel qu'il sera écrit : lignes sans blancs de bord, lignes vides retirées."""
     return "\n".join(line.strip() for line in text.splitlines() if line.strip())
 
 
@@ -628,13 +629,13 @@ class EditedTrack:
     def with_texts(self, texts: Sequence[tuple[EditedRow, str | None]]) -> CueEdits:
         """Textes remplacés d'un coup (une réplique au plus une fois) ; vide : réplique supprimée ; ``None`` : texte
         d'origine rendu, le reste gardé."""
-        if any(text is None or _lines(text) for _row, text in texts):
+        if any(text is None or tidy_text(text) for _row, text in texts):
             self._composable()
         for row, _text in texts:
             self._rank(row)
         if not self.composed:
             return self.without_rows([row for row, _text in texts])
-        by_row = {(row.units, row.place): None if text is None else _lines(text) for row, text in texts}
+        by_row = {(row.units, row.place): None if text is None else tidy_text(text) for row, text in texts}
         drafts = []
         for draft, rows in self._drafts([row for row, _text in texts]):
             wanted = {self._piece_index(draft, row): by_row[row.units, row.place] for row in rows}
@@ -644,7 +645,7 @@ class EditedTrack:
                     text = wanted[index]
                     if text == "":
                         continue
-                    if text is None or text == _lines(self._own_text(piece, draft)):
+                    if text is None or text == tidy_text(self._own_text(piece, draft)):
                         text = self._own_text(piece, draft) if any(self._shared(draft, index)) else None
                     piece = replace(piece, text=text)
                 pieces.append(piece)
@@ -660,7 +661,7 @@ class EditedTrack:
 
     def split(self, row: EditedRow, at_ms: float, before_text: str, after_text: str) -> CueEdits:
         """Réplique coupée en deux à ``at_ms``, un texte pour chaque partie."""
-        before_text, after_text = _lines(before_text), _lines(after_text)
+        before_text, after_text = tidy_text(before_text), tidy_text(after_text)
         if not row.cue.start_ms < at_ms < row.cue.end_ms:
             raise CueEditError("Scission hors de la réplique.")
         if not before_text or not after_text:
@@ -690,7 +691,7 @@ class EditedTrack:
         if indexes != list(range(indexes[0], indexes[-1] + 1)):
             raise CueEditError("Fusion : une autre réplique est tirée des mêmes répliques d'origine.")
         pieces = [draft.pieces[index] for index in indexes]
-        text = _lines("\n".join(row.cue.text for row in chosen))
+        text = tidy_text("\n".join(row.cue.text for row in chosen))
         joined = _Piece(min(piece.first for piece in pieces), max(piece.last for piece in pieces), text=text or None)
         joined = replace(joined, top=self._top(joined.first, chosen[0].cue.position == "top"))
         draft.pieces[indexes[0]:indexes[-1] + 1] = [joined]

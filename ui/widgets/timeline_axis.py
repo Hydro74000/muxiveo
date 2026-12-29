@@ -46,6 +46,23 @@ def format_time_tick(ms: float, is_subsecond: bool) -> str:
     return f"{seconds}s"
 
 
+def parse_time_ms(text: str) -> float | None:
+    """Convertit « hh:mm:ss.mmm », « mm:ss » ou « ss.s » en millisecondes."""
+    parts = text.strip().replace(",", ".").split(":")
+    if not parts or len(parts) > 3 or not all(parts):
+        return None
+    try:
+        values = [float(part) for part in parts]
+    except ValueError:
+        return None
+    if any(v < 0 for v in values) or any(v >= 60 for v in values[1:]):
+        return None
+    seconds = 0.0
+    for value in values:
+        seconds = seconds * 60 + value
+    return seconds * 1000.0
+
+
 def choose_time_step(dur_ms: float) -> tuple[float, bool]:
     """Pas de la grille (ms) pour une durée visible, et s'il est inférieur à la seconde."""
     if dur_ms >= 10000:

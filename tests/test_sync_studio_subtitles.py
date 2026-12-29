@@ -1034,14 +1034,3 @@ def test_hybrid_zones_in_absolute_position(qt_app, hybrid, tmp_path):
     editor.cues.refresh_positions()
     assert _output(config, 1).segments == edited.segments and _output(config, 0).segments == edited.segments
     assert editor.cues.elsewhere == {}
-
-
-def test_ocr_review_button_only_when_the_caller_offers_it(studio):
-    """Piste image convertie (B14, étape 4b) : « Relire la conversion OCR… » ouvre la relecture de l'appelant."""
-    film = _film(40)
-    plain = studio(film, film)
-    assert not hasattr(plain, "btn_ocr_review")
-    opened: list[bool] = []
-    offered = studio(film, film, ocr_review=lambda: opened.append(True))
-    offered.btn_ocr_review.click()
-    assert opened == [True]

@@ -24,7 +24,9 @@ from core.service.catalog import CATALOG
 from core.subtitles.bitmap_artifact import source_track
 from core.subtitles.cue_edits import CueEdits, EditedTrack
 from core.subtitles.cues import read_subtitle_cues
+from core.subtitles.editor_source import EditorSource, load_editor_track, release
 from core.subtitles.sources import load_bitmap_track
+from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from tests.test_extract_ocr import _ctx
 from tests.test_ocr_text import _reader
 from tests.test_subtitles_pgs import clear, show, sup
@@ -36,15 +38,18 @@ pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("
                                 reason="ffmpeg/ffprobe requis")
 
 TOOLS = ex.ExtractTools("ffmpeg", ffprobe="ffprobe")
+#: Retard de 500 ms, puis silence d'une seconde ajouté à 5,5 s (axe source).
+SYNC = SyncCalibration((SyncSegment(0, 500), SyncSegment(5500, 1500)))
 
 
 def _extract(source: Path, output: Path, *, edits: CueEdits | None = None, container: bool = False,
-             convert: str | None = None, pass_source: Any = None, warnings: list[str] | None = None) -> Path:
+             convert: str | None = None, pass_source: Any = None, warnings: list[str] | None = None,
+             calibration: SyncCalibration | None = None) -> Path:
     from core.service.context import CancelToken
 
     info = FileInspector().inspect(source)
     plan = ex.plan_track(info, "s:0", container=container, convert=convert, edits=edits,
-                         language="fre" if convert else "")
+                         language="fre" if convert else "", calibration=calibration)
     assert plan.plan is not None and output.suffix == plan.plan.extension
     return ex.extract(info, plan, output, tools=TOOLS, run=ex.tool_runner(CancelToken()), source=pass_source,
                       ocr=OcrSession(lambda: SimulatedOcrEngine(read=_reader)) if convert else None,
@@ -136,9 +141,94 @@ def test_a_converted_track_takes_its_edits(tmp_path, qt_app) -> None:
     assert _times(output) == [(1000, 3500, "Un bis"), (6000, 7000, "Bonjour.")]
 
 
+@pytest.mark.parametrize("container", [False, True])
+@pytest.mark.parametrize("kind, origin_s", [("text", 0.0), ("text", 5.0), ("image", 0.0), ("ocr", 0.0)])
+def test_a_synchronized_track_is_written_at_its_output_times(tmp_path, qt_app, kind, container, origin_s) -> None:
+    """Synchro de la piste : mêmes horaires que la sortie prévue, quelle que soit l'origine de la source."""
+    if kind == "text":
+        source, suffix = _text_film(tmp_path, "in.srt", SRT, origin_s=origin_s), ".srt"
+    else:
+        source, suffix = _pgs_film(tmp_path), ".sup" if kind == "image" else ".srt"
+    cues = read_subtitle_cues(source, 1).cues if kind == "text" else load_bitmap_track(source, 1).cues()
+    expected = [(round(start), round(end)) for cue in cues
+                for start, end, _source in SYNC.source_intervals(cue.start_ms, cue.end_ms)]
+    output = _extract(source, tmp_path / f"o{'.mks' if container else suffix}", container=container, calibration=SYNC,
+                      convert="srt" if kind == "ocr" else None)
+    if kind == "image":
+        states = load_bitmap_track(output, 0).track.states
+        written = [(round(state.start_ns / 1e6), round((state.end_ns or 0) / 1e6)) for state in states]
+    else:
+        written = [(round(start), round(end)) for start, end, _text in _raw_times(output)]
+    assert written == expected and len(written) == 3
+
+
+def _raw_times(path: Path) -> list[tuple[float, float, str]]:
+    """Instants du fichier lui-même (l'axe source d'un Matroska part de sa première réplique)."""
+    shift = 0.0
+    if path.suffix == ".mks":
+        shift = min(block.timestamp_ns for block in MatroskaReader(path).blocks()) / 1e6
+        shift -= min(cue.start_ms for cue in read_subtitle_cues(path, 0).cues)
+    return [(start + shift, end + shift, text) for start, end, text in _times(path)]
+
+
+def test_the_editor_shows_the_times_of_a_standalone_file(tmp_path, qt_app) -> None:
+    """Fichier autonome : horaires de l'éditeur (axe source + ``media_shift_ms``) = ceux de l'extraction."""
+    source = _text_film(tmp_path, "in.srt", SRT, origin_s=5.0)
+    loaded = load_editor_track(EditorSource(source, 1, "subrip"), converted=False)
+    output = _extract(source, tmp_path / "o.srt")
+    assert [(round(cue.start_ms + loaded.media_shift_ms), round(cue.end_ms + loaded.media_shift_ms), cue.plain)
+            for cue in loaded.track.cues] == [(round(a), round(b), text) for a, b, text in _times(output)]
+
+
+def test_the_editor_reads_an_image_track_with_its_recognized_text(tmp_path, qt_app) -> None:
+    source = EditorSource(_pgs_film(tmp_path), 1, "hdmv_pgs_subtitle", "fre")
+    images = load_editor_track(source, converted=False)
+    session = OcrSession(lambda: SimulatedOcrEngine(read=_reader))
+    text = load_editor_track(source, converted=True, session=session)
+    try:
+        assert images.track.kind == text.track.kind and not images.confidences
+        assert [cue.plain for cue in images.track.cues] == [""] * 3
+        assert [cue.plain for cue in text.track.cues] == ["Bonjour.", "Pardon ?", "Bonjour."]
+        assert len(text.confidences) == 2 and min(text.confidences.values()) < 0.5
+    finally:
+        for loaded in (images, text):
+            release(loaded.bitmap)
+
+
+@pytest.mark.parametrize("suffix", [".srt", ".sup", ".mks"])
+def test_a_synchronized_playlist_read_once_follows_the_axis_of_the_pass(tmp_path, qt_app, monkeypatch, suffix) -> None:
+    """Synchro mesurée sur la playlist, piste lue dans l'artefact en avance de 800 ms : mêmes instants de sortie."""
+    source = _playlist_pass(tmp_path, monkeypatch)
+    output = _extract(tmp_path / "playlist.sup", tmp_path / f"o{suffix}", pass_source=source, calibration=SYNC,
+                      convert="srt" if suffix == ".srt" else None, container=suffix == ".mks")
+    if suffix == ".srt":
+        written = [(round(start), round(end)) for start, end, _text in _times(output)]
+    else:
+        written = [(round(state.start_ns / 1e6), round((state.end_ns or 0) / 1e6))
+                   for state in load_bitmap_track(output, 0).track.states]
+    assert written == [(1500, 3500), (4500, 5500), (7500, 8500)]
+
+
 @pytest.mark.parametrize("suffix", [".srt", ".sup", ".mks"])
 def test_a_playlist_read_once_takes_edits_made_on_the_playlist(tmp_path, qt_app, monkeypatch, suffix) -> None:
     """Artefact P7 en avance de 800 ms sur la lecture directe où les retouches ont été faites."""
+    source = _playlist_pass(tmp_path, monkeypatch)
+    bitmap = load_bitmap_track(tmp_path / "playlist.sup", 0)
+    shift = bitmap.origin_ns / 1e6  # axe de la playlist : ses propres instants
+    edits = _retouched(EditedTrack(tuple(bitmap.cues()))).translated(shift)
+    output = _extract(tmp_path / "playlist.sup", tmp_path / f"o{suffix}", edits=edits, pass_source=source,
+                      convert="srt" if suffix == ".srt" else None, container=suffix == ".mks")
+    if suffix == ".srt":
+        assert _times(output) == [(1800, 4300, "Un bis"), (6800, 7800, "Bonjour.")]
+    else:
+        states = load_bitmap_track(output, 0).track.states
+        assert [(round(state.start_ns / 1e6), round((state.end_ns or 0) / 1e6)) for state in states] == [
+            (1800, 4300), (6800, 7800)]
+    assert not list(tmp_path.glob("*.partial*"))
+
+
+def _playlist_pass(tmp_path: Path, monkeypatch) -> Any:
+    """Playlist (``playlist.sup``) et sa lecture unique, en avance de 800 ms."""
     from core.bluray_p7 import subtitles as p7_subtitles
 
     lines = [[1] * 20] * 12
@@ -155,21 +245,9 @@ def test_a_playlist_read_once_takes_edits_made_on_the_playlist(tmp_path, qt_app,
             "-map", "1:s", "-c:v", "ffv1", "-c:s", "copy", str(artifact))
     monkeypatch.setattr(p7_subtitles, "write_sup",
                         lambda _reference, path, **_kwargs: Path(path).write_bytes(track(0.8)))
-    bitmap = load_bitmap_track(tmp_path / "playlist.sup", 0)
-    shift = bitmap.origin_ns / 1e6  # axe de la playlist : ses propres instants
-    edits = _retouched(EditedTrack(tuple(bitmap.cues()))).translated(shift)
     prepared = SimpleNamespace(pgs_references={0: object()}, in_90k=0, out_90k=0, origin_90k=0, advance_ms=800,
                                tracks={0: 1}, path=artifact)
-    source = SimpleNamespace(prepared=prepared, light=False)
-    output = _extract(tmp_path / "playlist.sup", tmp_path / f"o{suffix}", edits=edits, pass_source=source,
-                      convert="srt" if suffix == ".srt" else None, container=suffix == ".mks")
-    if suffix == ".srt":
-        assert _times(output) == [(1800, 4300, "Un bis"), (6800, 7800, "Bonjour.")]
-    else:
-        states = load_bitmap_track(output, 0).track.states
-        assert [(round(state.start_ns / 1e6), round((state.end_ns or 0) / 1e6)) for state in states] == [
-            (1800, 4300), (6800, 7800)]
-    assert not list(tmp_path.glob("*.partial*"))
+    return SimpleNamespace(prepared=prepared, light=False)
 
 
 @pytest.mark.parametrize("kind", ["text", "image", "ocr"])

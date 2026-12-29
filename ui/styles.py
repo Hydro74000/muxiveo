@@ -30,6 +30,7 @@ def workflow_icon(name: str, color: str | None = None, size: int = 20) -> QIcon:
         "heart": '<path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8Z"/>',
         "encode": '<path d="m13 2-9 12h7l-1 8 10-13h-7Z"/>',
         "settings": '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
+        "subtitles": '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 12h3m3 0h4M7 15.5h6m3 0h1"/>',
         "extensions": '<path d="M8 3v5m8-5v5M6 8h12v3a6 6 0 0 1-12 0ZM12 17v5"/>',
         "hdr": f'<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="{color or _C.TEXT_SEC}"/>',
     }

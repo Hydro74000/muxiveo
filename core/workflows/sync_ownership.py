@@ -287,12 +287,14 @@ def shifted(calibration: SyncCalibration, delta_ms: float) -> SyncCalibration:
 class StudioResult:
     """Résultat du Synchro Studio porté jusqu'à son enregistrement : ``action`` = ``manual`` (édition) ou
     ``measurement`` (synchro automatique) ; ``scope`` = nature de la piste mesurée (``audio`` | ``subtitle``) ;
-    ``edits`` = retouches des répliques de la cible (``None`` : non éditées), jamais mêlées à la calibration."""
+    ``edits``, ``corrections`` = retouches des répliques et textes relus de la conversion de la cible (``None`` : non
+    édités), jamais mêlés à la calibration."""
 
     calibration: SyncCalibration
     action: str = "manual"
     scope: str = "audio"
     edits: CueEdits | None = None
+    corrections: tuple[tuple[str, str], ...] | None = None
 
     @property
     def subtitle_measurement(self) -> bool:

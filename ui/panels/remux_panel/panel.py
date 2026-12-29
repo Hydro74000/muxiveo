@@ -43,7 +43,9 @@ from core.jobs.extract import (LAYER_LABELS, ExtractionPlan, ExtractTools, defau
 from core.media_info_fetcher import MediaDetails
 from core.profiles.decision import DecisionProfileManager, apply_decision_profile as apply_decision_profile_v1
 from core.runner import TaskSignals
-from core.subtitles.cue_edits import CueEdits
+from core.subtitles.cue_edits import CueEdits, CuePlan
+from core.subtitles.editor_source import EditorSource
+from core.workflows.cue_gestures import MIN_CUE_MS
 from core.output_commit import ExistingPolicy
 from core.workflows.remux import RemuxWorkflow
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack, format_sync_ranges
@@ -64,7 +66,7 @@ from ui.confirm import confirm_output
 from ui.shutdown import Shutdown, defer_close
 from ui.panels.remux_panel.functions import chapters as chapter_functions
 from ui.panels.remux_panel.functions import config_builder, inspection, output_name, signals, tmdb
-from ui.panels.remux_panel.models import ListenMemory, SourceFile, SyncLink
+from ui.panels.remux_panel.models import CueEditRequest, ListenMemory, SourceFile, SyncLink
 from core.workflows.sync_calibration import (
     SyncCalibration,
     projected_calibration,
@@ -74,7 +76,6 @@ from core.workflows.sync_links import (
     measure_track,
     same_applied_sync,
 )
-from core.workflows.common.sync_rewrite import converted
 from core.workflows.sync_ownership import StudioResult, shifted
 from core.workflows.sync_panel_state import (
     CURRENT as _SYNC_CURRENT,
@@ -145,11 +146,12 @@ def _measured_calibration(calibration: object, offset_ms: int) -> SyncCalibratio
 
 
 def _dialog_result(dialog: Any, target: TrackEntry, calibration: SyncCalibration, *, action: str) -> StudioResult:
-    """Résultat d'un Synchro Studio validé : calibration, provenance (``action`` par défaut), nature de la piste et
-    retouches de ses répliques."""
+    """Résultat d'un Synchro Studio validé : calibration, provenance (``action`` par défaut), nature de la piste,
+    retouches et textes relus de ses répliques."""
     return StudioResult(calibration, str(getattr(dialog, "result_action", "") or action),
                         "subtitle" if target.is_subtitle else "audio",
-                        getattr(dialog, "edits", None) if target.is_subtitle else None)
+                        getattr(dialog, "edits", None) if target.is_subtitle else None,
+                        getattr(dialog, "corrections", None) if target.is_subtitle else None)
 
 
 def _reviewed_action(dialog: Any, target: TrackEntry, reference: TrackEntry) -> StudioAction:
@@ -164,6 +166,47 @@ def _reviewed_action(dialog: Any, target: TrackEntry, reference: TrackEntry) -> 
 
 
 _same_applied_sync = same_applied_sync
+
+
+def _save_extraction(panel: Any, source: SourceFile, track_id: int,
+                     planned: Callable[[bool], ExtractionPlan]) -> TaskSignals | None:
+    """Destination demandée puis extraction lancée par le panneau ; ``planned(conteneur)`` : plan de la piste, ou de son
+    alternative Matroska. Signaux de l'extraction lancée, sinon ``None``."""
+    try:
+        plan = planned(False)
+    except JobError as exc:
+        QMessageBox.warning(panel, translate_text("Extraction impossible"), translate_text(exc.message))
+        return None
+    container = None
+    if plan.layer == "stream" and plan.plan is not None and plan.plan.extension not in (".mkv", ".mka", ".mks"):
+        try:  # alternative Matroska seulement si elle reçoit la piste telle quelle (PCM flottant gros-boutiste : non)
+            container = planned(True)
+        except JobError:
+            container = None
+    suffix = Path(plan.default_name).suffix
+    filters = [plan.plan.file_filter if plan.plan is not None else f"{translate_text(plan.label)} (*{suffix})"]
+    if container is not None and container.plan is not None:
+        filters.append(container.plan.file_filter)
+    # Remplacement confirmé par notre question, état relevé avant elle (jamais par la boîte native).
+    out_str, chosen_filter = QFileDialog.getSaveFileName(
+        panel,
+        translate_text("Extraire la piste"),
+        str(default_output_dir(source.path) / plan.default_name),
+        ";;".join(filters),
+        options=QFileDialog.Option.DontConfirmOverwrite,
+    )
+    if not out_str:
+        return None
+    out_path = Path(out_str)
+    if container is not None and container.plan is not None and chosen_filter == filters[-1]:
+        plan = container
+        if out_path.suffix.lower() != container.plan.extension:
+            out_path = out_path.with_suffix(container.plan.extension)
+    existing = confirm_output(panel, out_path)
+    if existing is None:
+        return None
+    label = translate_text("Extraction de la piste #{idx} ({format})", idx=track_id, format=translate_text(plan.label))
+    return panel._start_extraction(source, plan, out_path, label, existing)
 
 
 class _AudioSyncReferenceDialog(QDialog):
@@ -268,6 +311,7 @@ class RemuxPanel(QWidget):
     mux_backend_changed = Signal(str)
     sources_reset = Signal()
     hdr_studio_requested = Signal(object, int)  # chemin source, index ffprobe de la piste vidéo
+    cue_editor_requested = Signal(object)  # CueEditRequest — piste à éditer dans « Sous-titres Studio »
 
     def __init__(
         self,
@@ -587,7 +631,7 @@ class RemuxPanel(QWidget):
         self._track_table.order_changed.connect(self._on_track_order_changed)
         self._track_table.check_all_requested.connect(self._set_all_tracks)
         self._track_table.extract_requested.connect(self._on_extract_track)
-        self._track_table.ocr_review_requested.connect(self._on_ocr_review_requested)
+        self._track_table.cue_editor_requested.connect(self._on_cue_editor_requested)
         self._track_table.set_extract_layers_provider(self._extract_layers_for)
         self._track_table.set_ocr_conversion_provider(self._ocr_conversion_for)
         self._track_table.audio_sync_requested.connect(self._on_audio_sync_requested)
@@ -2077,7 +2121,7 @@ class RemuxPanel(QWidget):
                 entry.time_shift_ms = int(decided.time_shift_ms or 0)
                 if table.get(entry.entry_id) is entry:
                     self._track_table.update_time_shift(entry.entry_id, entry.time_shift_ms)
-            entry.subtitle_edits = decided.subtitle_edits
+            entry.subtitle_edits, entry.subtitle_corrections = decided.subtitle_edits, dict(decided.subtitle_corrections)
         options = self._workflow_options
         if state.calibrations or "sync_calibrations" in options:
             _replace_contents(options.setdefault("sync_calibrations", {}), copy.deepcopy(dict(state.calibrations)))
@@ -2583,13 +2627,14 @@ class RemuxPanel(QWidget):
 
     def _finish_measure(self, finished: Any, entry_id: str, reference_id: str, calibration: SyncCalibration, *,
                         scope: str, confidence: float, origin: str, cadence_declined: bool | None,
-                        edits: CueEdits | None = None) -> None:
+                        edits: CueEdits | None = None,
+                        corrections: tuple[tuple[str, str], ...] | None = None) -> None:
         """Mesure (ou proposition validée) appliquée par la décision détachée ; fin signalée par ``finished`` (faux :
         référence retirée sans équivalente, mesure écartée)."""
         applied = True
         try:
             decision = self._apply_sync_action(measured_action(
-                entry_id, StudioResult(calibration, origin, scope, edits), reference_id=reference_id,
+                entry_id, StudioResult(calibration, origin, scope, edits, corrections), reference_id=reference_id,
                 confidence=confidence, cadence_declined=cadence_declined,
             ))
             applied = not decision.outcome.orphan
@@ -2804,7 +2849,6 @@ class RemuxPanel(QWidget):
                          if action is not None else None),
             listen_memory=self._listen_memory,
             ocr_enabled=bool(getattr(self._config, "ocr_enabled", True)),
-            ocr_review=(lambda: self._on_ocr_review_requested(entry)) if converted(entry) else None,
         )
 
     def _log_sync_reviewed(self, ranges_ms) -> None:
@@ -2849,7 +2893,7 @@ class RemuxPanel(QWidget):
             apply(
                 target.entry_id, reference.entry_id, int(new_offset), float(new_calibration.confidence), new_calibration,
                 cadence_declined=bool(getattr(dialog, "cadence_declined", False)), origin=result.action,
-                **({"edits": result.edits} if subtitle else {}),
+                **({"edits": result.edits, "corrections": result.corrections} if subtitle else {}),
             )
         finally:
             if not applied:
@@ -3013,13 +3057,14 @@ class RemuxPanel(QWidget):
         cadence_declined: bool | None = None,
         origin: str = ORIGIN_MEASUREMENT,
         edits: CueEdits | None = None,
+        corrections: tuple[tuple[str, str], ...] | None = None,
     ) -> None:
-        """Mesure de sous-titres terminée (ou proposition validée, ``edits`` : répliques retouchées dans le studio de
-        relecture) : piste propre → elle seule ; miroir → synchro de la source, sous-titres image selon la politique d'une
+        """Mesure de sous-titres terminée (ou proposition validée, ``edits``, ``corrections`` : répliques retouchées et
+        textes relus dans le studio de relecture) : piste propre → elle seule ; miroir → synchro de la source, sous-titres image selon la politique d'une
         mesure sous-titre."""
         self._finish_measure(self.subtitle_sync_finished, entry_id, reference_entry_id,
                              _measured_calibration(calibration, offset_ms), scope="subtitle", confidence=confidence,
-                             origin=origin, cadence_declined=cadence_declined, edits=edits)
+                             origin=origin, cadence_declined=cadence_declined, edits=edits, corrections=corrections)
 
     def _on_subtitle_sync_review(self, entry_id: str, reference_entry_id: str,
                                  calibration: SyncCalibration, ranges_ms, proposal=None) -> None:
@@ -3494,30 +3539,63 @@ class RemuxPanel(QWidget):
             return None
         return conversion_unavailable(entry.language, translate_text)
 
-    def _on_ocr_review_requested(self, entry: TrackEntry) -> None:
-        """Relecture de la conversion OCR d'une piste image : corrections gardées sur la piste (session, job exact)."""
-        source = self._find_source(entry.file_id)
-        if source is None:
+    # ----- éditeur des répliques (page « Sous-titres Studio ») ---------------------------------------------------------
+
+    def _on_cue_editor_requested(self, entry: TrackEntry) -> None:
+        request = self.cue_edit_request(entry.entry_id)
+        if request is None:
             self.log_message.emit("WARN", translate_text("Source introuvable pour cette piste."))
-            return
-        from ui.dialogs.ocr_review_dialog import OcrReviewDialog
+        else:
+            self.cue_editor_requested.emit(request)
 
-        dialog = OcrReviewDialog(self, path=source.path, stream=int(entry.mkv_tid), language=entry.language,
-                                 corrections=entry.subtitle_corrections, ffmpeg=self._config.tool_ffmpeg,
-                                 ffprobe=self._config.tool_ffprobe)
-        accepted = dialog.exec() == dialog.DialogCode.Accepted
-        from shiboken6 import isValid
+    def cue_edit_request(self, entry_id: str) -> CueEditRequest | None:
+        """Piste à éditer telle qu'elle est maintenant dans le tableau ; ``None`` : retirée, ou source absente."""
+        entry = next((track for track in self._track_table.current_tracks() if track.entry_id == entry_id), None)
+        source = self._find_source(entry.file_id) if entry is not None else None
+        if entry is None or source is None or source.info is None:
+            return None
+        from ui.panels.remux_panel.widgets.sync_studio_subtitles import frame_duration_ms
 
-        if not isValid(dialog):  # détruit avec le panneau pendant la boucle modale
-            return
-        corrections = dialog.corrections() if accepted else None
-        dialog.deleteLater()  # images et rendus lâchés (le panneau en reste le parent sinon)
-        if corrections is not None and corrections != entry.subtitle_corrections:
-            entry.subtitle_corrections = corrections
-            self.log_message.emit("INFO", translate_text("Relecture OCR : {count} correction(s) gardée(s) pour la "
-                                                         "piste #{track}.", count=len(corrections),
-                                                         track=entry.mkv_tid))
-            self._on_track_order_changed()
+        codec = entry.orig_codec or entry.codec
+        return CueEditRequest(
+            entry_id=entry_id, info=source.info,
+            source=EditorSource(source.path, int(entry.mkv_tid), codec, entry.language or "",
+                                self._subtitle_element_count(source, entry)),
+            # Textes relus gardés même sans conversion : l'éditeur peut l'activer.
+            plan=replace(CuePlan.of(entry), corrections=tuple(sorted(entry.subtitle_corrections.items()))),
+            calibration=self._track_calibration(entry),
+            minimum_ms=frame_duration_ms(self._output_frame_rate()) or MIN_CUE_MS)
+
+    def apply_cue_plan(self, entry_id: str, plan: CuePlan) -> bool:
+        """Répliques validées dans l'éditeur, gardées sur la piste (session, job exact) ; faux : piste retirée."""
+        entry = next((track for track in self._track_table.current_tracks() if track.entry_id == entry_id), None)
+        if entry is None:
+            return False
+        if plan.converted != bool(entry.subtitle_convert):
+            entry.subtitle_convert = "srt" if plan.converted else ""
+        entry.subtitle_edits, entry.subtitle_corrections = plan.edits or None, dict(plan.corrections)
+        self._track_table.refresh_entry_info(entry_id)
+        self.log_message.emit("INFO", translate_text(
+            "Piste #{idx} : répliques validées ({edits} retouche(s), {corrections} texte(s) relu(s)).",
+            idx=entry.mkv_tid, edits=len(plan.edits.groups), corrections=len(plan.corrections)))
+        self._on_track_order_changed()
+        return True
+
+    def export_cues(self, info: FileInfo, source: EditorSource, plan: CuePlan,
+                    calibration: SyncCalibration | None) -> TaskSignals | None:
+        """Répliques de l'éditeur écrites dans un fichier choisi : horaires de la sortie (``calibration``), sinon ceux
+        d'un fichier autonome. Signaux de l'extraction lancée, sinon ``None``."""
+        if not self._can_start_auxiliary_operation():
+            return None
+        convert = "srt" if plan.converted else None
+
+        def planned(container: bool) -> ExtractionPlan:
+            return plan_track(info, source.stream, container=container, convert=convert,
+                              language=source.language if convert else "",
+                              corrections=dict(plan.corrections) if convert else None, edits=plan.edits,
+                              calibration=calibration)
+
+        return _save_extraction(self, SourceFile("", source.path, info=info), source.stream, planned)
 
     def _on_extract_track(self, entry: TrackEntry, layer: str = "stream") -> None:
         if not self._can_start_auxiliary_operation():
@@ -3526,50 +3604,15 @@ class RemuxPanel(QWidget):
         if source is None or source.info is None:
             self.log_message.emit("WARN", translate_text("Source introuvable pour cette piste."))
             return
-        ocr = layer == "ocr"
-        try:
-            plan = (plan_track(source.info, entry.mkv_tid, convert="srt", language=entry.language,
+        ocr, info = layer == "ocr", source.info
+
+        def planned(container: bool) -> ExtractionPlan:
+            return (plan_track(info, entry.mkv_tid, container=container, convert="srt", language=entry.language,
                                corrections=entry.subtitle_corrections, edits=entry.subtitle_edits) if ocr
-                    else plan_track(source.info, entry.mkv_tid, layer=layer, edits=entry.subtitle_edits))
-        except JobError as exc:
-            QMessageBox.warning(self, translate_text("Extraction impossible"), translate_text(exc.message))
-            return
-        container = None
-        if (layer in ("stream", "ocr") and plan.plan is not None
-                and plan.plan.extension not in (".mkv", ".mka", ".mks")):
-            try:  # alternative Matroska seulement si elle reçoit la piste telle quelle (PCM flottant gros-boutiste : non)
-                container = plan_track(source.info, entry.mkv_tid, container=True, convert="srt" if ocr else None,
-                                       language=entry.language if ocr else "",
-                                       corrections=entry.subtitle_corrections if ocr else None,
-                                       edits=entry.subtitle_edits)
-            except JobError:
-                container = None
-        suffix = Path(plan.default_name).suffix
-        filters = [plan.plan.file_filter if plan.plan is not None
-                   else f"{translate_text(plan.label)} (*{suffix})"]
-        if container is not None and container.plan is not None:
-            filters.append(container.plan.file_filter)
-        # Remplacement confirmé par notre question, état relevé avant elle (jamais par la boîte native).
-        out_str, chosen_filter = QFileDialog.getSaveFileName(
-            self,
-            translate_text("Extraire la piste"),
-            str(default_output_dir(source.path) / plan.default_name),
-            ";;".join(filters),
-            options=QFileDialog.Option.DontConfirmOverwrite,
-        )
-        if not out_str:
-            return
-        out_path = Path(out_str)
-        if container is not None and container.plan is not None and chosen_filter == filters[-1]:
-            plan = container
-            if out_path.suffix.lower() != container.plan.extension:
-                out_path = out_path.with_suffix(container.plan.extension)
-        existing = confirm_output(self, out_path)
-        if existing is None:
-            return
-        label = translate_text("Extraction de la piste #{idx} ({format})", idx=entry.mkv_tid,
-                               format=translate_text(plan.label))
-        self._start_extraction(source, plan, out_path, label, existing)
+                    else plan_track(info, entry.mkv_tid, container=container, layer=layer,
+                                    edits=entry.subtitle_edits))
+
+        _save_extraction(self, source, entry.mkv_tid, planned)
 
     def _on_extract_attachment(self, file_id: str, attachment: AttachmentInfo) -> None:
         if not self._can_start_auxiliary_operation():
@@ -3598,18 +3641,18 @@ class RemuxPanel(QWidget):
             self._start_extraction(source, plan, Path(out_str), label, existing)
 
     def _start_extraction(self, source: SourceFile, plan: ExtractionPlan, out_path: Path, label: str,
-                          existing: ExistingPolicy) -> None:
+                          existing: ExistingPolicy) -> TaskSignals | None:
         """Extraction en arrière-plan (``core.jobs.extract``), suivie par la barre d'exécution.
 
         ``existing`` : état de la destination confirmé (:func:`ui.confirm.confirm_output`), exigé jusqu'à la
         publication : un fichier apparu ou remplacé depuis n'est jamais écrasé."""
         info = source.info
         if info is None:
-            return
+            return None
         if out_path.resolve() == source.path.resolve():
             QMessageBox.warning(self, translate_text("Extraction impossible"),
                                 translate_text("La sortie ne peut pas être la source."))
-            return
+            return None
         tools = ExtractTools(ffmpeg=str(self._config.tool_ffmpeg), dovi_tool=str(self._config.tool_dovi_tool),
                              hdr10plus_tool=str(self._config.tool_hdr10plus), ffprobe=str(self._config.tool_ffprobe))
         self.log_message.emit("INFO", translate_text("{label} vers {name}…", label=label, name=out_path.name))
@@ -3632,6 +3675,7 @@ class RemuxPanel(QWidget):
                 "ERROR", translate_text("Extraction échouée : {msg}", msg=msg),
             ),
         )
+        return signals
 
     def _copy_command(self) -> None:
         from PySide6.QtWidgets import QApplication

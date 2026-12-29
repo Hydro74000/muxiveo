@@ -119,6 +119,7 @@ from core.workflows.encode.progress_tracking import (
 from ui.panels.merge_dovi_panel import MergeDoviPanel
 from ui.panels.remux_panel import RemuxPanel
 from ui.panels.hdr_studio import HdrStudio
+from ui.panels.subtitle_studio import SubtitleStudio
 from ui.panels.hybrid_studio import HybridStudio
 from ui.panels.settings_panel import SettingsPanel
 from ui.dialogs.update_dialog import UpdateDialog, install_unavailable_reason
@@ -142,6 +143,7 @@ from ui.design_system import DesignSystem, colors as _Colors, font_px as _font_p
 if TYPE_CHECKING:
     from core.workflows.encode.models import EncodeConfig
     from core.workflows.remux_models import RemuxConfig
+    from ui.panels.remux_panel.models import CueEditRequest
 
 
 # ---------------------------------------------------------------------------
@@ -1228,7 +1230,7 @@ class _NavButton(QWidget):
         self._full_icon_lbl.setStyleSheet(icon_style_full)
         self._compact_icon_lbl.setStyleSheet(icon_style_compact)
         key = {0: "home", 1: "merge_dovi", 2: "encode", 3: "media", 4: "hybrid", 5: "settings", 6: "extensions",
-               7: "hdr"}[self.page_index]
+               7: "hdr", 8: "subtitles"}[self.page_index]
         self._full_icon_lbl.setPixmap(workflow_icon(key, icon_c).pixmap(_scale(18), _scale(18)))
         compact_pixmap = workflow_icon(key, icon_c, 26).pixmap(_scale(26), _scale(26))
         if self._has_update:
@@ -1271,6 +1273,7 @@ class _Sidebar(QWidget):
         ("Encodage", "▶", 2, True),
         ("Hybrid Studio", "⧉", 4, False),
         ("HDR Studio", "◐", 7, False),
+        ("Sous-titres Studio", "≣", 8, False),
         ("Merge DoVi / HDR10+", "◈", 1, False),
         ("Paramètres", "⚙", 5, False),
         ("Extensions", "⊕", 6, False),
@@ -1565,6 +1568,7 @@ class MainWindow(QMainWindow):
         "settings": 5,
         "extensions": 6,
         "hdr": 7,
+        "subtitles": 8,
     }
 
     @property
@@ -1813,6 +1817,13 @@ class MainWindow(QMainWindow):
         self._hdr_panel = HdrStudio(self._config)
         self._stack.addWidget(self._hdr_panel)
 
+        # Page 8 — Sous-titres Studio (éditeur des répliques)
+        self._subtitle_panel = SubtitleStudio(
+            self._config, lookup=self._remux_panel.cue_edit_request, apply=self._remux_panel.apply_cue_plan,
+            export=self._remux_panel.export_cues)
+        self._stack.addWidget(self._subtitle_panel)
+        self._stack.set_leave_guard(self._subtitle_panel, self._subtitles_allow_leave)
+
         self._install_source_drop_targets(self._dashboard)
         self._install_source_drop_targets(self._encode_panel)
 
@@ -1960,6 +1971,20 @@ class MainWindow(QMainWindow):
         settings_panel = getattr(self, "_settings_panel", None)
         allowed = settings_panel is None or settings_panel.confirm_leave()
         return allowed and not hasattr(self, "_shutdown")
+
+    def _subtitles_allow_leave(self) -> bool:
+        """Vrai si aucune réplique d'une piste du Conteneur n'attend d'être validée ou abandonnée."""
+        return self._subtitle_panel.confirm_leave() and not hasattr(self, "_shutdown")
+
+    def _closing_allowed(self) -> bool:
+        """Fermeture ou redémarrage : réglages puis répliques modifiées tranchés par l'utilisateur."""
+        panel = getattr(self, "_subtitle_panel", None)
+        return MainWindow._settings_allow_leave(self) and (panel is None or panel.confirm_close())
+
+    def _open_subtitle_studio(self, request: CueEditRequest) -> None:
+        """Éditeur des répliques d'une piste du Conteneur."""
+        if self._subtitle_panel.open_request(request):
+            self._show_page(self._PAGE_INDEX_BY_PANEL_KEY["subtitles"])
 
     def _open_container_panel(self) -> bool:
         return MainWindow._show_page(self, self._PAGE_INDEX_BY_PANEL_KEY["container"])
@@ -2167,6 +2192,11 @@ class MainWindow(QMainWindow):
             Qt.ConnectionType.QueuedConnection,
         )
         self._remux_panel.hdr_studio_requested.connect(self._open_hdr_studio)
+        # Sous-titres Studio : « Éditer les répliques… » du Conteneur, retour après validation
+        self._subtitle_panel.log_message.connect(
+            lambda level, message: self.log_requested.emit(level, "[MEDIA] " + message))
+        self._remux_panel.cue_editor_requested.connect(self._open_subtitle_studio)
+        self._subtitle_panel.container_requested.connect(self._open_container_panel)
         self._hdr_panel.apply_to_encode_requested.connect(self._apply_hdr_levels_to_encode)
         # HDR Studio → barre d'exécution (écriture du fichier corrigé) ; sortie des outils → journal verbose
         self._hdr_panel.op_state_changed.connect(lambda state, label: self._on_studio_op_state("hdr", state, label))
@@ -3421,7 +3451,7 @@ class MainWindow(QMainWindow):
     def _request_restart(self) -> None:
         """Redémarrage (échelle, setup) : la nouvelle instance n'est lancée qu'une fois la fermeture
         de celle-ci acceptée (réglages non enregistrés, opération en cours), puis celle-ci se ferme."""
-        if not MainWindow._settings_allow_leave(self):
+        if not MainWindow._closing_allowed(self):
             return
         if getattr(self, "_running", False) and not confirm_close_while_running(
             self, time.monotonic() - getattr(self, "_op_start", time.monotonic()),
@@ -3612,7 +3642,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if not hasattr(self, "_shutdown"):
-            if not self._settings_allow_leave():
+            if not self._closing_allowed():
                 event.ignore()
                 return
             if self._running and not getattr(self, "_restart_confirmed", False) and not confirm_close_while_running(
@@ -3636,7 +3666,8 @@ class MainWindow(QMainWindow):
                     timer.stop()
             self._shutdown_pages = [
                 page for name in ("_dashboard", "_encode_panel", "_remux_panel",
-                                  "_dovi_panel", "_hybrid_panel", "_hdr_panel", "_settings_panel")
+                                  "_dovi_panel", "_hybrid_panel", "_hdr_panel", "_subtitle_panel",
+                                  "_settings_panel")
                 if (page := getattr(self, name, None)) is not None
             ]
         # Chaque panneau annule et rejoint ses propres workers. Un panneau qui
@@ -3905,8 +3936,8 @@ class MainWindow(QMainWindow):
                 translate_text("Une opération est en cours : attendez sa fin avant d'installer la mise à jour."),
             )
             return
-        # L'installation engagée ferme l'application : réglages tranchés avant le téléchargement.
-        if not self._settings_allow_leave():
+        # L'installation engagée ferme l'application : réglages et répliques tranchés avant le téléchargement.
+        if not self._closing_allowed():
             self.log_info(translate_text("Mise à jour annulée."))
             return
         dialog = QProgressDialog(

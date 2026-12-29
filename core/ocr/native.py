@@ -143,6 +143,22 @@ def _plain(text: str, **values: object) -> str:
     return text.format(**values)
 
 
+def _installed_routes(found: plugins.InstalledPlugin) -> dict[str, object]:
+    routes = json.loads((found.path / "routes.json").read_text(encoding="utf-8"))["languages"]
+    if not isinstance(routes, dict):
+        raise TypeError("languages")
+    return routes
+
+
+def recognized_languages() -> tuple[str, ...]:
+    """Langues (ISO 639-2) que l'extension installée sait lire ; vide sans extension utilisable."""
+    found = plugins.installed_plugin(plugins.OCR)
+    try:
+        return () if found is None else tuple(sorted(_installed_routes(found)))
+    except (OSError, ValueError, KeyError, TypeError):
+        return ()
+
+
 def conversion_unavailable(language: str, translate: Callable[..., str] = _plain) -> str:
     """Raison pour laquelle une piste image de cette langue ne peut pas être convertie en texte (« » si elle le peut),
     d'après les routes de l'extension installée, sans charger sa bibliothèque ; ``translate`` : gabarit et valeurs
@@ -155,15 +171,13 @@ def conversion_unavailable(language: str, translate: Callable[..., str] = _plain
         return (translate("extension OCR inutilisable : {reason}", reason=problem) if problem
                 else translate("extension OCR non installée (page Extensions)"))
     try:
-        routes = json.loads((found.path / "routes.json").read_text(encoding="utf-8"))["languages"]
-        if not isinstance(routes, dict):
-            raise TypeError("languages")
+        routes = _installed_routes(found)
     except (OSError, ValueError, KeyError, TypeError):
         return translate("routes de l'extension OCR illisibles")
     key = language_key(language)
     if not key or key not in routes:
-        return translate("langue « {language} » sans modèle OCR", language=key or "und")
+        return translate("langue « {name} » sans modèle OCR", name=key or "und")
     return ""
 
 
-__all__ = ["NativeOcrEngine", "conversion_unavailable"]
+__all__ = ["NativeOcrEngine", "conversion_unavailable", "recognized_languages"]

@@ -12,7 +12,10 @@ from PySide6.QtGui import QColor
 
 from core.inspector import FileInfo, fmt_timecode_display
 from core.media_info_fetcher import clean_text_for_search, extract_year_from_text
+from core.subtitles.cue_edits import CuePlan
+from core.subtitles.editor_source import EditorSource
 from core.workflows.listen_placement import TrackKey
+from core.workflows.sync_calibration import SyncCalibration
 from core.workflows.sync_links import SyncLink as SyncLink  # réexport (lien de synchro, cœur partagé)
 
 # Hauteurs fixes pour les éléments de la liste de fichiers
@@ -78,6 +81,19 @@ class ListenMemory:
     duration_s: int = 15
 
 
+@dataclass(frozen=True)
+class CueEditRequest:
+    """Piste du Conteneur à éditer dans « Sous-titres Studio » : ``calibration`` vers sa sortie, ``plan`` ses retouches,
+    textes relus et conversion."""
+
+    entry_id: str
+    info: FileInfo = field(compare=False)
+    source: EditorSource
+    plan: CuePlan
+    calibration: SyncCalibration
+    minimum_ms: float
+
+
 @dataclass
 class SourceFile:
     id: str
@@ -88,6 +104,7 @@ class SourceFile:
 
 
 __all__ = [
+    "CueEditRequest",
     "SourceFile",
     "_FILE_BAR_H",
     "_FILE_PH_H",

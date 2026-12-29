@@ -198,8 +198,9 @@ class StudioAction:
     négligeable) ou ``measurement`` (calibration d'une mesure : seuil, toujours appliquée). ``scope`` : nature de la
     mesure (``audio`` | ``subtitle``), qui règle la politique des sous-titres image de la source (vide : type de la
     cible). ``cadence_declined`` : conversion proposée décochée dans le studio (``None`` : aucun studio).
-    ``quick_validated`` : synchro du studio validée par la seule vérification rapide. ``edits`` : retouches des
-    répliques de la piste désignée (``None`` : non éditées), appliquées à part : jamais une synchro.
+    ``quick_validated`` : synchro du studio validée par la seule vérification rapide. ``edits``,
+    ``corrections`` : retouches des répliques et textes relus de la piste désignée (``None`` : non édités), appliqués à
+    part : jamais une synchro.
     """
 
     entry_id: str
@@ -214,6 +215,7 @@ class StudioAction:
     studio: bool = True
     quick_validated: bool = False
     edits: CueEdits | None = None
+    corrections: tuple[tuple[str, str], ...] | None = None
 
 
 def studio_action(entry_id: str, result: StudioResult, *, reference_id: str = "", shown: SyncCalibration | None = None,
@@ -226,7 +228,7 @@ def studio_action(entry_id: str, result: StudioResult, *, reference_id: str = ""
         kind=KIND_REVIEW if proposal else KIND_MANUAL,
         origin=ORIGIN_MEASUREMENT if result.action == ORIGIN_MEASUREMENT else ORIGIN_MANUAL, scope=result.scope,
         cadence_declined=cadence_declined, confidence=float(result.calibration.confidence),
-        quick_validated=quick_validated, edits=result.edits,
+        quick_validated=quick_validated, edits=result.edits, corrections=result.corrections,
     )
 
 
@@ -238,6 +240,7 @@ def measured_action(entry_id: str, result: StudioResult, *, reference_id: str, c
         entry_id=entry_id, measured=result.calibration, reference_id=reference_id, kind=KIND_REVIEW,
         origin=ORIGIN_MEASUREMENT if result.action == ORIGIN_MEASUREMENT else ORIGIN_MANUAL, scope=result.scope,
         cadence_declined=cadence_declined, confidence=float(confidence), studio=False, edits=result.edits,
+        corrections=result.corrections,
     )
 
 
@@ -1920,18 +1923,30 @@ class SyncMachine(SyncView):
         return replace(outcome, reference_id=reference_id)
 
     def _take_edits(self, action: StudioAction) -> bool:
-        """Retouches des répliques posées sur la piste désignée ; vrai si elles ont changé."""
+        """Retouches des répliques et textes relus posés sur la piste désignée ; vrai s'ils ont changé."""
         target = self.track(action.entry_id)
-        if action.edits is None or target is None or not target.is_subtitle:
+        if target is None or not target.is_subtitle:
             return False
+        reviewed = self._take_corrections(action, target)
+        if action.edits is None:
+            return reviewed
         edits = action.edits or None
         if edits == (target.subtitle_edits or None):
-            return False
+            return reviewed
         target.subtitle_edits = edits
         self.edited = True
         self.log("INFO", translate_text("Piste #{idx} : {count} retouche(s) de répliques.", idx=target.mkv_tid,
                                         count=len(edits.groups)) if edits is not None
                  else translate_text("Piste #{idx} : retouches des répliques retirées.", idx=target.mkv_tid))
+        return True
+
+    def _take_corrections(self, action: StudioAction, target: TrackEntry) -> bool:
+        if action.corrections is None or dict(action.corrections) == target.subtitle_corrections:
+            return False
+        target.subtitle_corrections = dict(action.corrections)
+        self.edited = True
+        self.log("INFO", translate_text("Relecture OCR : {count} correction(s) gardée(s) pour la piste #{track}.",
+                                        count=len(action.corrections), track=target.mkv_tid))
         return True
 
     @staticmethod

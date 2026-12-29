@@ -35,6 +35,7 @@ from core.pipeline_command import PipelineCommand
 from core.service.context import CancelToken
 from core.service.errors import ApiError, ErrorCode
 from core.subtitles.cue_edits import CueEdits
+from core.workflows.sync_calibration import SyncCalibration
 
 LAYERS: tuple[str, ...] = ("stream", "el", "bl", "rpu", "hdr10plus")
 _LAYER_SUFFIX = {"el": ".el.hevc", "bl": ".bl.hevc", "rpu": ".rpu.bin", "hdr10plus": ".hdr10plus.json"}
@@ -46,7 +47,7 @@ _HDR10PLUS_TYPES = (HDRType.HDR10PLUS, HDRType.DOLBY_VISION_HDR10PLUS)
 #: Axe des instants écrits : relatifs au départ du média, ou ceux du fichier lu (artefact d'une playlist P7).
 _MEDIA_AXIS: dict[str, Any] = {"keep_origin": True}
 _FILE_AXIS: dict[str, Any] = {"origin_ns": 0}
-_NOTHING_LEFT = "Extraction : les retouches ne laissent aucune réplique, rien à écrire."
+_NOTHING_LEFT = "Extraction : les retouches ou la synchro ne laissent aucune réplique, rien à écrire."
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class ExtractionPlan:
     language: str = ""  # langue de la piste conversion (modifiée dans le tableau) ; vide : celle de la source
     corrections: tuple[tuple[str, str], ...] = ()  # textes relus de la conversion (clé d'image → texte)
     edits: CueEdits = CueEdits()  # retouches des répliques (axe source de la piste)
+    calibration: SyncCalibration | None = None  # horaires de la sortie prévue ; ``None`` : ceux du média
     #: Flux vidéo d'une piste Dolby Vision Blu-ray à deux flux : BL et EL réunies en P7 avant écriture.
     bluray_layers: BluRayDolbyVision | None = None
     #: Piste d'une playlist P7 lue par la lecture unique (LPCM converti en FLAC, D8).
@@ -122,11 +124,13 @@ OCR_CONTAINER_PLAN = ExtractPlan("ocr", ".mks", "SRT (OCR, Matroska)", "Matroska
 
 def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
                container: bool = False, convert: str | None = None, language: str = "",
-               corrections: Mapping[str, str] | None = None, edits: CueEdits | None = None) -> ExtractionPlan:
+               corrections: Mapping[str, str] | None = None, edits: CueEdits | None = None,
+               calibration: SyncCalibration | None = None) -> ExtractionPlan:
     """Plan d'extraction d'une piste ou d'une de ses couches HDR ; ``convert="srt"`` : piste image en texte (OCR),
     ``language`` : langue retenue pour elle (modifiée dans le tableau), sinon celle de la source ; ``corrections`` :
     textes relus de la conversion (clé d'image → texte), sans conversion : refus ; ``edits`` : retouches des
-    répliques (axe source), appliquées à toute sortie d'un sous-titre texte, PGS ou VobSub."""
+    répliques (axe source), appliquées à toute sortie d'un sous-titre texte, PGS ou VobSub ; ``calibration`` : synchro
+    de ce sous-titre, écrit alors aux horaires de la sortie prévue."""
     if layer not in LAYERS:
         raise JobError(f"Extraction : couche inconnue {layer!r} ({', '.join(LAYERS)}).", EXIT_ARGS)
     kind, track = resolve_track(info, selector)
@@ -134,13 +138,13 @@ def plan_track(info: FileInfo, selector: str | int, *, layer: str = "stream",
     codec = str(getattr(track, "codec", "") or "")
     if corrections and convert is None:
         raise JobError("Extraction : corrections OCR sans conversion en SRT.", EXIT_ARGS)
-    if edits:
+    if edits or calibration is not None:
         from core.workflows.sync_ownership import subtitle_kind
 
         if kind != "subtitle" or layer != "stream" or subtitle_kind(codec) is None:
             raise JobError("Extraction : retouches réservées aux sous-titres texte, PGS et VobSub.", EXIT_VALIDATION)
         return replace(plan_track(info, selector, container=container, convert=convert, language=language,
-                                  corrections=corrections), edits=edits)
+                                  corrections=corrections), edits=edits or CueEdits(), calibration=calibration)
     if convert is not None:
         from core.workflows.sync_ownership import subtitle_kind
 
@@ -792,6 +796,18 @@ def _move_cancellable(source: Path, target: Path, cancelled: Callable[[], bool] 
     source.unlink()
 
 
+def _placement(plan: ExtractionPlan, source: BlurayExtractionSource | None,
+               ) -> tuple[SyncCalibration, CueEdits, dict[str, Any]]:
+    """Recalage, retouches et axe d'écriture d'un sous-titre ; ``source`` : lecture unique d'une playlist P7 dont le
+    fichier lu avance de ``advance_ms`` sur la piste."""
+    synced = plan.calibration is not None
+    calibration = plan.calibration or SyncCalibration.linear(0)
+    if source is None:
+        return calibration, plan.edits, {} if synced else _MEDIA_AXIS
+    advance_ms = source.prepared.advance_ms
+    return calibration.translated(advance_ms) if synced else calibration, plan.edits.translated(advance_ms), _FILE_AXIS
+
+
 def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tools: ExtractTools, ocr: Any,
                   source: BlurayExtractionSource | None, cancelled: Callable[[], bool] | None,
                   warn: Callable[[str], None] | None) -> None:
@@ -808,17 +824,17 @@ def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tool
     _kind, track = resolve_track(info, plan.stream_index)
     path: Path = Path(info.path)
     stream: int | None = plan.stream_index
-    edits, axis = plan.edits, _MEDIA_AXIS
+    calibration, edits, axis = _placement(plan, None)
     exact: Path | None = None
     try:
         if source is not None and plan.stream_index in source.prepared.pgs_references:
             exact = candidate.with_name(candidate.name + ".sup")
             _write_pass_sup(source, plan, exact, cancelled)
             path, stream = exact, None
-            edits, axis = plan.edits.translated(source.prepared.advance_ms), _FILE_AXIS
+            calibration, edits, axis = _placement(plan, source)
         source_language = str(getattr(track, "language", "") or "und")
         edited = plan.language if plan.language and plan.language != source_language else ""
-        artifact = write_ocr_text(path, stream, None, candidate, session=ocr,
+        artifact = write_ocr_text(path, stream, calibration, candidate, session=ocr,
                                   language=plan.language or source_language, entry_language=edited,
                                   ffmpeg=tools.ffmpeg,
                                   ffprobe=tools.ffprobe,
@@ -842,7 +858,8 @@ def _extract_text(info: FileInfo, plan: ExtractionPlan, candidate: Path, *, tool
         if warn is not None:
             warn(note)
     if artifact.path is None:
-        raise JobError("Conversion OCR : aucun texte reconnu, rien à écrire." if not plan.edits else _NOTHING_LEFT,
+        raise JobError("Conversion OCR : aucun texte reconnu, rien à écrire."
+                       if not plan.edits and plan.calibration is None else _NOTHING_LEFT,
                        EXIT_WORKFLOW)
 
 
@@ -888,12 +905,11 @@ def _write_retouched_images(info: FileInfo, plan: ExtractionPlan, candidate: Pat
     from core.subtitles.bitmap_artifact import write_retimed_bitmap
     from core.subtitles.cues import SubtitleSyncError
     from core.workflows.common.sync_rewrite import CallbackEvent, EmptySubtitleRewrite
-    from core.workflows.sync_calibration import SyncCalibration
 
     sup = plan.plan is not None and plan.plan.extension == ".sup"
     path: Path = Path(info.path)
     stream: int | None = plan.stream_index
-    edits, axis = plan.edits, _MEDIA_AXIS
+    calibration, edits, axis = _placement(plan, None)
     exact: Path | None = None
 
     def check() -> None:
@@ -902,14 +918,14 @@ def _write_retouched_images(info: FileInfo, plan: ExtractionPlan, candidate: Pat
 
     try:
         if source is not None and (rank := source.prepared.tracks.get(plan.stream_index)) is not None:
-            edits, axis = plan.edits.translated(source.prepared.advance_ms), _FILE_AXIS
+            calibration, edits, axis = _placement(plan, source)
             path, stream = source.prepared.path, rank
             if sup and plan.stream_index in source.prepared.pgs_references:
                 exact = candidate.with_name(candidate.name + ".sup")
                 _write_pass_sup(source, plan, exact, cancelled)
                 path, stream = exact, None
         artifact = write_retimed_bitmap(
-            path, stream, SyncCalibration.linear(0), candidate, ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe,
+            path, stream, calibration, candidate, ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe,
             cancel_event=CallbackEvent(cancelled) if cancelled is not None else None, check=check, edits=edits,
             sup=sup, **axis)
     except SubtitleSyncError as exc:
@@ -933,7 +949,6 @@ def _write_retouched_text(info: FileInfo, plan: ExtractionPlan, track: Any, cand
     from core.subtitles.sources import active_dispositions
     from core.workflows.common.audio_timestamps import standalone_subtitle_shift
     from core.workflows.common.sync_rewrite import SyncRewriteService, normalized_rewrite_codec
-    from core.workflows.sync_calibration import SyncCalibration
 
     service = SyncRewriteService(ffmpeg_bin=tools.ffmpeg, ffprobe_bin=tools.ffprobe, warn_cb=warn)
     shift = (standalone_subtitle_shift(info.ffprobe_json, plan.stream_index, ffmpeg=tools.ffmpeg)
@@ -942,7 +957,7 @@ def _write_retouched_text(info: FileInfo, plan: ExtractionPlan, track: Any, cand
         text = service.rewrite_subtitle_text(
             source=Path(info.path), stream_index=plan.stream_index, codec_key=normalized_rewrite_codec(track.codec),
             offset_ms=0, tmp_dir=Path(folder), token="piste", cancel_cb=cancelled,
-            calibration=SyncCalibration.linear(shift * 1000), edits=plan.edits)
+            calibration=plan.calibration or SyncCalibration.linear(shift * 1000), edits=plan.edits)
         if plan.plan is not None and plan.plan.extension != ".mks":
             shutil.copyfile(text, candidate)
             return
@@ -1034,7 +1049,7 @@ def extract(
             scratch = reserve_candidate(output.with_name(output.name + ".el"))
         if plan.ocr:
             _extract_text(info, plan, candidate, tools=tools, ocr=ocr, source=source, cancelled=cancelled, warn=warn)
-        elif plan.edits:
+        elif plan.edits or plan.calibration is not None:
             _extract_retouched(info, plan, candidate, tools=tools, source=source, cancelled=cancelled, warn=warn)
         elif source is not None and _extract_from_pass(source, plan, candidate, tools=tools, run=run,
                                                         progress_args=progress_args, cancelled=cancelled):

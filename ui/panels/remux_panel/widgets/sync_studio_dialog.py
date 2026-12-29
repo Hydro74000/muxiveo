@@ -43,6 +43,7 @@ from core.subtitles.cues import SubtitleCueTrack
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner
 from core.workflows.cadence import CadenceMismatch, active_cadence
+from core.workflows.cue_gestures import MIN_CUE_MS
 from core.workflows.remux_models import TrackEntry
 from core.workflows.sync_calibration import (
     NEGLIGIBLE_SYNC_MS, SyncCalibration, SyncSegment, effective_calibration, relative_cadence,
@@ -66,7 +67,7 @@ from ui.panels.remux_panel.widgets.sync_studio_subtitles import (
 from ui.widgets.content_table import ContentTableWidget
 from ui.widgets.surface import CollapsibleCard
 from ui.widgets.sync_zones import BLANK, CUT
-from ui.widgets.timeline_axis import TimelineAxis
+from ui.widgets.timeline_axis import TimelineAxis, parse_time_ms as _parse_timestamp_ms
 from ui.widgets.waveform_view import WaveformView
 
 if TYPE_CHECKING:
@@ -91,23 +92,6 @@ _MAX_SHIFT_MS = 86_400_000.0
 _MAX_UNDO, _MERGE_EDITS_S = 200, 0.8
 # Nature de la piste affichée dans l'en-tête (texte traduit).
 _TRACK_TYPE_NAMES = {"audio": "Audio", "subtitle": "Sous-titre", "video": "Vidéo"}
-
-
-def _parse_timestamp_ms(text: str) -> float | None:
-    """Convertit « hh:mm:ss.mmm », « mm:ss » ou « ss.s » en millisecondes."""
-    parts = text.strip().replace(",", ".").split(":")
-    if not parts or len(parts) > 3 or not all(parts):
-        return None
-    try:
-        values = [float(part) for part in parts]
-    except ValueError:
-        return None
-    if any(v < 0 for v in values) or any(v >= 60 for v in values[1:]):
-        return None
-    seconds = 0.0
-    for value in values:
-        seconds = seconds * 60 + value
-    return seconds * 1000.0
 
 
 def _same_ratio(first: str | None, second: str | None) -> bool:
@@ -148,6 +132,7 @@ class _Draft:
     review_kind: str
     host: object
     edits: CueEdits
+    corrections: tuple[tuple[str, str], ...] | None
 
 
 class _StatusLabel(QLabel):
@@ -223,7 +208,6 @@ class SyncStudioDialog(QDialog):
         listen_plan: Callable[[SyncStudioDialog], ListenPlan | None] | None = None,
         listen_memory: ListenMemory | None = None,
         ocr_enabled: bool = True,
-        ocr_review: Callable[[], None] | None = None,
         cue_edits: bool = True,
     ) -> None:
         """`quick_validated` : synchro actuelle validée par la seule vérification rapide.
@@ -322,6 +306,9 @@ class SyncStudioDialog(QDialog):
         self._cue_edits_allowed = cue_edits
         #: Retouches des répliques de la cible (brouillon : reportées sur la piste à la validation, par l'appelant).
         self.edits: CueEdits = (target_entry.subtitle_edits if target_entry.is_subtitle else None) or CueEdits()
+        #: Textes relus de sa conversion en SRT, de même (``None`` : piste non convertie).
+        self.corrections: tuple[tuple[str, str], ...] | None = (
+            CuePlan.of(target_entry).corrections if target_entry.is_subtitle and target_entry.subtitle_convert else None)
 
         # Résolution de la calibration initiale
         if isinstance(calibration, SyncCalibration):
@@ -400,8 +387,6 @@ class SyncStudioDialog(QDialog):
 
         # Texte des pistes image (extension OCR) : moteur chargé une fois, libéré à la fermeture.
         self._ocr = OcrSession(installed_engine_factory(), enabled=ocr_enabled)
-        #: Relecture de la conversion OCR de la cible (piste image convertie), ouverte par l'appelant.
-        self._ocr_review = ocr_review
 
         self._temp_dir = tempfile.TemporaryDirectory(prefix="mediarecode_sync_studio_")
         self._listen_message = ""  # état affiché par l'écoute (effacé avec elle, jamais celui d'une mesure)
@@ -1012,12 +997,13 @@ class SyncStudioDialog(QDialog):
 
         ctrl_row.addStretch()
 
-        if self._ocr_review is not None:
-            self.btn_ocr_review = _secondary_button(translate_text("Relire la conversion OCR…"), padding_h=10)
-            self.btn_ocr_review.setToolTip(translate_text(
-                "Répliques à relire (caractère peu sûr, image sans texte), l'image au-dessus de son texte."))
-            self.btn_ocr_review.clicked.connect(self._review_ocr)
-            ctrl_row.addWidget(self.btn_ocr_review)
+        self.btn_edit_cues: QPushButton | None = None
+        if self._cue_edits_allowed and subtitle_kind(self._codec(self.target_entry)) is not None:
+            self.btn_edit_cues = _secondary_button(translate_text("Éditer les répliques…"), padding_h=10)
+            self.btn_edit_cues.setToolTip(translate_text(
+                "Texte, horaires, scission, fusion et suppression des répliques, telles qu'elles seront écrites."))
+            self.btn_edit_cues.clicked.connect(self._edit_cues)
+            ctrl_row.addWidget(self.btn_edit_cues)
 
         if self.target_entry.is_subtitle and self.reference_entry is not None:
             self.btn_auto_sub_sync = _secondary_button(translate_text("Synchro sous-titres"), padding_h=10)
@@ -1518,7 +1504,7 @@ class SyncStudioDialog(QDialog):
     def _current_draft(self) -> _Draft:
         return _Draft(self.current_calibration, self.result_action, self.quick_validated, self._cadence_method_set,
                       self._cadence_unchecked, self.review_ranges_ms, self._review_kind, self._read_host_state(),
-                      self.edits)
+                      self.edits, self.corrections)
 
     def _read_host_state(self) -> object:
         return self._host_state[0]() if self._host_state is not None else None
@@ -1554,7 +1540,7 @@ class SyncStudioDialog(QDialog):
         draft = source.pop()
         self.quick_validated = draft.quick_validated
         self._cadence_method_set, self._cadence_unchecked = draft.cadence_method_set, draft.cadence_unchecked
-        self._load_edits(draft.edits)
+        self._load_edits(draft.edits, draft.corrections)
         self._load_calibration(draft.calibration)
         self._sync_cadence_controls()
         self._set_review_ranges(draft.review_ranges_ms, kind=draft.review_kind)
@@ -1565,12 +1551,14 @@ class SyncStudioDialog(QDialog):
         self._refresh_undo_buttons()
 
     # ── Retouches des répliques ────────────────────────────────────────────────────────────────────────────────
-    def apply_edits(self, edits: CueEdits) -> None:
-        """Répliques de la cible retouchées au brouillon, un pas d'annulation : la synchro affichée ne change pas."""
-        if self._closing or edits == self.edits:
+    def apply_edits(self, edits: CueEdits, corrections: tuple[tuple[str, str], ...] | None = None) -> None:
+        """Répliques de la cible retouchées au brouillon (``corrections`` : textes relus, ``None`` : inchangés), un pas
+        d'annulation : la synchro affichée ne change pas."""
+        corrections = self.corrections if corrections is None else corrections
+        if self._closing or (edits, corrections) == (self.edits, self.corrections):
             return
         before = self._current_draft()
-        self._load_edits(edits)
+        self._load_edits(edits, corrections)
         self._draft = self._current_draft()
         self._record_edit(before, None)
 
@@ -1580,9 +1568,9 @@ class SyncStudioDialog(QDialog):
         except CueEditError as exc:
             self._on_listen_status(translate_text(str(exc)))
 
-    def _load_edits(self, edits: CueEdits) -> None:
-        if edits != self.edits:
-            self.edits = edits
+    def _load_edits(self, edits: CueEdits, corrections: tuple[tuple[str, str], ...] | None) -> None:
+        if (edits, corrections) != (self.edits, self.corrections):
+            self.edits, self.corrections = edits, corrections
             self._refresh_planned_cues()
 
     def _refresh_planned_cues(self) -> None:
@@ -1599,19 +1587,42 @@ class SyncStudioDialog(QDialog):
             if self._paired:
                 self._run_pairing()
 
-    def _review_ocr(self) -> None:
-        """Relecture de la conversion, gardée par l'appelant sur la piste : répliques prévues relues."""
-        assert self._ocr_review is not None
-        before = self._cue_plan("tgt")
-        self._ocr_review()
-        if not self._closing and self._cue_plan("tgt") != before:
-            self._refresh_planned_cues()
+    def _edit_cues(self) -> None:
+        """Éditeur des répliques de la cible, aux horaires de la sortie prévue ; validé : au brouillon, un pas."""
+        from core.subtitles.editor_source import EditorSource
+        from ui.dialogs.subtitle_editor_dialog import SubtitleEditorDialog
+
+        self._stop_playback()
+        positions = self._read_output_positions()
+        entry = self.target_entry
+        dialog = SubtitleEditorDialog(
+            self, EditorSource(self.target_source_path, self.target_stream_index, self._codec(entry),
+                               entry.language or "", self._cue_counts.get("tgt")),
+            self._cue_plan("tgt"), title=self.target_source_path.name,
+            calibration=positions[0] if positions is not None else self.current_calibration,
+            minimum_ms=self._frame_duration_ms or MIN_CUE_MS, session=self._ocr if self._ocr.enabled else None,
+            cache=self._cue_cache, ffmpeg=self.ffmpeg_bin, ffprobe=self.ffprobe_bin)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        from shiboken6 import isValid
+
+        if not isValid(dialog):  # détruit avec le studio pendant la boucle modale
+            return
+        plan = dialog.plan
+        dialog.deleteLater()  # images et rendus lâchés (le studio en reste le parent sinon)
+        if accepted:
+            self.apply_edits(plan.edits, plan.corrections if plan.converted else None)
+
+    @staticmethod
+    def _codec(entry: TrackEntry | None) -> str:
+        return getattr(entry, "orig_codec", "") or getattr(entry, "codec", "")
 
     def _cue_plan(self, role: str) -> CuePlan:
         """Répliques prévues d'une piste : ses corrections et retouches, celles du brouillon pour la cible."""
         if role == "ref":
             return CuePlan.of(self.reference_entry)
-        return replace(CuePlan.of(self.target_entry), edits=self.edits)
+        plan = CuePlan.of(self.target_entry)
+        return replace(plan, edits=self.edits,
+                       corrections=self.corrections if plan.converted and self.corrections is not None else ())
 
     def _planned_track(self, role: str) -> SubtitleCueTrack:
         return self._planned_role(role)[2]
@@ -1624,7 +1635,7 @@ class SyncStudioDialog(QDialog):
         entry, cues = ((self.reference_entry, self._ref_cues) if role == "ref" else (self.target_entry, self._tgt_cues))
         plan, known = self._cue_plan(role), self._planned.get(role)
         if known is None or known[0] is not cues or known[1] != plan:
-            codec = getattr(entry, "orig_codec", "") or getattr(entry, "codec", "")
+            codec = self._codec(entry)
             read = SubtitleCueTrack("bitmap" if subtitle_kind(codec) == "image" else "text", codec, "", None, tuple(cues),
                                     instants=self._instants.get(role, ()))
             view = plan.view(read)
