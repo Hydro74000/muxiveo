@@ -508,9 +508,9 @@ class SyncCalibration:
             if previous.before is not None:
                 first, donor = previous.before, previous.donor_ms
                 removed, silence = resume - donor, silence + previous.silence_ms
-            elif before.donor_start_ms > self.segments[before.index].start_ms:
-                # Début rogné par zéro : gardé, il revient si la piste est retardée ; arrondi en deçà, rien n'en est joué.
-                donor = math.floor(before.donor_start_ms * 1000) / 1000
+            elif before.donor_start_ms > self.segments[before.index].start_ms + _EDIT_TOLERANCE_MS:
+                # Début rogné par zéro : gardé jusqu'à cet instant exact, il revient si la piste est retardée.
+                donor = before.donor_start_ms
                 removed = resume - donor
             elif before.index and self.segments[before.index - 1].played:
                 # Segments précédents masqués par zéro : gardés, ils reviennent si la piste est retardée.
@@ -547,9 +547,9 @@ class SyncCalibration:
 
     def _instant(self, donor: float) -> float:
         """Début de segment existant ou microseconde ronde à l'arrondi de calcul près, sinon instant exact (début d'une
-        réplique : aucun éclat d'un côté ni de l'autre)."""
+        réplique : aucun éclat d'un côté ni de l'autre) ; marge sous celle d'une plage jouée."""
         candidates = (*(segment.start_ms for segment in self.segments), round(donor, 3))
-        return next((value for value in candidates if abs(value - donor) <= _EDIT_TOLERANCE_MS), donor)
+        return next((value for value in candidates if abs(value - donor) <= _EDIT_TOLERANCE_MS / 10), donor)
 
     @staticmethod
     def format_timestamp(ms: float) -> str:

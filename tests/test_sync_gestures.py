@@ -11,6 +11,7 @@ from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from core.workflows.sync_gestures import JunctionHandle, drag_junction, slide_cue
 
 INF = math.inf
+SLOWER = CadenceMismatch(CadenceType.FILM_23976_TO_PAL, 23.976, 25.0, 25025.0 / 24000.0)
 PAL = CadenceMismatch(CadenceType.PAL_TO_FILM_23976, 25.0, 23.976, 24000.0 / 25025.0)
 
 
@@ -137,6 +138,34 @@ def test_segments_hidden_before_zero_come_back():
     result = drag_junction(base, base.junctions()[-1], JunctionHandle.CUT_START, -900).calibration
     delayed = result.with_junction(result.junctions()[0], silence_ms=700)
     assert _played(delayed)[:2] == [(200, 400, 0), (600, 700, 200)]
+
+
+@pytest.mark.parametrize("cadence", [None, PAL, SLOWER])
+def test_a_cut_dragged_to_a_clipped_start_keeps_what_zero_hides(cadence):
+    """Coupe menée jusqu'au départ d'une piste rognée par zéro : jamais refusée, plus rien n'est joué avant elle ; piste
+    retardée, tout ce qui était masqué revient à sa place."""
+    rng = random.Random(7)
+    base = _cal((0, -1200), (679, -708), (2000, -1500), cadence=PAL)  # début joué à 679,000999 ms de la cible
+    cases = [base]
+    for _ in range(2000):
+        shifts = [-rng.randint(1, 3000)]
+        shifts += [shifts[0] + rng.randint(0, 900), shifts[0] - rng.randint(1, 900)]
+        starts = sorted(rng.sample(range(1, 6000), 2))
+        cases.append(_cal((0, shifts[0]), (starts[0], shifts[1]), (starts[1], shifts[2]), cadence=cadence))
+    checked = 0
+    for case in cases:
+        cuts = [junction for junction in case.junctions() if junction.before is not None and junction.removed_ms > 0]
+        if not cuts or cuts[-1].before != case.played_ranges()[0].index:
+            continue
+        checked += 1
+        head = case.played_ranges()[0].donor_start_ms
+        result = drag_junction(case, cuts[-1], JunctionHandle.CUT_START, -1e6).calibration
+        resumed = cuts[-1].donor_ms + cuts[-1].removed_ms
+        assert [p.donor_start_ms for p in result.played_ranges()] == [pytest.approx(resumed, abs=1e-3)], case
+        before, after = (c.with_junction(c.junctions()[0], silence_ms=c.junctions()[0].silence_ms + 9000)
+                         for c in (case, result))
+        assert _pieces(after, 0, head) == [pytest.approx(piece, abs=0.01) for piece in _pieces(before, 0, head)], case
+    assert checked > 300
 
 
 def test_rounding_leaves_no_played_remainder():
