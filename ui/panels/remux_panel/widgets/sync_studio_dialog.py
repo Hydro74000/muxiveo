@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 
 from core.bluray import analysis_title, require_bluray_opens
 from core.i18n import translate_text
-from core.subtitles.cue_edits import CueEdits, CuePlan, EditedTrack
+from core.subtitles.cue_edits import CueEditError, CueEdits, CuePlan, EditedRow, EditedTrack
 from core.subtitles.cues import SubtitleCueTrack
 from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner
@@ -1574,6 +1574,12 @@ class SyncStudioDialog(QDialog):
         self._draft = self._current_draft()
         self._record_edit(before, None)
 
+    def _restore_row(self, track: EditedTrack, row: EditedRow) -> None:
+        try:
+            self.apply_edits(track.restored([row]))
+        except CueEditError as exc:
+            self._on_listen_status(translate_text(str(exc)))
+
     def _load_edits(self, edits: CueEdits) -> None:
         if edits != self.edits:
             self.edits = edits
@@ -1873,7 +1879,7 @@ class SyncStudioDialog(QDialog):
         if track is not None and self.edits and self.spin_shift.isEnabled():
             if row is not None and row.edited:
                 actions[menu.addAction(translate_text("Rétablir cette réplique"))] = (
-                    lambda: self.apply_edits(track.restored([row])))
+                    lambda: self._restore_row(track, row))
             actions[menu.addAction(translate_text("Rétablir toutes les répliques retouchées"))] = (
                 lambda: self.apply_edits(CueEdits()))
         if not cues.has_reference:

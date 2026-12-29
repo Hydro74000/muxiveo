@@ -692,8 +692,18 @@ class EditedTrack:
         return self._closed(draft)
 
     def restored(self, rows: Sequence[EditedRow]) -> CueEdits:
-        """Répliques d'origine rendues, avec toutes celles de leur groupe (``rows`` : affichées ou supprimées)."""
-        return self.edits.without(*self._open({unit for row in rows for unit in row.units}).opened)
+        """Répliques d'origine rendues, avec toutes celles de leur groupe (``rows`` : affichées ou supprimées). Piste
+        gardée en image : refusé si une autre, retouchée, occupe leur place (une seule image à la fois)."""
+        draft = self._open({unit for row in rows for unit in row.units})
+        edits = self.edits.without(*draft.opened)
+        if not self.composed:
+            after = EditedTrack(self.source, edits, self.instants, composed=False).rows
+            back = [row.cue for row in after if draft.units.intersection(row.units)]
+            taken = next((row.cue for row in after if row.edited and any(
+                row.cue.start_ms < cue.end_ms - _SAME_MS and cue.start_ms < row.cue.end_ms - _SAME_MS for cue in back)), None)
+            if taken is not None:
+                raise CueEditError("Une autre réplique retouchée occupe sa place : la déplacer ou la rétablir d'abord.")
+        return edits
 
     # ── Détail des opérations ───────────────────────────────────────────────────────────────────────────────────
     def _composable(self) -> None:

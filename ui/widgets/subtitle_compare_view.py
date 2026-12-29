@@ -61,6 +61,8 @@ DEFAULT_FRAME_MS = 1001.0 / 24.0
 _HIT_PX = 3
 #: Largeur (px) sous laquelle une réplique n'a pas de bords à saisir.
 _EDGE_MIN_PX = 24
+#: Milieu du repère d'une coupe, gardé pour elle entre deux répliques qui s'y touchent (de part et d'autre).
+_CUT_CORE_PX = 2
 #: Partie saisie d'une réplique retouchée.
 _START, _END, _BODY = "start", "end", "body"
 #: Épaisseur (px) des liens selon leur motif.
@@ -597,7 +599,8 @@ class SubtitleCompareView(QWidget):
     def tooltip_text(self, pos: QPointF | QPoint) -> str:
         """Info-bulle : texte complet, horaires du morceau survolé (axe du studio) et écart du couple, ou état du
         couple (non joué sous la synchro, sans couple)."""
-        if (zone := self._zone_at(QPointF(pos))) is not None:
+        if ((zone := self._zone_at(QPointF(pos))) is not None
+                and self._edit_at(QPointF(pos), self.lane_at(pos), Qt.KeyboardModifier.NoModifier)[0] != "row"):
             return self.zones.tooltip(zone)
         found = self.hit(pos)
         if found.cue is None or found.piece is None or found.cue.cue_id is None:
@@ -718,9 +721,13 @@ class SubtitleCompareView(QWidget):
             inside = any(piece.out_start_ms <= moment <= piece.out_end_ms for piece in self._pieces)
             if edge is None or not inside or grabbed[0] == self.zones.selected:
                 return "zone", grabbed
-        if edge is not None:
+        zone = self._zone_at(pos)
+        # Deux répliques qui se touchent sur le repère d'une coupe : son milieu reste à la coupe.
+        marked = (zone is not None and zone.kind == CUT
+                  and abs(self.axis.x_at_time(zone.start_ms) - pos.x()) <= _scale(_CUT_CORE_PX))
+        if edge is not None and not marked:
             return "row", edge[:2]
-        if (zone := self._zone_at(pos)) is not None:
+        if zone is not None:
             return "zone", (zone, JunctionHandle.BODY)
         piece = self.hit(pos).piece if lane == "target" else None
         if piece is not None and self.move_alone and (row := self.edited_row(piece.cue_id)) is not None:
@@ -853,7 +860,8 @@ class SubtitleCompareView(QWidget):
         self._note_gesture(result, wanted, edge, translate_text("Butée : durée minimale")
                            if side != _BODY and shrinks else translate_text("Butée : réplique voisine ou jonction"))
         if side != _BODY:
-            length = (result.end_ms - result.start_ms) * self._calibration.stretch_ratio / 1000.0
+            length = sum(piece.end_ms - piece.start_ms
+                         for piece in cue_fragments(self._calibration, (result.start_ms, result.end_ms))) / 1000.0
             self._gesture_text += " · " + translate_text("durée {length} s", length=f"{length:.2f}")
         return result
 

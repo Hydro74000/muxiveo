@@ -185,6 +185,27 @@ def test_gesture_priorities_around_an_edge(view, retouch):
     assert view._edit_at(edge, "target", _NONE)[0] == ""
 
 
+def test_a_cut_between_two_touching_cues_can_still_be_chosen(view, retouch):
+    """Coupe de 6 à 7 s entre 4–6 et 7–9 s : le milieu de son repère est à elle, les côtés aux deux répliques."""
+    view.set_calibration(SyncCalibration((SyncSegment(0, 0), SyncSegment(6_000, -1_000))))
+    mark = QPointF(_at(view, "target", 6_000))
+    kinds = [view._edit_at(mark + QPointF(shift, 0), "target", _NONE) for shift in (-5, 0, 5)]
+    assert [kind for kind, _what in kinds] == ["row", "zone", "row"]
+    assert [kinds[0][1][1], kinds[2][1][1]] == ["end", "start"]
+    assert view.tooltip_text(mark) == view.zones.tooltip(kinds[1][1][0])
+    assert translate_text("Glisser : change la fin de cette réplique, rien d'autre") in view.tooltip_text(
+        mark - QPointF(5, 0))
+    QTest.mouseClick(view, _LEFT, _NONE, mark.toPoint())
+    assert view.zones.selected == kinds[1][1][0]
+
+
+def test_the_length_shown_is_the_one_played(view, retouch):
+    """Réplique 4–6 s, coupe de 5 à 5,5 s, fin prolongée de 400 ms : 1,90 s jouées."""
+    view.set_calibration(SyncCalibration((SyncSegment(0, 0), SyncSegment(5_000, -500))))
+    _drag(view, _at(view, "target", 5_500), 20, _ALT, release=False)
+    assert translate_text("durée {length} s", length="1.90") in view.gesture_text
+
+
 def test_narrow_cues_have_no_edge_but_a_click_still_selects(view, retouch):
     view.set_visible_duration(60_000)
     view.axis.set_pan_offset_ms(0)
@@ -330,6 +351,23 @@ def test_studio_records_each_gesture_and_restores(studio, qt_app, monkeypatch): 
     assert len(dialog.edits.groups) == 2
     _menu(dialog, monkeypatch, film[2][0] + 200, "Rétablir toutes les répliques retouchées")
     assert not dialog.edits and dialog.current_calibration.segments[0].shift_ms == 0
+
+
+def test_an_image_whose_place_is_taken_is_not_restored(studio, monkeypatch):  # noqa: F811
+    """Piste image : une seule à la fois, la rétablir sous une autre la ferait disparaître de la sortie."""
+    film = _film_srt()
+    dialog = studio(film, film)
+    track = EditedTrack((_cue(0, 4_000, 6_000), _cue(1, 7_000, 9_000)), composed=False)
+    for index, span in enumerate(((1_000, 3_000), (4_000, 6_000))):
+        edits = track.retimed(track.rows[index], start_ms=span[0], end_ms=span[1])
+        track = EditedTrack(track.source, edits, composed=False)
+    dialog.edits = track.edits
+    dialog._restore_row(track, track.rows[0])
+    assert dialog.edits == track.edits and dialog.listen_status.text() == translate_text(
+        "Une autre réplique retouchée occupe sa place : la déplacer ou la rétablir d'abord.")
+    after = EditedTrack(track.source, track.restored([track.rows[1]]), composed=False)
+    assert [cue.start_ms for cue in after.cues] == [1_000, 7_000]
+    assert not after.restored([after.rows[0]]) and not track.restored(track.rows)
 
 
 def test_studio_that_only_syncs_offers_no_edit(studio, monkeypatch):  # noqa: F811

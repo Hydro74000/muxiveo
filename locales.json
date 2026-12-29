@@ -13658,5 +13658,9 @@
   "durée {length} s": {
     "fra": "durée {length} s",
     "eng": "duration {length} s"
+  },
+  "Une autre réplique retouchée occupe sa place : la déplacer ou la rétablir d'abord.": {
+    "fra": "Une autre réplique retouchée occupe sa place : la déplacer ou la rétablir d'abord.",
+    "eng": "Another edited cue is in its place: move or restore that one first."
   }
 }
