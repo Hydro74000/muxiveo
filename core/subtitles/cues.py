@@ -129,9 +129,11 @@ class SubtitleCueTrack:
 
 
 # ── Mise en forme : lignes, italique, position ──────────────────────────────────────────────────────────────────
-_TOKENS = re.compile(r"(\{[^}]*\})|(<[^>]*>)|([^{<]+|[{<])")
+#: Glué à « < » ou « \ » : caractère affiché, jamais le début d'une balise ou d'un échappement (règle de FFmpeg).
+WORD_JOINER = "\u2060"
+_TOKENS = re.compile(rf"(\{{[^}}]*\}})|(<(?!{WORD_JOINER})[^>]*>)|([^{{<]+|[{{<])")
 #: ASS : « \{ » est une accolade affichée (libass).
-_ASS_TOKENS = re.compile(r"((?<!\\)\{[^}]*\})|(<[^>]*>)|([^{<]+|[{<])")
+_ASS_TOKENS = re.compile(rf"((?<!\\)\{{[^}}]*\}})|(<(?!{WORD_JOINER})[^>]*>)|([^{{<]+|[{{<])")
 _ALIGN_TOP = frozenset({7, 8, 9})
 _ALIGN_MIDDLE = frozenset({4, 5, 6})
 
@@ -201,9 +203,9 @@ def _styled(raw: str, *, style: _Style = _Style(), styles: dict[str, _Style] | N
         count = sum(1 for char in text if not char.isspace())
         visible_chars += count
         italic_chars += count if italic else 0
-    shown = "".join(out)
+    shown = "".join(out).replace("<" + WORD_JOINER, "<")
     if ass:
-        shown = shown.replace("\\{", "{").replace("\\}", "}")
+        shown = shown.replace("\\{", "{").replace("\\}", "}").replace("\\" + WORD_JOINER, "\\")
     lines = tuple(line.strip() for line in shown.splitlines() if line.strip())
     return lines, bool(visible_chars) and italic_chars == visible_chars, placed or anchored or style.position
 

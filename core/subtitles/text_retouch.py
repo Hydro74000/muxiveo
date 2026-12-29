@@ -9,10 +9,10 @@ import re
 from dataclasses import replace
 from typing import Callable, Sequence
 
-from core.workflows.subtitle_sync import FileEvent, format_time, retime_ass_override
+from core.workflows.subtitle_sync import FileEvent, retime_ass_override
 
 from .cue_edits import CueEdits, CueEvent, CueResult, ResolvedGroup, resolve_edits, text_sign, twins_shown, twins_span
-from .cues import visible_text
+from .cues import WORD_JOINER, visible_text
 
 _ASS_SUFFIXES = (".ass", ".ssa")
 _BLOCK = re.compile(r"(?<!\\)\{[^}]*\}")
@@ -24,6 +24,29 @@ _CLOSINGS = re.compile(r"(?:\s*</[^>]*>)*\s*$")
 _INLINE_TAG = re.compile(r"\\[ibus]\d+")
 _PLACING_TAG = re.compile(r"\\an\d|\\a\d+|\\(?:pos|move)\s*\([^)]*\)")
 _VTT_LINE = re.compile(r"(?:^|\s+)line:\S+")
+
+
+#: Balises saisies qui gardent leur effet, format par format ; tout le reste du texte est écrit pour être affiché.
+_TYPED_SRT = r"/?(?:[bius]|font\b[^>]*)>"
+_TYPED_VTT = re.compile(r"(</?[biu]>)")
+_TYPED_ASS = re.compile(r"(\{\\[^{}]*\})")
+
+
+def typed_text(text: str, suffix: str) -> str:
+    """Texte saisi, tel qu'il s'écrit dans un événement du format : lignes vides retirées, ce qui passerait pour une
+    balise ou un échappement protégé."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if suffix in _ASS_SUFFIXES:
+        # « <mot> » s'y affiche, mais nos lecteurs, comme la sortie SRT de FFmpeg, le prendraient pour une balise.
+        parts = _TYPED_ASS.split(re.sub(r"<(?=[^>]*>)", "<" + WORD_JOINER, "\n".join(lines)))
+        parts[::2] = [re.sub(r"\\(?=[Nnh{}\n]|$)", lambda _match: "\\" + WORD_JOINER, part)
+                      .replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N") for part in parts[::2]]
+        return "".join(parts)
+    if suffix == ".vtt":
+        parts = _TYPED_VTT.split("\n".join(lines))
+        parts[::2] = [part.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") for part in parts[::2]]
+        return "".join(parts)
+    return re.sub(rf"<(?!{_TYPED_SRT})(?=[^>]*>)", "<" + WORD_JOINER, "\n".join(lines), flags=re.IGNORECASE)
 
 
 def retouched_events(items: Sequence[str | FileEvent], edits: CueEdits, *, suffix: str, newline: str = "\n",
@@ -41,8 +64,7 @@ def retouched_events(items: Sequence[str | FileEvent], edits: CueEdits, *, suffi
     for group in resolve_edits(edits, events):
         if group.reason:
             if warn is not None:
-                sign = "-" if group.start_ms < 0 else ""
-                warn(f"Retouche non appliquée à {sign}{format_time(abs(group.start_ms))} : {group.reason}.")
+                warn(group.warning)
             continue
         written = _GroupWriter(group, items, ranks, events, suffix, newline, origin_ms).written()
         replaced.update({ranks[index]: written.get(index, []) for twins in group.events for index in twins})
@@ -118,13 +140,10 @@ class _GroupWriter:
 
     def _replaced(self, raw: str, text: str) -> str:
         """Texte remplacé : balises de tête gardées, avec leurs fermetures ; celles de l'intérieur perdues."""
-        body = self._body(raw)
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        body, text = self._body(raw), typed_text(text, self._suffix)
         if self._suffix in _ASS_SUFFIXES:
             lead = _ASS_LEAD.match(body)
-            return (lead[0] if lead else "") + "\\N".join(lines).replace("{", "\\{").replace("}", "\\}")
-        if self._suffix == ".vtt":
-            lines = [line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") for line in lines]
+            return (lead[0] if lead else "") + text
         lead = _LEAD.match(body)
         head = "".join((lead[0] if lead else "").split("\n"))
         inner = _CLOSINGS.sub("", body[lead.end() if lead else 0:])
@@ -137,7 +156,7 @@ class _GroupWriter:
                 head = head.replace(tag, "", 1)  # ne portait que le début du texte
             elif re.search(rf"</{name}>", body, re.IGNORECASE):
                 closings = f"</{name}>{closings}"
-        return self._block(head + self._newline.join(lines) + closings)
+        return self._block(head + text.replace("\n", self._newline) + closings)
 
     def _joined(self, raw: str, following: Sequence[str]) -> str:
         """Répliques réunies, l'une sous l'autre : mise en forme de la première, italique, gras et souligné des

@@ -17,6 +17,7 @@ SOUND_DESCRIPTION = re.compile(
 _TIMING = re.compile(r"(?P<a>(?:\d+:)?\d{2}:\d{2}[,.]\d{3})\s+-->\s+(?P<b>(?:\d+:)?\d{2}:\d{2}[,.]\d{3})(?P<settings>[^\r\n]*)")
 
 
+_VTT_STAMP = re.compile(r"<((?:\d+:)?\d{2}:\d{2}\.\d{3})>")
 _SIGNED_ASS_TIME = re.compile(r"\s*(-?\d+):(-?\d+):(-?\d+)\.(-?\d+)\s*")
 
 
@@ -253,8 +254,28 @@ def _ass_lines(event: FileEvent, calibration: SyncCalibration) -> list[str]:
             event.text, ratio, elapsed_ms=max(0.0, source_start - event.start_ms),
             duration_ms=event.end_ms - event.start_ms, split=split)
         values[a], values[b] = format_time(start, ass=True), format_time(end, ass=True)
-        lines.append("Dialogue:" + ",".join(values))
+        if values[a] != values[b]:  # morceau plus court que la précision du format : jamais affiché
+            lines.append("Dialogue:" + ",".join(values))
     return lines
+
+
+def _block_pieces(event: FileEvent, calibration: SyncCalibration, *, vtt: bool) -> list[tuple[float, str, str]]:
+    """Morceaux joués d'un bloc SRT ou WebVTT recalé : (début, identifiant, reste du bloc)."""
+    pieces: list[tuple[float, str, str]] = []
+    for start, end, source_start in calibration.source_intervals(event.start_ms, event.end_ms):
+        begin, stop = format_time(start, vtt=vtt), format_time(end, vtt=vtt)
+        if begin == stop:
+            continue
+
+        def stamp(match: re.Match[str]) -> str:
+            """Instant intérieur d'un WebVTT (texte révélé peu à peu), hors du morceau : retiré."""
+            at = format_time(start + (parse_time(match[1]) - source_start) * calibration.stretch_ratio, vtt=True)
+            return f"<{at}>" if begin < at < stop else ""
+
+        text = _VTT_STAMP.sub(stamp, event.text) if vtt else event.text
+        # Identifiant WebVTT unique : au premier morceau.
+        pieces.append((start, event.head if vtt and not pieces else "", f"{begin} --> {stop}{event.settings}{text}"))
+    return pieces
 
 
 def shift_text(text: str, calibration: SyncCalibration, *, suffix=".srt", edits: CueEdits | None = None,
@@ -272,19 +293,23 @@ def shift_text(text: str, calibration: SyncCalibration, *, suffix=".srt", edits:
 
         items = retouched_events(items, edits, suffix=suffix, newline=newline, origin_ms=origin_ms, warn=warn)
     result: list[str] = []
-    counter = 0
+    vtt = suffix == ".vtt"
+    slots: list[int] = []
+    blocks: list[tuple[float, str, str]] = []
     for item in items:
         if isinstance(item, str):
             result.append(item)
         elif item.values:
             result.extend(_ass_lines(item, calibration))
         else:
-            for start, end in calibration.intervals(item.start_ms, item.end_ms):
-                counter += 1
-                vtt = suffix == ".vtt"
-                prefix = item.head if vtt else f"{counter}{newline}"
-                result.append(f"{prefix}{format_time(start, vtt=vtt)} --> {format_time(end, vtt=vtt)}"
-                              f"{item.settings}{item.text}")
+            placed = _block_pieces(item, calibration, vtt=vtt)
+            slots.extend(range(len(result), len(result) + len(placed)))
+            blocks.extend(placed)
+            result.extend("" for _piece in placed)
+    if edits:  # retouches : débuts remis dans l'ordre, exigé par WebVTT (blocs annexes à leur place)
+        blocks.sort(key=lambda block: block[0])
+    for counter, (slot, (_start, head, body)) in enumerate(zip(slots, blocks), 1):
+        result[slot] = f"{head if vtt else f'{counter}{newline}'}{body}"
     return (newline if suffix in {".ass", ".ssa"} else newline * 2).join(result) + newline
 
 

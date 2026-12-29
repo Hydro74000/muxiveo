@@ -7,6 +7,7 @@ import pytest
 
 from core.subtitles.cue_edits import CueEditError, CueEdits, CueGroup, CueKey, CueOrigin, CueResult, EditedTrack
 from core.subtitles.cues import SubtitleCueTrack, parse_subtitle_events
+from core.subtitles.text_retouch import typed_text
 from core.workflows.cadence import detect_cadence_from_metadata
 from core.workflows.subtitle_sync import format_time, shift_text
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
@@ -164,6 +165,43 @@ def test_an_unresolved_edit_is_reported_and_the_others_applied():
     assert said == ["Retouche non appliquée à 00:01:02,500 : réplique d'origine introuvable."]
 
 
+def test_typed_text_is_shown_as_typed_and_known_tags_keep_their_effect():
+    assert typed_text("A <Paul> <i>b</i> <3 <font color=red>c</font>", ".srt") == (
+        "A <\u2060Paul> <i>b</i> <\u20603 <font color=red>c</font>")
+    assert typed_text("a <i>b</i> <v>\n\nc & d", ".vtt") == "a <i>b</i> &lt;v&gt;\nc &amp; d"
+    assert typed_text("a {\\i1}b{\\i0} {c} \\", ".ass") == "a {\\i1}b{\\i0} \\{c\\} \\\u2060"
+    source = "1\n00:00:01,000 --> 00:00:02,000\nUn\n"
+    track = _track(source, ".srt")
+    written = shift_text(source, _NONE, edits=track.with_text(track.rows[0], "<Paul>"))
+    assert [row.cue.text for row in _track(written, ".srt").rows] == ["<Paul>"]
+
+
+def test_webvtt_written_in_order_with_inner_times_and_one_identifier():
+    source = ("WEBVTT\n\nid1\n00:01.000 --> 00:04.000\nBon<00:02.000>jour <00:03.000>à\n\n"
+              "NOTE x\n\nid2\n00:02.000 --> 00:05.000\nFin\n")
+    track = _track(source, ".vtt")
+    late = shift_text(source, SyncCalibration.linear(1_000), suffix=".vtt",
+                      edits=track.retimed(track.rows[0], start_ms=2_500))
+    assert late == ("WEBVTT\n\nid2\n00:00:03.000 --> 00:00:06.000\nFin\n\nNOTE x\n\n"
+                    "id1\n00:00:03.500 --> 00:00:05.000\nBonjour <00:00:04.000>à\n")
+    split = shift_text(source, _NONE, suffix=".vtt", edits=track.split(track.rows[0], 3_000, "Bon", "jour"))
+    assert [line[:12] for line in split.splitlines() if "-->" in line] == [
+        "00:00:01.000", "00:00:02.000", "00:00:03.000"]
+    # Blanc au milieu, sans retouche : identifiant au premier morceau, instants intérieurs à leur place.
+    blank = SyncCalibration((SyncSegment(0, 0), SyncSegment(2_500, 1_000)))
+    assert shift_text(source, blank, suffix=".vtt").startswith(
+        "WEBVTT\n\nid1\n00:00:01.000 --> 00:00:02.500\nBon<00:00:02.000>jour à\n\n"
+        "00:00:03.500 --> 00:00:05.000\nBonjour <00:00:04.000>à\n\nNOTE x")
+
+
+def test_a_twin_shorter_than_the_precision_is_not_written():
+    source = _ass("0,0:00:01.00,0:00:04.00,S,,0,0,0,,{\\b1}Mot", "1,0:00:01.00,0:00:02.00,S,,0,0,0,,Mot")
+    track = _track(source, ".ass")
+    lines = _events(shift_text(source, _NONE, suffix=".ass", edits=track.split(track.rows[0], 1_998, "Un", "deux")))
+    assert [line[10:33] for line in lines] == [
+        "0,0:00:01.00,0:00:02.00", "0,0:00:02.00,0:00:04.00", "1,0:00:01.00,0:00:02.00"]
+
+
 def test_without_edits_the_file_is_written_as_before():
     cadence = SyncCalibration((SyncSegment(0, 0), SyncSegment(1_500, 400)),
                               cadence_mismatch=detect_cadence_from_metadata("24000/1001", "25/1"))
@@ -185,12 +223,15 @@ def _file(suffix: str, rng: random.Random) -> str:
             blocks.append(f"Dialogue: 0,{a},{b},S,,0,0,0,,{tags}{text}\\N{{\\i1}}suite{{\\i0}} {rank}")
         elif suffix == ".vtt":
             settings = rng.choice(["", " line:0", " align:start line:80%"])
-            blocks.append(f"id{rank}\n{a} --> {b}{settings}\n<i>{text}</i>\n&lt;b&gt; {rank}\n")
+            blocks.append(f"id{rank}\n{a} --> {b}{settings}\n<i>{text}</i>\n&lt;v&gt; {rank}\n")
         else:
             tags = rng.choice(["", "{\\an8}"])
             blocks.append(f"{rank}\n{a} --> {b}\n{tags}<i>{text}</i>\nsuite {rank}\n")
     head = {".ass": _ASS_HEAD, ".vtt": "WEBVTT\n\n", ".srt": ""}[suffix]
     return head + "\n".join(blocks) + "\n"
+
+
+_TYPED = ["Un <3 & deux", "Trois\nquatre", "a {b} c", "D <Paul> et < 2 > 1", "C:\\Users\\nina\\home\\\nfin"]
 
 
 def _shown(track: EditedTrack) -> list:
@@ -211,7 +252,7 @@ def test_the_written_file_reads_as_displayed(suffix):
                 edits = rng.choice([
                     lambda: track.retimed(row, start_ms=start + rng.choice([-200, 100])),
                     lambda: track.retimed(row, end_ms=end + rng.choice([-100, 700])),
-                    lambda: track.with_text(row, rng.choice(["Un <3 & deux", "Trois\nquatre", "a {b} c"])),
+                    lambda: track.with_text(row, rng.choice(_TYPED)),
                     lambda: track.with_top(row, rng.choice([True, False])),
                     lambda: track.split(row, round((start + end) / 20) * 10, "début", "fin"),
                     lambda: track.merged(track.rows[rank:rank + 2]),

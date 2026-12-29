@@ -11,6 +11,8 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Sequence
 
+from core.workflows.subtitle_sync import format_time
+
 from .cues import SubtitleCue, SubtitleCueTrack
 
 EDITS_VERSION = 1
@@ -294,6 +296,12 @@ class ResolvedGroup:
     def start_ms(self) -> float:
         return self.group.origins[0].key.starts[0]
 
+    @property
+    def warning(self) -> str:
+        """Motif d'un groupe ignoré, horodaté (axe source)."""
+        sign = "-" if self.start_ms < 0 else ""
+        return f"Retouche non appliquée à {sign}{format_time(abs(self.start_ms))} : {self.reason}."
+
 
 def resolve_edits(edits: CueEdits, events: Sequence[CueEvent], *, composed: bool = True) -> list[ResolvedGroup]:
     """Groupes applicables à ces événements, même décision à l'affichage et à l'écriture : toutes les origines
@@ -477,6 +485,10 @@ class EditedTrack:
             cues = tuple(sorted([*kept, *(row.cue for row in edited)], key=lambda cue: cue.start_ms))
         for name, value in (("rows", tuple(rows)), ("deleted", tuple(deleted)), ("cues", cues)):
             object.__setattr__(self, name, value)
+
+    def origins(self, row: EditedRow) -> tuple[SubtitleCue, ...]:
+        """Répliques du fichier dont celle-ci est tirée."""
+        return tuple(self._units[unit].cue for unit in row.units)
 
     # ── Lecture d'un groupe ─────────────────────────────────────────────────────────────────────────────────────
     def _open(self, units: Iterable[int]) -> _Draft:
