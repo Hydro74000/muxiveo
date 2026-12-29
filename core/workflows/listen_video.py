@@ -154,16 +154,19 @@ def displayed_frame(path: Path, stream: int, raw_s: float, ffprobe: str, *, late
 
 
 def _entry(video: ListenVideo, entry_s: float, frame: DisplayedFrame | None,
-           delay_s: float = 0.0) -> tuple[float, list[str]]:
-    """Recherche ``-ss`` et filtres de tête pour commencer à l'horodatage brut ``entry_s`` : format sans index, lu
-    depuis avant l'image clé précédente puis coupé à l'instant demandé. ``delay_s`` : ``-itsoffset`` de l'entrée."""
+           delay_s: float = 0.0) -> tuple[list[str], list[str]]:
+    """Options d'entrée et filtres de tête pour commencer à l'horodatage brut ``entry_s``, retardé de ``delay_s``.
+
+    Format sans index : lu depuis avant l'image clé précédente, puis coupé à l'instant demandé sur ses horodatages
+    bruts (``-copyts`` : l'instant zéro choisi par FFmpeg dépend de sa version et du départ des autres flux) ; sans
+    recherche au départ du fichier (``-ss 0`` y saute la première image clé)."""
     if not video.late_seek:
-        return max(0.0, entry_s - video.seek_origin_s), []
+        delay = ["-itsoffset", f"{delay_s:.6f}"] if delay_s > 0 else []
+        return [*delay, "-ss", f"{max(0.0, entry_s - video.seek_origin_s):.6f}"], []
     key_s = frame.key_s if frame is not None else entry_s - _HOLD_SEARCH_S
-    seek_s = max(0.0, min(entry_s, key_s - _KEY_SLACK_S) - video.seek_origin_s)
-    # Instant zéro de FFmpeg pour ces formats : jamais avant le départ des flux lus (audio plus tôt que la vidéo).
-    lead_s = entry_s - max(video.seek_origin_s + seek_s, video.axis_s)
-    return seek_s, ([f"trim=start={lead_s + delay_s:.6f}", f"setpts=PTS-{lead_s:.6f}/TB"] if lead_s > 0 else [])
+    seek_s = min(entry_s, key_s - _KEY_SLACK_S) - video.seek_origin_s
+    return (["-copyts", *(["-ss", f"{seek_s:.6f}"] if seek_s > 0 else [])],
+            [f"trim=start={entry_s:.6f}", f"setpts=PTS-{entry_s - delay_s:.6f}/TB"])
 
 
 def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, duration_ms: float,
@@ -189,15 +192,12 @@ def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, dura
             hold_s = raw_s - video.seek_origin_s
         entry_s = video.seek_origin_s
     width, height = video.excerpt_size()
-    seek_s, head = _entry(video, entry_s, frame, max(0.0, lead_ms) / 1000)
+    # Vidéo qui commence plus tard dans la sortie : première image à son instant exact (aucun arrondi aux images),
+    # rien avant (noir à l'affichage).
+    entry, head = _entry(video, entry_s, frame, max(0.0, lead_ms) / 1000)
     hold = f"setpts='max(0,PTS-{hold_s:.6f}/TB)'" if hold_s > 0 else ""
     filters = [item for item in (*head, hold, tonemap, f"scale={width}:{height}", "setsar=1", "format=yuv420p") if item]
-    command = [ffmpeg, "-nostdin", "-v", "error", "-y"]
-    if lead_ms > 0:
-        # Vidéo qui commence plus tard dans la sortie : première image à son instant exact (aucun arrondi aux images),
-        # rien avant (noir à l'affichage).
-        command += ["-itsoffset", f"{lead_ms / 1000:.6f}"]
-    command += ["-ss", f"{seek_s:.6f}", *analysis_input_args(video.path)]
+    command = [ffmpeg, "-nostdin", "-v", "error", "-y", *entry, *analysis_input_args(video.path)]
     if audio is not None:
         command += ["-i", str(audio)]
     command += ["-map", f"0:{video.stream}"]
@@ -212,12 +212,12 @@ def video_excerpt_command(ffmpeg: str, video: ListenVideo, start_ms: float, dura
 def video_still_command(ffmpeg: str, video: ListenVideo, frame: DisplayedFrame, output: Path | str, *,
                         tonemap: str = "") -> list[str]:
     """Image ``frame`` de la vidéo (:func:`displayed_frame`), en PNG à la taille de l'extrait."""
-    seek_s, head = _entry(video, frame.time_s - _ENTRY_SLACK_S, frame)
+    entry, head = _entry(video, frame.time_s - _ENTRY_SLACK_S, frame)
     width, height = video.excerpt_size()
     filters = [item for item in (*head, tonemap, f"scale={width}:{height}", "setsar=1", "format=rgb24") if item]
-    return [ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{seek_s:.6f}",
-            *analysis_input_args(video.path), "-map", f"0:{video.stream}", "-vf", ",".join(filters), "-frames:v", "1",
-            "-update", "1", "-f", "image2", str(output)]
+    return [ffmpeg, "-nostdin", "-v", "error", "-y", *entry, *analysis_input_args(video.path),
+            "-map", f"0:{video.stream}", "-vf", ",".join(filters), "-frames:v", "1", "-update", "1",
+            "-f", "image2", str(output)]
 
 
 def fitted(frame: tuple[float, float], area: tuple[float, float]) -> Rect:

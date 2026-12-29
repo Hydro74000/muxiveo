@@ -36,7 +36,8 @@ def _source(path: Path, *, start_s: float = 0.0) -> Path:
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i",
                     f"color=c=black:s=64x36:r={_RATE}:d=20,geq=lum='60+4*mod(N,40)':cb=128:cr=128",
                     "-f", "lavfi", "-i", "sine=frequency=440:duration=20", "-output_ts_offset", str(start_s),
-                    "-c:v", "ffv1", "-c:a", "flac", str(path)], check=True, timeout=120)
+                    *(["-an", "-c:v", "libx264", "-qp", "0", "-g", "50"] if path.suffix == ".ts"
+                      else ["-c:v", "ffv1", "-c:a", "flac"]), str(path)], check=True, timeout=120)
     return path
 
 
@@ -66,14 +67,15 @@ def _frame_luma(path: Path, number: int) -> float:
     return float(np.frombuffer(frame, np.uint8).mean())
 
 
-@pytest.mark.parametrize(("name", "gop", "sound"), [
-    ("film.ts", 50, False), ("film.ts", 50, True), ("film.ts", 300, True), ("film.avi", 50, False),
-    ("film.mkv", 50, False)])
-def test_picture_of_formats_without_index_or_presentation_times(tmp_path, name, gop, sound) -> None:
-    """TS (recherche tombant à l'image clé suivante, son commençant avant la vidéo, images clés à plus de 10 s) et AVI à
-    images B (paquets sans instant de présentation) : image affichée à l'instant demandé, dès le début de l'extrait."""
+@pytest.mark.parametrize(("name", "gop", "sound", "rate"), [
+    ("film.ts", 50, False, 25), ("film.ts", 50, True, 25), ("film.ts", 300, True, 25), ("film.ts", 20, True, 5),
+    ("film.avi", 50, False, 25), ("film.mkv", 50, False, 25)])
+def test_picture_of_formats_without_index_or_presentation_times(tmp_path, name, gop, sound, rate) -> None:
+    """TS (recherche tombant à l'image clé suivante, son commençant avant la vidéo, images clés à plus de 10 s,
+    faible cadence) et AVI à images B (paquets sans instant de présentation) : image affichée à l'instant demandé, dès
+    le début de l'extrait."""
     source = tmp_path / name
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=25:d=14",
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "lavfi", "-i", f"testsrc2=s=128x72:r={rate}:d=14",
                     *(["-f", "lavfi", "-i", "sine=duration=14", "-c:a", "aac"] if sound else []), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "3", "-g", str(gop), "-sc_threshold", "0", str(source)],
                    check=True, timeout=120)
 
@@ -95,22 +97,23 @@ def test_picture_of_formats_without_index_or_presentation_times(tmp_path, name, 
         if placed is None:  # son seul : la vidéo n'a pas commencé
             continue
         raw_s = placed[0]
-        rank = int((raw_s - video.axis_s) / 0.04 + 1e-6) - late
+        rank = int((raw_s - video.axis_s) * rate + 1e-6) - late
         if rank < 0:
             continue
         frame = resolver.video_frame(video, raw_s)
         subprocess.run(video_still_command("ffmpeg", video, frame, output), check=True, timeout=60)
-        assert nearest(pictures(output)[0]) == rank
+        assert nearest(pictures(output)[0]) == rank, at_ms
         excerpt = tmp_path / "extrait.mkv"
         subprocess.run(video_excerpt_command("ffmpeg", video, at_ms, 1_000, excerpt, frame=frame), check=True,
                        timeout=60)
         shown = pictures(excerpt)
-        assert [nearest(shown[0]), nearest(shown[10])] == [rank, rank + 10]
+        assert [nearest(shown[0]), nearest(shown[rate // 2])] == [rank, rank + rate // 2], at_ms
 
 
-@pytest.mark.parametrize(("shift_ms", "start_s"), [(0, 0.0), (2000, 0.0), (0, 1.5)])
-def test_excerpt_shows_the_picture_the_output_places_at_each_moment(tmp_path, shift_ms, start_s) -> None:
-    source = _source(tmp_path / "film.mkv", start_s=start_s)
+@pytest.mark.parametrize(("name", "shift_ms", "start_s"), [
+    ("film.mkv", 0, 0.0), ("film.mkv", 2000, 0.0), ("film.mkv", 0, 1.5), ("film.ts", 2000, 0.0)])
+def test_excerpt_shows_the_picture_the_output_places_at_each_moment(tmp_path, name, shift_ms, start_s) -> None:
+    source = _source(tmp_path / name, start_s=start_s)
     video = ListenResolver("ffmpeg", "ffprobe").video(_plan(source, shift_ms))
     assert video is not None and (video.width, video.height, video.hdr) == (64, 36, "")
     output = tmp_path / "excerpt.mkv"
@@ -128,8 +131,9 @@ def test_excerpt_shows_the_picture_the_output_places_at_each_moment(tmp_path, sh
         assert abs(_luma(output, elapsed) - _luma(source, moment)) <= 1.5, (elapsed, moment)
 
 
-def test_excerpt_before_a_delayed_video_starts_black_then_shows_its_first_picture(tmp_path) -> None:
-    source = _source(tmp_path / "film.mkv")
+@pytest.mark.parametrize("name", ["film.mkv", "film.ts"])
+def test_excerpt_before_a_delayed_video_starts_black_then_shows_its_first_picture(tmp_path, name) -> None:
+    source = _source(tmp_path / name)
     video = ListenResolver("ffmpeg", "ffprobe").video(_plan(source, 1500))
     output = tmp_path / "excerpt.mkv"
     command = video_excerpt_command("ffmpeg", video, 0, 3000, output)

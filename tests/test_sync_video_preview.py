@@ -82,15 +82,16 @@ def test_excerpt_before_the_video_starts_has_no_picture_until_it_starts() -> Non
 def test_excerpt_of_a_format_without_index_is_read_earlier_then_trimmed() -> None:
     command = video_excerpt_command("ffmpeg", _video(late_seek=True), 60_000, 10_000, "/w/x.mkv")
     assert command is not None and float(_option(command, "-ss")) == pytest.approx(50.0)  # brut 61,5 s, départ 1 s
-    assert _option(command, "-vf").startswith("trim=start=10.500000,setpts=PTS-10.500000/TB,scale=")
+    assert _option(command, "-vf").startswith("trim=start=61.500000,setpts=PTS-61.500000/TB,scale=")
+    assert "-copyts" in command  # horodatages bruts, quelle que soit la version de FFmpeg
     far = video_excerpt_command("ffmpeg", _video(late_seek=True), 60_000, 10_000, "/w/x.mkv",
                                 frame=DisplayedFrame(61.5, 41.5))  # image clé 20 s plus tôt
     assert far is not None and float(_option(far, "-ss")) == pytest.approx(40.0)
-    assert _option(far, "-vf").startswith("trim=start=20.500000,")
-    # Vidéo retardée dans l'extrait, entrée à son départ : rien à couper.
+    assert _option(far, "-vf").startswith("trim=start=61.500000,")
+    # Vidéo retardée dans l'extrait, lue depuis le départ du fichier : aucune recherche (elle sauterait la 1re image clé).
     late = video_excerpt_command("ffmpeg", _video(1_200, late_seek=True), 0, 10_000, "/w/x.mkv")
-    assert late is not None and float(_option(late, "-ss")) == 0.0
-    assert _option(late, "-vf").startswith("scale=")  # zéro de FFmpeg : départ de la vidéo, pas du format
+    assert late is not None and "-ss" not in late and "-itsoffset" not in late
+    assert _option(late, "-vf").startswith("trim=start=1.500000,setpts=PTS-0.300000/TB,scale=")
 
 
 def test_excerpt_tone_maps_and_reports_a_window_without_picture() -> None:
