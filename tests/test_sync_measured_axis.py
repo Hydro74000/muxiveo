@@ -134,6 +134,15 @@ def test_a_reference_starting_late_keeps_its_removed_start_through_a_composition
     for shift in (0, 300, -200):
         composed = compose_calibrations(SyncCalibration.linear(shift), reference)
         assert _ranges(composed) == [(100, INF)] and composed.segments[0].shift_ms == shift - 900
+    for junctions in ((500, 700), (300, 400, 600, 900)):  # coupes de la cible avant la reprise de la référence
+        target = SyncCalibration.linear(0)
+        for start, stop in zip(junctions[::2], junctions[1::2]):
+            target = target.with_edit(start, stop, silence=False)
+        composed = compose_calibrations(target, reference)
+        assert _ranges(composed) == [(100, INF)]
+        for left in range(0, 2_000, 50):  # une réplique passe par la référence comme par la composition
+            placed = [piece for a, b in target.intervals(left, left + 40) for piece in reference.intervals(a, b)]
+            assert list(composed.intervals(left, left + 40)) == pytest.approx(placed)
 
 
 def test_an_axis_is_kept_whole_only_by_a_track_starting_before_the_first_junction():

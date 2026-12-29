@@ -590,8 +590,9 @@ def compose_calibrations(inner: SyncCalibration, outer: SyncCalibration) -> Sync
         current = max(i for i, start in enumerate(outer_starts)
                       if i == 0 or start <= resume + _COMPOSE_TOLERANCE_MS)
         if resume > reference_start:
-            # Contenu en surplus repris : jamais sur un segment de la référence entièrement coupé.
-            while current not in played and current + 1 < len(outer.segments):
+            # Contenu en surplus repris : jamais sur un segment de la référence entièrement coupé, mais retiré avec un
+            # début retiré.
+            while current not in played and outer.segments[current].played and current + 1 < len(outer.segments):
                 current += 1
         pieces.append(SyncSegment(segment.start_ms,
                                   segment.shift_ms * outer_ratio + outer.segments[current].shift_ms,
