@@ -16,13 +16,14 @@ _WIDE = {"jpn", "kor", "zho", "yue"}  # ponctuation pleine largeur d'usage
 _ASCII = str.maketrans("！？：；，（）", "!?:;,()")
 _COMMA_BELOW = str.maketrans("şţŞŢ", "șțȘȚ")
 _DANDA = {"hin", "mar", "nep"}
+_S_WORD = {"ces", "slk", "slv", "hrv", "bos", "srp", "pol"}  # « s » y est un mot (« avec »), jamais une note en tête
 _CYRILLIC = {"rus", "ukr", "bel", "bul", "mkd"}
 _TWINS = str.maketrans("aeocpxykmtzABEKMHOPCTX", "аеосрхукмтзАВЕКМНОРСТХ")
 _LATIN_WORD = re.compile(r"[A-Za-z]")
 _CYRILLIC_WORD = re.compile(r"[\u0400-\u04ff]")
 _END = ".!?…:"  # fin de phrase, avant une majuscule
 #: Point qui ne ferme pas une phrase espagnole : nombre (« 17.000 »), abréviation (« Sr. »).
-_SPANISH_DOT = re.compile(r"\.(?=\w)|\b(?:[Ss]r(?:t?a)?|[Dd]ra?|Sto|Sta|St|Mrs?|Ms|Prof|Gral|Cap|Tte|[A-Z])\.")
+_SPANISH_DOT = re.compile(r"\.(?=\w)|\b(?:[Ss]r(?:t?a)?|[Dd]ra?|Sto|Sta|St|Mrs?|Ms|Prof|Gral|Cap|Tte|Lic|Ing|Arq|Excmo|[A-Z])\.")
 #: Lettres jumelles : (motif, texte) du groupe « x », dans les seules langues où la forme lue n'existe pas.
 _LETTERS: dict[str, tuple[tuple[str, str], ...]] = {
     "fra": ((r"\b(?P<x>I)(?=['’]\w)", "l"), (r"\b(?P<x>lls|IIs)\b", "Ils"), (r"\b(?P<x>ll)\b", "Il"),
@@ -70,7 +71,7 @@ def corrected_lines(lines: Sequence[tuple[str, Sequence[float]]], language: str)
             line.replace(pattern, new)
     if language == "fra":
         _capital_cedilla(state)
-    _music_notes(state)
+    _music_notes(state, "J" if language in _S_WORD else "JSs")
     if language == "spa":
         _opening_marks(state)
     return tuple(line.text for line in state)
@@ -95,13 +96,13 @@ def _capital_cedilla(state: list[_Line]) -> None:
         opened = line.text.rstrip().endswith(tuple(_END))
 
 
-def _music_notes(state: list[_Line]) -> None:
-    """« ♪ » lu « J » ou « S » isolé au bord d'une ligne, ou laissé en blanc : après un crochet ouvrant, ou en tête d'une
-    réplique que ferme une note. Une chanson ouverte par une note finit par une note, même lue avec assurance."""
+def _music_notes(state: list[_Line], leading: str) -> None:
+    """« ♪ » lu « J » ou « S » isolé au bord d'une ligne (``leading`` : lettres admises en tête), ou laissé en blanc en
+    tête d'une réplique que ferme une note. Une vraie lettre isolée est lue à 0,97 au moins ; une chanson ouverte par une
+    note finit par une note, même lue avec assurance."""
     for line in state:
-        line.replace(r"^(?P<x>[JSs])(?=\s|$)", "♪", below=_NOTE_CONFIDENCE)
+        line.replace(rf"^(?P<x>[{leading}])(?=\s|$)", "♪", below=_NOTE_CONFIDENCE)
         line.replace(r"(?<=\s)(?P<x>[JS])$", "♪", below=_NOTE_CONFIDENCE)
-        line.replace(r"^[\[(](?P<x> )(?=[^\])]*[^\s\])][\])]$)", "♪ ", below=_ALWAYS)
     sung = False
     for line in state:
         sung = sung or line.text.startswith("♪")
@@ -114,16 +115,18 @@ def _music_notes(state: list[_Line]) -> None:
     if notes != 1 or not state[-1].text.endswith(" ♪"):
         return
     first = next((line for line in state if not line.text.endswith(":")), state[-1])  # après le nom du chanteur
-    first.replace(r"^(?P<x>[JSs])(?=\s)", "♪", below=_ALWAYS)
+    first.replace(rf"^(?P<x>[{leading}])(?=\s)", "♪", below=_ALWAYS)
     if not first.text.startswith(("♪", "-", "[", "(")):
         first.text, first.confidences = "♪ " + first.text, [0.0, 0.0, *first.confidences]
 
 
 def _opening_marks(state: list[_Line]) -> None:
-    """« ¡ » (absent des modèles) rendu en tête de la phrase que ferme un « ! », si elle commence dans l'image."""
+    """« ¡ » (absent des modèles) rendu en tête de la phrase que ferme un « ! », si elle commence dans l'image et qu'un
+    « ¡ » lu n'ouvre pas déjà ce « ! »."""
     start: tuple[_Line, int] | None = None
     marks: list[tuple[_Line, int]] = []
     fresh = True  # début de phrase attendu au prochain mot
+    opened = False  # « ¡ » lu, pas encore refermé
     for line in state:
         inner = {match.end() - 1 for match in _SPANISH_DOT.finditer(line.text)}
         for index, char in enumerate(line.text):
@@ -132,7 +135,11 @@ def _opening_marks(state: list[_Line]) -> None:
             if index in inner:
                 continue
             if char == "¡":
-                start, fresh = None, False
+                start, fresh, opened = None, False, True
+            elif char == "!" and opened:
+                start, fresh, opened = None, True, False
+            elif opened:
+                continue
             elif char in ".!?…":
                 if char == "!" and start is not None:
                     marks.append(start)

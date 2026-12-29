@@ -59,7 +59,6 @@ def test_music_notes_missing_from_the_models_are_restored() -> None:
     assert _corrected("eng", "J Rollin' fast J", unsure="J") == ("♪ Rollin' fast ♪",)
     assert _corrected("eng", "And then someday", "I'll be there S", unsure="S") == \
         ("♪ And then someday", "I'll be there ♪")
-    assert _corrected("eng", "[ chœur]") == ("[♪ chœur]",)
     # Chanson ouverte par une note : la dernière lettre isolée en est une aussi, même lue avec assurance.
     assert corrected_lines([("J My God,", [0.4] + [0.99] * 8), ("ain't right S", [0.99] * 13)], "eng") == \
         ("♪ My God,", "ain't right ♪")
@@ -91,3 +90,15 @@ def test_spanish_opening_mark_heads_the_sentence_closed_by_an_exclamation(
 def test_unknown_confidences_only_allow_forms_absent_from_the_language() -> None:
     assert corrected_lines([("I'homme！", ())], "fra") == ("I'homme!",)
     assert corrected_lines([], "fra") == ()
+
+
+def test_true_letters_spaces_and_opened_sentences_are_kept():
+    """Vraies lettres isolées (0,97 au moins par le moteur), espace après un crochet, « ¡ » lu avant une abréviation."""
+    assert _corrected("eng", "This is Agent J") == ("This is Agent J",)
+    for text in ("[ Door closes]", "( sighs)"):
+        assert _corrected("eng", text, unsure=" ") == (text,)
+    assert _corrected("ces", "S tebou.", unsure="S") == ("S tebou.",)
+    for text in ("¡Gracias, Lic. García!", "¡Felicidades, Ing. García!", "¡Hola... amigo!", "¡Ven. Corre!"):
+        assert _corrected("spa", text) == (text,)
+    assert _corrected("spa", "Gracias, Lic. García!") == ("¡Gracias, Lic. García!",)
+    assert _corrected("spa", "¡Hola! Ven!") == ("¡Hola! ¡Ven!",)
