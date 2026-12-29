@@ -1818,6 +1818,21 @@ class EncodeWorkflow(QObject):
                         )
                         timestamp_offsets[source] = preroll_input_offset(payload)
                         adjust_input_timestamp(cmd, index, timestamp_offsets[source])
+        elif required and "subtitle" in rewrite_types:
+            # Aperçu : sous-titres convertis ou retouchés lus dans l'artefact que le lancement écrira.
+            from core.workflows.encode.bluray_p7 import PLANNED_ROOT
+
+            for map_key, _input_path, _input_stream_index in track_assembly.track_mappings:
+                source_path, source_stream_index, track_type = map_key
+                key = (track_type, Path(source_path), int(source_stream_index))
+                if key not in required:
+                    continue
+                token = sync_rewrite_output_token(source_path, int(source_stream_index), track_type)
+                planned = PLANNED_ROOT / f"sync_rewrite_{next_input_index}_{token}.mks"
+                cmd.extend(["-i", str(planned)])
+                rewrite_remap[map_key] = (next_input_index, 0)
+                offset_lookup.pop(key, None)
+                next_input_index += 1
         offset_specs = _build_offset_specs_plan(
             config,
             track_mappings=list(track_assembly.track_mappings),
@@ -2385,7 +2400,9 @@ class EncodeWorkflow(QObject):
         # Playlists P7 lues dans leur artefact prévu : même plan qu'au lancement, aucune lecture ``bluray:`` annoncée.
         config = self._with_planned_p7(
             config, lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video))
-        config = self._preparation_runner().dry_run(config)
+        from core.workflows.encode.line_aliases import planned_alias
+
+        config = self._preparation_runner().dry_run(self._with_split_lines(config, planned_alias))
         mux_decision = self.select_mux_backend(config)
         commands = self._backend_for_config(config).build_preview(
             config,
@@ -2425,6 +2442,10 @@ class EncodeWorkflow(QObject):
                     "Filtres et conversions couleur : "
                     + ("FFmpeg (pipe y4m vers NVEncC)." if piped else "NVEncC (natifs).")
                 )
+        rewritten = len(subtitle_conversion_lookup(config).keys() | subtitle_edits_lookup(config).keys())
+        if rewritten:
+            header.append(f"Sous-titres convertis par OCR ou retouchés : {rewritten} ; écrits au lancement, synchro "
+                          "comprise, puis lus à la place de leur piste.")
         for index, video in enumerate(self._video_tracks(config), start=1):
             if (
                 video.p5_to_hdr10 and video.inject_hdr_meta and not video.tonemap_to_sdr
@@ -3984,6 +4005,18 @@ class EncodeWorkflow(QObject):
             raise EncodeError("\n".join(errors))
         return substituted
 
+    def _with_split_lines(self, config: EncodeConfig, alias: Callable[[Path, int], Path | None]) -> EncodeConfig:
+        """Lignes du même flux (occurrences, clones, copies BACKUP) : chacune son chemin, ses réglages. Copie générique
+        des sous-titres figée d'abord sur les sources d'origine (un alias n'en ajoute aucune)."""
+        from core.workflows.encode.line_aliases import duplicate_lines, split_duplicate_lines
+
+        if duplicate_lines(config) and config.copy_subtitles and not config.subtitle_tracks:
+            subtitles, complete = self._resolved_subtitle_tracks_for_encode(
+                config, list(_resolve_source_layout(config).sources))
+            if complete:
+                config = dataclasses.replace(config, subtitle_tracks=subtitles)
+        return split_duplicate_lines(config, alias)
+
     def prepare_dovi_sources(
         self,
         config: EncodeConfig,
@@ -4003,18 +4036,9 @@ class EncodeWorkflow(QObject):
         (``complete_rpu``, sans objet pour les aperçus image).
         """
         config = self._prepare_bluray_dolby_vision(config, work_dir, signals)
-        from core.workflows.encode.line_aliases import split_duplicate_lines, work_dir_alias
+        from core.workflows.encode.line_aliases import work_dir_alias
 
-        # Lignes du même flux (occurrences, clones, copies BACKUP) : chacune son chemin, ses réglages. Copie générique
-        # des sous-titres figée d'abord sur les sources d'origine (un alias n'en ajoute aucune).
-        from core.workflows.encode.line_aliases import duplicate_lines
-
-        if duplicate_lines(config) and config.copy_subtitles and not config.subtitle_tracks:
-            subtitles, complete = self._resolved_subtitle_tracks_for_encode(
-                config, list(_resolve_source_layout(config).sources))
-            if complete:
-                config = dataclasses.replace(config, subtitle_tracks=subtitles)
-        config = split_duplicate_lines(config, work_dir_alias(
+        config = self._with_split_lines(config, work_dir_alias(
             work_dir, warn=lambda message: self.log_message.emit("WARN", message)))
         config = self.resolve_dovi_sources(config, allow_tool_fallback=True, signals=signals)
         primary = self._primary_video_settings(config)

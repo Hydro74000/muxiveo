@@ -3,6 +3,7 @@ d'encodage : piste relue dans le MKV final aux temps absolus attendus, texte et 
 réécriture désactivée comprise."""
 from __future__ import annotations
 
+import shlex
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -20,9 +21,11 @@ from core.workflows.remux_models import RemuxConfig, SourceInput, tracks_from_fi
 from core.workflows.sync_calibration import SyncCalibration, SyncSegment
 from tests.test_ocr_text import _reader
 from tests.test_subtitles_pgs import clear, show, sup
+from tests.test_subtitles_vobsub import shown
 
 from ._synth import wait_task
 from .test_bitmap_rewrite_remux import _ffmpeg
+from .test_subtitle_sources import _idx_sub
 
 pytestmark = [
     pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
@@ -199,23 +202,31 @@ def test_a_track_with_every_cue_deleted_is_empty_or_refused(tmp_path, backend, s
 
 
 def _encode(tmp_path: Path, source: Path, backend: str, lines: list[dict], *, name: str = "", codec: str = "copy",
-            rewrite: bool = False, fail: bool = False):
-    """Encodage préparé par le pont du Conteneur : une ligne de sous-titre par élément de ``lines``."""
+            rewrite: bool = False, fail: bool = False, subtitles: Path | None = None, preview: bool = False):
+    """Encodage préparé par le pont du Conteneur : une ligne par élément de ``lines``, tirée du sous-titre de
+    ``source`` ou du fichier ``subtitles`` ; ``preview`` : commandes annoncées seulement."""
     from core.workflows.encode import EncodeConfig, EncodeWorkflow, VideoEncodeSettings
     from core.workflows.encode.remux_bridge import merge_remux_into_encode_config
 
-    video, subtitle = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
-    tracks = [video] + [replace(subtitle, entry_id=f"ligne-{rank}", language="fre", **line)
-                        for rank, line in enumerate(lines)]
+    video, *rest = tracks_from_file_info(FileInspector().inspect(source), file_id="src")
+    subtitle = rest[0] if rest else video
+    inputs = [SourceInput(path=source, file_index=0, tracks=[video])]
+    if subtitles is not None:
+        (subtitle, *_others) = tracks_from_file_info(FileInspector().inspect(subtitles), file_id="sub")
+        inputs.append(SourceInput(path=subtitles, file_index=1, tracks=[]))
+    copies = [replace(subtitle, entry_id=f"ligne-{rank}", language="fre", **line) for rank, line in enumerate(lines)]
+    inputs[-1].tracks = [*inputs[-1].tracks, *copies]
     output = tmp_path / f"encode_{backend}_{name}.mkv"
     work = tmp_path / f"encode_work_{backend}_{name}"
-    remux = RemuxConfig(sources=[SourceInput(path=source, file_index=0, tracks=tracks)], output=output,
-                        track_order=[(0, track.mkv_tid, track.entry_id) for track in tracks], keep_chapters=False,
-                        mux_backend=backend)
+    remux = RemuxConfig(sources=inputs, output=output, keep_chapters=False, mux_backend=backend,
+                        track_order=[(item.file_index, track.mkv_tid, track.entry_id)
+                                     for item in inputs for track in item.tracks])
     config = merge_remux_into_encode_config(
         EncodeConfig(source=source, output=output, work_dir=work, video=VideoEncodeSettings(codec=codec),
                      audio_tracks=[], keep_chapters=False), remux)
     workflow = EncodeWorkflow(ffmpeg_bin="ffmpeg", sync_rewrite_enabled=rewrite, generate_nfo=False)
+    if preview:
+        return workflow.preview_command(config)
     state = wait_task(workflow.run(config), timeout=180.0)
     if fail:
         return state["failed"]
@@ -285,3 +296,34 @@ def test_a_line_with_every_cue_deleted_is_empty_or_refused_by_the_encode(tmp_pat
         assert result is not None
         return
     assert _all_blocks(result) == [("S_TEXT/UTF8", [])]
+
+
+@pytest.mark.parametrize("backend", ["ffmpeg", "native"])
+def test_two_lines_of_an_external_dvd_subtitle_keep_their_own_edits(tmp_path, backend) -> None:
+    """Ligne en double d'un ``.idx`` : son alias reste lisible avec son ``.sub``."""
+    subtitles = _idx_sub(tmp_path / "fr", [("fr", [(1000, shown()), (4000, shown(x=300))])])
+    source = tmp_path / "film.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=25:d=2", "-c:v", "ffv1", str(source))
+    track = EditedTrack(tuple(load_bitmap_track(subtitles, 0).cues()), composed=False)
+    lines = [{}, {"subtitle_edits": track.without_rows([track.rows[0]])}]
+    output = _encode(tmp_path, source, backend, lines, subtitles=subtitles)
+    assert [[round(state.start_ns / 1e6) for state in load_bitmap_track(output, rank).track.states]
+            for rank in (1, 2)] == [[1000, 4000], [4000]]
+
+
+def test_the_encode_preview_announces_each_line_of_a_stream(tmp_path) -> None:
+    """Aperçu FFmpeg : deux lignes du même flux, la seconde retouchée et décalée ; rien n'est écrit."""
+    source = _text_film(tmp_path, "in.srt", SRT)
+    edits = _retouched(EditedTrack.of(read_subtitle_cues(source, 1)))
+    before = set(tmp_path.iterdir())
+    text = _encode(tmp_path, source, "ffmpeg", [{}, {"subtitle_edits": edits, "time_shift_ms": 400}], preview=True)
+    assert set(tmp_path.iterdir()) == before
+    command = next(line for line in text.splitlines() if not line.startswith("#"))
+    assert "ligne" not in command and "Sous-titres convertis par OCR ou retouchés : 1" in text
+    words = shlex.split("\n".join(line for line in text.splitlines() if not line.startswith("#")))
+    inputs = [words[rank + 1] for rank, word in enumerate(words) if word == "-i"]
+    maps = [words[rank + 1].split(":") for rank, word in enumerate(words) if word == "-map"]
+    assert len(maps) == 3 and "-itsoffset" not in words, text
+    first, second = maps[1:]
+    assert Path(inputs[int(first[0])]).samefile(source) and first[1] == "1", text
+    assert inputs[int(second[0])].endswith(".mks") and second[1] == "0", text

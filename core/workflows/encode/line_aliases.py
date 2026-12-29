@@ -107,6 +107,16 @@ def split_duplicate_lines(config: EncodeConfig, alias: Callable[[Path, int], Pat
     )
 
 
+def planned_alias(path: Path, count: int) -> Path:
+    """Alias d'un aperçu, sans rien créer : le même fichier (racine du disque d'une playlist), par un détour
+    ``dossier/..`` propre à chaque occurrence."""
+    from core.bluray import find_disc_root, is_bluray_playlist
+
+    root = find_disc_root(path) if is_bluray_playlist(path) else None
+    base = Path(root or Path(path).parent).resolve()
+    return base.joinpath(*("..", base.name) * count, Path(path).relative_to(root or Path(path).parent))
+
+
 def work_dir_alias(work_dir: Path, warn: Callable[[str], None] | None = None) -> Callable[[Path, int], Path | None]:
     """Alias d'un fichier dans le dossier de travail : lien physique (même volume), sinon lien symbolique ; playlist
     Blu-ray : lien symbolique vers la racine du disque (``bluray:`` lit le disque d'après le chemin)."""
@@ -123,6 +133,7 @@ def work_dir_alias(work_dir: Path, warn: Callable[[str], None] | None = None) ->
         import hashlib
 
         from core.bluray import find_disc_root, is_bluray_playlist
+        from core.subtitles.sources import source_files
 
         root = find_disc_root(path) if is_bluray_playlist(path) else None
         if root is not None:
@@ -143,21 +154,24 @@ def work_dir_alias(work_dir: Path, warn: Callable[[str], None] | None = None) ->
         digest = hashlib.sha256(str(Path(path).resolve()).encode("utf-8")).hexdigest()[:16]
         folder = work_dir / "lignes" / digest / str(count)
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / path.name
+        for item in source_files(path):  # un .idx n'est lu qu'avec son .sub
+            _link(item, folder / item.name)
+        return folder / path.name
+
+    def _link(path: Path, target: Path) -> None:
         if target.exists() or target.is_symlink():
             if not target.exists() or not os.path.samefile(target, path):
                 raise EncodeError(f"Alias de ligne {target} occupé par un autre fichier que {path.name}.")
-            return target
+            return
         try:
             os.link(path, target)
         except OSError:
             try:
-                os.symlink(Path(path).resolve(), target)
+                os.symlink(path.resolve(strict=True), target)
             except OSError as exc:
                 raise EncodeError(f"Deux lignes lisent la même piste de {path.name} : alias impossible dans le dossier "
                                   f"de travail ({exc}).") from exc
-        return target
     return alias
 
 
-__all__ = ["duplicate_lines", "split_duplicate_lines", "work_dir_alias"]
+__all__ = ["duplicate_lines", "planned_alias", "split_duplicate_lines", "work_dir_alias"]
