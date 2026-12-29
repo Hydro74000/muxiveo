@@ -14,6 +14,8 @@ from core.workflows.cadence import CadenceMismatch, CadenceType, active_cadence
 NEGLIGIBLE_SYNC_MS = 5
 # Tolérance des bornes d'une section éditée (arrondis des instants saisis).
 _EDIT_TOLERANCE_MS = 1e-6
+# Jonction éditée : morceau joué plus court que cela, plus rien n'est joué entre deux jonctions.
+_JUNCTION_TOLERANCE_MS = 0.01
 # Composition : jonctions arrondies à la microseconde, recalculées à travers une cadence.
 _COMPOSE_TOLERANCE_MS = 0.01
 
@@ -31,6 +33,29 @@ class SyncSegment:
         if not self.played:
             data["played"] = False
         return data
+
+
+@dataclass(frozen=True)
+class PlayedRange:
+    """Plage jouée d'un segment : bornes en sortie et sur la cible (ms)."""
+    index: int
+    output_start_ms: float
+    output_stop_ms: float
+    donor_start_ms: float
+    donor_stop_ms: float
+
+
+@dataclass(frozen=True)
+class SyncJunction:
+    """Discontinuité entre deux plages jouées : ``removed_ms`` de cible retirés à ``donor_ms``, puis ``silence_ms`` de
+    blanc en sortie à partir de ``output_ms``. ``before`` absent : début de la piste. ``before`` = ``after`` :
+    jonction à créer dans ce segment (:meth:`SyncCalibration.junction_at`)."""
+    before: int | None
+    after: int
+    donor_ms: float
+    removed_ms: float
+    silence_ms: float
+    output_ms: float
 
 
 @dataclass(frozen=True)
@@ -232,6 +257,11 @@ class SyncCalibration:
     def _stretch_ratio(self) -> float:
         return self.cadence_mismatch.time_stretch_ratio if self.cadence_mismatch else 1.0
 
+    @property
+    def stretch_ratio(self) -> float:
+        """Durée en sortie d'une milliseconde de cible (conversion de cadence)."""
+        return self._stretch_ratio()
+
     def output_ranges(self) -> list[tuple[float, float, int]]:
         """Plages de sortie (ms) effectivement occupées par chaque segment : (début, fin, index).
 
@@ -400,6 +430,122 @@ class SyncCalibration:
             *(replace(segment, shift_ms=segment.shift_ms - jump) for segment in self.segments[index + 1:]),
         ]
         return replace(self, segments=_removed_head(segments), quick_check=False)
+
+    def played_ranges(self) -> list[PlayedRange]:
+        """Plages de :meth:`output_ranges` avec la partie de la cible que chacune joue."""
+        ratio, result = self._stretch_ratio(), []
+        for start, stop, index in self.output_ranges():
+            segment = self.segments[index]
+            # Début retiré (saut négatif, avant 0) : premier instant réellement joué.
+            trimmed = start > segment.start_ms * ratio + segment.shift_ms
+            donor_start = (start - segment.shift_ms) / ratio if trimmed else segment.start_ms
+            donor_stop = self.segments[index + 1].start_ms if index + 1 < len(self.segments) else math.inf
+            result.append(PlayedRange(index, start, stop, donor_start, donor_stop))
+        return result
+
+    def junctions(self) -> list[SyncJunction]:
+        """Discontinuités effectives, début de la piste compris, quelle que soit leur origine (vue, rien n'est
+        réécrit) : une jonction sans saut y figure avec deux durées nulles."""
+        ranges = self.played_ranges()
+        if not ranges:
+            return []
+        first = ranges[0]
+        result = [SyncJunction(None, first.index, 0.0, first.donor_start_ms, first.output_start_ms, 0.0)]
+        for before, after in zip(ranges, ranges[1:]):
+            removed = after.donor_start_ms - before.donor_stop_ms
+            result.append(SyncJunction(before.index, after.index, before.donor_stop_ms,
+                                       removed if removed > _EDIT_TOLERANCE_MS else 0.0,
+                                       after.output_start_ms - before.output_stop_ms, before.output_stop_ms))
+        return result
+
+    def junction_at(self, output_ms: float) -> SyncJunction:
+        """Jonction vide à créer à un instant joué de la sortie (:meth:`with_junction` lui donne ses durées)."""
+        # Du dernier au premier : à une jonction sans blanc, l'instant appartient à la reprise.
+        for played in reversed(self.played_ranges()):
+            if played.output_start_ms - _EDIT_TOLERANCE_MS <= output_ms < played.output_stop_ms:
+                donor = (output_ms - self.segments[played.index].shift_ms) / self._stretch_ratio()
+                return SyncJunction(played.index, played.index, max(played.donor_start_ms, donor), 0.0, 0.0, output_ms)
+        raise ValueError("Aucun passage joué à cet instant.")
+
+    def with_junction(self, junction: SyncJunction, *, donor_ms: float | None = None, removed_ms: float | None = None,
+                      silence_ms: float | None = None) -> SyncCalibration:
+        """Jonction éditée sur place (``donor_ms`` et ``removed_ms`` sur la cible, ``silence_ms`` en sortie).
+
+        Segments précédents inchangés, suivants décalés de la même valeur. Durées nulles : elle disparaît ; quand plus
+        rien n'est joué jusqu'à sa voisine, les deux se réunissent (même sortie). Début de la piste : seul son blanc se
+        règle, en déplaçant toute la piste (un début rogné par zéro revient, un début retiré jamais).
+        """
+        donor = junction.donor_ms if donor_ms is None else float(donor_ms)
+        removed = junction.removed_ms if removed_ms is None else float(removed_ms)
+        silence = junction.silence_ms if silence_ms is None else float(silence_ms)
+        if not all(math.isfinite(value) for value in (donor, removed, silence)) or removed < 0 or silence < 0:
+            raise ValueError("Jonction invalide : instants finis et durées positives requis.")
+        if (donor, removed, silence) == (junction.donor_ms, junction.removed_ms, junction.silence_ms):
+            return self
+        if junction.before is None:
+            if (donor, removed) != (junction.donor_ms, junction.removed_ms):
+                raise ValueError("Seul le blanc du début de la piste se règle.")
+            delta = silence - junction.silence_ms
+            return replace(self, segments=tuple(replace(s, shift_ms=s.shift_ms + delta) for s in self.segments),
+                           quick_check=False)
+        ranges = {played.index: played for played in self.played_ranges()}
+        before, after = ranges[junction.before], ranges[junction.after]
+        if (donor < before.donor_start_ms - _JUNCTION_TOLERANCE_MS
+                or donor + removed > after.donor_stop_ms + _JUNCTION_TOLERANCE_MS):
+            raise ValueError("Une jonction ne franchit pas sa voisine.")
+        existing = self.junctions()
+        first: int | None = junction.before
+        last = junction.after
+        if donor + removed >= after.donor_stop_ms - _JUNCTION_TOLERANCE_MS:
+            following = next(other for other in existing if other.before == last)
+            removed = following.donor_ms + following.removed_ms - donor
+            silence += following.silence_ms
+            last = following.after
+        if donor <= before.donor_start_ms + _JUNCTION_TOLERANCE_MS:
+            previous = next(other for other in existing if other.after == junction.before)
+            resume = donor + removed
+            if previous.before is not None:
+                first, donor = previous.before, previous.donor_ms
+                removed, silence = resume - donor, silence + previous.silence_ms
+            elif before.donor_start_ms > self.segments[before.index].start_ms:
+                # Début rogné par zéro : gardé, il revient si la piste est retardée ; arrondi en deçà, rien n'en est joué.
+                donor = math.floor(before.donor_start_ms * 1000) / 1000
+                removed = resume - donor
+            else:
+                first, donor, removed, silence = None, 0.0, resume, silence + previous.silence_ms
+        return self._spliced(first, last, donor, removed, silence)
+
+    def _spliced(self, first: int | None, last: int, donor: float, removed: float, silence: float) -> SyncCalibration:
+        """Segments réécrits entre `first` et `last` : `removed` ms de cible retirés à `donor`, puis `silence`."""
+        ratio, tail = self._stretch_ratio(), self.segments[last]
+        donor = self._instant(donor)
+        resume = self._instant(donor + removed) if removed > _JUNCTION_TOLERANCE_MS else donor
+        shift = (self.segments[first].shift_ms if first is not None else 0.0) + silence - (resume - donor) * ratio
+        kept = self.segments[:first + 1] if first is not None else ()
+        start, middle = donor, []
+        if first is None:
+            start = resume
+            if resume > donor:
+                middle = [SyncSegment(0.0, shift, played=False)]
+        elif resume > donor and silence > 0:
+            # Coupe suivie d'un blanc : la partie retirée devient un segment recouvert par ce qui la précède.
+            start = resume
+            end, covered = donor * ratio + kept[-1].shift_ms, shift - silence
+            while resume * ratio + covered > end:
+                covered = math.nextafter(covered, -math.inf)
+            middle = [SyncSegment(donor, covered)]
+        delta = shift - tail.shift_ms
+        resumed = [replace(tail, start_ms=start, shift_ms=shift)]
+        if first is not None and resume == donor and silence == 0:
+            resumed = []
+        segments = [*kept, *middle, *resumed,
+                    *(replace(s, shift_ms=s.shift_ms + delta) for s in self.segments[last + 1:])]
+        return replace(self, segments=tuple(segments), quick_check=False)
+
+    def _instant(self, donor: float) -> float:
+        """Début de segment existant s'il s'agit de lui (arrondi de calcul), sinon instant à la microseconde."""
+        return next((segment.start_ms for segment in self.segments
+                     if abs(segment.start_ms - donor) <= _EDIT_TOLERANCE_MS), round(donor, 3))
 
     @staticmethod
     def format_timestamp(ms: float) -> str:
