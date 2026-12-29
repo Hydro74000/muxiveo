@@ -16,10 +16,12 @@ from core.matroska.mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaM
 from core.matroska.reader import MatroskaBlock, MatroskaTrack
 from core.ocr.engine import OcrSession, OcrUnavailable
 
+from .cue_edits import CueEdits, EditedTrack
 from .cues import CANCELLED_MESSAGE, SubtitleSyncError
 from .ocr import OcrText, recognize_states
 from .sources import BitmapTrack, load_bitmap_track
 from .store import shared_store
+from .text_retouch import typed_text
 
 #: Réplique douteuse : un caractère reconnu sous cette confiance (mesure du 2026-12-17 sur le corpus réel du banc B5 :
 #: une réplique signalée sur deux est fausse, 0,8 % des répliques justes signalées).
@@ -46,7 +48,7 @@ class OcrCue:
 
     def payload(self) -> str:
         """Texte d'un bloc SRT : ``{\\an8}`` en tête d'une réplique en haut de l'image."""
-        return ("{\\an8}" if self.top else "") + "\n".join(self.lines)
+        return ("{\\an8}" if self.top else "") + typed_text("\n".join(self.lines), ".srt")
 
 
 @dataclass(frozen=True)
@@ -89,35 +91,44 @@ def correction_items(corrections: Corrections | None) -> tuple[tuple[str, str], 
 def ocr_track_text(bitmap: BitmapTrack, session: OcrSession, language: str, *,
                    observation_end_ms: float | None = None,
                    cancel: Callable[[], bool] | None = None,
-                   corrections: Corrections | None = None) -> OcrTrackText:
+                   corrections: Corrections | None = None, edits: CueEdits | None = None) -> OcrTrackText:
     """Texte de chaque état d'écran : OCR de la session (indisponible → :class:`OcrUnavailable`, la conversion étant
-    demandée), état sans texte omis et signalé avec son horodatage ; ``corrections`` (clé d'image → texte relu) :
-    texte remplacé, jamais douteux, vide = réplique supprimée."""
+    demandée) ; ``corrections`` (clé d'image → texte relu) : texte remplacé dans toutes ses apparitions, jamais douteux,
+    vide = réplique supprimée ; puis ``edits`` : retouches d'une apparition, qui l'emportent. État resté sans texte omis,
+    et signalé avec son horodatage s'il n'a pas été relu."""
     fixes = dict(correction_items(corrections))
     with session.use:  # un seul appel au moteur à la fois
         texts: dict[str, OcrText] = recognize_states(bitmap, session.engine(), language, cancel=cancel)
-    cues: list[OcrCue] = []
-    empty: list[float] = []
-    used: set[str] = set()
+    states = []
     for cue in bitmap.cues(observation_end_ms=observation_end_ms):
         key = cue.image or ""
-        if key in fixes:
-            used.add(key)
-            lines = tuple(line.strip() for line in fixes[key].splitlines() if line.strip())
-            if lines:
-                cues.append(OcrCue(cue.start_ms, cue.end_ms, lines, cue.position == "top", 1.0, key))
+        found = texts.get(key)
+        lines = (tuple(line.strip() for line in fixes[key].splitlines() if line.strip()) if key in fixes
+                 else found.lines if found is not None else ())
+        # États sans texte compris : une retouche peut leur en donner un.
+        states.append(replace(cue, text="\n".join(lines), plain=" ".join(lines), lines=lines))
+    track = EditedTrack(tuple(states), edits or CueEdits())
+    edited = {row.cue.cue_id: row for row in track.rows if row.edited}
+    cues: list[OcrCue] = []
+    empty: list[float] = []
+    for cue in track.cues:
+        row = edited.get(cue.cue_id)
+        origins = track.origins(row) if row is not None else (cue,)
+        unread = [origin for origin in origins if origin.image not in fixes]  # jamais relues
+        if not cue.lines:
+            empty += [cue.start_ms] if unread else []
             continue
-        text = texts.get(key)
-        if text is None or not text.lines:
-            empty.append(cue.start_ms)
-            continue
-        cues.append(OcrCue(cue.start_ms, cue.end_ms, text.lines, cue.position == "top", text.weakest, key))
+        recognized = cue.lines == tuple(line for origin in origins for line in origin.lines)
+        weakest = min((texts[origin.image or ""].weakest for origin in unread if origin.lines), default=1.0)
+        cues.append(OcrCue(cue.start_ms, cue.end_ms, cue.lines, cue.position == "top",
+                           weakest if recognized else 1.0, origins[0].image or ""))
     warnings = [ITALICS_WARNING] if cues else []
     if empty:
         shown = ", ".join(_clock(ms) for ms in empty[:10]) + (" …" if len(empty) > 10 else "")
         warnings.append(f"OCR : {len(empty)} image(s) sans texte reconnu, réplique(s) omise(s) ({shown}).")
-    if orphans := len(set(fixes) - used):
+    if orphans := len(set(fixes) - {cue.image for cue in states}):
         warnings.append(f"OCR : {orphans} correction(s) sans image correspondante dans la piste, ignorée(s).")
+    warnings += [group.warning for group in track.ignored]
     return OcrTrackText(tuple(cues), tuple(empty), tuple(warnings))
 
 
@@ -175,14 +186,17 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
                    language: str, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
                    observation_end_ms: float | None = None, cancel_event: threading.Event | None = None,
                    keep_origin: bool = False, srt: bool | None = None, entry_language: str = "",
-                   corrections: Corrections | None = None, origin_ns: int | None = None) -> TextArtifact:
+                   corrections: Corrections | None = None, edits: CueEdits | None = None,
+                   origin_ns: int | None = None) -> TextArtifact:
     """Piste image de ``source`` reconnue par OCR et écrite dans ``destination`` : Matroska ``S_TEXT/UTF8`` placé
     comme l'artefact image recalé (axe source de la piste → sortie par ``calibration``), ou SRT (``srt``, défaut :
     extension ``.srt``). ``keep_origin`` : fichier autonome, comme
     :func:`core.subtitles.bitmap_artifact.write_retimed_bitmap` (instants relatifs au départ du média ;
     ``observation_end_ms`` sur ce même axe) ;
-    ``entry_language`` : langue imposée à la piste écrite ; ``corrections`` : textes relus (:func:`ocr_track_text`) ;
-    ``origin_ns`` : comme pour :func:`~core.subtitles.bitmap_artifact.write_retimed_bitmap`. OCR indisponible : :class:`OcrUnavailable` ; annulation : ``SubtitleSyncError``."""
+    ``entry_language`` : langue imposée à la piste écrite ; ``corrections`` et ``edits`` : textes relus et
+    retouches, sur l'axe source (:func:`ocr_track_text`) ; ``origin_ns`` : comme pour
+    :func:`~core.subtitles.bitmap_artifact.write_retimed_bitmap`. OCR indisponible : :class:`OcrUnavailable` ;
+    annulation : ``SubtitleSyncError``."""
     from core.workflows.sync_calibration import SyncCalibration
 
     from .bitmap_artifact import source_track
@@ -201,7 +215,7 @@ def write_ocr_text(source: Path, stream: int | str | None, calibration, destinat
                 observation_end_ms -= bitmap.standalone_origin_ns / 1_000_000
         cancel = None if cancel_event is None else cancel_event.is_set
         text = ocr_track_text(bitmap, session, language or bitmap.language, observation_end_ms=observation_end_ms,
-                              cancel=cancel, corrections=corrections)
+                              cancel=cancel, corrections=corrections, edits=edits)
         placed = projected(text, calibration)
         if not placed:
             return TextArtifact(None, text, text.warnings)

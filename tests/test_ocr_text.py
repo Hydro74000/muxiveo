@@ -209,3 +209,77 @@ def test_doubt_warning_lists_every_doubtful_cue(tmp_path: Path) -> None:
     cues = tuple(OcrCue(index * 1000.0, index * 1000.0 + 500, ("?",), False, 0.1, f"k{index}") for index in range(12))
     warning = doubt_warning(OcrTrackText(cues, (), ()))
     assert warning is not None and "12 réplique(s)" in warning and "00:00:11" in warning and "…" not in warning
+
+
+def test_edits_of_one_appearance_prevail_over_the_correction_of_its_image(tmp_path: Path) -> None:
+    from core.subtitles.cue_edits import CueEdits, CueGroup, CueKey, CueOrigin, EditedTrack
+
+    def shown(text) -> list:
+        return [(cue.start_ms, cue.end_ms, "/".join(cue.lines), cue.top, cue.doubtful) for cue in text.cues]
+
+    path = tmp_path / "repete.sup"
+    same = show([[1] * 60] * 12)
+    path.write_bytes(sup((0.0, clear()), (1.0, same), (2.0, clear()), (3.0, same), (4.0, clear()),
+                         (5.0, show([[1] * 33] * 12)), (6.0, clear()), (7.0, show([[1] * 20] * 12)), (8.0, clear())))
+    bitmap = load_bitmap_track(path)
+    states = bitmap.cues()
+    repeated, unreadable = states[0].image, states[2].image
+    assert states[1].image == repeated
+    track = EditedTrack(tuple(states))
+
+    def then(operation) -> None:
+        nonlocal track
+        track = EditedTrack(track.source, operation)
+
+    # Bornes de la première apparition, texte de la seconde, texte de l'image non reconnue, dernière supprimée.
+    then(track.retimed(track.rows[0], end_ms=2_500))
+    then(track.with_text(track.rows[1], "Autre"))
+    then(track.with_text(track.rows[2], "Lu à la main"))
+    then(track.without_rows([track.rows[3]]))
+    text = ocr_track_text(bitmap, _session(), "fre", edits=track.edits)
+    assert shown(text) == [(1000.0, 2500.0, "Pardon ?", False, True), (3000.0, 4000.0, "Autre", False, False),
+                           (5000.0, 6000.0, "Lu à la main", False, False)]
+    assert text.empty_ms == () and text.warnings == (ITALICS_WARNING,)
+    # Correction de l'image : partout, sauf là où l'apparition a son propre texte ; vide, elle ne supprime pas celle-ci.
+    corrected = ocr_track_text(bitmap, _session(), "fre", edits=track.edits, corrections={repeated: "Pardon."})
+    assert shown(corrected)[:2] == [(1000.0, 2500.0, "Pardon.", False, False), (3000.0, 4000.0, "Autre", False, False)]
+    removed = ocr_track_text(bitmap, _session(), "fre", edits=track.edits, corrections={repeated: "", unreadable: ""})
+    assert shown(removed) == [(3000.0, 4000.0, "Autre", False, False), (5000.0, 6000.0, "Lu à la main", False, False)]
+    assert removed.empty_ms == ()
+    # Retouche seulement de temps : l'image reste sans texte, signalée ; retouche sans réplique : signalée aussi.
+    lost = CueGroup((CueOrigin(CueKey("image:absente", (9_000,))),), ())
+    plain = EditedTrack(tuple(states))
+    edits = CueEdits((*plain.retimed(plain.rows[2], start_ms=4_500).groups, lost))
+    timed = ocr_track_text(bitmap, _session(), "fre", edits=edits)
+    assert timed.empty_ms == (4500.0,) and timed.warnings[-1].startswith("Retouche non appliquée à 00:00:09,000 : ")
+
+
+def test_split_and_merged_images_are_written(tmp_path: Path) -> None:
+    from core.subtitles.cue_edits import EditedTrack
+
+    source = _sup(tmp_path)
+    bitmap = load_bitmap_track(source)
+    # Édition sur les états seuls (texte non lu) : la réunion prend les textes reconnus, douteux compris.
+    track = EditedTrack(tuple(bitmap.cues()))
+    track = EditedTrack(track.source, track.split(track.rows[1], 3_700, "Où", "étiez-vous ?"))
+    track = EditedTrack(track.source, track.merged(track.rows[-2:]))
+    text = ocr_track_text(bitmap, _session(), "fre", edits=track.edits)
+    assert [(cue.start_ms, cue.end_ms, cue.lines, cue.top, cue.doubtful) for cue in text.cues] == [
+        (1000.0, 2000.0, ("Bonjour.",), False, False), (3000.0, 3700.0, ("Où",), True, False),
+        (3700.0, 4500.0, ("étiez-vous ?",), True, False), (6000.0, 9000.0, ("Pardon ?",), False, True)]
+    out = tmp_path / "sortie.srt"
+    write_ocr_text(source, None, None, out, session=_session(), language="fre", edits=track.edits)
+    assert "00:00:03,700 --> 00:00:04,500\n{\\an8}étiez-vous ?" in out.read_text(encoding="utf-8")
+
+
+def test_the_last_open_image_can_be_split_once_converted(tmp_path: Path) -> None:
+    from core.subtitles.cue_edits import EditedTrack
+
+    path = tmp_path / "ouvert.sup"
+    path.write_bytes(sup((0.0, clear()), (1.0, show([[1] * 20] * 12))))
+    bitmap = load_bitmap_track(path)
+    track = EditedTrack(tuple(bitmap.cues()))
+    edits = track.split(track.rows[0], 2_000, "Bon", "jour.")
+    text = ocr_track_text(bitmap, _session(), "fre", observation_end_ms=4000, edits=edits)
+    assert [(cue.start_ms, cue.end_ms, cue.lines) for cue in text.cues] == [
+        (1000.0, 2000.0, ("Bon",)), (2000.0, 4000.0, ("jour.",))]
