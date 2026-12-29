@@ -255,7 +255,10 @@ def test_edits_follow_each_track_to_the_job_the_api_contract_and_never_to_a_deci
     assert track.subtitle_edits is None
     apply_track_spec(track, {"subtitle_edits": CueEdits().to_dict()})
     assert track.subtitle_edits is None
-    specs[1]["subtitle_edits"]["groups"][0]["results"][0]["fin"] = 3
+    result = specs[1]["subtitle_edits"]["groups"][0]["results"][0]
+    result["text"] = " \n"  # vide pour le contrat : le schéma le refuse aussi
+    assert job_schema_errors(job)
+    result.update(text="Un", fin=3)
     assert unknown_job_keys(job)
     del specs[1]["subtitle_edits"]["version"]
     assert job_schema_errors(job)

@@ -930,6 +930,7 @@ def _write_retouched_text(info: FileInfo, plan: ExtractionPlan, track: Any, cand
     import tempfile
 
     from core.lang_tags import Rfc5646LanguageTags
+    from core.subtitles.sources import active_dispositions
     from core.workflows.common.audio_timestamps import standalone_subtitle_shift
     from core.workflows.common.sync_rewrite import SyncRewriteService, normalized_rewrite_codec
     from core.workflows.sync_calibration import SyncCalibration
@@ -948,7 +949,7 @@ def _write_retouched_text(info: FileInfo, plan: ExtractionPlan, track: Any, cand
         # Balise de la source telle quelle, sinon la langue relevée à l'inspection.
         language = ((track.raw or {}).get("tags") or {}).get("language") or Rfc5646LanguageTags.to_iso639_2(
             track.language or "") or "und"
-        flags = "+".join(name for name in ("default", "forced") if getattr(track, name)) or "0"
+        flags = "+".join(sorted(active_dispositions(track.raw))) or "0"
         service.wrap_subtitle_text(text, candidate, cancel_cb=cancelled, stream_args=[
             "-metadata:s:0", f"language={language}",
             *(["-metadata:s:0", f"title={track.title}"] if track.title else []), "-disposition:0", flags])

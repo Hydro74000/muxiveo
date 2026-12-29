@@ -54,7 +54,8 @@ _WATCH_S = 0.1
 class BitmapTrack:
     """Piste image lue : états d'écran, origine à retirer (ns, 0 si FFmpeg l'a retirée), lecteur, piste ; ``key`` :
     clé du magasin (``store.unpin(key)`` après un chargement épinglé) ; ``standalone_origin_ns`` : à ajouter à l'axe
-    source pour un fichier autonome, relatif au départ du média (sous-titres seuls : instants du fichier)."""
+    source pour un fichier autonome, relatif au départ du média (sous-titres seuls : instants du fichier) ; ``flags`` :
+    dispositions FFprobe actives (``default``, ``forced``…) ; ``title`` : titre de la piste."""
 
     track: PgsTrack | VobSubTrack
     origin_ns: int
@@ -64,6 +65,8 @@ class BitmapTrack:
     language: str = "und"
     key: Hashable | None = None
     standalone_origin_ns: int = 0
+    flags: frozenset[str] = frozenset()
+    title: str = ""
 
     def cues(self, *, track_key: str = "", observation_end_ms: float | None = None) -> list[SubtitleCue]:
         """États d'écran → répliques sur l'axe source (ms)."""
@@ -326,7 +329,13 @@ def _read(path: Path, entry: dict, payload: dict, route: str, *, ffmpeg: str, ca
     reading = round(ffmpeg_input_origin(payload, [index], ffmpeg=ffmpeg) * 1_000_000_000)
     return BitmapTrack(track, 0 if route == "ffmpeg" else reading, route, codec, index, language,
                        standalone_origin_ns=round(standalone_subtitle_shift(payload, index, ffmpeg=ffmpeg)
-                                                  * 1_000_000_000))
+                                                  * 1_000_000_000),
+                       flags=active_dispositions(entry), title=str((entry.get("tags") or {}).get("title") or ""))
+
+
+def active_dispositions(entry: dict | None) -> frozenset[str]:
+    """Dispositions actives d'un flux FFprobe."""
+    return frozenset(name for name, active in ((entry or {}).get("disposition") or {}).items() if active)
 
 
 def read_bitmap_track(path: Path, stream: int | str | None = None, *, ffmpeg: str = "ffmpeg",

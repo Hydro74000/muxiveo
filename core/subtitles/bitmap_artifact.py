@@ -12,7 +12,9 @@ from pathlib import Path
 from core.matroska.content_encoding import decoded_track_entry, entry_without
 from core.matroska.ebml import binary_element, string_element, uint_element
 from core.matroska.ids import (
-    CODEC_ID_ID, CODEC_PRIVATE_ID, DEFAULT_DURATION_ID, LANGUAGE_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID,
+    CODEC_ID_ID, CODEC_PRIVATE_ID, DEFAULT_DURATION_ID, FLAG_COMMENTARY_ID, FLAG_DEFAULT_ID, FLAG_FORCED_ID,
+    FLAG_HEARING_IMPAIRED_ID, FLAG_ORIGINAL_ID, FLAG_VISUAL_IMPAIRED_ID, LANGUAGE_ID, NAME_ID, TRACK_NUMBER_ID,
+    TRACK_TYPE_ID, TRACK_UID_ID,
 )
 from core.matroska.mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaMuxTrack
 from core.matroska.reader import MatroskaBlock, MatroskaReader, MatroskaTrack
@@ -30,6 +32,9 @@ from .vobsub import VOBSUB_CODEC_ID, VobSubParams, VobSubScreenState, VobSubTrac
 _SUBTITLE_TRACK_TYPE = 0x11
 _BITMAP_CODEC_IDS = frozenset({PGS_CODEC_ID, VOBSUB_CODEC_ID})
 _SUP_PTS_MAX = 0xFFFFFFFF
+#: Dispositions FFprobe et leur drapeau Matroska.
+_FLAG_IDS = {"forced": FLAG_FORCED_ID, "hearing_impaired": FLAG_HEARING_IMPAIRED_ID,
+             "visual_impaired": FLAG_VISUAL_IMPAIRED_ID, "original": FLAG_ORIGINAL_ID, "comment": FLAG_COMMENTARY_ID}
 
 
 @dataclass(frozen=True)
@@ -192,7 +197,8 @@ def bitmap_track_entry(track: MatroskaTrack) -> MatroskaTrack:
 
 
 def source_track(source: Path, bitmap: BitmapTrack) -> MatroskaTrack:
-    """TrackEntry de la source Matroska lue en natif, sinon construite (codec, langue, CodecPrivate VobSub)."""
+    """TrackEntry de la source Matroska lue en natif, sinon construite (codec, langue, titre, drapeaux,
+    CodecPrivate VobSub)."""
     if bitmap.reader == "matroska":
         return MatroskaReader(source).tracks()[bitmap.stream_index]
     pgs = bitmap.codec == PGS_CODEC
@@ -201,8 +207,17 @@ def source_track(source: Path, bitmap: BitmapTrack) -> MatroskaTrack:
     raw = (uint_element(TRACK_NUMBER_ID, 1) + uint_element(TRACK_UID_ID, 1)
            + uint_element(TRACK_TYPE_ID, _SUBTITLE_TRACK_TYPE) + string_element(CODEC_ID_ID, codec_id)
            + (binary_element(CODEC_PRIVATE_ID, private) if private else b"")
-           + string_element(LANGUAGE_ID, bitmap.language or "und"))
-    return MatroskaTrack(1, 1, _SUBTITLE_TRACK_TYPE, codec_id, private, "", bitmap.language or "und", "", raw)
+           + string_element(LANGUAGE_ID, bitmap.language or "und")
+           + (string_element(NAME_ID, bitmap.title) if bitmap.title else b"")
+           # Toujours écrit : absent, une piste Matroska est « par défaut ».
+           + uint_element(FLAG_DEFAULT_ID, int("default" in bitmap.flags))
+           + b"".join(uint_element(flag_id, 1) for name, flag_id in _FLAG_IDS.items() if name in bitmap.flags))
+    return MatroskaTrack(
+        1, 1, _SUBTITLE_TRACK_TYPE, codec_id, private, "", bitmap.language or "und", bitmap.title, raw,
+        flag_default="default" in bitmap.flags, flag_forced="forced" in bitmap.flags,
+        flag_hearing_impaired="hearing_impaired" in bitmap.flags,
+        flag_visual_impaired="visual_impaired" in bitmap.flags,
+        flag_original="original" in bitmap.flags, flag_commentary="comment" in bitmap.flags)
 
 
 def _idx_header(params: VobSubParams) -> bytes:

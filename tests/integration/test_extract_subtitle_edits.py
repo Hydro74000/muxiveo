@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,10 +15,13 @@ from core.inspector import FileInspector
 from core.jobs import extract as ex
 from core.jobs.constants import EXIT_VALIDATION, EXIT_WORKFLOW
 from core.jobs.errors import JobError
+from core.matroska.mux_plan import MatroskaMuxPlan, MatroskaMuxTrack
 from core.matroska.reader import MatroskaReader
+from core.matroska.writer import MatroskaWriter
 from core.ocr.engine import OcrSession, SimulatedOcrEngine
 from core.service import ApiError, call
 from core.service.catalog import CATALOG
+from core.subtitles.bitmap_artifact import source_track
 from core.subtitles.cue_edits import CueEdits, EditedTrack
 from core.subtitles.cues import read_subtitle_cues
 from core.subtitles.sources import load_bitmap_track
@@ -71,11 +75,12 @@ def test_the_matroska_copy_keeps_the_language_title_and_flags(tmp_path, qt_app) 
     source = tmp_path / "film.mkv"
     raw = _text_film(tmp_path, "in.srt", SRT).rename(tmp_path / "brut.mkv")
     _ffmpeg("-i", str(raw), "-map", "0", "-c", "copy", "-metadata:s:s:0", "language=fre", "-metadata:s:s:0",
-            "title=Forcés", "-disposition:s:0", "forced", str(source))
+            "title=Forcés", "-disposition:s:0", "forced+hearing_impaired+comment", str(source))
     edits = _retouched(EditedTrack.of(read_subtitle_cues(source, 1)))
     output = _extract(source, tmp_path / "o.mks", edits=edits, container=True)
     (track,) = FileInspector().inspect(output).subtitle_tracks
     assert (track.title, track.forced, track.default) == ("Forcés", True, False)
+    assert track.raw["disposition"]["hearing_impaired"] and track.raw["disposition"]["comment"]
     assert MatroskaReader(output).tracks()[0].language == MatroskaReader(source).tracks()[1].language == "fre"
 
 
@@ -90,6 +95,25 @@ def test_a_retouched_image_track_stays_an_image_track(tmp_path, qt_app, containe
     assert [(round(state.start_ns / 1e6), round((state.end_ns or 0) / 1e6)) for state in states] == [
         (1000, 3500), (6000, 7000)]
     assert len(warnings) == 1 and "texte, scission et fusion sans effet" in warnings[0]
+
+
+def test_an_image_track_read_outside_matroska_keeps_its_flags(tmp_path, qt_app) -> None:
+    """Drapeaux et titre de l'extraction ordinaire : absent, FlagDefault vaudrait « par défaut »."""
+    source = tmp_path / "piste.sup"
+    source.write_bytes(sup((1000, show()), (3000, clear()), (6000, show()), (7000, clear())))
+    edits = _retouched(EditedTrack(tuple(load_bitmap_track(source, None).cues())))
+    plain = _extract(source, tmp_path / "copie.mks", container=True)
+    edited = _extract(source, tmp_path / "retouche.mks", edits=edits, container=True)
+    (before,), (after,) = (FileInspector().inspect(path).subtitle_tracks for path in (plain, edited))
+    assert after.raw["disposition"] == before.raw["disposition"] and not after.default
+    bitmap = replace(load_bitmap_track(source, None), title="Forcés", flags=frozenset({"default", "forced", "comment"}))
+    write = tmp_path / "drapeaux.mks"
+    track = source_track(source, bitmap)
+    MatroskaWriter().write(MatroskaMuxPlan(output=write, packets=iter(()), tracks=(
+        MatroskaMuxTrack(source, track, 1, 1, patch_language=False, patch_name=False, patch_flags=False),)))
+    (written,) = MatroskaReader(write).tracks()
+    assert [(item.name, item.flag_default, item.flag_forced, item.flag_commentary, item.flag_hearing_impaired)
+            for item in (track, written)] == [("Forcés", True, True, True, False)] * 2
 
 
 def test_a_converted_track_takes_its_edits(tmp_path, qt_app) -> None:

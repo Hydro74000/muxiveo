@@ -166,7 +166,7 @@ def subtitle_edits_schema() -> dict[str, Any]:
         **bounds}, "Réplique d'origine ; bornes : celles retouchées (absentes : celles du fichier).")
     result = closed(["first", "last"], {
         "first": {"type": "integer", "minimum": 0}, "last": {"type": "integer", "minimum": 0}, **bounds,
-        "text": {"type": "string", "minLength": 1, "description": "Texte écrit (absent : celui des origines)."},
+        "text": {"type": "string", "pattern": "\\S", "description": "Texte écrit (absent : celui des origines)."},
         "top": {"type": "boolean", "description": "Affichée en haut de l'image."}},
         "Réplique écrite, tirée des origines de rang first à last du groupe.")
     group = closed(["origins", "results"], {
