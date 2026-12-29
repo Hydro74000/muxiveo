@@ -64,6 +64,10 @@
 * **Taille cible des encodeurs matériels en une seule passe.** L'encodage était fait deux fois.
 * **Moins de mémoire vive avec le moteur vidéo**, environ 0,4 Go de moins en 4K.
 
+### Interface en néerlandais
+
+* L'interface, les messages et l'aide de la ligne de commande sont traduits en néerlandais. La langue se choisit dans Paramètres › Interface.
+
 ### HDR10+ Advanced identifié
 
 * **Un marquage par piste.** Les fichiers qui portent du HDR10+ Advanced à côté du HDR10+ sont reconnus et affichés « HDR10+ Adv » dans les panneaux, les profils et les noms de sortie. Il reste tel quel en copie ; seul le HDR10+ est repris lors d'un réencodage.
@@ -150,6 +154,10 @@
 * **Disk space announced before encoding.** The space needed is computed for each disk: a write that cannot fit is stopped before it starts, a mere estimate gives a warning, and a full disk is clearly reported.
 * **Target size on hardware encoders in a single pass.** The video used to be encoded twice.
 * **Less memory used with the video engine**, about 0.4 GB less in 4K.
+
+### Dutch interface
+
+* The interface, the messages and the command-line help are translated into Dutch. The language is chosen in Settings › Interface.
 
 ### HDR10+ Advanced identified
 

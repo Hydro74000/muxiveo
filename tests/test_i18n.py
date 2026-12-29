@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from pathlib import Path
 
 from PySide6.QtWidgets import QComboBox, QTabWidget, QWidget
@@ -54,6 +55,14 @@ def _assert_catalog_entries(strings: list[tuple[Path, int, str]]) -> None:
         if text not in catalog or "fra" not in catalog[text] or "eng" not in catalog[text]
     ]
     assert missing == []
+
+
+def test_i18n_translations_keep_the_parameters_of_their_source():
+    """Un paramètre perdu ou renommé dans une traduction ferait disparaître sa valeur à l'écran."""
+    parameters = re.compile(r"\{[A-Za-z_]\w*\}")
+    wrong = [f"{language}: {source!r}" for source, values in _locale_catalog().items()
+             for language, text in values.items() if set(parameters.findall(text)) != set(parameters.findall(source))]
+    assert wrong == []
 
 
 def test_i18n_catalog_covers_translate_text_literals():
