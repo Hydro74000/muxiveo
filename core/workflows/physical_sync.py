@@ -83,6 +83,8 @@ def played_pieces(calibration: SyncCalibration, crossfade_ms: float = 80) -> lis
     covered = rendered = 0.0  # fin en sortie : de tout segment (recouvrement rogné), du dernier joué (silence à ajouter)
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
     for index, segment in enumerate(segments):
+        if not segment.played:
+            continue
         stop = segments[index + 1].start_ms * ratio if index + 1 < len(segments) else None
         start = max(segment.start_ms * ratio, covered - segment.shift_ms, -segment.shift_ms)
         if stop is not None:
@@ -218,7 +220,7 @@ def _origin_fold(calibration: SyncCalibration, origin_ms: float) -> float:
     coupé avant le départ réel de la sortie native (-origine) ; le reste devient un décalage
     d'assemblage (jamais des secondes de silence ajoutées)."""
     ratio = calibration.cadence_mismatch.time_stretch_ratio if calibration.cadence_mismatch else 1.0
-    earliest = min(segment.start_ms * ratio + segment.shift_ms for segment in calibration.segments)
+    earliest = min(segment.start_ms * ratio + segment.shift_ms for segment in calibration.segments if segment.played)
     return min(float(origin_ms), max(0.0, -earliest))
 
 

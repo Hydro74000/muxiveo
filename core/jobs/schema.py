@@ -121,7 +121,8 @@ def calibration_schema() -> dict[str, Any]:
     """Calibration de synchro (contrat ``sync-calibration``) : champs requis ; autres champs libres."""
     free: dict[str, Any] = {}
     segment: dict[str, Any] = {"type": "object", "required": ["start_ms", "shift_ms"], "additionalProperties": free,
-                               "properties": {"start_ms": {"type": "number"}, "shift_ms": {"type": "number"}}}
+                               "properties": {"start_ms": {"type": "number"}, "shift_ms": {"type": "number"},
+                                              "played": {"type": "boolean", "description": "false : partie retirée."}}}
     return {
         "type": "object",
         "required": ["segments"],

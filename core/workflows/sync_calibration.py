@@ -1,7 +1,8 @@
 """Contrat temporel commun : temps donneur (ms) -> temps référence (ms)."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import math
 from typing import Any
@@ -15,14 +16,21 @@ NEGLIGIBLE_SYNC_MS = 5
 _EDIT_TOLERANCE_MS = 1e-6
 # Composition : jonctions arrondies à la microseconde, recalculées à travers une cadence.
 _COMPOSE_TOLERANCE_MS = 0.01
-# Partie retirée en tête d'une piste (`on_axis`) : placée aussi loin avant zéro, un décalage ne la ramène pas.
-_REMOVED_MARGIN_MS = 60_000.0
 
 
 @dataclass(frozen=True)
 class SyncSegment:
     start_ms: float
     shift_ms: float
+    # Faux : partie de la cible retirée quel que soit le décalage (début de piste, `on_axis`) ; `shift_ms` = celui de la
+    # reprise, pour que le départ affiché et réglé soit celui qu'on entend.
+    played: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"start_ms": self.start_ms, "shift_ms": self.shift_ms}
+        if not self.played:
+            data["played"] = False
+        return data
 
 
 @dataclass(frozen=True)
@@ -55,6 +63,8 @@ class SyncCalibration:
                     or segment.start_ms <= previous):
                 raise ValueError("Segments invalides : temps finis et strictement croissants requis.")
             previous = segment.start_ms
+        if not self.segments[-1].played:
+            raise ValueError("Segments invalides : le dernier est toujours joué.")
         if not math.isfinite(self.confidence) or not 0 <= self.confidence <= 1:
             raise ValueError("Confiance invalide.")
         if not math.isfinite(self.cadence_pitch_factor) or self.cadence_pitch_factor <= 0:
@@ -112,7 +122,7 @@ class SyncCalibration:
             "version": 1,
             "kind": "sync-calibration",
             "timebase": "donor-ms",
-            "segments": [asdict(s) for s in self.segments],
+            "segments": [segment.to_dict() for segment in self.segments],
             "confidence": self.confidence,
             "samples": list(self.samples),
         }
@@ -156,7 +166,7 @@ class SyncCalibration:
                 except ImportError:
                     pitch_analysis = pitch_payload
             return cls(
-                tuple(SyncSegment(float(s["start_ms"]), float(s["shift_ms"]))
+                tuple(SyncSegment(float(s["start_ms"]), float(s["shift_ms"]), s.get("played") is not False)
                       for s in payload["segments"]),
                 float(payload.get("confidence", 1)),
                 tuple(samples),
@@ -179,8 +189,8 @@ class SyncCalibration:
         ``output_ms`` : ``o = d × r + s`` donne ``s' = s + output − donor × r``, débuts de segment + ``donor``
         (``donor_ms`` ≥ 0 : un début de segment ne passe jamais avant celui du premier)."""
         ratio = self._stretch_ratio()
-        segments = tuple(SyncSegment(segment.start_ms + donor_ms if index else 0.0,
-                                     segment.shift_ms + output_ms - donor_ms * ratio)
+        segments = tuple(replace(segment, start_ms=segment.start_ms + donor_ms if index else 0.0,
+                                 shift_ms=segment.shift_ms + output_ms - donor_ms * ratio)
                          for index, segment in enumerate(self.segments))
         return replace(self, segments=segments)
 
@@ -193,18 +203,18 @@ class SyncCalibration:
         if self.axis_lead_ms is None or not self.changes_timeline:
             return replace(self, axis_lead_ms=float(lead_ms))
         ratio, delta = self._stretch_ratio(), lead_ms - self.axis_lead_ms
-        moved = [SyncSegment(segment.start_ms - delta, segment.shift_ms + delta * ratio) for segment in self.segments]
+        moved = [replace(segment, start_ms=segment.start_ms - delta, shift_ms=segment.shift_ms + delta * ratio)
+                 for segment in self.segments]
         # Jonctions antérieures au départ de la piste : seul le segment en cours y compte encore.
         current = max(index for index, segment in enumerate(self.segments) if index == 0 or segment.start_ms <= delta)
-        head = [SyncSegment(0.0, moved[current].shift_ms)]
+        head = [replace(moved[current], start_ms=0.0)]
         if current:
             start, played = next((start, index) for start, _stop, index in self.output_ranges() if index >= current)
             resume = (start - moved[played].shift_ms) / ratio
             if resume > _EDIT_TOLERANCE_MS:
-                # Départ dans une partie coupée : elle le reste jusqu'à la reprise (segment sans sortie), même si la
-                # piste est ensuite décalée à la main.
+                # Départ dans une partie coupée : elle le reste jusqu'à la reprise, même si la piste est ensuite décalée.
                 current = played
-                head = [SyncSegment(0.0, -resume * ratio - _REMOVED_MARGIN_MS),
+                head = [SyncSegment(0.0, moved[played].shift_ms, played=False),
                         SyncSegment(resume, moved[played].shift_ms)]
         return replace(self, segments=_merged([*head, *moved[current + 1:]]), axis_lead_ms=float(lead_ms))
 
@@ -226,12 +236,15 @@ class SyncCalibration:
         """Plages de sortie (ms) effectivement occupées par chaque segment : (début, fin, index).
 
         Même règle que `physical_sync.audio_filter` : rien avant 0 ; après un saut négatif, le
-        début du segment suivant est retiré ; après un saut positif, l'intervalle reste en silence.
+        début du segment suivant est retiré ; après un saut positif, l'intervalle reste en silence ;
+        segment non joué : absent, sans rien recouvrir.
         """
         ratio = self._stretch_ratio()
         ranges: list[tuple[float, float, int]] = []
         previous_end = 0.0
         for index, segment in enumerate(self.segments):
+            if not segment.played:
+                continue
             start = segment.start_ms * ratio + segment.shift_ms
             stop = (self.segments[index + 1].start_ms * ratio + segment.shift_ms
                     if index + 1 < len(self.segments) else math.inf)
@@ -288,9 +301,9 @@ class SyncCalibration:
         if not math.isfinite(shift_ms):
             raise ValueError("Décalage invalide.")
         delta = float(shift_ms) - self.segments[index].shift_ms
-        segments = tuple(segment if position < index else SyncSegment(segment.start_ms, segment.shift_ms + delta)
+        segments = tuple(segment if position < index else replace(segment, shift_ms=segment.shift_ms + delta)
                          for position, segment in enumerate(self.segments))
-        return replace(self, segments=segments)
+        return replace(self, segments=_removed_head(segments))
 
     def with_edit(self, output_start_ms: float, output_end_ms: float, *, silence: bool) -> SyncCalibration:
         """Ajoute une coupe (sortie de la section supprimée) ou un silence de la longueur de la section.
@@ -335,7 +348,7 @@ class SyncCalibration:
     def _shifted_from(self, index: int, delta: float) -> SyncCalibration:
         """Saut de la jonction `index` modifié (silence élargi ou réduit), suite décalée d'autant."""
         segments = [
-            segment if i < index else SyncSegment(segment.start_ms, segment.shift_ms + delta)
+            segment if i < index else replace(segment, shift_ms=segment.shift_ms + delta)
             for i, segment in enumerate(self.segments)
         ]
         return replace(self, segments=_merged(segments), quick_check=False)
@@ -345,7 +358,7 @@ class SyncCalibration:
         segments = [
             *self.segments[:index + 1],
             SyncSegment(donor, self.segments[index].shift_ms + delta),
-            *(SyncSegment(s.start_ms, s.shift_ms + delta) for s in self.segments[index + 1:]),
+            *(replace(s, shift_ms=s.shift_ms + delta) for s in self.segments[index + 1:]),
         ]
         return replace(self, segments=_merged(segments), quick_check=False)
 
@@ -365,25 +378,28 @@ class SyncCalibration:
         next_start = self.segments[index + 1].start_ms if index + 1 < len(self.segments) else math.inf
         # Coupe jusqu'à la jonction suivante : ce segment reprend lui-même la suite.
         resumed = [SyncSegment(resume, segment.shift_ms - length)] if resume < next_start - _EDIT_TOLERANCE_MS else []
+        # Coupe qui prolonge un début déjà retiré : retirée comme lui.
+        extends_head = index > 0 and donor <= segment.start_ms and not any(s.played for s in self.segments[:index])
         segments = [
             *self.segments[:index],
             *([segment] if donor > segment.start_ms else []),
-            SyncSegment(donor, resume_after - donor * ratio - removed),
+            SyncSegment(donor, resume_after - donor * ratio - removed, played=not extends_head),
             *resumed,
-            *(SyncSegment(s.start_ms, s.shift_ms - length) for s in self.segments[index + 1:]),
+            *(replace(s, shift_ms=s.shift_ms - length) for s in self.segments[index + 1:]),
         ]
         return replace(self, segments=_merged(segments), quick_check=False)
 
     def without_junction(self, index: int) -> SyncCalibration:
-        """Retire la jonction `index` (≥ 1) ; les segments suivants perdent son saut."""
+        """Retire la jonction `index` (≥ 1) ; les segments suivants perdent son saut ; un début retiré est rendu."""
         if not 1 <= index < len(self.segments):
             raise ValueError("Jonction inexistante.")
         jump = self.segments[index].shift_ms - self.segments[index - 1].shift_ms
         segments = [
-            *self.segments[:index],
-            *(SyncSegment(segment.start_ms, segment.shift_ms - jump) for segment in self.segments[index + 1:]),
+            *self.segments[:index - 1],
+            replace(self.segments[index - 1], played=self.segments[index].played),
+            *(replace(segment, shift_ms=segment.shift_ms - jump) for segment in self.segments[index + 1:]),
         ]
-        return replace(self, segments=tuple(segments), quick_check=False)
+        return replace(self, segments=_removed_head(segments), quick_check=False)
 
     @staticmethod
     def format_timestamp(ms: float) -> str:
@@ -410,7 +426,10 @@ class SyncCalibration:
         prev_shift = 0.0
         for i, segment in enumerate(self.segments):
             ts = self.format_timestamp(segment.start_ms)
-            if i == 0:
+            if not segment.played:
+                lines.append(f"Segment {i + 1} : retiré, reprise à "
+                             f"{self.format_timestamp(self.segments[i + 1].start_ms)}")
+            elif i == 0:
                 lines.append(f"Segment 1 : départ à {ts} -> décalage {segment.shift_ms:+.1f} ms")
             else:
                 delta = segment.shift_ms - prev_shift
@@ -433,6 +452,8 @@ class SyncCalibration:
         scaled_end = end_ms * ratio
         previous_end = 0.0
         for index, segment in enumerate(self.segments):
+            if not segment.played:
+                continue
             # Premier segment ouvert vers le passé : une réplique antérieure au départ de sa source (instant négatif
             # d'une extraction ASS) est placée par son décalage, rognée à zéro seulement en sortie.
             seg_start = segment.start_ms * ratio if index else -math.inf
@@ -446,11 +467,20 @@ class SyncCalibration:
             previous_end = max(previous_end, seg_stop + segment.shift_ms)
 
 
-def _merged(segments: list[SyncSegment]) -> tuple[SyncSegment, ...]:
+def _removed_head(segments: Sequence[SyncSegment]) -> tuple[SyncSegment, ...]:
+    """Début retiré en un seul segment, au décalage de la reprise : le départ affiché et réglé est celui qu'on entend."""
+    first = next(index for index, segment in enumerate(segments) if segment.played)
+    if not first:
+        return tuple(segments)
+    return (replace(segments[0], shift_ms=segments[first].shift_ms), *segments[first:])
+
+
+def _merged(segments: Sequence[SyncSegment]) -> tuple[SyncSegment, ...]:
     """Jonctions sans saut retirées : deux segments consécutifs de même décalage n'en font qu'un."""
     result: list[SyncSegment] = []
-    for segment in segments:
-        if result and abs(segment.shift_ms - result[-1].shift_ms) < 1e-9:
+    for segment in _removed_head(segments):
+        if (result and segment.played == result[-1].played
+                and abs(segment.shift_ms - result[-1].shift_ms) < 1e-9):
             continue
         result.append(segment)
     return tuple(result)
@@ -525,9 +555,9 @@ def _increasing(segments: list[SyncSegment]) -> tuple[SyncSegment, ...]:
     for segment in segments:
         start = round(segment.start_ms, 3)
         if result and start <= result[-1].start_ms:
-            result[-1] = SyncSegment(result[-1].start_ms, segment.shift_ms)
+            result[-1] = replace(segment, start_ms=result[-1].start_ms)
             continue
-        result.append(SyncSegment(start, segment.shift_ms))
+        result.append(replace(segment, start_ms=start))
     return _merged(result)
 
 
@@ -555,7 +585,8 @@ def compose_calibrations(inner: SyncCalibration, outer: SyncCalibration) -> Sync
         reference_start = segment.start_ms * inner_ratio + segment.shift_ms
         reference_stop = stop * inner_ratio + segment.shift_ms
         resume = max(reference_start, reached)
-        reached = max(reached, reference_stop)
+        if segment.played:
+            reached = max(reached, reference_stop)
         current = max(i for i, start in enumerate(outer_starts)
                       if i == 0 or start <= resume + _COMPOSE_TOLERANCE_MS)
         if resume > reference_start:
@@ -563,12 +594,14 @@ def compose_calibrations(inner: SyncCalibration, outer: SyncCalibration) -> Sync
             while current not in played and current + 1 < len(outer.segments):
                 current += 1
         pieces.append(SyncSegment(segment.start_ms,
-                                  segment.shift_ms * outer_ratio + outer.segments[current].shift_ms))
+                                  segment.shift_ms * outer_ratio + outer.segments[current].shift_ms,
+                                  segment.played and outer.segments[current].played))
         for following in range(current + 1, len(outer.segments)):
             if outer_starts[following] >= reference_stop - _COMPOSE_TOLERANCE_MS:
                 break
             pieces.append(SyncSegment((outer_starts[following] - segment.shift_ms) / inner_ratio,
-                                      segment.shift_ms * outer_ratio + outer.segments[following].shift_ms))
+                                      segment.shift_ms * outer_ratio + outer.segments[following].shift_ms,
+                                      segment.played and outer.segments[following].played))
     # Mesures ponctuelles relatives à la référence : valables telles quelles seulement si elle n'est pas déplacée.
     unchanged = outer.active_cadence is None and outer.segments == (SyncSegment(0, 0.0),)
     return SyncCalibration(

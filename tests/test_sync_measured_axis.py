@@ -14,6 +14,7 @@ from core.workflows.audio_sync import AudioSyncReviewRequired, AudioSyncTrack
 from core.workflows.audio_sync_scan import AudioSyncScanner
 from core.workflows.cadence import CadenceMismatch, CadenceType
 from core.workflows.common.audio_timestamps import measured_axis_lead_ms, stream_axis_lead_ms
+from core.workflows.physical_sync import played_pieces
 from core.workflows.remux_mapping import track_sync_payload
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
 from core.workflows.subtitle_sync_scan import SubtitleSyncScanner
@@ -89,11 +90,50 @@ def test_a_track_starting_in_a_segment_entirely_removed_starts_with_the_next_one
     assert moved.donor_time_ms(5_000) == pytest.approx(500)
 
 
-def test_a_removed_start_never_comes_back_when_the_track_is_shifted_by_hand():
-    cut = SyncCalibration((SyncSegment(0, 250), SyncSegment(500, -1_350)), axis_lead_ms=0.0)
+INF = float("inf")
+
+
+def _ranges(calibration):
+    return [(start, stop) for start, stop, _index in calibration.output_ranges()]
+
+
+@pytest.mark.parametrize("cadence", [None, _PAL])
+def test_a_removed_start_never_comes_back_whatever_the_edit(cadence):
+    """Début retiré = segment non joué, au décalage de la reprise : aucun réglage ne le rend, le départ réglé est vrai."""
+    cut = SyncCalibration((SyncSegment(0, 250), SyncSegment(500, -1_350)), axis_lead_ms=0.0, cadence_mismatch=cadence)
     late = cut.on_axis(1_000.0)
-    assert [(start, stop) for start, stop, _index in late.output_ranges()] == [(750, float("inf"))]
-    assert [(start, stop) for start, stop, _index in shifted(late, 40).output_ranges()] == [(790, float("inf"))]
+    (start, _stop), = _ranges(late)
+    head = late.segments[0]
+    assert not head.played and head.shift_ms == late.segments[1].shift_ms
+    for moved, delta in ((shifted(late, 60_040), 60_040), (late.with_segment_shift(0, 0), -head.shift_ms),
+                         (late.with_segment_shift(1, 0), -head.shift_ms), (late.with_start_offset(0), -head.shift_ms),
+                         (compose_calibrations(late, SyncCalibration.linear(40)), 40),
+                         (late.with_edit(0, 500, silence=True), 500)):
+        assert _ranges(moved) == [(pytest.approx(start + delta), INF)]
+        assert moved.segments[0].shift_ms == moved.segments[1].shift_ms == pytest.approx(head.shift_ms + delta)
+        assert SyncCalibration.from_dict(moved.to_dict()) == moved
+        assert [piece.index for piece in played_pieces(moved)] == [1]
+        assert list(moved.source_intervals(0, late.segments[1].start_ms - 1)) == []
+    assert list(shifted(late, 60_040).source_intervals(-400, -100)) == []
+    assert "retiré, reprise" in "\n".join(late.summary_lines())
+
+
+def test_a_removed_start_is_extended_by_a_cut_and_given_back_with_its_junction():
+    late = SyncCalibration((SyncSegment(0, 100, played=False), SyncSegment(1_000, 100)))
+    longer = late.with_edit(1_100, 1_300, silence=False)
+    assert longer.segments == (SyncSegment(0, -100, played=False), SyncSegment(1_200, -100))
+    assert _ranges(late.without_junction(1)) == [(100, INF)] and late.without_junction(1).segments[0].played
+    assert "played" not in SyncCalibration.linear(5).to_dict()["segments"][0]
+    with pytest.raises(ValueError):
+        SyncCalibration((SyncSegment(0, 0, played=False),))
+
+
+def test_a_reference_starting_late_keeps_its_removed_start_through_a_composition():
+    """Contenu de la cible placé sur le début retiré de la référence : absent de la sortie, comme lui."""
+    reference = SyncCalibration((SyncSegment(0, -900, played=False), SyncSegment(1_000, -900)))
+    for shift in (0, 300, -200):
+        composed = compose_calibrations(SyncCalibration.linear(shift), reference)
+        assert _ranges(composed) == [(100, INF)] and composed.segments[0].shift_ms == shift - 900
 
 
 def test_an_axis_is_kept_whole_only_by_a_track_starting_before_the_first_junction():

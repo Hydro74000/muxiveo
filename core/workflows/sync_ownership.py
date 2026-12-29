@@ -26,7 +26,7 @@ from core.workflows.common.sync_rewrite import (
     normalized_rewrite_codec,
     sync_rewrite_forced_offset,
 )
-from core.workflows.sync_calibration import SyncCalibration, SyncSegment
+from core.workflows.sync_calibration import SyncCalibration
 
 SYNC_OWN_USER = "user"
 SYNC_OWN_PROTECTED = "protected"
@@ -278,7 +278,7 @@ def shifted(calibration: SyncCalibration, delta_ms: float) -> SyncCalibration:
     recomposition (une référence à décalage constant)."""
     if not delta_ms:
         return calibration
-    return replace(calibration, segments=tuple(SyncSegment(segment.start_ms, segment.shift_ms + delta_ms)
+    return replace(calibration, segments=tuple(replace(segment, shift_ms=segment.shift_ms + delta_ms)
                                                for segment in calibration.segments))
 
 

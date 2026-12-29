@@ -43,7 +43,7 @@ def describe(calibration: SyncCalibration) -> dict[str, Any]:
     return {
         "calibration": calibration.to_dict(),
         "summary": calibration.summary_lines(),
-        "segments": [{"index": index, "start_ms": segment.start_ms, "shift_ms": segment.shift_ms}
+        "segments": [{"index": index, **segment.to_dict()}
                      for index, segment in enumerate(calibration.segments)],
         "output_ranges": [{"start_ms": start, "end_ms": stop, "segment": index}
                           for start, stop, index in calibration.output_ranges()],
