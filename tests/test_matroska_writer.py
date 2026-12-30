@@ -630,3 +630,38 @@ def test_slow_track_does_not_widen_the_duration_check(tmp_path: Path) -> None:
         assert _duration_errors(output, summary) == []
         early = replace(summary, max_packet_timestamp_ns=2_200_000_000, declared_end_ns=2_220_000_000)
         assert _duration_errors(output, early)
+
+
+def test_probe_finds_a_long_last_image_far_from_the_end(tmp_path: Path) -> None:
+    """Image de 400 s : la dernière, loin avant les derniers Clusters, finit quand même après l'audio."""
+    output = tmp_path / "slides.mkv"
+    tracks = [_declared_track(1, "V_MPEG4/ISO/AVC", 400_000_000_000), _declared_track(2, "A_AAC", 100_000_000, 2)]
+    audio = [MatroskaMuxPacket(2, MatroskaBlock(2, at, 0x80, b"a")) for at in range(0, 400_000, 100)]
+    packets = [MatroskaMuxPacket(1, MatroskaBlock(1, 0, 0x80, b"v")), *audio[:600],
+               MatroskaMuxPacket(1, MatroskaBlock(1, 60_000, 0x80, b"v")), *audio[600:]]
+    summaries = _summaries(output, tracks, packets)
+    assert len(MatroskaReader(output).cluster_elements()) > 10
+    for summary in summaries:
+        assert summary.declared_end_ns == 460_000_000_000
+        assert _duration_errors(output, summary) == []
+
+
+def test_probe_reads_no_extra_cluster_at_usual_frame_rates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Piste vidéo finie avant l'audio à 25 i/s : seuls le début et la fin sont lus."""
+    output = tmp_path / "short.mkv"
+    tracks = [_declared_track(1, "V_MPEG4/ISO/AVC", 40_000_000), _declared_track(2, "A_AAC", 100_000_000, 2)]
+    packets = [MatroskaMuxPacket(1, MatroskaBlock(1, 0, 0x80, b"v")),
+               *(MatroskaMuxPacket(2, MatroskaBlock(2, at, 0x80, b"a")) for at in range(0, 400_000, 100))]
+    MatroskaWriter().write(MatroskaMuxPlan(output, tuple(tracks), tuple(packets)))
+    reader = MatroskaReader(output)
+    total = len(reader.cluster_elements())
+    scanned: list[int] = []
+    original = MatroskaReader.block_summaries
+
+    def counted(self, *, workers=1, clusters=None):
+        scanned.append(len(clusters))
+        return original(self, workers=workers, clusters=clusters)
+
+    monkeypatch.setattr(MatroskaReader, "block_summaries", counted)
+    assert _probe_packet_validation(reader, {1, 2}, workers=1).track_numbers == {1, 2}
+    assert total > 8 and scanned == [8, total]

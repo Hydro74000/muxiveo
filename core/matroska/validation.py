@@ -256,8 +256,20 @@ def _probe_packet_validation(
             declared_end_ns = max(
                 declared_end_ns, block.timestamp_ns + declared * max(1, block.frame_count))
 
+    earliest_ns: int | None = None
     for block in reader.block_summaries(clusters=clusters[-_TAIL_CLUSTER_PROBE:], workers=workers):
         account(block)
+        earliest_ns = min(earliest_ns if earliest_ns is not None else block.timestamp_ns, block.timestamp_ns)
+
+    # Piste absente de la fin mais aux images longues (une par minute) : la dernière peut encore finir après
+    # tout le reste. Clusters remontés tant que c'est possible, donc aucun aux cadences usuelles.
+    for cluster in reversed(clusters[:-_TAIL_CLUSTER_PROBE]):
+        longest_ns = max((ns for number, ns in default_duration_ns.items() if number not in seen), default=0)
+        if earliest_ns is not None and earliest_ns + longest_ns <= max(max_packet_timestamp_ns or 0, declared_end_ns):
+            break
+        for block in reader.block_summaries(clusters=[cluster]):
+            account(block)
+            earliest_ns = min(earliest_ns if earliest_ns is not None else block.timestamp_ns, block.timestamp_ns)
 
     remaining = set(media_numbers) - seen
     if remaining:
