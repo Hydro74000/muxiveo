@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass
 from fractions import Fraction
@@ -48,4 +49,14 @@ def raw_frame_rate(source: Path, ffprobe: str = "ffprobe", *,
     return RawFrameRate(exact or rate, exact is not None)
 
 
-__all__ = ["RawFrameRate", "raw_frame_rate"]
+def segment_frame_rate(annexb: bytes, ffprobe: str = "ffprobe", *,
+                       cancel_event: threading.Event | None = None) -> Fraction | None:
+    """Cadence déclarée par un extrait HEVC (jeux de paramètres et une image) ; None s'il n'en déclare pas."""
+    with tempfile.TemporaryDirectory(prefix="raw_rate_") as folder:
+        sample = Path(folder) / "sequence.hevc"
+        sample.write_bytes(annexb)
+        rate = raw_frame_rate(sample, ffprobe, cancel_event=cancel_event)
+    return rate.value if rate is not None and rate.declared else None
+
+
+__all__ = ["RawFrameRate", "raw_frame_rate", "segment_frame_rate"]

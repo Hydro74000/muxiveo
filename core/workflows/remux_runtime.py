@@ -10,6 +10,7 @@ from typing import Callable
 
 from core.output_commit import OutputCommitError, publish_candidate, reserve_candidate
 from core.runner import TaskCancelledError, TaskSignals
+from core.subprocess_utils import ProbeCancelledError
 from core.workflows.common.validation_override import ValidationOverride, validate_final_output
 from core.workdir import (
     download_tmdb_cover,
@@ -125,7 +126,7 @@ class RemuxRuntimeRunner:
                 dated_config = prepare_raw_hevc(
                     run_config, tmp_dir, ffmpeg=cb.ffmpeg_bin, ffprobe=cb.ffprobe_bin, dovi_tool=cb.dovi_tool_bin,
                     run=lambda command, label: cb.run_cmd(command, cwd, label, signals.progress.emit, signals),
-                    cancelled=signals._cancel_event.is_set, log=cb.log, progress=signals.progress.emit,
+                    cancel=signals._cancel_event, log=cb.log, progress=signals.progress.emit,
                 )
                 from core.workflows.remux_bluray_dovi import (
                     bluray_dovi_video_positions, prepare_remux_bluray_dovi, validate_bluray_dovi_output,
@@ -419,7 +420,7 @@ class RemuxRuntimeRunner:
                 # Même contrat que le backend natif : le chemin produit (le
                 # journal ffmpeg est déjà diffusé via `progress`).
                 signals.finished.emit(str(run_config.output))
-            except (TaskCancelledError, MatroskaWriteCancelled, HevcStreamCancelled):
+            except (TaskCancelledError, MatroskaWriteCancelled, HevcStreamCancelled, ProbeCancelledError):
                 # Nettoyage tolérant : une OSError ici (fichier verrouillé, nom
                 # invalide sous Windows) priverait l'appelant du signal terminal.
                 if candidate is not None:

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from core.inspector import FileInspector
+from core.matroska.hevc.access_units import iter_hevc_access_units
 from core.workflows import remux_raw_video
 from core.workflows.remux import RemuxWorkflow
 from core.workflows.remux_models import RemuxConfig, SourceInput, TrackEntry
@@ -102,6 +103,33 @@ def test_undeclared_rate_is_reported(tmp_path: Path, media) -> None:
     assert state["failed"] is None, state["failed"]
     assert sorted(_packets(output, "v:0")) == [40 * rank for rank in range(FRAMES)]
     assert any(text.startswith("WARN") and "sans_cadence.hevc" in text for text in messages)
+
+
+def test_stream_cut_on_an_open_gop_starts_at_its_first_shown_picture(tmp_path: Path, media) -> None:
+    """Coupe sur une CRA : ses RASL, sans références, ne sont affichées par aucun lecteur ; les dater retardait
+    toute la vidéo."""
+    units = list(iter_hevc_access_units(media["images_b"]))
+    cut = next(index for index, unit in enumerate(units) if any(nal.nal_type == 21 for nal in unit.nal_units))
+    source = tmp_path / "coupe.hevc"
+    source.write_bytes(b"".join(unit.payload for unit in units[cut:]))
+    output, state, _messages = _remux(tmp_path, "native", [source])
+    assert state["failed"] is None, state["failed"]
+    pictures = _pictures(output)
+    assert pictures == _pictures(source) and len(pictures) < len(units) - cut
+    assert sorted(_packets(output, "v:0")) == pytest.approx([rank * 1001 / 24 for rank in range(len(pictures))], abs=1)
+
+
+def test_joined_streams_keep_their_own_rates(tmp_path: Path, media) -> None:
+    second = tmp_path / "30.hevc"
+    _run("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30", "-frames:v", FRAMES, "-pix_fmt",
+         "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", f"{_X265}:bframes=3", second)
+    source = tmp_path / "deux.hevc"
+    source.write_bytes(media["images_b"].read_bytes() + second.read_bytes())
+    output, state, _messages = _remux(tmp_path, "native", [source])
+    assert state["failed"] is None, state["failed"]
+    joint = FRAMES * 1001 / 24
+    assert sorted(_packets(output, "v:0")) == pytest.approx(
+        [rank * 1001 / 24 for rank in range(FRAMES)] + [joint + rank * 1000 / 30 for rank in range(FRAMES)], abs=1)
 
 
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])

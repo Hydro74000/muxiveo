@@ -62,7 +62,7 @@ from core.workflows.remux_plan import (
     select_mux_backend,
 )
 from core.workflows.remux_plan import _metadata_carrier_stream
-from core.subprocess_utils import subprocess_text_kwargs
+from core.subprocess_utils import ProbeCancelledError, subprocess_text_kwargs
 from core.workdir import (
     download_tmdb_cover,
     normalized_tmdb_cover_filename,
@@ -592,7 +592,7 @@ def run_native_remux(
             runtime_config = replace(config, extra_attachments=relocated_attachments)
             dated_config = prepare_raw_hevc(
                 runtime_config, process_work_dir, ffmpeg=ffmpeg_bin, ffprobe=ffprobe_bin, dovi_tool=dovi_tool_bin,
-                run=_run_external, cancelled=signals._cancel_event.is_set, log=log, progress=signals.progress.emit,
+                run=_run_external, cancel=signals._cancel_event, log=log, progress=signals.progress.emit,
             )
             runtime_plan = plan if dated_config is runtime_config else None  # HEVC brut remplacé par son MKV daté
             runtime_config = dated_config
@@ -967,7 +967,7 @@ def run_native_remux(
             except Exception as exc:
                 log("WARN", f"Post-traitement (NFO) échoué après commit : {exc}")
             signals.finished.emit(str(runtime_config.output))
-        except (TaskCancelledError, MatroskaWriteCancelled, HevcStreamCancelled):
+        except (TaskCancelledError, MatroskaWriteCancelled, HevcStreamCancelled, ProbeCancelledError):
             # Le writer supprime lui-même son candidat réservé : aucun chemin
             # `.partial` calculé n'est supprimé ici (il pourrait être celui d'un autre job).
             signals.cancelled.emit()
