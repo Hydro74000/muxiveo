@@ -34,10 +34,10 @@ from core.workflows.common.audio_timestamps import (
     adjust_input_seek, adjust_input_timestamp, input_seeks, offset_seek_corrections, preroll_input_offset,
     probe_timestamp_payload, timestamp_seconds,
 )
+from core.raw_video import raw_frame_rate
 from core.runner import CommandError, TaskCancelledError, TaskSignals, ToolRunner
 from core.subprocess_utils import (
     run_cancellable_capture,
-    run_detection,
     subprocess_text_kwargs,
 )
 from core.subtitle_codec import plan_subtitle_codec
@@ -4650,24 +4650,12 @@ class EncodeWorkflow(QObject):
         key = self._source_cache_key(source)
         if key is not None and key in cache:
             return cache[key]
-        try:
-            result = run_detection(
-                [self._ffprobe_path(), "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
-                 "-show_entries", "packet=duration:stream=time_base,r_frame_rate", "-of", "json", str(source)],
-                cancel_event=self._probe_cancel_event, timeout=20, capture_output=True, check=False,
-                **subprocess_text_kwargs())
-            payload = json.loads(result.stdout or "{}")
-            stream, ticks = payload["streams"][0], int(payload["packets"][0]["duration"])
-            rate = 1 / (Fraction(stream["time_base"]) * ticks)
-            declared = Fraction(str(stream.get("r_frame_rate") or "0").replace("/0", "/1"))
-            # Durée arrondie au tick (144 i/s) : cadence déclarée, ou sa moitié (H.264 l'annonce par champ).
-            rate = next((exact for exact in (declared, declared / 2) if exact and abs(exact / rate - 1) <= Fraction(1, ticks)),
-                        rate)
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
+        found = raw_frame_rate(source, self._ffprobe_path(), cancel_event=self._probe_cancel_event)
+        if found is None:
             return ""
         if key is not None:
-            cache[key] = f"{rate.numerator}/{rate.denominator}"
-        return f"{rate.numerator}/{rate.denominator}"
+            cache[key] = str(found)
+        return str(found)
 
     def resolve_source_color_transfer(self, config: EncodeConfig) -> EncodeConfig:
         """Renseigne transfert, profondeur et capacité matérielle depuis les sondes en cache."""

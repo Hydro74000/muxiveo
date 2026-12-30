@@ -36,6 +36,7 @@ from core.workflows.remux_sync_rewrite import (
 )
 from core.matroska.contract import MatroskaOutputContract, without_expected_attachment
 from core.matroska.validation import MatroskaPacketValidation, scan_interleave, validate_matroska_output
+from core.matroska.hevc.access_units import HevcStreamCancelled
 from core.matroska.writer import MatroskaWriteCancelled
 from core.workflows.common.track_statistics import derive_output_statistics
 from core.workflows.remux_plan import passthrough_source_refs
@@ -45,6 +46,7 @@ from core.workflows.common.audio_timestamps import offset_seek_corrections
 from core.workflows.remux_mapping import MappedTrack, offset_input_specs_from_mapped_tracks
 from core.workflows.remux_models import RemuxConfig, RemuxError
 from core.workflows.remux_plan import MuxExecutionPlan
+from core.workflows.remux_raw_video import failure_message, prepare_raw_hevc
 from core.workflows.remux_sync import (
     decide_strict_interleave_with_prescan as _decide_strict_interleave_with_prescan_helper,
 )
@@ -120,11 +122,20 @@ class RemuxRuntimeRunner:
                     process_dir=process_work_dir,
                 )
                 run_config = replace(config, extra_attachments=relocated_attachments)
+                dated_config = prepare_raw_hevc(
+                    run_config, tmp_dir, ffmpeg=cb.ffmpeg_bin, ffprobe=cb.ffprobe_bin, dovi_tool=cb.dovi_tool_bin,
+                    run=lambda command, label: cb.run_cmd(command, cwd, label, signals.progress.emit, signals),
+                    cancelled=signals._cancel_event.is_set, log=cb.log, progress=signals.progress.emit,
+                )
                 from core.workflows.remux_bluray_dovi import (
                     bluray_dovi_video_positions, prepare_remux_bluray_dovi, validate_bluray_dovi_output,
                 )
                 from core.workflows.remux_plan import plan_remux
 
+                if dated_config is not run_config:  # HEVC brut remplacé par son MKV daté
+                    run_config = dated_config
+                    plan = plan_remux(run_config, ffmpeg_bin=cb.ffmpeg_bin, ffprobe_bin=cb.ffprobe_bin)
+                    output_contract = plan.output_contract
                 dovi_positions = bluray_dovi_video_positions(run_config)
                 if dovi_positions:
                     cb.log("INFO", "Préparation des couches Dolby Vision Blu-ray.")
@@ -408,7 +419,7 @@ class RemuxRuntimeRunner:
                 # Même contrat que le backend natif : le chemin produit (le
                 # journal ffmpeg est déjà diffusé via `progress`).
                 signals.finished.emit(str(run_config.output))
-            except (TaskCancelledError, MatroskaWriteCancelled):
+            except (TaskCancelledError, MatroskaWriteCancelled, HevcStreamCancelled):
                 # Nettoyage tolérant : une OSError ici (fichier verrouillé, nom
                 # invalide sous Windows) priverait l'appelant du signal terminal.
                 if candidate is not None:
@@ -420,7 +431,7 @@ class RemuxRuntimeRunner:
             except Exception as exc:
                 if candidate is not None:
                     remove_path(candidate)
-                signals.failed.emit(str(exc), exc)
+                signals.failed.emit(failure_message(config, exc), exc)
             finally:
                 try:
                     if chapter_meta_file is not None:

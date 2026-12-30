@@ -37,6 +37,7 @@ from core.matroska.mux_plan import (
 )
 from core.matroska.ids import CHAPTERS_ID
 from core.matroska.reader import MatroskaReader
+from core.matroska.hevc.access_units import HevcStreamCancelled
 from core.matroska.assembly import canonical_attachment_output_name
 from core.matroska.contract import without_expected_attachment
 from core.matroska.validation import MatroskaPacketValidation, validate_matroska_output
@@ -78,6 +79,7 @@ from core.workflows.common.audio_timestamps import (
     matroska_input_origin,
     measured_copy_origin,
 )
+from core.workflows.remux_raw_video import failure_message, prepare_raw_hevc
 from core.workflows.remux_sync_rewrite import (
     NativeRewrite,
     SyncRewriteSettings,
@@ -588,6 +590,12 @@ def run_native_remux(
                 process_dir=process_work_dir,
             )
             runtime_config = replace(config, extra_attachments=relocated_attachments)
+            dated_config = prepare_raw_hevc(
+                runtime_config, process_work_dir, ffmpeg=ffmpeg_bin, ffprobe=ffprobe_bin, dovi_tool=dovi_tool_bin,
+                run=_run_external, cancelled=signals._cancel_event.is_set, log=log, progress=signals.progress.emit,
+            )
+            runtime_plan = plan if dated_config is runtime_config else None  # HEVC brut remplacé par son MKV daté
+            runtime_config = dated_config
             # Chaque Matroska lu directement recalé sur son départ (règle du muxage FFmpeg et de l'analyse de synchro).
             runtime_config, native_origins = with_native_origins(
                 runtime_config, ffprobe_bin, signals._cancel_event.is_set)
@@ -674,7 +682,7 @@ def run_native_remux(
                     log_step(2, "Réécriture réelle des décalages audio/sous-titres (assemblage natif)")
                 _check_cancel()
             require_conversions_done(prepared_config)
-            execution_plan = (plan if prepared_config is runtime_config else None) or plan_remux(
+            execution_plan = (runtime_plan if prepared_config is runtime_config else None) or plan_remux(
                 prepared_config, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin,
             )
             log("INFO", "Backend Matroska natif multi-pistes sélectionné (plan v1).")
@@ -959,12 +967,12 @@ def run_native_remux(
             except Exception as exc:
                 log("WARN", f"Post-traitement (NFO) échoué après commit : {exc}")
             signals.finished.emit(str(runtime_config.output))
-        except (TaskCancelledError, MatroskaWriteCancelled):
+        except (TaskCancelledError, MatroskaWriteCancelled, HevcStreamCancelled):
             # Le writer supprime lui-même son candidat réservé : aucun chemin
             # `.partial` calculé n'est supprimé ici (il pourrait être celui d'un autre job).
             signals.cancelled.emit()
         except Exception as exc:
-            signals.failed.emit(str(exc), exc)
+            signals.failed.emit(failure_message(config, exc), exc)
         finally:
             stream_inputs.close()
             if canonical_root is not None:

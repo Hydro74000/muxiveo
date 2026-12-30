@@ -39,11 +39,12 @@ from core.bluray import (
 )
 from core.bluray_dovi import BluRayDolbyVision, detect_bluray_dolby_vision
 from core.dovi_profile_detector import DoviProfileDetector
-from core.file_types import RAW_HEVC_SUFFIXES
+from core.file_types import RAW_ANNEXB_SUFFIXES, RAW_HEVC_SUFFIXES
 from core.frame_count import frame_count_is_plausible, stream_duration_s, stream_fps
 from core.lang_tags import Rfc5646LanguageTags
 from core.matroska.reader import MatroskaReader
 from core.mediainfo_tracks import match_video_track
+from core.raw_video import raw_frame_rate
 from core.subprocess_utils import ProbeCancelledError, run_probe
 
 
@@ -561,6 +562,14 @@ class FileInspector:
         raw = self._run_ffprobe(path)
         probe_source_key = self._source_cache_key(path)
         info = self._parse_ffprobe(path, raw)
+        if path.suffix.lower() in RAW_ANNEXB_SUFFIXES and info.video_tracks:
+            # Flux brut : FFprobe annonce toujours 25 i/s en moyenne, faute d'horodatages.
+            try:
+                rate = raw_frame_rate(path, str(self._ffprobe), cancel_event=self._cancel_event)
+            except ProbeCancelledError as exc:
+                raise InspectionCancelled(path, "inspection annulée") from exc
+            if rate is not None:
+                info.video_tracks[0].frame_rate = str(rate)
         info.ffprobe_json = raw
         if source_key == probe_source_key:
             info.ffprobe_source_key = source_key

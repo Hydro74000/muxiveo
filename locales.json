@@ -17478,5 +17478,40 @@
     "fra": "Extrait non produit.",
     "eng": "Excerpt not produced.",
     "nld": "Fragment niet gemaakt."
+  },
+  "{name}, flux sans horodatage : images datées par Muxiveo avant le muxage, à la cadence du flux et dans leur ordre d'affichage.": {
+    "fra": "{name}, flux sans horodatage : images datées par Muxiveo avant le muxage, à la cadence du flux et dans leur ordre d'affichage.",
+    "eng": "{name}, stream without timestamps: Muxiveo times its frames before muxing, at the stream's frame rate and in display order.",
+    "nld": "{name}, stream zonder tijdstempels: Muxiveo dateert de beelden vóór het muxen, met de beeldsnelheid van de stream en in weergavevolgorde."
+  },
+  "Flux vidéo brut illisible : {name}": {
+    "fra": "Flux vidéo brut illisible : {name}",
+    "eng": "Unreadable raw video stream: {name}",
+    "nld": "Onleesbare ruwe videostream: {name}"
+  },
+  "{name} n'indique aucune cadence : 25 images/s supposées. Vérifiez la durée et la synchronisation de la sortie.": {
+    "fra": "{name} n'indique aucune cadence : 25 images/s supposées. Vérifiez la durée et la synchronisation de la sortie.",
+    "eng": "{name} does not state a frame rate: 25 fps assumed. Check the duration and synchronization of the output.",
+    "nld": "{name} vermeldt geen beeldsnelheid: 25 beelden/s aangenomen. Controleer de duur en de synchronisatie van de uitvoer."
+  },
+  "Espace insuffisant dans le dossier de travail pour préparer {name} ({size:.1f} Gio requis).": {
+    "fra": "Espace insuffisant dans le dossier de travail pour préparer {name} ({size:.1f} Gio requis).",
+    "eng": "Not enough space in the work folder to prepare {name} ({size:.1f} GiB required).",
+    "nld": "Onvoldoende ruimte in de werkmap om {name} voor te bereiden ({size:.1f} GiB vereist)."
+  },
+  "{name} : flux sans horodatage, images datées à {rate} images/s.": {
+    "fra": "{name} : flux sans horodatage, images datées à {rate} images/s.",
+    "eng": "{name}: stream without timestamps, frames timed at {rate} fps.",
+    "nld": "{name}: stream zonder tijdstempels, beelden gedateerd met {rate} beelden/s."
+  },
+  "Préparation de {name} : {percent} %": {
+    "fra": "Préparation de {name} : {percent} %",
+    "eng": "Preparing {name}: {percent}%",
+    "nld": "{name} voorbereiden: {percent}%"
+  },
+  "{name} est un flux H.264 brut à images B, sans horodatage : il ne peut pas être copié tel quel. Placez-le d'abord dans un MKV ou un MP4, ou réencodez-le dans le panneau Encodage.": {
+    "fra": "{name} est un flux H.264 brut à images B, sans horodatage : il ne peut pas être copié tel quel. Placez-le d'abord dans un MKV ou un MP4, ou réencodez-le dans le panneau Encodage.",
+    "eng": "{name} is a raw H.264 stream with B-frames and no timestamps: it cannot be copied as is. Place it in an MKV or MP4 first, or re-encode it in the Encoding panel.",
+    "nld": "{name} is een ruwe H.264-stream met B-beelden en zonder tijdstempels: hij kan niet ongewijzigd worden gekopieerd. Plaats hem eerst in een MKV of MP4, of codeer hem opnieuw in het paneel Codering."
   }
 }

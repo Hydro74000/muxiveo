@@ -49,6 +49,7 @@ from core.workflows.remux_models import (
 from core.workflows.remux_backend import (
     FfmpegRemuxBackend, NativeMatroskaBackend,
 )
+from core.workflows.remux_raw_video import planned_raw_hevc, raw_hevc_sources
 from core.workflows.remux_sync_rewrite import SyncRewriteSettings
 from core.workflows.remux_plan import (
     MuxExecutionPlan,
@@ -299,17 +300,25 @@ class RemuxWorkflow(QObject):
         )
 
     def planned_command(self, config: RemuxConfig) -> list[str]:
-        """Commande FFmpeg du muxage final : vidéos Dolby Vision Blu-ray lues dans leur P7 préparée."""
+        """Commande FFmpeg du muxage final : vidéos préparées (P7 Blu-ray, HEVC brut daté) lues dans leur MKV."""
         from core.workflows.remux_bluray_dovi import planned_remux_bluray_dovi
 
-        return self.build_command(planned_remux_bluray_dovi(config))
+        return self.build_command(planned_raw_hevc(planned_remux_bluray_dovi(config)))
 
     def preview_command(self, config: RemuxConfig) -> str:
         from core.workflows.remux_bluray_dovi import (
             PLANNED_WORK_DIR, bluray_dovi_video_positions, planned_remux_bluray_dovi,
         )
 
-        reference = _preview_remux_command_helper(planned_remux_bluray_dovi(config), build_command=self.build_command)
+        planned = planned_raw_hevc(planned_remux_bluray_dovi(config))
+        reference = _preview_remux_command_helper(planned, build_command=self.build_command)
+        for source in raw_hevc_sources(config):
+            reference = "\n".join((
+                preview_comment(translate_text(
+                    "{name}, flux sans horodatage : images datées par Muxiveo avant le muxage, à la cadence du flux "
+                    "et dans leur ordre d'affichage.", name=source.path.name)),
+                reference,
+            ))
         if bluray_dovi_video_positions(config):
             reference = "\n".join((
                 preview_comment(translate_text(
@@ -345,11 +354,14 @@ class RemuxWorkflow(QObject):
         from core.workflows.remux_bluray_dovi import bluray_dovi_video_positions, planned_remux_bluray_dovi
 
         report = self.backend_report(config)
-        if positions := bluray_dovi_video_positions(config):
-            # Backend décidé sur le job ; préparations (canonicalisation…) sans la BL, lue dans la P7.
-            planned = self.backend_report(planned_remux_bluray_dovi(config))
+        positions = bluray_dovi_video_positions(config)
+        prepared = planned_raw_hevc(planned_remux_bluray_dovi(config))
+        if prepared is not config:
+            # Backend décidé sur le job ; préparations (canonicalisation…) sans la vidéo préparée par Muxiveo.
+            planned = self.backend_report(prepared)
             for key in ("preparation_commands", "preparation_actions"):
                 report[key] = planned.get(key) or []
+        if positions:
             report["bluray_dovi_video_positions"] = list(positions)
         if report["selected_backend"] == "ffmpeg":
             return {
