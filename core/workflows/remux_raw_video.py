@@ -24,7 +24,7 @@ from core.matroska.hevc.poc import PocError
 from core.matroska.hevc.raw_stream import raw_hevc_timestamps, write_raw_hevc_mkv
 from core.matroska.mux_plan import deterministic_source_identity
 from core.matroska.reader import MatroskaReader, MatroskaTrack
-from core.raw_video import RawFrameRate, raw_frame_rate, segment_frame_rate
+from core.raw_video import RawFrameRate, raw_frame_rate, raw_rate_args, segment_frame_rate
 from core.workflows.common.ffmpeg_runtime import matroska_output_args
 from core.workflows.remux_models import RemuxConfig, RemuxError, SourceInput
 from core.workflows.remux_plan import participating_source_indexes, selected_tracks_by_source
@@ -98,7 +98,7 @@ def _signalled(source: Path, track: MatroskaTrack, rate: Fraction, detector: Dov
 
 def raw_hevc_header_command(source: Path, output: Path, rate: RawFrameRate | int, ffmpeg: str) -> list[str]:
     """MKV de la première image : en-tête de piste (dimensions, couleurs, hvcC) écrit par FFmpeg."""
-    return [ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-r", str(rate), "-i", str(source),
+    return [ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error", *raw_rate_args(rate), "-i", str(source),
             "-map", "0:v:0", "-c", "copy", "-bsf:v", "setts=ts=N*DURATION", "-frames:v", "1",
             "-fflags", "+bitexact", *matroska_output_args(ffmpeg, output), str(output)]
 

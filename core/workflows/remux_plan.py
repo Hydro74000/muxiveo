@@ -22,6 +22,7 @@ from pathlib import Path
 
 from core.bluray import append_ffmpeg_input_args
 from core.output_commit import candidate_pattern
+from core.raw_video import raw_rate_args
 from core.subtitle_codec import plan_subtitle_codec
 from core.workflows.common.attachments import (
     ATTACHMENT_EXT_BY_MIME,
@@ -42,7 +43,7 @@ from core.matroska.contract import (
     ExpectedTrackFlags,
     MatroskaOutputContract,
 )
-from core.file_types import RAW_VIDEO_SUFFIXES
+from core.file_types import RAW_ANNEXB_SUFFIXES, RAW_VIDEO_SUFFIXES
 from core.matroska.reader import MatroskaReader
 from core.workdir import normalized_tmdb_cover_filename
 from core.workflows.remux_mapping import (
@@ -364,7 +365,8 @@ def build_canonicalization_command(
         display = next((track.display_info for track in source.tracks if track.track_type == "video"), "")
         fps_match = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:fps|FPS)", display)
         if fps_match:
-            command.extend(["-r", fps_match.group(1).replace(",", ".")])
+            rate = fps_match.group(1).replace(",", ".")
+            command.extend(raw_rate_args(rate) if source.path.suffix.lower() in RAW_ANNEXB_SUFFIXES else ["-r", rate])
     append_ffmpeg_input_args(command, source.path)
     if selected_streams is None:
         command.extend(["-map", "0"])

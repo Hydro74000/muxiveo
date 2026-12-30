@@ -21,7 +21,9 @@ on:
       - "core/workflows/**"
       - "core/bluray.py"
       - "core/github_release.py"
+      - "core/matroska/hevc/**"
       - "core/pipeline_command.py"
+      - "core/raw_video.py"
       - "core/runner.py"
       - "core/subprocess_utils.py"
       - "core/version.py"
@@ -194,6 +196,7 @@ jobs:
           tests/integration/test_encode_native_sync.py
           tests/integration/test_unified_hybrid_batch.py
           tests/integration/test_ts_constant_shift.py
+          tests/integration/test_remux_raw_hevc.py
           -W error::pytest.PytestUnhandledThreadExceptionWarning
           --junitxml=pytest-timestamps-${{ matrix.ffmpeg }}.xml
       - name: Test Dolby Vision sources, raw streams and multi-video inspection

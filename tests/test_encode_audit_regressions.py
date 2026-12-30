@@ -84,7 +84,7 @@ def test_vaapi_uploads_frames_from_inputs_without_hwaccel():
 
 def test_raw_annexb_input_gets_source_frame_rate():
     video = VideoEncodeSettings(codec="libx265", input_frame_rate="24000/1001")
-    assert raw_input_rate_args(video, Path("converted.hevc")) == ["-r", "24000/1001"]
+    assert raw_input_rate_args(video, Path("converted.hevc")) == ["-framerate", "24000/1001", "-r", "24000/1001"]
     assert raw_input_rate_args(video, Path("source.mkv")) == []
     assert raw_input_rate_args(VideoEncodeSettings(codec="libx265"), Path("converted.hevc")) == []
 

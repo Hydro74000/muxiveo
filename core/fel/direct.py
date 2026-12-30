@@ -125,7 +125,7 @@ class DirectFelCommand(PipelineCommand):
             first = self.original
             index = first.index("-i")
             before = list(first[1:index])
-            for flag in ("-hwaccel", "-hwaccel_device", "-hwaccel_output_format", "-f", "-r"):
+            for flag in ("-hwaccel", "-hwaccel_device", "-hwaccel_output_format", "-f", "-r", "-framerate"):
                 while flag in before:
                     pos = before.index(flag)
                     del before[pos:pos+2]

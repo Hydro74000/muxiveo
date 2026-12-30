@@ -28,6 +28,15 @@ class RawFrameRate:
         return f"{self.value.numerator}/{self.value.denominator}"
 
 
+def raw_rate_args(rate: object) -> list[str]:
+    """Options d'entrée FFmpeg d'un flux brut lu à ``rate`` i/s.
+
+    ``-r`` date les images ; ``-framerate`` règle la cadence annoncée de la piste, que ``-r`` seul laisse à 25 i/s
+    en copie avec FFmpeg 6.
+    """
+    return ["-framerate", str(rate), "-r", str(rate)]
+
+
 def raw_frame_rate(source: Path, ffprobe: str = "ffprobe", *,
                    cancel_event: threading.Event | None = None) -> RawFrameRate | None:
     """Cadence de ``source`` d'après son premier paquet ; None si illisible."""
@@ -59,4 +68,4 @@ def segment_frame_rate(annexb: bytes, ffprobe: str = "ffprobe", *,
     return rate.value if rate is not None and rate.declared else None
 
 
-__all__ = ["RawFrameRate", "raw_frame_rate", "segment_frame_rate"]
+__all__ = ["RawFrameRate", "raw_frame_rate", "raw_rate_args", "segment_frame_rate"]

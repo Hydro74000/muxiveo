@@ -12,6 +12,7 @@ from typing import Callable
 
 from core.bluray import append_ffmpeg_input_args
 from core.file_types import RAW_ANNEXB_SUFFIXES
+from core.raw_video import raw_rate_args
 from core.runner import TaskCancelledError, TaskSignals
 from core.pipeline_command import PipelineCommand
 from core.workflows.encode.domain import (
@@ -63,15 +64,15 @@ class VideoOnlyCommandBuilderCallbacks:
 
 
 def raw_input_rate_args(video: VideoEncodeSettings, source: Path | str) -> list[str]:
-    """``-r`` d'entrée pour un flux brut copié : sans lui, FFmpeg annonce 25 i/s quelle que soit la cadence réelle."""
+    """Cadence d'entrée d'un flux brut copié : sans lui, FFmpeg annonce 25 i/s quelle que soit la cadence réelle."""
     rate = str(getattr(video, "input_frame_rate", "") or "").strip()
     if rate and Path(source).suffix.lower() in RAW_ANNEXB_SUFFIXES:
-        return ["-r", rate]
+        return raw_rate_args(rate)
     return []
 
 
 def raw_source_rate_args(config: EncodeConfig, source: Path | str) -> list[str]:
-    """``-r`` d'une entrée ouverte par fichier : cadence relevée sur la piste brute copiée qu'elle porte."""
+    """Cadence d'une entrée ouverte par fichier : cadence relevée sur la piste brute copiée qu'elle porte."""
     for video in config.video_tracks or ([config.video] if config.video is not None else []):
         if Path(video.source_path or config.source) == Path(source) and (args := raw_input_rate_args(video, source)):
             return args

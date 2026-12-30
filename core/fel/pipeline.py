@@ -152,7 +152,7 @@ def with_fel_input(command: list[str], video: VideoEncodeSettings, threads: int 
     index = first.index("-i")
     # Le décodage appartient au moteur natif, pas à l'accélérateur de FFmpeg.
     before = first[:index]
-    for flag in ("-hwaccel", "-hwaccel_output_format", "-hwaccel_device", "-r", "-f"):
+    for flag in ("-hwaccel", "-hwaccel_output_format", "-hwaccel_device", "-r", "-framerate", "-f"):
         while flag in before:
             pos = before.index(flag)
             del before[pos:pos+2]

@@ -92,7 +92,9 @@ def test_raw_hevc_keeps_its_rate_and_its_pictures(tmp_path: Path, media, backend
     assert sorted(times) == pytest.approx([rank * 1001 / 24 for rank in range(FRAMES)], abs=1)
     assert (times != sorted(times)) == (name == "images_b")          # images B écrites dans l'ordre de décodage
     assert _pictures(output) == _pictures(media[name])               # même contenu, même ordre d'affichage
-    assert _packets(output, "a:0")[:3] == _packets(media["son"], "a:0")[:3]
+    sound, expected = _packets(output, "a:0")[:3], _packets(media["son"], "a:0")[:3]
+    # FFmpeg 6 ramène lui-même à zéro une amorce audio négative ; l'assembleur natif la garde partout.
+    assert sound == expected or (backend == "ffmpeg" and sound == [time - expected[0] for time in expected])
     stream = json.loads(_run("ffprobe", "-v", "error", "-show_streams", "-of", "json", output))["streams"][0]
     assert stream["avg_frame_rate"] == "24000/1001"
     assert not list((tmp_path / "work").rglob("raw_*"))
