@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -94,7 +95,9 @@ def test_raw_hevc_keeps_its_rate_and_its_pictures(tmp_path: Path, media, backend
     assert _pictures(output) == _pictures(media[name])               # même contenu, même ordre d'affichage
     sound, expected = _packets(output, "a:0")[:3], _packets(media["son"], "a:0")[:3]
     # FFmpeg 6 ramène lui-même à zéro une amorce audio négative ; l'assembleur natif la garde partout.
-    assert sound == expected or (backend == "ffmpeg" and sound == [time - expected[0] for time in expected])
+    if backend == "ffmpeg" and re.match(r"ffmpeg version n?6\.", _run("ffmpeg", "-version")):
+        expected = [time - expected[0] for time in expected]
+    assert sound == expected
     stream = json.loads(_run("ffprobe", "-v", "error", "-show_streams", "-of", "json", output))["streams"][0]
     assert stream["avg_frame_rate"] == "24000/1001"
     assert not list((tmp_path / "work").rglob("raw_*"))
