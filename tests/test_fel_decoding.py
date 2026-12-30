@@ -138,6 +138,15 @@ def test_measure_after_a_lost_gpu_uses_another_one(tmp_path):
     assert lib.passes[1]["device"] == ARC.uuid.encode()  # ni la carte perdue, ni l'iGPU en Lent
 
 
+def test_lost_card_known_by_uuid_spares_its_twin(tmp_path):
+    lib = _Lib(6, 0, lost=True)
+    engine = _engine(lib)
+    twin = dataclasses.replace(RTX, uuid="d" * 32)
+    engine.devices = lambda: (RTX, twin)  # type: ignore[method-assign]
+    engine.measure(tmp_path / "f.mkv", 0, tmp_path / "s.jsonl", device=RTX.uuid)
+    assert lib.passes[1]["device"] == twin.uuid.encode()
+
+
 def test_measure_failing_twice_reports_the_cause(tmp_path):
     lib = _Lib(6, 6)
     with pytest.raises(FelDecodeFailed, match="cause native"):
@@ -190,6 +199,20 @@ def test_capture_session_opening_failure_is_restarted_too():
     session.capture_pair(1.0, 1)
     assert lib.passes[1]["decode_guarantee"] == b"g0" and lib.passes[1]["device"] == ARC.uuid.encode()
     session.close()
+
+
+def test_capture_cancelled_during_the_failure_is_not_restarted():
+    """Annulation de l'analyse : seul l'événement partagé est levé, jamais ``cancel`` de la session."""
+    from core.hdr_inspection.fel_analyzer import plugin_capture
+
+    cancel, lib = threading.Event(), _Lib(6)
+    capture = plugin_capture(_engine(lib), Path("/f.mkv"), 0, ffmpeg_bin="ffmpeg", width=2, height=2,
+                             frame_rate="24/1", cancelled=cancel)
+    native = lib._next
+    lib._next = lambda: (cancel.set(), native())[1]  # type: ignore[method-assign]
+    with pytest.raises(FelCancelled):
+        capture.pair(1.0, 1)  # type: ignore[attr-defined]
+    assert len(lib.passes) == 1
 
 
 def test_cancelled_capture_is_not_restarted():
@@ -373,6 +396,11 @@ def test_caches_keep_only_sufficient_guarantees(tmp_path, monkeypatch):
     monkeypatch.setenv("MVO_FEL_DECODE", "cpu")
     assert cache.load_measurement(media, 0) is None
     assert [s.decode_level for s in cache.load_fel(media, 0).samples] == ["g0"]
+    forced = FelSample(9.0, {"tone": 1.0}, "g0")
+    cache.store_fel(media, 0, FelReport(None, (forced,), summarise([forced]), ()))
+    monkeypatch.delenv("MVO_FEL_DECODE")
+    assert [s.time_s for s in cache.load_fel(media, 0).samples] == [0.0, 2.0, 9.0]  # instants g1+ gardés
+    monkeypatch.setenv("MVO_FEL_DECODE", "cpu")
     cache.store_measurement(media, 0, dataclasses.replace(measurement, decode_level="g0"))
     assert cache.load_measurement(media, 0) is not None
 
@@ -386,3 +414,34 @@ def test_report_shows_the_weakest_guarantee():
     data = _fel_data(report)
     assert data["decode_level"] == "g1+" and data["decode_levels"] == {"g1+": 2, "g0": 1}
     assert "(2)" in _fel_html(report)
+
+
+def test_cancelled_analysis_is_reported_as_cancelled(tmp_path, monkeypatch):
+    """Capture interrompue par l'annulation : « annulée », jamais « capture impossible »."""
+    from core.config import AppConfig
+    from core.hdr_inspection import InspectionReport, audit, build_snapshot
+    from core.hdr_inspection import fel_analyzer
+    from core.service.context import CancelToken
+    from core.service.errors import ApiError, ErrorCode
+    from core.service.ops import hdr
+    from tests.test_hdr_inspection import _analyses
+    from tests.test_hdr_studio import _FakeInspector
+
+    media = tmp_path / "film.mkv"
+    media.write_bytes(b"\x1a\x45\xdf\xa3")
+    dovi, _ = _analyses(tmp_path, el_type="FEL", residual_off=False)
+    snapshot = build_snapshot(_FakeInspector().inspect(media), 0)
+    engine = _engine(_Lib())
+    engine.capabilities["layers"] = ["base", "mapped", "reconstructed"]
+    monkeypatch.setattr(FelEngine, "installed", classmethod(lambda cls: engine))
+    token = CancelToken()
+
+    def capture(*_args):
+        token.cancel()
+        raise FelCancelled()
+
+    monkeypatch.setattr(fel_analyzer, "plugin_capture", lambda *_a, **_k: capture)
+    with pytest.raises(ApiError) as raised:
+        hdr.fel_analysis(AppConfig(), InspectionReport(snapshot, dovi, None, audit(snapshot, dovi), dynamic=True),
+                         interval_s=60, survival=None, ffmpeg="ffmpeg", threads=1, logger=Mock(), token=token)
+    assert raised.value.code == ErrorCode.CANCELLED

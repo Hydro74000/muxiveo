@@ -168,11 +168,15 @@ def _check(engine: FelEngine, handle: int, status: int, default: str = "") -> No
     raise FelError(message)
 
 
-def _other_device(engine: FelEngine, backend: str, precision: str) -> str:
-    """Moteur de rendu après la perte du GPU de ``backend`` : un autre GPU capable, sinon le processeur."""
+def _other_device(engine: FelEngine, device: str, backend: str, precision: str) -> str:
+    """Moteur de rendu après la perte d'un GPU : un autre GPU capable, sinon le processeur. Carte perdue connue
+    par son UUID (``device``) ; choix du plugin : par son nom dans ``backend``, cartes jumelles comprises."""
     if not automatic_gpu_allowed():
         return "cpu"
-    candidates = tuple(d for d in engine.devices() if d.name not in backend and suits_precision(d, precision))
+    devices = engine.devices()
+    known = any(d.uuid == device for d in devices)
+    candidates = tuple(d for d in devices if suits_precision(d, precision)
+                       and (d.uuid != device if known else d.name not in backend))
     chosen = select_device(candidates, {}, frozenset(), Counter())
     return chosen.uuid if chosen is not None else "cpu"
 
@@ -183,12 +187,13 @@ class CaptureSession:
 
     Images Y'CbCr 4:2:0 10 bits (plans contigus). Rendu « exact » sur GPU (certifié identique au CPU au
     bit près), CPU sinon. ``decode`` : garantie de décodage ; GPU perdu : session rouverte une fois en
-    décodage processeur, demande rejouée. Appels depuis un seul fil ; ``close`` libère le contexte.
+    décodage processeur, demande rejouée, sauf annulation (``cancelled``). Appels depuis un seul fil ; ``close`` libère le contexte.
     """
 
     def __init__(self, engine: FelEngine, path: Path, stream: int, *, frame_rate: str,
                  chroma_location: str = "topleft", device: str = "auto", precision: str = "exact",
-                 threads: int = 8, decode: str = G1_PLUS, log: Callable[[str, str], None] | None = None) -> None:
+                 threads: int = 8, decode: str = G1_PLUS, log: Callable[[str, str], None] | None = None,
+                 cancelled: threading.Event | None = None) -> None:
         if not capture_supported(engine):
             raise FelError("Session de capture indisponible : extension mvo-fel 0.6.0 ou plus récente requise")
         self._engine = engine
@@ -198,6 +203,7 @@ class CaptureSession:
         self._log = log
         self._handle: int | None = None
         self._cancelled = False
+        self._cancel_event = cancelled
         self._lock = threading.Lock()
         self.frame_size = 0
         self._create()
@@ -228,14 +234,14 @@ class CaptureSession:
 
     def _relaunch(self, error: FelDecodeFailed) -> None:
         """Session rouverte en décodage processeur ; un second échec est définitif."""
-        if self._cancelled:
+        if self._cancelled or (self._cancel_event is not None and self._cancel_event.is_set()):
             raise FelCancelled() from error
         if self._decode == G0:
             raise error
         if self._log is not None:
             self._log("WARN", relaunch_message(error))
         if error.device_lost:
-            self._device = _other_device(self._engine, self.backend(), self._source[-1])
+            self._device = _other_device(self._engine, self._device, self.backend(), self._source[-1])
         self._decode = G0
         self.close()
         self.frame_size = 0
@@ -463,7 +469,7 @@ class FelEngine:
             if log is not None:
                 log("WARN", relaunch_message(failure))
             statistics_path.unlink(missing_ok=True)
-            device = _other_device(self, exc.backend, precision) if failure.device_lost else device
+            device = _other_device(self, device, exc.backend, precision) if failure.device_lost else device
         try:
             return run(device, G0)
         except _InterruptedMeasure as exc:

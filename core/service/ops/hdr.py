@@ -316,6 +316,8 @@ def fel_analysis(config: AppConfig, report: InspectionReport, *, interval_s: int
             result = analyse_progressive(capture, duration, interval_s, area=area, cached=cached,
                                          facts=facts, progress=progress, partial=partial, cancelled=cancel.is_set)
         except (RuntimeError, FelError, OSError) as exc:
+            if token is not None:
+                token.raise_if_cancelled()  # annulation, pas un outil en échec
             raise JobError(f"FEL Analyzer : capture impossible ({exc}).", EXIT_TOOL) from exc
         finally:
             close_capture(capture)
@@ -338,6 +340,8 @@ def fel_analysis(config: AppConfig, report: InspectionReport, *, interval_s: int
                 detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
                 raise JobError(f"FEL Analyzer : encodeur {encoder} indisponible : {detail or exc}", EXIT_TOOL) from exc
             except (RuntimeError, FelError, OSError) as exc:
+                if token is not None:
+                    token.raise_if_cancelled()  # annulation, pas un outil en échec
                 raise JobError(f"FEL Analyzer : test de survie impossible ({exc}).", EXIT_TOOL) from exc
             finally:
                 close_capture(survival_capture)

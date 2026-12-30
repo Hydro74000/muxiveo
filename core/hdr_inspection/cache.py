@@ -280,6 +280,9 @@ class InspectionCache:
 
         Seuls sont repris ceux dont chaque image vient du décodage processeur ou lui a été comparée ; un rapport
         sans instant garde le relevé des couches."""
+        return self._load_fel(path, stream_index, required_level(G1_PLUS))
+
+    def _load_fel(self, path: Path, stream_index: int, required: str) -> FelReport | None:
         key = self.key(path, stream_index)
         entry = self._root / f"{key}.fel.npz" if key else None
         opened = _open_entry(entry)
@@ -294,7 +297,6 @@ class InspectionCache:
             _require(times.ndim == 1 and values.shape == (times.size, len(names)))
             _require(isinstance(meta["moments"], list) and all(isinstance(item, dict) for item in meta["moments"]))
             _require(isinstance(meta.get("facts"), (dict, type(None))))
-            required = required_level(G1_PLUS)
             levels = meta.get("decode_levels", [UNKNOWN] * times.size)  # absent : instants d'une version antérieure
             _require(isinstance(levels, list) and len(levels) == times.size)
             samples = [FelSample(float(time_s), {name: float(value) for name, value in zip(names, row)},
@@ -317,7 +319,8 @@ class InspectionCache:
         key = self.key(path, stream_index)
         if key is None or not report.samples:
             return
-        previous = self.load_fel(path, stream_index)  # entrée précédente illisible ou invalide : absente
+        # Décodage processeur imposé pour ce passage : les autres instants valables restent en cache.
+        previous = self._load_fel(path, stream_index, G1_PLUS)  # entrée précédente illisible ou invalide : absente
         by_time = {s.time_s: s for s in (previous.samples if previous is not None else ())}
         by_time.update({s.time_s: s for s in report.samples})
         samples = sorted(by_time.values(), key=lambda s: s.time_s)

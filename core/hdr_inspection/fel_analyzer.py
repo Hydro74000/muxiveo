@@ -538,7 +538,7 @@ def plugin_capture(engine: object, path: Path, stream: int, *, ffmpeg_bin: str, 
     if capture_supported(engine):
         session = CaptureSession(engine, path, stream, frame_rate=frame_rate,  # type: ignore[arg-type]
                                  chroma_location=chroma_location, device="auto", precision="exact", threads=threads,
-                                 log=log)
+                                 log=log, cancelled=cancelled)
         return SessionCapture(session, width, height, cancelled)
 
     frame_size = width * height * 3 // 2 * 2
