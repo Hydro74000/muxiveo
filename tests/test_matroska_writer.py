@@ -632,17 +632,21 @@ def test_slow_track_does_not_widen_the_duration_check(tmp_path: Path) -> None:
         assert _duration_errors(output, early)
 
 
-def test_probe_finds_a_long_last_image_far_from_the_end(tmp_path: Path) -> None:
-    """Image de 400 s : la dernière, loin avant les derniers Clusters, finit quand même après l'audio."""
+@pytest.mark.parametrize("frame_ns, count", [(400_000_000_000, 1), (60_000_000_000, 7)])
+def test_probe_finds_a_long_last_image_far_from_the_end(tmp_path: Path, frame_ns: int, count: int) -> None:
+    """Images très longues : le dernier bloc, loin avant les derniers Clusters, finit quand même après l'audio."""
     output = tmp_path / "slides.mkv"
-    tracks = [_declared_track(1, "V_MPEG4/ISO/AVC", 400_000_000_000), _declared_track(2, "A_AAC", 100_000_000, 2)]
+    tracks = [_declared_track(1, "V_MPEG4/ISO/AVC", frame_ns), _declared_track(2, "A_AAC", 100_000_000, 2)]
     audio = [MatroskaMuxPacket(2, MatroskaBlock(2, at, 0x80, b"a")) for at in range(0, 400_000, 100)]
+    last = MatroskaMuxPacket(1, MatroskaBlock(1, 60_000, 0x80, b"v") if count == 1 else MatroskaBlock(
+        1, 60_000, 0x80 | 0x04, b"v" * count, lace_count=count,
+        encoded_frames_payload=bytes((count - 1,)) + b"v" * count))
     packets = [MatroskaMuxPacket(1, MatroskaBlock(1, 0, 0x80, b"v")), *audio[:600],
-               MatroskaMuxPacket(1, MatroskaBlock(1, 60_000, 0x80, b"v")), *audio[600:]]
+               last, *audio[600:]]
     summaries = _summaries(output, tracks, packets)
     assert len(MatroskaReader(output).cluster_elements()) > 10
     for summary in summaries:
-        assert summary.declared_end_ns == 460_000_000_000
+        assert summary.declared_end_ns == 60_000_000_000 + count * frame_ns
         assert _duration_errors(output, summary) == []
 
 
