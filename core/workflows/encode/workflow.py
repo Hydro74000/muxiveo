@@ -4259,7 +4259,8 @@ class EncodeWorkflow(QObject):
                         cache_write=video.hdr10plus_generation_cache_write,
                         device=video.fel_device if layer == "reconstructed" else "auto",
                         precision=video.fel_precision if layer == "reconstructed" else "fast",
-                        source_frames=source_frames)
+                        source_frames=source_frames,
+                        log=lambda level, message: self.log_message.emit(level, prefix + message))
                     self.log_message.emit("INFO", prefix + f"Mesure de l'image pour le HDR10+ : {origin}.")
                 except FelCancelled as exc:
                     raise TaskCancelledError() from exc  # annulation du plugin : jamais de repli L1

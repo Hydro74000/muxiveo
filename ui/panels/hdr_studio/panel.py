@@ -774,7 +774,7 @@ class HdrStudio(QWidget):
                     engine, Path(info.path), snapshot.stream_index, owned.path,
                     threads=max(2, int(getattr(config, "ffmpeg_threads", 8) or 8)), total_frames=frames, fps=fps,
                     fast=fast, progress=lambda frames: self._progress.emit(token, "", min(99, int(100 * frames / total))),
-                    cancel=cancel, frame_check=check)
+                    cancel=cancel, frame_check=check, log=self.log_message.emit)
                 measurement = check.verified(measurement)  # compte exact obtenu pendant la mesure : mémorisé
                 self._cache.store_measurement(Path(info.path), snapshot.stream_index, measurement)
                 self.log_message.emit("INFO", translate_text("Mesure de l'image : {backend}", backend=backend))
@@ -848,8 +848,7 @@ class HdrStudio(QWidget):
             return None
         return engine
 
-    def _fel_capture(self, engine: object, snapshot: HdrSnapshot, cancel: threading.Event,
-                     device: str = "cpu") -> CaptureLayer:
+    def _fel_capture(self, engine: object, snapshot: HdrSnapshot, cancel: threading.Event) -> CaptureLayer:
         from fractions import Fraction
 
         from core.hdr_inspection.fel_analyzer import plugin_capture
@@ -859,7 +858,7 @@ class HdrStudio(QWidget):
                               ffmpeg_bin=str(self._config.tool_ffmpeg), width=snapshot.width or 3840,
                               height=snapshot.height or 2160, frame_rate=f"{rate.numerator}/{rate.denominator}",
                               threads=max(2, int(getattr(self._config, "ffmpeg_threads", 8) or 8)), cancelled=cancel,
-                              device=device)
+                              log=self.log_message.emit)
 
     def analyse_fel(self, interval_s: int) -> None:
         """Relevé des couches puis comparaison image reconstruite / couche mapped aux instants échantillonnés."""
@@ -948,8 +947,7 @@ class HdrStudio(QWidget):
 
             capture = None
             try:
-                # Rafale d'une seconde : le GPU amortit son initialisation (CPU pour les instants isolés).
-                capture = self._fel_capture(engine, snapshot, cancel, device="auto")
+                capture = self._fel_capture(engine, snapshot, cancel)
                 result = run_survival(capture, fel, ffmpeg_bin=str(self._config.tool_ffmpeg), encoder=encoder,
                                       bitrate_kbps=bitrate_kbps, fps=snapshot.fps or 24000 / 1001, area=area,
                                       duration_s=snapshot.duration_s,

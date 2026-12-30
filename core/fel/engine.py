@@ -7,6 +7,7 @@ import json
 import sys
 import threading
 import weakref
+from collections import Counter
 from dataclasses import dataclass, fields
 from fractions import Fraction
 from pathlib import Path
@@ -15,15 +16,53 @@ from typing import IO, Any, Callable
 import numpy as np
 
 from core import plugins
-from core.fel.devices import PRECISION_LABELS, FelDevice, FelDevicePlan
+from core.fel.decoding import (
+    G0,
+    G1,
+    G1_PLUS,
+    UNKNOWN,
+    effective_request,
+    relaunch_message,
+    render_device,
+    result_level,
+    supports_decode_policy,
+)
+from core.fel.devices import (
+    PRECISION_LABELS,
+    FelDevice,
+    FelDevicePlan,
+    automatic_gpu_allowed,
+    select_device,
+    suits_precision,
+)
 
 
 class FelError(RuntimeError):
     """Erreur de reconstruction autorisant une reprise complète depuis le BL."""
 
 
+class FelDecodeFailed(FelError):
+    """Décodage GPU en échec après sa vérification, ou GPU perdu : même travail à refaire en décodage
+    processeur, sur un autre GPU si ``device_lost``."""
+
+    def __init__(self, message: str, *, device_lost: bool = False) -> None:
+        super().__init__(message)
+        self.device_lost = device_lost
+
+
 class FelCancelled(RuntimeError):
     """Annulation, jamais éligible au repli BL."""
+
+
+@dataclass(frozen=True)
+class FelRun:
+    """Mesure terminée : moteur exécuté et garantie de décodage effective."""
+
+    backend: str
+    decode_level: str
+
+    def __str__(self) -> str:
+        return self.backend
 
 
 _Write = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
@@ -76,34 +115,109 @@ def capture_supported(engine: object) -> bool:
     return isinstance(capabilities, dict) and "pair" in (capabilities.get("capture") or [])
 
 
+def _capability(engine: object, name: str) -> object:
+    capabilities = getattr(engine, "capabilities", None)
+    return capabilities.get(name) if isinstance(capabilities, dict) else None
+
+
+def _configure(engine: FelEngine, handle: int, device: str | None, decode: str) -> None:
+    """Moteur de rendu (``None`` : choix du plugin) et garantie de décodage d'un contexte, avant son ouverture."""
+    decode = effective_request(engine, decode)
+    if supports_decode_policy(engine):
+        if (engine.lib.mvo_fel_set_decode_guarantee(handle, decode.encode("ascii")) != 0
+                or engine.lib.mvo_fel_set_decode_failure_status(handle, 1) != 0):
+            raise FelError("Garantie de décodage FEL refusée par le plugin")
+    device = render_device(engine, device, decode)
+    if device is None:
+        return
+    if _capability(engine, "device_selection") == 1:
+        if engine.lib.mvo_fel_set_device(handle, device.encode("ascii")) != 0:
+            raise FelError("Le plugin refuse le moteur FEL sélectionné")
+    elif device not in {"auto", "cpu"}:
+        raise FelError("Ce plugin FEL ne permet pas de choisir un GPU")
+
+
+def _statistics(engine: FelEngine, handle: int) -> str:
+    """Compte rendu JSON du contexte ; "" si le plugin n'en a pas."""
+    if _capability(engine, "statistics") != 1:
+        return ""
+    return (engine.lib.mvo_fel_statistics(handle) or b"").decode("utf-8", errors="replace")
+
+
+def _backend(engine: FelEngine, handle: int) -> str:
+    if _capability(engine, "device_selection") != 1:
+        return "cpu"
+    return (engine.lib.mvo_fel_backend(handle) or b"").decode("utf-8", errors="replace")
+
+
+def _check(engine: FelEngine, handle: int, status: int, default: str = "") -> None:
+    """Exception d'un statut du plugin : annulation (3), source illisible (4), décodage GPU (6), autre échec."""
+    if status == 0:
+        return
+    if status == 3:
+        raise FelCancelled()
+    message = (engine.lib.mvo_fel_error(handle) or b"").decode("utf-8", errors="replace") or default
+    if status == 4:
+        raise OSError(message)
+    if status == 6:
+        try:
+            lost = json.loads(_statistics(engine, handle)).get("device_lost") is True
+        except (ValueError, AttributeError):
+            lost = False
+        raise FelDecodeFailed(message, device_lost=lost)
+    raise FelError(message)
+
+
+def _other_device(engine: FelEngine, backend: str, precision: str) -> str:
+    """Moteur de rendu après la perte du GPU de ``backend`` : un autre GPU capable, sinon le processeur."""
+    if not automatic_gpu_allowed():
+        return "cpu"
+    candidates = tuple(d for d in engine.devices() if d.name not in backend and suits_precision(d, precision))
+    chosen = select_device(candidates, {}, frozenset(), Counter())
+    return chosen.uuid if chosen is not None else "cpu"
+
+
 class CaptureSession:
     """Session de capture du FEL Analyzer : source, décodeurs et GPU ouverts une fois (premier appel),
     puis, à chaque instant, l'image reconstruite et la couche mapped d'un seul décodage.
 
     Images Y'CbCr 4:2:0 10 bits (plans contigus). Rendu « exact » sur GPU (certifié identique au CPU au
-    bit près), CPU sinon. Appels depuis un seul fil ; ``close`` libère le contexte.
+    bit près), CPU sinon. ``decode`` : garantie de décodage ; GPU perdu : session rouverte une fois en
+    décodage processeur, demande rejouée. Appels depuis un seul fil ; ``close`` libère le contexte.
     """
 
     def __init__(self, engine: FelEngine, path: Path, stream: int, *, frame_rate: str,
                  chroma_location: str = "topleft", device: str = "auto", precision: str = "exact",
-                 threads: int = 8) -> None:
+                 threads: int = 8, decode: str = G1_PLUS, log: Callable[[str, str], None] | None = None) -> None:
         if not capture_supported(engine):
             raise FelError("Session de capture indisponible : extension mvo-fel 0.6.0 ou plus récente requise")
-        num, _sep, den = frame_rate.partition("/")
         self._engine = engine
-        lib = engine.lib
-        handle = lib.mvo_fel_create(str(path).encode("utf-8"), stream, max(1, min(16, threads)),
-                                    int(num or 0), int(den or 1))
+        self._source = (path, stream, max(1, min(16, threads)), frame_rate, chroma_location, precision)
+        self._device = device
+        self._decode = effective_request(engine, decode)
+        self._log = log
+        self._handle: int | None = None
+        self._cancelled = False
+        self._lock = threading.Lock()
+        self.frame_size = 0
+        self._create()
+
+    def _create(self) -> None:
+        engine, lib = self._engine, self._engine.lib
+        path, stream, threads, frame_rate, chroma_location, precision = self._source
+        num, _sep, den = frame_rate.partition("/")
+        handle = lib.mvo_fel_create(str(path).encode("utf-8"), stream, threads, int(num or 0), int(den or 1))
         if not handle:
             raise FelError("Création du contexte FEL impossible")
-        self._handle: int | None = handle
+        with self._lock:
+            self._handle = handle
+            if self._cancelled:
+                lib.mvo_fel_cancel(handle)
         self._finalizer = weakref.finalize(self, lib.mvo_fel_destroy, handle)
         try:
             if lib.mvo_fel_set_output(handle, b"yuv420p10le", chroma_location.encode("ascii"), b"none") != 0:
                 raise FelError("Sortie Y'CbCr 10 bits refusée par le plugin")
-            if engine.capabilities.get("device_selection") == 1 and lib.mvo_fel_set_device(
-                    handle, device.encode("ascii")) != 0:
-                raise FelError("Le plugin refuse le moteur FEL sélectionné")
+            _configure(engine, handle, self._device, self._decode)
             if precision_supported(engine) and lib.mvo_fel_set_precision(handle, precision.encode("ascii")) != 0:
                 raise FelError("Précision FEL refusée par le plugin")
             if render_workers_range(engine) is not None:
@@ -111,50 +225,80 @@ class CaptureSession:
         except Exception:
             self.close()
             raise
-        self.frame_size = 0
 
-    def _error(self) -> str:
-        assert self._handle is not None
-        return (self._engine.lib.mvo_fel_error(self._handle) or b"").decode("utf-8", errors="replace")
+    def _relaunch(self, error: FelDecodeFailed) -> None:
+        """Session rouverte en décodage processeur ; un second échec est définitif."""
+        if self._cancelled:
+            raise FelCancelled() from error
+        if self._decode == G0:
+            raise error
+        if self._log is not None:
+            self._log("WARN", relaunch_message(error))
+        if error.device_lost:
+            self._device = _other_device(self._engine, self.backend(), self._source[-1])
+        self._decode = G0
+        self.close()
+        self.frame_size = 0
+        self._create()
 
     def open(self) -> int:
         """Ouvre la source (décodeurs, GPU) si besoin ; octets d'une image produite."""
         if self._handle is None:
             raise FelError("Session de capture fermée")
-        if not self.frame_size:
+        while not self.frame_size:
             self.frame_size = int(self._engine.lib.mvo_fel_capture_frame_size(self._handle))
             if not self.frame_size:
-                raise FelError(self._error() or "Ouverture de la capture impossible")
+                try:
+                    status = (int(self._engine.lib.mvo_fel_last_status(self._handle))
+                              if supports_decode_policy(self._engine) else 1)
+                    _check(self._engine, self._handle, status or 1, "Ouverture de la capture impossible")
+                except FelDecodeFailed as exc:
+                    self._relaunch(exc)
         return self.frame_size
 
     def capture_pair(self, time_s: float, count: int) -> np.ndarray:
         """``count`` images à partir de ``time_s`` : pour chacune, reconstruite puis mapped (octets)."""
-        size = self.open()
-        buffer = np.empty(2 * count * size, dtype=np.uint8)
-        assert self._handle is not None
-        status = self._engine.lib.mvo_fel_capture_pair(self._handle, int(round(max(0.0, time_s) * 1e6)), count,
-                                                      buffer.ctypes.data, buffer.nbytes)
-        if status == 3:
-            raise FelCancelled()
-        if status == 4:
-            raise OSError(self._error())
-        if status != 0:
-            raise FelError(self._error())
-        return buffer
+        while True:
+            size = self.open()
+            buffer = np.empty(2 * count * size, dtype=np.uint8)
+            assert self._handle is not None
+            status = self._engine.lib.mvo_fel_capture_pair(self._handle, int(round(max(0.0, time_s) * 1e6)), count,
+                                                          buffer.ctypes.data, buffer.nbytes)
+            try:
+                _check(self._engine, self._handle, status)
+                return buffer
+            except FelDecodeFailed as exc:
+                self._relaunch(exc)
+
+    def decode_level(self) -> str:
+        """Garantie de la dernière demande livrée."""
+        if self._handle is None:
+            return UNKNOWN
+        return result_level(_statistics(self._engine, self._handle), self.backend())
 
     def backend(self) -> str:
-        if self._handle is None or self._engine.capabilities.get("device_selection") != 1:
-            return "cpu"
-        return (self._engine.lib.mvo_fel_backend(self._handle) or b"").decode("utf-8", errors="replace")
+        return "cpu" if self._handle is None else _backend(self._engine, self._handle)
 
     def cancel(self) -> None:
-        if self._handle is not None:
-            self._engine.lib.mvo_fel_cancel(self._handle)
+        # Verrou : la relance libère le contexte dans le fil des captures, l'annulation vient d'un autre.
+        with self._lock:
+            self._cancelled = True
+            if self._handle is not None:
+                self._engine.lib.mvo_fel_cancel(self._handle)
 
     def close(self) -> None:
-        if self._handle is not None:
-            self._handle = None
-            self._finalizer()
+        with self._lock:
+            if self._handle is not None:
+                self._handle = None
+                self._finalizer()
+
+
+class _InterruptedMeasure(Exception):
+    """Mesure à refaire en décodage processeur, avec le moteur qui l'exécutait."""
+
+    def __init__(self, failure: FelDecodeFailed, backend: str) -> None:
+        super().__init__(str(failure))
+        self.failure, self.backend = failure, backend
 
 
 def _base_only_frames(statistics: str, key: str = "bl_only_frames") -> int:
@@ -240,6 +384,13 @@ class FelEngine:
                 self.lib.mvo_fel_capture_pair.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int,
                                                           ctypes.c_void_p, ctypes.c_size_t]
                 self.lib.mvo_fel_capture_pair.restype = ctypes.c_int
+            if supports_decode_policy(self):
+                self.lib.mvo_fel_set_decode_guarantee.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+                self.lib.mvo_fel_set_decode_guarantee.restype = ctypes.c_int
+                self.lib.mvo_fel_set_decode_failure_status.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                self.lib.mvo_fel_set_decode_failure_status.restype = ctypes.c_int
+                self.lib.mvo_fel_last_status.argtypes = [ctypes.c_void_p]
+                self.lib.mvo_fel_last_status.restype = ctypes.c_int
             if capabilities.get("transport") != "nut" or capabilities.get("pixel_format") != "gbrp16le":
                 raise FelError("Capacités du plugin FEL incompatibles")
             self.lib.mvo_fel_classify.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
@@ -283,17 +434,44 @@ class FelEngine:
         progress: Callable[[int], None] | None = None,
         cancelled: threading.Event | None = None,
         sampling: str = "all",
-    ) -> str:
+        decode: str = G1,
+        log: Callable[[str, str], None] | None = None,
+    ) -> FelRun:
         """Mesure seule (aucune image produite) : statistiques de chaque image dans ``statistics_path``.
 
         ``sampling`` : ``all`` (chaque image) ou ``keyframes`` (images clés seules, mesure rapide ; la
         progression reçoit alors la position dans le flux). Bloquant ; ``cancelled`` interrompt le plugin.
-        Renvoie le moteur exécuté (backend).
+        ``decode`` : garantie de décodage. Décodage GPU interrompu : mesure refaite une fois, entière, en
+        décodage processeur (``log``).
         """
         if not measure_supported(self, layer):
             raise FelError("Mesure de l'image indisponible : extension mvo-fel 0.4.0 ou plus récente requise")
         if sampling != "all" and not measure_sampling_supported(self, sampling):
             raise FelError("Mesure rapide indisponible : extension mvo-fel 0.5.0 ou plus récente requise")
+        decode = effective_request(self, decode)
+
+        def run(device: str, decode: str) -> FelRun:
+            return self._measure(path, stream, statistics_path, layer, device, precision, threads, progress, cancelled,
+                                 sampling, decode)
+
+        try:
+            return run(device, decode)
+        except _InterruptedMeasure as exc:
+            failure = exc.failure
+            if decode == G0:
+                raise failure from None
+            if log is not None:
+                log("WARN", relaunch_message(failure))
+            statistics_path.unlink(missing_ok=True)
+            device = _other_device(self, exc.backend, precision) if failure.device_lost else device
+        try:
+            return run(device, G0)
+        except _InterruptedMeasure as exc:
+            raise exc.failure from None
+
+    def _measure(self, path: Path, stream: int, statistics_path: Path, layer: str, device: str, precision: str,
+                 threads: int, progress: Callable[[int], None] | None, cancelled: threading.Event | None,
+                 sampling: str, decode: str) -> FelRun:
         lib = self.lib
         handle = lib.mvo_fel_create(str(path).encode("utf-8"), stream, max(1, min(16, threads)), 0, 0)
         if not handle:
@@ -314,23 +492,21 @@ class FelEngine:
                 raise FelError("Mesure refusée par le plugin")
             if sampling != "all" and lib.mvo_fel_set_measure_sampling(handle, sampling.encode("ascii")) != 0:
                 raise FelError("Mesure rapide refusée par le plugin")
-            if self.capabilities.get("device_selection") == 1 and lib.mvo_fel_set_device(
-                    handle, device.encode("ascii")) != 0:
-                raise FelError("Le plugin refuse le moteur FEL sélectionné")
+            _configure(self, handle, device, decode)
             if precision_supported(self) and lib.mvo_fel_set_precision(handle, precision.encode("ascii")) != 0:
                 raise FelError("Précision FEL refusée par le plugin")
             watcher.start()
             # Pointeur d'écriture nul (mesure seule) : instance vide du type de callback.
             status = lib.mvo_fel_run(handle, _Write(), _Progress(lambda _o, frames: progress(frames) if progress else None),
                                      None)
-            if (cancelled is not None and cancelled.is_set()) or status == 3:
+            if cancelled is not None and cancelled.is_set():
                 raise FelCancelled()
-            if status == 4:
-                raise OSError(lib.mvo_fel_error(handle).decode("utf-8", errors="replace"))
-            if status != 0:
-                raise FelError(lib.mvo_fel_error(handle).decode("utf-8", errors="replace"))
-            backend = lib.mvo_fel_backend(handle) if self.capabilities.get("device_selection") == 1 else b"cpu"
-            return (backend or b"").decode("utf-8", errors="replace")
+            try:
+                _check(self, handle, status)
+            except FelDecodeFailed as exc:
+                raise _InterruptedMeasure(exc, _backend(self, handle)) from exc
+            backend = _backend(self, handle)
+            return FelRun(backend, result_level(_statistics(self, handle), backend))
         finally:
             stop.set()
             if watcher.ident is not None:
@@ -421,6 +597,8 @@ class FelSource:
     # Couche produite (capacité layers) : reconstructed (défaut), mapped (courbes du RPU sans
     # résiduel) ou base (BL lue comme HDR10).
     layer: str = "reconstructed"
+    # Garantie de décodage (core/fel/decoding.py) ; "g0" : décodage processeur, dont toute relance.
+    decode: str = G1
 
     def start(self, output: IO[Any], cancelled: threading.Event) -> FelProducer:
         return FelProducer(self, output, cancelled)
@@ -479,19 +657,16 @@ class FelProducer:
             self._handle = None
             raise FelError(refused)
         self._release_device: Callable[[], None] = lambda: None
-        if source.device_plan is not None:
-            try:
+        try:
+            device = None
+            if source.device_plan is not None:
                 device, self._release_device = source.device_plan.acquire()
-                if source.engine.capabilities.get("device_selection") == 1:
-                    if source.engine.lib.mvo_fel_set_device(self._handle, device.encode("ascii")) != 0:
-                        raise FelError("Le plugin refuse le moteur FEL sélectionné")
-                elif device != "cpu":
-                    raise FelError("Ce plugin FEL ne permet pas de choisir un GPU")
-            except BaseException:
-                self._release_device()
-                source.engine.lib.mvo_fel_destroy(self._handle)
-                self._handle = None
-                raise
+            _configure(source.engine, self._handle, device, source.decode)
+        except BaseException:
+            self._release_device()
+            source.engine.lib.mvo_fel_destroy(self._handle)
+            self._handle = None
+            raise
         self._thread = threading.Thread(target=self._run, name="mvo-fel", daemon=True)
         self._watcher = threading.Thread(target=self._watch, name="mvo-fel-cancel", daemon=True)
         try:
@@ -542,15 +717,13 @@ class FelProducer:
                 status = lib.mvo_fel_run_fd(self._handle, target, _Progress(progress), None)
             else:
                 status = lib.mvo_fel_run(self._handle, _Write(write), _Progress(progress), None)
-            if self.cancelled.is_set() or status == 3:
+            if self.cancelled.is_set():
                 self.error = FelCancelled()
-            elif status == 1:
-                self.error = FelError(lib.mvo_fel_error(self._handle).decode("utf-8", errors="replace"))
             elif status == 2:
                 self.error = callback_error or BrokenPipeError("Consommateur FEL fermé")
-            elif status == 4:
-                self.error = OSError(lib.mvo_fel_error(self._handle).decode("utf-8", errors="replace"))
-            elif status != 0:
+            elif status in (0, 1, 3, 4, 6):
+                _check(self.source.engine, self._handle, status)
+            else:
                 self.error = RuntimeError(f"Statut inconnu du plugin FEL : {status}")
         except BaseException as exc:
             self.error = exc

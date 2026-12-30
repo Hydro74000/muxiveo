@@ -546,7 +546,7 @@ def test_engine_measure_contract(tmp_path):
     lib = _FakeLib()
     frames: list[int] = []
     backend = _engine(lib).measure(tmp_path / "f.mkv", 0, tmp_path / "s.jsonl", progress=frames.append, threads=40)
-    assert backend == "vulkan: test" and frames == [3]
+    assert str(backend) == "vulkan: test" and frames == [3]
     assert lib.calls[0][3] == 16 and ("measure", b"base") in lib.calls and lib.calls[-1] == ("destroy",)
     with pytest.raises(FelError, match="erreur native"):
         _engine(_FakeLib(status=1)).measure(tmp_path / "f.mkv", 0, tmp_path / "s.jsonl")

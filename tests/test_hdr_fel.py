@@ -540,7 +540,7 @@ def _fel_cli(tmp_path, monkeypatch, capsys, *argv: str, el_type: str = "FEL", co
     m = _base(h=64, w=96)
 
     def capture_factory(*args, **kwargs):
-        calls.append(f"capture:{kwargs.get('device')}")
+        calls.append("capture")
         return lambda layer, t, n: [_frame(m + (contribution if layer == "reconstructed" else 0))] * n
 
     monkeypatch.setattr(cli_hdr, "FileInspector", _FakeInspector)
@@ -567,7 +567,7 @@ def test_cli_hdr_fel_analysis_survival_and_report(tmp_path, monkeypatch, capsys)
                                     "--hdr-fel-survival", "libx265:35000", "--hdr-fel-min", "useful",
                                     "--hdr-report", str(report_path))
     fel = payload["hdr"][0]["fel"]
-    assert code == 0 and calls[0] == "dynamic" and "capture:cpu" in calls and "capture:auto" in calls
+    assert code == 0 and calls[0] == "dynamic" and calls.count("capture") == 2
     assert fel["verdict_code"] == "useful" and fel["samples"] == 1 and fel["layers"]["el_size"] == [1920, 1080]
     tone = next(c for c in fel["categories"] if c["key"] == "tone")
     assert tone["level_key"] == "strong" and tone["p90"] == pytest.approx(12, abs=0.5)
@@ -710,6 +710,7 @@ def test_progressive_analysis_reuses_cache_and_reports_partial_verdicts(tmp_path
             captured.append(time_s)
         return [_frame(m + (5 if layer == "reconstructed" else 0))] * count
 
+    setattr(capture, "decode_level", lambda: "g1+")
     partials: list[int] = []
     facts = LayerFacts(100, 4.0, 4_000_000, 1_000_000, 10_000, (1920, 1080))
     report = analyse_progressive(capture, 130.0, 10, facts=lambda: facts,
@@ -786,11 +787,11 @@ def test_plugin_capture_prefers_the_session(monkeypatch):
     capture = plugin_capture(engine, Path("/x.mkv"), 0, ffmpeg_bin="ffmpeg", width=8, height=4,
                              frame_rate="24000/1001")
     assert isinstance(capture, SessionCapture)
-    # « cpu » demandé : session sur GPU en précision exacte (certifiée identique au CPU).
+    # Rendu sur GPU en précision exacte (certifiée identique au CPU) ; décodage comparé, garantie par défaut.
     assert created[0]["device"] == "auto" and created[0]["precision"] == "exact"
     legacy = plugin_capture(type("E", (), {"capabilities": {}})(), Path("/x.mkv"), 0, ffmpeg_bin="ffmpeg",
                             width=8, height=4, frame_rate="24000/1001")
-    assert not isinstance(legacy, SessionCapture) and callable(legacy)
+    assert not isinstance(legacy, SessionCapture) and callable(legacy) and legacy.decode_level() == "g0"
 
 
 def test_run_survival_uses_one_decode_with_a_session():

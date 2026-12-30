@@ -49,6 +49,8 @@ class ImageMeasurement:
     #: Compte exact des paquets de la piste, égal au nombre d'images mesurées, relevé quand il a été obtenu
     #: (mémorisé par le cache : la clé lie taille et date du fichier) ; ``None`` : jamais vérifié.
     verified_frames: int | None = None
+    #: Garantie du décodage des images mesurées (``core/fel/decoding.py``).
+    decode_level: str = "unknown"
 
     @property
     def is_estimate(self) -> bool:
@@ -289,26 +291,27 @@ def measure_track(engine: object, path: Path, stream_index: int, work_dir: Path,
                   threads: int = 8, total_frames: int | None = None, fps: float | None = None, fast: bool = False,
                   progress: Callable[[int], None] | None = None, cancel: threading.Event | None = None,
                   device: str = "auto", precision: str = "fast",
-                  frame_check: FrameCheck | None = None) -> tuple[ImageMeasurement, str]:
+                  frame_check: FrameCheck | None = None,
+                  log: Callable[[str, str], None] | None = None) -> tuple[ImageMeasurement, str]:
     """Mesure de l'image d'une piste par le plugin mvo-fel (``FelEngine``) : (mesure, moteur exécuté).
 
     Statistiques écrites dans ``work_dir`` puis supprimées. ``fast`` : images clés seules (estimation).
     ``frame_check`` (``frame_count_check``) : mesure complète d'un autre nombre d'images que la piste refusée
-    (``MeasurementError``).
+    (``MeasurementError``). ``log`` : reprise sans décodage GPU, faite par le moteur.
     Annulation : ``FelCancelled`` pendant la mesure, ``InterruptedError`` pendant la lecture.
     """
     statistics = Path(work_dir) / f"mesure-{layer}.jsonl"
     event = cancel if cancel is not None else threading.Event()
     try:
-        backend = engine.measure(  # type: ignore[attr-defined]
+        run = engine.measure(  # type: ignore[attr-defined]
             Path(path), stream_index, statistics, layer=layer, device=device, precision=precision, threads=threads,
-            progress=progress, cancelled=event, sampling="keyframes" if fast else "all")
+            progress=progress, cancelled=event, sampling="keyframes" if fast else "all", log=log)
         measurement = read_measurement(statistics, layer, total_frames=total_frames, fps=fps,
                                        cancelled=event.is_set)
         mismatch = frame_check(measurement) if frame_check is not None else None
         if mismatch is not None:
             raise MeasurementError(mismatch)
-        return measurement, str(backend)
+        return dataclasses.replace(measurement, decode_level=getattr(run, "decode_level", "unknown")), str(run)
     finally:
         statistics.unlink(missing_ok=True)
 

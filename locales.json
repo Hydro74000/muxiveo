@@ -17518,5 +17518,40 @@
     "fra": "{film} contient {count} pistes vidéo : seule la première est traitée.",
     "eng": "{film} contains {count} video tracks: only the first one is processed.",
     "nld": "{film} bevat {count} videosporen: alleen het eerste wordt verwerkt."
+  },
+  "Décodage GPU interrompu ({error}) : reprise complète avec le décodage processeur, FEL conservé.": {
+    "fra": "Décodage GPU interrompu ({error}) : reprise complète avec le décodage processeur, FEL conservé.",
+    "eng": "GPU decoding interrupted ({error}): restarting from the beginning with CPU decoding, FEL kept.",
+    "nld": "GPU-decodering onderbroken ({error}): volledig opnieuw gestart met processordecodering, FEL behouden."
+  },
+  "décodage processeur": {
+    "fra": "décodage processeur",
+    "eng": "CPU decoding",
+    "nld": "processordecodering"
+  },
+  "décodage GPU, chaque image comparée au processeur": {
+    "fra": "décodage GPU, chaque image comparée au processeur",
+    "eng": "GPU decoding, every frame compared with the CPU",
+    "nld": "GPU-decodering, elk frame vergeleken met de processor"
+  },
+  "décodage GPU vérifié au départ": {
+    "fra": "décodage GPU vérifié au départ",
+    "eng": "GPU decoding verified at the start",
+    "nld": "GPU-decodering bij de start gecontroleerd"
+  },
+  "décodage non précisé": {
+    "fra": "décodage non précisé",
+    "eng": "decoding not specified",
+    "nld": "decodering niet opgegeven"
+  },
+  "Images comparées : {levels}.": {
+    "fra": "Images comparées : {levels}.",
+    "eng": "Compared frames: {levels}.",
+    "nld": "Vergeleken frames: {levels}."
+  },
+  "Décodage": {
+    "fra": "Décodage",
+    "eng": "Decoding",
+    "nld": "Decodering"
   }
 }

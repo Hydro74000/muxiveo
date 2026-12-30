@@ -23,6 +23,7 @@ from typing import Any, IO, TYPE_CHECKING
 
 import numpy as np
 
+from core.fel.decoding import G0, UNKNOWN
 from core.hdr_inspection.fel_layer import LayerFacts
 from core.hdr_inspection.pq import pq_to_nits
 from core.i18n import translate_text
@@ -89,6 +90,8 @@ class Frame:
 class FelSample:
     time_s: float
     metrics: dict[str, float]
+    #: Garantie du décodage des images comparées (``core/fel/decoding.py``).
+    decode_level: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,7 @@ class Moment:
     mapped: np.ndarray
     reconstructed: np.ndarray
     difference: np.ndarray
+    decode_level: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -503,6 +507,10 @@ class SessionCapture:
     def backend(self) -> str:
         return self._session.backend()
 
+    def decode_level(self) -> str:
+        """Garantie du décodage de la dernière paire (à lire dans le fil qui l'a capturée)."""
+        return self._session.decode_level()
+
     def close(self) -> None:
         self._session.close()
 
@@ -515,29 +523,29 @@ def close_capture(capture: object) -> None:
 
 
 def plugin_capture(engine: object, path: Path, stream: int, *, ffmpeg_bin: str, width: int, height: int,
-                   frame_rate: str, chroma_location: str = "topleft", device: str = "cpu",
-                   precision: str = "fast", threads: int = 8,
-                   cancelled: threading.Event | None = None) -> CaptureLayer:
+                   frame_rate: str, chroma_location: str = "topleft", precision: str = "fast", threads: int = 8,
+                   cancelled: threading.Event | None = None,
+                   log: Callable[[str, str], None] | None = None) -> CaptureLayer:
     """Fonction de capture : ``count`` images de la couche ``layer`` à partir de ``time_s``.
 
-    Plugin ≥ 0.6.0 : session (``SessionCapture``) sur GPU en précision exacte (« cpu » demandé : choix
-    automatique, l'initialisation du GPU n'étant payée qu'une fois), libérée par ``close_capture``.
-    Sinon, une production par appel, CPU par défaut : pour quelques images, l'initialisation d'un
+    Plugin ≥ 0.6.0 : session (``SessionCapture``) rendue sur GPU en précision exacte, chaque demande décodée
+    sur GPU comparée au décodage processeur (décodage processeur seul avant 0.7.0) ; libérée par
+    ``close_capture``. Sinon, une production par appel, sur CPU : pour quelques images, l'initialisation d'un
     contexte GPU coûte plus que le rendu (mesuré 0,7 s contre 1,7 s pour deux images UHD).
     """
     from core.fel.engine import CaptureSession, FelSource, capture_supported
 
     if capture_supported(engine):
         session = CaptureSession(engine, path, stream, frame_rate=frame_rate,  # type: ignore[arg-type]
-                                 chroma_location=chroma_location, device="auto" if device == "cpu" else device,
-                                 precision="exact", threads=threads)
+                                 chroma_location=chroma_location, device="auto", precision="exact", threads=threads,
+                                 log=log)
         return SessionCapture(session, width, height, cancelled)
 
     frame_size = width * height * 3 // 2 * 2
 
     class _Plan:
         def acquire(self) -> tuple[str, Callable[[], None]]:
-            return device, lambda: None
+            return "cpu", lambda: None
 
         def log(self, _level: str, _message: str) -> None:
             return None
@@ -575,6 +583,7 @@ def plugin_capture(engine: object, path: Path, stream: int, *, ffmpeg_bin: str, 
                                               time=f"{time_s:.1f}"))
         return frames
 
+    setattr(capture, "decode_level", lambda: G0)
     return capture
 
 
@@ -592,11 +601,14 @@ def analyse(capture: CaptureLayer, times: Sequence[float], *,
     # Vignettes calculées dès l'entrée d'un instant parmi les plus marqués (images pleines libérées).
     kept: list[Moment] = sorted(previous.moments, key=lambda item: -item.score) if previous is not None else []
 
-    def pair(time_s: float) -> tuple[list[Frame], list[Frame]]:
+    def pair(time_s: float) -> tuple[list[Frame], list[Frame], str]:
         both = getattr(capture, "pair", None)
         if callable(both):  # plugin capable de livrer les deux couches d'un seul décodage
-            return both(time_s, 2)
-        return capture("reconstructed", time_s, 2), capture("mapped", time_s, 2)
+            reconstructed, mapped = both(time_s, 2)
+        else:
+            reconstructed, mapped = capture("reconstructed", time_s, 2), capture("mapped", time_s, 2)
+        level = getattr(capture, "decode_level", None)  # avant la capture suivante, dans le même fil
+        return reconstructed, mapped, level() if callable(level) else UNKNOWN
 
     # Capture de l'instant suivant pendant les mesures (parallèles) de l'instant courant.
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fel-capture") as prefetch, \
@@ -608,14 +620,14 @@ def analyse(capture: CaptureLayer, times: Sequence[float], *,
                     pending.cancel()
                 raise InterruptedError
             assert pending is not None
-            reconstructed, mapped = pending.result()
+            reconstructed, mapped, level = pending.result()
             pending = prefetch.submit(pair, times[index + 1]) if index + 1 < len(times) else None
             metrics, score, rows = _sample_metrics(reconstructed, mapped, area(time_s), pool)
-            samples.append(FelSample(time_s, metrics))
+            samples.append(FelSample(time_s, metrics, level))
             if len(kept) < moments or score > kept[-1].score:
                 recon, mapped_frame = reconstructed[0], mapped[0]
                 kept.append(Moment(time_s, score, thumbnail(mapped_frame, rows), thumbnail(recon, rows),
-                                   difference_map(recon, mapped_frame, rows)))
+                                   difference_map(recon, mapped_frame, rows), level))
                 kept = sorted(kept, key=lambda item: -item.score)[:moments]
             if progress is not None:
                 progress((index + 1) / max(1, len(times)))

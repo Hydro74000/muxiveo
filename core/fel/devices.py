@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -45,6 +45,12 @@ def precision_choice(value: object) -> str:
 def renders_precision(device: FelDevice, precision: str) -> bool:
     """Le GPU peut-il produire cette précision ? Exacte et standard exigent le double natif."""
     return precision == "fast" or device.float64
+
+
+def suits_precision(device: FelDevice, precision: str) -> bool:
+    """GPU retenu par le choix automatique ; en Lent, les iGPU sont écartés (double natif partout plus lent que
+    le CPU sur iGPU, mesuré 2,1 i/s contre 8,1 i/s)."""
+    return renders_precision(device, precision) and not (precision == "exact" and device.kind != "discrete")
 
 
 @dataclass(frozen=True)
@@ -245,13 +251,24 @@ class FelDevicePlan:
         return precision_choice(getattr(self.video, "fel_precision", "exact")) if self.video else "fast"
 
     def eligible(self, device: FelDevice, automatic: bool) -> bool:
-        """GPU utilisable pour la précision ; en Auto, le mode Lent écarte les iGPU (double natif
-        partout plus lent que le CPU sur iGPU, mesuré 2,1 i/s contre 8,1 i/s)."""
+        """GPU utilisable pour la précision demandée (``suits_precision`` en Auto)."""
         precision = self.precision
         if precision != "fast" and not self.precision_supported:
             return False
-        return renders_precision(device, precision) and not (
-            automatic and precision == "exact" and device.kind != "discrete")
+        return suits_precision(device, precision) if automatic else renders_precision(device, precision)
+
+    def relaunch(self, *, lost: bool, cpu: bool = False) -> FelDevicePlan:
+        """Plan de la reprise sans décodage GPU : même moteur de rendu, ou nouveau choix sans le GPU perdu.
+        ``cpu`` : extension dont le décodage processeur exige un rendu processeur."""
+        with self._lock:
+            selected = self.selected
+        plan = replace(self, _lock=threading.Lock())
+        if cpu:
+            plan.choice, plan.selected = "cpu", None
+        elif lost:
+            plan.choice, plan.selected = "auto", None
+            plan.devices = tuple(d for d in self.devices if d.uuid != selected)
+        return plan
 
     def acquire(self) -> tuple[str, Callable[[], None]]:
         with self._lock:

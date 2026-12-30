@@ -256,7 +256,8 @@ def measured_statistics(engine: object, path: Path, stream_index: int, work_dir:
                         progress: Callable[[int], None] | None = None, cancel: threading.Event | None = None,
                         cache: InspectionCache | None = None, cache_write: bool = True, device: str = "auto",
                         precision: str = "fast",
-                        source_frames: Callable[[bool], int | None] | None = None) -> tuple[FrameStatistics, str]:
+                        source_frames: Callable[[bool], int | None] | None = None,
+                        log: Callable[[str, str], None] | None = None) -> tuple[FrameStatistics, str]:
     """Statistiques de la mesure complète de ``layer`` : (statistiques, origine pour le journal).
 
     Cache du HDR Studio relu (mesure complète seulement) et alimenté si ``cache_write`` (jamais pour un segment
@@ -280,7 +281,7 @@ def measured_statistics(engine: object, path: Path, stream_index: int, work_dir:
         rejected_cache = origin == ""
         measurement, origin = measure_track(engine, path, stream_index, work_dir, layer=layer, threads=threads,
                                             total_frames=total_frames, fps=fps, progress=progress, cancel=cancel,
-                                            device=device, precision=precision)
+                                            device=device, precision=precision, log=log)
         problem = mismatch(measurement)
         if problem is not None:
             raise GenerationError(problem)

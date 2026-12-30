@@ -692,14 +692,24 @@ class ToolRunner(QObject):
         """
         from core.fel.direct import DirectFelCommand
         if isinstance(cmd, DirectFelCommand):
-            from core.fel.engine import FelError
+            from core.fel.engine import FelDecodeFailed
+            # Relevée au passage : les messages de l'encodeur qui suivent peuvent sortir des dernières lignes gardées.
+            failures: list[str] = []
+
+            def watch(line: str) -> None:
+                if "MVO_FEL_RECOVERABLE" in line and not failures:
+                    failures.append(line.strip())
+                if progress_cb is not None:
+                    progress_cb(line)
+
             try:
                 with cmd.execution() as resolved:
-                    return self._run_cmd(resolved, cwd=cwd, env=env, label=label, progress_cb=progress_cb,
+                    return self._run_cmd(resolved, cwd=cwd, env=env, label=label, progress_cb=watch,
                                          progress_pct_cb=progress_pct_cb, signals=signals)
             except CommandError as exc:
-                if "MVO_FEL_RECOVERABLE" in exc.stderr:
-                    raise FelError(exc.stderr) from exc
+                if failures or "MVO_FEL_RECOVERABLE" in exc.stderr:
+                    # Cause exacte inconnue du filtre direct : GPU considéré perdu, reprise par le transport NUT.
+                    raise FelDecodeFailed(failures[0] if failures else exc.stderr, device_lost=True) from exc
                 raise
 
         proc_env = {**os.environ, **(env or {})} if env else None

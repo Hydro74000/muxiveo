@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
 
+from core.fel.decoding import G0, required_level
 from core.fel.devices import pipeline_devices, probe_load
 from core.fel.engine import precision_supported
 from core.fel.pipeline import FINAL_DITHER, listed_capability
@@ -156,7 +157,9 @@ def direct_command(fallback: PipelineCommand, original: list[str], video: VideoE
             or context.source.device_plan is None or video.codec != "hevc_nvenc"
             or video.uses_engine() or video.tonemap_to_sdr or video.p5_to_hdr10 or fallback.upstream
             # Statistiques de l'image (HDR10+ recalculé) : transports NUT seulement.
-            or context.source.statistics_path is not None):
+            or context.source.statistics_path is not None
+            # Décodage processeur demandé : le filtre direct ne sait que décoder sur GPU.
+            or required_level(context.source.decode) == G0):
         return fallback
     if video.extra_params.strip() or any(flag in original for flag in ("-itsoffset", "-ss", "-filter_complex")):
         return fallback

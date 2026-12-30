@@ -9,7 +9,16 @@ from typing import Callable
 
 from core.fel.context import FelExecution
 from core.fel.devices import FelDevicePlan
-from core.fel.engine import FelCancelled, FelEngine, FelError, FelSource, frame_statistics_supported, precision_supported
+from core.fel.decoding import G0, required_level, supports_decode_policy
+from core.fel.engine import (
+    FelCancelled,
+    FelDecodeFailed,
+    FelEngine,
+    FelError,
+    FelSource,
+    frame_statistics_supported,
+    precision_supported,
+)
 from core.runner import TaskCancelledError
 from core.workflows.encode.dovi_policy import sub_profile_from_value, wants_fel_bake
 from core.workflows.encode.models import VideoEncodeSettings
@@ -175,6 +184,21 @@ def prepare_fel(
 
 #: Méthodes de génération HDR10+ liées à l'image reconstruite : caduques après une reprise sur le BL.
 _FEL_GENERATION_METHODS = frozenset({"fel_statistics", "measure_reconstructed"})
+
+
+def relaunch_video(video: VideoEncodeSettings, error: BaseException) -> VideoEncodeSettings | None:
+    """Réglages de la reprise complète, FEL conservé, après un décodage GPU interrompu : décodage processeur.
+    ``None`` : autre échec, ou décodage processeur déjà utilisé (reprise sur le BL)."""
+    context = video.fel_context
+    if context is None or not isinstance(error, FelDecodeFailed) or required_level(context.source.decode) == G0:
+        return None
+    source = context.source
+    if source.statistics_path is not None:
+        source.statistics_path.unlink(missing_ok=True)
+    plan = source.device_plan
+    if plan is not None:
+        plan = plan.relaunch(lost=error.device_lost, cpu=not supports_decode_policy(source.engine))
+    return replace(video, fel_context=replace(context, source=replace(source, decode=G0, device_plan=plan)))
 
 
 def fallback_video(video: VideoEncodeSettings) -> VideoEncodeSettings:

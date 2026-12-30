@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from core.fel.decoding import UNKNOWN, level_label
 from core.hdr_inspection.dovi import L9_PRIMARY_NAMES, DoviAnalysis
 from core.hdr_inspection.hdr10p import Hdr10PlusAnalysis
 from core.hdr_inspection.inspector import InspectionReport
@@ -170,9 +171,12 @@ def measurement_rows(measurement: ImageMeasurement, fps: float, quick: int | Non
                 if measurement.is_estimate else str(measurement.frames))
     status = [] if measurement.is_estimate else [(translate_text("Nombre d'images"), translate_text(
         FRAMES_STATUS_LABELS[frames_status(measurement, quick)]))]
+    decoding = [] if measurement.decode_level == UNKNOWN else [
+        (translate_text("Décodage"), level_label(measurement.decode_level))]
     return [
         (translate_text("Images mesurées"), measured),
         *status,
+        *decoding,
         (translate_text("MaxCLL / MaxFALL mesurés"), f"{measurement.max_cll()} / {measurement.max_fall()}"
          + (" (" + translate_text("estimation") + ")" if measurement.is_estimate else "")),
         (translate_text("Durée"), format_time(measurement.frames / fps)),

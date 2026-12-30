@@ -123,7 +123,7 @@ def test_store_fel_after_corruption_replaces_the_entry(tmp_path):
     entry = _entries(cache._root, key)["fel"]
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_bytes(b"PK\x03\x04tronque")
-    samples = (FelSample(10.0, {"ton": 1.0}),)
+    samples = (FelSample(10.0, {"ton": 1.0}, "g1+"),)
     cache.store_fel(source, 0, FelReport(None, samples, summarise(list(samples)), ()))
     loaded = cache.load_fel(source, 0)
     assert loaded is not None and [sample.time_s for sample in loaded.samples] == [10.0]
@@ -188,8 +188,8 @@ def test_fel_moment_thumbnails_of_another_shape_read_as_absent(tmp_path):
     cache.store_fel(source, 0, FelReport(None, samples, summarise(list(samples)), (moment,)))
     assert cache.load_fel(source, 0) is None
     cache.store_fel(source, 0, FelReport(None, samples, summarise(list(samples)),
-                                         (Moment(10.0, 1.0, good, good, good),)))
-    assert cache.load_fel(source, 0) is not None
+                                         (Moment(10.0, 1.0, good, good, good, "g0"),)))
+    assert len(cache.load_fel(source, 0).moments) == 1
 
 
 def test_dolby_vision_analysis_with_nan_l1_reads_as_absent(tmp_path):

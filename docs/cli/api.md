@@ -227,6 +227,12 @@ compris), écart ou compte illisible → refus, rien n'est écrit ; à l'exécut
 d'images ou un `mismatched lengths` de `hdr10plus_tool inject` → `workflow_failed` (avertissement
 `tool_length_mismatch` pour un HDR10+ extrait, inchangé).
 
+**Garantie de décodage (extension mvo-fel).** `measurement.decode_level` et `fel.decode_level` (la plus faible des
+instants, décompte dans `fel.decode_levels`) : `g0` (décodage processeur), `g1+` (décodage GPU, chaque image comparée
+au décodage processeur ; captures du FEL Analyzer), `g1` (décodeur GPU vérifié au départ ; mesures et encodages) ou
+`unknown` (extension antérieure à 0.7.0, ancien cache). Décodage GPU interrompu : reprise unique et complète en
+décodage processeur, signalée au journal. Diagnostic : `MVO_FEL_DECODE=cpu` impose le décodage processeur.
+
 **Sorties annexes.** Une annexe (rapport, calibration, template, résumé de lot, exact-job, recette, NFO, PNG des
 moments FEL) n'est jamais écrite sur un fichier que la requête lit ou produit : source, B d'une comparaison,
 document de la requête (`call --request`, `--config`, `--template`, `--batch`, recette, profil), sortie

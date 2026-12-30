@@ -158,8 +158,9 @@ class MultiVideoPipelineRunner:
         signals: TaskSignals,
         run_cmd: Callable[[list[str], str], str],
     ) -> tuple[PreparedVideoInput, list[Path]]:
+        from core.fel.decoding import relaunch_message
         from core.fel.engine import FelError
-        from core.fel.preparation import fallback_video
+        from core.fel.preparation import fallback_video, relaunch_video
         if spec.video.fel_context is None:
             return self._prepare_multi_video_track(config=config, spec=spec, work_dir=work_dir,
                 total_tracks=total_tracks, thread_count=thread_count, signals=signals, run_cmd=run_cmd)
@@ -173,6 +174,12 @@ class MultiVideoPipelineRunner:
             if not isinstance(exc, FelError):
                 raise
             self._callbacks.check_cancelled(signals)
+            relaunched = relaunch_video(spec.video, exc)
+            if relaunched is not None:
+                signals.progress.emit(f"[WARN] Piste vidéo {spec.order+1} : {relaunch_message(exc)}")
+                return self.prepare_multi_video_track(
+                    config=config, spec=replace(spec, video=relaunched), work_dir=work_dir,
+                    total_tracks=total_tracks, thread_count=thread_count, signals=signals, run_cmd=run_cmd)
             if spec.video.bluray_dovi_el_type == "FEL":
                 raise
             signals.progress.emit(f"[WARN] Piste vidéo {spec.order+1} : {exc} ; reprise complète sur le BL.")

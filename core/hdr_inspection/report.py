@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from core.atomic_io import atomic_write_text
+from core.fel.decoding import level_counts, level_label
 from core.hdr_inspection import axes, summary
 from core.hdr_inspection.advice import LEVEL_SOURCES, TV_MODELS, Advice, advice_data, describe_risk
 from core.hdr_inspection.compare import SOURCE_LABELS, Comparison
@@ -118,9 +119,12 @@ def _hdr10plus_data(report: InspectionReport) -> dict | None:
 def _fel_data(fel: FelReport) -> dict:
     code, title, detail = verdict(fel)
     facts = fel.facts
+    levels = level_counts(s.decode_level for s in fel.samples)
     labels = {key: (label, unit) for key, label, unit, _ in CATEGORIES}
     return {
         "verdict_code": code, "verdict": title, "detail": detail, "samples": len(fel.samples),
+        # Décompte des instants par garantie de décodage ; la plus faible d'abord.
+        "decode_level": next(iter(levels), None), "decode_levels": levels,
         "categories": [{"key": item.key, "label": translate_text(labels[item.key][0]),
                         "unit": translate_text(labels[item.key][1]), "median": _number(item.median),
                         "p90": _number(item.p90), "jnd": _number(item.jnd), "level": translate_text(item.level),
@@ -169,7 +173,7 @@ def report_data(report: InspectionReport, *, measurement: ImageMeasurement | Non
         "measurement": None if measurement is None else {
             "layer": measurement.layer, "frames": measurement.frames, "max_cll": measurement.max_cll(),
             "max_fall": measurement.max_fall(), "window": list(measurement.window),
-            "sampled_frames": measurement.sampled or None,
+            "sampled_frames": measurement.sampled or None, "decode_level": measurement.decode_level,
             # Nombre d'images face à la piste : verified (compte exact égal), quick_match (compte de l'inspection
             # égal, non compté), unverified (aucun compte, compte illisible, estimation).
             "frames_status": frames_status(measurement, report.snapshot.frames if report.snapshot.frames_exact
@@ -331,6 +335,9 @@ def _fel_html(fel: FelReport) -> str:
                             translate_text("≈ {value} JND", value=f"{data['overall']['p90_jnd']:.1f}"),
                             data["overall"]["level"]]]))
     parts.append(f"<p><small>{_e(translate_text(JND_NOTE))}</small></p>")
+    if data["decode_levels"]:
+        parts.append("<p><small>" + _e(translate_text("Images comparées : {levels}.", levels=" ; ".join(
+            f"{level_label(level)} ({count})" for level, count in data["decode_levels"].items()))) + "</small></p>")
     survival = fel.survival
     if survival is not None:
         parts.append("<p>" + _e(translate_text(

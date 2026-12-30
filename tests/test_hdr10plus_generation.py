@@ -154,7 +154,7 @@ class _Engine:
         self.calls: list[tuple[str, str]] = []
 
     def measure(self, path, stream, statistics_path, *, layer, threads, progress, cancelled, sampling,
-                device="auto", precision="fast"):
+                device="auto", precision="fast", log=None):
         self.calls.append((layer, sampling))
         Path(statistics_path).write_text(self.source.read_text(encoding="utf-8"), encoding="utf-8")
         return "cpu"

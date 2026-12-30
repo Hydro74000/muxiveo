@@ -12,7 +12,7 @@ import threading
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from core.config import AppConfig
 from core.fel.engine import FelCancelled
@@ -199,6 +199,11 @@ def require_verified_frames(frame_check: FrameCountCheck, measurement: ImageMeas
         raise JobError(str(exc), EXIT_TOOL) from exc
 
 
+def relaunch_log(logger: Logger) -> Callable[[str, str], None]:
+    """Journal des reprises sans décodage GPU, faites par le moteur FEL."""
+    return lambda level, message: logger.emit(level.lower(), message)
+
+
 def measure_image(config: AppConfig, report: InspectionReport, threads: int, work_root: Path,
              logger: Logger, fast: bool = False, cancel: threading.Event | None = None) -> ImageMeasurement:
     from core.fel.engine import FelEngine, measure_sampling_supported, measure_supported
@@ -225,7 +230,7 @@ def measure_image(config: AppConfig, report: InspectionReport, threads: int, wor
 
         measurement, backend = measure_track(engine, Path(snapshot.path), snapshot.stream_index, owned.path,
                                              threads=threads, total_frames=frames, fps=fps, fast=fast,
-                                             progress=progress, cancel=cancel)
+                                             progress=progress, cancel=cancel, log=relaunch_log(logger))
         logger.emit("info", f"Mesure de l'image : {backend}")
         return measurement
     finally:
@@ -274,11 +279,11 @@ def fel_analysis(config: AppConfig, report: InspectionReport, *, interval_s: int
     if token is not None:
         token.on_cancel(cancel.set)
 
-    def capture_on(device: str):
+    def new_capture():
         return plugin_capture(engine, Path(snapshot.path), snapshot.stream_index, ffmpeg_bin=ffmpeg,
                               width=snapshot.width or 3840, height=snapshot.height or 2160,
                               frame_rate=f"{rate.numerator}/{rate.denominator}", threads=threads, cancelled=cancel,
-                              device=device)
+                              log=relaunch_log(logger))
 
     area = area_at(dovi, fps)
     try:
@@ -307,7 +312,7 @@ def fel_analysis(config: AppConfig, report: InspectionReport, *, interval_s: int
 
         capture = None
         try:
-            capture = capture_on("cpu")
+            capture = new_capture()
             result = analyse_progressive(capture, duration, interval_s, area=area, cached=cached,
                                          facts=facts, progress=progress, partial=partial, cancelled=cancel.is_set)
         except (RuntimeError, FelError, OSError) as exc:
@@ -321,7 +326,7 @@ def fel_analysis(config: AppConfig, report: InspectionReport, *, interval_s: int
             logger.emit("info", f"FEL Analyzer : test de survie {encoder} à {bitrate} kbit/s")
             survival_capture = None
             try:
-                survival_capture = capture_on("auto")
+                survival_capture = new_capture()
                 kept = run_survival(survival_capture, result, ffmpeg_bin=ffmpeg, encoder=encoder,
                                     bitrate_kbps=bitrate, fps=fps, area=area, duration_s=duration or None,
                                     cancel=cancel)
@@ -385,7 +390,7 @@ def stage_fel_moments(report: InspectionReport, fel: FelReport, directory: Path,
         capture = plugin_capture(FelEngine.installed(), Path(snapshot.path), snapshot.stream_index, ffmpeg_bin=ffmpeg,
                                  width=snapshot.width or 3840, height=snapshot.height or 2160,
                                  frame_rate=f"{rate.numerator}/{rate.denominator}", threads=threads,
-                                 cancelled=cancel)
+                                 cancelled=cancel, log=relaunch_log(logger))
         stem = Path(snapshot.path).stem + (f".{side}" if side else "")
         for moment in fel.moments:
             if cancel.is_set():

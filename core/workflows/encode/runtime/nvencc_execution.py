@@ -1076,11 +1076,20 @@ class NvenccDirectOutputRunner:
                         sanitize_dovi_mkv(config.output, fps=effective_fps, target_compat_id=dovi_compat)
                     signals.finished.emit(output)
             except FelError as exc:
-                from core.fel.preparation import fallback_video
+                from core.fel.decoding import relaunch_message
+                from core.fel.preparation import fallback_video, relaunch_video
                 from core.workdir import remove_path
                 original = cb.primary_video_settings(config)
+                relaunched = relaunch_video(original, exc) if not signals._cancel_event.is_set() else None
                 if signals._cancel_event.is_set():
                     signals.cancelled.emit()
+                elif relaunched is not None:
+                    for path in cleanup_paths[attempt_start:]:
+                        remove_path(path)
+                    del cleanup_paths[attempt_start:]
+                    signals.progress.emit(f"[WARN] {relaunch_message(exc)}")
+                    config = replace(config, video=relaunched, video_tracks=[relaunched])
+                    _task()
                 elif original.fel_context is None or original.bluray_dovi_el_type == "FEL":
                     signals.failed.emit(str(exc), exc)
                 else:

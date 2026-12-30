@@ -14,6 +14,7 @@ from typing import Any, cast
 import numpy as np
 
 from core.atomic_io import atomic_write_bytes
+from core.fel.decoding import G1, G1_PLUS, UNKNOWN, checked_level, required_level, satisfies
 from core.hdr_inspection.dovi import ActiveArea, DoviAnalysis, L6Set
 from core.hdr_inspection.fel_analyzer import FEL_METRICS_VERSION, FelReport, FelSample, Moment, summarise
 from core.hdr_inspection.fel_layer import LayerFacts
@@ -133,7 +134,7 @@ def _checked_measurement(layer: str, meta: dict, arrays: dict[str, np.ndarray]) 
     verified = verified if isinstance(verified, int) and not isinstance(verified, bool) and verified == frames \
         and not sampled else None
     return ImageMeasurement(layer=layer, window=cast(tuple[int, int, int, int], tuple(window)), sampled=sampled,
-                            verified_frames=verified,
+                            verified_frames=verified, decode_level=checked_level(meta.get("decode_level")),
                             **{name: arrays[name] for name in ("max_rgb", "average", "y9999", "y100", "percentiles",
                                                                "scene_starts", "histogram")})
 
@@ -231,9 +232,12 @@ class InspectionCache:
         sinon mesure rapide (images clés), jamais avec ``complete_only`` (valeurs tenues entre images clés).
 
         ``check`` (``frame_count_check``) : mesure complète d'un autre nombre d'images que la piste écartée
-        (mesure faite par mvo-fel ≤ 0.6.1 sur un flux commençant par une NAL invalide)."""
+        (mesure faite par mvo-fel ≤ 0.6.1 sur un flux commençant par une NAL invalide). Garantie de décodage :
+        toute mesure convient, sauf décodage processeur imposé (``MVO_FEL_DECODE=cpu``)."""
         for suffix in ("",) if complete_only else ("", "-keyframes"):
             measurement = self._load_measurement(path, stream_index, layer, suffix)
+            if measurement is not None and not satisfies(measurement.decode_level, required_level(G1)):
+                continue
             if measurement is not None and (check is None or check(measurement) is None):
                 return measurement
         return None
@@ -256,7 +260,8 @@ class InspectionCache:
         if key is None:
             return
         meta = {"version": CACHE_VERSION, "layer": measurement.layer, "window": list(measurement.window),
-                "sampled": measurement.sampled, "verified_frames": measurement.verified_frames}
+                "sampled": measurement.sampled, "verified_frames": measurement.verified_frames,
+                "decode_level": measurement.decode_level}
         buffer = io.BytesIO()
         np.savez_compressed(buffer, meta=np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8),
                             max_rgb=measurement.max_rgb, average=measurement.average, y9999=measurement.y9999,
@@ -271,7 +276,10 @@ class InspectionCache:
             pass
 
     def load_fel(self, path: Path, stream_index: int) -> FelReport | None:
-        """Instants du FEL Analyzer déjà mesurés (toutes densités confondues), sans test de survie."""
+        """Instants du FEL Analyzer déjà mesurés (toutes densités confondues), sans test de survie.
+
+        Seuls sont repris ceux dont chaque image vient du décodage processeur ou lui a été comparée ; un rapport
+        sans instant garde le relevé des couches."""
         key = self.key(path, stream_index)
         entry = self._root / f"{key}.fel.npz" if key else None
         opened = _open_entry(entry)
@@ -286,10 +294,16 @@ class InspectionCache:
             _require(times.ndim == 1 and values.shape == (times.size, len(names)))
             _require(isinstance(meta["moments"], list) and all(isinstance(item, dict) for item in meta["moments"]))
             _require(isinstance(meta.get("facts"), (dict, type(None))))
-            samples = [FelSample(float(time_s), {name: float(value) for name, value in zip(names, row)})
-                       for time_s, row in zip(times, values)]
-            moments = tuple(Moment(float(item["time_s"]), float(item["score"]), *_checked_moment(data, i))
-                            for i, item in enumerate(meta["moments"]))
+            required = required_level(G1_PLUS)
+            levels = meta.get("decode_levels", [UNKNOWN] * times.size)  # absent : instants d'une version antérieure
+            _require(isinstance(levels, list) and len(levels) == times.size)
+            samples = [FelSample(float(time_s), {name: float(value) for name, value in zip(names, row)},
+                                 checked_level(level))
+                       for time_s, row, level in zip(times, values, levels) if satisfies(checked_level(level), required)]
+            moments = tuple(moment for moment in (
+                Moment(float(item["time_s"]), float(item["score"]), *_checked_moment(data, i),
+                       checked_level(item.get("decode_level")))
+                for i, item in enumerate(meta["moments"])) if satisfies(moment.decode_level, required))
             facts = LayerFacts(**{**meta["facts"], "el_size": _tuple(meta["facts"]["el_size"]) or None}) \
                 if meta.get("facts") else None
             report = FelReport(facts, tuple(samples), summarise(samples), moments)
@@ -313,7 +327,8 @@ class InspectionCache:
         best = sorted(kept.values(), key=lambda m: -m.score)[:moments]
         facts = report.facts or (previous.facts if previous is not None else None)
         meta = {"version": CACHE_VERSION, "metrics_version": FEL_METRICS_VERSION, "metrics": names,
-                "moments": [{"time_s": m.time_s, "score": m.score} for m in best],
+                "decode_levels": [s.decode_level for s in samples],
+                "moments": [{"time_s": m.time_s, "score": m.score, "decode_level": m.decode_level} for m in best],
                 "facts": None if facts is None else asdict(facts)}
         arrays: dict[str, np.ndarray] = {
             "times": np.array([s.time_s for s in samples], dtype=np.float64),
