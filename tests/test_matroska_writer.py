@@ -1,10 +1,11 @@
+from dataclasses import replace
 from pathlib import Path
 from datetime import datetime, timezone
 
 import pytest
 
 from core.matroska.ebml import ascii_element, element, string_element, uint_element
-from core.matroska.ids import CODEC_ID_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID
+from core.matroska.ids import CODEC_ID_ID, DEFAULT_DURATION_ID, TRACK_NUMBER_ID, TRACK_TYPE_ID, TRACK_UID_ID
 from core.matroska.ids import CUES_ID, INFO_ID, SEEK_HEAD_ID, TRACKS_ID
 from core.matroska.ids import (
     SIMPLE_TAG_ID, TAGS_ID, TAG_ID, TAG_NAME_ID, TAG_STRING_ID,
@@ -564,3 +565,27 @@ def test_cancelled_write_abandons_the_writer_before_closing_the_file(tmp_path: P
     with pytest.raises(MatroskaWriteCancelled):
         MatroskaWriter().write(MatroskaMuxPlan(tmp_path / "out.mkv", (track,), tuple(packets)), cancel_cb=cancel)
     assert order == ["abandon fichier_fermé=False"]
+
+
+def test_last_packet_may_last_the_declared_frame_duration(tmp_path: Path) -> None:
+    """Cadence variable finissant plus vite que la cadence déclarée : la dernière image dure DefaultDuration."""
+    frame_ns = 41_666_667
+    source = source_track(1, 1, "V_MPEG4/ISO/AVC", 1)
+    video = replace(source, default_duration_ns=frame_ns,
+                    raw_entry=source.raw_entry + uint_element(DEFAULT_DURATION_ID, frame_ns))
+    output = tmp_path / "vfr.mkv"
+    # 24 i/s déclarées, dernier écart de 33 ms : fin écrite à 100 + 41,7 ms.
+    written: list[MatroskaPacketValidation] = []
+    MatroskaWriter().write(MatroskaMuxPlan(
+        output, (MatroskaMuxTrack(Path("v.mkv"), video, 1, deterministic_uid("v")),),
+        tuple(MatroskaMuxPacket(1, MatroskaBlock(1, at, 0x80, b"image")) for at in (0, 42, 67, 100)),
+    ), external_validator=lambda _path, summary: written.append(summary))
+    contract = MatroskaOutputContract(
+        track_types=("video",), expected_tracks=(ExpectedMatroskaTrack("video", require_packets=True),))
+
+    assert validate_matroska_output(output, contract, packet_validation=written[0]) == []
+
+    # Fin annoncée au-delà d'une image : toujours refusée.
+    truncated = MatroskaPacketValidation(frozenset({1}), 60_000_000, {1: 25_000_000})
+    errors = validate_matroska_output(output, contract, packet_validation=truncated)
+    assert any("Durée du segment incohérente" in error for error in errors)

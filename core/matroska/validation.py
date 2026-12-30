@@ -544,7 +544,12 @@ def validate_matroska_output(
                 "Aucun paquet écrit pour les pistes média : "
                 + ", ".join(media_labels[number] for number in sorted(media_numbers))
             )
-        final_packet_slack_ns = max(last_delta_by_track.values(), default=0)
+        # Dernier paquet sans durée : dernier écart observé ou DefaultDuration (règle du writer), plus longue que
+        # l'écart quand une cadence variable finit plus vite que la cadence déclarée.
+        final_packet_slack_ns = max((
+            *last_delta_by_track.values(),
+            *(track.default_duration_ns for track in tracks if track.track_type in _MEDIA_TRACK_TYPES),
+        ), default=0)
         scale_ns = reader.timestamp_scale_ns()
         if (
             contract.duration_coherent
