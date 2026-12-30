@@ -473,8 +473,13 @@ def test_metadata_holes(qt_app, tmp_path: Path, content: list[Shot]) -> None:
     assert refused.get("status") == "failed" and "sans HDR10+" in refused.get("msg", "")
 
 
-def test_film2_chapters_projected_and_dropped_in_removed_ranges(qt_app, tmp_path: Path, content: list[Shot]) -> None:
+@pytest.mark.parametrize("raw", [False, True])
+def test_film2_chapters_projected_and_dropped_in_removed_ranges(qt_app, tmp_path: Path, content: list[Shot],
+                                                                raw: bool) -> None:
     film1 = _encode(_raw(content, 16), tmp_path / "film1.mkv", audio=False)
+    if raw:  # sans horodatage : placés à la cadence du flux
+        _run(["ffmpeg", "-v", "error", "-y", "-i", str(film1), "-c", "copy", str(tmp_path / "film1.hevc")])
+        film1 = tmp_path / "film1.hevc"
     tail_start = (24 + _total(content)) * FRAME_S
     film2 = _film2(tmp_path / "f2", [Shot(1, 24, black=True), *content, Shot(2, 24, black=True)],
                    chapters=((0.0, 1.0, "Logo"), (3.0, 6.0, "Scène"), (tail_start + 0.1, tail_start + 0.9, "Fin")))

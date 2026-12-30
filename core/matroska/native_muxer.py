@@ -698,8 +698,10 @@ class MatroskaNativeMuxer:
         display_width: int | None = None,
         display_height: int | None = None,
         allow_frame_count_mismatch: bool = False,
+        timestamps: TimestampSequence | None = None,
     ) -> MatroskaNativeMuxResult:
-        """Encapsule ``hevc_input`` avec les horodatages de ``source_for_timestamps``.
+        """Encapsule ``hevc_input`` avec les horodatages de ``source_for_timestamps``, ou ``timestamps`` (ordre de
+        décodage du flux) s'ils sont fournis.
 
         ``allow_frame_count_mismatch`` (dérogation explicite de l'utilisateur) :
         écart AU / horodatages toléré. Association par position : flux plus
@@ -711,7 +713,7 @@ class MatroskaNativeMuxer:
             raise ValueError("timestamp_order doit être 'presentation' ou 'packet'.")
 
         # 1) Lire les PTS source
-        pts_seq = self._timestamp_reader.read(
+        pts_seq = timestamps if timestamps is not None else self._timestamp_reader.read(
             source_for_timestamps,
             sort_by_pts=(timestamp_order == "presentation"),
         )

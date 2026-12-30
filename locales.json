@@ -17513,5 +17513,10 @@
     "fra": "{name} est un flux H.264 brut à images B, sans horodatage : il ne peut pas être copié tel quel. Placez-le d'abord dans un MKV ou un MP4, ou réencodez-le dans le panneau Encodage.",
     "eng": "{name} is a raw H.264 stream with B-frames and no timestamps: it cannot be copied as is. Place it in an MKV or MP4 first, or re-encode it in the Encoding panel.",
     "nld": "{name} is een ruwe H.264-stream met B-beelden en zonder tijdstempels: hij kan niet ongewijzigd worden gekopieerd. Plaats hem eerst in een MKV of MP4, of codeer hem opnieuw in het paneel Codering."
+  },
+  "{film} contient {count} pistes vidéo : seule la première est traitée.": {
+    "fra": "{film} contient {count} pistes vidéo : seule la première est traitée.",
+    "eng": "{film} contains {count} video tracks: only the first one is processed.",
+    "nld": "{film} bevat {count} videosporen: alleen het eerste wordt verwerkt."
   }
 }

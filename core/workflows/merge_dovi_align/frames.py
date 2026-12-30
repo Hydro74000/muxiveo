@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import bisect
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 
+from core.file_types import RAW_ANNEXB_SUFFIXES
 from core.i18n import translate_text
+from core.raw_video import raw_frame_rate
 from core.subprocess_utils import run_cancellable_capture, subprocess_text_kwargs
 
 from .process import ProcessHooks
@@ -92,6 +94,12 @@ class FrameTable:
             raise ValueError(f"Rang {rank} hors de la table.")
         target = (Fraction(self.pts[rank]) - Fraction(self.frame_interval, 2)) * self.props.time_base
         return f"{float(max(Fraction(0), target - self.props.start_time)):.9f}"
+
+
+def constant_rate_table(table: FrameTable, frames: int) -> FrameTable:
+    """Table d'un flux brut de ``frames`` images telle que sa sortie est datée : cadence constante, départ à zéro."""
+    return replace(table, indexable=True, reason="", pts=tuple(range(frames)),
+                   props=replace(table.props, time_base=1 / table.props.frame_rate, start_time=Fraction(0)))
 
 
 def _fraction(value: object, default: Fraction) -> Fraction:
@@ -179,6 +187,8 @@ def read_frame_table(path: Path, *, ffprobe: str = "ffprobe", hooks: ProcessHook
         "time_base,avg_frame_rate,r_frame_rate:format=start_time",
         "-of", "json", str(path),
     ]))
+    if path.suffix.lower() in RAW_ANNEXB_SUFFIXES and (rate := raw_frame_rate(path, ffprobe)) is not None:
+        props = replace(props, frame_rate=rate.value)      # FFprobe annonce 25 i/s pour tout flux brut
     if path.suffix.lower() not in INDEXABLE_SUFFIXES:
         return FrameTable(path, props, False, f"conteneur {path.suffix or 'sans extension'} lu d'une traite")
     pts, reason = parse_packet_pts(run([

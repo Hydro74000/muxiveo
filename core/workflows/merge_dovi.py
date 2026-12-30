@@ -39,12 +39,18 @@ from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from enum import Enum, auto
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, cast
 
 from PySide6.QtCore import QObject, Signal
 from core.dovi_profile_detector import DoviProfileDetector, DoviSubProfile
 from core.frame_count import reliable_frame_count
+from core.matroska.hevc.access_units import HevcStreamCancelled
+from core.matroska.hevc.raw_stream import raw_hevc_timestamps, reordered_timestamps
+from core.matroska.timestamps import MatroskaTimestampReader, TimestampSequence
+from core.raw_video import raw_frame_rate, segment_frame_rate
+from core.workflows.merge_dovi_align.frames import constant_rate_table
 from core.subprocess_utils import (
     ProbeCancelledError, format_returncode, kill_process_tree, run_cancellable_capture, subprocess_text_kwargs,
     subprocess_windows_no_window_kwargs,
@@ -173,6 +179,10 @@ _MERGE_DOVI_CONTAINERS: frozenset[str] = frozenset({
 })
 
 _MERGE_DOVI_ACCEPTED: frozenset[str] = _MERGE_DOVI_CONTAINERS | _RAW_HEVC_EXTENSIONS
+
+
+#: Fin de la valeur d'une piste dans une sortie ``mediainfo --Inform``.
+_MEDIAINFO_TRACK_END = "|||"
 
 
 def _is_raw_hevc(path: Path) -> bool:
@@ -1229,6 +1239,7 @@ class MergeDoviWorkflow(QObject):
                 preserve_film1_dovi=validation.film1_has_dovi and not flags.has_dovi,
                 allow_frame_count_mismatch=verify_overridden,
                 aligned=aligned,
+                film1_reencoded=validation.film1_needs_sdr_to_hdr10,
             )
             self._check_cancel()
 
@@ -1387,6 +1398,10 @@ class MergeDoviWorkflow(QObject):
             if codec != "HEVC":
                 raise WorkflowError(step, f"{label} ne contient pas de flux HEVC ({codec})")
             self.step_progress.emit(step, f"{label} — flux HEVC confirmé.")
+            count = self._mediainfo(path, "General;%VideoCount%").strip()
+            if count.isdigit() and int(count) > 1:
+                self.step_progress.emit(step, "[WARN] " + translate_text(
+                    "{film} contient {count} pistes vidéo : seule la première est traitée.", film=label, count=count))
 
         static_film1 = self._read_static_hdr_metadata(film1)
         static_film2 = self._read_static_hdr_metadata(film2)
@@ -2629,11 +2644,23 @@ class MergeDoviWorkflow(QObject):
         colour_element: bytes,
         *,
         allow_frame_count_mismatch: bool = False,
+        reencoded: bool = False,
     ) -> None:
-        """``allow_frame_count_mismatch`` : contrôle final ignoré par l'utilisateur."""
+        """``allow_frame_count_mismatch`` : contrôle final ignoré par l'utilisateur ; ``reencoded`` : vidéo de Film 1
+        convertie, dont l'ordre de décodage n'est plus celui de Film 1."""
         muxer = MatroskaNativeMuxer(
             ffprobe_bin=self._bins["ffprobe"],
         )
+        timestamps: TimestampSequence | None = None
+        if _is_raw_hevc(film1):
+            # Toute image écrite par le muxeur reçoit une date, même celles qu'aucun lecteur n'affiche.
+            timestamps = raw_hevc_timestamps(
+                final_hevc, self._raw_film1_rate(film1), every_picture=True, cancelled=lambda: self._cancelled,
+                rate_of=lambda head: segment_frame_rate(head, self._bins["ffprobe"]))
+        elif reencoded:
+            timestamps = reordered_timestamps(
+                final_hevc, MatroskaTimestampReader(ffprobe_bin=self._bins["ffprobe"]).read(film1),
+                cancelled=lambda: self._cancelled)
         result = muxer.mux(
             hevc_input=final_hevc,
             source_for_timestamps=film1,
@@ -2647,6 +2674,7 @@ class MergeDoviWorkflow(QObject):
             colour_element=colour_element,
             timestamp_order="packet",
             allow_frame_count_mismatch=allow_frame_count_mismatch,
+            timestamps=timestamps,
         )
         written, available = result.frames_written, result.source_timestamps
         if result.dropped_frames:
@@ -2662,6 +2690,17 @@ class MergeDoviWorkflow(QObject):
                 "position, durée ramenée aux images écrites (désynchronisation si des images "
                 "manquent ailleurs qu'en fin de flux).",
             )
+
+    def _raw_film1_rate(self, film1: Path) -> Fraction:
+        """Cadence d'un Film 1 HEVC brut, seule source de ses horodatages."""
+        rate = raw_frame_rate(film1, self._bins["ffprobe"])
+        if rate is None:
+            raise RuntimeError(translate_text("Flux vidéo brut illisible : {name}", name=film1.name))
+        if not rate.declared:
+            self.step_progress.emit(WorkflowStep.REMUX, "[WARN] " + translate_text(
+                "{name} n'indique aucune cadence : 25 images/s supposées. Vérifiez la durée et la synchronisation de "
+                "la sortie.", name=film1.name))
+        return rate.value
 
     def _assemble_final_mkv(
         self,
@@ -2755,6 +2794,7 @@ class MergeDoviWorkflow(QObject):
         preserve_film1_dovi: bool = False,
         allow_frame_count_mismatch: bool = False,
         aligned: AlignmentResult | None = None,
+        film1_reencoded: bool = False,
     ) -> None:
         step = WorkflowStep.REMUX
         t0   = time.monotonic()
@@ -2806,7 +2846,10 @@ class MergeDoviWorkflow(QObject):
                 dovi_record,
                 colour_element,
                 allow_frame_count_mismatch=allow_frame_count_mismatch,
+                reencoded=film1_reencoded,
             )
+        except HevcStreamCancelled as exc:
+            raise _CancelledError() from exc
         except Exception as exc:
             raise WorkflowError(step, f"Encapsulation vidéo native échouée : {exc}") from exc
         # Le flux HEVC final vit désormais dans l'encapsulation MKV.
@@ -2818,6 +2861,8 @@ class MergeDoviWorkflow(QObject):
         video_shift_ms = 0
         if film1.is_file() and film1.suffix.lower() == ".mkv":
             source_mkv = film1
+        elif _is_raw_hevc(film1):
+            source_mkv = paths.film1_wrapped_video  # flux seul : ni autre piste, ni chapitres, ni balises
         else:
             source_mkv = self._canonical_mkv(film1, paths, step)
             video_shift_ms = self._canonical_shift_ms(film1, source_mkv)
@@ -2927,8 +2972,9 @@ class MergeDoviWorkflow(QObject):
                 else:
                     # Toujours projetés en Automatique (carte identité comprise : origines et cadences des deux
                     # fichiers peuvent différer), décalage de la vidéo de sortie reporté.
-                    projected, dropped = project_chapters(editions, aligned.map,
-                                                          aligned.film1_table, aligned.film2_table,
+                    film1_table = (constant_rate_table(aligned.film1_table, aligned.map.film1_frames)
+                                   if _is_raw_hevc(film1) else aligned.film1_table)
+                    projected, dropped = project_chapters(editions, aligned.map, film1_table, aligned.film2_table,
                                                           shift_s=video_shift_ms / 1000.0)
                     chapter_flags = edition_flags(editions)
                     if projected is None:
@@ -3645,12 +3691,13 @@ class MergeDoviWorkflow(QObject):
         return None
 
     def _mediainfo(self, path: Path, inform: str) -> str:
-        """Lance mediainfo --Inform et retourne la sortie brute."""
+        """Lance mediainfo --Inform et retourne la valeur de la première piste, la seule traitée : MediaInfo colle
+        celles de toutes les pistes du type."""
         result = self._run_probe(
-            [self._bins["mediainfo"], f"--Inform={inform}", str(path)],
+            [self._bins["mediainfo"], f"--Inform={inform}{_MEDIAINFO_TRACK_END}", str(path)],
             capture_output=True, check=False, **subprocess_text_kwargs(),
         )
-        return result.stdout
+        return result.stdout.split(_MEDIAINFO_TRACK_END, 1)[0]
 
     def _get_framecount(self, path: Path) -> int | None:
         """Compte exact, sans statistiques périmées, avec scan annulable."""

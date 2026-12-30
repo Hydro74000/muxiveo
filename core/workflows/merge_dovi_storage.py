@@ -84,11 +84,10 @@ def merge_storage_phases(inputs: MergeStorageInputs) -> tuple[StoragePhase, ...]
     """
     v1 = max(0, inputs.film1_video_bytes)
     metadata = max(0, inputs.film1_frames) * _METADATA_BYTES_PER_FRAME
-    canonical = 0 if inputs.film1_matroska else max(0, inputs.film1_bytes)
+    canonical = 0 if inputs.film1_matroska or inputs.film1_raw else max(0, inputs.film1_bytes)
     output = v1 + max(0, inputs.film1_bytes - inputs.film1_video_bytes)
     if not inputs.sdr_to_hdr10:
-        prepared = 0 if inputs.film1_raw else canonical
-        return (StoragePhase("Préparation de Film 1", prepared + metadata),
+        return (StoragePhase("Préparation de Film 1", canonical + metadata),
                 StoragePhase("Assemblage final", canonical + metadata, output))
     extracted = 0 if inputs.film1_raw else v1     # film1.hevc, supprimé après la conversion
     return (
