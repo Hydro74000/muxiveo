@@ -103,6 +103,47 @@ def raw_hevc_header_command(source: Path, output: Path, rate: RawFrameRate | int
             "-fflags", "+bitexact", *matroska_output_args(ffmpeg, output), str(output)]
 
 
+def write_dated_mkv(
+    source: Path, target: Path, *, ffmpeg: str, ffprobe: str, dovi_tool: str, run: Callable[[list[str], str], object],
+    cancel: threading.Event, log: Callable[[str, str], None], progress: Callable[[int], None],
+) -> None:
+    """Écrit le HEVC brut ``source`` en MKV daté (``raw_hevc_timestamps``), Dolby Vision signalé ; ``progress`` : %."""
+    name, size = source.name, source.stat().st_size
+    rate = raw_frame_rate(source, ffprobe, cancel_event=cancel)
+    if rate is None:
+        raise RemuxError(translate_text("Flux vidéo brut illisible : {name}", name=name))
+    if not rate.declared:
+        log("WARN", translate_text(
+            "{name} n'indique aucune cadence : 25 images/s supposées. Vérifiez la durée et la synchronisation de "
+            "la sortie.", name=name))
+    log("INFO", translate_text("{name} : flux sans horodatage, images datées à {rate} images/s.",
+                               name=name, rate=f"{float(rate.value):.3f}".rstrip("0").rstrip(".")))
+    header = target.with_suffix(".header.mkv")
+    shown = [-1]
+
+    def step(half: int) -> Callable[[int], None]:
+        def report(read: int) -> None:
+            percent = min(99, 50 * read // max(1, size) + 50 * half)
+            if percent != shown[0]:
+                shown[0] = percent
+                progress(percent)
+        return report
+
+    try:
+        run(raw_hevc_header_command(source, header, rate, ffmpeg),
+            translate_text("Flux vidéo brut illisible : {name}", name=name))
+        detector = DoviProfileDetector(ffmpeg_bin=ffmpeg, dovi_tool_bin=dovi_tool)
+        track = _signalled(source, MatroskaReader(header).tracks()[0], rate.value, detector, cancel)
+        timestamps = raw_hevc_timestamps(
+            source, rate.value, rate_of=lambda head: segment_frame_rate(head, ffprobe, cancel_event=cancel),
+            cancelled=cancel.is_set, progress=step(0))
+        write_raw_hevc_mkv(source, target, track, timestamps, cancelled=cancel.is_set, progress=step(1))
+    except PocError as exc:
+        raise RemuxError(translate_text("Flux vidéo brut illisible : {name}", name=name) + f" ({exc})") from exc
+    finally:
+        header.unlink(missing_ok=True)
+
+
 def prepare_raw_hevc(
     config: RemuxConfig, work_dir: Path, *, ffmpeg: str, ffprobe: str, dovi_tool: str,
     run: Callable[[list[str], str], object], cancel: threading.Event,
@@ -111,49 +152,23 @@ def prepare_raw_hevc(
     """``config`` dont chaque HEVC brut retenu est remplacé par son MKV daté ; inchangée s'il n'y en a pas."""
     prepared: dict[int, Path] = {}
     identities: dict[int, str] = {}
-    detector = DoviProfileDetector(ffmpeg_bin=ffmpeg, dovi_tool_bin=dovi_tool)
-    for source in raw_hevc_sources(config):
-        name, size = source.path.name, source.path.stat().st_size
-        rate = raw_frame_rate(source.path, ffprobe, cancel_event=cancel)
-        if rate is None:
-            raise RemuxError(translate_text("Flux vidéo brut illisible : {name}", name=name))
-        if not rate.declared:
-            log("WARN", translate_text(
-                "{name} n'indique aucune cadence : 25 images/s supposées. Vérifiez la durée et la synchronisation de "
-                "la sortie.", name=name))
-        # Sortie sur le même volume : elle s'ajoute au MKV préparé, gardé jusqu'à la fin du muxage.
-        needed = _with_margin(size) * (2 if _same_volume(work_dir, config.output.parent) else 1)
+    sources = raw_hevc_sources(config)
+    if sources:
+        # MKV préparés, tous gardés jusqu'à la fin du muxage ; la sortie s'y ajoute sur le même volume.
+        sizes = sum(_with_margin(source.path.stat().st_size) for source in sources)
+        needed = sizes * (2 if _same_volume(work_dir, config.output.parent) else 1)
         if shutil.disk_usage(work_dir).free < needed:
             raise RemuxError(translate_text(
-                "Espace insuffisant dans le dossier de travail pour préparer {name} ({size:.1f} Gio requis).",
-                name=name, size=needed / 1024 ** 3))
-        log("INFO", translate_text("{name} : flux sans horodatage, images datées à {rate} images/s.",
-                                   name=name, rate=f"{float(rate.value):.3f}".rstrip("0").rstrip(".")))
+                "Espace insuffisant dans le dossier de travail pour préparer {name} ({size} Gio requis).",
+                name=", ".join(source.path.name for source in sources), size=f"{needed / 1024 ** 3:.1f}"))
+    for source in sources:
         target = _prepared_path(source, work_dir)
-        header = target.with_suffix(".header.mkv")
 
-        def step(first_half: bool) -> Callable[[int], None]:
-            shown = [-1]
+        def report(percent: int, name: str = source.path.name) -> None:
+            progress(translate_text("Préparation de {name} : {percent} %", name=name, percent=percent))
 
-            def report(read: int) -> None:
-                percent = min(99, 50 * read // max(1, size) + (0 if first_half else 50))
-                if percent != shown[0]:
-                    shown[0] = percent
-                    progress(translate_text("Préparation de {name} : {percent} %", name=name, percent=percent))
-            return report
-
-        try:
-            run(raw_hevc_header_command(source.path, header, rate, ffmpeg),
-                translate_text("Flux vidéo brut illisible : {name}", name=name))
-            track = _signalled(source.path, MatroskaReader(header).tracks()[0], rate.value, detector, cancel)
-            timestamps = raw_hevc_timestamps(
-                source.path, rate.value, rate_of=lambda head: segment_frame_rate(head, ffprobe, cancel_event=cancel),
-                cancelled=cancel.is_set, progress=step(True))
-            write_raw_hevc_mkv(source.path, target, track, timestamps, cancelled=cancel.is_set, progress=step(False))
-        except PocError as exc:
-            raise RemuxError(translate_text("Flux vidéo brut illisible : {name}", name=name) + f" ({exc})") from exc
-        finally:
-            header.unlink(missing_ok=True)
+        write_dated_mkv(source.path, target, ffmpeg=ffmpeg, ffprobe=ffprobe, dovi_tool=dovi_tool, run=run,
+                        cancel=cancel, log=log, progress=report)
         prepared[source.file_index] = target
         identities[source.file_index] = source.origin_identity or deterministic_source_identity(source.path)
     for source in _header_only_sources(config):
@@ -176,4 +191,5 @@ def failure_message(config: RemuxConfig, error: Exception) -> str:
         "d'abord dans un MKV ou un MP4, ou réencodez-le dans le panneau Encodage.", name=raw)
 
 
-__all__ = ["PLANNED_WORK_DIR", "failure_message", "planned_raw_hevc", "prepare_raw_hevc", "raw_hevc_header_command", "raw_hevc_sources"]
+__all__ = ["PLANNED_WORK_DIR", "failure_message", "planned_raw_hevc", "prepare_raw_hevc", "raw_hevc_header_command", "raw_hevc_sources",
+           "write_dated_mkv"]

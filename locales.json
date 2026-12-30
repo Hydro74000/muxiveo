@@ -17494,10 +17494,10 @@
     "eng": "{name} does not state a frame rate: 25 fps assumed. Check the duration and synchronization of the output.",
     "nld": "{name} vermeldt geen beeldsnelheid: 25 beelden/s aangenomen. Controleer de duur en de synchronisatie van de uitvoer."
   },
-  "Espace insuffisant dans le dossier de travail pour préparer {name} ({size:.1f} Gio requis).": {
-    "fra": "Espace insuffisant dans le dossier de travail pour préparer {name} ({size:.1f} Gio requis).",
-    "eng": "Not enough space in the work folder to prepare {name} ({size:.1f} GiB required).",
-    "nld": "Onvoldoende ruimte in de werkmap om {name} voor te bereiden ({size:.1f} GiB vereist)."
+  "Espace insuffisant dans le dossier de travail pour préparer {name} ({size} Gio requis).": {
+    "fra": "Espace insuffisant dans le dossier de travail pour préparer {name} ({size} Gio requis).",
+    "eng": "Not enough space in the work folder to prepare {name} ({size} GiB required).",
+    "nld": "Onvoldoende ruimte in de werkmap om {name} voor te bereiden ({size} GiB vereist)."
   },
   "{name} : flux sans horodatage, images datées à {rate} images/s.": {
     "fra": "{name} : flux sans horodatage, images datées à {rate} images/s.",

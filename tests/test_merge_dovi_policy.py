@@ -55,12 +55,12 @@ def _completed(stdout: str = "") -> subprocess.CompletedProcess:
 
 
 def test_hdr10_only_does_not_extract_film2(tmp_path, monkeypatch):
-    film1 = tmp_path / "film1.hevc"
+    film1 = tmp_path / "film1.mkv"
     film2 = tmp_path / "film2.mp4"
-    film1.write_bytes(b"\0\0\0\1\x26\x01\x80" + b"\x55" * 500)
     paths = _paths(tmp_path, film1)
     wf = MergeDoviWorkflow()
     monkeypatch.setattr(wf, "_extract_hevc", lambda *_a: pytest.fail("extraction inutile"))
+    monkeypatch.setattr(wf, "_prepare_film1", lambda *_a: "")
     monkeypatch.setattr(wf, "_reduce_film2", lambda *_a: pytest.fail("Film 2 ne doit pas être lu"))
     wf._step_extract_hevc(film1, film2, paths, HDRFlags(False, False), None)
     assert not paths.film2_hevc.exists()
@@ -271,7 +271,7 @@ def test_verify_does_not_accept_plausible_estimate_for_final_video(tmp_path, mon
 
 def _inputs(**overrides) -> MergeStorageInputs:
     base = MergeStorageInputs(
-        film1_bytes=60 * GIB, film1_video_bytes=55 * GIB, film1_raw=False, film1_matroska=True, sdr_to_hdr10=False)
+        film1_bytes=60 * GIB, film1_video_bytes=55 * GIB, film1_matroska=True, sdr_to_hdr10=False)
     return replace(base, **overrides)
 
 
@@ -283,7 +283,6 @@ def _peaks(**overrides) -> list[tuple[int, int]]:
 def test_storage_phases_follow_simultaneous_files() -> None:
     assert _peaks() == [(0, 0), (0, 60)]                                    # rien que la sortie
     assert _peaks(film1_matroska=False) == [(60, 0), (60, 60)]              # copie MKV gardée jusqu'à la fin
-    assert _peaks(film1_raw=True, film1_matroska=False, film1_bytes=55 * GIB)[0] == (0, 0)
     # SDR : extrait + flux converti, puis flux converti + sortie.
     assert _peaks(sdr_to_hdr10=True) == [(55, 0), (110, 0), (55, 60)]
     # Métadonnées d'un long métrage, au-delà de la marge fixe.

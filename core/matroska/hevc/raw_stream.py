@@ -71,18 +71,17 @@ def display_ranks(keys: Iterable[tuple[int, int]]) -> list[int]:
 
 
 def raw_hevc_timestamps(source: Path, rate: Fraction, *, rate_of: Callable[[bytes], Fraction | None] | None = None,
-                        every_picture: bool = False, cancelled: Callable[[], bool] | None = None,
+                        cancelled: Callable[[], bool] | None = None,
                         progress: Callable[[int], None] | None = None) -> RawTimestamps:
     """Horodatages (ordre de décodage) des images de ``source``, la première à zéro : ``rate`` i/s, ou la cadence
     ``rate_of`` (extrait Annex B d'une séquence) des séquences dont les jeux de paramètres changent.
 
-    ``every_picture`` : images jamais affichées datées aussi. :class:`PocError` si le flux est illisible ou vide ;
-    ``progress`` : octets lus.
+    :class:`PocError` si le flux est illisible ou vide ; ``progress`` : octets lus.
     """
     if rate <= 0:
         raise PocError("cadence nulle")
     pictures = list(_pictures(source, rate, rate_of, cancelled, progress))
-    kept = [every_picture or picture.shown for picture in pictures]
+    kept = [picture.shown for picture in pictures]
     listed = [picture for picture, keep in zip(pictures, kept) if keep]
     if not listed:
         raise PocError("aucune image HEVC")

@@ -8,6 +8,9 @@ from pathlib import Path
 import pytest
 
 from core.inspector import FileInspector
+from core.matroska.hevc.access_units import iter_hevc_access_units
+from core.matroska.hevc.poc import iter_pictures
+from core.matroska.hevc.raw_stream import display_ranks
 from core.workflows.encode.runtime.frame_count_guard import MetadataAdjustment
 from tests.integration import test_merge_dovi_e2e as e2e
 
@@ -96,8 +99,46 @@ def test_reencoded_sdr_film1_keeps_its_picture_order(qt_app, tmp_path: Path) -> 
     assert times != sorted(times), "conversion sans images B : le test ne prouve rien"
     assert sorted(times) == sorted(_packets(film1))
     shown = [rank for _time, rank in sorted((time, rank) for rank, time in enumerate(times))]
-    raw = _raw(output)
-    from core.matroska.hevc.poc import iter_pictures
-    from core.matroska.hevc.raw_stream import display_ranks
-    ranks = display_ranks(key for key, _kinds in iter_pictures(raw))
-    assert [ranks[index] for index in shown] == list(range(FRAMES))
+    assert [_display_ranks(output)[index] for index in shown] == list(range(FRAMES))
+
+
+def _display_ranks(path: Path) -> list[int]:
+    return display_ranks(key for key, _kinds in iter_pictures(_raw(path)))
+
+
+def _x265(path: Path, rate: str, frames: int, *, hdr: bool, params: str = "") -> Path:
+    colour = ("colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:"
+              "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400"
+              if hdr else "colorprim=bt709:transfer=bt709:colormatrix=bt709")
+    e2e._run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s=320x180:r={rate}", "-frames:v",
+              str(frames), "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params",
+              f"log-level=none:repeat-headers=1:{colour}{params}", str(path)])
+    return path
+
+
+def test_raw_film1_cut_on_an_open_gop(qt_app, tmp_path: Path) -> None:
+    """Images de tête jamais affichées (RASL) : ni datées, ni écrites, ni comptées."""
+    whole = _x265(tmp_path / "entier.hevc", "24", 72, hdr=True, params=":keyint=24:min-keyint=24:open-gop=1:bframes=3")
+    units = list(iter_hevc_access_units(whole))
+    cut = next(index for index, unit in enumerate(units) if any(nal.nal_type == 21 for nal in unit.nal_units))
+    film1 = tmp_path / "coupe.hevc"
+    film1.write_bytes(b"".join(unit.payload for unit in units[cut:]))
+    shown = _pictures(film1)
+    assert 0 < len(shown) < len(units) - cut, "aucune image de tête : le test ne prouve rien"
+    output = _merge(qt_app, tmp_path, film1, e2e._film2_dovi(tmp_path, len(shown)))
+    assert _pictures(output) == shown
+    assert sorted(_packets(output)) == pytest.approx([rank * 1000 / 24 for rank in range(len(shown))], abs=1)
+    assert e2e._rpu_frames(output, tmp_path) == len(shown)
+
+
+def test_reencoded_raw_sdr_film1_keeps_each_rate(qt_app, tmp_path: Path) -> None:
+    """24 puis 30 i/s : la conversion dupliquait des images pour rendre la cadence constante."""
+    parts = [_x265(tmp_path / f"{rate}.hevc", rate, count, hdr=False) for rate, count in (("24", 48), ("30", 60))]
+    film1 = tmp_path / "sdr.hevc"
+    film1.write_bytes(b"".join(part.read_bytes() for part in parts))
+    output = _merge(qt_app, tmp_path, film1, _x265(tmp_path / "hdr.mkv", "24", 24, hdr=True))
+    times = _packets(output)
+    assert sorted(times) == pytest.approx([rank * 1000 / 24 for rank in range(48)]
+                                          + [2000 + rank * 1000 / 30 for rank in range(60)], abs=1)
+    ranks = _display_ranks(output)
+    assert [ranks[index] for _time, index in sorted((time, index) for index, time in enumerate(times))] == list(range(108))

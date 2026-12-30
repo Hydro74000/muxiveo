@@ -89,16 +89,6 @@ def test_matroska_film1_is_never_copied(tmp_path):
     assert _wrapped(tmp_path, paths) == _pictures()
 
 
-def test_raw_film1_is_read_in_place(tmp_path):
-    film1 = tmp_path / "film1.hevc"
-    film1.write_bytes(_annexb(_pictures()))
-    wf, paths = MergeDoviWorkflow(), _paths(tmp_path, film1)
-    calls = _tools(wf)
-    wf._step_extract_hevc(film1, film1, paths, HDRFlags(False, False), None)
-    assert not calls and paths.slices == SliceSource(film1)
-    assert _wrapped(tmp_path, paths) == _pictures()
-
-
 def test_other_container_is_copied_to_matroska_once(tmp_path):
     """La copie MKV d'un MP4 sert à l'injection puis à l'assemblage : une écriture au lieu de deux."""
     film1 = tmp_path / "film1.mp4"

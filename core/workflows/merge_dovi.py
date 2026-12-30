@@ -39,7 +39,6 @@ from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from enum import Enum, auto
-from fractions import Fraction
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, cast
 
@@ -47,10 +46,8 @@ from PySide6.QtCore import QObject, Signal
 from core.dovi_profile_detector import DoviProfileDetector, DoviSubProfile
 from core.frame_count import reliable_frame_count
 from core.matroska.hevc.access_units import HevcStreamCancelled
-from core.matroska.hevc.raw_stream import raw_hevc_timestamps, reordered_timestamps
+from core.matroska.hevc.raw_stream import reordered_timestamps
 from core.matroska.timestamps import MatroskaTimestampReader, TimestampSequence
-from core.raw_video import raw_frame_rate, segment_frame_rate
-from core.workflows.merge_dovi_align.frames import constant_rate_table
 from core.subprocess_utils import (
     ProbeCancelledError, format_returncode, kill_process_tree, run_cancellable_capture, subprocess_text_kwargs,
     subprocess_windows_no_window_kwargs,
@@ -72,6 +69,8 @@ from core.workflows.encode.runtime.frame_count_guard import (
     FrameCountGuard,
     MetadataAdjustment,
 )
+from core.workflows.remux_models import RemuxError
+from core.workflows.remux_raw_video import write_dated_mkv
 from core.workflows.merge_dovi_storage import (
     MergeStorageInputs,
     format_bytes,
@@ -144,7 +143,7 @@ from core.workflows.merge_dovi_align.session import (
 from core.workflows.merge_dovi_align.static_hdr import resolve_static_hdr
 from core.matroska.reader import MatroskaReader, strict_demuxer_reads_tracks
 from core.matroska.progress import native_mux_progress_callback
-from core.matroska.writer import MatroskaWriter
+from core.matroska.writer import MatroskaWriteCancelled, MatroskaWriter
 from core.workflows.common.ffmpeg_runtime import ffmpeg_version_log_line, matroska_output_args
 from core.workflows.common.metadata import matroska_video_tag_args
 from core.matroska.validation import interleave_warning_lines, mux_track_labels
@@ -687,7 +686,7 @@ class StepResult:
 class _WorkflowPaths:
     """Chemins intermédiaires utilisés pendant le workflow."""
     work_dir:         Path
-    film1:            Path   # Chemin original Film 1 (MKV ou HEVC brut)
+    film1:            Path   # Chemin original Film 1
     film1_hevc:       Path   # HEVC de Film 1 extrait en entier (conversion SDR, piste sans miniature MKV)
     film1_miniature:  Path   # Miniature de la vidéo de Film 1 : seul flux lu et réécrit par les outils
     film1_hdr10_hevc: Path   # Film 1 SDR transcodé en HEVC HDR10
@@ -733,7 +732,7 @@ class _WorkflowPaths:
 
     @property
     def film1_canonical(self) -> Path:
-        """Copie MKV d'un Film 1 d'un autre conteneur (pistes et tranches de la sortie)."""
+        """Copie MKV d'un Film 1 d'un autre conteneur, ou HEVC brut daté (pistes et tranches de la sortie)."""
         return self.work_dir / "film1_canonical.mkv"
 
     @property
@@ -784,13 +783,13 @@ class _WorkflowPaths:
     def film1_hevc_input(self) -> Path:
         """
         Chemin HEVC en entrée des outils d'injection : miniature une fois préparée.
-        Avant (conversion SDR) : film1_hevc extrait en annexB, ou film1 s'il est un stream HEVC brut.
+        Avant (conversion SDR) : film1_hevc extrait en annexB.
         """
         if self.slices is not None:
             return self.film1_miniature
         if self.film1_hdr10_hevc.exists():
             return self.film1_hdr10_hevc
-        return self.film1 if _is_raw_hevc(self.film1) else self.film1_hevc
+        return self.film1_hevc
 
     def injection_chain_final(
         self, flags: HDRFlags, *, static_hdr_applied: bool = False,
@@ -882,7 +881,7 @@ class MergeDoviWorkflow(QObject):
             "hdr10plus_tool": hdr10plus_bin,
         }
         self._max_workers    = max_workers
-        self._cancelled      = False
+        self._cancel_event   = threading.Event()
         self._procs: list[subprocess.Popen] = []
         # Tous les processus lancés pendant l'exécution courante (non retirés
         # à la fin) : leur arrêt effectif conditionne le nettoyage sur échec.
@@ -965,6 +964,14 @@ class MergeDoviWorkflow(QObject):
         except BaseException:
             reservation.release()
             raise
+
+    @property
+    def _cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @_cancelled.setter
+    def _cancelled(self, value: bool) -> None:
+        (self._cancel_event.set if value else self._cancel_event.clear)()
 
     def cancel(self) -> None:
         """
@@ -1076,6 +1083,11 @@ class MergeDoviWorkflow(QObject):
                     f"Profil cible auto-bumpé P8.0 → P8.1 "
                     f"(source {routing.sub_profile.label} convertie).",
                 )
+
+            # 2-ter — Film 1 HEVC brut : écrit une fois en MKV daté, lu par toute la suite comme un Film 1 MKV.
+            if _is_raw_hevc(film1):
+                film1 = self._dated_film1(film1, paths)
+                self._check_cancel()
 
             # 3 — Comptage des trames selon la politique explicite. Film 1
             # SDR : métadonnées non injectables → conversion HDR10 seule ;
@@ -1728,7 +1740,6 @@ class MergeDoviWorkflow(QObject):
         phases = merge_storage_phases(MergeStorageInputs(
             film1_bytes=film1.stat().st_size,
             film1_video_bytes=film1_video,
-            film1_raw=_is_raw_hevc(film1),
             film1_matroska=film1.suffix.lower() == ".mkv",
             sdr_to_hdr10=validation.film1_needs_sdr_to_hdr10,
             film1_frames=film1_frames,
@@ -1823,9 +1834,6 @@ class MergeDoviWorkflow(QObject):
     def _prepare_film1(self, film1: Path, paths: _WorkflowPaths, emit: Callable[[str], None]) -> str:
         """Miniature de Film 1 ; autre conteneur : sa copie MKV, qui sert aussi à l'assemblage, est écrite d'abord."""
         step = WorkflowStep.EXTRACT_PARALLEL
-        if _is_raw_hevc(film1):
-            self._reduce_film1(step, paths, SliceSource(film1))
-            return f"Vidéo préparée → {paths.film1_miniature.name}"
         source = film1 if film1.suffix.lower() == ".mkv" else self._canonical_mkv(film1, paths, step)
         reduced = paths.film1_miniature.with_suffix(".mkv")
         try:
@@ -2237,6 +2245,7 @@ class MergeDoviWorkflow(QObject):
             "-i", str(hevc_input),
             "-map", "0:v:0",
             "-vf", vf,
+            "-fps_mode", "passthrough",         # une image par image, même si la cadence du flux change
             "-c:v", "libx265",
             "-preset", "slow",
             "-crf", "18",
@@ -2652,12 +2661,7 @@ class MergeDoviWorkflow(QObject):
             ffprobe_bin=self._bins["ffprobe"],
         )
         timestamps: TimestampSequence | None = None
-        if _is_raw_hevc(film1):
-            # Toute image écrite par le muxeur reçoit une date, même celles qu'aucun lecteur n'affiche.
-            timestamps = raw_hevc_timestamps(
-                final_hevc, self._raw_film1_rate(film1), every_picture=True, cancelled=lambda: self._cancelled,
-                rate_of=lambda head: segment_frame_rate(head, self._bins["ffprobe"]))
-        elif reencoded:
+        if reencoded:
             timestamps = reordered_timestamps(
                 final_hevc, MatroskaTimestampReader(ffprobe_bin=self._bins["ffprobe"]).read(film1),
                 cancelled=lambda: self._cancelled)
@@ -2690,17 +2694,6 @@ class MergeDoviWorkflow(QObject):
                 "position, durée ramenée aux images écrites (désynchronisation si des images "
                 "manquent ailleurs qu'en fin de flux).",
             )
-
-    def _raw_film1_rate(self, film1: Path) -> Fraction:
-        """Cadence d'un Film 1 HEVC brut, seule source de ses horodatages."""
-        rate = raw_frame_rate(film1, self._bins["ffprobe"])
-        if rate is None:
-            raise RuntimeError(translate_text("Flux vidéo brut illisible : {name}", name=film1.name))
-        if not rate.declared:
-            self.step_progress.emit(WorkflowStep.REMUX, "[WARN] " + translate_text(
-                "{name} n'indique aucune cadence : 25 images/s supposées. Vérifiez la durée et la synchronisation de "
-                "la sortie.", name=film1.name))
-        return rate.value
 
     def _assemble_final_mkv(
         self,
@@ -2748,6 +2741,23 @@ class MergeDoviWorkflow(QObject):
                 lambda msg: self.step_progress.emit(WorkflowStep.REMUX, f"[WARN] {msg}"),
             ),
         )
+
+    def _dated_film1(self, film1: Path, paths: _WorkflowPaths) -> Path:
+        """MKV daté d'un Film 1 HEVC brut : sans horodatage, images hors affichage du début écartées."""
+        step = WorkflowStep.VALIDATION
+        self._ensure_free_space(step, paths.work_dir, film1.stat().st_size, "la canonicalisation MKV")
+        try:
+            write_dated_mkv(
+                film1, paths.film1_canonical, ffmpeg=self._bins["ffmpeg"], ffprobe=self._bins["ffprobe"],
+                dovi_tool=self._bins["dovi_tool"], run=lambda cmd, _label: self._run_cmd(cmd, step),
+                cancel=self._cancel_event, progress=lambda percent: self.step_progress_pct.emit(step, percent),
+                log=lambda level, text: self.step_progress.emit(step, text if level == "INFO" else f"[{level}] {text}"))
+        except (HevcStreamCancelled, MatroskaWriteCancelled, ProbeCancelledError) as exc:
+            raise _CancelledError() from exc
+        except RemuxError as exc:
+            self._check_cancel()
+            raise WorkflowError(step, str(exc)) from exc
+        return paths.film1_canonical
 
     def _canonical_mkv(self, film1: Path, paths: _WorkflowPaths, step: WorkflowStep) -> Path:
         """Film 1 d'un autre conteneur recopié en MKV (une fois) : horodatages d'origine conservés."""
@@ -2861,8 +2871,6 @@ class MergeDoviWorkflow(QObject):
         video_shift_ms = 0
         if film1.is_file() and film1.suffix.lower() == ".mkv":
             source_mkv = film1
-        elif _is_raw_hevc(film1):
-            source_mkv = paths.film1_wrapped_video  # flux seul : ni autre piste, ni chapitres, ni balises
         else:
             source_mkv = self._canonical_mkv(film1, paths, step)
             video_shift_ms = self._canonical_shift_ms(film1, source_mkv)
@@ -2972,10 +2980,8 @@ class MergeDoviWorkflow(QObject):
                 else:
                     # Toujours projetés en Automatique (carte identité comprise : origines et cadences des deux
                     # fichiers peuvent différer), décalage de la vidéo de sortie reporté.
-                    film1_table = (constant_rate_table(aligned.film1_table, aligned.map.film1_frames)
-                                   if _is_raw_hevc(film1) else aligned.film1_table)
-                    projected, dropped = project_chapters(editions, aligned.map, film1_table, aligned.film2_table,
-                                                          shift_s=video_shift_ms / 1000.0)
+                    projected, dropped = project_chapters(editions, aligned.map, aligned.film1_table,
+                                                          aligned.film2_table, shift_s=video_shift_ms / 1000.0)
                     chapter_flags = edition_flags(editions)
                     if projected is None:
                         # Édition unique (vérifiée plus haut) : l'un des deux films n'est pas indexable.

@@ -96,12 +96,6 @@ class FrameTable:
         return f"{float(max(Fraction(0), target - self.props.start_time)):.9f}"
 
 
-def constant_rate_table(table: FrameTable, frames: int) -> FrameTable:
-    """Table d'un flux brut de ``frames`` images telle que sa sortie est datée : cadence constante, départ à zéro."""
-    return replace(table, indexable=True, reason="", pts=tuple(range(frames)),
-                   props=replace(table.props, time_base=1 / table.props.frame_rate, start_time=Fraction(0)))
-
-
 def _fraction(value: object, default: Fraction) -> Fraction:
     try:
         result = Fraction(str(value).replace(":", "/"))
