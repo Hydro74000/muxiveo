@@ -43,6 +43,7 @@ Limitations
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -671,8 +672,9 @@ class MatroskaNativeMuxer:
         muxing_app: str = "Muxiveo native muxer",
         writing_app: str = WRITING_APPLICATION_TAG,
         frames_per_cluster: int = _DEFAULT_FRAMES_PER_CLUSTER,
+        cancel_event: threading.Event | None = None,
     ) -> None:
-        self._timestamp_reader = MatroskaTimestampReader(ffprobe_bin=ffprobe_bin)
+        self._timestamp_reader = MatroskaTimestampReader(ffprobe_bin=ffprobe_bin, cancel_event=cancel_event)
         self._muxing_app = muxing_app
         self._writing_app = writing_app
         self._frames_per_cluster = max(1, frames_per_cluster)

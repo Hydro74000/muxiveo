@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
 from core.bluray import ffprobe_input_args
-from core.subprocess_utils import subprocess_text_kwargs
+from core.subprocess_utils import run_probe, subprocess_text_kwargs
 
 
 @dataclass(frozen=True)
@@ -64,15 +65,17 @@ class MatroskaTimestampReader:
     TimestampScale = 1_000_000 ns).
     """
 
-    def __init__(self, *, ffprobe_bin: str = "ffprobe") -> None:
+    def __init__(self, *, ffprobe_bin: str = "ffprobe", cancel_event: threading.Event | None = None) -> None:
         self._ffprobe = ffprobe_bin
+        self._cancel_event = cancel_event
 
     def read(self, source: Path, *, sort_by_pts: bool = True) -> TimestampSequence:
         """
         Renvoie la séquence des PTS de la piste vidéo de ``source``.
 
         Lève RuntimeError si ffprobe est indisponible ou si aucun packet
-        vidéo n'a été trouvé.
+        vidéo n'a été trouvé, ProbeCancelledError à l'annulation (le fichier
+        entier est lu : plusieurs minutes pour un film sur un disque dur).
 
         ``sort_by_pts`` garde le comportement historique : ordre de
         présentation croissant. Pour remuxer un HEVC brut déjà encodé en
@@ -87,14 +90,17 @@ class MatroskaTimestampReader:
         ]
         cmd.extend(ffprobe_input_args(source))
         try:
-            # ffprobe configuré, arguments séparés et chemin média protégé, sans shell.
-            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                check=False,
-                **subprocess_text_kwargs(),
-            )
+            if self._cancel_event is not None:
+                result = run_probe(cmd, timeout=None, cancel_event=self._cancel_event)
+            else:
+                # ffprobe configuré, arguments séparés et chemin média protégé, sans shell.
+                # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    check=False,
+                    **subprocess_text_kwargs(),
+                )
         except (FileNotFoundError, OSError) as exc:
             raise RuntimeError(f"ffprobe indisponible : {exc}") from exc
         if result.returncode != 0:

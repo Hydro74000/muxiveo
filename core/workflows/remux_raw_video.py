@@ -156,11 +156,15 @@ def prepare_raw_hevc(
     if sources:
         # MKV préparés, tous gardés jusqu'à la fin du muxage ; la sortie s'y ajoute sur le même volume.
         sizes = sum(_with_margin(source.path.stat().st_size) for source in sources)
-        needed = sizes * (2 if _same_volume(work_dir, config.output.parent) else 1)
+        shared = _same_volume(work_dir, config.output.parent)
+        needed = sizes * (2 if shared else 1)
         if shutil.disk_usage(work_dir).free < needed:
             raise RemuxError(translate_text(
                 "Espace insuffisant dans le dossier de travail pour préparer {name} ({size} Gio requis).",
                 name=", ".join(source.path.name for source in sources), size=f"{needed / 1024 ** 3:.1f}"))
+        if not shared and shutil.disk_usage(config.output.parent).free < sizes:
+            raise RemuxError(translate_text(
+                "Espace insuffisant à côté de la sortie : {needed} Go nécessaires.", needed=round(sizes / 1e9, 1)))
     for source in sources:
         target = _prepared_path(source, work_dir)
 

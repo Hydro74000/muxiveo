@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
+import threading
+import time
 from unittest.mock import patch
 
 import pytest
 
+from core.subprocess_utils import ProbeCancelledError
 from core.matroska.timestamps import (
     MatroskaTimestampReader,
 )
@@ -163,3 +167,16 @@ class TestNominalFrameDuration:
 
     def test_single_frame_has_no_nominal_duration(self, tmp_path):
         assert self._read(tmp_path, [0], "24000/1001").nominal_frame_duration_ns == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="script shell")
+def test_reading_stops_at_cancellation(tmp_path):
+    slow = tmp_path / "ffprobe"
+    slow.write_text("#!/bin/sh\nsleep 30\n")
+    slow.chmod(0o755)
+    cancel = threading.Event()
+    threading.Timer(0.3, cancel.set).start()
+    start = time.monotonic()
+    with pytest.raises(ProbeCancelledError):
+        MatroskaTimestampReader(ffprobe_bin=str(slow), cancel_event=cancel).read(tmp_path / "x.mkv")
+    assert time.monotonic() - start < 10

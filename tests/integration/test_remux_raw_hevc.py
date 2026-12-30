@@ -142,6 +142,19 @@ def test_space_is_counted_for_all_prepared_streams(tmp_path: Path, media, monkey
     assert "sans_b.hevc, images_b.hevc" in str(state["failed"])
 
 
+@pytest.mark.usefixtures("french_messages")
+def test_space_is_checked_on_the_output_volume(tmp_path: Path, media, monkeypatch) -> None:
+    sources = [media["sans_b"], media["images_b"]]
+    needed = sum(remux_raw_video._with_margin(path.stat().st_size) for path in sources)
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(remux_raw_video, "_same_volume", lambda *_a: False)
+    monkeypatch.setattr(remux_raw_video.shutil, "disk_usage",
+                        lambda path: usage._replace(free=needed - (Path(path) == tmp_path)))
+    monkeypatch.setattr(remux_raw_video, "write_dated_mkv", lambda *_a, **_k: pytest.fail("écriture commencée"))
+    _output, state, _messages = _remux(tmp_path, "native", sources)
+    assert "à côté de la sortie" in str(state["failed"])
+
+
 @pytest.mark.parametrize("backend", ["native", "ffmpeg"])
 def test_unselected_raw_video_is_not_read(tmp_path: Path, media, backend: str, monkeypatch) -> None:
     """Vidéo brute décochée, première source : rien à y prendre, les autres pistes sortent seules."""

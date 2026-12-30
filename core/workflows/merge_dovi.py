@@ -2659,11 +2659,13 @@ class MergeDoviWorkflow(QObject):
         convertie, dont l'ordre de décodage n'est plus celui de Film 1."""
         muxer = MatroskaNativeMuxer(
             ffprobe_bin=self._bins["ffprobe"],
+            cancel_event=self._cancel_event,
         )
         timestamps: TimestampSequence | None = None
         if reencoded:
             timestamps = reordered_timestamps(
-                final_hevc, MatroskaTimestampReader(ffprobe_bin=self._bins["ffprobe"]).read(film1),
+                final_hevc,
+                MatroskaTimestampReader(ffprobe_bin=self._bins["ffprobe"], cancel_event=self._cancel_event).read(film1),
                 cancelled=lambda: self._cancelled)
         result = muxer.mux(
             hevc_input=final_hevc,

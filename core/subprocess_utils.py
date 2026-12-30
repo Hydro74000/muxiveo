@@ -112,11 +112,11 @@ def _probe_process(command: list[str], **kwargs: Any) -> Iterator[subprocess.Pop
 def run_probe(
     command: list[str],
     *,
-    timeout: float,
+    timeout: float | None,
     cancel_event: threading.Event | None = None,
     **kwargs: Any,
 ) -> subprocess.CompletedProcess:
-    """Sonde texte à sortie capturée, bornée et annulable.
+    """Sonde texte à sortie capturée, bornée (``None`` : lecture complète d'un média) et annulable.
 
     Le processus est tué (avec ses descendants) à l'expiration du délai ou à
     l'annulation. Erreurs distinctes : ``FileNotFoundError`` (outil absent),
