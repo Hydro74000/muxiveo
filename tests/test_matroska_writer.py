@@ -11,10 +11,11 @@ from core.matroska.ids import (
     SIMPLE_TAG_ID, TAGS_ID, TAG_ID, TAG_NAME_ID, TAG_STRING_ID,
     TAG_TRACK_UID_ID, TARGETS_ID,
 )
+from core.matroska.editors.statistics import MatroskaTrackStatisticsEditor
 from core.matroska.mux_plan import MatroskaMuxPacket, MatroskaMuxPlan, MatroskaMuxTrack, deterministic_uid
 from core.matroska.reader import MatroskaBlock, MatroskaReader, MatroskaTrack
 from core.matroska.contract import ExpectedMatroskaTrack, MatroskaOutputContract
-from core.matroska.validation import MatroskaPacketValidation, validate_matroska_output
+from core.matroska.validation import MatroskaPacketValidation, _probe_packet_validation, validate_matroska_output
 from core.matroska.writer import (
     MatroskaWriteCancelled,
     MatroskaWriteProgress,
@@ -567,25 +568,65 @@ def test_cancelled_write_abandons_the_writer_before_closing_the_file(tmp_path: P
     assert order == ["abandon fichier_fermé=False"]
 
 
-def test_last_packet_may_last_the_declared_frame_duration(tmp_path: Path) -> None:
-    """Cadence variable finissant plus vite que la cadence déclarée : la dernière image dure DefaultDuration."""
-    frame_ns = 41_666_667
-    source = source_track(1, 1, "V_MPEG4/ISO/AVC", 1)
-    video = replace(source, default_duration_ns=frame_ns,
-                    raw_entry=source.raw_entry + uint_element(DEFAULT_DURATION_ID, frame_ns))
-    output = tmp_path / "vfr.mkv"
-    # 24 i/s déclarées, dernier écart de 33 ms : fin écrite à 100 + 41,7 ms.
+def _declared_track(kind: int, codec: str, frame_ns: int, number: int = 1) -> MatroskaMuxTrack:
+    source = source_track(number, number, codec, kind)
+    return MatroskaMuxTrack(Path("s.mkv"), replace(
+        source, default_duration_ns=frame_ns,
+        raw_entry=source.raw_entry + uint_element(DEFAULT_DURATION_ID, frame_ns),
+    ), number, number)
+
+
+def _summaries(output: Path, tracks, packets) -> list[MatroskaPacketValidation]:
+    """Résumés de l'écriture, de la relecture et de la mesure des statistiques d'une même sortie."""
     written: list[MatroskaPacketValidation] = []
-    MatroskaWriter().write(MatroskaMuxPlan(
-        output, (MatroskaMuxTrack(Path("v.mkv"), video, 1, deterministic_uid("v")),),
-        tuple(MatroskaMuxPacket(1, MatroskaBlock(1, at, 0x80, b"image")) for at in (0, 42, 67, 100)),
-    ), external_validator=lambda _path, summary: written.append(summary))
-    contract = MatroskaOutputContract(
-        track_types=("video",), expected_tracks=(ExpectedMatroskaTrack("video", require_packets=True),))
+    MatroskaWriter().write(
+        MatroskaMuxPlan(output, tuple(tracks), tuple(packets)),
+        external_validator=lambda _path, summary: written.append(summary))
+    reader = MatroskaReader(output)
+    default = {track.number: track.default_duration_ns for track in reader.tracks()}
+    return [
+        *written, _probe_packet_validation(reader, set(default), workers=1),
+        MatroskaTrackStatisticsEditor._measure(reader, default_duration_ns=default)[1],
+    ]
 
-    assert validate_matroska_output(output, contract, packet_validation=written[0]) == []
 
-    # Fin annoncée au-delà d'une image : toujours refusée.
-    truncated = MatroskaPacketValidation(frozenset({1}), 60_000_000, {1: 25_000_000})
-    errors = validate_matroska_output(output, contract, packet_validation=truncated)
-    assert any("Durée du segment incohérente" in error for error in errors)
+def _duration_errors(output: Path, summary: MatroskaPacketValidation) -> list[str]:
+    kinds = tuple({1: "video", 2: "audio"}[track.track_type] for track in MatroskaReader(output).tracks())
+    contract = MatroskaOutputContract(track_types=kinds)
+    return [error for error in validate_matroska_output(output, contract, packet_validation=summary)
+            if "Durée du segment incohérente" in error]
+
+
+@pytest.mark.parametrize("kind, codec, frame_ns, blocks, end_ns", [
+    # 24 i/s déclarées, fin à 30 i/s : dernière image plus longue que le dernier écart (33 ms).
+    (1, "V_MPEG4/ISO/AVC", 41_666_667, ((0, 1), (42, 1), (67, 1), (100, 1)), 141_666_667),
+    # Dernier bloc audio de quatre trames.
+    (2, "A_AAC", 20_000_000, ((0, 1), (20, 4)), 100_000_000),
+])
+def test_last_packet_lasts_its_declared_frames(tmp_path: Path, kind, codec, frame_ns, blocks, end_ns) -> None:
+    """Dernier paquet sans durée : DefaultDuration × trames, admis par tous les contrôles."""
+    output = tmp_path / "out.mkv"
+    packets = [
+        MatroskaMuxPacket(1, MatroskaBlock(1, at, 0x80, b"t") if count == 1 else MatroskaBlock(
+            1, at, 0x80 | 0x04, b"t" * count, lace_count=count, encoded_frames_payload=bytes((count - 1,)) + b"t" * count))
+        for at, count in blocks
+    ]
+    summaries = _summaries(output, [_declared_track(kind, codec, frame_ns)], packets)
+
+    assert [summary.declared_end_ns for summary in summaries] == [end_ns] * 3
+    for summary in summaries:
+        assert _duration_errors(output, summary) == []
+        cut = replace(summary, declared_end_ns=0, max_packet_timestamp_ns=1_000_000, last_delta_by_track={})
+        assert _duration_errors(output, cut)
+
+
+def test_slow_track_does_not_widen_the_duration_check(tmp_path: Path) -> None:
+    """Une image à 1 i/s au début ne donne aucune marge à l'audio qui finit bien plus tard."""
+    output = tmp_path / "slow.mkv"
+    tracks = [_declared_track(1, "V_MPEG4/ISO/AVC", 1_000_000_000), _declared_track(2, "A_AAC", 20_000_000, 2)]
+    packets = [MatroskaMuxPacket(1, MatroskaBlock(1, 0, 0x80, b"v")),
+               *(MatroskaMuxPacket(2, MatroskaBlock(2, at, 0x80, b"a")) for at in range(0, 3_000, 20))]
+    for summary in _summaries(output, tracks, packets):
+        assert _duration_errors(output, summary) == []
+        early = replace(summary, max_packet_timestamp_ns=2_200_000_000, declared_end_ns=2_220_000_000)
+        assert _duration_errors(output, early)

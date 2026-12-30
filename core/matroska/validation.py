@@ -41,6 +41,9 @@ class MatroskaPacketValidation:
     last_delta_by_track: dict[int, int]
     #: Entrelacement mesuré pendant l'écriture (avertissement seulement).
     interleave: "InterleaveReport | None" = None
+    #: Fin la plus tardive des paquets sans durée d'une piste à DefaultDuration
+    #: (DefaultDuration × trames du bloc), comme le writer termine le segment.
+    declared_end_ns: int = 0
 
 
 #: Retard d'écriture au-delà duquel l'entrelacement est signalé : un lecteur
@@ -231,10 +234,12 @@ def _probe_packet_validation(
     max_packet_timestamp_ns: int | None = None
     last_delta_by_track: dict[int, int] = {}
     last_timestamp_by_track: dict[int, int] = {}
+    default_duration_ns = {track.number: track.default_duration_ns for track in reader.tracks()}
+    declared_end_ns = 0
     seen: set[int] = set()
 
     def account(block) -> None:
-        nonlocal max_packet_timestamp_ns
+        nonlocal max_packet_timestamp_ns, declared_end_ns
         seen.add(block.track_number)
         previous = last_timestamp_by_track.get(block.track_number)
         if previous is not None and block.timestamp_ns > previous:
@@ -247,6 +252,9 @@ def _probe_packet_validation(
         last_timestamp_by_track[block.track_number] = block.timestamp_ns
         packet_end = block.timestamp_ns + (block.duration_ns or 0)
         max_packet_timestamp_ns = max(max_packet_timestamp_ns or packet_end, packet_end)
+        if block.duration_ns is None and (declared := default_duration_ns.get(block.track_number, 0)):
+            declared_end_ns = max(
+                declared_end_ns, block.timestamp_ns + declared * max(1, block.frame_count))
 
     for block in reader.block_summaries(clusters=clusters[-_TAIL_CLUSTER_PROBE:], workers=workers):
         account(block)
@@ -264,6 +272,7 @@ def _probe_packet_validation(
         track_numbers=frozenset(seen),
         max_packet_timestamp_ns=max_packet_timestamp_ns,
         last_delta_by_track=last_delta_by_track,
+        declared_end_ns=declared_end_ns,
     )
 
 
@@ -523,10 +532,12 @@ def validate_matroska_output(
                 if track.track_type in _MEDIA_TRACK_TYPES
             }
         last_delta_by_track: dict[int, int]
+        declared_end_ns = 0
         if packet_validation is not None:
             media_numbers.difference_update(packet_validation.track_numbers)
             max_packet_timestamp_ns = packet_validation.max_packet_timestamp_ns
             last_delta_by_track = packet_validation.last_delta_by_track
+            declared_end_ns = packet_validation.declared_end_ns
         else:
             max_packet_timestamp_ns = None
             last_delta_by_track = {}
@@ -537,6 +548,7 @@ def validate_matroska_output(
                 media_numbers.difference_update(probe.track_numbers)
                 max_packet_timestamp_ns = probe.max_packet_timestamp_ns
                 last_delta_by_track = probe.last_delta_by_track
+                declared_end_ns = probe.declared_end_ns
             except (OSError, ValueError) as exc:
                 errors.append(f"Blocs Matroska illisibles : {exc}")
         if check_packets and media_numbers:
@@ -544,12 +556,7 @@ def validate_matroska_output(
                 "Aucun paquet écrit pour les pistes média : "
                 + ", ".join(media_labels[number] for number in sorted(media_numbers))
             )
-        # Dernier paquet sans durée : dernier écart observé ou DefaultDuration (règle du writer), plus longue que
-        # l'écart quand une cadence variable finit plus vite que la cadence déclarée.
-        final_packet_slack_ns = max((
-            *last_delta_by_track.values(),
-            *(track.default_duration_ns for track in tracks if track.track_type in _MEDIA_TRACK_TYPES),
-        ), default=0)
+        final_packet_slack_ns = max(last_delta_by_track.values(), default=0)
         scale_ns = reader.timestamp_scale_ns()
         if (
             contract.duration_coherent
@@ -558,7 +565,7 @@ def validate_matroska_output(
             and not (
                 max_packet_timestamp_ns - scale_ns
                 <= duration_ns
-                <= max_packet_timestamp_ns + final_packet_slack_ns + scale_ns
+                <= max(max_packet_timestamp_ns + final_packet_slack_ns, declared_end_ns) + scale_ns
             )
         ):
             errors.append(

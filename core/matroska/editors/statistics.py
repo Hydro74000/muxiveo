@@ -233,6 +233,7 @@ class MatroskaTrackStatisticsEditor:
         accumulators: dict[int, _TrackAccumulator] = {}
         max_packet_timestamp_ns: int | None = None
         last_delta_by_track: dict[int, int] = {}
+        declared_end_ns = 0
         # Résumés émis dans l'ordre du fichier : entrelacement mesuré au passage
         # (non évalué si un Cluster n'a pas de Timestamp).
         interleave: InterleaveTracker | None = InterleaveTracker()
@@ -264,6 +265,7 @@ class MatroskaTrackStatisticsEditor:
                 track_default_ns = default_duration_ns.get(block.track_number, 0)
                 if track_default_ns:
                     duration_ns = track_default_ns * max(1, block.frame_count)
+                    declared_end_ns = max(declared_end_ns, timestamp_ns + duration_ns)
             if duration_ns is None:
                 duration_ns = item.last_delta_ns
             item.duration_ns = max(item.duration_ns, timestamp_ns + duration_ns)
@@ -275,6 +277,7 @@ class MatroskaTrackStatisticsEditor:
             max_packet_timestamp_ns=max_packet_timestamp_ns,
             last_delta_by_track=last_delta_by_track,
             interleave=interleave.report() if interleave is not None else None,
+            declared_end_ns=declared_end_ns,
         )
 
 

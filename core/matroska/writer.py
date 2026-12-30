@@ -722,13 +722,14 @@ class MatroskaWriter:
         last_delta_by_track: dict[int, int] = {}
         observed_end_ns = 0
         validation_max_packet_timestamp_ns: int | None = None
+        validation_declared_end_ns = 0
         # piste → [nombre de frames, octets média, premier PTS, fin]. Les
         # frames d'un lace partagent leur PTS et ne sont comptées qu'une fois
         # avec le bloc effectivement écrit, sans inclure sa table de lacing.
         statistics: dict[int, list[int]] = {}
 
         def _note_packet_end(packet: MatroskaMuxPacket) -> None:
-            nonlocal observed_end_ns, validation_max_packet_timestamp_ns
+            nonlocal observed_end_ns, validation_max_packet_timestamp_ns, validation_declared_end_ns
             track_number = packet.output_track_number
             timestamp = _timestamp_ns(packet)
             if track_number in continuous_tracks:
@@ -746,6 +747,7 @@ class MatroskaWriter:
                 default_duration = default_duration_by_track.get(track_number, 0)
                 if default_duration:
                     duration = default_duration * max(1, packet.block.lace_count)
+                    validation_declared_end_ns = max(validation_declared_end_ns, timestamp + duration)
                 elif track_number in continuous_tracks:
                     delta = last_delta_by_track.get(track_number, 0)
                     duration = min(delta, 1_000_000_000)
@@ -973,6 +975,7 @@ class MatroskaWriter:
                         max_packet_timestamp_ns=validation_max_packet_timestamp_ns,
                         last_delta_by_track=dict(last_delta_by_track),
                         interleave=interleave.report(),
+                        declared_end_ns=validation_declared_end_ns,
                     ),
                 )
             _check_cancel("commit")
