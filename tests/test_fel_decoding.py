@@ -138,11 +138,20 @@ def test_measure_after_a_lost_gpu_uses_another_one(tmp_path):
     assert lib.passes[1]["device"] == ARC.uuid.encode()  # ni la carte perdue, ni l'iGPU en Lent
 
 
-def test_lost_card_known_by_uuid_spares_its_twin(tmp_path):
+def test_restart_survives_a_failing_gpu_listing(tmp_path):
+    lib = _Lib(6, 0, lost=True)
+    engine = _engine(lib)
+    engine.devices = Mock(side_effect=FelError("La liste des GPU FEL a changé"))  # type: ignore[method-assign]
+    assert engine.measure(tmp_path / "f.mkv", 0, tmp_path / "s.jsonl").decode_level == "g0"
+    assert lib.passes[1]["device"] == b"cpu"
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_lost_card_known_by_uuid_spares_its_twin(tmp_path, listed):
     lib = _Lib(6, 0, lost=True)
     engine = _engine(lib)
     twin = dataclasses.replace(RTX, uuid="d" * 32)
-    engine.devices = lambda: (RTX, twin)  # type: ignore[method-assign]
+    engine.devices = lambda: (RTX, twin) if listed else (twin,)  # type: ignore[method-assign]
     engine.measure(tmp_path / "f.mkv", 0, tmp_path / "s.jsonl", device=RTX.uuid)
     assert lib.passes[1]["device"] == twin.uuid.encode()
 
@@ -403,6 +412,22 @@ def test_caches_keep_only_sufficient_guarantees(tmp_path, monkeypatch):
     monkeypatch.setenv("MVO_FEL_DECODE", "cpu")
     cache.store_measurement(media, 0, dataclasses.replace(measurement, decode_level="g0"))
     assert cache.load_measurement(media, 0) is not None
+
+
+def test_forced_cpu_recaptures_instants_without_their_thumbnails(tmp_path, monkeypatch):
+    from core.hdr_inspection.cache import InspectionCache
+    from core.hdr_inspection.fel_analyzer import FelReport, FelSample, Moment, summarise
+
+    media = tmp_path / "film.mkv"
+    media.write_bytes(b"x")
+    cache, image = InspectionCache(tmp_path / "cache"), np.zeros((4, 6, 3), np.uint8)
+    for time_s, level, score in ((1.0, "g0", 0.1), (2.0, "g1+", 9.0)):
+        sample = FelSample(time_s, {"tone": 1.0}, level)
+        cache.store_fel(media, 0, FelReport(None, (sample,), summarise([sample]),
+                                            (Moment(time_s, score, image, image, image, level),)), moments=1)
+    assert len(cache.load_fel(media, 0).samples) == 2
+    monkeypatch.setenv("MVO_FEL_DECODE", "cpu")
+    assert cache.load_fel(media, 0).samples == ()
 
 
 def test_report_shows_the_weakest_guarantee():

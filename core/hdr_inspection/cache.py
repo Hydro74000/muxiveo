@@ -14,7 +14,7 @@ from typing import Any, cast
 import numpy as np
 
 from core.atomic_io import atomic_write_bytes
-from core.fel.decoding import G1, G1_PLUS, UNKNOWN, checked_level, required_level, satisfies
+from core.fel.decoding import G0, G1, G1_PLUS, UNKNOWN, checked_level, required_level, satisfies
 from core.hdr_inspection.dovi import ActiveArea, DoviAnalysis, L6Set
 from core.hdr_inspection.fel_analyzer import FEL_METRICS_VERSION, FelReport, FelSample, Moment, summarise
 from core.hdr_inspection.fel_layer import LayerFacts
@@ -306,6 +306,8 @@ class InspectionCache:
                 Moment(float(item["time_s"]), float(item["score"]), *_checked_moment(data, i),
                        checked_level(item.get("decode_level")))
                 for i, item in enumerate(meta["moments"])) if satisfies(moment.decode_level, required))
+            if required == G0 and not moments:
+                samples = []  # vignettes g0 évincées par de plus marquées : instants recapturés avec leurs vignettes
             facts = LayerFacts(**{**meta["facts"], "el_size": _tuple(meta["facts"]["el_size"]) or None}) \
                 if meta.get("facts") else None
             report = FelReport(facts, tuple(samples), summarise(samples), moments)

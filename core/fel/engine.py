@@ -173,8 +173,11 @@ def _other_device(engine: FelEngine, device: str, backend: str, precision: str) 
     par son UUID (``device``) ; choix du plugin : par son nom dans ``backend``, cartes jumelles comprises."""
     if not automatic_gpu_allowed():
         return "cpu"
-    devices = engine.devices()
-    known = any(d.uuid == device for d in devices)
+    try:
+        devices = engine.devices()
+    except FelError:  # liste des GPU perturbée par la perte : la reprise reste possible sur le processeur
+        return "cpu"
+    known = device not in {"auto", "cpu"}
     candidates = tuple(d for d in devices if suits_precision(d, precision)
                        and (d.uuid != device if known else d.name not in backend))
     chosen = select_device(candidates, {}, frozenset(), Counter())
