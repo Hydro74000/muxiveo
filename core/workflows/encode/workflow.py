@@ -3309,8 +3309,7 @@ class EncodeWorkflow(QObject):
         # l'encodage lourd, aucun repli FFmpeg n'est autorisé.
         # Vidéos Blu-ray reconstituées (couple signalé par l'inspection) : lues dans leur P7 Matroska au muxage.
         mux_decision = self.select_mux_backend(self._with_planned_p7(
-            self._with_planned_raw_copies(config),
-            lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video),
+            config, lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video),
         ))
         if mux_decision.requested == "native" and mux_decision.diagnostics:
             errors.extend(
@@ -5016,8 +5015,9 @@ class EncodeWorkflow(QObject):
         return _PIPELINE_FFMPEG_DIRECT
 
     def select_mux_backend(self, config: EncodeConfig) -> _EncodeMuxDecision:
-        """Décision de backend de muxage final (orthogonale au backend vidéo)."""
-        return _select_encode_mux_backend(config, pipeline=self._mux_pipeline_kind(config))
+        """Décision de backend de muxage final (orthogonale au backend vidéo), flux bruts copiés vus dans leur MKV."""
+        return _select_encode_mux_backend(
+            self._with_planned_raw_copies(config), pipeline=self._mux_pipeline_kind(config))
 
     def execution_preview(self, config: EncodeConfig) -> dict[str, object]:
         """Preview d'exécution : encodeur vidéo et muxeur Matroska séparés.

@@ -330,6 +330,26 @@ def test_preview_of_a_copied_raw_stream_writes_nothing(raw, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_muxer_choice_sees_the_prepared_stream_everywhere(raw, tmp_path):
+    copied = VideoEncodeSettings(codec="copy", copy_dv=True, source_path=raw["p7"])
+    encoded = VideoEncodeSettings(codec="libx265", source_path=raw["p7"])
+    config = EncodeConfig(source=raw["p7"], output=tmp_path / "sortie.mkv", video=copied, video_tracks=[copied, encoded],
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend="auto")
+    workflow = _workflow()
+    assert workflow.select_mux_backend(config).selected == "native"
+    assert workflow.execution_preview(config)["selected_mux_backend"] == "native"
+
+
+def test_raw_stream_with_a_very_long_name_is_copied(raw, tmp_path):
+    source = tmp_path / f"{'é' * 120}.hevc"
+    shutil.copyfile(raw["sdr"], source)
+    video = VideoEncodeSettings(codec="copy", source_path=source)
+    config = EncodeConfig(source=source, output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend="auto")
+    _encoded(config)
+    assert _pictures(config.output) == _pictures(raw["sdr"])
+
+
 def test_cancelled_preparation_of_a_raw_stream_leaves_nothing(raw, tmp_path):
     video = VideoEncodeSettings(codec="copy", source_path=raw["sdr"])
     config = EncodeConfig(source=raw["sdr"], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],

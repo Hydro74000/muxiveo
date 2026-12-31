@@ -26,7 +26,8 @@ def raw_copies(config: EncodeConfig, reordered: Callable[[Path], bool]) -> list[
 
 
 def prepared_path(source: Path, rank: int, work_dir: Path) -> Path:
-    return work_dir / f"raw_{rank}_{source.stem}.mkv"
+    # Nom abrégé : 40 caractères tiennent en 160 octets, sous la limite des systèmes de fichiers (255).
+    return work_dir / f"raw_{rank}_{source.stem[:40]}.mkv"
 
 
 def substitute(config: EncodeConfig, prepared: dict[Path, Path]) -> EncodeConfig:
