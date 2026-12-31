@@ -4,7 +4,7 @@ Tailles tirées des débits demandés et des statistiques des flux sources ; la 
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from core.bluray import is_bluray_playlist, title_for_playlist
@@ -64,8 +64,10 @@ def plan_storage(
     native: bool,
     needs_static_hdr_injection: Callable[[VideoEncodeSettings], bool],
     parallel: int = 1,
+    raw_copies: Sequence[Path] = (),
 ) -> tuple[tuple[StoragePhase, ...], bool]:
-    """Étapes du job et leurs octets ; second résultat : vrai si une taille de sortie n'est qu'estimée."""
+    """Étapes du job et leurs octets ; second résultat : vrai si une taille de sortie n'est qu'estimée.
+    ``raw_copies`` : flux bruts d'abord écrits en MKV daté, gardé jusqu'à la fin."""
     videos = probes.video_tracks(config)
     budget = compute_size_budget(config, probes)
     duration = budget.duration_s
@@ -119,6 +121,8 @@ def plan_storage(
             clip = file_bytes(source)
             prepared, kept = max(prepared, 2 * clip), max(kept, clip)
 
+    dated = sum(file_bytes(source) for source in raw_copies)
+    prepared, kept = max(prepared, kept + dated) if dated else prepared, kept + dated
     unknown_audio = sum(1 for name in budget.unknown if name.startswith("audio"))
     reserved = int((budget.reserved_bps + unknown_audio * _UNKNOWN_AUDIO_BPS) * duration / 8)
     output = (budget.target_size_mb * 1024 * 1024 + undeducted

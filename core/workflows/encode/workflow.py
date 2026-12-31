@@ -2400,6 +2400,9 @@ class EncodeWorkflow(QObject):
         # Playlists P7 lues dans leur artefact prévu : même plan qu'au lancement, aucune lecture ``bluray:`` annoncée.
         config = self._with_planned_p7(
             config, lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video))
+        if self._raw_copies(config):
+            # Profil Dolby Vision lu dans le flux, tant qu'il est là : le MKV prévu n'existe pas.
+            config = self._with_planned_raw_copies(self.resolve_dovi_sources(config))
         from core.workflows.encode.line_aliases import planned_alias
 
         config = self._preparation_runner().dry_run(self._with_split_lines(config, planned_alias))
@@ -3306,7 +3309,7 @@ class EncodeWorkflow(QObject):
         # l'encodage lourd, aucun repli FFmpeg n'est autorisé.
         # Vidéos Blu-ray reconstituées (couple signalé par l'inspection) : lues dans leur P7 Matroska au muxage.
         mux_decision = self.select_mux_backend(self._with_planned_p7(
-            config,
+            self._with_planned_raw_copies(config),
             lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video),
         ))
         if mux_decision.requested == "native" and mux_decision.diagnostics:
@@ -3700,24 +3703,72 @@ class EncodeWorkflow(QObject):
             elif sub_profile is _DoviSubProfile.P5 and video.codec == "copy":
                 errors.append(f"Piste vidéo #{index} — HDR10+ généré : en copie, l'image de base d'une source "
                               "Dolby Vision P5 (IPT) ne peut pas porter de HDR10+ ; réencoder la piste.")
-            elif (video.codec == "copy"
-                  and self._video_source_from_settings(config, video).suffix.lower() in RAW_HEVC_SUFFIXES):
-                # Flux brut sans horodatage (images B réordonnées) : aucune piste Matroska à patcher.
-                errors.append(f"Piste vidéo #{index} — HDR10+ généré : en copie, un flux HEVC brut n'a pas "
-                              "d'horodatage à conserver ; réencoder la piste.")
         return errors
 
     def _raw_copy_errors(self, config: EncodeConfig) -> list[str]:
-        """Copie d'un flux HEVC / H.264 brut à images B : sans horodatage, FFmpeg ne peut pas l'écrire en Matroska."""
+        """Copie d'un flux H.264 brut à images B : sans horodatage, FFmpeg ne peut pas l'écrire en Matroska (HEVC :
+        MKV daté préparé au lancement)."""
         errors: list[str] = []
         for index, video in enumerate(self._video_tracks(config), start=1):
             source = self._video_source_from_settings(config, video)
-            if video.codec != "copy" or source.suffix.lower() not in RAW_ANNEXB_SUFFIXES:
+            if video.codec != "copy" or source.suffix.lower() not in RAW_ANNEXB_SUFFIXES - RAW_HEVC_SUFFIXES:
                 continue
             if self._stream_info(source, self._video_stream_from_settings(video)).get("has_b_frames"):
                 errors.append(f"Piste vidéo #{index} — copie impossible : {source.name} est un flux brut sans "
                               "horodatage et ses images B sont réordonnées ; choisissez un encodeur.")
         return errors
+
+    def _raw_copies(self, config: EncodeConfig) -> list[Path]:
+        """Flux HEVC bruts copiés à écrire d'abord en MKV daté."""
+        from core.workflows.encode.raw_copy import raw_copies
+
+        return raw_copies(config, lambda source: bool(self._stream_info(source, 0).get("has_b_frames")))
+
+    def _with_planned_raw_copies(self, config: EncodeConfig) -> EncodeConfig:
+        """Configuration prévue (aperçu, choix du muxage) : flux bruts lus dans leur futur MKV, rien n'est écrit."""
+        from core.workflows.encode.raw_copy import prepared_path, substitute
+        from core.workflows.remux_raw_video import PLANNED_WORK_DIR
+
+        return substitute(config, {source: prepared_path(source, rank, PLANNED_WORK_DIR)
+                                   for rank, source in enumerate(self._raw_copies(config))})
+
+    def _prepare_raw_copies(self, config: EncodeConfig, work_dir: Path, signals: TaskSignals | None) -> EncodeConfig:
+        """Flux HEVC bruts copiés écrits en MKV daté (ordre d'affichage et cadence du flux), configuration substituée."""
+        from core.i18n import translate_text
+        from core.matroska.hevc.access_units import HevcStreamCancelled
+        from core.matroska.writer import MatroskaWriteCancelled
+        from core.subprocess_utils import ProbeCancelledError
+        from core.workflows.encode.raw_copy import prepared_path, substitute
+        from core.workflows.remux_raw_video import write_dated_mkv
+
+        prepared: dict[Path, Path] = {}
+        cancel = signals._cancel_event if signals is not None else threading.Event()
+        space = WriteSpace(cancelled=cancel.is_set, warn=lambda message: self.log_message.emit("WARN", message))
+        for rank, source in enumerate(self._raw_copies(config)):
+            target = prepared_path(source, rank, work_dir)
+
+            def progress(percent: int, name: str = source.name) -> None:
+                if signals is not None:
+                    signals.progress.emit(translate_text("Préparation de {name} : {percent} %", name=name, percent=percent))
+
+            def run(command: list[str], _label: str) -> object:
+                return self._runner._run_cmd(command, cwd=work_dir, label="raw-header", signals=signals)
+
+            try:
+                with space.writing(target, source.stat().st_size):
+                    write_dated_mkv(
+                        source, target, ffmpeg=self._ffmpeg, ffprobe=self._ffprobe_path(),
+                        dovi_tool=self._bins.get("dovi_tool") or "dovi_tool", run=run, cancel=cancel,
+                        log=self.log_message.emit, progress=progress)
+            except (HevcStreamCancelled, MatroskaWriteCancelled, ProbeCancelledError) as exc:
+                raise TaskCancelledError() from exc
+            except (TaskCancelledError, EncodeError):
+                raise
+            except (RuntimeError, OSError, ValueError) as exc:  # RemuxError, CommandError compris
+                self._check_cancelled(signals)
+                raise EncodeError(str(exc)) from exc
+            prepared[source] = target
+        return substitute(config, prepared)
 
     def _p5_conversion_available(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
         """Capacité du parcours réellement retenu : NVEncC natif (routage) ou FFmpeg libplacebo."""
@@ -4036,6 +4087,7 @@ class EncodeWorkflow(QObject):
         (``complete_rpu``, sans objet pour les aperçus image).
         """
         config = self._prepare_bluray_dolby_vision(config, work_dir, signals)
+        config = self._prepare_raw_copies(config, work_dir, signals)
         from core.workflows.encode.line_aliases import work_dir_alias
 
         config = self._with_split_lines(config, work_dir_alias(
@@ -5789,6 +5841,7 @@ class EncodeWorkflow(QObject):
             native=decision.selected == "native",
             needs_static_hdr_injection=_needs_static_hdr_sei_reinjection_domain,
             parallel=_normalize_max_parallel_video_encodes(self._max_parallel_video_encodes),
+            raw_copies=self._raw_copies(config),
         )
 
     def _report_storage_forecast(self, config: EncodeConfig, *, signals: TaskSignals | None = None) -> None:

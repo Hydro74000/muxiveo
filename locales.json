@@ -12274,10 +12274,10 @@
     "eng": "“Enhance picture” is missing from the installed MVO video engine: update it (Extensions page).",
     "nld": "“Beeld verbeteren” ontbreekt in de geïnstalleerde MVO-video-engine: werk deze bij (pagina Extensies)."
   },
-  "préparation du Blu-ray": {
-    "fra": "préparation du Blu-ray",
-    "eng": "Blu-ray preparation",
-    "nld": "voorbereiding van de Blu-ray"
+  "préparation de la source": {
+    "fra": "préparation de la source",
+    "eng": "source preparation",
+    "nld": "voorbereiding van de bron"
   },
   "conversion en P8.1": {
     "fra": "conversion en P8.1",

@@ -73,9 +73,9 @@ def storage_phases(
     assembly_bytes: int = 0,
     parallel: int = 1,
 ) -> tuple[StoragePhase, ...]:
-    """Étapes du job. ``prepared_bytes`` : pic de la préparation d'un Blu-ray ; ``kept_bytes`` : ce qu'elle laisse
-    jusqu'à la fin ; ``assembly_bytes`` : sources recopiées et audio encodé écrits pour l'assemblage."""
-    phases = [StoragePhase(translate_text("préparation du Blu-ray"), prepared_bytes)] if prepared_bytes else []
+    """Étapes du job. ``prepared_bytes`` : pic de la préparation des sources (Blu-ray, flux brut) ; ``kept_bytes`` :
+    ce qu'elle laisse jusqu'à la fin ; ``assembly_bytes`` : sources recopiées et audio encodé écrits pour l'assemblage."""
+    phases = [StoragePhase(translate_text("préparation de la source"), prepared_bytes)] if prepared_bytes else []
     planned = [_track_stages(track) for track in tracks]
     residual = sum(rest for _stages, rest in planned)
     # Pistes préparées ensemble : les plus gros pics s'ajoutent à ce que laissent les autres.

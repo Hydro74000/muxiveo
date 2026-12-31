@@ -16,6 +16,7 @@ from core.inspector import FileInspector, HDRType
 from core.runner import TaskCancelledError, TaskSignals
 from core.subprocess_utils import ProbeCancelledError
 from core.workflows.encode import AudioTrackSettings, EncodeConfig, EncodeWorkflow, QualityMode, VideoEncodeSettings
+from core.workflows.encode.models import TrackTimeOffset
 from tests.integration._synth import wait_task
 
 FRAMES = 36
@@ -222,9 +223,131 @@ def test_raw_stream_is_never_a_variable_rate(raw, tmp_path):
     assert not source.is_vfr and source.decode_rate == "24000/1001"
 
 
-def test_copy_of_a_raw_stream_with_b_frames_is_refused_before_the_job(raw, tmp_path):
-    video = VideoEncodeSettings(codec="copy", source_path=raw["p7"])
-    config = EncodeConfig(source=raw["p7"], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video])
+def _pictures(path: Path) -> list[str]:
+    return [line.split(",")[-1].strip() for line in _run(
+        "ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-f", "framemd5", "-").splitlines()
+        if not line.startswith("#")]
+
+
+def _records(path: Path) -> list[tuple | None]:
+    streams = json.loads(_run("ffprobe", "-v", "error", "-show_streams", "-of", "json", path))["streams"]
+    return [next(((side["dv_profile"], side["dv_bl_signal_compatibility_id"], side["el_present_flag"])
+                  for side in stream.get("side_data_list", ()) if "dv_profile" in side), None)
+            for stream in streams if stream["codec_type"] == "video"]
+
+
+def _rpus(path: Path, work: Path) -> bytes:
+    output = work / f"{path.stem}.rpu.bin"
+    _run("dovi_tool", "extract-rpu", "-i", path, "-o", output)
+    return output.read_bytes()
+
+
+def _encoded(config: EncodeConfig) -> list[str]:
+    """Job mené à son terme, sans rien laisser dans le dossier de travail ; journal."""
+    workflow, messages = _workflow(), []
+    workflow.log_message.connect(lambda level, text: messages.append(f"{level} {text}"))
+    assert workflow.validate(config) == []
+    state = wait_task(workflow.run(config), timeout=120.0)
+    assert state["failed"] is None, state["failed"]
+    assert not list(Path(config.work_dir).rglob("raw_*"))
+    return messages
+
+
+@pytest.mark.parametrize("backend", ["native", "ffmpeg"])
+@pytest.mark.parametrize(("name", "record"), [("sdr", None), ("p7", (7, 6, 1)), ("p8_pq", (8, 1, 0)),
+                                              ("p8_hlg", (8, 4, 0)), ("p8_sdr", (8, 2, 0))])
+def test_raw_stream_with_b_frames_is_copied(raw, tmp_path, name, record, backend):
+    """Images B sans horodatage : écrites d'abord en MKV daté ; images, RPU et audio voisin inchangés."""
+    _run("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=d=1.5", "-c:a", "flac", tmp_path / "son.mkv")
+    video = VideoEncodeSettings(codec="copy", copy_dv=record is not None, source_path=raw[name])
+    config = EncodeConfig(source=raw[name], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+                          audio_tracks=[AudioTrackSettings(stream_index=0, codec="aac", bitrate_kbps=96,
+                                                           source_path=tmp_path / "son.mkv")],
+                          tag_sources=[raw[name]], copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work",
+                          mux_backend=backend)
+    _encoded(config)
+    _assert_source_cadence(config.output)
+    assert _pictures(config.output) == _pictures(raw[name])
+    assert _records(config.output) == [record]
+    if record is not None:
+        assert _rpus(config.output, tmp_path) == _rpus(raw[name], tmp_path)
+
+
+@pytest.mark.parametrize("backend", ["auto", "ffmpeg"])
+def test_raw_stream_copied_twice_next_to_its_reencode(raw, tmp_path, backend):
+    """Même flux brut réencodé, copié puis copié en retard de 200 ms : un seul MKV préparé, chaque ligne à sa place."""
+    source = raw["sdr"]
+    videos = [VideoEncodeSettings(codec="libx265", quality_mode=QualityMode.CRF, crf=30, preset="ultrafast",
+                                  source_path=source, track_entry_id="a"),
+              VideoEncodeSettings(codec="copy", source_path=source, track_entry_id="b"),
+              VideoEncodeSettings(codec="copy", source_path=source, track_entry_id="c")]
+    config = EncodeConfig(source=source, output=tmp_path / "sortie.mkv", video=videos[0], video_tracks=videos,
+                          track_time_offsets=[TrackTimeOffset("video", source, 0, 200, track_entry_id="c")],
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend=backend)
+    messages = _encoded(config)
+    assert sum("sdr.hevc" in message and "23.976" in message for message in messages) == 1
+    for rank in range(3):
+        _assert_source_cadence(config.output, f"v:{rank}")
+    assert [round(_times(config.output, f"v:{rank}")[0], 3) for rank in range(3)] == [0, 0, 0.2]
+
+
+@pytest.mark.parametrize("backend", ["auto", "ffmpeg"])
+def test_raw_p7_with_b_frames_is_normalized_in_copy(raw, tmp_path, backend):
+    video = VideoEncodeSettings(codec="copy", copy_dv=True, dovi_profile="2", source_path=raw["p7"])
+    config = EncodeConfig(source=raw["p7"], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend=backend)
+    _encoded(config)
+    _assert_source_cadence(config.output)
+    assert _records(config.output) == [(8, 1, 0)] and _pictures(config.output) == _pictures(raw["p7"])
+
+
+@pytest.mark.skipif(not shutil.which("hdr10plus_tool"), reason="hdr10plus_tool requis")
+def test_generated_hdr10plus_is_written_in_a_copied_raw_stream(raw, tmp_path):
+    (tmp_path / "l1.json").write_text(json.dumps({
+        "cm_version": "V40", "profile": "8.1", "length": FRAMES,
+        "default_metadata_blocks": [{"Level1": {"min_pq": 0, "max_pq": 2081, "avg_pq": 819}}]}))
+    _run("dovi_tool", "generate", "-j", tmp_path / "l1.json", "-o", tmp_path / "l1.bin")
+    _run("dovi_tool", "remove", "-i", raw["p8_pq"], "-o", tmp_path / "base.hevc")
+    source = tmp_path / "film.hevc"
+    _run("dovi_tool", "inject-rpu", "-i", tmp_path / "base.hevc", "-r", tmp_path / "l1.bin", "-o", source)
+    video = VideoEncodeSettings(codec="copy", copy_dv=True, generate_hdr10plus=True, source_path=source)
+    config = EncodeConfig(source=source, output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend="auto")
+    _encoded(config)
+    _assert_source_cadence(config.output)
+    assert _pictures(config.output) == _pictures(source)
+    assert _rpus(config.output, tmp_path) == _rpus(source, tmp_path)
+    _run("hdr10plus_tool", "extract", "-i", config.output, "-o", tmp_path / "plus.json")
+    assert len(json.loads((tmp_path / "plus.json").read_text())["SceneInfo"]) == FRAMES
+
+
+def test_preview_of_a_copied_raw_stream_writes_nothing(raw, tmp_path):
+    video = VideoEncodeSettings(codec="copy", copy_dv=True, source_path=raw["p7"])
+    config = EncodeConfig(source=raw["p7"], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend="ffmpeg")
+    command = _workflow().preview_command(config)
+    assert "raw_0_p7.mkv" in command and str(raw["p7"]) not in command
+    assert not list(tmp_path.iterdir())
+
+
+def test_cancelled_preparation_of_a_raw_stream_leaves_nothing(raw, tmp_path):
+    video = VideoEncodeSettings(codec="copy", source_path=raw["sdr"])
+    config = EncodeConfig(source=raw["sdr"], output=tmp_path / "sortie.mkv", video=video, video_tracks=[video],
+                          copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend="auto")
+    workflow, signals = _workflow(), TaskSignals()
+    signals.progress.connect(lambda text: signals._cancel_event.set() if "sdr.hevc" in text else None)
+    (tmp_path / "work").mkdir()
+    with pytest.raises(TaskCancelledError):
+        workflow._prepare_raw_copies(config, tmp_path / "work", signals)
+    assert not list((tmp_path / "work").iterdir())
+
+
+def test_copy_of_a_raw_h264_stream_with_b_frames_is_refused_before_the_job(tmp_path):
+    source = tmp_path / "film.h264"
+    _run("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x192:r=24", "-frames:v", FRAMES, "-c:v",
+         "libx264", "-bf", "2", source)
+    video = VideoEncodeSettings(codec="copy", source_path=source)
+    config = EncodeConfig(source=source, output=tmp_path / "sortie.mkv", video=video, video_tracks=[video])
     assert any("flux brut sans horodatage" in error for error in _workflow().validate(config))
 
 

@@ -144,6 +144,17 @@ def test_bluray_preparation_is_the_peak(tmp_path, monkeypatch):
     assert phases[1].work_bytes >= 70 * GB + 2 * 20 * GB  # p7.mkv gardé pendant l'encodage
 
 
+def test_dated_copy_of_a_raw_stream_is_kept_until_the_end(tmp_path, monkeypatch):
+    """HEVC brut à images B copié : MKV daté de la taille du flux, en plus de la sortie ; sans images B, rien."""
+    source = _source(tmp_path, 60 * GB, "film.hevc")
+    video = VideoEncodeSettings(codec="copy")
+    config = EncodeConfig(source=source, output=tmp_path / "o.mkv", video=video, duration_s=8000.0, copy_subtitles=False)
+    phases, _estimated = _phases(config, {0: {"has_b_frames": 2}}, monkeypatch)
+    assert [phase.work_bytes for phase in phases] == [60 * GB, 60 * GB] and phases[-1].output_bytes >= 60 * GB
+    phases, _estimated = _phases(config, {0: {"has_b_frames": 0}}, monkeypatch)
+    assert phases[0].output_bytes >= 60 * GB and phases[0].work_bytes == 0
+
+
 # ── Contrôle avant écriture ──────────────────────────────────────────────────
 def _space(warnings: list[str] | None = None, cancelled=lambda: False) -> WriteSpace:
     return WriteSpace(cancelled=cancelled, warn=(warnings if warnings is not None else []).append)

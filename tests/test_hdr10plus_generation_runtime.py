@@ -463,12 +463,15 @@ def test_each_generation_writes_in_its_own_folder(tmp_path):
     assert first.parent != second.parent and first.is_file() and second.is_file()
 
 
-def test_copy_generation_of_a_raw_hevc_source_is_refused(tmp_path):
+def test_copy_generation_of_a_raw_hevc_source_goes_through_a_dated_mkv(tmp_path):
+    """Sans horodatage à patcher, le flux est d'abord écrit en MKV, même sans images B."""
     workflow, _ = _workflow(tmp_path)
     video = _video(codec="copy", copy_dv=True, generate_hdr10plus=True, dovi_source_profile="p8_1")
     config = EncodeConfig(source=tmp_path / "film.hevc", output=tmp_path / "o.mkv", video=video, audio_tracks=[])
-    errors = workflow._hdr10plus_generation_errors(config)
-    assert len(errors) == 1 and "HEVC brut" in errors[0]
+    assert workflow._hdr10plus_generation_errors(config) == []
+    with patch.object(workflow, "_stream_info", return_value={"has_b_frames": 0}):
+        assert workflow._raw_copies(config) == [config.source]
+        assert workflow._with_planned_raw_copies(config).source.name == "raw_0_film.mkv"
 
 
 def test_nvencc_generated_json_shorter_than_the_source_is_refused(tmp_path):
