@@ -337,7 +337,9 @@ def test_muxer_choice_sees_the_prepared_stream_everywhere(raw, tmp_path):
                           copy_subtitles=False, duration_s=1.5, work_dir=tmp_path / "work", mux_backend="auto")
     workflow = _workflow()
     assert workflow.select_mux_backend(config).selected == "native"
-    assert workflow.execution_preview(config)["selected_mux_backend"] == "native"
+    preview = workflow.execution_preview(config)
+    assert preview["selected_mux_backend"] == "native"
+    assert "<work>/raw_0_p7.mkv" in preview["temporary_artifacts"]
 
 
 def test_raw_stream_with_a_very_long_name_is_copied(raw, tmp_path):

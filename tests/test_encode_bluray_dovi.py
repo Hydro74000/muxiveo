@@ -306,7 +306,9 @@ def test_strict_native_validation_plans_the_rebuilt_p7_inputs(bluray_encode):
     p7 = replace(config.video, bluray_dolby_vision_pair=True)
     strict = replace(config, mux_backend="native", video=p7, video_tracks=[p7, replace(p7)],
                      audio_tracks=[], track_time_offsets=[])
-    assert workflow.select_mux_backend(strict).diagnostics  # playlists copiées : non Matroska avant préparation
+    assert not workflow.select_mux_backend(strict).diagnostics  # playlists vues dans leur P7 Matroska
+    auto = replace(strict, mux_backend="auto")
+    assert workflow.execution_preview(auto)["selected_mux_backend"] == "native"  # même choix qu'au lancement
     assert not any("Backend natif indisponible" in error for error in workflow.validate(strict))
     # Playlist sans couple signalé par l'inspection : rien n'est reconstitué, l'incompatibilité reste signalée.
     plain = replace(strict, video=config.video, video_tracks=[config.video, replace(config.video)])

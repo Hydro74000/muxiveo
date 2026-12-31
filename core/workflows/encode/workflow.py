@@ -2398,8 +2398,7 @@ class EncodeWorkflow(QObject):
     def preview_command(self, config: EncodeConfig) -> str:
         # Préparation « à blanc » : mêmes décisions que le lancement (V38).
         # Playlists P7 lues dans leur artefact prévu : même plan qu'au lancement, aucune lecture ``bluray:`` annoncée.
-        config = self._with_planned_p7(
-            config, lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video))
+        config = self._with_inspected_p7(config)
         if self._raw_copies(config):
             # Profil Dolby Vision lu dans le flux, tant qu'il est là : le MKV prévu n'existe pas.
             config = self._with_planned_raw_copies(self.resolve_dovi_sources(config))
@@ -3307,10 +3306,7 @@ class EncodeWorkflow(QObject):
         errors.extend(self._nlmeans_depth_errors(config))
         # Backend natif strict : toute incompatibilité est signalée avant
         # l'encodage lourd, aucun repli FFmpeg n'est autorisé.
-        # Vidéos Blu-ray reconstituées (couple signalé par l'inspection) : lues dans leur P7 Matroska au muxage.
-        mux_decision = self.select_mux_backend(self._with_planned_p7(
-            config, lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video),
-        ))
+        mux_decision = self.select_mux_backend(config)
         if mux_decision.requested == "native" and mux_decision.diagnostics:
             errors.extend(
                 f"Backend natif indisponible : {reason}."
@@ -3914,6 +3910,11 @@ class EncodeWorkflow(QObject):
             return planned_substitution(config, chosen)
         except ValueError:
             return config  # piste absente du plan : signalée par la validation
+
+    def _with_inspected_p7(self, config: EncodeConfig) -> EncodeConfig:
+        """Configuration prévue pour les vidéos Blu-ray dont l'inspection a signalé le couple Dolby Vision."""
+        return self._with_planned_p7(
+            config, lambda video: video.bluray_dolby_vision_pair and self._requests_bluray_layers(config, video))
 
     def _requests_bluray_layers(self, config: EncodeConfig, video: VideoEncodeSettings) -> bool:
         """Vidéo d'une playlist Blu-ray à lire en P7 si la playlist porte un couple (détection à la préparation)."""
@@ -5015,9 +5016,10 @@ class EncodeWorkflow(QObject):
         return _PIPELINE_FFMPEG_DIRECT
 
     def select_mux_backend(self, config: EncodeConfig) -> _EncodeMuxDecision:
-        """Décision de backend de muxage final (orthogonale au backend vidéo), flux bruts copiés vus dans leur MKV."""
-        return _select_encode_mux_backend(
-            self._with_planned_raw_copies(config), pipeline=self._mux_pipeline_kind(config))
+        """Décision de backend de muxage final (orthogonale au backend vidéo), prise comme au lancement : vidéos Blu-ray
+        reconstituées et flux bruts copiés vus dans le MKV préparé."""
+        planned = self._with_planned_raw_copies(self._with_inspected_p7(config))
+        return _select_encode_mux_backend(planned, pipeline=self._mux_pipeline_kind(config))
 
     def execution_preview(self, config: EncodeConfig) -> dict[str, object]:
         """Preview d'exécution : encodeur vidéo et muxeur Matroska séparés.
@@ -5026,10 +5028,13 @@ class EncodeWorkflow(QObject):
         sélectionné, la raison du choix, les artefacts temporaires prévus,
         le pic d'espace du dossier de travail et les post-patchs prévus.
         """
+        from core.workflows.encode.raw_copy import prepared_path
+
         decision = self.select_mux_backend(config)
         encoder_backend = getattr(self._backend_for_config(config), "backend_id", "ffmpeg")
         phases, _estimated = self._storage_phases(config)
-        artifacts: list[str] = []
+        artifacts = [f"<work>/{prepared_path(source, rank, Path()).name}"
+                     for rank, source in enumerate(self._raw_copies(config))]
         if decision.pipeline == _PIPELINE_NVENCC_DIRECT:
             artifacts.append("<work>/nvencc_intermediate.mkv")
         if decision.pipeline == _PIPELINE_MULTI_VIDEO or (
